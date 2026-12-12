@@ -571,16 +571,16 @@
       },
       "expected": {
         "completed_requests": 4,
-        "duration_ms": 45.990669000000004,
-        "mean_tpot_ms": 4.160684857142858,
+        "duration_ms": 40.61153,
+        "mean_tpot_ms": 3.4882924285714285,
         "mean_ttft_ms": 12.794031,
         "total_input_tokens": 512,
         "total_output_tokens": 32
       },
       "generation": {
-        "binary_sha256": "c1b97eec61a78ac749fde8a27e1c101d2926a2ef5fec7e96dd01cfa43a4f8b55",
+        "binary_sha256": "422910e2ce6d0779189ed204d4335268bc11548916e28c7d459fbb28ce3169b5",
         "command": [
-          "aisimulate",
+          "aisim",
           "predict",
           "--stack",
           "engine",
@@ -592,16 +592,22 @@
           "json"
         ],
         "config_sha256": "88224c67eaf742054e69353def7427601f1d04393b6ae150b84fe57d35a05402",
-        "data_tree": "912b4f8edaf5a8d53e36c3edd52bf6b5eb7f724c",
-        "reason": "Removed frozen replay pricing: current batch/context, MTP width and effective microbatch depth now price every decode pass. All serving values match an independently executed integrated baseline with explicit dynamic pricing; request/token counts are conserved. Memory corrections are separately qualified. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
-        "source_commit": "257b58d867a49e50384a72382ec73c989786118a",
-        "source_inventory_sha256": "ee3223b7d9c2c4f2fe8db45007f5934ca7760179dc48792e3d4bcd883fa16dea",
+        "data_source": {
+          "repo": "ai-dynamo/aisim-data",
+          "revision": "f8fa028b6baab37fa6e427ab9cf8d9769f4a57e9",
+          "source": "hf"
+        },
+        "data_tree": "56ed4f5a41d0e95856c6f278e18fccd0eac0a0c5d64abd12c9df079f7cf8c807",
+        "native_source_inventory_sha256": "fef962b6a901e2bd4165bf85d6f23e6808fb3ae9c92e692eb9436abaec24a4b3",
+        "reason": "PR #506: model decode Q/K normalization as bandwidth-only traffic scaled by query tokens instead of charging the generic 3 us memory-op intercept 8.8x per layer",
+        "source_commit": "e8b333bacd293f31dcb6512644b9432708725596",
+        "source_inventory_sha256": "702cf9a59810e59738b459339d2910a600d1ad8116d2c1deb3cf6df3721bcc9a",
         "source_kind": "workspace_snapshot",
-        "source_snapshot": "candidate-manifest.source.tar.gz",
-        "source_snapshot_sha256": "1ab326013e8cc4dc649e452a1179cb57e8f1e0a1f7a3c66b618bfd618987c3a3",
-        "source_tree": "c46e8e4e998846b083ca0ddbe053686bd0774e9b",
+        "source_snapshot": "aisim-506-afd-manifest.source.tar.gz",
+        "source_snapshot_sha256": "bebd49845eb20abbabc5ec1e377a1065446b84ad05adabc750d40b019e4d2883",
+        "source_tree": "4aba1011f2f073e16e24eb3f5577df9f89421254",
         "trace_sha256": null,
-        "workspace_dirty": true
+        "workspace_dirty": false
       },
       "historical_generations": [
         {
@@ -660,9 +666,35 @@
           "source_tree": "ad8d1f0324ec2878c95fb1bb8d107c562661e94d",
           "toolchain": "rustc 1.99.0 (b940084d7 2026-09-28)",
           "trace_sha256": null
+        },
+        {
+          "binary_sha256": "c1b97eec61a78ac749fde8a27e1c101d2926a2ef5fec7e96dd01cfa43a4f8b55",
+          "command": [
+            "aisimulate",
+            "predict",
+            "--stack",
+            "engine",
+            "--config",
+            "<generated-layout.yaml>",
+            "--output-dir",
+            "<temporary>",
+            "--format",
+            "json"
+          ],
+          "config_sha256": "88224c67eaf742054e69353def7427601f1d04393b6ae150b84fe57d35a05402",
+          "data_tree": "912b4f8edaf5a8d53e36c3edd52bf6b5eb7f724c",
+          "reason": "Removed frozen replay pricing: current batch/context, MTP width and effective microbatch depth now price every decode pass. All serving values match an independently executed integrated baseline with explicit dynamic pricing; request/token counts are conserved. Memory corrections are separately qualified. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
+          "source_commit": "257b58d867a49e50384a72382ec73c989786118a",
+          "source_inventory_sha256": "ee3223b7d9c2c4f2fe8db45007f5934ca7760179dc48792e3d4bcd883fa16dea",
+          "source_kind": "workspace_snapshot",
+          "source_snapshot": "candidate-manifest.source.tar.gz",
+          "source_snapshot_sha256": "1ab326013e8cc4dc649e452a1179cb57e8f1e0a1f7a3c66b618bfd618987c3a3",
+          "source_tree": "c46e8e4e998846b083ca0ddbe053686bd0774e9b",
+          "trace_sha256": null,
+          "workspace_dirty": true
         }
       ],
-      "modeling_change": "Removed frozen replay pricing: current batch/context, MTP width and effective microbatch depth now price every decode pass. All serving values match an independently executed integrated baseline with explicit dynamic pricing; request/token counts are conserved. Memory corrections are separately qualified. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
+      "modeling_change": "PR #506: model decode Q/K normalization as bandwidth-only traffic scaled by query tokens instead of charging the generic 3 us memory-op intercept 8.8x per layer",
       "oracle": "Native replay with nextn=3; injected communication work is 17/16 for 48 target layers, independently anchored by Rust MTP communication tests.",
       "trace": false
     },
@@ -712,16 +744,16 @@
       },
       "expected": {
         "completed_requests": 4,
-        "duration_ms": 63.828279,
-        "mean_tpot_ms": 7.287216571428572,
+        "duration_ms": 54.957879,
+        "mean_tpot_ms": 6.020016571428571,
         "mean_ttft_ms": 12.817763,
         "total_input_tokens": 512,
         "total_output_tokens": 32
       },
       "generation": {
-        "binary_sha256": "c1b97eec61a78ac749fde8a27e1c101d2926a2ef5fec7e96dd01cfa43a4f8b55",
+        "binary_sha256": "422910e2ce6d0779189ed204d4335268bc11548916e28c7d459fbb28ce3169b5",
         "command": [
-          "aisimulate",
+          "aisim",
           "predict",
           "--stack",
           "engine",
@@ -733,16 +765,22 @@
           "json"
         ],
         "config_sha256": "8506c004d18b22465e507785aaacfafcc0a75b45da0207eb3d51255c5554897b",
-        "data_tree": "912b4f8edaf5a8d53e36c3edd52bf6b5eb7f724c",
-        "reason": "Removed frozen replay pricing: current batch/context, MTP width and effective microbatch depth now price every decode pass. All serving values match an independently executed integrated baseline with explicit dynamic pricing; request/token counts are conserved. Memory corrections are separately qualified. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
-        "source_commit": "257b58d867a49e50384a72382ec73c989786118a",
-        "source_inventory_sha256": "ee3223b7d9c2c4f2fe8db45007f5934ca7760179dc48792e3d4bcd883fa16dea",
+        "data_source": {
+          "repo": "ai-dynamo/aisim-data",
+          "revision": "f8fa028b6baab37fa6e427ab9cf8d9769f4a57e9",
+          "source": "hf"
+        },
+        "data_tree": "56ed4f5a41d0e95856c6f278e18fccd0eac0a0c5d64abd12c9df079f7cf8c807",
+        "native_source_inventory_sha256": "fef962b6a901e2bd4165bf85d6f23e6808fb3ae9c92e692eb9436abaec24a4b3",
+        "reason": "PR #506: model decode Q/K normalization as bandwidth-only traffic scaled by query tokens instead of charging the generic 3 us memory-op intercept 8.8x per layer",
+        "source_commit": "e8b333bacd293f31dcb6512644b9432708725596",
+        "source_inventory_sha256": "702cf9a59810e59738b459339d2910a600d1ad8116d2c1deb3cf6df3721bcc9a",
         "source_kind": "workspace_snapshot",
-        "source_snapshot": "candidate-manifest.source.tar.gz",
-        "source_snapshot_sha256": "1ab326013e8cc4dc649e452a1179cb57e8f1e0a1f7a3c66b618bfd618987c3a3",
-        "source_tree": "c46e8e4e998846b083ca0ddbe053686bd0774e9b",
+        "source_snapshot": "aisim-506-afd-manifest.source.tar.gz",
+        "source_snapshot_sha256": "bebd49845eb20abbabc5ec1e377a1065446b84ad05adabc750d40b019e4d2883",
+        "source_tree": "4aba1011f2f073e16e24eb3f5577df9f89421254",
         "trace_sha256": null,
-        "workspace_dirty": true
+        "workspace_dirty": false
       },
       "historical_generations": [
         {
@@ -772,9 +810,35 @@
           "source_tree": "b3bbc557dc6d0f54f9ef0de5ab734ea929da8617",
           "toolchain": "rustc 1.99.0 (b940084d7 2026-09-28)",
           "trace_sha256": null
+        },
+        {
+          "binary_sha256": "c1b97eec61a78ac749fde8a27e1c101d2926a2ef5fec7e96dd01cfa43a4f8b55",
+          "command": [
+            "aisimulate",
+            "predict",
+            "--stack",
+            "engine",
+            "--config",
+            "<generated-layout.yaml>",
+            "--output-dir",
+            "<temporary>",
+            "--format",
+            "json"
+          ],
+          "config_sha256": "8506c004d18b22465e507785aaacfafcc0a75b45da0207eb3d51255c5554897b",
+          "data_tree": "912b4f8edaf5a8d53e36c3edd52bf6b5eb7f724c",
+          "reason": "Removed frozen replay pricing: current batch/context, MTP width and effective microbatch depth now price every decode pass. All serving values match an independently executed integrated baseline with explicit dynamic pricing; request/token counts are conserved. Memory corrections are separately qualified. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
+          "source_commit": "257b58d867a49e50384a72382ec73c989786118a",
+          "source_inventory_sha256": "ee3223b7d9c2c4f2fe8db45007f5934ca7760179dc48792e3d4bcd883fa16dea",
+          "source_kind": "workspace_snapshot",
+          "source_snapshot": "candidate-manifest.source.tar.gz",
+          "source_snapshot_sha256": "1ab326013e8cc4dc649e452a1179cb57e8f1e0a1f7a3c66b618bfd618987c3a3",
+          "source_tree": "c46e8e4e998846b083ca0ddbe053686bd0774e9b",
+          "trace_sha256": null,
+          "workspace_dirty": true
         }
       ],
-      "modeling_change": "Removed frozen replay pricing: current batch/context, MTP width and effective microbatch depth now price every decode pass. All serving values match an independently executed integrated baseline with explicit dynamic pricing; request/token counts are conserved. Memory corrections are separately qualified. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
+      "modeling_change": "PR #506: model decode Q/K normalization as bandwidth-only traffic scaled by query tokens instead of charging the generic 3 us memory-op intercept 8.8x per layer",
       "trace": false
     },
     "qwen_tp2_cached_chunked": {
@@ -825,16 +889,16 @@
       },
       "expected": {
         "completed_requests": 4,
-        "duration_ms": 299.4414889999999,
-        "mean_tpot_ms": 6.6861067142857085,
+        "duration_ms": 263.9598889999999,
+        "mean_tpot_ms": 5.4189067142857095,
         "mean_ttft_ms": 28.057625250000008,
         "total_input_tokens": 2048,
         "total_output_tokens": 32
       },
       "generation": {
-        "binary_sha256": "c1b97eec61a78ac749fde8a27e1c101d2926a2ef5fec7e96dd01cfa43a4f8b55",
+        "binary_sha256": "422910e2ce6d0779189ed204d4335268bc11548916e28c7d459fbb28ce3169b5",
         "command": [
-          "aisimulate",
+          "aisim",
           "predict",
           "--stack",
           "engine",
@@ -846,16 +910,22 @@
           "json"
         ],
         "config_sha256": "bd653973585319e370150600025ef9766fe6d6c8cb8bf4d3c3fa0397fb17e979",
-        "data_tree": "912b4f8edaf5a8d53e36c3edd52bf6b5eb7f724c",
-        "reason": "Removed frozen replay pricing: current batch/context, MTP width and effective microbatch depth now price every decode pass. All serving values match an independently executed integrated baseline with explicit dynamic pricing; request/token counts are conserved. Memory corrections are separately qualified. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
-        "source_commit": "257b58d867a49e50384a72382ec73c989786118a",
-        "source_inventory_sha256": "ee3223b7d9c2c4f2fe8db45007f5934ca7760179dc48792e3d4bcd883fa16dea",
+        "data_source": {
+          "repo": "ai-dynamo/aisim-data",
+          "revision": "f8fa028b6baab37fa6e427ab9cf8d9769f4a57e9",
+          "source": "hf"
+        },
+        "data_tree": "56ed4f5a41d0e95856c6f278e18fccd0eac0a0c5d64abd12c9df079f7cf8c807",
+        "native_source_inventory_sha256": "fef962b6a901e2bd4165bf85d6f23e6808fb3ae9c92e692eb9436abaec24a4b3",
+        "reason": "PR #506: model decode Q/K normalization as bandwidth-only traffic scaled by query tokens instead of charging the generic 3 us memory-op intercept 8.8x per layer",
+        "source_commit": "e8b333bacd293f31dcb6512644b9432708725596",
+        "source_inventory_sha256": "702cf9a59810e59738b459339d2910a600d1ad8116d2c1deb3cf6df3721bcc9a",
         "source_kind": "workspace_snapshot",
-        "source_snapshot": "candidate-manifest.source.tar.gz",
-        "source_snapshot_sha256": "1ab326013e8cc4dc649e452a1179cb57e8f1e0a1f7a3c66b618bfd618987c3a3",
-        "source_tree": "c46e8e4e998846b083ca0ddbe053686bd0774e9b",
+        "source_snapshot": "aisim-506-afd-manifest.source.tar.gz",
+        "source_snapshot_sha256": "bebd49845eb20abbabc5ec1e377a1065446b84ad05adabc750d40b019e4d2883",
+        "source_tree": "4aba1011f2f073e16e24eb3f5577df9f89421254",
         "trace_sha256": null,
-        "workspace_dirty": true
+        "workspace_dirty": false
       },
       "historical_generations": [
         {
@@ -885,9 +955,35 @@
           "source_tree": "b3bbc557dc6d0f54f9ef0de5ab734ea929da8617",
           "toolchain": "rustc 1.99.0 (b940084d7 2026-09-28)",
           "trace_sha256": null
+        },
+        {
+          "binary_sha256": "c1b97eec61a78ac749fde8a27e1c101d2926a2ef5fec7e96dd01cfa43a4f8b55",
+          "command": [
+            "aisimulate",
+            "predict",
+            "--stack",
+            "engine",
+            "--config",
+            "<generated-layout.yaml>",
+            "--output-dir",
+            "<temporary>",
+            "--format",
+            "json"
+          ],
+          "config_sha256": "bd653973585319e370150600025ef9766fe6d6c8cb8bf4d3c3fa0397fb17e979",
+          "data_tree": "912b4f8edaf5a8d53e36c3edd52bf6b5eb7f724c",
+          "reason": "Removed frozen replay pricing: current batch/context, MTP width and effective microbatch depth now price every decode pass. All serving values match an independently executed integrated baseline with explicit dynamic pricing; request/token counts are conserved. Memory corrections are separately qualified. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
+          "source_commit": "257b58d867a49e50384a72382ec73c989786118a",
+          "source_inventory_sha256": "ee3223b7d9c2c4f2fe8db45007f5934ca7760179dc48792e3d4bcd883fa16dea",
+          "source_kind": "workspace_snapshot",
+          "source_snapshot": "candidate-manifest.source.tar.gz",
+          "source_snapshot_sha256": "1ab326013e8cc4dc649e452a1179cb57e8f1e0a1f7a3c66b618bfd618987c3a3",
+          "source_tree": "c46e8e4e998846b083ca0ddbe053686bd0774e9b",
+          "trace_sha256": null,
+          "workspace_dirty": true
         }
       ],
-      "modeling_change": "Removed frozen replay pricing: current batch/context, MTP width and effective microbatch depth now price every decode pass. All serving values match an independently executed integrated baseline with explicit dynamic pricing; request/token counts are conserved. Memory corrections are separately qualified. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
+      "modeling_change": "PR #506: model decode Q/K normalization as bandwidth-only traffic scaled by query tokens instead of charging the generic 3 us memory-op intercept 8.8x per layer",
       "trace": false
     },
     "qwen_tp2_hetero": {
@@ -937,16 +1033,16 @@
       },
       "expected": {
         "completed_requests": 4,
-        "duration_ms": 58.099241,
-        "mean_tpot_ms": 6.866886428571428,
+        "duration_ms": 49.228840999999996,
+        "mean_tpot_ms": 5.599686428571428,
         "mean_ttft_ms": 10.031036,
         "total_input_tokens": 512,
         "total_output_tokens": 32
       },
       "generation": {
-        "binary_sha256": "c1b97eec61a78ac749fde8a27e1c101d2926a2ef5fec7e96dd01cfa43a4f8b55",
+        "binary_sha256": "422910e2ce6d0779189ed204d4335268bc11548916e28c7d459fbb28ce3169b5",
         "command": [
-          "aisimulate",
+          "aisim",
           "predict",
           "--stack",
           "engine",
@@ -958,16 +1054,22 @@
           "json"
         ],
         "config_sha256": "2c8e793df9081117985fe7f6d1dabff8a22ede872629dcc2304ac37ce14757f1",
-        "data_tree": "912b4f8edaf5a8d53e36c3edd52bf6b5eb7f724c",
-        "reason": "Removed frozen replay pricing: current batch/context, MTP width and effective microbatch depth now price every decode pass. All serving values match an independently executed integrated baseline with explicit dynamic pricing; request/token counts are conserved. Memory corrections are separately qualified. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
-        "source_commit": "257b58d867a49e50384a72382ec73c989786118a",
-        "source_inventory_sha256": "ee3223b7d9c2c4f2fe8db45007f5934ca7760179dc48792e3d4bcd883fa16dea",
+        "data_source": {
+          "repo": "ai-dynamo/aisim-data",
+          "revision": "f8fa028b6baab37fa6e427ab9cf8d9769f4a57e9",
+          "source": "hf"
+        },
+        "data_tree": "56ed4f5a41d0e95856c6f278e18fccd0eac0a0c5d64abd12c9df079f7cf8c807",
+        "native_source_inventory_sha256": "fef962b6a901e2bd4165bf85d6f23e6808fb3ae9c92e692eb9436abaec24a4b3",
+        "reason": "PR #506: model decode Q/K normalization as bandwidth-only traffic scaled by query tokens instead of charging the generic 3 us memory-op intercept 8.8x per layer",
+        "source_commit": "e8b333bacd293f31dcb6512644b9432708725596",
+        "source_inventory_sha256": "702cf9a59810e59738b459339d2910a600d1ad8116d2c1deb3cf6df3721bcc9a",
         "source_kind": "workspace_snapshot",
-        "source_snapshot": "candidate-manifest.source.tar.gz",
-        "source_snapshot_sha256": "1ab326013e8cc4dc649e452a1179cb57e8f1e0a1f7a3c66b618bfd618987c3a3",
-        "source_tree": "c46e8e4e998846b083ca0ddbe053686bd0774e9b",
+        "source_snapshot": "aisim-506-afd-manifest.source.tar.gz",
+        "source_snapshot_sha256": "bebd49845eb20abbabc5ec1e377a1065446b84ad05adabc750d40b019e4d2883",
+        "source_tree": "4aba1011f2f073e16e24eb3f5577df9f89421254",
         "trace_sha256": null,
-        "workspace_dirty": true
+        "workspace_dirty": false
       },
       "historical_generations": [
         {
@@ -997,9 +1099,35 @@
           "source_tree": "b3bbc557dc6d0f54f9ef0de5ab734ea929da8617",
           "toolchain": "rustc 1.99.0 (b940084d7 2026-09-28)",
           "trace_sha256": null
+        },
+        {
+          "binary_sha256": "c1b97eec61a78ac749fde8a27e1c101d2926a2ef5fec7e96dd01cfa43a4f8b55",
+          "command": [
+            "aisimulate",
+            "predict",
+            "--stack",
+            "engine",
+            "--config",
+            "<generated-layout.yaml>",
+            "--output-dir",
+            "<temporary>",
+            "--format",
+            "json"
+          ],
+          "config_sha256": "2c8e793df9081117985fe7f6d1dabff8a22ede872629dcc2304ac37ce14757f1",
+          "data_tree": "912b4f8edaf5a8d53e36c3edd52bf6b5eb7f724c",
+          "reason": "Removed frozen replay pricing: current batch/context, MTP width and effective microbatch depth now price every decode pass. All serving values match an independently executed integrated baseline with explicit dynamic pricing; request/token counts are conserved. Memory corrections are separately qualified. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
+          "source_commit": "257b58d867a49e50384a72382ec73c989786118a",
+          "source_inventory_sha256": "ee3223b7d9c2c4f2fe8db45007f5934ca7760179dc48792e3d4bcd883fa16dea",
+          "source_kind": "workspace_snapshot",
+          "source_snapshot": "candidate-manifest.source.tar.gz",
+          "source_snapshot_sha256": "1ab326013e8cc4dc649e452a1179cb57e8f1e0a1f7a3c66b618bfd618987c3a3",
+          "source_tree": "c46e8e4e998846b083ca0ddbe053686bd0774e9b",
+          "trace_sha256": null,
+          "workspace_dirty": true
         }
       ],
-      "modeling_change": "Removed frozen replay pricing: current batch/context, MTP width and effective microbatch depth now price every decode pass. All serving values match an independently executed integrated baseline with explicit dynamic pricing; request/token counts are conserved. Memory corrections are separately qualified. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
+      "modeling_change": "PR #506: model decode Q/K normalization as bandwidth-only traffic scaled by query tokens instead of charging the generic 3 us memory-op intercept 8.8x per layer",
       "trace": false
     },
     "qwen_tp2_mtp": {
@@ -1050,16 +1178,16 @@
       },
       "expected": {
         "completed_requests": 4,
-        "duration_ms": 46.871188,
-        "mean_tpot_ms": 4.267794357142857,
+        "duration_ms": 41.48882,
+        "mean_tpot_ms": 3.594998357142856,
         "mean_ttft_ms": 12.817763,
         "total_input_tokens": 512,
         "total_output_tokens": 32
       },
       "generation": {
-        "binary_sha256": "c1b97eec61a78ac749fde8a27e1c101d2926a2ef5fec7e96dd01cfa43a4f8b55",
+        "binary_sha256": "422910e2ce6d0779189ed204d4335268bc11548916e28c7d459fbb28ce3169b5",
         "command": [
-          "aisimulate",
+          "aisim",
           "predict",
           "--stack",
           "engine",
@@ -1071,16 +1199,22 @@
           "json"
         ],
         "config_sha256": "15963a9b45b3eba436e5a4db5f9329f937c1dca39d045f52498783e59ef208cc",
-        "data_tree": "912b4f8edaf5a8d53e36c3edd52bf6b5eb7f724c",
-        "reason": "Removed frozen replay pricing: current batch/context, MTP width and effective microbatch depth now price every decode pass. All serving values match an independently executed integrated baseline with explicit dynamic pricing; request/token counts are conserved. Memory corrections are separately qualified. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
-        "source_commit": "257b58d867a49e50384a72382ec73c989786118a",
-        "source_inventory_sha256": "ee3223b7d9c2c4f2fe8db45007f5934ca7760179dc48792e3d4bcd883fa16dea",
+        "data_source": {
+          "repo": "ai-dynamo/aisim-data",
+          "revision": "f8fa028b6baab37fa6e427ab9cf8d9769f4a57e9",
+          "source": "hf"
+        },
+        "data_tree": "56ed4f5a41d0e95856c6f278e18fccd0eac0a0c5d64abd12c9df079f7cf8c807",
+        "native_source_inventory_sha256": "fef962b6a901e2bd4165bf85d6f23e6808fb3ae9c92e692eb9436abaec24a4b3",
+        "reason": "PR #506: model decode Q/K normalization as bandwidth-only traffic scaled by query tokens instead of charging the generic 3 us memory-op intercept 8.8x per layer",
+        "source_commit": "e8b333bacd293f31dcb6512644b9432708725596",
+        "source_inventory_sha256": "702cf9a59810e59738b459339d2910a600d1ad8116d2c1deb3cf6df3721bcc9a",
         "source_kind": "workspace_snapshot",
-        "source_snapshot": "candidate-manifest.source.tar.gz",
-        "source_snapshot_sha256": "1ab326013e8cc4dc649e452a1179cb57e8f1e0a1f7a3c66b618bfd618987c3a3",
-        "source_tree": "c46e8e4e998846b083ca0ddbe053686bd0774e9b",
+        "source_snapshot": "aisim-506-afd-manifest.source.tar.gz",
+        "source_snapshot_sha256": "bebd49845eb20abbabc5ec1e377a1065446b84ad05adabc750d40b019e4d2883",
+        "source_tree": "4aba1011f2f073e16e24eb3f5577df9f89421254",
         "trace_sha256": null,
-        "workspace_dirty": true
+        "workspace_dirty": false
       },
       "historical_generations": [
         {
@@ -1139,9 +1273,35 @@
           "source_tree": "ad8d1f0324ec2878c95fb1bb8d107c562661e94d",
           "toolchain": "rustc 1.99.0 (b940084d7 2026-09-28)",
           "trace_sha256": null
+        },
+        {
+          "binary_sha256": "c1b97eec61a78ac749fde8a27e1c101d2926a2ef5fec7e96dd01cfa43a4f8b55",
+          "command": [
+            "aisimulate",
+            "predict",
+            "--stack",
+            "engine",
+            "--config",
+            "<generated-layout.yaml>",
+            "--output-dir",
+            "<temporary>",
+            "--format",
+            "json"
+          ],
+          "config_sha256": "15963a9b45b3eba436e5a4db5f9329f937c1dca39d045f52498783e59ef208cc",
+          "data_tree": "912b4f8edaf5a8d53e36c3edd52bf6b5eb7f724c",
+          "reason": "Removed frozen replay pricing: current batch/context, MTP width and effective microbatch depth now price every decode pass. All serving values match an independently executed integrated baseline with explicit dynamic pricing; request/token counts are conserved. Memory corrections are separately qualified. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
+          "source_commit": "257b58d867a49e50384a72382ec73c989786118a",
+          "source_inventory_sha256": "ee3223b7d9c2c4f2fe8db45007f5934ca7760179dc48792e3d4bcd883fa16dea",
+          "source_kind": "workspace_snapshot",
+          "source_snapshot": "candidate-manifest.source.tar.gz",
+          "source_snapshot_sha256": "1ab326013e8cc4dc649e452a1179cb57e8f1e0a1f7a3c66b618bfd618987c3a3",
+          "source_tree": "c46e8e4e998846b083ca0ddbe053686bd0774e9b",
+          "trace_sha256": null,
+          "workspace_dirty": true
         }
       ],
-      "modeling_change": "Removed frozen replay pricing: current batch/context, MTP width and effective microbatch depth now price every decode pass. All serving values match an independently executed integrated baseline with explicit dynamic pricing; request/token counts are conserved. Memory corrections are separately qualified. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
+      "modeling_change": "PR #506: model decode Q/K normalization as bandwidth-only traffic scaled by query tokens instead of charging the generic 3 us memory-op intercept 8.8x per layer",
       "oracle": "Native replay with nextn=3; injected communication work is 17/16 for 48 target layers, independently anchored by Rust MTP communication tests.",
       "trace": false
     },
@@ -1201,16 +1361,16 @@
       },
       "expected": {
         "completed_requests": 4,
-        "duration_ms": 106.298492,
-        "mean_tpot_ms": 7.075561,
-        "mean_ttft_ms": 36.3799505,
+        "duration_ms": 88.557692,
+        "mean_tpot_ms": 5.808361,
+        "mean_ttft_ms": 31.3111505,
         "total_input_tokens": 512,
         "total_output_tokens": 32
       },
       "generation": {
-        "binary_sha256": "c1b97eec61a78ac749fde8a27e1c101d2926a2ef5fec7e96dd01cfa43a4f8b55",
+        "binary_sha256": "422910e2ce6d0779189ed204d4335268bc11548916e28c7d459fbb28ce3169b5",
         "command": [
-          "aisimulate",
+          "aisim",
           "predict",
           "--stack",
           "engine",
@@ -1222,16 +1382,22 @@
           "json"
         ],
         "config_sha256": "06d966ea8bf146e347a6fdfddf7303a19819b1802b75dcd8ebda270747278943",
-        "data_tree": "912b4f8edaf5a8d53e36c3edd52bf6b5eb7f724c",
-        "reason": "Pinned main integration: duration 101.44430400000003 -> 116.85120400000004 ms before review fixes. Removed frozen replay: integrated default -> final dynamic duration 106.298492 ms. The candidate exactly matches the independently executed explicit-dynamic baseline, including request/token totals. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
-        "source_commit": "257b58d867a49e50384a72382ec73c989786118a",
-        "source_inventory_sha256": "ee3223b7d9c2c4f2fe8db45007f5934ca7760179dc48792e3d4bcd883fa16dea",
+        "data_source": {
+          "repo": "ai-dynamo/aisim-data",
+          "revision": "f8fa028b6baab37fa6e427ab9cf8d9769f4a57e9",
+          "source": "hf"
+        },
+        "data_tree": "56ed4f5a41d0e95856c6f278e18fccd0eac0a0c5d64abd12c9df079f7cf8c807",
+        "native_source_inventory_sha256": "fef962b6a901e2bd4165bf85d6f23e6808fb3ae9c92e692eb9436abaec24a4b3",
+        "reason": "PR #506: model decode Q/K normalization as bandwidth-only traffic scaled by query tokens instead of charging the generic 3 us memory-op intercept 8.8x per layer",
+        "source_commit": "e8b333bacd293f31dcb6512644b9432708725596",
+        "source_inventory_sha256": "702cf9a59810e59738b459339d2910a600d1ad8116d2c1deb3cf6df3721bcc9a",
         "source_kind": "workspace_snapshot",
-        "source_snapshot": "candidate-manifest.source.tar.gz",
-        "source_snapshot_sha256": "1ab326013e8cc4dc649e452a1179cb57e8f1e0a1f7a3c66b618bfd618987c3a3",
-        "source_tree": "c46e8e4e998846b083ca0ddbe053686bd0774e9b",
+        "source_snapshot": "aisim-506-afd-manifest.source.tar.gz",
+        "source_snapshot_sha256": "bebd49845eb20abbabc5ec1e377a1065446b84ad05adabc750d40b019e4d2883",
+        "source_tree": "4aba1011f2f073e16e24eb3f5577df9f89421254",
         "trace_sha256": null,
-        "workspace_dirty": true
+        "workspace_dirty": false
       },
       "historical_generations": [
         {
@@ -1261,9 +1427,35 @@
           "source_tree": "b3bbc557dc6d0f54f9ef0de5ab734ea929da8617",
           "toolchain": "rustc 1.99.0 (b940084d7 2026-09-28)",
           "trace_sha256": null
+        },
+        {
+          "binary_sha256": "c1b97eec61a78ac749fde8a27e1c101d2926a2ef5fec7e96dd01cfa43a4f8b55",
+          "command": [
+            "aisimulate",
+            "predict",
+            "--stack",
+            "engine",
+            "--config",
+            "<generated-layout.yaml>",
+            "--output-dir",
+            "<temporary>",
+            "--format",
+            "json"
+          ],
+          "config_sha256": "06d966ea8bf146e347a6fdfddf7303a19819b1802b75dcd8ebda270747278943",
+          "data_tree": "912b4f8edaf5a8d53e36c3edd52bf6b5eb7f724c",
+          "reason": "Pinned main integration: duration 101.44430400000003 -> 116.85120400000004 ms before review fixes. Removed frozen replay: integrated default -> final dynamic duration 106.298492 ms. The candidate exactly matches the independently executed explicit-dynamic baseline, including request/token totals. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
+          "source_commit": "257b58d867a49e50384a72382ec73c989786118a",
+          "source_inventory_sha256": "ee3223b7d9c2c4f2fe8db45007f5934ca7760179dc48792e3d4bcd883fa16dea",
+          "source_kind": "workspace_snapshot",
+          "source_snapshot": "candidate-manifest.source.tar.gz",
+          "source_snapshot_sha256": "1ab326013e8cc4dc649e452a1179cb57e8f1e0a1f7a3c66b618bfd618987c3a3",
+          "source_tree": "c46e8e4e998846b083ca0ddbe053686bd0774e9b",
+          "trace_sha256": null,
+          "workspace_dirty": true
         }
       ],
-      "modeling_change": "Pinned main integration: duration 101.44430400000003 -> 116.85120400000004 ms before review fixes. Removed frozen replay: integrated default -> final dynamic duration 106.298492 ms. The candidate exactly matches the independently executed explicit-dynamic baseline, including request/token totals. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
+      "modeling_change": "PR #506: model decode Q/K normalization as bandwidth-only traffic scaled by query tokens instead of charging the generic 3 us memory-op intercept 8.8x per layer",
       "trace": false
     },
     "qwen_tp2_pd_prefill": {
@@ -1322,18 +1514,16 @@
       },
       "expected": {
         "completed_requests": 4,
-        "duration_ms": 53.33737000000001,
-        "mean_tpot_ms": 5.065056714285715,
-        "mean_ttft_ms": 17.881973,
+        "duration_ms": 43.20146,
+        "mean_tpot_ms": 3.798067857142857,
+        "mean_ttft_ms": 16.614984999999997,
         "total_input_tokens": 512,
         "total_output_tokens": 32
       },
       "generation": {
-        "baseline_commit": "6b57265e03a3844503b6a9f77f29f1f2dd8eea02",
-        "binary_sha256": "ffd6f19910670a32001382c5cba7490e3bfe540b7308df406dedb648b682812e",
-        "build_command": "PYO3_PYTHON=<venv>/bin/python cargo rustc -p aisimulate-core --release --features extension-module --offline -- -C link-arg=-undefined -C link-arg=dynamic_lookup",
+        "binary_sha256": "422910e2ce6d0779189ed204d4335268bc11548916e28c7d459fbb28ce3169b5",
         "command": [
-          "aisimulate",
+          "aisim",
           "predict",
           "--stack",
           "engine",
@@ -1345,18 +1535,54 @@
           "json"
         ],
         "config_sha256": "fcd0ec47274b06fb4ad019de87bc013d485bcbabb4994b742eb7c2a7125a7a86",
-        "data_tree": "40309de023ff69daa42589ca958a382c704cf576",
-        "features": [
-          "extension-module"
-        ],
-        "native_source_commit": "4849d6676280aafe963d795a757d087a24d8f8a7",
-        "reason": "Conserve actual replica/microbatch token populations and schedule return combine, shared merge and token all-gather on A after transfer; preserve source-layer dependencies and shared hardware precision resolution. Request/token/GPU accounting remains unchanged.",
-        "source_commit": "7392d688601c99c5048fba27c70547a586495c2c",
-        "source_tree": "b3bbc557dc6d0f54f9ef0de5ab734ea929da8617",
-        "toolchain": "rustc 1.99.0 (b940084d7 2026-09-28)",
-        "trace_sha256": null
+        "data_source": {
+          "repo": "ai-dynamo/aisim-data",
+          "revision": "f8fa028b6baab37fa6e427ab9cf8d9769f4a57e9",
+          "source": "hf"
+        },
+        "data_tree": "56ed4f5a41d0e95856c6f278e18fccd0eac0a0c5d64abd12c9df079f7cf8c807",
+        "native_source_inventory_sha256": "fef962b6a901e2bd4165bf85d6f23e6808fb3ae9c92e692eb9436abaec24a4b3",
+        "reason": "PR #506: model decode Q/K normalization as bandwidth-only traffic scaled by query tokens instead of charging the generic 3 us memory-op intercept 8.8x per layer",
+        "source_commit": "e8b333bacd293f31dcb6512644b9432708725596",
+        "source_inventory_sha256": "702cf9a59810e59738b459339d2910a600d1ad8116d2c1deb3cf6df3721bcc9a",
+        "source_kind": "workspace_snapshot",
+        "source_snapshot": "aisim-506-afd-manifest.source.tar.gz",
+        "source_snapshot_sha256": "bebd49845eb20abbabc5ec1e377a1065446b84ad05adabc750d40b019e4d2883",
+        "source_tree": "4aba1011f2f073e16e24eb3f5577df9f89421254",
+        "trace_sha256": null,
+        "workspace_dirty": false
       },
-      "modeling_change": "Conserve actual replica/microbatch token populations and schedule return combine, shared merge and token all-gather on A after transfer; preserve source-layer dependencies and shared hardware precision resolution. Request/token/GPU accounting remains unchanged.",
+      "historical_generations": [
+        {
+          "baseline_commit": "6b57265e03a3844503b6a9f77f29f1f2dd8eea02",
+          "binary_sha256": "ffd6f19910670a32001382c5cba7490e3bfe540b7308df406dedb648b682812e",
+          "build_command": "PYO3_PYTHON=<venv>/bin/python cargo rustc -p aisimulate-core --release --features extension-module --offline -- -C link-arg=-undefined -C link-arg=dynamic_lookup",
+          "command": [
+            "aisimulate",
+            "predict",
+            "--stack",
+            "engine",
+            "--config",
+            "<generated-layout.yaml>",
+            "--output-dir",
+            "<temporary>",
+            "--format",
+            "json"
+          ],
+          "config_sha256": "fcd0ec47274b06fb4ad019de87bc013d485bcbabb4994b742eb7c2a7125a7a86",
+          "data_tree": "40309de023ff69daa42589ca958a382c704cf576",
+          "features": [
+            "extension-module"
+          ],
+          "native_source_commit": "4849d6676280aafe963d795a757d087a24d8f8a7",
+          "reason": "Conserve actual replica/microbatch token populations and schedule return combine, shared merge and token all-gather on A after transfer; preserve source-layer dependencies and shared hardware precision resolution. Request/token/GPU accounting remains unchanged.",
+          "source_commit": "7392d688601c99c5048fba27c70547a586495c2c",
+          "source_tree": "b3bbc557dc6d0f54f9ef0de5ab734ea929da8617",
+          "toolchain": "rustc 1.99.0 (b940084d7 2026-09-28)",
+          "trace_sha256": null
+        }
+      ],
+      "modeling_change": "PR #506: model decode Q/K normalization as bandwidth-only traffic scaled by query tokens instead of charging the generic 3 us memory-op intercept 8.8x per layer",
       "trace": false
     },
     "qwen_tp4": {
@@ -1405,16 +1631,16 @@
       },
       "expected": {
         "completed_requests": 4,
-        "duration_ms": 66.880156,
-        "mean_tpot_ms": 7.748514142857142,
+        "duration_ms": 57.749289,
+        "mean_tpot_ms": 6.4441045714285705,
         "mean_ttft_ms": 12.640557,
         "total_input_tokens": 512,
         "total_output_tokens": 32
       },
       "generation": {
-        "binary_sha256": "c1b97eec61a78ac749fde8a27e1c101d2926a2ef5fec7e96dd01cfa43a4f8b55",
+        "binary_sha256": "422910e2ce6d0779189ed204d4335268bc11548916e28c7d459fbb28ce3169b5",
         "command": [
-          "aisimulate",
+          "aisim",
           "predict",
           "--stack",
           "engine",
@@ -1426,16 +1652,22 @@
           "json"
         ],
         "config_sha256": "d9eb300fd60caeae4daa549ed8fc79f92019eb40eb7a128cf78a072b384d9d39",
-        "data_tree": "912b4f8edaf5a8d53e36c3edd52bf6b5eb7f724c",
-        "reason": "Removed frozen replay pricing: current batch/context, MTP width and effective microbatch depth now price every decode pass. All serving values match an independently executed integrated baseline with explicit dynamic pricing; request/token counts are conserved. Memory corrections are separately qualified. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
-        "source_commit": "257b58d867a49e50384a72382ec73c989786118a",
-        "source_inventory_sha256": "ee3223b7d9c2c4f2fe8db45007f5934ca7760179dc48792e3d4bcd883fa16dea",
+        "data_source": {
+          "repo": "ai-dynamo/aisim-data",
+          "revision": "f8fa028b6baab37fa6e427ab9cf8d9769f4a57e9",
+          "source": "hf"
+        },
+        "data_tree": "56ed4f5a41d0e95856c6f278e18fccd0eac0a0c5d64abd12c9df079f7cf8c807",
+        "native_source_inventory_sha256": "fef962b6a901e2bd4165bf85d6f23e6808fb3ae9c92e692eb9436abaec24a4b3",
+        "reason": "PR #506: model decode Q/K normalization as bandwidth-only traffic scaled by query tokens instead of charging the generic 3 us memory-op intercept 8.8x per layer",
+        "source_commit": "e8b333bacd293f31dcb6512644b9432708725596",
+        "source_inventory_sha256": "702cf9a59810e59738b459339d2910a600d1ad8116d2c1deb3cf6df3721bcc9a",
         "source_kind": "workspace_snapshot",
-        "source_snapshot": "candidate-manifest.source.tar.gz",
-        "source_snapshot_sha256": "1ab326013e8cc4dc649e452a1179cb57e8f1e0a1f7a3c66b618bfd618987c3a3",
-        "source_tree": "c46e8e4e998846b083ca0ddbe053686bd0774e9b",
+        "source_snapshot": "aisim-506-afd-manifest.source.tar.gz",
+        "source_snapshot_sha256": "bebd49845eb20abbabc5ec1e377a1065446b84ad05adabc750d40b019e4d2883",
+        "source_tree": "4aba1011f2f073e16e24eb3f5577df9f89421254",
         "trace_sha256": null,
-        "workspace_dirty": true
+        "workspace_dirty": false
       },
       "historical_generations": [
         {
@@ -1465,9 +1697,35 @@
           "source_tree": "b3bbc557dc6d0f54f9ef0de5ab734ea929da8617",
           "toolchain": "rustc 1.99.0 (b940084d7 2026-09-28)",
           "trace_sha256": null
+        },
+        {
+          "binary_sha256": "c1b97eec61a78ac749fde8a27e1c101d2926a2ef5fec7e96dd01cfa43a4f8b55",
+          "command": [
+            "aisimulate",
+            "predict",
+            "--stack",
+            "engine",
+            "--config",
+            "<generated-layout.yaml>",
+            "--output-dir",
+            "<temporary>",
+            "--format",
+            "json"
+          ],
+          "config_sha256": "d9eb300fd60caeae4daa549ed8fc79f92019eb40eb7a128cf78a072b384d9d39",
+          "data_tree": "912b4f8edaf5a8d53e36c3edd52bf6b5eb7f724c",
+          "reason": "Removed frozen replay pricing: current batch/context, MTP width and effective microbatch depth now price every decode pass. All serving values match an independently executed integrated baseline with explicit dynamic pricing; request/token counts are conserved. Memory corrections are separately qualified. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
+          "source_commit": "257b58d867a49e50384a72382ec73c989786118a",
+          "source_inventory_sha256": "ee3223b7d9c2c4f2fe8db45007f5934ca7760179dc48792e3d4bcd883fa16dea",
+          "source_kind": "workspace_snapshot",
+          "source_snapshot": "candidate-manifest.source.tar.gz",
+          "source_snapshot_sha256": "1ab326013e8cc4dc649e452a1179cb57e8f1e0a1f7a3c66b618bfd618987c3a3",
+          "source_tree": "c46e8e4e998846b083ca0ddbe053686bd0774e9b",
+          "trace_sha256": null,
+          "workspace_dirty": true
         }
       ],
-      "modeling_change": "Removed frozen replay pricing: current batch/context, MTP width and effective microbatch depth now price every decode pass. All serving values match an independently executed integrated baseline with explicit dynamic pricing; request/token counts are conserved. Memory corrections are separately qualified. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
+      "modeling_change": "PR #506: model decode Q/K normalization as bandwidth-only traffic scaled by query tokens instead of charging the generic 3 us memory-op intercept 8.8x per layer",
       "trace": false
     },
     "qwen_tp8": {
@@ -1516,16 +1774,16 @@
       },
       "expected": {
         "completed_requests": 4,
-        "duration_ms": 62.487558,
-        "mean_tpot_ms": 7.215441857142857,
+        "duration_ms": 53.505413000000004,
+        "mean_tpot_ms": 5.932278285714287,
         "mean_ttft_ms": 11.979465,
         "total_input_tokens": 512,
         "total_output_tokens": 32
       },
       "generation": {
-        "binary_sha256": "c1b97eec61a78ac749fde8a27e1c101d2926a2ef5fec7e96dd01cfa43a4f8b55",
+        "binary_sha256": "422910e2ce6d0779189ed204d4335268bc11548916e28c7d459fbb28ce3169b5",
         "command": [
-          "aisimulate",
+          "aisim",
           "predict",
           "--stack",
           "engine",
@@ -1537,16 +1795,22 @@
           "json"
         ],
         "config_sha256": "79664422fc7d74ed2d1e28908b0d08f10b62fcb0618a3bbac195db079c195f75",
-        "data_tree": "912b4f8edaf5a8d53e36c3edd52bf6b5eb7f724c",
-        "reason": "Removed frozen replay pricing: current batch/context, MTP width and effective microbatch depth now price every decode pass. All serving values match an independently executed integrated baseline with explicit dynamic pricing; request/token counts are conserved. Memory corrections are separately qualified. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
-        "source_commit": "257b58d867a49e50384a72382ec73c989786118a",
-        "source_inventory_sha256": "ee3223b7d9c2c4f2fe8db45007f5934ca7760179dc48792e3d4bcd883fa16dea",
+        "data_source": {
+          "repo": "ai-dynamo/aisim-data",
+          "revision": "f8fa028b6baab37fa6e427ab9cf8d9769f4a57e9",
+          "source": "hf"
+        },
+        "data_tree": "56ed4f5a41d0e95856c6f278e18fccd0eac0a0c5d64abd12c9df079f7cf8c807",
+        "native_source_inventory_sha256": "fef962b6a901e2bd4165bf85d6f23e6808fb3ae9c92e692eb9436abaec24a4b3",
+        "reason": "PR #506: model decode Q/K normalization as bandwidth-only traffic scaled by query tokens instead of charging the generic 3 us memory-op intercept 8.8x per layer",
+        "source_commit": "e8b333bacd293f31dcb6512644b9432708725596",
+        "source_inventory_sha256": "702cf9a59810e59738b459339d2910a600d1ad8116d2c1deb3cf6df3721bcc9a",
         "source_kind": "workspace_snapshot",
-        "source_snapshot": "candidate-manifest.source.tar.gz",
-        "source_snapshot_sha256": "1ab326013e8cc4dc649e452a1179cb57e8f1e0a1f7a3c66b618bfd618987c3a3",
-        "source_tree": "c46e8e4e998846b083ca0ddbe053686bd0774e9b",
+        "source_snapshot": "aisim-506-afd-manifest.source.tar.gz",
+        "source_snapshot_sha256": "bebd49845eb20abbabc5ec1e377a1065446b84ad05adabc750d40b019e4d2883",
+        "source_tree": "4aba1011f2f073e16e24eb3f5577df9f89421254",
         "trace_sha256": null,
-        "workspace_dirty": true
+        "workspace_dirty": false
       },
       "historical_generations": [
         {
@@ -1576,9 +1840,35 @@
           "source_tree": "b3bbc557dc6d0f54f9ef0de5ab734ea929da8617",
           "toolchain": "rustc 1.99.0 (b940084d7 2026-09-28)",
           "trace_sha256": null
+        },
+        {
+          "binary_sha256": "c1b97eec61a78ac749fde8a27e1c101d2926a2ef5fec7e96dd01cfa43a4f8b55",
+          "command": [
+            "aisimulate",
+            "predict",
+            "--stack",
+            "engine",
+            "--config",
+            "<generated-layout.yaml>",
+            "--output-dir",
+            "<temporary>",
+            "--format",
+            "json"
+          ],
+          "config_sha256": "79664422fc7d74ed2d1e28908b0d08f10b62fcb0618a3bbac195db079c195f75",
+          "data_tree": "912b4f8edaf5a8d53e36c3edd52bf6b5eb7f724c",
+          "reason": "Removed frozen replay pricing: current batch/context, MTP width and effective microbatch depth now price every decode pass. All serving values match an independently executed integrated baseline with explicit dynamic pricing; request/token counts are conserved. Memory corrections are separately qualified. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
+          "source_commit": "257b58d867a49e50384a72382ec73c989786118a",
+          "source_inventory_sha256": "ee3223b7d9c2c4f2fe8db45007f5934ca7760179dc48792e3d4bcd883fa16dea",
+          "source_kind": "workspace_snapshot",
+          "source_snapshot": "candidate-manifest.source.tar.gz",
+          "source_snapshot_sha256": "1ab326013e8cc4dc649e452a1179cb57e8f1e0a1f7a3c66b618bfd618987c3a3",
+          "source_tree": "c46e8e4e998846b083ca0ddbe053686bd0774e9b",
+          "trace_sha256": null,
+          "workspace_dirty": true
         }
       ],
-      "modeling_change": "Removed frozen replay pricing: current batch/context, MTP width and effective microbatch depth now price every decode pass. All serving values match an independently executed integrated baseline with explicit dynamic pricing; request/token counts are conserved. Memory corrections are separately qualified. See benchmarks/evidence/afd-review585-round3/layout-deltas.json.",
+      "modeling_change": "PR #506: model decode Q/K normalization as bandwidth-only traffic scaled by query tokens instead of charging the generic 3 us memory-op intercept 8.8x per layer",
       "trace": false
     }
   },
