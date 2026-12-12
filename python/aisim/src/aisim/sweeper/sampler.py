@@ -591,6 +591,20 @@ class RandomBranchSampler:
         del suggestion, reason
 
 
+class _FiniteBayesianBranchSampler(RandomBranchSampler):
+    """Exhaust a first-batch finite space with at most one transient retry per point."""
+
+    def __init__(self, branch: BranchSpace, *, seed: int) -> None:
+        super().__init__(branch, seed=seed)
+        self._retried: set[tuple[Any, str]] = set()
+
+    def retry(self, suggestion: Suggestion) -> None:
+        key = (suggestion.parallel_config, canonical_json(suggestion.selection))
+        if key not in self._retried:
+            self._retried.add(key)
+            super().retry(suggestion)
+
+
 class _QualifyingBound:
     """Smallest qualifying GPU count seen by any sampler that shares this object."""
 
@@ -1099,14 +1113,15 @@ def make_branch_sampler(
     arms = _expand_conditional_arms(branch) if conditional else None
     # With every legal point in the first ask, no observation can guide a
     # later choice. The finite sampler visits each point once and signals exhaustion.
-    if (
+    finite_fallback = (
         algorithm == "bayesian"
         and first_batch_size is not None
         and _fits_in_batch((arm for _, arm in arms) if arms is not None else (branch,), first_batch_size)
-    ):
-        algorithm = "random"
+    )
 
     def construct(flat_branch: BranchSpace, flat_study_id: str, flat_seed: int) -> BranchSampler:
+        if finite_fallback:
+            return _FiniteBayesianBranchSampler(flat_branch, seed=flat_seed)
         if algorithm == "random":
             return RandomBranchSampler(flat_branch, seed=flat_seed)
         if algorithm == "bayesian":
