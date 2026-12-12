@@ -1713,7 +1713,7 @@ These additional public YAML fields are concrete controls:
 | --- | --- |
 | `engine.gemm_quant_mode`, `moe_quant_mode`, `fmha_quant_mode`, `comm_quant_mode` | Explicit precision overrides; omitted values follow model/profile normalization. AFD resolves GEMM/MoE execution independently against each pool hardware while preserving requested overrides. |
 | `engine.kvcache_quant_mode` | KV storage precision: `bfloat16`, `fp8`, `int8`, or `nvfp4`. Omission follows model/profile normalization and can select FP8 for quantized checkpoints. |
-| `engine.attention_backend` | Attention kernel selector, including AFD per-pool construction; subject to canonical model/backend validation. |
+| `engine.attention_backend` | Attention kernel selector, including AFD per-pool construction; subject to canonical model/backend validation. On vLLM, `flashinfer` prices prefill attention from the FlashInfer prefill-kernel tables and decode attention from the decode-kernel tables. |
 | `engine.moe_kernel_source` | Exact collected fused-MoE compute source, including AFD per-pool construction; unsupported with a large-EP MoE graph. |
 | `engine.moe_backend` | Runtime graph/backend selector, subject to canonical validation; nondefault overrides remain unsupported for AFD. |
 | `engine.enable_eplb`, `wideep_num_slots` | Expert load balancing and redundant expert slots; require compatible MoE execution. Omitted EPLB inherits the snapshot value. |
