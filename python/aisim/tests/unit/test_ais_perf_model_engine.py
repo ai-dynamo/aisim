@@ -2399,6 +2399,7 @@ OTHER_OWN_ENGINE_FIELDS = {
         "kv_transfer",
         "mode",
         "model",
+        "nextn_acceptance_sampling",
         "speculation",
         "strict_provenance",
         "tokenization",
