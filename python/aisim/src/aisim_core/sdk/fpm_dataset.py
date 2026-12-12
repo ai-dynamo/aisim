@@ -163,7 +163,7 @@ def _profile_files(entry: dict) -> list[dict]:
 
 
 def list_fpm_profiles(manifest_path: str | Path | None = None) -> list[dict]:
-    """List pinned profiles and admission without downloading or touching caches.
+    """List pinned profiles, their admission and recorded identity without downloading or touching caches.
 
     Omit ``manifest_path`` to discover the manifests shipped in this package.
     A manifest may be a local file, a packaged directory ID (``kimi_k3_fpm``),
@@ -188,6 +188,9 @@ def list_fpm_profiles(manifest_path: str | Path | None = None) -> list[dict]:
             }
             if entry.get("admission_reason"):
                 record["admission_reason"] = entry["admission_reason"]
+            # What the profile measured (model, system, backend version, parallelism, quantization): a key is a name.
+            if isinstance(entry.get("identity"), dict):
+                record["identity"] = entry["identity"]
             result.append(record)
     return result
 

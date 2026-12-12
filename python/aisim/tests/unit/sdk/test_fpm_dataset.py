@@ -357,6 +357,16 @@ def test_discovery_lists_admission_without_download_or_cache(dataset, packaged_d
     assert not cache.exists()
 
 
+def test_discovery_lists_what_each_profile_measured(dataset):
+    path, manifest, _, calls, cache = dataset
+    identity = {"model_path": "example/model-flash", "system": "gb300", "backend_version": "dev-1234", "tp": 2}
+    manifest["profiles"]["gb300-full"]["identity"] = identity
+    path.write_text(json.dumps(manifest))
+    (record,) = fpm_dataset.list_fpm_profiles(path)
+    assert record["identity"] == identity
+    assert not calls and not cache.exists()
+
+
 def test_packaged_manifest_materializes_by_id(dataset, packaged_dataset):
     path, _, _, calls, cache = dataset
     builtin = packaged_dataset / "profiles/example_fpm/hf_dataset.json"

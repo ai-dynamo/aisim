@@ -154,7 +154,12 @@ python -m aisim_core.sdk.fpm_dataset --list
 python -m aisim_core.sdk.fpm_dataset --list kimi_k3_fpm
 ```
 
-Listing includes each profile's admission and, when recorded, `admission_reason`.
+Listing includes each profile's admission, when recorded its `admission_reason`, and
+its recorded `identity`: the model, system, backend version, parallelism and
+quantization the profile measured. A key such as `b200-tp4-full` names the profile;
+the identity says what it covers. `--list` without an argument also lists
+additional manifests such as `dsv41_fpm/four_gpu_hf_dataset.json`; a directory ID
+names only its `hf_dataset.json`.
 Review that reason before opting in: some entries provide original artifacts that
 the native consumer cannot load. The opt-in warning also reports this reason.
 
