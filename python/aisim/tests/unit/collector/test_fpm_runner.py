@@ -6364,3 +6364,98 @@ def test_profile_free_render_keeps_operation_hardware_lookup(tmp_path, monkeypat
     assert fpm_runner._expected_nodes(rendered / "k8s_deploy.yaml") == nodes
     assert f"export FPM_NODE_COUNT={nodes}" in (rendered / "fpm_env.sh").read_text()
     assert plan.to_dict() == before
+
+
+@pytest.mark.parametrize("system", ["h20", "b200_sxm"])
+@pytest.mark.parametrize("sdk_override", [False, True])
+def test_profile_free_render_missing_hardware_uses_packaged_or_historical_defaults(
+    tmp_path, monkeypatch, system, sdk_override
+):
+    from collector.fpm_forward import cli as collector_cli
+    from collector.fpm_forward import entry
+    from collector.model_cases import build_collection_case_plan
+
+    from aisim_core.sdk import perf_database
+
+    operations = tmp_path / "operation-tables-only"
+    operations.mkdir()
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(operations)] if sdk_override else None)
+    # Profile-free model admission may consult operation metadata. Keep that
+    # planning step local; the render below must never initialize that dataset.
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: str(operations))
+    # Profile-free rendering historically ignores this environment override,
+    # including when neither the SDK nor the package contains the selected SKU.
+    (operations / "h20.yaml").write_text("{}")
+    if sdk_override:
+        (operations / "h20.yaml").unlink()
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(operations))
+    args = collector_cli._parser().parse_args(
+        [
+            "--backend",
+            "vllm",
+            "--model-path",
+            "Qwen/Qwen3-0.6B",
+            "--gpu",
+            system,
+            "--sm",
+            "90" if system == "h20" else "100",
+            "--fpm-backend-version",
+            "0.27.0",
+            "--fpm-max-gpus",
+            "1",
+        ]
+    )
+    cases = build_collection_case_plan(
+        backend=args.backend,
+        model_path=args.model_path,
+        model_architecture=args.model_architecture,
+        gpu_type=args.gpu,
+        sm_version=args.sm,
+        model_cases_path=args.model_cases,
+    )
+    plan, overrides = entry.resolve_run_inputs(args, cases)
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation dataset"))
+    rendered = tmp_path / "rendered"
+    rendered.mkdir()
+    _render_cell(plan, plan.cells[0], rendered, overrides)
+    assert fpm_runner._expected_nodes(rendered / "k8s_deploy.yaml") == 1
+    assert "export FPM_NODE_COUNT=1" in (rendered / "fpm_env.sh").read_text()
+
+
+def test_profile_free_render_reads_edited_hardware_afresh(tmp_path, monkeypatch):
+    from aisim_core.sdk import perf_database
+
+    cell = _cell(dp=8)
+    plan = _plan(cell)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)])
+    hardware = tmp_path / "b200_sxm.yaml"
+    for gpus_per_node, nodes in ((8, 1), (4, 2)):
+        hardware.write_text(f"gpu: {{mem_capacity: 193273528320}}\nnode: {{num_gpus_per_node: {gpus_per_node}}}\n")
+        # Populate the prediction cache as well; it must not freeze render inputs.
+        perf_database.load_system_spec(plan.system, [str(tmp_path)])
+        rendered = tmp_path / str(nodes)
+        rendered.mkdir()
+        _render_cell(plan, cell, rendered, {})
+        assert fpm_runner._expected_nodes(rendered / "k8s_deploy.yaml") == nodes
+        assert f"export FPM_NODE_COUNT={nodes}" in (rendered / "fpm_env.sh").read_text()
+
+
+@pytest.mark.parametrize(
+    "contents,error",
+    [
+        ("{}", "gpu.mem_capacity"),
+        ("null", "invalid hardware specification"),
+        ("gpu: {mem_capacity: 0}", "gpu.mem_capacity"),
+        ("gpu: {mem_capacity: 1000}\nnode: {num_gpus_per_node: 0}", "num_gpus_per_node"),
+    ],
+)
+def test_profile_free_render_rejects_selected_invalid_hardware(tmp_path, monkeypatch, contents, error):
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)])
+    (tmp_path / "b200_sxm.yaml").write_text(contents)
+    rendered = tmp_path / "rendered"
+    rendered.mkdir()
+    with pytest.raises(ValueError, match=error):
+        _render_cell(_plan(_cell()), _cell(), rendered, {})
+    assert not (rendered / "k8s_deploy.yaml").exists()

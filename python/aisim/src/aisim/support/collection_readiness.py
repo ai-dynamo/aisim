@@ -256,6 +256,22 @@ def _matches_request(request: SupportRequest, plan) -> bool:
     )
 
 
+def _verify_plan_compatibility(expected_plan, plan, checkpoint_path, root, deployment, *, smoke):
+    from collector.fpm_forward.runner import resume_legacy_profile_plan
+
+    if plan.sha256 == expected_plan.sha256:
+        return
+    compatible = resume_legacy_profile_plan(
+        expected_plan,
+        checkpoint_path,
+        root / "fpm-artifacts",
+        smoke=smoke,
+        generator_overrides=deployment,
+    )
+    if compatible.sha256 != plan.sha256:
+        raise ValueError("saved collection differs from the current frozen runtime/launch plan; use a new campaign")
+
+
 def assess_readiness(
     request: SupportRequest,
     root: Path,
@@ -271,7 +287,7 @@ def assess_readiness(
     """
     from collector.fpm_forward.execution_evidence import file_evidence
     from collector.fpm_forward.repeatability import load_repeatability_deployment, load_repeatability_source
-    from collector.fpm_forward.runner import CHECKPOINT_SCHEMA, resume_legacy_profile_plan
+    from collector.fpm_forward.runner import CHECKPOINT_SCHEMA
 
     from .runtime import runtime_probe_manifest, verify_collection_runtime_bindings
     from .runtime_collection import checkpoint_observation_index
@@ -281,6 +297,7 @@ def assess_readiness(
             raise ValueError("expected_plan and runtime_bindings are mutually exclusive")
         return _bound_readiness(request, runtime_bindings)
     campaigns = []
+    sources = []
     selected = {}
     selected_runtime = {}
     selected_runtime_errors = {}
@@ -312,18 +329,9 @@ def assess_readiness(
             if plan.sha256 != sha or not _matches_request(request, plan):
                 raise ValueError("saved collection differs from the reviewed onboarding request")
             deployment = load_repeatability_deployment(campaign)
-            if expected_plan is not None and plan.sha256 != expected_plan.sha256:
-                compatible = resume_legacy_profile_plan(
-                    expected_plan,
-                    checkpoint_path,
-                    root / "fpm-artifacts",
-                    smoke=smoke,
-                    generator_overrides=deployment,
-                )
-                if compatible.sha256 != plan.sha256:
-                    raise ValueError(
-                        "saved collection differs from the current frozen runtime/launch plan; use a new campaign"
-                    )
+            if expected_plan is not None:
+                _verify_plan_compatibility(expected_plan, plan, checkpoint_path, root, deployment, smoke=smoke)
+            sources.append((plan, checkpoint_path, deployment, smoke))
             report.update(
                 plan_sha256=plan.sha256,
                 source_plan=file_evidence(campaign / "collection-plan.json"),
@@ -380,11 +388,23 @@ def assess_readiness(
         except (OSError, TypeError, ValueError, KeyError) as error:
             report["errors"].append(str(error))
             blockers.append(f"{report['kind']}: {error}")
+    if expected_plan is None and len({item["plan_sha256"] for item in selected.values()}) > 1:
+        # A read-only check can use the verified current formal archive as the
+        # comparison source, without resolving models or creating a new plan.
+        expected_plan = next(
+            (plan for plan, _, _, smoke in sources if not smoke and plan.system_spec is not None), None
+        )
+        if expected_plan is None:
+            blockers.append("selected phase evidence belongs to different frozen runtime/launch plans")
+        else:
+            for plan, checkpoint_path, deployment, smoke in sources:
+                try:
+                    _verify_plan_compatibility(expected_plan, plan, checkpoint_path, root, deployment, smoke=smoke)
+                except (OSError, TypeError, ValueError, KeyError) as error:
+                    blockers.append(f"{'smoke' if smoke else 'formal'}: {error}")
     # With an expected plan, every selected archive has already matched its
     # immutable inputs and placement above. A legacy smoke hash can then qualify
     # cells that an interrupted first formal run has not attempted yet.
-    if expected_plan is None and len({item["plan_sha256"] for item in selected.values()}) > 1:
-        blockers.append("selected phase evidence belongs to different frozen runtime/launch plans")
     if expected_plan is not None and set(selected) != {cell.cell_id for cell in expected_plan.cells}:
         blockers.append("not every current planned cell has saved readiness evidence")
     if {item["cell"]["workload_kind"] for item in selected.values()} != set(request.collection_phases):

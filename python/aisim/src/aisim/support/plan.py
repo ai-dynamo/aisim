@@ -919,7 +919,7 @@ def _retained_collector_hardware_matches(root: Path, hardware: Path) -> bool | N
     plans did. Selection here does not replace the collector's full resume gate.
     """
     from collector.fpm_forward.repeatability import load_repeatability_source
-    from collector.fpm_forward.runner import CHECKPOINT_SCHEMA, FPM_MANIFEST_FILENAME
+    from collector.fpm_forward.runner import CHECKPOINT_SCHEMA, FPM_MANIFEST_FILENAME, _validated_terminal_database
     from collector.fpm_forward.runtime_probe import _node_layout, _rendered_node_layout
 
     spec = yaml.safe_load(hardware.read_text())
@@ -948,6 +948,11 @@ def _retained_collector_hardware_matches(root: Path, hardware: Path) -> bool | N
             raise ValueError("retained collector admission has no verifiable GPU capacity")
         if capacities != {spec["gpu"]["mem_capacity"]}:
             return False
+        if checkpoint.name == "fpm_forward.json" and _validated_terminal_database(plan, saved):
+            # A verified formal publication is terminal even after raw placement
+            # evidence is reclaimed. Nonterminal attempts still need manifests.
+            verified = True
+            continue
         for cell in plan.cells:
             entry = saved.get("cells", {}).get(cell.cell_id)
             if entry is None:
