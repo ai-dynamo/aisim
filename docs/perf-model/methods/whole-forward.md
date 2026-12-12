@@ -123,7 +123,9 @@ same scheme also keeps working with operation-level timing
 `best_available`).
 
 `best_available` never built the hybrid route and is unchanged: `auto` prefers
-OP timing, and explicit `speculation` admits only OP candidates. It does not
+OP timing, and explicit `speculation` generally admits only OP candidates.
+Explicit MTP requests also support `fpm_regression` on vLLM at the fitted depth
+and `fpm_learned` at the artifact's trained depth. The constructor does not
 automatically convert an unsupported speculative configuration into Option 1,
 or switch a selected estimator after a query failure. Option 1 requires
 explicitly constructing an STP model and using the query API below. See the
