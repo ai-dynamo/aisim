@@ -95,6 +95,16 @@ in the resolved evidence even when gym's replay projection cannot model them.
 Unpinned historical checkpoint revisions are explicitly identified by the
 resolver; fetching current metadata cannot prove the measured revision.
 
+A kernel control becomes a predictor input only where its effect is verified
+for the measured release. vLLM 0.20.0-0.23.x with `VLLM_MXFP4_USE_MARLIN=1`
+serves MXFP4 MoE layers with Marlin, so the resolver pins replay to
+`vllm_gptossmxfp4moe_marlin_marlinexperts`; replay fails when the performance
+database has no such lane rather than pricing the default Triton lane. vLLM
+0.24.0 removed the variable, so it is ignored there. Other releases fail as
+`unverified_kernel_mapping`, and so do recipes that also set a control vLLM
+checks first (`--moe-backend`, a true `VLLM_USE_FLASHINFER_MOE_MXFP4_*`
+variable) or an unverified layout (expert or data parallel, LoRA).
+
 ## MTP campaign inputs
 
 Public exclusions use the stable `source_unresolved` reason. Detailed resolver

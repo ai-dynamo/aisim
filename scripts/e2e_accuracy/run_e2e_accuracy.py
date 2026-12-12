@@ -616,6 +616,21 @@ def predict_resolved_point(point):
             )
         },
     }
+    # The published backend_version names the performance database. Also keep
+    # the served framework version and any MoE kernel the recipe forced, so a
+    # row priced against a different version or kernel is visible.
+    decode_role = roles["decode" if config["disagg"] else "aggregated"]
+    if decode_role.get("framework_version"):
+        row["configuration"]["measured_backend_version"] = decode_role["framework_version"]
+    kernel_sources = sorted(
+        {
+            spec["quantization"]["moe_kernel_source"]
+            for spec in roles.values()
+            if "moe_kernel_source" in spec["quantization"]
+        }
+    )
+    if kernel_sources:
+        row["configuration"]["moe_kernel_source"] = ", ".join(kernel_sources)
     if mtp := roles["decode" if config["disagg"] else "aggregated"].get("mtp"):
         row["configuration"].update(
             mtp_depth=mtp["depth"],
@@ -631,6 +646,9 @@ def predict_resolved_point(point):
         if config["spec_method"] == "mtp":
             row["aic_status"] = "unsupported"
             raise ValueError("MTP is not projected into the legacy estimate adapter")
+        if kernel_sources:
+            row["aic_status"] = "unsupported"
+            raise ValueError("the legacy estimate adapter cannot select the served MoE kernel")
         adapter = importlib.import_module(adapter_name)
         model_path = (
             materialize_model_config(deployment["checkpoint_config"])

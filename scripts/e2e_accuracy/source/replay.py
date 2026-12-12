@@ -39,6 +39,10 @@ def engine_args(deployment, role, database_version):
         "aic_moe_tp_size": topology["moe_tp"],
         "aic_moe_ep_size": topology["moe_ep"],
     }
+    if kernel_source := quantization.get("moe_kernel_source"):
+        # Price the served MoE kernel only; a table without it fails instead of
+        # substituting the table's default lane.
+        args["aic_moe_kernel_source"] = kernel_source
     if snapshot := deployment.get("checkpoint_config"):
         args["aic_model_path"] = materialize_model_config(snapshot)
         evidence = quantization.get("evidence", {})

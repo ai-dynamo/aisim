@@ -1456,6 +1456,28 @@ Copyright 2025 the LLAMA4, Meta Inc., vLLM, and HuggingFace Inc. team. All right
 The upstream license at that revision is available at:
 https://github.com/vllm-project/vllm/blob/ba41cc90e8ef7f236347b2f1599eec2cbb9e1f0d/LICENSE
 
+The `VLLM_MXFP4_USE_MARLIN` mapping in repository-root
+`scripts/e2e_accuracy/source/checkpoint_quantization.py` (`_vllm_bool`,
+`_vllm_mxfp4_kernel_source` and their constants) is a modified adaptation of
+vLLM's MXFP4 MoE backend precedence in `select_gpt_oss_mxfp4_moe_backend`
+(v0.20.0) and `select_mxfp4_moe_backend` (v0.21.0 through v0.23.0), and of the
+`maybe_convert_bool` environment parsing in `vllm/envs.py`:
+
+- [v0.20.0 `vllm/model_executor/layers/fused_moe/oracle/mxfp4.py`](https://github.com/vllm-project/vllm/blob/88d34c6409e9fb3c7b8ca0c04756f061d2099eb1/vllm/model_executor/layers/fused_moe/oracle/mxfp4.py)
+- [v0.21.0 `vllm/model_executor/layers/fused_moe/oracle/mxfp4.py`](https://github.com/vllm-project/vllm/blob/ad7125a431e176d4161099480a66f0169609a690/vllm/model_executor/layers/fused_moe/oracle/mxfp4.py)
+- [v0.22.0 `vllm/model_executor/layers/fused_moe/oracle/mxfp4.py`](https://github.com/vllm-project/vllm/blob/0b3ba88f165976e77ca5e6a7a3f5bba4562b80af/vllm/model_executor/layers/fused_moe/oracle/mxfp4.py)
+- [v0.23.0 `vllm/model_executor/layers/fused_moe/oracle/mxfp4.py`](https://github.com/vllm-project/vllm/blob/0fc695fc6d1d82e9a5ac6835ac8e4e1c83703665/vllm/model_executor/layers/fused_moe/oracle/mxfp4.py)
+- [v0.20.0 `vllm/envs.py`](https://github.com/vllm-project/vllm/blob/88d34c6409e9fb3c7b8ca0c04756f061d2099eb1/vllm/envs.py) and [v0.23.0 `vllm/envs.py`](https://github.com/vllm-project/vllm/blob/0fc695fc6d1d82e9a5ac6835ac8e4e1c83703665/vllm/envs.py)
+- [v0.24.0 `vllm/envs.py`](https://github.com/vllm-project/vllm/blob/ee0da84ab9e04ac7610e28580af62c365e898389/vllm/envs.py), which no longer defines `VLLM_MXFP4_USE_MARLIN`
+
+Copyright contributors to the vLLM project. Licensed under the Apache License,
+Version 2.0; the upstream license is available at:
+https://github.com/vllm-project/vllm/blob/0fc695fc6d1d82e9a5ac6835ac8e4e1c83703665/LICENSE
+
+AISim maps the selection order to a recorded MoE kernel source for E2E
+accuracy rows without importing or running vLLM. No vLLM source file is
+vendored, and no root NOTICE file is present at these revisions.
+
 Copyright contributors to the vLLM project.
 
 The vLLM `LICENSE` file at commit
