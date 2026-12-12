@@ -83,10 +83,8 @@ def _verify_payload() -> None:
             "aisimulate_core/__init__.py",
             "aisim_core/__init__.py",
             "aisim/generator/api.py",
-            "aisim/sdk/config_adapter/schemas/estimate-request-v1.schema.json",
             "aisim_core/_native.py",
             "aisim_core/_native.pyi",
-            "aisim_core/model_configs/meta-llama--Meta-Llama-3.1-8B_config.json",
             "aisim_core/sdk/engine.py",
             "aisim_core/sdk/memory/kv_cache.py",
             "aisim_core/systems/h100_sxm.yaml",
@@ -111,12 +109,13 @@ def _verify_payload() -> None:
             "web/",
             "webapp/",
             ".agents/",
+            # AISim distributes no model configuration: a run downloads one or reads a local directory.
+            "/model_configs/",
         ),
     )
 
     resources = importlib.resources.files("aisim_core")
     required_resources = (
-        resources / "model_configs" / "meta-llama--Meta-Llama-3.1-8B_config.json",
         resources / "systems" / "h100_sxm.yaml",
         # Operation tables come from the pinned dataset; the wheel ships only the pin.
         resources / "data" / "op_latency_pin.json",
@@ -178,12 +177,12 @@ def _exercise_engine() -> None:
     from aisim_core.sdk.engine import EngineHandle
 
     engine = EngineHandle.compile(
-        "MiniMaxAI/MiniMax-M2.5",
+        "Qwen/Qwen3-30B-A3B",
         "b200_sxm",
         "vllm",
-        tp_size=8,
+        tp_size=4,
         moe_tp_size=1,
-        moe_ep_size=8,
+        moe_ep_size=4,
     )
     prefill_ms = engine.predict_prefill_latency(1, 1024, 0)
     decode_ms = engine.predict_decode_latency(1, 1024, 2)
@@ -287,6 +286,7 @@ def _verify_fpm_workflow() -> str:
             "collector/fpm_forward/cli.py",
             "collector/fpm_forward/runtime/fpm_exec.sh",
             "collector/fpm_forward/runtime/preflight.py",
+            "collector/fpm_forward/trtllm_model_manifest.json",
         ),
     )
 
@@ -322,6 +322,12 @@ def _verify_fpm_workflow() -> str:
             raise RuntimeError(f"installed FPM runtime asset is missing: {asset}")
         if asset != exact_distribution_path(relative_path):
             raise RuntimeError(f"installed FPM runtime asset did not resolve from its exact RECORD path: {asset}")
+    # The TRT-LLM runner reads its checkpoint manifest before every collection.
+    trtllm_runner = importlib.import_module("collector.fpm_forward.trtllm_runner")
+    trtllm_manifest = Path(trtllm_runner.MODEL_MANIFEST).resolve()
+    if trtllm_manifest != exact_distribution_path("collector/fpm_forward/trtllm_model_manifest.json"):
+        raise RuntimeError(f"installed TRT-LLM checkpoint manifest did not resolve from RECORD: {trtllm_manifest}")
+    json.loads(trtllm_manifest.read_bytes())
 
     env = {
         key: value for key, value in os.environ.items() if key not in {"FPM_COLLECTOR_SOURCE_REVISION", "PYTHONPATH"}

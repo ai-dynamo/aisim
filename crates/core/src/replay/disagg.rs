@@ -22,7 +22,7 @@ pub(super) use super::components::ReplayMode;
 use super::components::TrafficStats;
 use super::components::{
     AdmissionEvent, AdmissionQueue, DetokenizationStage, EngineComponent, EngineEffects,
-    EnginePassMode, PassReceipt, ReplayAdmissionMetadata, ReplayEngineObservation,
+    EnginePassMode, PassPosition, PassReceipt, ReplayAdmissionMetadata, ReplayEngineObservation,
     TokenizationLatency, TokenizationStage, TrafficAccumulators,
 };
 #[cfg(test)]
@@ -40,11 +40,11 @@ use super::evidence::{
 };
 use super::progress::ReplayProgress;
 use super::runtime_utils::{
-    ReplayStepOutcome, dispatch_failure, next_non_telemetry_event_ms,
+    ReplayStepOutcome, WallClock, dispatch_failure, next_non_telemetry_event_ms,
     next_timestamp as choose_next_timestamp, pop_ready_scaling_tick, pop_ready_telemetry_tick,
     pop_ready_transfer_complete, pop_ready_worker_completions, pop_ready_worker_ready,
     push_scaling_tick, push_telemetry_tick, push_transfer_complete, push_worker_completions,
-    push_worker_ready, settle_internal_work,
+    push_worker_ready, settle_internal_work, warn_of_wall_clock_lag,
 };
 use super::scaling::{LatestFpmBuffer, ReplayScalingPolicy, ReplayScalingSnapshot};
 #[cfg(test)]
@@ -53,7 +53,7 @@ use super::state::{DisaggPhase, DisaggRequestState};
 use super::telemetry::{
     ReplaySchedulerIntervalMetrics, ReplayTelemetryCaptureSink, ReplayTelemetryHostCache,
     ReplayTelemetryObserver, ReplayTelemetryRuntime, ReplayTelemetrySampleKind,
-    ReplayTelemetrySnapshot, ReplayTrafficMetricsSnapshot,
+    ReplayTelemetrySnapshot, ReplayTrafficMetricsSnapshot, RunningSessions,
 };
 use crate::replay::handoff::{
     HandoffAction, HandoffActionOutcome, HandoffCompletion, HandoffFact, HandoffId, HandoffOrder,
@@ -285,7 +285,7 @@ impl DisaggActionQueues {
 }
 
 struct DisaggFlowState {
-    requests: HashMap<Uuid, DisaggRequestState>,
+    requests: FxHashMap<Uuid, DisaggRequestState>,
     requests_by_handoff: HashMap<HandoffId, Uuid>,
     next_handoff_ordinal: u128,
     handoff_order: HandoffOrder,
@@ -444,7 +444,7 @@ impl DisaggFlowState {
         capture_conformance: bool,
     ) -> Self {
         Self {
-            requests: HashMap::new(),
+            requests: FxHashMap::default(),
             requests_by_handoff: HashMap::new(),
             next_handoff_ordinal: 1,
             handoff_order,
@@ -1125,6 +1125,8 @@ where
     /// gracefully once the next scheduled timestamp exceeds this cap, leaving
     /// any in-flight requests as incomplete in the report.
     max_sim_time_ms: Option<f64>,
+    /// Paces the run when set; unset in virtual time.
+    wall_clock: Option<WallClock>,
     /// Optional per-worker tokenization between prefill placement and the prefill engine.
     tokenization: Option<TokenizationStage<TokenizingPrefill>>,
     /// Optional detokenization after the decode engine.
@@ -1286,6 +1288,7 @@ where
             decode_fpm_buffer: LatestFpmBuffer::default(),
             traffic: TrafficAccumulators::new(),
             max_sim_time_ms: None,
+            wall_clock: None,
             tokenization: None,
             detokenization: None,
             awaiting_receipt: HashMap::new(),
@@ -1352,6 +1355,12 @@ where
         self
     }
 
+    /// Pace the run by the wall clock.
+    pub(crate) fn with_wall_clock(mut self, paced: bool) -> Self {
+        self.wall_clock = paced.then(WallClock::default);
+        self
+    }
+
     /// Tokenize each request on its prefill worker before the prefill engine sees it.
     pub(crate) fn with_tokenization(mut self, latency: Option<TokenizationLatency>) -> Self {
         self.tokenization = latency.map(TokenizationStage::new);
@@ -1391,6 +1400,8 @@ where
     ) -> Self {
         sink.set_preparing(self.admission.is_agentic_preparing());
         let mut runtime = self.with_telemetry_runtime(interval_ms, Box::new(sink.clone()));
+        runtime.prefill_engine.enable_running_session_capture();
+        runtime.decode_engine.enable_running_session_capture();
         runtime.telemetry_capture = Some(sink);
         runtime.collector.set_capture_per_request(true);
         runtime
@@ -2588,8 +2599,9 @@ where
             .telemetry
             .as_ref()
             .and_then(|_| self.decode_engine.rank_identity(rank_id));
+        let mut position = PassPosition::default();
         for signal in output_signals {
-            let received_ms = receipt.received_ms(signal.uuid);
+            let received_ms = receipt.received_ms(position.of(signal.uuid));
             self.process_decode_signal(rank, signal, received_ms)?;
         }
         self.process_lifecycle_events(lifecycle_events)?;
@@ -2618,9 +2630,11 @@ where
         // A request's consecutive signals in one pass are one output.
         let outputs = signals
             .chunk_by(|left, right| left.uuid == right.uuid)
-            .filter(|output| !output.iter().any(|signal| signal.rejected))
-            .map(|output| output[0].uuid);
-        detokenization.receive_pass(worker_id, self.now_ms, outputs)
+            .map(|output| (output[0].uuid, !output.iter().any(|signal| signal.rejected)));
+        let requests = &self.flow.requests;
+        detokenization.receive_pass(worker_id, self.now_ms, outputs, |uuid| {
+            detokenizer_of(requests, uuid)
+        })
     }
 
     /// Record every response the client has received by now and hand its
@@ -2834,6 +2848,7 @@ where
             play_id,
             dispatched_at_ms,
             session_id,
+            synthetic_session_id,
             turn_index,
         } = ready;
         let session_metadata = session_id.clone().zip(turn_index);
@@ -2850,6 +2865,17 @@ where
             placement_session_id,
             registered,
         )?;
+        if let Some(server) = self
+            .detokenization
+            .as_mut()
+            .and_then(|detokenization| detokenization.assign_server(authored_request_id.as_deref()))
+            && let Some(state) = self.flow.requests.get_mut(&uuid)
+        {
+            state.detokenizer = server;
+        }
+        if synthetic_session_id {
+            self.collector.mark_synthetic_session(uuid);
+        }
         if let Some((session_id, turn_index)) = session_metadata {
             self.collector
                 .on_session_metadata(uuid, session_id, turn_index);
@@ -3419,7 +3445,16 @@ where
                     metrics,
                 }),
         );
+        let running_sessions = self.telemetry_capture.as_ref().map(|_| {
+            let mut counts = RunningSessions::default();
+            self.prefill_engine
+                .collect_running_sessions("prefill", &self.collector, &mut counts);
+            self.decode_engine
+                .collect_running_sessions("decode", &self.collector, &mut counts);
+            counts.finish()
+        });
         let snapshot = ReplayTelemetrySnapshot {
+            running_sessions,
             // A baseline is gauge-only: pending latency pairs wait for the next sample.
             completion_feedback: self
                 .collector
@@ -3773,6 +3808,9 @@ where
     /// + draining workers, so this captures the startup ramp and the
     /// scale-down drain tail.
     fn advance_now_ms(&mut self, new_now_ms: f64) {
+        if let Some(clock) = &mut self.wall_clock {
+            clock.wait_until(new_now_ms);
+        }
         let dt_ms = (new_now_ms - self.now_ms).max(0.0);
         if dt_ms > 0.0 {
             let prefill_worker_seconds = self.prefill_engine.worker_count() as f64 * dt_ms / 1000.0;
@@ -4167,6 +4205,9 @@ where
         if self.drive_started {
             return Ok(false);
         }
+        if let Some(clock) = &mut self.wall_clock {
+            clock.start();
+        }
         if self.max_sim_time_ms.is_some() && self.admission.agentic_profile_report().is_some() {
             bail!("agentic_profile cannot be combined with max_sim_time_ms");
         }
@@ -4297,6 +4338,9 @@ where
             self.collector.begin_batch_reporting();
         }
         self.run_to_completion()?;
+        if let Some(clock) = &self.wall_clock {
+            warn_of_wall_clock_lag(clock);
+        }
 
         self.progress.finish();
         self.finish_test_stats();
@@ -4380,6 +4424,11 @@ where
         conformance.validate()?;
         Ok(conformance)
     }
+}
+
+/// The detokenizer server an active request was assigned when it arrived.
+fn detokenizer_of(requests: &FxHashMap<Uuid, DisaggRequestState>, uuid: Uuid) -> u32 {
+    requests.get(&uuid).map_or(0, |state| state.detokenizer)
 }
 
 fn command_cleanup_outcome(result: CommandResult) -> Result<HandoffActionOutcome> {

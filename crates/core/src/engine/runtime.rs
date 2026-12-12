@@ -13,7 +13,7 @@ use crate::engine::external_kv_connector::KvConnector;
 use crate::engine::generalized::{EngineIdentity, GeneralizedMockerEngine, RankIdentity};
 use crate::engine::host_offload::{G2Binding, SharedG2Pool};
 use crate::engine::scheduler::{Scheduler, SchedulerBuilder, SchedulerRank, engine_seed_offset};
-use crate::engine::{EngineConfig, TimingModel};
+use crate::engine::{Backend, EngineConfig, TimingModel};
 
 /// A single-rank or attention-DP engine.
 pub type Engine = GeneralizedMockerEngine<SchedulerRank>;
@@ -177,6 +177,12 @@ impl EngineFactory {
         self.config.launch.is_some()
     }
 
+    pub(crate) fn uses_sglang_host_loop(&self) -> bool {
+        self.scheduler.is_none()
+            && self.config.backend == Backend::Sglang
+            && self.config.sglang.host_loop
+    }
+
     /// Build one scheduler/KV/timing rank with an explicit identity.
     pub fn build_rank(&self, identity: RankIdentity) -> Result<SchedulerRank> {
         anyhow::ensure!(
@@ -309,20 +315,46 @@ mod tests {
     #[test]
     fn afd_runtime_limit_does_not_replace_the_serialized_declaration() {
         let timing = EngineConfig::default().built_in_timing_model().unwrap();
-        // Some(144) and None resolve to the same scheduler cap but retain
-        // different memory reservations, even after saving and reloading.
-        for window in [None, Some(144), Some(2048)] {
+        // Only an absent window derives scheduler headroom. Explicit limits
+        // and the serialized memory declaration survive saving and reloading.
+        for window in [None, Some(144), Some(146), Some(2048)] {
             let declaration = afd_declaration(window);
             let saved = serde_json::to_value(&declaration).unwrap();
             let factory =
                 EngineFactory::with_timing_model(declaration.clone(), Arc::clone(&timing)).unwrap();
-            assert_eq!(factory.config.max_model_len, Some(window.unwrap_or(144)));
+            assert_eq!(factory.config.max_model_len, Some(window.unwrap_or(146)));
             assert_eq!(serde_json::to_value(&declaration).unwrap(), saved);
             let restored: EngineConfig = serde_json::from_value(saved.clone()).unwrap();
             assert_eq!(restored.max_model_len, window);
             let factory = EngineFactory::with_timing_model(restored, Arc::clone(&timing)).unwrap();
-            assert_eq!(factory.config.max_model_len, Some(window.unwrap_or(144)));
+            assert_eq!(factory.config.max_model_len, Some(window.unwrap_or(146)));
             assert_eq!(serde_json::to_value(&declaration).unwrap(), saved);
+        }
+    }
+
+    #[test]
+    fn afd_derived_scheduler_window_preserves_workload_and_reserved_positions() {
+        let timing = EngineConfig::default().built_in_timing_model().unwrap();
+        for (osl, worker_type, expected) in [
+            (4, crate::engine::WorkerType::Aggregated, 23),
+            (4, crate::engine::WorkerType::Prefill, 23),
+            (7, crate::engine::WorkerType::Prefill, 23),
+            (8, crate::engine::WorkerType::Prefill, 24),
+            (4, crate::engine::WorkerType::Decode, 22),
+            (128, crate::engine::WorkerType::Aggregated, 146),
+            (128, crate::engine::WorkerType::Prefill, 144),
+            (128, crate::engine::WorkerType::Decode, 146),
+        ] {
+            let mut declaration = afd_declaration(None);
+            declaration.worker_type = worker_type;
+            if let TimingModelConfig::External { config, .. } = &mut declaration.timing_model {
+                config["osl"] = serde_json::json!(osl);
+                // Legacy descriptors still encode isl+osl, without headroom.
+                assert_eq!(EngineConfig::afd_workload_window(config).unwrap(), 16 + osl);
+            }
+            let factory =
+                EngineFactory::with_timing_model(declaration, Arc::clone(&timing)).unwrap();
+            assert_eq!(factory.config.max_model_len, Some(expected));
         }
     }
 
@@ -339,7 +371,7 @@ mod tests {
                 "afd"
             );
             let factory = EngineFactory::with_timing_model(restored, Arc::clone(&timing)).unwrap();
-            assert_eq!(factory.config.max_model_len, Some(window.unwrap_or(144)));
+            assert_eq!(factory.config.max_model_len, Some(window.unwrap_or(146)));
         }
         // Process-local callers may still construct the legacy name directly.
         let mut config = afd_declaration(None);
@@ -351,7 +383,7 @@ mod tests {
                 .unwrap()
                 .config
                 .max_model_len,
-            Some(144)
+            Some(146)
         );
     }
 
@@ -428,5 +460,159 @@ mod tests {
     fn ordinary_runtime_keeps_an_undeclared_limit_unbounded() {
         let factory = EngineFactory::new(EngineConfig::default()).unwrap();
         assert_eq!(factory.config.max_model_len, None);
+    }
+
+    #[test]
+    fn trtllm_forced_draws_follow_group_forwards_and_generation_slots() {
+        use crate::engine::generalized::SchedulerCommand;
+        use crate::engine::{Command, Request};
+
+        let config: EngineConfig = serde_json::from_value(serde_json::json!({
+            "backend": "trtllm",
+            "num_gpu_blocks": 64,
+            "block_size": 16,
+            "max_num_seqs": 8,
+            "max_num_batched_tokens": 512,
+            "enable_prefix_caching": false,
+            "async_scheduling": false,
+            "aic_nextn": 3,
+            "aic_nextn_accept_rates": "1,0.6,0",
+            "nextn_acceptance_sampling": "trtllm_forced",
+        }))
+        .unwrap();
+        // Output counts by request ID, from the one-based counter and slot
+        // formula. IDs enter out of order, a context row joins the second
+        // pass, and rank 1 goes from idle to active on the third pass.
+        let passes: [(&[(u32, u128)], [usize; 5]); 6] = [
+            (&[(0, 1), (0, 0)], [1, 1, 0, 0, 0]),
+            (&[(0, 2)], [2, 2, 1, 0, 0]),
+            (&[(1, 4), (1, 3)], [3, 2, 3, 1, 1]),
+            (&[], [3, 3, 3, 3, 3]),
+            (&[], [0, 1, 2, 3, 3]),
+            (&[], [0, 0, 0, 2, 2]),
+        ];
+        let factory = EngineFactory::new(config).unwrap();
+        for dp_size in [1, 2] {
+            let mut engine = factory
+                .build(EngineIdentity::new(0), NonZeroU32::new(dp_size).unwrap())
+                .unwrap();
+            let mut now_ms = 0.0;
+            for (arrivals, mut expected) in passes {
+                if dp_size == 1 {
+                    expected[3..].fill(0);
+                }
+                if expected == [0; 5] {
+                    break;
+                }
+                for &(rank, id) in arrivals.iter().filter(|(rank, _)| *rank < dp_size) {
+                    let request = Request {
+                        cache_salt: None,
+                        request_id: uuid::Uuid::from_u128(id),
+                        tokens: vec![id as u32; 32],
+                        max_output_tokens: 9,
+                        output_token_ids: None,
+                        session_id: None,
+                        images: Vec::new(),
+                        kv_hint: None,
+                    };
+                    engine
+                        .apply_command_effects(
+                            SchedulerCommand::new(rank, Command::Submit(request)),
+                            now_ms,
+                        )
+                        .unwrap();
+                }
+                let started = engine.execute_pass(now_ms).unwrap().unwrap();
+                now_ms = started.end_ms;
+                let completed = engine.complete_pass(started.pass_id, now_ms).unwrap();
+                let mut counts = [0; 5];
+                for output in completed
+                    .effects
+                    .by_rank
+                    .into_iter()
+                    .flat_map(|rank| rank.effects.outputs)
+                {
+                    counts[output.request_id.as_u128() as usize] +=
+                        usize::from(output.token_id.is_some());
+                }
+                assert_eq!(counts, expected, "DP{dp_size} at {now_ms} ms");
+            }
+            assert!(engine.execute_pass(now_ms).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn trtllm_forced_empty_overlap_retry_does_not_advance_group_forwards() {
+        use crate::engine::generalized::{SameTimestampRetry, SchedulerCommand};
+        use crate::engine::{Command, Request};
+
+        let config: EngineConfig = serde_json::from_value(serde_json::json!({
+            "backend": "trtllm",
+            "num_gpu_blocks": 4,
+            "block_size": 16,
+            "max_num_seqs": 8,
+            "max_num_batched_tokens": 512,
+            "enable_prefix_caching": false,
+            "aic_nextn": 3,
+            "aic_nextn_accept_rates": "1,0.6,0",
+            "nextn_acceptance_sampling": "trtllm_forced",
+        }))
+        .unwrap();
+        let factory = EngineFactory::new(config).unwrap();
+        let mut engine = factory
+            .build(EngineIdentity::new(0), NonZeroU32::MIN)
+            .unwrap();
+        let request = |id, max_output_tokens| Request {
+            cache_salt: None,
+            request_id: uuid::Uuid::from_u128(id),
+            tokens: vec![id as u32; 32],
+            max_output_tokens,
+            output_token_ids: None,
+            session_id: None,
+            images: Vec::new(),
+            kv_hint: None,
+        };
+        let mut now_ms = 0.0;
+        engine
+            .apply_command_effects(
+                SchedulerCommand::new(0, Command::Submit(request(0, 1))),
+                now_ms,
+            )
+            .unwrap();
+        let first = engine.execute_pass(now_ms).unwrap().unwrap();
+        engine
+            .apply_command_effects(
+                SchedulerCommand::new(0, Command::Submit(request(1, 9))),
+                now_ms,
+            )
+            .unwrap();
+        now_ms = first.end_ms;
+        engine.complete_pass(first.pass_id, now_ms).unwrap();
+
+        let step = |engine: &mut Engine, now_ms: &mut f64| {
+            let started = engine.execute_pass(*now_ms).unwrap().unwrap();
+            *now_ms = started.end_ms;
+            let done = engine.complete_pass(started.pass_id, *now_ms).unwrap();
+            let tokens = done.effects.by_rank[0]
+                .effects
+                .outputs
+                .iter()
+                .filter(|output| output.token_id.is_some())
+                .count();
+            (started, tokens)
+        };
+
+        // With default TRT-LLM overlap scheduling, request 0's blocks remain
+        // held until this empty retry pass processes the previous batch.
+        let retry_start = now_ms;
+        let (retry, retry_tokens) = step(&mut engine, &mut now_ms);
+        assert_eq!(retry.same_timestamp_retry, SameTimestampRetry::Retry);
+        assert_eq!(retry.end_ms, retry_start);
+        assert_eq!(retry_tokens, 0);
+
+        // Forward 2 prefills request 1; forward 3 draws slot 0 at counter 3 (2
+        // tokens), whereas advancing on the empty retry would draw counter 4 (3).
+        assert_eq!(step(&mut engine, &mut now_ms).1, 1);
+        assert_eq!(step(&mut engine, &mut now_ms).1, 2);
     }
 }

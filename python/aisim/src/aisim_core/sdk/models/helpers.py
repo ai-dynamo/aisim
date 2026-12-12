@@ -91,7 +91,16 @@ _PROJECTION_GROUP_MARKERS = {
     "q": ("q_a_proj", "q_b_proj", "q_proj"),
     "kv": ("kv_a_proj", "kv_b_proj", "kv_proj", "k_proj", "v_proj"),
     "o": ("o_proj",),
-    "indexer": ("indexer.wq_b", "indexer.wk", "indexer.weights_proj"),
+    "indexer": (
+        "indexer.wq_b",
+        "indexer.wk",
+        "indexer.weights_proj",
+        # ``index_qk_proj`` is the fused indexer Q+K projection Qwen Sparse
+        # Attention (Qwen3.8-Flash-Next) uses in place of DeepSeek's separate
+        # wq_b/wk pair. Without it the QSA indexer reads as quantized even
+        # though the checkpoint lists it in ``modules_to_not_convert``.
+        "indexer.index_qk_proj",
+    ),
 }
 _PROJECTION_MODULE_PATHS = {
     **_PROJECTION_GROUP_MARKERS,
@@ -393,7 +402,7 @@ def validate_modelopt_targets_only_gemm_mode(raw_config: dict, gemm_quant_mode: 
         return
     quant_dynamic = raw_config.get("quant_dynamic")
     # Non-Blackwell hardware runs the same NVFP4 checkpoint on the
-    # weight-only lane (resolve_nvfp4_for_system / Task quant resolution).
+    # weight-only lane (resolve_nvfp4_for_system).
     expected = common.GEMMQuantMode.nvfp4 if gemm_quant_mode == common.GEMMQuantMode.nvfp4_wo else gemm_quant_mode
     mismatched: dict[str, list[str]] = {}
     for key, _, path in _modelopt_decoder_targets(raw_config, targets):
@@ -427,8 +436,8 @@ def attention_op_keys(
     """(context_op, generation_op) support-matrix keys for a model family /
     backend / large-EP combination.
 
-    Single source of truth shared by ``task_v2.Task`` (resolve-time FMHA
-    fallback + validate) and the estimate-path FMHA guard
+    Single source of truth shared by the support-matrix task (resolve-time
+    FMHA fallback) and the estimate-path FMHA guard
     (:func:`resolve_context_fmha_by_data`). Every context op keys on fmha at
     the top level; every generation op keys on kv dtype.
     """
@@ -1020,6 +1029,24 @@ def _infer_quant_modes_from_raw_config(raw_config: dict, architecture: str | Non
         if kv_cache_algo is None:
             overrides["kvcache_quant_mode"] = common.KVCacheQuantMode.fp8
 
+    # Qwen3.8-Flash-Next quantizes routed experts only: the config carries no
+    # kv_cache_scheme and lists every attention projection (``self_attn.q/k/v/o``,
+    # the indexer and its QSA merge) in modules_to_not_convert, so both
+    # runtimes run the QSA module at the checkpoint dtype over a BF16 KV pool.
+    # The weight-precision rule above would otherwise infer an FP8 pool, which
+    # describes a serving state this checkpoint never enters and demands an MSA
+    # row keyed on a quantization the kernel cannot produce. This guard fires
+    # when the checkpoint names no pool or names an unquantized one, so an
+    # explicit ``bf16``/``none`` declaration is preserved and an explicit ``fp8``
+    # still resolves to an FP8 pool.
+    if (
+        architecture == "Qwen4ExpForConditionalGeneration"
+        and kv_cache_algo in (None, "bfloat16", "none")
+        and any("self_attn" in str(pattern).lower() for pattern in quant_exclude_patterns(raw_config))
+    ):
+        overrides["kvcache_quant_mode"] = common.KVCacheQuantMode.bfloat16
+        overrides["fmha_quant_mode"] = common.FMHAQuantMode.bfloat16
+
     # The released K3.1 runtime uses FP8 even without checkpoint KV metadata.
     # An explicit caller mode still wins over these inferred defaults; BF16
     # remains available for analytic modeling. FP8 needs a layout selector.
@@ -1100,10 +1127,10 @@ def _apply_model_quant_defaults(
     if applied:
         logger.debug("Using inferred quantization defaults: %s", ", ".join(applied))
 
-    # Legacy FMHA guards for direct get_model() callers that bypass Task /
+    # Legacy FMHA guards for direct get_model() callers that bypass the
     # estimate-path resolution.  They apply ONLY when fmha arrived unset (i.e.
     # this function inferred it from the checkpoint just above): a value that
-    # arrived already resolved is owned by Task._resolve_quant_modes or
+    # arrived already resolved is owned by the caller's own resolution or
     # resolve_context_fmha_by_data, whose data-driven decision must not be
     # overridden here.
     if fmha_was_unset:
@@ -1316,7 +1343,7 @@ def resolve_sglang_mla_compute(
 
     This is a runtime mapping, independent of performance-table availability.
     Explicit precision and whole-model FPM identities remain caller-owned.
-    Task supplies provenance when its config already contains inferred modes.
+    A caller whose config already contains inferred modes passes the provenance.
     """
     if fmha_quant_mode_explicit is None:
         fmha_quant_mode_explicit = model_config.fmha_quant_mode is not None
@@ -1382,7 +1409,7 @@ def resolve_trtllm_mla_compute(
     so an explicit bfloat16 is resolved to the precision it runs. An unset FMHA
     is left to the checkpoint inference, which already picks FP8 for an FP8 KV
     cache. Whole-model FPM identities remain caller-owned, and so is a bfloat16
-    a data-driven fallback chose (the Task's, or ``resolve_context_fmha_by_data``
+    a data-driven fallback chose (the caller's, or ``resolve_context_fmha_by_data``
     on the estimate path) because the reachable context table has no fp8 slice:
     resolving it to fp8 again would look up rows that do not exist
     (``_fmha_quant_mode_from_data``).
@@ -1417,11 +1444,10 @@ def resolve_context_fmha_by_data(
     *,
     is_context_role: bool,
 ) -> None:
-    """Data-driven context-FMHA guard for the estimate path (no Task involved).
+    """Data-driven context-FMHA guard for callers that build a model config directly.
 
     Must be called BEFORE ``get_model`` so the resolution lands before the
-    model (and its attention ops) are built. Mirrors the resolve-time fallback
-    in ``task_v2.Task._resolve_quant_modes``, driven by the perf DB's
+    model (and its attention ops) are built. It is driven by the perf DB's
     fmha-keyed context table instead of a hand-written architecture list:
 
     * Whole-model FPM: preserve explicit FMHA or promote checkpoint inference;
@@ -1541,6 +1567,9 @@ def check_is_moe(model_path: str, model_info: dict | None = None) -> bool:
     if family == "QWEN35":
         extra_params = model_info.get("extra_params")
         return isinstance(extra_params, common.Qwen35Config) and extra_params.num_experts > 0
+    if family == "QWEN4EXP":
+        extra_params = model_info.get("extra_params")
+        return isinstance(extra_params, common.Qwen4ExpConfig) and extra_params.num_experts > 0
     if family == "NEMOTRONH":
         extra_params = model_info.get("extra_params")
         if extra_params is None or not hasattr(extra_params, "hybrid_override_pattern"):

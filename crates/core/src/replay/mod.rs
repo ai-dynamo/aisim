@@ -187,11 +187,11 @@ pub use spec::{
 };
 pub use telemetry::{
     ReplayPromptSourceCounters, ReplayRankOutputTokens, ReplayRankSchedulerInterval,
-    ReplaySchedulerIntervalMetrics, ReplaySchedulerMetricsSnapshot, ReplayTelemetryCapture,
-    ReplayTelemetryHostCache, ReplayTelemetryLifecycle, ReplayTelemetryObserver,
-    ReplayTelemetryPhaseBoundary, ReplayTelemetryRequest, ReplayTelemetrySample,
-    ReplayTelemetrySampleKind, ReplayTelemetrySnapshot, ReplayTelemetryUnits,
-    ReplayTrafficMetricsSnapshot,
+    ReplayRunningSessions, ReplaySchedulerIntervalMetrics, ReplaySchedulerMetricsSnapshot,
+    ReplayTelemetryCapture, ReplayTelemetryHostCache, ReplayTelemetryLifecycle,
+    ReplayTelemetryObserver, ReplayTelemetryPhaseBoundary, ReplayTelemetryRequest,
+    ReplayTelemetrySample, ReplayTelemetrySampleKind, ReplayTelemetrySnapshot,
+    ReplayTelemetryUnits, ReplayTrafficMetricsSnapshot, ReplayWorkerRunningSessions,
 };
 
 // Typed power diagnostics are exported by the native Replay/PyO3 engine path.

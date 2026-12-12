@@ -160,6 +160,13 @@ Both costs zero, the default, keep every output at its pass end. Scaling and
 agentic profiles are rejected. See
 [response detokenization](../engine/README.md#detokenization).
 
+`with_wall_clock()` paces the run by the wall clock: the replay reaches
+simulated time `t` no earlier than `t` after it starts, so a run takes as long
+as its workload. Off by default. A run without real I/O reports the times of
+its offline run, on aggregated and disaggregated topologies. It is required
+for [`engine.kv_connector`](../engine/README.md#kv-connector), whose loads and
+saves take real time; without it the engine factory rejects a connector.
+
 `with_capture_options(ReplayCaptureOptions)` controls capture and canonical
 determinism. Canonical comparison uses the exported schema version, seed and
 exclusion definitions rather than arbitrary JSON key order. The default
@@ -219,6 +226,9 @@ preserving the caller's original `record_per_request` choice for
 `ReplayReport.per_request`. Capture uses absolute virtual milliseconds and does
 not move profiling/scaling boundaries. The capture and observer APIs are mutually
 exclusive. See the [telemetry contract](../../getting-started/understand-results.md#replay-telemetry).
+Downstream `ReplayTelemetrySnapshot` struct literals must include
+`running_sessions: None` when session counts are absent, or preserve the field
+when rebuilding a capture sample.
 Downstream `ReplayReport` struct literals must include `telemetry: None` when
 capture is absent, or preserve the field when rebuilding a captured report.
 

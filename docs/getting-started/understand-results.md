@@ -171,6 +171,7 @@ The exports provide the following inputs for warmup and profiling views:
 | --- | --- |
 | Request/conversation/lane timeline | Absolute request timestamps, lineage, lane, and lifecycle events; retain canceled/failed requests |
 | ISL/OSL, TTFT, E2E, interactivity | Request lengths and timing; `itl_ms` is per-request average token gap and is null with fewer than two delivered tokens |
+| Running sessions | `running_sessions` counts distinct sessions with a scheduler-running request on each worker and across the fleet. Agentic counts distinguish repeated plays. A committed request remains counted until its pass completes while the worker still owns it. A count is null if a running request has no session identity or a scheduler does not expose its running request IDs. |
 | Queue depth | `prefill_scheduler_metrics` / `decode_scheduler_metrics`: `running_requests`, `waiting_requests`, worker/rank; plus `router_pending_*_requests` |
 | KV use | Scheduler `active_blocks`, `inactive_blocks`, `total_blocks`, `active_cache_usage`, `physical_cache_usage`; grouped caches use (`kv_cache_used_bytes` + `kv_cache_cached_bytes`) / `kv_cache_capacity_bytes`, and an absent `kv_cache_cached_bytes` counts as 0 |
 | Prefill/decode throughput | `traffic.committed_prefill_tokens` / `traffic.delivered_output_tokens`, divided by `traffic.duration_s` |
@@ -263,6 +264,9 @@ has Dashboard and Request timeline tabs. It contains:
   successful-completion-accounted output view, plus speculative acceptance.
 - Conversation-level input footprint, completion status, lifecycle records,
   and a searchable conversation/worker timeline with request details.
+
+The HTML dashboard omits `running_sessions`. These counts are available in
+`telemetry-samples.jsonl`.
 
 The timeline uses thin interval lines and horizontal scrolling without zoom.
 Profiling spans the native admission window; intervals crossing its end are

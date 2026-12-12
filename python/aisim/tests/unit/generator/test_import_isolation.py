@@ -44,7 +44,6 @@ def _modules_loaded_by(*names: str) -> dict[str, list[str]]:
     "module",
     [
         "aisim.generator.enumerate",
-        "aisim.generator.module_bridge",
         "aisim.generator.api",
         "aisim.generator.naive",
     ],

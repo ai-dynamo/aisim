@@ -174,6 +174,17 @@ impl SchedulerRank {
         }
     }
 
+    pub(crate) fn try_for_each_running_request(
+        &self,
+        visit: impl FnMut(&Uuid) -> Option<()>,
+    ) -> Option<()> {
+        match &self.core {
+            EngineCore::Vllm(core) => core.running_request_ids().iter().try_for_each(visit),
+            EngineCore::Sglang(core) => core.running_request_ids().try_for_each(visit),
+            EngineCore::Custom(_) => None,
+        }
+    }
+
     pub(crate) fn sampled_prompt_tokens(&self) -> u64 {
         match &self.core {
             EngineCore::Vllm(core) => core.sampled_prompt_tokens,
@@ -283,6 +294,7 @@ impl SchedulerRank {
         Ok(Self {
             core: EngineCore::Custom(scheduler),
             handoff_requests: HashMap::new(),
+            request_handoffs: Box::default(),
             timing,
             dp_rank: identity.dp_rank,
             group_pricing: config.decode_speedup_ratio == 1.0,
@@ -844,6 +856,7 @@ fn core_args(config: &EngineConfig, timing: Arc<dyn TimingModel>) -> MockEngineA
         aic_nextn: config.aic_nextn,
         aic_nextn_accept_rates: config.aic_nextn_accept_rates.clone(),
         aic_mtp_seed: config.aic_mtp_seed,
+        nextn_acceptance_sampling: config.nextn_acceptance_sampling,
         disable_eagle_block_drop: config.disable_eagle_block_drop,
         kv_transfer_bytes_per_token: config.kv_transfer_bytes_per_token,
         kv_cache_bytes_per_token: config.kv_cache_bytes_per_token,
