@@ -1289,14 +1289,13 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
             elif (
                 info.exclude_defaults
                 and self.context_length == "max"
-                and (info.include is None or "context_length" in info.include)
+                and (info.include is None or "context_length" in info.include or "__all__" in info.include)
                 and (
                     info.exclude is None
-                    or "context_length" not in info.exclude
                     or (
-                        isinstance(info.exclude, Mapping)
-                        and info.exclude["context_length"] is not True
-                        and info.exclude["context_length"] is not ...
+                        info.exclude.get("context_length", info.exclude.get("__all__")) not in (True, ...)
+                        if isinstance(info.exclude, Mapping)
+                        else "context_length" not in info.exclude and "__all__" not in info.exclude
                     )
                 )
             ):

@@ -64,6 +64,7 @@ pub struct SchedulerRank {
     scheduled_at_ms: Option<f64>,
     /// vLLM `launch`: outputs the engine loop has not returned yet.
     held_outputs: Option<HeldOutputs>,
+    afd_request_kv_capacity: Option<(usize, WorkerType)>,
 }
 
 /// vLLM's engine loop returns a pass's outputs only after it launches the
@@ -96,6 +97,14 @@ impl HeldOutputs {
 }
 
 impl SchedulerRank {
+    pub(crate) fn set_afd_request_kv_capacity(
+        &mut self,
+        capacity: Option<usize>,
+        worker_type: WorkerType,
+    ) {
+        self.afd_request_kv_capacity = capacity.map(|tokens| (tokens, worker_type));
+    }
+
     /// vLLM `launch`: whether the engine loop launches another pass now, so
     /// that the outputs it has not returned wait for that launch.
     fn launches_next_pass(&self) -> bool {
@@ -215,6 +224,7 @@ impl SchedulerRank {
             tracks_attention_dp_wait,
             scheduled_at_ms: None,
             held_outputs: config.launch.map(|_| HeldOutputs::default()),
+            afd_request_kv_capacity: None,
         })
     }
 
@@ -281,6 +291,27 @@ impl RankEngine for SchedulerRank {
         | Command::SubmitHandoffPrefill { request, .. }
         | Command::ReserveDestination { request, .. } = &command
         {
+            if let Some((capacity, role)) = self.afd_request_kv_capacity {
+                let input = request.tokens.len();
+                let output = request
+                    .output_token_ids
+                    .as_ref()
+                    .map_or(request.max_output_tokens, Vec::len);
+                let required = match role {
+                    WorkerType::Prefill => input.checked_add(7),
+                    WorkerType::Decode => input.checked_add(output).and_then(|n| n.checked_add(2)),
+                    // max(input + 7, input + output + 2), without overflowing.
+                    WorkerType::Aggregated => input
+                        .checked_add(output.max(5))
+                        .and_then(|n| n.checked_add(2)),
+                }
+                .context("AFD request scheduler positions exceed usize range")?;
+                // Reject before any scheduler, handoff or pending-pass mutation.
+                ensure!(
+                    capacity >= required,
+                    "AFD KV capacity {capacity} tokens cannot hold {required} required scheduler positions for {role:?}"
+                );
+            }
             ensure!(
                 matches!(self.core, EngineCore::Sglang(_))
                     || request.cache_salt.as_deref().is_none_or(str::is_empty),
