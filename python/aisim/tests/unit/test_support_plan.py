@@ -214,6 +214,62 @@ def test_packaged_historical_plan_collects_without_alternative_sdk_hardware(tmp_
     assert before == {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
+@pytest.mark.parametrize("planner_name", ["BEFORE_CLI_RENAME", "BEFORE_GROUPED_PREFIX_CACHING"])
+@pytest.mark.parametrize("sdk_gpus_per_node", [1, 8])
+def test_pre_rename_hardware_candidates_use_verified_probe_placement(
+    tmp_path, monkeypatch, capsys, planner_name, sdk_gpus_per_node
+):
+    import yaml
+    from collector.fpm_forward import runner
+
+    from aisim.support import fpm
+    from aisim.support import plan as plan_module
+    from aisim.support.runtime import verify_runtime_profile
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    from .test_onboard_runtime import _imported
+
+    # Use the complete import path: two GB300 workers on one node, with
+    # SHA-bound launch context, rank observations and memory geometry.
+    _, _, request, _ = _imported(tmp_path, capsys, capacity_multiplier=10)
+    assert request.worker_gpus == 2 and request.identity.gpu == "gb300"
+    verify_runtime_profile(request)
+    hardware = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "gb300.yaml").read_text())
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    hardware["node"]["num_gpus_per_node"] = sdk_gpus_per_node
+    sdk_hardware = sdk / "gb300.yaml"
+    sdk_hardware.write_text(yaml.safe_dump(hardware))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(sdk)])
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation data"))
+    root = tmp_path / "campaign"
+    _, documents = plan_module._plan_documents(request, root, planner=plan_module._PlannerVersion[planner_name])
+    for relative, content in documents.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    check_plan(request, root)
+    selected = check_plan(request, root, for_collection=True)
+    campaign_hardware = root / "systems/gb300.yaml"
+    if sdk_gpus_per_node == 1:
+        assert selected == campaign_hardware
+    else:
+        # Identical capacity and effective placement need no source tie-break.
+        assert selected in (campaign_hardware, sdk_hardware.resolve())
+    command = fpm.fpm_cli_args(request, output_dir=root, plan_only=True, hardware_path=selected)
+    _, (collection, overrides) = fpm._resolve_execution(command)
+    rendered = tmp_path / "verified-render"
+    rendered.mkdir()
+    runner._render_cell(collection, collection.cells[0], rendered, overrides)
+    assert runner._expected_nodes(rendered / runner.FPM_MANIFEST_FILENAME) == 1
+    if sdk_gpus_per_node == 1:
+        with pytest.raises(ValueError, match="hardware node layout differs"):
+            fpm.fpm_cli_args(request, output_dir=root, plan_only=True, hardware_path=sdk_hardware)
+    assert before == {path: path.read_bytes() for path in before}
+
+
 @pytest.mark.parametrize("case", ["aggregated", "prefill", "decode", "pending"])
 @pytest.mark.parametrize("ambient_override", [False, True])
 def test_pre_rename_plan_is_verified_and_previewed_without_rewriting(

@@ -3586,7 +3586,8 @@ def test_fpm_pin_uses_explicit_roots_and_packaged_hardware_offline(
     )
 
 
-def test_fpm_pin_staging_ignores_an_earlier_default_lookup(root, profile, tmp_path, monkeypatch):
+@pytest.mark.parametrize("reset_sdk", [False, True])
+def test_fpm_pin_staging_ignores_an_earlier_default_lookup(root, profile, tmp_path, monkeypatch, reset_sdk):
     from aisim_core.data.ensure import DataPin, ensure_data
     from aisim_core.sdk import perf_database
 
@@ -3603,6 +3604,9 @@ def test_fpm_pin_staging_ignores_an_earlier_default_lookup(root, profile, tmp_pa
     with monkeypatch.context() as patch:
         patch.setattr(perf_database, "_default_systems_path", lambda: str(default))
         assert perf_database.get_systems_paths() == [str(default)]
+        if reset_sdk:
+            perf_database.set_systems_paths([str(default)])
+            perf_database.set_systems_paths(None)
     monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened the operation dataset"))
     after = ensure_data(user_config(profile), pin)
     assert after.config == before.config
@@ -3610,7 +3614,8 @@ def test_fpm_pin_staging_ignores_an_earlier_default_lookup(root, profile, tmp_pa
     assert not (staged / "data/h200_sxm/vllm/0.25.1/default_only.txt").exists()
 
 
-def test_fpm_pin_can_explicitly_request_default_operation_data(root, profile, tmp_path, monkeypatch):
+@pytest.mark.parametrize("sdk", [False, True])
+def test_fpm_pin_can_explicitly_request_default_operation_data(root, profile, tmp_path, monkeypatch, sdk):
     from aisim_core.data.ensure import DataPin, ensure_data
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
     from aisim_core.sdk import perf_database
@@ -3628,7 +3633,11 @@ def test_fpm_pin_can_explicitly_request_default_operation_data(root, profile, tm
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
     monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
     monkeypatch.setattr(perf_database, "_default_systems_path", lambda: str(default))
-    config = {**user_config(profile), "systems_paths": ["default"]}
+    config = user_config(profile)
+    if sdk:
+        perf_database.set_systems_paths("default")
+    else:
+        config["systems_paths"] = ["default"]
     result = ensure_data(config, DataPin(local_root=root, categories=("fpm",), cache_dir=tmp_path / "cache"))
     staged = Path(result.config["systems_paths"][0])
     assert (staged / "h200_sxm.yaml").read_text() == hardware

@@ -119,6 +119,9 @@ def set_systems_paths(raw_paths: str | Iterable[str] | None) -> None:
     """
     Override the system search paths for the current process.
 
+    ``None`` clears the override without resolving default operation data.
+    Use ``"default"`` to select that data explicitly.
+
     Also evicts every Operation subclass's class-level CSV cache via
     ``clear_all_op_caches()`` — those caches are keyed by ``systems_root``
     among other things, so changing the path set could otherwise serve
@@ -126,6 +129,10 @@ def set_systems_paths(raw_paths: str | Iterable[str] | None) -> None:
     a previously-loaded key tuple.
     """
     global _SYSTEMS_PATHS
+    if raw_paths is None:
+        _SYSTEMS_PATHS = None
+        _drop_systems_caches()
+        return
     resolved_paths = _normalize_systems_paths(raw_paths)
     invalid_paths = [path for path in resolved_paths if not os.path.isdir(path)]
     if invalid_paths:

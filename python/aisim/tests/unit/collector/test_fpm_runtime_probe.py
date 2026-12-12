@@ -3910,7 +3910,10 @@ def test_formal_context_validates_captured_cohort_and_placement(tmp_path, mutati
 
 @pytest.mark.parametrize("old_partial_context", [False, True])
 @pytest.mark.parametrize("pending_cleanup", [False, True])
-def test_probe_retries_prelaunch_resource_receipt_failure(tmp_path, monkeypatch, old_partial_context, pending_cleanup):
+@pytest.mark.parametrize("render", ["valid", "missing", "invalid"])
+def test_probe_retries_prelaunch_resource_receipt_failure(
+    tmp_path, monkeypatch, old_partial_context, pending_cleanup, render
+):
     from collector.fpm_forward import runner, runtime_probe
 
     launch, manifest, _ = _inputs(tmp_path)
@@ -3935,10 +3938,21 @@ def test_probe_retries_prelaunch_resource_receipt_failure(tmp_path, monkeypatch,
             context = (
                 output / "attempts" / runtime_probe._probe_configuration_slug("tp4") / attempt["attempt_id"] / kind
             )
+            # Actual legacy launch contexts predate the node-layout field.
+            context_path = context / runtime_probe.CONTEXT_FILENAME
+            saved = json.loads(context_path.read_text())
+            saved.pop("node_layout", None)
+            context_path.write_text(json.dumps(saved))
             phase["launch_manifest"] = {
-                "path": str((context / runtime_probe.CONTEXT_FILENAME).relative_to(output)),
-                **runner._file_metadata(context / runtime_probe.CONTEXT_FILENAME),
+                "path": str(context_path.relative_to(output)),
+                **runner._file_metadata(context_path),
             }
+        phase_dir = output / "attempts" / runtime_probe._probe_configuration_slug("tp4") / attempt["attempt_id"] / kind
+        resource = phase_dir / runner.FPM_MANIFEST_FILENAME
+        if render == "missing":
+            resource.unlink()
+        elif render == "invalid":
+            resource.write_text("invalid: [")
         if pending_cleanup:
             phase["status"] = "cleanup_failed"
     index_path.write_text(json.dumps(index))

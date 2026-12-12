@@ -1289,12 +1289,14 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any], *, pers
             if resource_reference is None and phase.get("status") == "failed":
                 # Older attempts could save the launch context before the resource
                 # receipt failed, before allocating any worker. A failed phase has
-                # no pending teardown; verify its retained render against the bound
-                # launch context. Pending cleanup still requires the saved receipt.
-                resource_reference = _resource_manifest_reference(root, previous_plan, cell, phase_dir)
-            if not isinstance(resource_reference, dict):
-                raise ValueError("runtime probe has no saved resource manifest")
-            manifest = _verified_artifact(root, resource_reference)
+                # no evidence to reuse or pending teardown. Verify its context even
+                # if the failed render is absent. Reuse and pending cleanup still
+                # require the saved receipt.
+                manifest = None
+            else:
+                if not isinstance(resource_reference, dict):
+                    raise ValueError("runtime probe has no saved resource manifest")
+                manifest = _verified_artifact(root, resource_reference)
             expected = launch_context(
                 previous_plan,
                 cell,

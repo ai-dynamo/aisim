@@ -445,6 +445,7 @@ def _plan_documents(
     *,
     planner: _PlannerVersion = _PlannerVersion.CURRENT,
     recorded_reason: str | None = None,
+    memory_hardware_path: Path | None = None,
 ) -> tuple[dict[str, Any], dict[Path, bytes]]:
     spec_name = f"{request.identity.gpu}.yaml"
     if request.system_spec is None:
@@ -586,7 +587,9 @@ def _plan_documents(
         scheduler = request.scheduler_limits()
         capacity = None
         if deployment.resources.memory_ready:
-            if request.system_spec is None and planner <= _PlannerVersion.BEFORE_OFFLINE_HARDWARE:
+            if memory_hardware_path is not None:
+                spec = yaml.safe_load(memory_hardware_path.read_text())
+            elif request.system_spec is None and planner <= _PlannerVersion.BEFORE_OFFLINE_HARDWARE:
                 # Older v2 plans used SDK overrides or the composed default,
                 # whose hardware was packaged. The environment hardware root
                 # was not consulted. Reproduce that without composing op data.
@@ -1017,6 +1020,8 @@ def check_plan(
             and saved.profile_deployment().resources.memory_ready
         ):
             # Capacity-only historical renderings cannot distinguish node layouts.
+            # Vary the source within the matched presentation: a CLI rename or
+            # an older cache bound must not hide an otherwise matching candidate.
             # Keep every matching source until verified probe placement settles it.
             candidates = []
             for planner in (_PlannerVersion.BEFORE_OFFLINE_HARDWARE, _PlannerVersion.BEFORE_CAMPAIGN_HARDWARE):
@@ -1031,7 +1036,13 @@ def check_plan(
                     # Required legacy sources still fail during verification above.
                     continue
                 try:
-                    rendered, _ = _plan_documents(saved, root, planner=planner, recorded_reason=recorded_reason)
+                    rendered, _ = _plan_documents(
+                        saved,
+                        root,
+                        planner=matched_planner,
+                        recorded_reason=recorded_reason,
+                        memory_hardware_path=hardware,
+                    )
                 except ValueError as exc:
                     if not _pool_refusal(exc):
                         raise

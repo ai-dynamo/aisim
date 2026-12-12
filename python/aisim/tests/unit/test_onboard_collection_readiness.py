@@ -349,6 +349,82 @@ def test_fresh_full_collection_requires_saved_readiness(quality_case, monkeypatc
     assert fpm.run_fpm(case["request"], output_dir=case["root"], execute=True) == 1
 
 
+@pytest.mark.parametrize("change", [None, "revision", "placement"])
+def test_first_formal_collection_verifies_legacy_smoke_compatibility(quality_case, monkeypatch, change):
+    from collector.fpm_forward import repeatability
+    from collector.fpm_forward.database import aggregate_cell, write_formal_database
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    from .test_support_validation_workflow import _synthetic_campaign
+
+    case = quality_case
+    current = case["plan"]
+    overrides = repeatability.load_repeatability_deployment(case["campaign"])
+    saved = current.to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    historical = repeatability.load_repeatability_source(case["campaign"], saved_plan=saved)
+    smoke = case["root"] / "fpm-artifacts" / historical.sha256[:16] / "smoke"
+    checkpoint = case["checkpoint"].with_name("fpm_forward_smoke.json")
+    _synthetic_campaign(smoke, checkpoint, historical, attempt_id="old-smoke", generator_overrides=overrides)
+    shutil.rmtree(case["campaign"])
+    case["checkpoint"].unlink()
+    shutil.rmtree(case["root"] / "systems/data")
+    (case["root"] / "systems/data").mkdir()
+    retained = {path: path.read_bytes() for path in smoke.rglob("*") if path.is_file()}
+    retained[checkpoint] = checkpoint.read_bytes()
+    assert _read(case)["ready_for_full_collection"]
+    if change == "revision":
+        current = replace(current, aic_revision="different-collector-revision")
+    elif change == "placement":
+        spec = current.system_spec
+        spec["node"]["num_gpus_per_node"] = 1
+        current = replace(current, _system_spec_json=json.dumps(spec))
+    # Keep collector revision and all measured inputs fixed except the selected
+    # negative control. The first formal run has no formal checkpoint to resume.
+    args = (
+        __import__("collector.fpm_forward.cli", fromlist=["_parser"])
+        ._parser()
+        .parse_args(fpm.fpm_cli_args(case["request"], output_dir=case["root"], plan_only=False)[3:])
+    )
+    assert not args.resume and not case["checkpoint"].exists()
+    monkeypatch.setattr(fpm, "_resolve_execution", lambda _: (args, (current, overrides)))
+    launches = []
+
+    def collect(_args, resolved):
+        plan, deployment = resolved
+        launches.append(plan.sha256)
+        assert plan.sha256 == case["plan"].sha256
+        # A synthetic formal producer exercises publication and post-run readiness.
+        _synthetic_campaign(
+            case["campaign"], case["checkpoint"], plan, attempt_id="first-formal", generator_overrides=deployment
+        )
+        rows = [
+            row
+            for cell in plan.cells
+            for row in aggregate_cell(
+                plan, cell, case["campaign"] / "cells" / cell.cell_id, expected_attempt_id="first-formal"
+            )
+        ]
+        parquet, metadata, skipped = write_formal_database(plan, rows, systems_root=case["root"] / "systems/data")
+        payload = json.loads(case["checkpoint"].read_text())
+        payload["database"] = {
+            "status": "passed",
+            "missing_cells": [],
+            "plan_cells": len(plan.cells),
+            "skipped_first_publisher_wins": list(skipped),
+            "parquet": str(parquet),
+            "metadata": str(metadata),
+        }
+        case["checkpoint"].write_text(json.dumps(payload))
+        return []
+
+    monkeypatch.setattr(entry, "run_resolved", collect)
+    assert fpm.run_fpm(case["request"], output_dir=case["root"], execute=True) == (0 if change is None else 1)
+    assert launches == ([current.sha256] if change is None else [])
+    assert {path: path.read_bytes() for path in retained} == retained
+
+
 def test_approved_legacy_tp_skip_retains_formal_consumer_eligibility(quality_case):
     case = quality_case
     _change_decode(

@@ -47,6 +47,23 @@ def test_empty_environment_root_is_rejected(monkeypatch):
         perf_database.hardware_systems_paths()
 
 
+def test_sdk_reset_restores_environment_without_resolving_default(tmp_path, monkeypatch):
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path / "environment"))
+    perf_database.set_systems_paths([str(sdk)])
+    perf_database.set_systems_paths(None)
+    assert perf_database.explicit_systems_paths() is None
+    assert perf_database.hardware_systems_paths() == [str(tmp_path / "environment"), os.fspath(PACKAGED_SYSTEMS_DIR)]
+
+    # A literal default remains an explicit choice and takes priority over the environment.
+    with monkeypatch.context() as patch:
+        patch.setattr(perf_database, "_default_systems_path", lambda: str(tmp_path))
+        perf_database.set_systems_paths("default")
+    assert perf_database.explicit_systems_paths() == [str(tmp_path)]
+    assert perf_database.hardware_systems_paths() == [str(tmp_path), os.fspath(PACKAGED_SYSTEMS_DIR)]
+
+
 def test_fresh_hardware_read_preserves_prediction_cache(tmp_path, monkeypatch):
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
     path = tmp_path / "b200_sxm.yaml"
