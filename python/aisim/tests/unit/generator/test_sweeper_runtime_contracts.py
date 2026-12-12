@@ -1268,7 +1268,13 @@ def test_deepseek_v4_fp8_block_geometry_is_preserved_or_rejected(mode, block_siz
 @pytest.mark.parametrize("system", ["h200_sxm", "gb200", "rtx_pro_6000_server"])
 def test_sglang_nvfp4_checks_gpu_before_artifact_emission(mode, system, tmp_path):
     candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
-        backend="sglang", backend_version="0.5.22", hardware_sku=system, kvcache_quant_mode="nvfp4", adapters={}
+        model_name="Qwen/Qwen3-32B-FP8",
+        backend="sglang",
+        backend_version="0.5.22",
+        hardware_sku=system,
+        kvcache_quant_mode="nvfp4",
+        adapters={},
+        attention_backend="triton",
     )
 
     def export():
@@ -1904,3 +1910,120 @@ def test_llmd_upstream_worker_release_tags_match_evaluated_runtime(
         if backend == "sglang":
             assert "--cuda-graph-bs " in artifacts["cli_args_agg"]
             assert "--cuda-graph-bs-decode" not in artifacts["cli_args_agg"]
+
+
+@pytest.mark.parametrize("backend,version", [("sglang", "0.5.21"), ("vllm", "0.25.1")])
+@pytest.mark.parametrize("system", ["h200_sxm", "gb200"])
+def test_final_nvfp4_validation_uses_role_roots_after_edits(backend, version, system, tmp_path):
+    # Give the role a custom system name so falling back to packaged roots
+    # cannot accidentally qualify the edited dtype.
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    roots = tmp_path / "systems"
+    roots.mkdir()
+    (roots / "custom.yaml").write_bytes((PACKAGED_SYSTEMS_DIR / f"{system}.yaml").read_bytes())
+    candidate = _agg_candidate(
+        backend=backend,
+        backend_version=version,
+        hardware_sku="custom",
+        adapters={},
+        kvcache_quant_mode="bfloat16",
+        systems_paths=[str(roots)],
+    )
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+        output_dir=str(tmp_path / "generated"),
+    )
+    request.topology.roles["agg"].extra["kv_cache_dtype"] = "nvfp4"
+    if system == "h200_sxm":
+        with pytest.raises(SweeperCandidateError, match="NVFP4 KV requires SM10x"):
+            generate_from_request(request)
+        assert not (tmp_path / "generated").exists()
+    else:
+        artifacts = generate_from_request(request)
+        assert _cli_flag_value(artifacts["cli_args_agg"], "--kv-cache-dtype") == "nvfp4"
+
+
+@pytest.mark.parametrize("page", [16, 32, 64, 256])
+def test_final_sglang_mha_validation_rechecks_full_page_set(page, tmp_path):
+    request = from_sweeper_candidate(
+        _agg_candidate(backend="sglang", backend_version="0.5.21", attention_backend="trtllm_mha", adapters={}),
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+        output_dir=str(tmp_path / "generated"),
+    )
+    request.topology.roles["agg"].extra["tokens_per_block"] = page
+    if page == 256:
+        with pytest.raises(SweeperCandidateError, match="trtllm_mha requires a block size"):
+            generate_from_request(request)
+        assert not (tmp_path / "generated").exists()
+    else:
+        artifacts = generate_from_request(request)
+        assert _cli_flag_value(artifacts["cli_args_agg"], "--page-size") == str(page)
+
+
+@pytest.mark.parametrize("target", ["llm-d-helm", "llm-d-kustomize"])
+@pytest.mark.parametrize("image", [None, "vllm/vllm-openai:v0.20.1", "serving:custom"])
+def test_llmd_worker_requires_its_own_image_qualification(target, image, tmp_path):
+    overrides = {"SflowConfig.dynamo_image": "vllm/vllm-openai:v0.20.1"}
+    if image:
+        overrides["LlmdConfig.vllm_image"] = image
+    request = from_sweeper_candidate(
+        _agg_candidate(adapters={}),
+        workload={"isl": 1024, "osl": 128},
+        deployment_target=target,
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides=overrides,
+        output_dir=str(tmp_path / "generated"),
+    )
+    if image is None:
+        with pytest.raises(SweeperCandidateError, match="requires an explicit LlmdConfig.vllm_image"):
+            generate_from_request(request)
+        assert not (tmp_path / "generated").exists()
+    else:
+        artifacts = generate_from_request(request)
+        assert any(image in text for text in artifacts.values())
+
+
+@pytest.mark.parametrize("edited", [False, True])
+@pytest.mark.parametrize(
+    "system,selector,valid",
+    [
+        ("gb200", "flashinfer", False),
+        ("rtx_pro_6000_server", None, False),
+        ("gb200", "trtllm_mha", True),
+        ("rtx_pro_6000_server", "triton", True),
+    ],
+)
+def test_sglang_nvfp4_qualifies_effective_mha_backend(edited, system, selector, valid, tmp_path):
+    candidate = _agg_candidate(
+        backend="sglang",
+        backend_version="0.5.16",
+        hardware_sku=system,
+        adapters={},
+        kvcache_quant_mode="bfloat16" if edited else "nvfp4",
+        attention_backend=selector,
+    )
+
+    def export():
+        request = from_sweeper_candidate(
+            candidate,
+            workload={"isl": 1024, "osl": 128},
+            model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+            generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+            output_dir=str(tmp_path / "generated"),
+        )
+        if edited:
+            request.topology.roles["agg"].extra["kv_cache_dtype"] = "nvfp4"
+        return generate_from_request(request)
+
+    if valid:
+        assert _cli_flag_value(export()["cli_args_agg"], "--kv-cache-dtype") == "nvfp4"
+    else:
+        with pytest.raises(SweeperCandidateError, match="NVFP4 KV.*attention_backend"):
+            export()
+        assert not (tmp_path / "generated").exists()

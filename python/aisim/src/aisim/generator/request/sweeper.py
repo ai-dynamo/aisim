@@ -585,6 +585,50 @@ def _validate_sglang_architecture(
     hardware_sku: str,
     systems_paths: str | list[str] | None,
 ) -> None:
+    if attention_backend == "fla":
+        raise SweeperCandidateError(f"{role}: SGLang {backend_version} does not support attention_backend='fla'")
+    if dtype == "nvfp4":
+        sm = _deployment_sm_version(hardware_sku, systems_paths, role=role, family="SGLang", dtype="NVFP4")
+        if sm // 10 not in {10, 12}:
+            raise SweeperCandidateError(f"{role}: SGLang NVFP4 KV requires SM10x or SM12x; got SM{sm}")
+        # SGLang's KV4 startup check distinguishes MLA from standard MHA
+        # (server_args.py at fdebc938f7f4d16fe6b9f55dcd9a767cf0899ea1).
+        mla = architecture in {
+            "DeepseekV2ForCausalLM",
+            "DeepseekV3ForCausalLM",
+            "DeepseekV32ForCausalLM",
+            "DeepseekV4ForCausalLM",
+            "DeepseekV41ForCausalLM",
+            "GlmMoeDsaForCausalLM",
+            "Glm5NextForConditionalGeneration",
+            "KimiK3ForConditionalGeneration",
+            "KimiK31ForConditionalGeneration",
+        }
+        supported = (
+            {"cutlass_mla", "flashinfer", "trtllm_mla"}
+            if mla
+            else {
+                "triton",
+                "torch_native",
+                "flex_attention",
+                "trtllm_mha",
+            }
+        )
+        effective = attention_backend
+        if effective in {None, "auto", "default", "unknown"}:
+            if sm // 10 == 10:
+                effective = "flashinfer" if mla else "trtllm_mha"
+            else:
+                # Standard MHA may select FlashInfer when installed on SM120;
+                # require an explicit compatible selector rather than guessing.
+                raise SweeperCandidateError(
+                    f"{role}: SGLang NVFP4 KV on SM{sm} requires an explicit qualified attention_backend"
+                )
+        if effective not in supported:
+            raise SweeperCandidateError(
+                f"{role}: SGLang NVFP4 KV {'MLA' if mla else 'MHA'} does not support "
+                f"attention_backend={effective!r}; supported: {sorted(supported)}"
+            )
     if attention_backend == "fa4" and role in {"agg", "prefill"} and dtype in {"fp8", "fp8_e4m3"}:
         # FA4 prefill leaves Q in BF16, but requires Q and K to share a dtype.
         raise SweeperCandidateError(f"{role}: SGLang FA4 prefill does not support FP8 KV")
@@ -664,6 +708,14 @@ def _validate_sglang_page_geometry(
 ) -> None:
     attention_backend = sizing.extra.get("attention_backend")
     page = sizing.extra.get("tokens_per_block")
+    if attention_backend == "trtllm_mha":
+        supported = {16, 32, 64}
+        if Version(backend_version) >= Version("0.5.17"):
+            supported.add(128)
+        if page is not None and page not in supported:
+            raise SweeperCandidateError(
+                f"{role}: SGLang trtllm_mha requires a block size in {sorted(supported)}; evaluated {page}"
+            )
     if attention_backend in {"trtllm_mla", "flashmla", "cutlass_mla"}:
         # SGLang v0.5.14 server_args.py's startup compatibility checks:
         # TRT-LLM MLA requires Blackwell; FlashMLA/Cutlass overwrite page size.
@@ -1049,7 +1101,7 @@ def from_sweeper_candidate(
     workload_payload = _as_mapping(workload, label="workload")
     model_path = _required_text(config, "model_name")
     backend = _required_text(config, "backend")
-    backend_version = _required_text(config, "backend_version")
+    _required_text(config, "backend_version")
     hardware_sku = _required_text(config, "hardware_sku")
 
     # No generator backend maps these scheduler controls yet. Dropping a
@@ -1082,6 +1134,7 @@ def from_sweeper_candidate(
     runtime_versions: set[Version] = set()
     expected_gpus = 0
     vllm_bf16_systems_paths: dict[str, Any] = {}
+    vllm_systems_paths: dict[str, Any] = {}
     sglang_systems_paths: dict[str, Any] = {}
     trtllm_systems_paths: dict[str, Any] = {}
     for role in active_roles:
@@ -1096,6 +1149,7 @@ def from_sweeper_candidate(
             # with serving-host-only paths can still supply model facts offline.
             estimator = (config.get("forward_pass_estimators") or {}).get(role, {})
             provenance = (estimator.get("diagnostics") or {}).get("provenance") or {}
+            inferred = provenance.get("inferred_kvcache_quant_mode")
             selected = provenance.get("selected_estimation_mode")
             timing = config.get(f"{role}_timing_model") or {}
             if selected is None and (
@@ -1169,15 +1223,19 @@ def from_sweeper_candidate(
                     if dsa_kv_dtype and not _has_available_checkpoint(evaluated_model)
                     else _inferred_kv_cache_dtype(evaluated_model, backend=evaluated_backend, role=role)
                 )
+                if inferred is not None and kv_dtype != inferred:
+                    raise SweeperCandidateError(
+                        f"{role}: checkpoint KV-cache precision changed since candidate evaluation "
+                        f"({inferred} -> {kv_dtype}); reevaluate the candidate before exporting"
+                    )
         # Validate the evaluated choice before any model-specific spelling rule.
         evaluated_kv_dtype = _runtime_kv_cache_dtype(
             kv_dtype, backend=backend, backend_version=runtime_version, role=role
         )
-        if backend == "sglang" and evaluated_kv_dtype == "nvfp4":
-            sm_version = _role_sm_version(config, model_config, role, hardware_sku, family="SGLang", dtype="NVFP4")
-            if sm_version // 10 not in {10, 12}:
-                raise SweeperCandidateError(f"{role}: SGLang NVFP4 KV requires SM10x or SM12x; got SM{sm_version}")
         attention_backend = model_config.get("attention_backend")
+        if backend == "sglang" and attention_backend == "fla":
+            # Reject before attempting checkpoint architecture discovery too.
+            raise SweeperCandidateError(f"{role}: SGLang {runtime_version} does not support attention_backend='fla'")
         if (
             backend == "vllm"
             and attention_backend in {"flashmla", "trtllm_mla"}
@@ -1196,8 +1254,6 @@ def from_sweeper_candidate(
                 "--attention-config with backend and indexer_kv_dtype=fp8; "
                 "generator templates cannot express these selectors"
             )
-        if backend == "sglang" and attention_backend == "fla":
-            raise SweeperCandidateError(f"{role}: SGLang {backend_version} does not support attention_backend='fla'")
         if (
             backend == "sglang"
             and not resolved_model_facts.architecture
@@ -1249,6 +1305,8 @@ def from_sweeper_candidate(
                 f"conflicts with the vLLM DSA prescription {dsa_kv_dtype!r}"
             )
         kv_cache_dtype = dsa_kv_dtype or evaluated_kv_dtype
+        if backend == "vllm":
+            vllm_systems_paths[role] = _role_systems_paths(config, model_config, role)
         if backend == "vllm" and kv_cache_dtype == "nvfp4":
             # vLLM's FlashInfer TRTLLM-gen NVFP4 kernel is SM100-family only
             # (v0.21.0 utils/flashinfer.py; v0.25.1 FlashInferBackend).
@@ -1281,7 +1339,7 @@ def from_sweeper_candidate(
             # serving path overrides have been applied by request lowering.
             vllm_bf16_systems_paths[role] = _role_systems_paths(config, model_config, role)
         if backend == "sglang":
-            if attention_backend in {"trtllm_mla", "flashmla", "cutlass_mla"}:
+            if attention_backend in {"trtllm_mha", "trtllm_mla", "flashmla", "cutlass_mla"}:
                 _validate_sglang_page_geometry(
                     model_path,
                     sizing=replace(sizing, extra={**sizing.extra, "attention_backend": attention_backend}),
@@ -1297,17 +1355,6 @@ def from_sweeper_candidate(
                 hardware_sku=hardware_sku,
                 systems_paths=sglang_systems_paths[role],
             )
-        if backend == "sglang" and attention_backend in {"trtllm_mha", "trtllm_mla"}:
-            # SGLang's _mla_backend_page_constraints replaces unsupported pages
-            # with 64. MHA added 128-token pages in 0.5.17; MLA still needs 32/64.
-            supported_pages = {32, 64} if attention_backend == "trtllm_mla" else {16, 32, 64}
-            if attention_backend == "trtllm_mha" and Version(runtime_version) >= Version("0.5.17"):
-                supported_pages.add(128)
-            if sizing.extra.get("tokens_per_block") not in {None, *supported_pages}:
-                choices = ", ".join(map(str, sorted(supported_pages)))
-                raise SweeperCandidateError(
-                    f"{role}: SGLang {attention_backend} requires a block size in {{{choices}}} on {runtime_version}"
-                )
         if backend == "trtllm":
             trtllm_systems_paths[role] = _role_systems_paths(config, model_config, role)
             kv_cache_dtype = _trtllm_architecture_kv_dtype(
@@ -1381,6 +1428,8 @@ def from_sweeper_candidate(
     raw["_sweeper_runtime_version"] = runtime_version
     raw["_sweeper_model_path"] = model_path
     raw["_sweeper_hardware_sku"] = hardware_sku
+    if vllm_systems_paths:
+        raw["_sweeper_vllm_systems_paths"] = vllm_systems_paths
     if vllm_bf16_systems_paths:
         raw["_sweeper_vllm_bf16_systems_paths"] = vllm_bf16_systems_paths
     if sglang_systems_paths:
@@ -1547,6 +1596,15 @@ def _validate_sweeper_deployment(
                     )
                 vllm_dtypes[role] = effective_dtype
                 if dtype == "nvfp4":
+                    sm = _deployment_sm_version(
+                        system,
+                        (raw.get("_sweeper_vllm_systems_paths") or {}).get(role),
+                        role=role,
+                        family="vLLM",
+                        dtype="NVFP4",
+                    )
+                    if sm // 10 != 10:
+                        raise SweeperCandidateError(f"{role}: vLLM NVFP4 KV requires SM10x; got SM{sm}")
                     # Evaluated-model facts cannot establish the layout of a
                     # different, unreadable serving checkpoint.
                     architecture = (
@@ -1659,7 +1717,12 @@ def _validate_sweeper_deployment(
         images = [(params.get("SlurmConfig") or {}).get("container_image")]
     elif target in {"llm-d-helm", "llm-d-kustomize"}:
         # llm-d templates use their own image overrides, not K8sConfig.
-        images = [(params.get("LlmdConfig") or {}).get(f"{request.backend.name}_image")]
+        image = (params.get("LlmdConfig") or {}).get(f"{request.backend.name}_image")
+        if not image:
+            raise SweeperCandidateError(
+                f"Sweeper llm-d export requires an explicit LlmdConfig.{request.backend.name}_image runtime pin"
+            )
+        images = [image]
     else:
         k8s = params.get("K8sConfig") or {}
         image = k8s.get("k8s_image")

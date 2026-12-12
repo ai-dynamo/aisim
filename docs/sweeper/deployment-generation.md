@@ -143,7 +143,10 @@ from the deployment target is rejected when KV precision must be inferred;
 export cannot establish that the inferred serving precision is equivalent.
 When selection is `auto` or allows fallback, export uses the recorded estimator
 selection, or resolves it through the native model with the complete timing
-configuration. Learned artifact and checkpoint settings are preserved.
+configuration. Native estimator diagnostics retain checkpoint-inferred KV
+precision in saved candidates. Export rejects a changed checkpoint precision
+even in a fresh process; reevaluate the candidate before exporting the changed
+checkpoint. Learned artifact and checkpoint settings are preserved.
 TRT-LLM's Hopper cache-layout selection reads the evaluated role's systems paths.
 If those paths cannot establish the GPU's SM version, DeepSeek V4 and DSA FP8 export
 raises `SweeperCandidateError`; restore the evaluated system specification before exporting.
@@ -186,7 +189,11 @@ vLLM NVFP4 also requires readable checkpoint metadata or an explicit
 `ModelFacts.architecture` for the serving checkpoint to qualify standard K/V
 attention; an unavailable checkpoint with no architecture is rejected.
 SGLang NVFP4 also requires a GPU with compute-capability major 10 or 12;
-Hopper (SM90) and unavailable GPU specifications are rejected.
+Hopper (SM90) and unavailable GPU specifications are rejected. Standard MHA
+NVFP4 requires `triton`, `torch_native`, `flex_attention`, or `trtllm_mha`;
+`flashinfer` is incompatible. On SM12x, supply an explicit compatible
+`attention_backend`, since the default may select FlashInfer. MLA uses a
+separate selector set: `cutlass_mla`, `flashinfer`, or `trtllm_mla`.
 Both roles may leave precision unset or `unknown`, retaining the same runtime
 default choice. A mixed default/explicit pair is rejected before writing artifacts.
 For NVFP4 DSA checkpoints on vLLM, it applies the existing explicit
@@ -362,6 +369,15 @@ use the unversioned template.
 For Sweeper requests, rendering checks the effective worker images, including
 default images, llm-d overrides and separate sflow images, against the evaluated
 backend and version. Pins added after candidate conversion are checked too.
+Sweeper llm-d exports require the worker's own explicit image override; a
+matching sflow image does not qualify an absent worker pin. The generator does
+not use the templates' unversioned `latest` default for these exports.
+
+| Field | Sweeper llm-d requirement |
+|---|---|
+| `LlmdConfig.vllm_image` | Required for vLLM Helm and Kustomize exports; use the evaluated runtime version. |
+| `LlmdConfig.sglang_image` | Required for SGLang Helm exports; use the evaluated runtime version. |
+
 Template versions must match the evaluated version even with custom images.
 A known mismatch fails before files are written. Opaque custom image tags cannot be checked: the caller
 must supply an image containing the evaluated runtime. An explicit custom image

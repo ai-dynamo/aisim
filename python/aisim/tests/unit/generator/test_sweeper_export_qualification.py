@@ -812,6 +812,40 @@ def test_op_level_export_refreshes_local_kv_precision(mode, metadata, tmp_path):
                 stale.close()
             with pytest.raises(SweeperCandidateError, match="precision changed since timing metadata was parsed"):
                 from_sweeper_candidate(candidate, workload={"isl": 1024, "osl": 128})
+            # A saved recommendation must detect the same drift without the
+            # evaluator's parsed-model cache. This child starts a fresh interpreter.
+            saved = tmp_path / "candidate.json"
+            saved.write_text(json.dumps(candidate))
+            child_output = tmp_path / f"fresh-process-{index}"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    """
+import json, sys
+from pathlib import Path
+from aisim.generator.api import generate_from_request
+from aisim.generator.request import from_sweeper_candidate, SweeperCandidateError
+try:
+    request = from_sweeper_candidate(
+        json.loads(Path(sys.argv[1]).read_text()), workload={"isl": 1024, "osl": 128},
+        output_dir=sys.argv[2], generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+    )
+    generate_from_request(request)
+except SweeperCandidateError as exc:
+    assert "precision changed since candidate evaluation" in str(exc), str(exc)
+else:
+    raise AssertionError("accepted a changed checkpoint in a fresh process")
+assert not Path(sys.argv[2]).exists()
+""",
+                    str(saved),
+                    str(child_output),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert result.returncode == 0, result.stdout + result.stderr
             get_model_config_from_model_path.cache_clear()
             _get_model_info.cache_clear()
         candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
@@ -833,6 +867,7 @@ def test_op_level_export_refreshes_local_kv_precision(mode, metadata, tmp_path):
                 diagnostics = model.diagnostics()
                 assert diagnostics["readiness"] == "ready"
                 assert diagnostics["provenance"]["selected_estimation_mode"] == "op_level"
+                assert diagnostics["provenance"]["inferred_kvcache_quant_mode"] == dtype
                 # Exercise timing, not only readiness and exported flags. The
                 # implicit checkpoint choice must price the same iteration as
                 # the explicit precision that the deployment will receive.
@@ -1345,27 +1380,31 @@ def test_sglang_trtllm_page_128_requires_equal_qk_value_dimensions(value_dim, tm
     raw = _load_pre_downloaded_hf_config("Qwen/Qwen3-0.6B")
     raw.update(head_dim=128, v_head_dim=value_dim)
     (checkpoint / "config.json").write_text(json.dumps(raw))
-    request = from_sweeper_candidate(
-        _agg_candidate(
-            model_name=str(checkpoint),
-            backend="sglang",
-            backend_version="0.5.17",
-            hardware_sku="b200_sxm",
-            kvcache_quant_mode="bfloat16",
-            attention_backend="trtllm_mha",
-            agg_block_size=128,
-            adapters={},
-        ),
-        workload={"isl": 1024, "osl": 128},
-        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
-        output_dir=str(tmp_path / "generated"),
-    )
+
+    def export():
+        request = from_sweeper_candidate(
+            _agg_candidate(
+                model_name=str(checkpoint),
+                backend="sglang",
+                backend_version="0.5.17",
+                hardware_sku="b200_sxm",
+                kvcache_quant_mode="bfloat16",
+                attention_backend="trtllm_mha",
+                agg_block_size=128,
+                adapters={},
+            ),
+            workload={"isl": 1024, "osl": 128},
+            generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+            output_dir=str(tmp_path / "generated"),
+        )
+        return generate_from_request(request)
+
     if value_dim != 128:
         with pytest.raises(SweeperCandidateError, match="equal QK/V head dimensions.*128/256 dimensions"):
-            generate_from_request(request)
+            export()
         assert not (tmp_path / "generated").exists()
     else:
-        assert _cli_flag_value(generate_from_request(request)["cli_args_agg"], "--page-size") == "128"
+        assert _cli_flag_value(export()["cli_args_agg"], "--page-size") == "128"
 
 
 @pytest.mark.parametrize("nested", [False, True])

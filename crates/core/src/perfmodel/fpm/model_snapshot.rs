@@ -1202,6 +1202,7 @@ fn restore_verified(
                 requested_estimation_mode: config.estimation_mode,
                 selected_estimation_mode: config.estimation_mode,
                 requested_database_mode: config.database_mode,
+                inferred_kvcache_quant_mode: None,
                 selected_database_mode: None,
                 config: config.clone(),
                 selected_systems_root: None,

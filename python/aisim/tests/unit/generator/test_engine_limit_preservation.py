@@ -138,7 +138,7 @@ def test_preserved_trtllm_budget_respects_explicit_block_size(rule, budget, alig
     [
         (5056, {"kv_cache_config": {"tokens_per_block": 128}}, True, True),
         (8192, {"max_num_tokens": 5056, "kv_cache_config": {"tokens_per_block": 128}}, True, True),
-        (8192, {"max_num_tokens": 5000}, True, False),
+        (8192, {"max_num_tokens": 5000}, True, True),
         (5120, {"kv_cache_config": {"tokens_per_block": 128}}, True, True),
         (5056, {"kv_cache_config": {"free_gpu_memory_fraction": 0.8}}, False, False),
     ],
@@ -222,7 +222,7 @@ def test_preserved_trtllm_overrides_keep_exact_evaluated_limits(target, block, b
     worker = params["params"]["prefill"]
     worker.update(tokens_per_block=128, kv_cache_dtype="fp8")
     worker["extra_engine_args"] = {"max_num_tokens": budget, "kv_cache_config": {"tokens_per_block": block}}
-    if block != 128 or (target != "dynamo-python" and budget != 32768):
+    if block != 128 or budget != 32768:
         with pytest.raises(ValueError, match="final TRT-LLM .* differs from evaluated"):
             generate_backend_artifacts(
                 params, "trtllm", deployment_target=target, output_dir=str(tmp_path / "deployment")
@@ -486,3 +486,29 @@ def test_vllm_cache_dtype_preserves_explicit_selection(version, rule, dtype):
     for role in ("prefill", "decode"):
         tokens = shlex.split(artifacts[f"cli_args_{role}"])
         assert tokens[tokens.index("--kv-cache-dtype") + 1] == expected
+
+
+@pytest.mark.parametrize("target", ["dynamo-j2", "dynamo-python"])
+@pytest.mark.parametrize("explicit_capacity", [False, True])
+@pytest.mark.parametrize("fraction", [0.5, 0.9])
+def test_trtllm_final_kv_memory_fraction_preserves_evaluated_capacity(target, explicit_capacity, fraction, tmp_path):
+    params = _params(preserve=True, rule="benchmark")
+    worker = params["params"]["prefill"]
+    cache_override = {"free_gpu_memory_fraction": fraction}
+    if explicit_capacity:
+        worker["kv_cache_max_tokens"] = 4096
+        cache_override["max_tokens"] = 4096
+    else:
+        worker["kv_cache_free_gpu_memory_fraction"] = 0.9
+    worker["extra_engine_args"] = {"kv_cache_config": cache_override}
+    output = tmp_path / "generated"
+    if fraction != 0.9 and not explicit_capacity:
+        with pytest.raises(ValueError, match="final TRT-LLM kv_cache_free_gpu_memory_fraction differs"):
+            generate_backend_artifacts(params, "trtllm", deployment_target=target, output_dir=str(output))
+        assert not output.exists()
+    else:
+        artifacts = generate_backend_artifacts(params, "trtllm", deployment_target=target, output_dir=str(output))
+        cache = yaml.safe_load(artifacts["extra_engine_args_prefill.yaml"])["kv_cache_config"]
+        assert cache["free_gpu_memory_fraction"] == fraction
+        if explicit_capacity:
+            assert cache["max_tokens"] == 4096

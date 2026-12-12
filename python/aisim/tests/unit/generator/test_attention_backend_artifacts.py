@@ -245,3 +245,17 @@ def test_non_sglang_artifact_omits_attention_backend(backend: str, backend_versi
     )
 
     assert "--attention-backend" not in shlex.split(artifacts["cli_args_agg"])
+
+
+def test_final_sglang_validation_rejects_edited_fla_before_writing(tmp_path):
+    request = from_sweeper_candidate(
+        _agg_candidate(backend="sglang", backend_version="0.5.14", adapters={}),
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+        output_dir=str(tmp_path / "generated"),
+    )
+    request.topology.roles["agg"].extra["attention_backend"] = "fla"
+    with pytest.raises(SweeperCandidateError, match="does not support attention_backend='fla'"):
+        generate_from_request(request)
+    assert not (tmp_path / "generated").exists()
