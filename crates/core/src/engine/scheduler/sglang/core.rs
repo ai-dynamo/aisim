@@ -792,6 +792,14 @@ impl SglangCore {
         })
     }
 
+    /// Context-only fresh-prompt limit, before physical KV constraints. A
+    /// prompt at or above it is rejected alone when the scheduler next runs.
+    pub(crate) fn context_input_limit(&self) -> usize {
+        self.config.max_model_len.map_or(usize::MAX, |window| {
+            window.saturating_sub(1).saturating_sub(5)
+        })
+    }
+
     fn build_request(&self, request: DirectRequest) -> SglangRequest {
         let prompt_len = request.tokens.len();
         let limit =

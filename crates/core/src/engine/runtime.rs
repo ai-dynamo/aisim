@@ -430,6 +430,76 @@ mod tests {
     }
 
     #[test]
+    fn afd_over_context_fresh_prompt_keeps_per_request_rejection() {
+        use crate::engine::generalized::SchedulerCommand;
+        use crate::engine::{Command, HandoffId, Request, WorkerType};
+
+        let timing = EngineConfig::default().built_in_timing_model().unwrap();
+        // Reference lengths 16 and 128: the aggregated window is 146 and the
+        // prefill window 144, so fresh prompts are limited to 139 and 137.
+        for (role, limit) in [(WorkerType::Aggregated, 140), (WorkerType::Prefill, 138)] {
+            let mut declaration = afd_declaration(None);
+            declaration.worker_type = role;
+            declaration.block_size = 1;
+            declaration.num_gpu_blocks = 140;
+            let factory =
+                EngineFactory::with_timing_model(declaration, Arc::clone(&timing)).unwrap();
+            let mut engine = factory
+                .build(EngineIdentity::new(0), NonZeroU32::MIN)
+                .unwrap();
+            let command = |id: u128, prompt: usize| {
+                let request = Request {
+                    request_id: uuid::Uuid::from_u128(id),
+                    tokens: vec![1; prompt],
+                    max_output_tokens: 4,
+                    output_token_ids: None,
+                    session_id: None,
+                    cache_salt: None,
+                    images: Vec::new(),
+                    kv_hint: None,
+                };
+                let command = if role == WorkerType::Prefill {
+                    Command::SubmitHandoffPrefill {
+                        handoff_id: HandoffId::new(uuid::Uuid::from_u128(id + 100)),
+                        request,
+                    }
+                } else {
+                    Command::Submit(request)
+                };
+                SchedulerCommand::new(0, command)
+            };
+            // Under the context limit the pool is genuinely too small.
+            let error = engine
+                .apply_command_effects(command(1, limit - 1), 0.0)
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("AFD KV capacity 140 tokens"));
+            assert!(engine.is_drained());
+            // At and over the limit SGLang rejects the request by itself.
+            for (id, prompt) in [(2, limit), (3, 200)] {
+                engine
+                    .apply_command_effects(command(id, prompt), 0.0)
+                    .unwrap();
+            }
+            let pass = engine
+                .execute_pass(0.0)
+                .unwrap()
+                .expect("rejections are reported by a pass");
+            let done = engine.complete_pass(pass.pass_id, pass.end_ms).unwrap();
+            let mut rejected: Vec<_> = done
+                .effects
+                .by_rank
+                .into_iter()
+                .flat_map(|rank| rank.effects.outputs)
+                .filter(|output| output.rejected)
+                .map(|output| output.request_id.as_u128())
+                .collect();
+            rejected.sort_unstable();
+            assert_eq!(rejected, [2, 3], "{role:?}");
+            assert!(engine.is_drained());
+        }
+    }
+
+    #[test]
     fn afd_kv_headroom_uses_context_capped_output_and_keeps_rejections_atomic() {
         use crate::engine::generalized::SchedulerCommand;
         use crate::engine::{Command, HandoffId, Request, WorkerType};
