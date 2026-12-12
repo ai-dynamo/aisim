@@ -127,8 +127,10 @@ def run_prediction(
         config,
         adapter_specs=adapter_specs,
         execution_mode=execution_mode,
-        # Runners that own their allocation may not accept synthesized state geometry.
-        estimate_missing_state_cache=capabilities.supports_state_cache,
+        # Accepting authored geometry does not opt a runner into compiler-owned sizing.
+        estimate_missing_state_cache=(
+            capabilities.supports_state_cache and capabilities.uses_compiler_state_cache_estimate
+        ),
     )
     capabilities.require_compatible(spec)
     if output_requirements is None:
@@ -201,6 +203,15 @@ def run_prediction(
         native["summary"]["metric_semantics"] = report.metadata["metric_semantics"]
         if "state_cache" in report.metadata:
             native["state_cache"] = report.metadata["state_cache"]
+    # Compiler-resolved geometry is prediction provenance even when a runner
+    # returns only metrics, or raw-report capture was disabled.
+    state_sizes = {
+        role: metadata["state_cache"]
+        for role, metadata in spec.backend_deployment.performance_model_metadata.items()
+        if isinstance(metadata, dict) and "state_cache" in metadata
+    }
+    if state_sizes:
+        native = {**native, "state_cache": state_sizes}
     # The aggregated or the prefill worker hosts the measured frontend stages.
     for role in ("aggregated", "prefill"):
         vl = (spec.backend_deployment.performance_model_metadata.get(role) or {}).get("vl")

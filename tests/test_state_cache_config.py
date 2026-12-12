@@ -856,14 +856,21 @@ def local_k3_prediction(tmp_path):
     return raw
 
 
-@pytest.mark.parametrize("authored_state", [False, True])
-def test_prediction_preserves_runner_owned_state_geometry(local_k3_prediction, authored_state, recwarn):
+@pytest.mark.parametrize("supports_state_cache", [False, True])
+@pytest.mark.parametrize("state_mode", ["omitted_fixed", "omitted_default", "authored"])
+def test_prediction_preserves_runner_owned_state_geometry(
+    local_k3_prediction, supports_state_cache, state_mode, recwarn
+):
     from aisim.predict import run_prediction
     from aisim.sweeper.replay import ReplayReport, RunnerCapabilities
 
     raw = local_k3_prediction
+    cache = raw["engine"]["workers"]["aggregated"]["kv_cache"]
+    if state_mode == "omitted_default":
+        cache["capacity"] = {"type": "default"}
+    authored_state = state_mode == "authored"
     if authored_state:
-        raw["engine"]["workers"]["aggregated"]["kv_cache"]["state_cache"] = {}
+        cache["state_cache"] = {}
 
     class Runner:
         spec = None
@@ -880,7 +887,9 @@ def test_prediction_preserves_runner_owned_state_geometry(local_k3_prediction, a
         created = False
 
         def capabilities(self):
-            return RunnerCapabilities(supported_backend_topologies=(("vllm", "agg"),))
+            return RunnerCapabilities(
+                supported_backend_topologies=(("vllm", "agg"),), supports_state_cache=supports_state_cache
+            )
 
         def create(self, worker_id):
             self.created = True
@@ -888,7 +897,7 @@ def test_prediction_preserves_runner_owned_state_geometry(local_k3_prediction, a
 
     injected_runner, factory = Runner(), Factory()
     config = CorePredictionConfig.model_validate(raw)
-    if authored_state:
+    if authored_state and not supports_state_cache:
         with pytest.raises(ValueError, match="runner does not support state_cache"):
             run_prediction(config, stack="custom", runner_factory=factory)
         assert not factory.created
@@ -896,9 +905,90 @@ def test_prediction_preserves_runner_owned_state_geometry(local_k3_prediction, a
         result = run_prediction(config, stack="custom", runner_factory=factory)
         assert result.summary["completed_requests"] == 2
         assert result.replay_spec == injected_runner.spec
-        assert "state_cache" not in injected_runner.spec.backend_deployment.agg_engine_args
+        args = injected_runner.spec.backend_deployment.agg_engine_args
+        if authored_state:
+            assert args["state_cache"]["bytes_per_request"] > 0
+            assert result.native["state_cache"]["aggregated"]["source"] == "inferred"
+        else:
+            assert "state_cache" not in args
+            assert "state_cache" not in result.native
         assert injected_runner.closed
         assert not [warning for warning in recwarn if "estimates state at" in str(warning.message)]
+
+
+@pytest.mark.parametrize("include_raw_report", [False, True])
+@pytest.mark.parametrize("pd", [False, True])
+def test_opted_in_runner_retains_default_state_estimate_in_saved_result(
+    local_k3_prediction, tmp_path, include_raw_report, pd
+):
+    from aisim.output import write_prediction_report
+    from aisim.predict import run_prediction
+    from aisim.sweeper.replay import ReplayOutputRequirements, ReplayReport, RunnerCapabilities
+
+    if pd:
+        _to_pd(local_k3_prediction)
+
+    class Runner:
+        def run(self, spec, *, output_requirements=None):
+            return ReplayReport(metrics={"completed_requests": 2, "total_output_tokens": 4})
+
+        def close(self):
+            pass
+
+    class Factory:
+        def capabilities(self):
+            return RunnerCapabilities(
+                supported_backend_topologies=(("vllm", "agg"), ("vllm", "disagg")),
+                supports_state_cache=True,
+                uses_compiler_state_cache_estimate=True,
+            )
+
+        def create(self, worker_id):
+            return Runner()
+
+    with pytest.warns(UserWarning, match="estimates state at") as caught:
+        result = run_prediction(
+            CorePredictionConfig.model_validate(local_k3_prediction),
+            stack="custom",
+            runner_factory=Factory(),
+            output_requirements=ReplayOutputRequirements(include_raw_report=include_raw_report),
+        )
+    write_prediction_report(tmp_path, result.native)
+    saved = json.loads((tmp_path / "prediction.json").read_text())
+    roles = ("prefill", "decode") if pd else ("aggregated",)
+    assert set(saved["state_cache"]) == set(roles)
+    assert len(caught) == len(roles)
+    for role in roles:
+        state = saved["state_cache"][role]
+        assert state == result.replay_spec.backend_deployment.performance_model_metadata[role]["state_cache"]
+        assert state["source"] == "default_estimate"
+        assert state["warning"] in {str(warning.message) for warning in caught}
+
+
+@pytest.mark.parametrize("timing", [_FIXED_TIMING, {"type": "polynomial"}])
+def test_custom_timing_keeps_token_only_cache_without_checkpoint_validation(
+    local_k3_prediction, timing, monkeypatch, recwarn
+):
+    from aisim.predict import run_prediction
+    from aisim_core.sdk import models
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("custom timing must not inspect the checkpoint for default state sizing")
+
+    monkeypatch.setattr(models, "_get_model_info", unexpected)
+    local_k3_prediction["engine"].pop("database_mode")
+    worker = local_k3_prediction["engine"]["workers"]["aggregated"]
+    worker["timing"] = timing
+    worker["kv_cache"].update(block_size=64, bytes_per_token=16)
+    result = run_prediction(
+        CorePredictionConfig.model_validate(local_k3_prediction),
+        stack="engine",
+        runner_factory=EngineReplayRunnerFactory(),
+    )
+    assert (result.summary["completed_requests"], result.summary["total_output_tokens"]) == (2, 4)
+    assert "state_cache" not in result.replay_spec.backend_deployment.agg_engine_args
+    assert "state_cache" not in result.native
+    assert not [warning for warning in recwarn if "estimates state at" in str(warning.message)]
 
 
 def test_concurrent_state_estimates_preserve_warning_filters(local_k3_prediction, monkeypatch):

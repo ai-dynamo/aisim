@@ -1104,7 +1104,11 @@ and scheduler steps for their working-state copies.
 Native Replay refuses Kimi K3 without request-state geometry, because token KV
 capacity does not hold the KDA state. `aisim predict` therefore sizes the state
 itself when a Kimi K3 configuration sets no `state_cache` and the selected runner
-supports state-cache geometry. The result is the one `state_cache: {}` resolves,
+opts into compiler sizing. The native engine opts in; optional runners retain
+ownership of missing geometry unless they separately opt in through
+[`uses_compiler_state_cache_estimate`](../../adapters/runner-abi.md#capabilities).
+Supporting explicit state-cache geometry alone does not enable the estimate.
+The result is the one `state_cache: {}` resolves,
 and the same rules apply, such as fixed capacity. The prediction then:
 
 - prints a warning that names the estimated bytes per request per rank and the
@@ -1140,11 +1144,13 @@ that profile's cache geometry. In P/D, if only one role restores an FPM profile,
 adding the default estimate to its peer fails validation: `state_cache` must be
 set on both prefill and decode workers. Automatic estimation does not bridge
 this mixed case; configure a supported, compatible cache layout for both roles.
-Other eligible roles use the estimate. These cases keep the native check and
-need explicit geometry: Kimi K3.1, another backend, a custom timing model, a
-configuration with `engine.fpm_profile` (the profile's memory resources decide)
-and `aisim recommend`. A configuration that the estimate cannot size reports
-the rule it does not meet.
+Other eligible roles use the estimate. Kimi K3.1, another backend, a
+configuration with `engine.fpm_profile` (the profile's memory resources decide),
+and `aisim recommend` keep the existing native checks and geometry requirements.
+Fixed and polynomial timing skip checkpoint-based state validation and the
+default estimate; they retain their existing cache behavior, including a
+token-only cache when no state geometry is configured. A configuration that the
+estimate cannot size reports the rule it does not meet.
 
 ### State pool from recorded runtime memory
 
