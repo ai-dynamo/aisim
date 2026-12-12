@@ -912,6 +912,57 @@ def _check_paths(root: Path) -> None:
             pending.extend(path.iterdir())
 
 
+def _retained_collector_hardware_matches(root: Path, hardware: Path) -> bool | None:
+    """Compare hardware with hashed collector admission and retained placement.
+
+    Pending-memory support plans did not record capacity, but their collector
+    plans did. Selection here does not replace the collector's full resume gate.
+    """
+    from collector.fpm_forward.repeatability import load_repeatability_source
+    from collector.fpm_forward.runner import CHECKPOINT_SCHEMA, FPM_MANIFEST_FILENAME
+    from collector.fpm_forward.runtime_probe import _node_layout, _rendered_node_layout
+
+    spec = yaml.safe_load(hardware.read_text())
+    verified = False
+    for checkpoint in (root / "fpm-checkpoint").rglob("fpm_forward*.json"):
+        saved = json.loads(checkpoint.read_text())
+        digest = saved.get("plan_sha256")
+        if (
+            saved.get("schema") != CHECKPOINT_SCHEMA
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        ):
+            raise ValueError("invalid retained collector checkpoint identity")
+        campaign = root / "fpm-artifacts" / digest[:16]
+        if checkpoint.name == "fpm_forward_smoke.json":
+            campaign /= "smoke"
+        plan = load_repeatability_source(campaign)
+        if plan.sha256 != digest:
+            raise ValueError("retained collector plan differs from its checkpoint")
+        capacities = {
+            estimate.gpu_capacity_bytes
+            for decision in plan.topology_memory_admission
+            for estimate in decision.estimates
+        }
+        if not capacities or None in capacities:
+            raise ValueError("retained collector admission has no verifiable GPU capacity")
+        if capacities != {spec["gpu"]["mem_capacity"]}:
+            return False
+        for cell in plan.cells:
+            entry = saved.get("cells", {}).get(cell.cell_id)
+            if entry is None:
+                continue
+            manifest = campaign / "cells" / cell.cell_id / FPM_MANIFEST_FILENAME
+            if entry.get("status") != "passed" and not manifest.exists():
+                continue  # The attempt was checkpointed before rendering.
+            if _rendered_node_layout(cell.topology.total_gpus, manifest) != _node_layout(
+                cell.topology.total_gpus, spec
+            ):
+                return False
+        verified = True
+    return True if verified else None
+
+
 def check_plan(
     request: SupportRequest, root: Path, *, allow_missing: bool = False, for_collection: bool = False
 ) -> Path | None:
@@ -1015,10 +1066,7 @@ def check_plan(
         return None
     if saved.fpm_profile is not None and saved.system_spec is None:
         campaign_hardware = root / "systems" / f"{saved.identity.gpu}.yaml"
-        if (
-            matched_planner <= _PlannerVersion.BEFORE_CAMPAIGN_HARDWARE
-            and saved.profile_deployment().resources.memory_ready
-        ):
+        if matched_planner <= _PlannerVersion.BEFORE_CAMPAIGN_HARDWARE:
             # Capacity-only historical renderings cannot distinguish node layouts.
             # Vary the source within the matched presentation: a CLI rename or
             # an older cache bound must not hide an otherwise matching candidate.
@@ -1048,17 +1096,23 @@ def check_plan(
                         raise
                     continue
                 if rendered == prior:
+                    from collector.fpm_forward.runtime_probe import _node_layout
+
+                    try:
+                        _node_layout(saved.worker_gpus, yaml.safe_load(hardware.read_text()))
+                    except ValueError:
+                        continue  # A capacity match may still be impossible to place.
+                    if not saved.profile_deployment().resources.memory_ready:
+                        retained = _retained_collector_hardware_matches(root, hardware)
+                        if retained is False or (retained is None and hardware != campaign_hardware):
+                            continue
                     candidates.append(hardware)
+            if not candidates:
+                raise ValueError("no hardware candidate matches the retained legacy collection")
+            if len(candidates) == 1:
+                return candidates[0]
             if len(candidates) == 2:
-                layouts = []
-                for path in candidates:
-                    per_node = yaml.safe_load(path.read_text()).get("node", {}).get("num_gpus_per_node", 8)
-                    if type(per_node) is not int or per_node < 1:
-                        raise ValueError("legacy plan requires positive node.num_gpus_per_node")
-                    nodes = (saved.worker_gpus + per_node - 1) // per_node
-                    if saved.worker_gpus % nodes:
-                        raise ValueError("legacy plan GPUs must divide evenly across nodes")
-                    layouts.append({"nodes": nodes, "gpus_per_node": saved.worker_gpus // nodes})
+                layouts = [_node_layout(saved.worker_gpus, yaml.safe_load(path.read_text())) for path in candidates]
                 if layouts[0] != layouts[1]:
                     from collector.fpm_forward.runtime_probe import probe_node_layout
 

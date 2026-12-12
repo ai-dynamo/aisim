@@ -156,7 +156,7 @@ def msa_sparse_implementation(
     """
     if backend_name != "trtllm":
         return None
-    from aisim_core.sdk.perf_database import load_system_spec
+    from aisim_core.sdk.perf_database import load_hardware_spec
     from aisim_core.sdk.utils import get_model_config_from_model_path
 
     try:
@@ -171,7 +171,7 @@ def msa_sparse_implementation(
     # text-backbone architecture, the NVFP4 bundle the raw hub VL wrapper.
     if architecture not in ("MiniMaxM3ForCausalLM", "MiniMaxM3SparseForConditionalGeneration"):
         return None
-    spec = load_system_spec(system_name) if system_spec is None else system_spec
+    spec = load_hardware_spec(system_name) if system_spec is None else system_spec
     sm_version = spec.get("gpu", {}).get("sm_version")
     if sm_version is None:
         raise ValueError("MiniMax-M3 TRT-LLM generation requires gpu.sm_version in the selected hardware specification")

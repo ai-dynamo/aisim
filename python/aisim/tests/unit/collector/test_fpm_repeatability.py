@@ -3225,3 +3225,78 @@ def test_legacy_repeatability_rejects_retained_wrong_placement(legacy_campaign, 
     assert "sample node layout differs from the retained source" in attempt["error"]
     assert report["source_qualification"]["status"] != "qualified"
     assert len(calls) == 1
+
+
+def test_archived_v2_reassessment_does_not_require_unfrozen_source_manifests(legacy_campaign, tmp_path, monkeypatch):
+    calls = _fake_collector(monkeypatch)
+    freeze = repeatability.freeze_repeatability_plan
+
+    def historical_freeze(*args, **kwargs):
+        kwargs["bind_source_placement"] = False
+        return freeze(*args, **kwargs)
+
+    kwargs = _args(legacy_campaign, tmp_path, samples=2)
+    with monkeypatch.context() as historical:
+        historical.setattr(repeatability, "freeze_repeatability_plan", historical_freeze)
+        report = repeatability.run_repeatability(**kwargs)
+    frozen = json.loads((kwargs["output_dir"] / repeatability.PLAN_FILENAME).read_text())
+    assert all("source_placement" not in cell for cell in frozen["cells"])
+    for manifest in legacy_campaign[1].glob("cells/*/k8s_deploy.yaml"):
+        manifest.unlink()
+    assert (
+        repeatability.assess_repeatability(frozen, report, cv_threshold=0.05)["source_qualification"]["status"]
+        == "qualified"
+    )
+    assert repeatability.run_repeatability(**kwargs, resume=True)["source_qualification"]["status"] == "qualified"
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_source_manifest_cannot_replace_attempt_placement(legacy_campaign, tmp_path, monkeypatch, when):
+    plan, source, _ = legacy_campaign
+    hardware = __import__("aisim_core.sdk.perf_database", fromlist=["load_hardware_spec"]).load_hardware_spec(
+        plan.system
+    )
+    hardware["node"]["num_gpus_per_node"] = 4
+    wrong = replace(plan, _execution_system_spec_json=json.dumps(hardware))
+    rendered = tmp_path / "replacement"
+    rendered.mkdir()
+    runner._render_cell(wrong, wrong.cells[0], rendered, {})
+    manifest = source / "cells" / plan.cells[0].cell_id / "k8s_deploy.yaml"
+
+    def replace_manifest(*_):
+        shutil.copyfile(rendered / "k8s_deploy.yaml", manifest)
+
+    calls = _fake_collector(monkeypatch, mutate=replace_manifest if when == "after" else None)
+    kwargs = _args(legacy_campaign, tmp_path, samples=2)
+    if when == "before":
+        replace_manifest()
+        with pytest.raises(ValueError, match="source manifest node layout differs"):
+            repeatability.run_repeatability(**kwargs)
+        assert not calls
+    else:
+        report = repeatability.run_repeatability(**kwargs)
+        assert report["source_qualification"]["status"] != "qualified"
+        assert len(calls) == 1
+        frozen = json.loads((kwargs["output_dir"] / repeatability.PLAN_FILENAME).read_text())
+        with pytest.raises(ValueError, match="source manifest node layout differs"):
+            repeatability.assess_repeatability(frozen, report, cv_threshold=0.05)
+        with pytest.raises(ValueError, match="source manifest node layout differs"):
+            repeatability.run_repeatability(**kwargs, resume=True)
+
+
+def test_new_repeatability_freeze_binds_source_manifest_digest(legacy_campaign, tmp_path, monkeypatch):
+    calls = _fake_collector(monkeypatch)
+    kwargs = _args(legacy_campaign, tmp_path, samples=2)
+    report = repeatability.run_repeatability(**kwargs)
+    frozen = json.loads((kwargs["output_dir"] / repeatability.PLAN_FILENAME).read_text())
+    selected = frozen["cells"][0]
+    placement = selected["source_placement"]
+    assert placement["layout"] == {"nodes": 1, "gpus_per_node": 8}
+    manifest = Path(placement["manifest"]["path"])
+    manifest.write_text(manifest.read_text() + "\n# changed after collection\n")
+    with pytest.raises(ValueError, match="source artifacts changed"):
+        repeatability.assess_repeatability(frozen, report, cv_threshold=0.05)
+    with pytest.raises(ValueError, match="source artifacts changed"):
+        repeatability.run_repeatability(**kwargs, resume=True)
+    assert len(calls) == 2

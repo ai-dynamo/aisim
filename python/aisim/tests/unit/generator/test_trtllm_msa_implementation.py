@@ -251,3 +251,44 @@ def test_naive_generator_carries_the_algorithm_on_every_system():
             model_name="MiniMaxAI/MiniMax-M3", total_gpus=8, system_name=system, backend_name="trtllm", mode="agg"
         )
         assert params["ModelConfig"]["msa_sparse_algorithm"] == "minimax_m3"
+
+
+@pytest.mark.parametrize("source", ["sdk", "env"])
+@pytest.mark.parametrize("sm_version", [90, 100])
+def test_optimized_m3_uses_the_same_selected_hardware_as_naive(tmp_path, monkeypatch, source, sm_version):
+    from aisim.generator.api import generate_from_request
+    from aisim.generator.module_bridge import _msa_sparse_implementation
+    from aisim.generator.naive import build_naive_generator_params
+    from aisim.generator.request import ModelFacts, from_sweeper_candidate
+    from aisim_core.sdk import perf_database
+
+    from .test_sweeper_request import _agg_candidate
+
+    spec = {"gpu": {"mem_capacity": 200_000_000_000, "sm_version": sm_version}, "node": {"num_gpus_per_node": 8}}
+    (tmp_path / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)] if source == "sdk" else None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    if source == "env":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation data"))
+    expected = "msa" if sm_version == 100 else None
+    assert _msa_sparse_implementation(_FakeTask()) == expected
+    naive = build_naive_generator_params("MiniMaxAI/MiniMax-M3", 8, "b200_sxm", "trtllm", backend_version=_RC29)
+    assert naive["ModelConfig"].get("msa_sparse_implementation") == expected
+    request = from_sweeper_candidate(
+        _agg_candidate(
+            model_name="MiniMaxAI/MiniMax-M3",
+            backend="trtllm",
+            backend_version=_RC29,
+            hardware_sku="b200_sxm",
+            moe_ep=2,
+            adapters={},
+        ),
+        workload={"isl": 4000, "osl": 1000},
+        model_facts=ModelFacts(is_moe=True, architecture="MiniMaxM3ForCausalLM"),
+        generator_overrides={"K8sConfig": {"k8s_image": "example/trtllm:1.3.0rc29"}},
+    )
+    assert _engine_yaml(generate_from_request(request))["sparse_attention_config"] == {
+        "algorithm": "minimax_m3",
+        **({"implementation": expected} if expected else {}),
+    }

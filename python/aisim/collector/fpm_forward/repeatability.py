@@ -334,6 +334,7 @@ def freeze_repeatability_plan(
     max_attempts_per_sample: int = 2,
     source_agreement_threshold: float = 0.05,
     observation_evidence_version: int = 2,
+    bind_source_placement: bool = True,
 ) -> dict[str, Any]:
     """Inspect validated source artifacts and return a deterministic frozen plan."""
     if type(observation_evidence_version) is not int or observation_evidence_version not in {1, 2}:
@@ -427,6 +428,11 @@ def freeze_repeatability_plan(
                     name: file_evidence(cell_dir / name) if (cell_dir / name).is_file() else None
                     for name in _LAUNCH_FILES
                 },
+                **(
+                    {"source_placement": _freeze_source_placement(source_plan, cell, cell_dir)}
+                    if bind_source_placement
+                    else {}
+                ),
                 "execution": inspect_execution_evidence(
                     cell, cell_dir / "raw", collection, plan=source_plan, evidence_version=observation_evidence_version
                 ),
@@ -595,15 +601,57 @@ def _sample_evidence(plan: FPMCollectionPlan, selected: dict[str, Any], director
     }
 
 
+def _source_node_layout(cell, directory):
+    # The launcher is already part of schema-v2's frozen source_launch. Unlike
+    # the live Kubernetes manifest, it remains available in existing archives.
+    counts = re.findall(r"^export FPM_NODE_COUNT=(.*)$", (directory / "fpm_env.sh").read_text(), re.MULTILINE)
+    if len(counts) != 1 or re.fullmatch(r"[1-9][0-9]*", counts[0]) is None or cell.topology.total_gpus % int(counts[0]):
+        raise ValueError("repeatability source launcher has invalid node layout")
+    nodes = int(counts[0])
+    return {"nodes": nodes, "gpus_per_node": cell.topology.total_gpus // nodes}
+
+
+def _freeze_source_placement(plan, cell, directory):
+    from .runtime_probe import _node_layout, _rendered_node_layout
+
+    layout = _source_node_layout(cell, directory)
+    manifest = directory / FPM_MANIFEST_FILENAME
+    if _rendered_node_layout(cell.topology.total_gpus, manifest) != layout or (
+        plan.system_spec is not None and _node_layout(cell.topology.total_gpus, plan.system_spec) != layout
+    ):
+        raise ValueError("repeatability source manifest node layout differs from its frozen launcher or hardware")
+    return {"layout": layout, "manifest": file_evidence(manifest)}
+
+
+def _verify_source_placement(plan, selected, source):
+    cell = plan.cells[0]
+    directory = source / "cells" / cell.cell_id
+    if file_evidence(directory / "fpm_env.sh") != selected["source_launch"]["fpm_env.sh"]:
+        raise ValueError("repeatability source launcher changed")
+    layout = _source_node_layout(cell, directory)
+    if "source_placement" in selected:
+        placement = selected["source_placement"]
+        if layout != placement["layout"] or file_evidence(directory / FPM_MANIFEST_FILENAME) != placement["manifest"]:
+            raise ValueError("repeatability source placement evidence changed")
+    return layout
+
+
 def _verify_sample_placement(plan, selected, directory, source):
     from .runtime_probe import _rendered_node_layout
 
+    if "source_placement" not in selected and selected["source_launch"].get("fpm_env.sh") is None:
+        # Offline assessment preserves the original archive's evidence scope.
+        # Launching a new sample still requires _verify_source_placement below.
+        return
     cell = plan.cells[0]
-    original = source / "cells" / selected["cell_id"] / FPM_MANIFEST_FILENAME
-    sample = directory / "artifacts" / plan.sha256[:16] / "cells" / cell.cell_id / FPM_MANIFEST_FILENAME
-    if _rendered_node_layout(cell.topology.total_gpus, sample) != _rendered_node_layout(
-        cell.topology.total_gpus, original
-    ):
+    sample = directory / "artifacts" / plan.sha256[:16] / "cells" / cell.cell_id
+    if "source_placement" not in selected and not (sample / "fpm_env.sh").exists():
+        return  # Older sample evidence also allowed an absent launcher.
+    wanted = _verify_source_placement(plan, selected, source)
+    layouts = [_source_node_layout(cell, sample)]
+    if "source_placement" in selected:
+        layouts.append(_rendered_node_layout(cell.topology.total_gpus, sample / FPM_MANIFEST_FILENAME))
+    if any(layout != wanted for layout in layouts):
         raise ValueError("repeatability sample node layout differs from the retained source render")
 
 
@@ -1193,6 +1241,7 @@ def assess_repeatability(
         frozen_plan["source_campaign_dir"],
         frozen_plan["source_checkpoint"]["path"],
         observation_evidence_version=frozen_plan.get("observation_evidence_version", 1),
+        bind_source_placement=all("source_placement" in cell for cell in frozen_plan["cells"]),
         **frozen_plan["policy"],
     )
     if fresh != frozen_plan:
@@ -1361,6 +1410,7 @@ def run_repeatability(
         max_attempts_per_sample=max_attempts_per_sample,
         source_agreement_threshold=source_agreement_threshold,
         observation_evidence_version=observation_evidence_version,
+        bind_source_placement=previous is None or all("source_placement" in cell for cell in previous["cells"]),
     )
     source = Path(source_campaign_dir).expanduser().resolve()
     if root.is_relative_to(source) or source.is_relative_to(root):
@@ -1493,8 +1543,7 @@ def run_repeatability(
                     # Bind the exact preview hardware to execution without changing
                     # the legacy serialized plan or its measurement identity.
                     plan = replace(plan, _execution_system_spec_json=json.dumps(load_hardware_spec(plan.system)))
-                source_manifest = source / "cells" / selected["cell_id"] / FPM_MANIFEST_FILENAME
-                source_layout = _rendered_node_layout(plan.cells[0].topology.total_gpus, source_manifest)
+                source_layout = _verify_source_placement(plan, selected, source)
                 with tempfile.TemporaryDirectory(prefix="aisim-repeatability-placement-") as preview:
                     preview_dir = Path(preview)
                     _render_cell(plan, plan.cells[0], preview_dir, generator_overrides, resolve_environment=False)

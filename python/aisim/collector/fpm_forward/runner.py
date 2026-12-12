@@ -2171,6 +2171,14 @@ def _render_cell(
     # A Dynamo release is provenance, not collection compatibility or template
     # intent. Strip it before schema defaults can derive an image/backend from it.
     overrides.pop("generator_dynamo_version", None)
+    system_spec = getattr(plan, "system_spec", None)
+    if system_spec is None and getattr(plan, "fpm_profile", None) is None:
+        from aisim_core.sdk.perf_database import load_system_spec
+
+        # Profile-free campaigns predate hardware-only roots. Preserve their
+        # operation-data lookup so an environment hardware override cannot move
+        # pending cells under an unchanged historical plan hash.
+        system_spec = load_system_spec(plan.system)
     # The Generator owns deployment rendering, but its naive serving defaults
     # intentionally synthesize max batch/token/sequence limits from an SLA.
     # Native self-benchmarking must instead observe the limits resolved by the
@@ -2191,7 +2199,7 @@ def _render_cell(
         # plan.model_path — which may identify a checkpoint reachable only
         # inside the cluster (--fpm-model-config campaigns).
         model_config=plan.capability.model_config.parsed_payload(),
-        system_spec=getattr(plan, "system_spec", None),
+        system_spec=system_spec,
     )
     request = from_legacy_params(params, plan.backend)
     request = replace(

@@ -1772,3 +1772,143 @@ def test_legacy_terminal_publication_survives_pruned_cell_manifests(
             entry.resolve_run_inputs(args, None)
         assert len(validated) == 1
     assert not (campaign / "cells").exists()
+
+
+@pytest.mark.parametrize("change", [None, "capacity", "placement"])
+def test_pending_memory_legacy_campaign_selects_retained_collector_hardware(
+    tmp_path, monkeypatch, no_models_or_timing_data, change
+):
+    from collector.fpm_forward.repeatability import load_repeatability_source
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    from aisim.support import fpm, plan
+    from aisim.support.schema import SupportRequest
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    profile = _profile()
+    for deployment in profile["deployments"]:
+        for key in ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes"):
+            deployment["resources"].pop(key)
+    request = SupportRequest.model_validate(
+        {
+            "identity": {
+                "model": profile["model"],
+                "model_revision": profile["model_revision"],
+                "model_kind": "moe",
+                "framework_version": "0.25.1",
+                "gpu": "b200_sxm",
+                "interconnect": "NVLink",
+            },
+            "search": {
+                "tensor_parallel": 8,
+                "attention_data_parallel": 1,
+                "moe_tensor_parallel": 1,
+                "moe_expert_parallel": 8,
+                "context_length": 8192,
+            },
+            "collection": {"gpu_memory_utilization": 0.9},
+            "fpm_profile": profile,
+        }
+    )
+    assert not request.profile_deployment().resources.memory_ready
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    spec = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml").read_text())
+    spec["gpu"]["mem_capacity"] *= 2
+    hardware = sdk / "b200_sxm.yaml"
+    hardware.write_text(yaml.safe_dump(spec))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(sdk)])
+    root = tmp_path / "campaign"
+    _, documents = plan._plan_documents(request, root, planner=plan._PlannerVersion.BEFORE_OFFLINE_HARDWARE)
+    for relative, contents in documents.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+    command = fpm.fpm_cli_args(request, output_dir=root, plan_only=True, hardware_path=hardware)
+    _, (current, overrides) = fpm._resolve_execution(command)
+    saved = current.to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    campaign = root / "fpm-artifacts" / saved["sha256"][:16]
+    campaign.mkdir(parents=True)
+    (campaign / "collection-plan.json").write_text(json.dumps(saved))
+    archived = load_repeatability_source(campaign)
+    cell = archived.cells[0]
+    rendered = campaign / "cells" / cell.cell_id
+    rendered.mkdir(parents=True)
+    runner._render_cell(archived, cell, rendered, overrides)
+    checkpoint = root / "fpm-checkpoint/fpm_forward.json"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_text(
+        json.dumps(
+            {
+                "schema": runner.CHECKPOINT_SCHEMA,
+                "plan_sha256": archived.sha256,
+                "cells": {cell.cell_id: {"status": "passed", "attempt_id": "retained"}},
+            }
+        )
+    )
+    retained = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    if change == "capacity":
+        spec["gpu"]["mem_capacity"] += 1
+    elif change == "placement":
+        spec["node"]["num_gpus_per_node"] = 4
+    hardware.write_text(yaml.safe_dump(spec))
+    if change is None:
+        assert plan.check_plan(request, root, for_collection=True) == hardware.resolve()
+        recovered = runner.resume_legacy_profile_plan(
+            current, checkpoint, root / "fpm-artifacts", smoke=False, generator_overrides=overrides
+        )
+        assert recovered.sha256 == archived.sha256
+        assert recovered.system_spec == current.system_spec
+    else:
+        with pytest.raises(ValueError, match="no hardware candidate matches"):
+            plan.check_plan(request, root, for_collection=True)
+    assert retained == {p: p.read_bytes() for p in retained}
+
+
+def test_legacy_hardware_selector_discards_an_infeasible_sdk_layout(tmp_path, monkeypatch, no_models_or_timing_data):
+    from aisim.support import plan
+    from aisim.support.schema import SupportRequest
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    profile = _profile()
+    deployment = profile["deployments"][-1]
+    deployment.update(tp=16, moe_ep=16)
+    profile["deployments"] = [deployment]
+    request = SupportRequest.model_validate(
+        {
+            "identity": {
+                "model": profile["model"],
+                "model_revision": profile["model_revision"],
+                "model_kind": "moe",
+                "framework_version": "0.25.1",
+                "gpu": "b200_sxm",
+                "interconnect": "NVLink",
+            },
+            "search": {
+                "tensor_parallel": 16,
+                "attention_data_parallel": 1,
+                "moe_tensor_parallel": 1,
+                "moe_expert_parallel": 16,
+                "context_length": 8192,
+            },
+            "collection": {"gpu_memory_utilization": 0.9},
+            "fpm_profile": profile,
+        }
+    )
+    root = tmp_path / "campaign"
+    _, documents = plan._plan_documents(request, root, planner=plan._PlannerVersion.BEFORE_OFFLINE_HARDWARE)
+    for relative, contents in documents.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+    spec = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml").read_text())
+    spec["node"]["num_gpus_per_node"] = 6  # ceil(16/6)=3 nodes cannot divide TP16.
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    (sdk / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(sdk)])
+    assert plan.check_plan(request, root, for_collection=True) == root / "systems/b200_sxm.yaml"
