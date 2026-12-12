@@ -170,7 +170,12 @@ from aisim_core.sdk.rust_engine_step import (
 # - 32 (KDA FPM state precision): observed recurrent dtype appended to KdaOp.
 #   Kimi fused all-reduce appends tag 51. Earlier v32 readers reject this tag on decode.
 #   Fused MoE appends tag 52 with the same compatibility rule.
-# - 33 (Qwen3.8-Flash-Next): the Qwen3.8 module ops, the prefill host floor,
+# - 33 (MSA architecture identity): `MsaModuleOp` gained the checkpoint's own
+#   `architecture` between `scale_factor` and `num_heads` (positional bincode),
+#   so Qwen QSA rows resolve on their own identity instead of the hardcoded M3
+#   architecture.
+# - 34 (Qwen3.8-Flash-Next on SGLang; claimed 33 on its branch, renumbered
+#   after the MSA architecture identity took 33): the Qwen3.8 module ops, the prefill host floor,
 #   the MTP graph term and the TokenSwitch token-count branch; GdnOp's SGLang
 #   lane and verify-phase fields; EngineConfig carries the engine-wide
 #   `linear_attention_{prefill,decode,verify}_backend` selectors and

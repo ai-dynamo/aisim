@@ -114,8 +114,9 @@ CORE_SDK_LEAF_MODULES = [
     "models.nemotron_h",
     "models.nemotron_nas",
     "models.qwen35",
-    "models.qwen38_flash",
     "models.qwen3vl",
+    "models.qwen4_exp",
+    "models.qwen4_exp_sglang",
     "models.step3p7",
     "models.vit_ops",
     "operations.attention",
@@ -134,6 +135,7 @@ CORE_SDK_LEAF_MODULES = [
     "operations.msa",
     "operations.overlap",
     "operations.util_empirical",
+    "parallel_lists",
     "perf_database",
     # perf_interp.* retired with the Python per-call query stack (#1357 PR-5):
     # per-op interpolation lives in the compiled engine.

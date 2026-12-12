@@ -212,16 +212,6 @@ SKIPS: list[dict] = [
     # is packaged for this NVFP4 alias, so its cases fail at construction on
     # every run.
     {"backend": "vllm", "op": "moe", "model_name": "RadixArk/Qwen3.8-2.4T-A95B-NVFP4"},
-    # vLLM's MoE collector reads a packaged HF config for every model
-    # (vllm/collect_moe.py _load_model_moe_config), and the Qwen3.8-Flash-Next
-    # checkpoints are gated under a license that keeps their configs out of the
-    # repository, so every case fails at construction.
-    {"backend": "vllm", "op": "moe", "model": "Qwen4ExpForConditionalGeneration"},
-    # TRT-LLM's MoE collector builds the routed-expert layer serving builds for the
-    # architecture and raises for one it has no construction for
-    # (trtllm/collect_moe.py _serving_moe_layer); Qwen4ExpForConditionalGeneration
-    # has none, so every case fails as a block.
-    {"backend": "trtllm", "op": "moe", "model": "Qwen4ExpForConditionalGeneration"},
     # Only SGLang's MoE collector draws Zipf routing (sglang/collect_moe.py
     # _router_logits). TRT-LLM's and vLLM's raise "Unsupported distributed mode"
     # inside the token sweep, after the module build and TRT-LLM's autotune
@@ -465,11 +455,10 @@ SKIPS: list[dict] = [
     {"backend": "sglang", "op": "mhc_module", "model": "Glm5NextForConditionalGeneration"},
     # Qwen3.8-Flash-Next's hyper-connection is SGLang's GatedResidual
     # (layers/hyperconnection.py), whose mix/combine call sites only the SGLang
-    # mHC collector routes: the TRT-LLM collector drives DeepSeek-V4's sites and
-    # writes no architecture (its rows would be DeepSeek-V4 rows), and the vLLM
-    # collector refuses an architecture without an audited route
-    # (vllm/collect_mhc_module.py _require_audited_runtime), so every case fails.
-    {"backend": ["trtllm", "vllm"], "op": "mhc_module", "model": "Qwen4ExpForConditionalGeneration"},
+    # mHC collector routes: the vLLM collector refuses an architecture without an
+    # audited route (vllm/collect_mhc_module.py _require_audited_runtime), so every
+    # case fails. TRT-LLM leaves the whole model out (below).
+    {"backend": "vllm", "op": "mhc_module", "model": "Qwen4ExpForConditionalGeneration"},
     # SGLang refuses --qsa-indexer-dtype fp8_e4m3 at server start off SM90/SM100
     # ("requires a CUDA SM90/SM100 GPU", arg_groups/model_overrides/qwen4_exp.py:
     # 78-88; is_sm100 is capability major 10), so every FP8-indexer case of the
@@ -576,6 +565,12 @@ SKIPS: list[dict] = [
             "sgl-project/DeepSeek-V4-Pro-FP8",
         ],
     },
+    # TRT-LLM has no Qwen4-Exp model class, so it plans no op for Qwen3.8-Flash-Next
+    # (its MoE lane would otherwise price a model the framework cannot serve).
+    {"backend": "trtllm", "model": "Qwen4ExpForConditionalGeneration"},
+    # SGLang times Qwen3.8-Flash-Next's QSA as its own module table, not as an
+    # MSA module row; this collector has no SGLang QSA builder.
+    {"backend": "sglang", "op": _MSA_MODULE_OPS, "model": "Qwen4ExpForConditionalGeneration"},
 ]
 
 _RUN_KEYS = frozenset(("backend", "op", "sm", "sm_except"))

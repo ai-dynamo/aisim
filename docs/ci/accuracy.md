@@ -88,7 +88,9 @@ A branch matrix runs at most two campaigns
 at once, with separate wheels, artifacts, and provenance. Main reuses a qualified
 amd64 wheel for its exact SHA when available, even while nightly staging waits for
 approval; otherwise it builds one. Each release builds its own wheel. Both the
-AISim replay and bundled legacy AIC baseline use their branch's wheel. Manual
+AISim replay and bundled legacy AIC baseline use their branch's wheel. The
+baseline is optional per wheel: a wheel without the legacy CLI is evaluated by
+replay only, as described below. Manual
 runs evaluate one explicit `main` or `release/*` SHA from the trusted main workflow.
 
 Campaign jobs use the configured `CI_JOB_CONTAINER_IMAGE`, Python 3.12, and
@@ -102,6 +104,34 @@ Baseline provenance records the selected API, adapter, and actual console entry 
 the public summary retains that entry point. Wheel byte checks and imports run before downloading measurements.
 No PostgreSQL client or database dump is needed. Artifact upload
 uses the output directory so the runner container hook remaps the full path.
+
+A wheel that contains no `<package>/legacy_cli/api.py` (or `aiconfigurator/cli/api.py`)
+has no baseline, and the campaign still evaluates it:
+
+- Its identity records `baseline_api`, `config_adapter` and `cli_entry_point` as
+  `null`. The runtime byte and import checks are unchanged. AgentX campaigns,
+  which run replay only, use the same identity check.
+- Each point runs the replay prediction only. Its AIC result is recorded like any
+  other unsupported AIC row (for example MTP): `aic_status: "unsupported"` and no
+  AIC latency. The database version comes from `aisim_core.sdk.perf_database`.
+- The public summary has the same fields. `aic_source` keeps the repository,
+  branch and commit and omits the optional `cli_entry_point`; every point has
+  `aic_status: "unsupported"` and the AIC point counts are 0. The overview builder
+  rejects such a run if any row reports another AIC status, and rejects a runtime
+  that omits the three baseline fields instead of setting them to `null`.
+- Pages preparation, the site builder and the dashboard accept that summary
+  without a change to their rules: an entry point, when present, must still be
+  one of the known legacy entry points, and `null` is still rejected. The
+  dashboard's provenance panel reports "No CLI entry point recorded. All published
+  AIC points are unsupported." when the unfiltered point statuses support that
+  claim. Historical summaries can omit the entry point even when the wheel
+  shipped the CLI.
+- Only the source-resolved selection policies support such a wheel. The
+  pre-resolved policy (`latest-complete-config-run-v1`) builds its replay request
+  with the legacy adapter and stops before selecting points.
+
+A wheel that still contains the legacy CLI, such as an older release branch,
+produces the same baseline series as before.
 
 Each branch prepares measurements once and runs four independent prediction
 shards, with two CPU workers per shard and `fail-fast: false`. For revisions
@@ -162,6 +192,17 @@ The credentialed part of the campaign is a default-branch job, not a PR workflow
   preview results are never published. Evaluated-checkout requirements are installed
   only after the last step that holds the token in the aggregation and qualification
   jobs, so install-time code cannot reach it there.
+- **Model configurations.** The `shards` and `agentx` jobs also receive
+  `AISIM_PRIVATE_TEST_CONFIGS` and its numbered parts, the model configurations,
+  which a wheel does not distribute (see
+  [how tests read them](release.md#tests-read-a-private-copy-from-an-actions-secret)).
+  One step runs `main`'s `scripts/ci/private_test_configs.py` on the trusted
+  interpreter and adds the files to the evaluated wheel's `model_configs`
+  directory, creating it when the wheel has none; it never replaces a file that
+  an older wheel ships. The evaluated code reads
+  those files afterwards, so they have the same residual exposure as the
+  measurement tables. Without the secret the predictors read these configurations
+  from Hugging Face.
 - **Data layout.** Measurements are read through `aisim_core.data`. The pin file
   names the layout: `legacy-inferencex` (the default, today's cache) or `aisim-e2e/v1`
   once the migrated dataset is published and the pin is changed.
@@ -572,31 +613,6 @@ and unavailable branches. Main retains the existing data path, and release
 data lives under `data/fpe-support-matrix/branches/release/<version>/`.
 Repository previews package main's committed snapshot only and require no
 GitHub credentials or artifact downloads.
-
-
-
-## Legacy AIC snapshot provenance
-
-The Legacy AIC Support Matrix displays a **Historical snapshot** and
-**Qualification not recorded**. Its **Latest data change** timestamp is the
-commit time of the most recent change to its index or an indexed CSV, with a
-link to that data commit. It is not the website build time or evidence of a
-complete matrix rerun. No full-matrix generation time or qualification report
-was recorded for the retained legacy data.
-
-The Pages builder adds this provenance to the packaged
-`data/support-matrix/index.json`. Website-only changes do not refresh the data
-date. A build with modified/untracked data, a shallow Git history, or no Git
-history leaves the date unavailable. Direct source-tree previews also show the
-missing-date state because the committed legacy index contains no provenance.
-
-To reproduce the browser checks, install Chromium with
-`uv run --python 3.12 --with playwright playwright install chromium`, then run
-`uv run --python 3.12 --with playwright python scripts/pages/check_legacy_support_matrix_browser.py`.
-The script builds a temporary site and verifies real data, commit links, missing
-and malformed metadata, calendar-date boundaries, and unchanged matrix rows.
-Use `--browser-executable /path/to/chrome` to reuse an installed browser, or
-`--screenshot /path/to/preview.png` to capture the real page before test fixtures.
 
 ## Weekly accuracy report
 

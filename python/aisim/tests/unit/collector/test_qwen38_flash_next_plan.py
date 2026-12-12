@@ -18,10 +18,11 @@ from collector.registry_types import PerfFile
 pytestmark = pytest.mark.unit
 
 ARCH = "Qwen4ExpForConditionalGeneration"
+BF16 = "Qwen/Qwen3.8-Flash-Next"
 FP8 = "Qwen/Qwen3.8-Flash-Next-FP8"
 RADIXARK = "RadixArk/Qwen3.8-Flash-Next-NVFP4"
 NVIDIA = "nvidia/Qwen3.8-Flash-Next-NVFP4"
-CHECKPOINTS = {FP8, RADIXARK, NVIDIA}
+CHECKPOINTS = {BF16, FP8, RADIXARK, NVIDIA}
 
 
 @pytest.fixture(autouse=True)
@@ -42,12 +43,13 @@ def test_gdn_state_dtype_is_part_of_the_case_identity():
         (case.phase, case.num_k_heads, case.num_v_heads, case.mamba_ssm_dtype) for case in cases if case.d_model == 2560
     )
     # TP 1, 2, 4 shard 16/48 heads to 16/48, 8/24, 4/12; each geometry once per state dtype.
+    # The float32 row also covers TP 8 (2/6 heads).
     expected = {
         (phase, k, v, dtype): 1
         for phase in ("context", "generation", "verify")
         for k, v in ((16, 48), (8, 24), (4, 12))
         for dtype in ("float32", "bfloat16")
-    }
+    } | {(phase, 2, 6, "float32"): 1 for phase in ("context", "generation", "verify")}
     assert dict(geometry) == expected
 
 
@@ -131,8 +133,9 @@ def test_sglang_gdn_verify_dispatch_mirrors_serving(sm, dtype, lanes):
     op_plan = plan("gdn", "sglang", sm)
     by_case = dict(zip(op_plan.cases, op_plan.dispatches, strict=True))
     verify = [case for case in _qwen38_gdn(op_plan.cases) if case.phase == "verify" and case.mamba_ssm_dtype == dtype]
-    # TP 1, 2 and 4, each on the default lane first (it also times the split and the conv).
-    assert len(verify) == 3
+    # TP 1, 2 and 4 (float32 also TP 8), each on the default lane first (it also times the
+    # split and the conv).
+    assert len(verify) == (4 if dtype == "float32" else 3)
     assert {by_case[case] for case in verify} == {lanes}
 
 
@@ -141,7 +144,7 @@ def test_sglang_gdn_verify_cases_sweep_requests_and_draft_tokens():
     verify = [case for case in _qwen38_gdn(op_plan.cases) if case.phase == "verify"]
     assert {(case.num_k_heads, case.num_v_heads, case.mamba_ssm_dtype) for case in verify} == {
         (k, v, dtype) for k, v in ((16, 48), (8, 24), (4, 12)) for dtype in ("float32", "bfloat16")
-    }
+    } | {(2, 6, "float32")}
     for case in verify:
         assert (case.d_model, case.d_conv, case.head_k_dim, case.head_v_dim) == (2560, 4, 128, 128)
         assert case.batch_sizes == VERIFY_REQUESTS
@@ -149,7 +152,7 @@ def test_sglang_gdn_verify_cases_sweep_requests_and_draft_tokens():
     # The verify rows pass the requests and the draft tokens to run_gdn_torch as its two sweeps.
     rows = [row for row in op_plan.rows if row[0] == "verify" and row[9] == FP8]
     assert {(tuple(row[7]), tuple(row[8])) for row in rows} == {(VERIFY_REQUESTS, VERIFY_DRAFT_TOKENS)}
-    assert len(rows) == 12  # 3 TP shards x 2 state dtypes x 2 lanes on SM100
+    assert len(rows) == 14  # (4 float32 + 3 bfloat16 TP shards) x 2 lanes on SM100
 
 
 @pytest.mark.parametrize("backend", ["trtllm", "vllm"])
@@ -160,11 +163,12 @@ def test_backends_without_a_verify_collector_leave_gdn_verify_cases_out(backend)
     assert any(region.reason == entry and region.cases > 0 for region in op_plan.removed)
 
 
-@pytest.mark.parametrize("backend", ["trtllm", "vllm"])
-def test_backends_without_a_state_dtype_leave_bfloat16_gdn_cases_out(backend):
-    op_plan = plan("gdn", backend, 100)
+def test_backends_without_a_state_dtype_leave_bfloat16_gdn_cases_out():
+    # vLLM only: TRT-LLM leaves the whole model out (no Qwen4-Exp model class).
+    op_plan = plan("gdn", "vllm", 100)
     assert {case.mamba_ssm_dtype for case in op_plan.cases} == {"float32"}
     assert any("mamba_ssm_dtype" in region.reason for region in op_plan.removed)
+    assert not _qwen38_gdn(plan("gdn", "trtllm", 100).cases)
 
 
 # --- MoE and GEMM ------------------------------------------------------------------
@@ -183,9 +187,9 @@ def _qwen38_moe(op_plan, *, zipf=False):
 @pytest.mark.parametrize(
     ("sm", "modes", "runner"),
     [
-        (90, {"fp8_block": FP8, "bfloat16": RADIXARK}, "triton"),
-        (100, {"fp8_block": FP8, "bfloat16": RADIXARK, "nvfp4": RADIXARK}, "flashinfer_trtllm"),
-        (103, {"fp8_block": FP8, "bfloat16": RADIXARK, "nvfp4": RADIXARK}, "flashinfer_trtllm"),
+        (90, {"fp8_block": FP8, "bfloat16": BF16}, "triton"),
+        (100, {"fp8_block": FP8, "bfloat16": BF16, "nvfp4": RADIXARK}, "flashinfer_trtllm"),
+        (103, {"fp8_block": FP8, "bfloat16": BF16, "nvfp4": RADIXARK}, "flashinfer_trtllm"),
     ],
 )
 def test_moe_plans_each_checkpoint_quant_mode_once_on_the_serving_runner(sm, modes, runner):
@@ -193,7 +197,8 @@ def test_moe_plans_each_checkpoint_quant_mode_once_on_the_serving_runner(sm, mod
     cases = _qwen38_moe(op_plan)
     assert cases
     # One owner per consumer key: the nvidia checkpoint's nvfp4 and fp8_block MTP
-    # layers time the same layers as RadixArk's and the FP8 checkpoint's.
+    # layers time the same layers as RadixArk's and the FP8 checkpoint's, and
+    # RadixArk's BF16 MTP experts the same layer as the BF16 checkpoint's.
     assert {case.moe_type: case.model_name for case in cases} == modes
     by_case = dict(zip(op_plan.cases, op_plan.dispatches, strict=True))
     assert {by_case[case] for case in cases} == {(runner,)}
@@ -282,10 +287,11 @@ def test_moe_routes_like_qwen2_moe_sparse_moe_block():
         assert layer.sglang_moe_scoring_func == "softmax"
 
 
-@pytest.mark.parametrize("backend", ["trtllm", "vllm"])
-def test_backends_that_cannot_build_the_moe_layer_leave_the_model_out(backend):
-    assert not _qwen38_moe(plan("moe", backend, 100))
-    assert ARCH in skips.models(backend, "moe", 100)
+def test_backends_that_cannot_build_the_moe_layer_leave_the_model_out():
+    assert not _qwen38_moe(plan("moe", "trtllm", 100))
+    assert ARCH in skips.models("trtllm", "moe", 100)
+    # vLLM builds the layer (Qwen4ExpForConditionalGeneration's MoE block).
+    assert _qwen38_moe(plan("moe", "vllm", 100))
 
 
 def test_gemm_plans_the_narrow_qwen38_widths():
@@ -293,7 +299,8 @@ def test_gemm_plans_the_narrow_qwen38_widths():
     assert {(1, 2560), (24, 2560), (48, 2560), (96, 2560)} <= widths
 
 
-@pytest.mark.parametrize("backend", ["sglang", "trtllm", "vllm"])
+# TRT-LLM leaves the whole model out (collector/skips.py).
+@pytest.mark.parametrize("backend", ["sglang", "vllm"])
 @pytest.mark.parametrize("sm", [90, 100, 103])
 def test_gemm_plans_the_fused_gdn_input_projection_widths(backend, sm):
     """SGLang runs the GDN in_proj_qkvz and in_proj_ba BF16 weights as one GEMM up to 1024
@@ -307,7 +314,7 @@ def test_gemm_plans_the_fused_gdn_input_projection_widths(backend, sm):
         if case.d_model == 2560
     }
     fused = {2 * nk * hk + 2 * nv * hv + 2 * nv for nk, hk, nv, hv in geometry}
-    assert fused == {16480, 8240, 4120}
+    assert fused == {16480, 8240, 4120, 2060}
     cases = [
         case
         for case in plan("gemm", backend, sm).cases

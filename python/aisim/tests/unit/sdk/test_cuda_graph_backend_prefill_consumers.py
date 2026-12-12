@@ -5,7 +5,7 @@
 
 These tests pin configuration transport, validation and the provenance note,
 not prediction accuracy. The launch-table selection and its labels are covered
-by the Rust ``qwen38`` unit tests and ``test_qwen38_flash.py``.
+by the Rust ``qwen38`` unit tests and ``test_qwen4_exp_sglang.py``.
 """
 
 import pytest

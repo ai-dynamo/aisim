@@ -14,8 +14,9 @@ from typing import Any
 
 from aisim_core._native import validate_afd_attention_tp, validate_afd_routing_location
 from aisim_core.sdk.common import DefaultHFModels
+from aisim_core.sdk.hf_model_files import HuggingFaceDownloadError
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
-from aisim_core.sdk.utils import _load_local_config, _load_pre_downloaded_hf_config
+from aisim_core.sdk.utils import _download_hf_config, _load_available_hf_config, _load_local_config
 
 from .capacity import (
     estimate_kv_bytes_per_token,
@@ -77,6 +78,9 @@ def prediction_to_replay_spec(
         raise ValueError("ngram speculation requires the offline engine stack without adapters")
     if config.engine.speculation is not None and execution_mode != "offline":
         raise ValueError("speculation requires offline execution")
+    warmup_policy = config.traffic.load.agentic_warmup_policy
+    if warmup_policy != "repeated_prefixes" and execution_mode != "offline":
+        raise ValueError(f"{warmup_policy} requires offline execution")
     if has_afd(config.engine.workers) and (adapter_specs or execution_mode != "offline"):
         raise ValueError("AFD roles require the offline engine stack without adapters")
     for role in ("aggregated", "prefill", "decode"):
@@ -280,15 +284,20 @@ def _extra_cpu_overhead(engine: EnginePredictionConfig) -> dict[str, JSONValue] 
     extra = getattr(engine, "extra_cpu_overhead", None)
     if extra is None or not extra.active:
         return None
-    return {"base_ms": extra.base_ms, "per_input_token_ms": extra.per_input_token_us / 1000.0}
+    payload: dict[str, JSONValue] = {"base_ms": extra.base_ms, "per_input_token_ms": extra.per_input_token_us / 1000.0}
+    if extra.jitter_ms:
+        payload["jitter_ms"] = extra.jitter_ms
+    return payload
 
 
 def _apply_measured_cpu_overhead(
     deployment: BackendDeploymentSpec, engine: EnginePredictionConfig, endpoint: str, host_cpu: str
 ) -> BackendDeploymentSpec:
-    """Fill the CPU-overhead stages the config leaves unset from the measured data of this exact deployment."""
-    if engine.tokenization is not None and engine.extra_cpu_overhead is not None:
-        return deployment  # the caller set both; caller-set fields always win
+    """Fill unset CPU-overhead stages and keep jitter on top of measured coefficients."""
+    configured_extra = engine.extra_cpu_overhead
+    fill_extra = configured_extra is None or configured_extra.jitter_only
+    if engine.tokenization is not None and not fill_extra:
+        return deployment
     if has_afd(engine.workers) or engine.workers.encoder is not None:
         return deployment
     worker = engine.workers.aggregated if engine.mode == "aggregated" else engine.workers.prefill
@@ -338,12 +347,15 @@ def _apply_measured_cpu_overhead(
             "base_ms": tokenization["base_ms"],
             "per_input_token_ms": tokenization["per_input_token_us"] / 1000.0,
         }
-    if engine.extra_cpu_overhead is None and measured.extra_cpu_overhead is not None:
+    if fill_extra and measured.extra_cpu_overhead is not None:
         extra = measured.extra_cpu_overhead
-        updates["extra_cpu_overhead"] = {
+        overhead = {
             "base_ms": extra["base_ms"],
             "per_input_token_ms": extra["per_input_token_us"] / 1000.0,
         }
+        if configured_extra is not None and configured_extra.jitter_ms:
+            overhead["jitter_ms"] = configured_extra.jitter_ms
+        updates["extra_cpu_overhead"] = overhead
     return replace(deployment, **updates) if updates else deployment
 
 
@@ -379,14 +391,29 @@ def _deployment(
     if mode == "disagg":
         from aisim_core.sdk.perf_database import load_system_spec
 
-        from .sweeper.forward_pass_estimator import resolve_systems_paths
+        from .sweeper.forward_pass_estimator import request_systems_paths, resolve_systems_paths
 
         workers = (engine.workers.prefill, engine.workers.decode)
+        resolve_role_versions = engine.backend_version is None and any(
+            worker is not None and (worker.hardware is not None or worker.timing.systems_paths is not None)
+            for worker in workers
+        )
         root_kwargs = {}
         for role, worker in zip(("prefill", "decode"), workers, strict=True):
             paths = engine.systems_paths
             if worker is not None and worker.timing.systems_paths is not None:
                 paths = worker.timing.systems_paths
+            # Expanding an unset root can fetch operation tables. Fixed and polynomial
+            # roles without overrides only need directory validation of explicit roots.
+            if (
+                worker is not None
+                and worker.timing.type != "default"
+                and worker.hardware is None
+                and paths is None
+                and not resolve_role_versions
+            ):
+                request_systems_paths(None)
+                continue
             # Only AIC timing reads operation tables; fixed and polynomial roles keep directory-only resolution.
             dataset_config = None
             if worker is not None and worker.timing.type == "default":
@@ -410,10 +437,7 @@ def _deployment(
                 and not load_system_spec(worker.hardware, **root_kwargs[role])
             ):
                 raise ValueError(f"unknown workers.{role}.hardware {worker.hardware!r}: no system configuration found")
-        if engine.backend_version is None and any(
-            worker is not None and (worker.hardware is not None or worker.timing.systems_paths is not None)
-            for worker in workers
-        ):
+        if resolve_role_versions:
             versions = {
                 role: resolve_backend_version(worker.hardware or engine.hardware, engine.backend, **root_kwargs[role])
                 for role, worker in zip(("prefill", "decode"), workers, strict=True)
@@ -525,7 +549,7 @@ def _state_metadata(
     return metadata
 
 
-def _afd_role(engine, worker, role):
+def _afd_role(engine, worker, role, workload):
     from .afd_config import afd_worker_runtime, afd_worker_timing
 
     afd = worker.afd
@@ -563,6 +587,13 @@ def _afd_role(engine, worker, role):
         and worker.parallelism.attention_data != topology.a_replica_count
     ):
         raise ValueError("parallelism.attention_data conflicts with the AFD A-replica count")
+    context_length = worker.context_length or engine.context_length
+    if context_length == "max":
+        fixed_workload = workload.get("source_type") == "synthetic" and workload.get("random_range_ratio", 1) == 1
+        if fixed_workload and "context_length" not in engine.model_fields_set:
+            context_length = None
+        else:
+            context_length = resolve_model_context_length(engine.model)
     performance_metadata: dict[str, dict[str, JSONValue]] = {
         role: {
             "provider": "afd",
@@ -573,14 +604,9 @@ def _afd_role(engine, worker, role):
             # the frozen measurement provenance.
             "model": engine.model,
             "hardware": engine.hardware,
-            # KV window for the native memory gate: the qualification reserves
-            # KV for the full context window per request — "max" resolves to
-            # the model's max context length.
-            "context_length": (
-                worker.context_length or engine.context_length
-                if isinstance(worker.context_length or engine.context_length, int)
-                else resolve_model_context_length(engine.model)
-            ),
+            # An omitted fixed-workload window lets the native memory gate
+            # reserve the measured request length separately from scheduler headroom.
+            "context_length": context_length,
             # Estimator policy passthrough for the afd provider: the
             # native path honors these verbatim.
             "estimator": {
@@ -711,7 +737,7 @@ def _roles_with_afd_deployment(engine, *, workload):
     for role in roles:
         worker = getattr(engine.workers, role)
         if is_afd_worker(worker):
-            raw, meta, topology = _afd_role(engine, worker, role)
+            raw, meta, topology = _afd_role(engine, worker, role, workload)
             metadata[role] = meta
             parallel[role] = {"type": "afd", **topology.provenance()}
             counts[role] = 1
@@ -1254,6 +1280,8 @@ def _worker_engine_args(
     if engine.nextn:
         payload["aic_nextn"] = engine.nextn
         payload["aic_nextn_accepted"] = engine.nextn_accepted
+        if engine.nextn_acceptance_sampling != "independent":
+            payload["nextn_acceptance_sampling"] = engine.nextn_acceptance_sampling
     host_offload = cache.host_offload
     if host_offload is not None or cache.hicache is not None:
         payload["kv_cache_bytes_per_token"] = _resolve_kv_bytes_per_token(
@@ -1347,8 +1375,8 @@ _SWA_PREFIX_ARCHITECTURES = frozenset({"DeepseekV4ForCausalLM", "DeepseekV41ForC
 
 def _swa_prefix_tails(engine: EnginePredictionConfig, worker: WorkerPredictionConfig, role: str) -> int | None:
     """SGLang keeps a DeepSeek-V4 sequence's sliding-window KV only at its tail, so a prefix hit ends
-    where a whole window is still cached. `auto` turns this on for a DeepSeek-V4 checkpoint whose
-    config is available offline, with SGLang's default of four tails per running request."""
+    where a whole window is still cached. `auto` turns this on for a DeepSeek-V4 checkpoint that is
+    a supported model or a local directory, with SGLang's default of four tails per running request."""
     configured = worker.kv_cache.swa_prefix_tails
     if configured is None:
         return None
@@ -1360,19 +1388,21 @@ def _swa_prefix_tails(engine: EnginePredictionConfig, worker: WorkerPredictionCo
         return None
     if configured != "auto":
         return configured
-    # Bundled or local configs only: resolving any other model path would download it. Only the
+    # Supported or local models only: resolving any other model path would download it. Only the
     # raw architecture is read, so a model without a performance model keeps SWA reuse off.
     try:
         if os.path.isdir(engine.model):
             raw = _load_local_config(engine.model)
         elif engine.model in DefaultHFModels:
-            raw = _load_pre_downloaded_hf_config(engine.model)
+            # AISim distributes no model config. The run of a supported model downloads this one anyway;
+            # without it here, a model's first run would replay without SWA reuse and every later run with it.
+            raw = _load_available_hf_config(engine.model) or _download_hf_config(engine.model)
         else:
             return None
     except json.JSONDecodeError as error:
         # A config that is present but corrupt is invalid input, not a model without SWA reuse.
         raise ValueError(f"{engine.model} config is not valid JSON: {error}") from error
-    except (OSError, ValueError):
+    except (OSError, ValueError, HuggingFaceDownloadError):
         # A missing or unreadable config is not a DeepSeek-V4 checkpoint `auto` can recognize.
         return None
     if not isinstance(raw, dict):

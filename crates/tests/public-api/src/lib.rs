@@ -239,13 +239,14 @@ mod tests {
         // v30: append native AFD communication ops and source-ordered pool plan.
         // v31: DsaModuleOp carries the physical attention backend identity.
         // v32: KdaOp carries recurrent_state_dtype. Kimi fused all-reduce and MoE append op tags 51 and 52.
-        // v33: append the Qwen3.8 QSA/PLE/HC module ops, the prefill host
+        // v33: MsaModuleOp carries the checkpoint's own architecture.
+        // v34: append the Qwen3.8 QSA/PLE/HC module ops, the prefill host
         //     floor, the MTP graph term, the TokenSwitch token-count branch
         //     and the MTP iteration term (tags 53 to 59); GdnOp gained the
         //     tail-appended SGLang linear_attention_backend lane and the
         //     verify-phase draft_tokens and verify, ReplaySSM and prefill
         //     lane selectors.
-        assert_eq!(ENGINE_SPEC_SCHEMA_VERSION, 33);
+        assert_eq!(ENGINE_SPEC_SCHEMA_VERSION, 34);
         assert_eq!(FPM_VERSION, 1);
         assert_eq!(ForwardPassMetrics::default().version, FPM_VERSION);
     }

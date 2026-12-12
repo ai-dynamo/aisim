@@ -403,7 +403,7 @@ def test_capacity_estimation_validates_lanes_through_the_model(monkeypatch):
 
 # --linear-attn-verify-backend and --enable-linear-replayssm-spec: carried to every
 # boundary the prefill and decode lanes reach. Qwen3.5 operators do not read them;
-# Qwen3.8-Flash-Next's GDN verify operators do (test_qwen38_flash.py).
+# Qwen3.8-Flash-Next's GDN verify operators do (test_qwen4_exp_sglang.py).
 VERIFY_FIELDS = ("linear_attention_verify_backend", "linear_attention_replayssm_spec")
 VERIFY = {"linear_attention_verify_backend": "flashinfer", "linear_attention_replayssm_spec": True}
 VERIFY_DEFAULTS = {"linear_attention_verify_backend": None, "linear_attention_replayssm_spec": False}

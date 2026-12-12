@@ -859,7 +859,7 @@ python3 -B scripts/fpm_self_service/native_patches/materialize_sglang_patch.py \
 ```
 
 The corrected `metrics_reporter.py` must have SHA256
-`80ca324b60beb470b4ea6057fde7ee9553dd32e851e9741831459614e40bee63`.
+`f1d164ebc657edece79640c86ba72b51f58c0949798aea0ad768e2c98d176318`.
 Mount it read-only at
 `/sgl-workspace/sglang/python/sglang/srt/managers/scheduler_components/metrics_reporter.py`
 in the disposable runtime. Verify the original source hash before replacement,

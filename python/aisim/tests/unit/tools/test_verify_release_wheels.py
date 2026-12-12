@@ -41,7 +41,6 @@ def test_spica_scan_covers_all_archive_member_types(verifier):
 def test_release_verifier_rejects_stale_spica_archive_member(verifier, monkeypatch, tmp_path):
     wheel = tmp_path / "aisim-1.2.0-py3-none-any.whl"
     required = {
-        "aisim/legacy_cli/main.py",
         "aisim/generator/api.py",
         "aisim/logging_utils.py",
         "aisim/sdk/_compat.py",
@@ -68,7 +67,7 @@ def test_release_verifier_rejects_stale_spica_archive_member(verifier, monkeypat
 
 def test_infra_scan_rejects_gap_skill_tool_dataset_report_and_web_payloads(verifier):
     names = {
-        ".agents/skills/aisim-dev-adapt-server-config/SKILL.md",
+        ".agents/skills/aisim-dev-replay-parity/SKILL.md",
         "aiconfigurator/datasets/private.json",
         "aiconfigurator/gap_analysis/pipeline.py",
         "aiconfigurator/reports/gap.html",
@@ -177,12 +176,10 @@ def _release_wheel(tmp_path, verifier, *, pin=PIN, extra=()):
         for name in (
             "aisim/__init__.py",
             "aisim_core/__init__.py",
-            "aisim/legacy_cli/main.py",
             "aisim/generator/api.py",
             "aisim/sdk/config_adapter/schemas/estimate-request-v1.schema.json",
             "aisim_core/_native.py",
             "aisim_core/_native.pyi",
-            "aisim_core/model_configs/meta-llama--Meta-Llama-3.1-8B_config.json",
             "aisim_core/sdk/engine.py",
             "aisim_core/systems/h100_sxm.yaml",
             "aisim/_runtime.abi3.so",
@@ -208,6 +205,14 @@ def test_release_verifier_rejects_packaged_operation_data(verifier, monkeypatch,
     wheel = _release_wheel(tmp_path, verifier, extra=["aisim_core/systems/data/h200_sxm/gemm/vllm/1/gemm_perf.parquet"])
     monkeypatch.setattr(verifier, "PACKAGE_ROOT", tmp_path)
     with pytest.raises(RuntimeError, match="must come from the pinned dataset"):
+        verifier._verify_wheel(wheel, set())
+
+
+def test_release_verifier_rejects_a_packaged_model_configuration(verifier, monkeypatch, tmp_path):
+    # A file restored into a checkout for the tests (scripts/ci/private_test_configs.py) must never reach a wheel.
+    wheel = _release_wheel(tmp_path, verifier, extra=["aisim_core/model_configs/org--model_config.json"])
+    monkeypatch.setattr(verifier, "PACKAGE_ROOT", tmp_path)
+    with pytest.raises(RuntimeError, match="model configuration files must not be packaged"):
         verifier._verify_wheel(wheel, set())
 
 

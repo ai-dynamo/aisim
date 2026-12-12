@@ -5,7 +5,7 @@
 
 //! `Engine`: the compiled-spec execution core.
 //!
-//! Mirrors `aisim.sdk.backends.base_backend`'s static orchestration
+//! Mirrors `aisim_core.sdk.backends.base_backend`'s static orchestration
 //! (`run_static` / `run_static_latency_only` / `_run_static_breakdown` /
 //! `_run_context_phase` / `_run_generation_phase`) but executes a precompiled
 //! [`EngineSpec`] — Python no longer walks the op list per call. The per-phase
@@ -4360,8 +4360,8 @@ impl Engine {
     /// that runs the same walk, or the diagnostics the detailed estimate
     /// reports. Whole-model FPM ranks report their phase terms as values;
     /// their direct-lookup evidence needs [`Self::forward_pass_estimate`].
-    /// A lone operation-graph rank is priced without the rank memo: its key
-    /// is the whole iteration's, which the caller memoizes.
+    /// A lone rank is priced without the rank memo: its key is the whole
+    /// iteration's, which the caller memoizes.
     pub(crate) fn forward_pass_ranks(
         &self,
         metrics_by_rank: &[ForwardPassMetrics],
@@ -4369,7 +4369,7 @@ impl Engine {
         mut coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<NativeIteration, AicError> {
         self.check_iteration(metrics_by_rank)?;
-        let lone = metrics_by_rank.len() == 1 && self.fpm_split().is_none();
+        let lone = metrics_by_rank.len() == 1;
         let mut latency_ms = 0.0_f64;
         let mut ranks = Vec::with_capacity(metrics_by_rank.len());
         for metrics in metrics_by_rank {
@@ -7675,6 +7675,11 @@ pub(crate) mod tests {
         assert_eq!(iteration.latency_ms, covered);
     }
 
+    /// The rank workloads `engine`'s memo keeps.
+    pub(crate) fn rank_memo_len(engine: &Engine) -> usize {
+        engine.rank_memo.get().map_or(0, |memo| memo.len())
+    }
+
     #[test]
     fn whole_model_rank_memo_keeps_independent_phase_terms() {
         use crate::perf_database::fpm_forward::{
@@ -7718,26 +7723,23 @@ pub(crate) mod tests {
             (7.0, [(None, None), (Some(7.0), Some(2800.0))]),
             (0.0, [(None, None), (None, None)]),
         ];
-        let mut stored = Vec::new();
-        // Price each shape alone on a miss and a hit, then together using
-        // the same entries. Compare to the oracle, never the detailed route.
+        // Price each shape alone, then together on a miss and two hits.
+        // Compare to the oracle, never the detailed route.
         for (metrics, (latency, terms)) in ranks.iter().zip(expected) {
-            let first = engine
+            let iteration = engine
                 .forward_pass_ranks(std::slice::from_ref(metrics), RankDetail::Values, None)
                 .unwrap();
-            for _ in 0..2 {
-                let iteration = engine
-                    .forward_pass_ranks(std::slice::from_ref(metrics), RankDetail::Values, None)
-                    .unwrap();
-                let rank = &iteration.ranks[0];
-                assert_eq!(iteration.latency_ms, latency);
-                assert_eq!(rank.latency_ms, latency);
-                assert_eq!(rank.fpm_terms, terms);
-                assert!(rank.operations.is_none());
-                assert!(Arc::ptr_eq(&first.ranks[0], rank));
-            }
-            stored.push(Arc::clone(&first.ranks[0]));
+            let rank = &iteration.ranks[0];
+            assert_eq!(iteration.latency_ms, latency);
+            assert_eq!(rank.latency_ms, latency);
+            assert_eq!(rank.fpm_terms, terms);
+            assert!(rank.operations.is_none());
         }
+        assert!(engine.rank_memo.get().is_none());
+        let stored = engine
+            .forward_pass_ranks(&ranks, RankDetail::Values, None)
+            .unwrap()
+            .ranks;
         for _ in 0..2 {
             let iteration = engine
                 .forward_pass_ranks(&ranks, RankDetail::Values, None)

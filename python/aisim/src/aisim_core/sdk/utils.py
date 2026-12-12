@@ -40,7 +40,6 @@ from aisim_core.sdk.common import (
     KimiK3Config,
     KimiK31DSAConfig,
     Qwen35Config,
-    Qwen38FlashConfig,
     VisionEncoderConfig,
 )
 from aisim_core.sdk.hf_model_files import (
@@ -554,7 +553,7 @@ def _qwen_pixel_bounds(processor_cfg: dict | None) -> tuple[int, int]:
     """Pixel budget of ``Qwen2VLImageProcessor``: ``size.shortest_edge`` /
     ``size.longest_edge``, overridden by legacy ``min_pixels`` / ``max_pixels``.
 
-    ``None`` is a bundled checkpoint on the pinned Qwen3-VL budget; a loaded
+    ``None`` is a supported checkpoint on the pinned Qwen3-VL budget; a loaded
     checkpoint without a budget falls back to it with a warning.
     """
     if processor_cfg is None:
@@ -2026,96 +2025,6 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
             f"head_wise_attn_gate={extra_params.use_head_wise_attn_gate}, "
             f"share_expert_dim={config.get('share_expert_dim', 0)}"
         )
-    elif architecture == "Qwen4ExpForConditionalGeneration":
-        # Qwen3.8-Flash-Next: Qwen3.5 GDN/MoE geometry plus QSA attention,
-        # gated hyper-connections, PLE layers and a 1-layer QSA MTP head
-        # (sglang v0.5.23 srt/configs/qwen4_exp.py, srt/models/qwen4_exp.py).
-        layer_types_raw = config.get("layer_types", [])
-        if len(layer_types_raw) != layers:
-            raise ValueError(
-                f"Qwen3.8-Flash-Next layer_types length {len(layer_types_raw)} != num_hidden_layers {layers}"
-            )
-        unknown_layer_types = sorted(set(layer_types_raw) - {"linear_attention", "full_attention"})
-        if unknown_layer_types:
-            raise ValueError(
-                f"Qwen3.8-Flash-Next layer_types must be linear_attention or full_attention, got {unknown_layer_types}"
-            )
-        ple_layer_ids = tuple(int(layer_id) for layer_id in config.get("ple_layer_ids") or ())
-        if any(layer_id < 1 or layer_id > layers for layer_id in ple_layer_ids):
-            raise ValueError(
-                f"Qwen3.8-Flash-Next ple_layer_ids are one-based within [1, {layers}], got {ple_layer_ids}"
-            )
-        offload = config.get("ple_offload_embedding")
-        if offload is None or offload is True:
-            ple_placement = str(config.get("ple_offload_backend") or "pinned")
-        elif offload is False:
-            ple_placement = "resident"
-        else:
-            raise ValueError(f"Qwen3.8-Flash-Next ple_offload_embedding must be a boolean, got {offload!r}")
-        if ple_placement not in ("pinned", "file", "resident"):
-            raise ValueError(f"Qwen3.8-Flash-Next ple_offload_backend must be pinned or file, got {ple_placement!r}")
-        mtp_cfg = config.get("mtp") if isinstance(config.get("mtp"), dict) else {}
-        mtp_layer_types = tuple(mtp_cfg.get("layer_types") or ())
-        if mtp_layer_types and set(mtp_layer_types) != {"full_attention"}:
-            raise ValueError(f"Qwen3.8-Flash-Next MTP layers must be full_attention, got {mtp_layer_types}")
-        extra_params = Qwen38FlashConfig(
-            layer_types=tuple(layer_types_raw),
-            linear_num_key_heads=int(config["linear_num_key_heads"]),
-            linear_key_head_dim=int(config["linear_key_head_dim"]),
-            linear_num_value_heads=int(config["linear_num_value_heads"]),
-            linear_value_head_dim=int(config["linear_value_head_dim"]),
-            linear_conv_kernel_dim=int(config["linear_conv_kernel_dim"]),
-            topk=topk,
-            num_experts=num_experts,
-            moe_inter_size=moe_inter_size,
-            shared_expert_inter_size=int(config.get("shared_expert_intermediate_size", 0)),
-            # The vision tower is loaded for text-only serving unless the
-            # checkpoint is language-model-only (sglang configs/model_config.py);
-            # it is priced for memory only.
-            vision_config=_parse_qwen_vision_encoder_config(
-                vision_cfg,
-                expected_out_hidden_size=hidden_size,
-                supports_deepstack=False,
-                partial_rotary_factor=1.0,
-            ),
-            image_token_id=image_token_id,
-            video_token_id=video_token_id,
-            hc_count=int(config["hc_count"]),
-            hc_lowrank=int(config["hc_lowrank"]),
-            indexer_n_heads=int(config["indexer_n_heads"]),
-            indexer_kv_heads=int(config["indexer_kv_heads"]),
-            indexer_head_dim=int(config["indexer_head_dim"]),
-            indexer_budget=int(config["indexer_budget"]),
-            indexer_compress_ratio=int(config["indexer_compress_ratio"]),
-            ple_layer_ids=ple_layer_ids,
-            ple_embed_dim=int(config.get("ple_embed_dim") or hidden_size),
-            ple_conv_kernel_size=int(config.get("ple_conv_kernel_size", 4)),
-            ngram_size=int(config.get("ngram_size", 3)),
-            heads_per_ngram=int(config.get("heads_per_ngram", 8)),
-            ngram_vocab_size_base=int(config.get("ngram_vocab_size_base", 20_000_000)),
-            make_ngram_vocab_size_divisible_by=int(config.get("make_ngram_vocab_size_divisible_by", 128)),
-            ple_embedding_dtype=str(config.get("ple_embedding_dtype") or "bfloat16"),
-            ple_placement=ple_placement,
-            mtp_num_hidden_layers=int(config.get("mtp_num_hidden_layers") or mtp_cfg.get("num_hidden_layers") or 0),
-        )
-        if extra_params.hc_count < 2 or extra_params.hc_lowrank <= 0:
-            raise ValueError("Qwen3.8-Flash-Next requires hc_count >= 2 and hc_lowrank > 0")
-        if extra_params.indexer_kv_heads != 1:
-            raise ValueError("Qwen3.8-Flash-Next QSA requires indexer_kv_heads == 1 (sglang qsa/config.py)")
-        if extra_params.indexer_budget % extra_params.indexer_compress_ratio != 0:
-            raise ValueError("Qwen3.8-Flash-Next indexer_budget must be divisible by indexer_compress_ratio")
-        if extra_params.ngram_size < 2 or extra_params.heads_per_ngram <= 0:
-            raise ValueError("Qwen3.8-Flash-Next requires ngram_size >= 2 and heads_per_ngram > 0")
-        if extra_params.ple_embed_dim % ((extra_params.ngram_size - 1) * extra_params.heads_per_ngram) != 0:
-            raise ValueError("Qwen3.8-Flash-Next ple_embed_dim must be divisible by the total n-gram heads")
-        logger.info(
-            "Qwen3.8-Flash-Next config: layers=%d, gdn=%d, qsa=%d, ple_layers=%s, mtp_layers=%d",
-            layers,
-            extra_params.layer_types.count("linear_attention"),
-            extra_params.layer_types.count("full_attention"),
-            extra_params.ple_layer_ids,
-            extra_params.mtp_num_hidden_layers,
-        )
     elif architecture in {
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
@@ -2155,6 +2064,171 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
             f"linear_attn_layers={extra_params.layer_types.count('linear_attention')}, "
             f"full_attn_layers={extra_params.layer_types.count('full_attention')}, "
             f"num_experts={extra_params.num_experts}"
+        )
+    elif architecture == "Qwen4ExpForConditionalGeneration":
+        # Qwen3.8-Flash-Next: GDN + QSA hybrid decoder with gated residual
+        # ("hyper-connection") and n-gram PLE branches.
+        #
+        # ``layer_types`` sizes the 48 decoder layers only; the MTP draft layer is
+        # described separately under ``mtp.layer_types``. Trim defensively if a
+        # future revision concatenates them, matching the Step3p7 branch.
+        layer_types_raw = config.get("layer_types", [])
+        mtp_cfg = config.get("mtp") if isinstance(config.get("mtp"), dict) else {}
+        mtp_layers = int(config.get("mtp_num_hidden_layers") or mtp_cfg.get("num_hidden_layers") or 0)
+        mtp_layer_types = tuple(mtp_cfg.get("layer_types") or ())
+        if mtp_layer_types and set(mtp_layer_types) != {"full_attention"}:
+            raise ValueError(f"Qwen3.8-Flash-Next MTP layers must be full_attention, got {mtp_layer_types}")
+        if mtp_layers and len(layer_types_raw) == layers + mtp_layers:
+            layer_types_raw = layer_types_raw[:layers]
+        if len(layer_types_raw) != layers:
+            raise ValueError(
+                f"Qwen3.8-Flash-Next layer_types length {len(layer_types_raw)} != "
+                f"num_hidden_layers {layers} (mtp_num_hidden_layers={mtp_layers})"
+            )
+        if any(lt not in ("linear_attention", "full_attention") for lt in layer_types_raw):
+            raise ValueError("Qwen3.8-Flash-Next layer_types must contain only 'linear_attention' or 'full_attention'")
+
+        # QSA compressed indexer. block_topk is what the sparse kernel selects; the
+        # runtime accepts only 512 or 2048, so an unsupported ratio is a hard error
+        # rather than a silently mis-sized attention cost.
+        indexer_budget = int(config["indexer_budget"])
+        indexer_compress_ratio = int(config["indexer_compress_ratio"])
+        if indexer_compress_ratio <= 0 or indexer_budget % indexer_compress_ratio:
+            raise ValueError(
+                "Qwen3.8-Flash-Next indexer_budget must be a positive multiple of "
+                f"indexer_compress_ratio; got budget={indexer_budget}, "
+                f"ratio={indexer_compress_ratio}"
+            )
+        block_topk = indexer_budget // indexer_compress_ratio
+        if block_topk not in (512, 2048):
+            raise ValueError(
+                "Qwen3.8-Flash-Next QSA block top-k (indexer_budget // "
+                f"indexer_compress_ratio) must be 512 or 2048; got {block_topk}"
+            )
+
+        hc_count = int(config.get("hc_count", 0) or 0)
+        hc_lowrank = int(config.get("hc_lowrank", 0) or 0)
+        if hc_count <= 0 or hc_lowrank <= 0:
+            raise ValueError(
+                "Qwen3.8-Flash-Next requires positive hc_count/hc_lowrank for the "
+                f"gated-residual branches; got hc_count={hc_count}, hc_lowrank={hc_lowrank}"
+            )
+
+        # ple_layer_ids are 1-BASED (runtime: ``(layer_id + 1) in ple_layer_ids``).
+        # A 0 or an out-of-range id means the config changed convention, which
+        # would move the PLE branch onto the wrong layer and misprice the model.
+        ple_layer_ids = tuple(int(idx) for idx in (config.get("ple_layer_ids") or ()))
+        invalid = [idx for idx in ple_layer_ids if idx < 1 or idx > layers]
+        if invalid:
+            raise ValueError(
+                "Qwen3.8-Flash-Next ple_layer_ids are 1-based decoder layer ids and "
+                f"must be within [1, {layers}]; got {sorted(ple_layer_ids)}"
+            )
+        # The runtime tests membership, so a repeated id is still one branch on
+        # the device. Building one PLE branch (and one 51.2e9-parameter table)
+        # per list entry would price a table the process never allocates.
+        if len(set(ple_layer_ids)) != len(ple_layer_ids):
+            raise ValueError(f"Qwen3.8-Flash-Next ple_layer_ids must not repeat a layer; got {sorted(ple_layer_ids)}")
+
+        # The six PLE geometry fields have no safe zero. A missing key would emit
+        # a zero-width table plus zero-width ``key_proj``/``value_proj`` GEMMs —
+        # no error, no FLOPs — and silently drop 51.2e9 parameters (the n-gram
+        # table) from the resident-weights inventory. Validate them only when the
+        # branch is active so a config without PLE stays parseable.
+        ple_embed_dim = int(config.get("ple_embed_dim", 0) or 0)
+        ple_conv_kernel_size = int(config.get("ple_conv_kernel_size", 0) or 0)
+        ngram_size = int(config.get("ngram_size", 0) or 0)
+        heads_per_ngram = int(config.get("heads_per_ngram", 0) or 0)
+        ngram_vocab_size_base = int(config.get("ngram_vocab_size_base", 0) or 0)
+        split_ngram_parts = int(config.get("split_ngram_parts", 0) or 0)
+        if ple_layer_ids:
+            ple_geometry = {
+                "ple_embed_dim": ple_embed_dim,
+                "ple_conv_kernel_size": ple_conv_kernel_size,
+                "ngram_size": ngram_size,
+                "heads_per_ngram": heads_per_ngram,
+                "ngram_vocab_size_base": ngram_vocab_size_base,
+                "split_ngram_parts": split_ngram_parts,
+            }
+            non_positive = sorted(name for name, value in ple_geometry.items() if value <= 0)
+            if non_positive:
+                raise ValueError(
+                    "Qwen3.8-Flash-Next carries a PLE branch on "
+                    f"ple_layer_ids={sorted(ple_layer_ids)} but these geometry fields are "
+                    f"missing or non-positive: {non_positive}"
+                )
+
+        # PLE table placement (SGLang writes ``ple_offload_embedding`` /
+        # ``ple_offload_backend`` onto the text config,
+        # model_runner_components/load_model_utils.py). None leaves the
+        # backend's default in place; a backend alone implies offload.
+        ple_offload = config.get("ple_offload_embedding")
+        ple_backend = config.get("ple_offload_backend")
+        if ple_offload is not None and type(ple_offload) is not bool:
+            raise ValueError(f"Qwen3.8-Flash-Next ple_offload_embedding must be a boolean; got {ple_offload!r}")
+        if ple_offload is False:
+            ple_placement = "resident"
+        elif ple_offload or ple_backend is not None:
+            ple_placement = ple_backend or "pinned"
+            if ple_placement not in ("pinned", "file"):
+                raise ValueError(
+                    f"Qwen3.8-Flash-Next ple_offload_backend must be 'pinned' or 'file'; got {ple_placement!r}"
+                )
+        else:
+            ple_placement = None
+
+        output_gate_type = config.get("output_gate_type")
+        if output_gate_type not in (None, "sigmoid"):
+            raise ValueError(
+                f"Qwen3.8-Flash-Next modeling supports output_gate_type='sigmoid' only; got {output_gate_type!r}"
+            )
+
+        extra_params = common.Qwen4ExpConfig(
+            layer_types=tuple(layer_types_raw),
+            linear_num_key_heads=config["linear_num_key_heads"],
+            linear_key_head_dim=config["linear_key_head_dim"],
+            linear_num_value_heads=config["linear_num_value_heads"],
+            linear_value_head_dim=config["linear_value_head_dim"],
+            linear_conv_kernel_dim=config["linear_conv_kernel_dim"],
+            indexer_n_heads=int(config["indexer_n_heads"]),
+            indexer_kv_heads=int(config["indexer_kv_heads"]),
+            indexer_head_dim=int(config["indexer_head_dim"]),
+            indexer_budget=indexer_budget,
+            indexer_compress_ratio=indexer_compress_ratio,
+            hc_count=hc_count,
+            hc_lowrank=hc_lowrank,
+            ple_layer_ids=ple_layer_ids,
+            ple_embed_dim=ple_embed_dim,
+            ple_conv_kernel_size=ple_conv_kernel_size,
+            ngram_size=ngram_size,
+            heads_per_ngram=heads_per_ngram,
+            ngram_vocab_size_base=ngram_vocab_size_base,
+            split_ngram_parts=split_ngram_parts,
+            topk=topk,
+            num_experts=num_experts,
+            moe_inter_size=moe_inter_size,
+            shared_expert_inter_size=config.get("shared_expert_intermediate_size", 0),
+            mtp_num_hidden_layers=mtp_layers,
+            make_ngram_vocab_size_divisible_by=int(config.get("make_ngram_vocab_size_divisible_by", 128)),
+            ple_embedding_dtype=str(config.get("ple_embedding_dtype") or "bfloat16"),
+            ple_placement=ple_placement,
+            vision_config=_parse_qwen_vision_encoder_config(
+                vision_cfg,
+                expected_out_hidden_size=hidden_size,
+                supports_deepstack=False,
+                partial_rotary_factor=1.0,
+            ),
+            image_token_id=image_token_id,
+            video_token_id=video_token_id,
+        )
+        logger.info(
+            f"Qwen3.8-Flash-Next config: architecture={architecture}, "
+            f"gdn_layers={extra_params.layer_types.count('linear_attention')}, "
+            f"qsa_layers={extra_params.layer_types.count('full_attention')}, "
+            f"qsa_block_topk={extra_params.qsa_block_topk}, "
+            f"num_experts={extra_params.num_experts}, topk={extra_params.topk}, "
+            f"hc_count={extra_params.hc_count}, hc_lowrank={extra_params.hc_lowrank}, "
+            f"ple_layer_ids={extra_params.ple_layer_ids}, mtp_layers={mtp_layers}"
         )
     elif architecture in ("Qwen3VLForConditionalGeneration", "Qwen3VLMoeForConditionalGeneration"):
         extra_params = _parse_qwen_vision_encoder_config(
@@ -2261,6 +2335,16 @@ def _get_model_config_path():
     return pkg_resources.files("aisim_core") / "model_configs"
 
 
+def _has_pre_downloaded_hf_config(hf_id: str) -> bool:
+    """Whether the model's configuration is read from the model_configs directory instead of Hugging Face.
+
+    AISim distributes no model configuration, so the directory is empty in a wheel and in a fresh checkout. A
+    supported model is read from it when it holds the model's file, as in Full CI and in a collector checkout,
+    where ``scripts/ci/private_test_configs.py`` restores reviewed copies.
+    """
+    return hf_id in DefaultHFModels and (_get_model_config_path() / f"{hf_id.replace('/', '--')}_config.json").is_file()
+
+
 def _load_pre_downloaded_hf_config(hf_id: str) -> dict:
     """Load a cached HuggingFace config.json from the model_configs package directory."""
     config_path = _get_model_config_path() / f"{hf_id.replace('/', '--')}_config.json"
@@ -2275,6 +2359,32 @@ def _load_pre_downloaded_hf_quant_config(hf_id: str) -> dict | None:
     if not config_path.exists():
         return None
     return _load_json_with_infinity(config_path)
+
+
+def _load_available_hf_config(hf_id: str) -> dict | None:
+    """A model's ``config.json`` when it can be read without a download, else ``None``.
+
+    The model_configs directory comes first, then the commit that ``main`` is pinned to in the AISim data cache,
+    which holds what ``aisim init``, ``aisim data fetch --category model-config`` or an earlier run downloaded.
+    For a caller that must not open a connection.
+    """
+    if _has_pre_downloaded_hf_config(hf_id):
+        return _load_pre_downloaded_hf_config(hf_id)
+    try:
+        return load_model_json(hf_id, "config.json", offline=True)
+    except HuggingFaceDownloadError:  # not downloaded yet, or not a Hugging Face model ID
+        return None
+
+
+def _load_available_hf_quant_config(hf_id: str) -> dict | None:
+    """The ``hf_quant_config.json`` that belongs to :func:`_load_available_hf_config`, without a download.
+
+    Return ``None`` only for confirmed absence. An unfetched or corrupt sidecar in the data cache raises:
+    callers must not treat unknown checkpoint precision as unquantized.
+    """
+    if _has_pre_downloaded_hf_config(hf_id):
+        return _load_pre_downloaded_hf_quant_config(hf_id)
+    return load_model_json(hf_id, "hf_quant_config.json", offline=True, required=False)
 
 
 def _load_local_config(path: str) -> dict:
@@ -2655,7 +2765,7 @@ def _attach_llama4_processor_config(
     elif Path(model_path).is_absolute():
         processor_path = Path(model_path) / "preprocessor_config.json"
         processor_config = _load_json_with_infinity(processor_path) if processor_path.exists() else None
-    elif model_revision is None and model_path in DefaultHFModels:
+    elif model_revision is None and _has_pre_downloaded_hf_config(model_path):
         processor_path = _get_model_config_path() / f"{model_path.replace('/', '--')}_preprocessor_config.json"
         processor_config = _load_json_with_infinity(processor_path) if processor_path.exists() else None
     else:
@@ -2717,7 +2827,7 @@ def _read_model_config_sources(
         sidecar = _download_hf_json(model_path, "hf_quant_config.json", raise_on_404=False, revision=model_revision)
         _check_quant_sidecar(sidecar)
         return copy.deepcopy(config), sidecar, None
-    if model_path in DefaultHFModels:
+    if _has_pre_downloaded_hf_config(model_path):
         return _load_pre_downloaded_hf_config(model_path), _load_pre_downloaded_hf_quant_config(model_path), None
     # One session keeps config, quantization and processor metadata on the same commit even when a concurrent
     # prefetch refreshes the on-disk branch pin between reads. The pin to a freshly resolved commit is published by
@@ -2842,7 +2952,7 @@ _QWEN_VL_PROCESSOR_ARCHITECTURES = ("Qwen3VLForConditionalGeneration", "Qwen3VLM
 
 
 def model_files_to_cache(raw_config: dict) -> dict[str, bool]:
-    """The Hugging Face files, besides ``config.json``, that loading a non-bundled model with this config reads.
+    """The Hugging Face files, besides ``config.json``, that loading a model with this config reads.
 
     ``aisim init`` and ``aisim data fetch --category model-config`` cache exactly these, so an offline run finds
     everything the loader asks for: the optional quantization metadata for every model, and the processor files of
@@ -2914,11 +3024,20 @@ def _attach_processor_config(
     architecture = (raw_config.get("architectures") or [None])[0]
     kimi = architecture in _KIMI_PROCESSOR_ARCHITECTURES
     qwen_vl = architecture in _QWEN_VL_PROCESSOR_ARCHITECTURES
-    if (kimi or qwen_vl) and (files is not None or model_revision is not None or model_path not in DefaultHFModels):
-        # Only Kimi and Qwen3-VL consume these processor files. Bundled
-        # checkpoints use the pinned processor defaults; local/downloaded
-        # checkpoints may override them with the original media_proc_cfg or
-        # native HF layout. Qwen's per-clip video budget is not modeled.
+    # A supported model at its default revision was modeled with the processor defaults. It keeps them whether its
+    # configuration comes from the model_configs directory or from the `main` pin of the download, so that where
+    # the file comes from does not change a prediction.
+    supported_default = (
+        model_revision is None
+        and model_path in DefaultHFModels
+        and (files is None or files.revision == DEFAULT_REVISION)
+    )
+    if (kimi or qwen_vl) and not supported_default:
+        # Only Kimi and Qwen3-VL consume these processor files. Supported
+        # checkpoints at their default revision use the pinned processor
+        # defaults; other local/downloaded checkpoints may override them with
+        # the original media_proc_cfg or native HF layout. Qwen's per-clip
+        # video budget is not modeled.
         processor = raw_config.get("preprocessor_config", {})
         if not isinstance(processor, dict):
             raise ValueError("checkpoint preprocessor_config must be an object")

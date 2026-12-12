@@ -5,7 +5,220 @@ SPDX-License-Identifier: Apache-2.0
 
 # Qwen3.8-Flash-Next text modeling
 
-`Qwen4ExpForConditionalGeneration` (`qwen4_exp`) is modeled for SGLang
+`Qwen/Qwen3.8-Flash-Next` (`architectures: ["Qwen4ExpForConditionalGeneration"]`)
+uses the pinned checkpoint configuration
+[`de4b8e4d43b917e7706784d8bb445c9af86a3540`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/de4b8e4d43b917e7706784d8bb445c9af86a3540/config.json);
+the FP8 release is the same geometry at
+[`236dfdf285828023ca3bcd3f37366c58a3469b13`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8/blob/236dfdf285828023ca3bcd3f37366c58a3469b13/config.json).
+Both are multimodal: the decoder fields live under `text_config`, and the
+packaged [provenance note](../../../python/aisim/src/aisim_core/sdk/models/QWEN38_FLASH_NEXT_PROVENANCE.md)
+records the upstream revisions and the serving facts read from the pinned
+runtimes.
+
+The text decoder is the modeling and collection target. `vision_config` is
+expanded into the same encoder op graph as Qwen3.5 and Qwen3-VL so multimodal
+requests are not silently unpriced, but the tower is not measured here.
+
+## Decoder structure
+
+48 decoder layers: 36 GDN linear-attention layers and 12 QSA compressed
+sparse-attention layers (`full_attention_interval: 4`, indices 3, 7, …, 47),
+one n-gram PLE branch at layer 2, 512 routed experts with top-10 routing and a
+640-wide shared expert, and a one-layer QSA MTP draft. Three structural families
+are priced explicitly rather than folded into the Qwen3.5 template:
+
+- **QSA replaces GQA on full-attention layers.** Qwen Sparse Attention is a
+  block-sparse GQA: an indexer scores KV blocks and full attention runs over the
+  top blocks. AISim models it through the MSA module op with
+  `index_topk = block_topk * block_size`; it is not modeled as dense attention
+  with a shortened context. Geometry is 24 query / 2 KV heads at 256 dims with
+  a doubled `q_proj` (sigmoid output gate) and a 4-query / 1-KV indexer at 128
+  dims.
+- **Gated residual ("hyper connection").** Each attention and MLP block is
+  preceded by a 4-way residual mixer over a `hc_count * hidden_size` = 10240
+  manifold: an RMS norm, a low-rank down/up pair and a small injection GEMM.
+  These replace `input_layernorm`/`post_attention_layernorm`, which the
+  checkpoint does not contain.
+- **N-gram PLE.** A 20M-row × 2560-wide embedding table (51.2e9 parameters) plus
+  a merged `kv_proj`, a depthwise `conv1d` and group norms. See
+  [memory](#memory-and-residency).
+
+The MTP draft runs `nextn` steps, each on one token per request, while the
+generation walk widens every op to the `nextn + 1` verification batch. Draft
+ops therefore narrow that batch back out of the engine lookup instead of
+scaling a verify-width latency down afterwards, and their resident weights stay
+at the checkpoint's single physical draft layer.
+
+## Backends and precision
+
+The analytical graph on this page is built for vLLM. SGLang has its own module
+operations and memory layout, described in [SGLang execution](#sglang-execution),
+which also covers the two NVFP4 checkpoints. TensorRT-LLM leaves the model out
+of every plan in
+[`collector/skips.py`](../../../python/aisim/collector/skips.py): neither the
+pinned TRT-LLM nor the checkpoint has a QSA attention path, so there is no
+silicon-true row to collect.
+
+The FP8 release quantizes **routed experts and the n-gram table**. Its
+`modules_to_not_convert` covers `self_attn.*`, `indexer`, `linear_attn.*`,
+`mlp.shared_expert.*`, `mlp.gate*`, the attention/MLP hyper-connections, `ple.*`,
+`visual.*`, `mtp.*`, `lm_head` and `embed_tokens`. QSA, its KV pool and the
+indexer therefore run in BF16 under both artifacts, as do the PLE projections
+and norms — only the 51.2e9-parameter table is stored quantized (F8_E4M3). The
+SDK keeps KV and FMHA quantization in BF16 for this architecture even though the
+checkpoint reports the model-wide `fp8_block` mode; an explicit
+`kv_cache_quant_algo` or `kvcache_quant_mode` still wins and fails loudly when
+the data are missing. The same applies to `gemm_quant_mode`: when it is set
+explicitly it prices every GEMM family at that mode, hyper-connections, PLE and
+the MTP FC pair included; without one, `modules_to_not_convert` keeps those
+families in BF16. Consequently the QSA module rows carry exactly one precision
+triple (`compute`, `kv_cache`, `gemm` = BF16) and serve both artifacts.
+
+## QSA collection
+
+QSA dispatches inside the existing MSA module op, so its rows live in
+`msa_context_module_perf` / `msa_generation_module_perf` next to MiniMax-M3's.
+The persisted `architecture` column keys them apart, and the Rust `MsaModuleOp`
+selects the row by that field rather than assuming M3. Only the vLLM collector
+plans QSA module rows: SGLang prices this model's QSA from its own module
+table, and [`collector/skips.py`](../../../python/aisim/collector/skips.py)
+keeps the SGLang MSA plans free of it.
+
+A module case is one phase, head shard and `(batch, seq_len, prefix_len)` point
+for one checkpoint:
+
+- **Head axis.** The module is collected at one TP rank's shard — 24, 12, 6 and
+  3 query heads at TP 1/2/4/8, from the row's declared
+  `tensor_parallel_sizes`. The shared MSA/DSA head grid carries 24 and 12 but
+  not 6 or 3, so the declared shard axis supplies the counts the grid lacks;
+  the shared grid keeps its own order for the rest.
+- **Compressed blocks.** The checkpoint declares `indexer_compress_ratio: 4`,
+  and a compressed route addresses a prefix only in whole groups. The op plan
+  raises each declared prefix to a group boundary (deduping collisions such as
+  prefix 1 → 4) and drops a raised point that would cross the rotary-table
+  bound rather than moving it.
+- **Capacity.** The worker refuses a point whose KV cache cannot fit before
+  allocating it, with a `FIXME(kernel-limit): does not fit` reason. The
+  remaining shapes still measure; the refusal is recorded, not silently
+  dropped.
+
+Inspect the retained plan before a GPU run:
+
+```bash
+python3 collector/collect.py --backend vllm \
+  --model-path Qwen/Qwen3.8-Flash-Next \
+  --ops msa_context_module msa_generation_module --sm 90 --plan-only
+```
+
+On H200 that reports 4744 context cases in 36 groups and 736 generation cases
+in 44 groups, all BF16. `--sm` is what makes the op plans print; without it the
+command only resolves the case plan.
+
+## Memory and residency
+
+On vLLM the n-gram table is priced as **HBM residency sharded over TP**
+(`num_embeddings / tp` rows per rank). SGLang prices the pinned-host default
+and the flags below itself ([SGLang memory](#memory)). Both runtimes keep the
+table in host memory by default, so a vLLM collection or serving run must pin
+the flag, and an SGLang run that keeps the table resident must say so:
+
+| Runtime | Flag |
+| --- | --- |
+| vLLM | `--engram-config '{"cpu_offload": false}'` |
+| SGLang | `--no-ple-offload-embedding` |
+
+Leaving the defaults keeps the whole table in pinned host memory — 102.4 GB in
+BF16, 51.2 GB in the FP8 release — and breaks the memory identity between model
+and process.
+
+Sharding is deliberately uneven and was read off the pinned runtime source. The
+n-gram table is a `VocabParallelEmbedding`, but the gated-residual projections,
+the PLE merged `kv_proj`, its `conv1d` and its norms are replicated on every rank
+(`ReplicatedLinear` / `MergedColumnParallelLinear(disable_tp=True)` in vLLM,
+plain `nn.Linear` in SGLang). Treating them as TP-sharded would under-report
+per-rank memory by ~1.2 GB and under-predict mixer compute by the TP factor.
+Backend activation coefficients remain heuristic; runtime allocator
+measurements are still required to qualify capacity.
+
+Pipeline parallelism above one is rejected while the checkpoint carries PLE
+layers. The backend divides the whole resident inventory by `pp_size`, but the
+table is sharded by TP only and lives on the stage(s) whose layer range owns
+those branches, so dividing it across stages under-reports that stage by the
+table's share (102.4 GB at TP1 in BF16) and can accept a placement that cannot
+fit. Only the resident inventory is stage-independent without PLE.
+
+## Result provenance
+
+No vLLM Qwen3.8-Flash-Next operation rows are in `ai-dynamo/aisim-data` yet,
+so SILICON and HYBRID raise the typed data miss for QSA on vLLM. SGLang reads
+its own published module tables ([SGLang execution](#sglang-execution)).
+EMPIRICAL fails closed for the same reason: there is no measured QSA utility,
+and the M3-calibrated DSA transfer must not be borrowed for another
+architecture (`operators/msa.rs` enforces it). SOL answers analytically.
+
+An earlier H200 campaign collected BF16 QSA module, GEMM, MoE and GDN rows on
+vLLM 0.31.0 and SGLang 0.5.21. They were not published: vLLM 0.31.0 is not a
+queryable dataset version, so the vLLM lane needs a collection on the family's
+current vLLM release before its rows can be published. SGLang prices QSA from
+its own module table instead of these rows.
+
+The QSA module prices the checkpoint's fused halves itself: the MSA op's
+projection formula (Q, K+V, O, indexer-Q) carries two extra widths
+(`output_gate_dim` / `indexer_k_dim`) for QSA's sigmoid output gate, which
+shares `q_proj`'s weight, and the indexer K half of the fused `index_qk_proj`.
+Both are charged inside the module the collector measures, so SILICON and
+HYBRID — which return that measured latency — do not double-charge them. The
+analytical indexer path still assumes an FP8 indexer; this checkpoint keeps it
+in BF16, so the analytical graph alone under-predicts index time and the module
+rows are the measured anchor.
+
+Serving accuracy is not established, the FP8 routed-expert precision shares
+the BF16 QSA rows by construction (no FP8 attention row exists or is
+expected), and no power claim is made. The
+[self-service guide](../fpm-self-service/implementation.md) owns campaign,
+transport, validation and publication steps.
+
+## Known limits
+
+These are gaps of the vLLM graph, measured on H200 (TP1–TP4) in SGLang's
+held-out step captures with MTP on. The SGLang model implements all six
+(step-validated, [SGLang execution](#sglang-execution)); the verify-shape,
+draft-QSA and MoE-routing items carry over to a vLLM port.
+
+- **Fused input projections.** SGLang fuses `in_proj_qkvz` and `in_proj_ba` into
+  one BF16 GEMM when both are unquantized and tokens ≤ 1024; the graph prices
+  `ba` separately, which added about 153–214 µs per verify pass (36
+  launch-floor GEMMs) in the captures, and the share grows with TP.
+- **Verify shape.** Verify is priced as decode rows × the speculative factor.
+  That misses the GDN multi-token verify kernel (decode rows put H200 TP2 GDN
+  at about 4.6 ms vs 0.9 ms measured per verify) and the QSA indexer's switch
+  from 256 to 16 CTAs per row at 33 rows (H200) / 37 rows (B200/B300), where
+  serving steps about 4.4× and decode rows about 1.4×.
+- **MTP draft QSA.** The draft reuses the target's token selection and skips
+  the indexer, so pricing its QSA from target generation rows over-prices it
+  about 2× in the captures (B200 TP1: 139 µs priced vs 80 µs measured per
+  draft pass).
+- **Hyper-connection blocks.** These are priced as synthetic GEMMs and
+  elementwise ops. SGLang runs dedicated mHC mix/combine kernels whose count
+  changes with token count (3 → 6 mix kernels at 28 tokens on B200); a measured
+  module row tracks serving better, though even module rows run −20..−30 % on
+  H200 in that data.
+- **MTP MoE routing.** The MoE rows use the default routing distribution. With
+  MTP, a request's verify tokens pick correlated experts: at 32 verify tokens
+  serving touched about 72 distinct local experts vs 99 under `power_law_1.2`,
+  and the power-law row read 173 µs per layer vs about 145 µs measured (H200
+  EP2). The SGLang model reads verify MoE rows collected with a zipf(1.04)
+  distribution fitted to serving routing.
+- **Eager prefill host floor.** SGLang's eager (breakable-graph) prefill
+  launches about 2000 kernels per forward at about 25 µs host cost per launch
+  on H200, a CPU floor the op sum does not model. Adding it took the SGLang
+  model's held-out prefill error from 14.2 % to 6.2 % (mean of 8 cells) and is
+  consistent with the TTFT gap in a single-stream serving capture.
+
+## SGLang execution
+
+On SGLang, `Qwen4ExpForConditionalGeneration` (`qwen4_exp`) is priced by its
+own module operations (`Qwen4ExpSglangModel`), modeled for SGLang
 v0.5.23 ([`297e54fd105e974cdf401e5b4d20253a22c16f90`](https://github.com/sgl-project/sglang/tree/297e54fd105e974cdf401e5b4d20253a22c16f90))
 with attention TP, MoE TP or EP over the same ranks, DP=PP=CP=1 and the
 standard local-expert MoE. The checkpoints are gated under the Qwen Community
@@ -21,7 +234,7 @@ Attention, Gated DeltaNet (GDN), shared-expert, router and hyper-connection
 projections are BF16 in all three; AISim rejects a projection precision
 override. The PLE n-gram table is FP8 E4M3.
 
-## Layer stack
+### Layer stack
 
 The 48 decoder layers alternate three GDN layers with one QSA layer. The GDN
 and MoE blocks are Qwen3.5's (`QWEN35` family operations). Qwen3.8 differs in
@@ -40,7 +253,7 @@ requires rows for each operation's key; `HYBRID` prices a missing key at its
 analytical bound, labeled `sol`; `EMPIRICAL` is unsupported. Within a key,
 utilization is interpolated over the measured batch, prefix and work axes.
 
-### QSA indexer CTA switch and the longest request
+#### QSA indexer CTA switch and the longest request
 
 The indexer's decode score kernel (`kernel_kernel`, `qsa/mqa.py`) runs 256
 CTAs per query row below `ceil(SMs / 4)` rows and 16 from there on: 33 rows
@@ -123,7 +336,7 @@ and prefetches the next PLE layer's rows on a side stream during the previous
 layer. AISim does not price that gather and keeps the table out of device
 weights (`ple_host_table_bytes()` reports the per-rank host bytes).
 
-## Deployment overrides
+### Deployment overrides
 
 AISim reads two serving choices from the text config, the way SGLang resolves
 them:
@@ -137,7 +350,7 @@ To model a deployment that overrides them, for example BF16 SSM state on
 Blackwell or a resident PLE table, point `model` at a local copy of the
 checkpoint config with those fields set.
 
-## MTP (NEXTN)
+### MTP (NEXTN)
 
 With `nextn > 0` the generation graph adds the MTP head explicitly instead of
 Qwen3.5's uniform `(nextn + L) / L` scaling. Each speculative round prices:
@@ -359,7 +572,7 @@ at `nextn` 2: no nsys capture measures it there, and its only `nextn` 2
 evidence, CUPTI, gives 342.4 us at 10-12 requests and 408.5 us at 36-72
 against 192.0 us at `nextn` 3 and 2 requests under the same tracer.
 
-### Decode iteration outside the forwards
+#### Decode iteration outside the forwards
 
 SGLang times the three forwards of a decode iteration (draft decode graph,
 target verify, draft-extend graph) separately, but the iteration's wall
@@ -538,7 +751,7 @@ iteration only; the SGLang step scorer does so from ai-dynamo/aisim#1103
 on. An earlier scorer finds them in no forward pass and reports every
 forward pass as unavailable.
 
-### MoE routing of the verify forward
+#### MoE routing of the verify forward
 
 With `nextn > 0` every decode forward is a target verify, and the routed-expert
 MoE of the 48 decoder layers (`generation_gdn_moe` and `generation_full_moe`,
@@ -644,7 +857,7 @@ does not enter the MoE roofline. `EMPIRICAL` estimates from the utilization of
 the `zipf_1.04` rows; above the largest collected token count it holds that
 count's utilization and scales with the roofline, reported as `empirical`.
 
-## GDN input projections
+### GDN input projections
 
 SGLang fuses the two GDN input projections, `in_proj_qkvz` and `in_proj_ba`,
 when both are unquantized BF16 without bias (`Qwen3_5GatedDeltaNet`
@@ -701,9 +914,9 @@ These are one-request prefills at c3340d4fb on op data `257447fc`
 output in
 [`switch_step.txt`](../../../benchmarks/evidence/qwen38-mtp-graph/gdn-in-proj-fusion/switch_step.txt)).
 The exact merged widths are in the collector's
-`Qwen4ExpForConditionalGeneration` GEMM row (#1073) but not yet collected.
+`Qwen4ExpForConditionalGeneration` GEMM row but not yet collected.
 
-## GDN verification
+### GDN verification
 
 SGLang verifies the drafts with one TARGET_VERIFY forward over `nextn + 1`
 tokens per request. Its GDN layers do not run the decode kernels: each layer
@@ -740,7 +953,7 @@ ReplaySSM spec-verify the compact commit) runs after the verify graph, outside
 the step the FPM timer measures, so it belongs to the iteration, not the
 verify step.
 
-## Prefill host floor
+### Prefill host floor
 
 SGLang runs an MTP prefill (target extend and draft prefill) as a breakable
 CUDA graph by default on CUDA, with about 1,500-1,850 eager kernel launches
@@ -820,7 +1033,7 @@ forwards without a cached prefix, so the 128-token switch is applied to the
 new tokens per request. On B200 TP2 a two-request forward makes about 105
 fewer launches; the single-request count is used.
 
-## Memory
+### Memory
 
 Per token, each QSA layer (and the MTP layer when `nextn > 0`) stores full K/V
 for its rank's KV heads plus one compressed indexer key per
@@ -831,7 +1044,7 @@ GDN verification buffers are not counted. The vision tower is loaded for
 text-only serving unless the checkpoint is language-model-only, so its weights
 are resident.
 
-## Limits
+### Limits
 
 - Text only; the vision tower contributes memory, not timing.
 - `--qsa-indexer-dtype` is not expressible: AISim models the BF16 indexer.

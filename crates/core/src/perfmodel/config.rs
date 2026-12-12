@@ -144,8 +144,15 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 //   A frozen-bytes test pinned a pre-tag-51 encoding until schema 33.
 //   Fused MoE appends tag 52 by the same rule. The preceding reader round-trips
 //   tag 51 and rejects tag 52. The newer reader can decode both. Tag 52 requires a fitted cell reference.
-// - 33 (Qwen3.8-Flash-Next; claimed 32 on its branch while main's KDA
-//   state precision took 32, renumbered at merge): append the Qwen38Qsa, Qwen38Ple and Qwen38Hc
+// - 33 (MSA per-checkpoint architecture; claimed 32 on its branch while
+//   main's KDA state precision took 32, renumbered at merge): `MsaModuleOp`
+//   gained the checkpoint's own `architecture` between `scale_factor` and
+//   `num_heads` (positional bincode), so a Qwen QSA row resolves on its own
+//   identity instead of the hardcoded M3 one. The serde default covers JSON
+//   only; schema-32 bincode payloads are rejected.
+//   The frozen-bytes test pinned a v33 encoding, and that v32 is refused.
+// - 34 (Qwen3.8-Flash-Next on SGLang; claimed 33 on its branch while main's
+//   MSA architecture identity took 33, renumbered at merge): append the Qwen38Qsa, Qwen38Ple and Qwen38Hc
 //   module variants (tags 53 to 55; they claimed 51 to 53 on this branch
 //   while main's Kimi fused all-reduce and MoE took tags 51 and 52 under v32,
 //   renumbered at merge), the Qwen38PrefillHost eager-prefill host floor
@@ -167,9 +174,9 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 //   appends the Qwen38MtpIteration MTP decode-iteration term (tag 59),
 //   after TokenSwitch, and gives `Qwen38QsaOp` a tail-appended `draft_nextn`
 //   (positional; the serde default covers JSON only).
-//   engine::spec::tests::v33_engine_spec_matches_frozen_bytes pins a v33
-//   encoding without the appended tags, and that v32 is refused.
-pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 33;
+//   engine::spec::tests::v34_engine_spec_matches_frozen_bytes pins a v34
+//   encoding without the appended tags, and that v33 is refused.
+pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 34;
 
 /// Static engine identity and setup information carried by an
 /// [`crate::perfmodel::engine::spec::EngineSpec`].

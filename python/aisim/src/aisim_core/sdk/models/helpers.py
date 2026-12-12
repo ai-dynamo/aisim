@@ -49,7 +49,6 @@ _MOE_MODEL_FAMILIES = {
     "QWEN3VL_MOE",
     "GEMMA4MIX",
     "MINIMAXM3",
-    "QWEN38FLASH",
     "STEP3P7",
 }
 
@@ -92,7 +91,16 @@ _PROJECTION_GROUP_MARKERS = {
     "q": ("q_a_proj", "q_b_proj", "q_proj"),
     "kv": ("kv_a_proj", "kv_b_proj", "kv_proj", "k_proj", "v_proj"),
     "o": ("o_proj",),
-    "indexer": ("indexer.wq_b", "indexer.wk", "indexer.weights_proj"),
+    "indexer": (
+        "indexer.wq_b",
+        "indexer.wk",
+        "indexer.weights_proj",
+        # ``index_qk_proj`` is the fused indexer Q+K projection Qwen Sparse
+        # Attention (Qwen3.8-Flash-Next) uses in place of DeepSeek's separate
+        # wq_b/wk pair. Without it the QSA indexer reads as quantized even
+        # though the checkpoint lists it in ``modules_to_not_convert``.
+        "indexer.index_qk_proj",
+    ),
 }
 _PROJECTION_MODULE_PATHS = {
     **_PROJECTION_GROUP_MARKERS,
@@ -1027,11 +1035,23 @@ def _infer_quant_modes_from_raw_config(raw_config: dict, architecture: str | Non
         if kv_cache_algo is None:
             overrides["kvcache_quant_mode"] = common.KVCacheQuantMode.fp8
 
-    # Qwen3.8-Flash-Next checkpoints declare no KV quantization, and SGLang's
-    # default --kv-cache-dtype auto keeps the model dtype (BF16) for the QSA
-    # cache whatever the expert precision. FP8 KV is an explicit deployment
-    # choice (kvcache_quant_mode=fp8).
-    if architecture == "Qwen4ExpForConditionalGeneration" and kv_cache_algo is None:
+    # Qwen3.8-Flash-Next quantizes routed experts only and declares no KV
+    # quantization: the FP8 config lists every attention projection
+    # (``self_attn.q/k/v/o``, the indexer and its QSA merge) in
+    # modules_to_not_convert, and the ModelOpt NVFP4 checkpoints carry no
+    # kv_cache scheme. Both runtimes' default ``--kv-cache-dtype auto`` keep the
+    # model dtype (BF16) for the QSA cache whatever the expert precision. The
+    # weight-precision rule above would otherwise infer an FP8 pool, a serving
+    # state this checkpoint never enters. An explicit ``bf16``/``none``
+    # declaration is preserved, and FP8 KV stays an explicit deployment choice
+    # (kvcache_quant_mode=fp8).
+    if architecture == "Qwen4ExpForConditionalGeneration" and (
+        kv_cache_algo is None
+        or (
+            kv_cache_algo in ("bfloat16", "none")
+            and any("self_attn" in str(pattern).lower() for pattern in quant_exclude_patterns(raw_config))
+        )
+    ):
         overrides["kvcache_quant_mode"] = common.KVCacheQuantMode.bfloat16
         overrides["fmha_quant_mode"] = common.FMHAQuantMode.bfloat16
 
@@ -1556,6 +1576,9 @@ def check_is_moe(model_path: str, model_info: dict | None = None) -> bool:
     if family == "QWEN35":
         extra_params = model_info.get("extra_params")
         return isinstance(extra_params, common.Qwen35Config) and extra_params.num_experts > 0
+    if family == "QWEN4EXP":
+        extra_params = model_info.get("extra_params")
+        return isinstance(extra_params, common.Qwen4ExpConfig) and extra_params.num_experts > 0
     if family == "NEMOTRONH":
         extra_params = model_info.get("extra_params")
         if extra_params is None or not hasattr(extra_params, "hybrid_override_pattern"):

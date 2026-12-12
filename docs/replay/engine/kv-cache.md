@@ -58,8 +58,8 @@ All paths below are under `engine.workers.<role>.kv_cache`.
 | `hicache` | Unset (off) | Rejected | SGLang host KV cache for aggregated prediction; see [SGLang HiCache](#sglang-hicache). |
 | `g3_offload` | Unset (off) | Rejected | G3 block; see [G3 offload](#g3-offload). |
 | `kvcr` | Unset (off) | Rejected | KVCR block; see [KVCR peer fetch](#kvcr-peer-fetch). |
-| `state_cache` | Unset (off) | Rejected | Recurrent-state block; see [state cache](#state-cache). |
-| `prefix_match_unit` | Unset | Rejected | Prefix-matching granularity with `state_cache`. For a grouped FPM cache with prefix caching, it is the profile's `hash_block_size_tokens`: unset uses it, and a set value must equal it. See [grouped caches](#other-cache-modes). |
+| `state_cache` | Unset (off) | MTP depth search | Recurrent-state block; see [state cache](#state-cache). |
+| `prefix_match_unit` | Unset | Fixed with an MTP depth search and state cache | Prefix-matching granularity with `state_cache`. For a grouped FPM cache with prefix caching, it is the profile's `hash_block_size_tokens`: unset uses it, and a set value must equal it. See [grouped caches](#other-cache-modes). |
 
 The block-size defaults above are simulation defaults. When a Sweeper candidate's
 role block size is absent or `null`, the deployment generator omits `--block-size`
@@ -306,8 +306,11 @@ the host only after repeated hits, so the device pool alone bounds the cached
 SWA pages.
 
 `auto` sizes the pool as SGLang's `cap` mode does: four tails per running
-request (`max_sequences`). It applies to a checkpoint whose bundled or local
-config has architecture `DeepseekV4ForCausalLM` or `DeepseekV41ForCausalLM`.
+request (`max_sequences`). It applies to a supported model or a local model
+directory whose config has architecture `DeepseekV4ForCausalLM` or
+`DeepseekV41ForCausalLM`. For a supported model, AISim reads the config from its
+data cache and downloads it on the first run; when it can do neither, as in an
+offline run before `aisim data fetch --category model-config`, `auto` is off.
 Set a number to match a server that sized its SWA pool another way (for
 `swa_full_tokens_ratio`, the pool's tokens beyond 384 per running request,
 divided by 384), or `null` to match full KV at any page. These are modeling
@@ -702,7 +705,7 @@ over RDMA between B200 nodes; set the rate of your transport.
   order, and pulls each missing block the source holds. It stops at the first
   block the source lacks.
 - A pull starts when the source finishes its current forward pass, including
-  a pass that starts at the same instant the pull is requested, waits
+  a pass started in the same worker drive scan as the pull, waits
   `latency_to_first_byte_ms`, then moves bytes. Each pulled block carries the
   KV of every GPU of the source rank: G2 block bytes times the role's
   `parallelism.tensor` (native `tensor_parallel_size`). The ranks of one worker run
@@ -721,6 +724,10 @@ The model simplifies KVCR:
   pulled blocks become usable in the rank's G2 at the same point. A pull joined
   with a local promotion can still be waiting for the local copy after this
   source protection ends.
+  Releasing the last source G2 pin makes those blocks most recently used in
+  hash-key order. A peer read therefore refreshes source recency, without
+  preserving vLLM's reverse prompt touch order; under G2 pressure, this can
+  evict blocks from the middle of a prefix.
 - The rank reserves G2 slots only for the blocks the source holds, all in one
   reservation per pull. A pull never evicts from the rank's G2 a block of the
   hinted prompt that the rank's G1 does not hold; it stops at the first block
@@ -728,6 +735,14 @@ The model simplifies KVCR:
   evictable, since the request does not load them.
 - While its pull is in flight a request is not looked up again, as vLLM skips
   a request that waits for remote KV.
+- Bandwidth contention is per source rank only. Target ingress is unbounded,
+  and peer transfers do not share the target's H2D or D2H bandwidth. The
+  target's subsequent G2-to-G1 load still uses its normal H2D lane.
+- Parked pulls start at the end of a worker drive scan, independent of worker
+  order within that scan. Replay can drive workers again at the same logical
+  timestamp; a source pass started in a later scan does not delay a pull
+  that already started. Starting pulls only after the timestamp settles is
+  deferred work.
 - Pulls do not fail or time out, and the first pull between two ranks has no
   connection setup cost.
 - A pull moves one block share per tensor-parallel GPU. KV that each GPU
@@ -739,10 +754,15 @@ each other. If the rank makes no progress for 1,024 consecutive pull rounds,
 the request recomputes the missing part instead. Each time this happens
 `kvcr.bypassed` increments. vLLM has no such rule.
 
-The prediction summary includes a `kvcr` section: `pulls` by result (`success`,
-or `partial` when the source held only part of the missing blocks or the rank
-had no free G2 slot for the rest, including a block the same request already
-pulled at that instant), pulled `blocks` and `bytes` (summed over
+The prediction summary includes a `kvcr` section. A landed pull counts as
+`success` when staging reaches the end of the missing prompt blocks, or
+`partial` when it stops at a block absent from the source, a block the target
+cannot reserve room for, or a block the same request already pulled at that
+instant. An ordinary multi-turn follow-up that extends the source's cached
+prefix therefore counts as partial; this is not a separate measure of target
+capacity pressure or a guarantee of native KVCR counter parity.
+
+The section also reports pulled `blocks` and `bytes` (summed over
 the GPUs of each source rank),
 `remote_deliver_ms` (total time from submit to landing in G2), `source_wait_ms`
 (total time spent waiting for the source's pass to end) and `loaded_blocks`
@@ -868,8 +888,10 @@ runner declares support.
 
 KVCR supports vLLM aggregated workers with any `attention_data`, and pulls
 between the prefill ranks of P/D. Workers may be fixed or Planner-scaled; a
-draining worker is removed only after every pull from or into it has landed and
-been taken by its target. Rejected: missing or `cluster_shared` `host_offload`,
+draining worker cannot source newly staged pulls, including from requests
+queued before draining or looked up again after preemption. Pulls already
+staged from or into it finish normally, and removal waits until they have
+landed and been taken by their targets. Rejected: missing or `cluster_shared` `host_offload`,
 a `host_offload.connector` other than `offloading_v0_24`, `g3_offload` together with `kvcr`, `kvcr.g3` without `kvcr.local_g2`, `kvcr` on the decode role, MTP on a prefill role with `kvcr`, `parallelism.pipeline` above 1,
 `parallelism.prefill_context` above 1 (native `prefill_context_parallel_size`), and `recommend`.
 Everything G2 rejects is rejected too, including SGLang and TensorRT-LLM.
@@ -923,6 +945,15 @@ This gives eight 1024-byte blocks. Each request's state takes two blocks
 
 `state_cache: {}` infers Kimi K3 geometry from the model. `block_size` is then
 a requested page size (default 64) that is enlarged to fit one state per layer.
+An MTP depth recommendation resolves this geometry separately for each topology
+before excluding shapes for insufficient capacity. With a fixed block count,
+the token capacity is the remaining block count after reserving one request's
+state and any explicit speculative scratch copies, multiplied by the resolved
+page size. A topology remains
+eligible when at least one searched depth and page size holds the requested
+context length; Replay still checks each selected candidate's exact geometry.
+Inferred logarithmic page-size domains defer capacity pruning to that candidate
+check, because resolving just the endpoints could exclude a valid interior size.
 For example, TP8 with FP8 KV and `block_size: 128` resolves to 1536-token blocks
 of 13824 bytes per token. The same estimate is available in the SDK:
 
@@ -1150,10 +1181,10 @@ boundary and the checkpoint, which becomes the request's state there, as the
 state a prefill worker hands to a decode worker does. G1 also caches the window
 at that boundary when it has room, so a later request resumes there from G1.
 
-vLLM has sliding-window groups from v0.32.0 on, so a rank-local pool that
-offloads a sliding-window state follows the `offloading_v0_32`
-[profile](#connector-profiles), whether `connector` names it or keeps its
-default. `simple_cpu_v0_32` is rejected: vLLM's `SimpleCPUOffloadConnector`
+vLLM has sliding-window groups from v0.32.0 on. For rank-local sliding-window
+G2, both `offloading_v0_24` (the default) and `offloading_v0_32` follow the
+[v0.32 offloading rules](#g2-connector-profiles).
+`simple_cpu_v0_32` is rejected: vLLM's `SimpleCPUOffloadConnector`
 keeps sliding-window groups too, but replay does not model how it stores them
 block by block. Blocks and checkpoints are ranked when their store starts. A finishing request offers a cohort it could not store
 earlier and re-ranks what it stored, offered or loaded, each checkpoint just
@@ -1187,10 +1218,12 @@ EAGLE block drop.
 This explicit mode models full-state scratch storage, not ReplaySSM or
 RecoverSSM rings or temporary records.
 
-Rejected: `recommend`, G3 offload, G2 for a recurrent state except as a
-[hybrid G2](#hybrid-g2), G2 for a sliding-window state with `kvcr` or a
-`host_offload.connector` other than `offloading_v0_24`, and speculative
-sub-block matching without an explicit full-state scratch count.
+For an [MTP depth search](../../sweeper/search-space.md#mtp-draft-depth), `recommend` uses fixed block counts and absolute traffic load. The selected depth supplies the scratch count for an explicit recurrent state.
+
+Rejected: other recommendation searches, G3 offload, G2 for a recurrent state except as a
+[hybrid G2](#hybrid-g2), G2 for a sliding-window state with `kvcr` or
+`simple_cpu_v0_32`, and speculative sub-block matching without an explicit
+full-state scratch count.
 
 ## Other cache modes
 

@@ -54,7 +54,7 @@ For custom Rust composition, use `RoundRobinComposition::default()` and set its
 | Field in `adapters.placement.config` | Default | Behavior |
 | --- | --- | --- |
 | `session_affinity` | `false` | Pin each session to its first worker and attention-DP rank. Applies independently to each `round_robin` pool. |
-| `load_balance_method` | `round_robin` | `total_tokens` places each unpinned decode-pool request on the scheduler with the smallest token budget, as SGLang `--load-balance-method total_tokens`: prompt-only dispatch increments, refreshed from settled scheduler loads at most once per 20 ms; ties use request count then scheduler order. Disaggregated decode only; aggregated replay rejects it. |
+| `load_balance_method` | `round_robin` | `total_tokens` places each unpinned decode-pool request on the scheduler with the smallest token budget, as SGLang `--load-balance-method total_tokens`: prompt-only dispatch increments, refreshed from settled scheduler loads at most once per 20 ms; ties use request count then scheduler order. Disaggregated decode only; aggregated replay rejects it. `trtllm_adp` takes workers in turn and, within the worker, the attention-DP rank TensorRT-LLM's `DefaultADPRouter` picks; aggregated pools only, and a disaggregated replay rejects it (see [TensorRT-LLM attention-DP routing](../replay/engine/workers.md#trtllm-adp-routing)). |
 
 [`PlacementPolicy<Request>`](../../crates/core/src/replay/core/mod.rs) supplies:
 
