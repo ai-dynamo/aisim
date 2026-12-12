@@ -113,8 +113,13 @@ same onboarding checkpoint.
   framework is SGLang, name the two routes the guide offers outside this card, so the user can
   choose one: the collector entry point for an SGLang self-benchmark
   ([Example E](../../../../docs/perf-model/fpm-self-service/examples.md#example-e-collect-an-sglang-profile-with-the-collector))
-  and native capture for a GBDT
-  ([collection and GBDT chapter](../../../../docs/perf-model/fpm-self-service/e2e-gbdt.md#1-collect)).
+  and native capture for a GBDT. A deployment on Dynamo's workers captures and trains through the
+  [collection and GBDT chapter](../../../../docs/perf-model/fpm-self-service/e2e-gbdt.md#1-collect),
+  whose helpers read only Dynamo's capture envelopes. A plain SGLang server without Dynamo is
+  recorded with the
+  [`aisim_core.fpm_hooks` recorder](../../../../docs/perf-model/fpm_ml/design.md#recording-without-dynamo)
+  and trained with the
+  [learned-model trainer](../../../../docs/perf-model/fpm_ml/learned-forward-pass-model.md#2-train).
 - Self-benchmarking runs through the executors `aisim onboard collect-fpm --help` lists; there is
   no local executor. Collection runs on a cluster the collection route can reach. When the user
   can use only a pod or host they already hold and may not create workloads, no executor can run
