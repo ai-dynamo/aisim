@@ -1103,9 +1103,9 @@ and scheduler steps for their working-state copies.
 
 Native Replay refuses Kimi K3 without request-state geometry, because token KV
 capacity does not hold the KDA state. `aisim predict` therefore sizes the state
-itself when a Kimi K3 configuration sets no `state_cache`. The result is the
-one `state_cache: {}` resolves, and the same rules apply, such as fixed
-capacity. The prediction then:
+itself when a Kimi K3 configuration sets no `state_cache` and the selected runner
+supports state-cache geometry. The result is the one `state_cache: {}` resolves,
+and the same rules apply, such as fixed capacity. The prediction then:
 
 - prints a warning that names the estimated bytes per request per rank and the
   blocks they take;
@@ -1119,10 +1119,12 @@ For a fixed `capacity.bytes` pool with automatic token geometry, explicitly set
 estimate.
 
 The estimate comes from the checkpoint and vLLM's allocation rules, not from a
-measurement of the deployment. A timing profile, including a published FPM
-profile, does not record the state an engine allocated. Treat results that
-depend on cache capacity, such as the admitted concurrency of a full pool, as
-unverified. To replace the estimate, read the state allocation from the running
+measurement of the deployment. The published Example A timing-only FPM profile
+does not record the state an engine allocated. Other FPM profiles can record
+grouped state-cache geometry in their resources, which Replay uses instead of
+this estimate. Treat results that use the estimate and depend on cache capacity,
+such as the admitted concurrency of a full pool, as unverified. To replace the
+estimate, read the state allocation from the running
 engine and set `state_cache.bytes_per_request` with numeric `block_size` and
 `bytes_per_token`. Please contribute a measured allocation, with the deployment
 it came from, through an AISim issue or pull request

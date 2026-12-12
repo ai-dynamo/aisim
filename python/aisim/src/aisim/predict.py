@@ -122,18 +122,19 @@ def run_prediction(
     encoder = config.engine.workers.encoder
     analytical_epd = encoder is not None and encoder.mode == "analytical"
     adapter_specs = compile_prediction_adapters(config, adapter_configs, providers, stack=stack)
+    capabilities = runner_factory.capabilities()
     spec = prediction_to_replay_spec(
         config,
         adapter_specs=adapter_specs,
         execution_mode=execution_mode,
-        # A prediction of a recurrent-state model does not stop for missing state geometry.
-        estimate_missing_state_cache=True,
+        # Runners that own their allocation may not accept synthesized state geometry.
+        estimate_missing_state_cache=capabilities.supports_state_cache,
     )
-    runner_factory.capabilities().require_compatible(spec)
+    capabilities.require_compatible(spec)
     if output_requirements is None:
         output_requirements = ReplayOutputRequirements(include_raw_report=not analytical_epd)
     # Refuse before create(), so an unsupported capture never runs the replay.
-    runner_factory.capabilities().require_output_support(output_requirements)
+    capabilities.require_output_support(output_requirements)
     # Capacity is already computed by the runner. Retain its resolved precision
     # for ordinary output too, without recomputing a model or its memory budget.
     capture_memory_details = output_requirements.capture_memory_diagnostics

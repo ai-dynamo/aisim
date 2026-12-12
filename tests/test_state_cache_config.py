@@ -5,8 +5,12 @@
 
 import copy
 import json
+import warnings
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
+from pathlib import Path
+from threading import Event, local
 
 import pytest
 from pydantic import ValidationError
@@ -852,6 +856,89 @@ def local_k3_prediction(tmp_path):
     return raw
 
 
+@pytest.mark.parametrize("authored_state", [False, True])
+def test_prediction_preserves_runner_owned_state_geometry(local_k3_prediction, authored_state, recwarn):
+    from aisim.predict import run_prediction
+    from aisim.sweeper.replay import ReplayReport, RunnerCapabilities
+
+    raw = local_k3_prediction
+    if authored_state:
+        raw["engine"]["workers"]["aggregated"]["kv_cache"]["state_cache"] = {}
+
+    class Runner:
+        spec = None
+        closed = False
+
+        def run(self, spec, *, output_requirements=None):
+            self.spec = spec
+            return ReplayReport(metrics={"completed_requests": 2, "total_output_tokens": 4})
+
+        def close(self):
+            self.closed = True
+
+    class Factory:
+        created = False
+
+        def capabilities(self):
+            return RunnerCapabilities(supported_backend_topologies=(("vllm", "agg"),))
+
+        def create(self, worker_id):
+            self.created = True
+            return injected_runner
+
+    injected_runner, factory = Runner(), Factory()
+    config = CorePredictionConfig.model_validate(raw)
+    if authored_state:
+        with pytest.raises(ValueError, match="runner does not support state_cache"):
+            run_prediction(config, stack="custom", runner_factory=factory)
+        assert not factory.created
+    else:
+        result = run_prediction(config, stack="custom", runner_factory=factory)
+        assert result.summary["completed_requests"] == 2
+        assert result.replay_spec == injected_runner.spec
+        assert "state_cache" not in injected_runner.spec.backend_deployment.agg_engine_args
+        assert injected_runner.closed
+        assert not [warning for warning in recwarn if "estimates state at" in str(warning.message)]
+
+
+def test_concurrent_state_estimates_preserve_warning_filters(local_k3_prediction, monkeypatch):
+    config = CorePredictionConfig.model_validate(local_k3_prediction)
+    engine_type = type(config.engine)
+    validate = engine_type.model_validate
+    entered, release = [Event(), Event()], [Event(), Event()]
+    thread = local()
+    # Isolate any leaked global filter binding even when this regression fails.
+    filters = warnings.filters.copy()
+    monkeypatch.setattr(warnings, "filters", filters.copy())
+
+    def estimate(index):
+        thread.index = index
+        return compiler._with_default_state_cache(config.engine)
+
+    def coordinated_validate(cls, raw):
+        index = thread.index
+        entered[index].set()
+        assert release[index].wait(10), "validation was not released"
+        return validate(raw)
+
+    monkeypatch.setattr(engine_type, "model_validate", classmethod(coordinated_validate))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            first = pool.submit(estimate, 0)
+            assert entered[0].wait(10), "first validation was not reached"
+            second = pool.submit(estimate, 1)
+            assert entered[1].wait(10), "second validation was not reached"
+            # Exit the first validation while the second is still active.
+            release[0].set()
+            first.result(timeout=10)
+            release[1].set()
+            second.result(timeout=10)
+            assert warnings.filters == filters
+        finally:
+            for event in release:
+                event.set()
+
+
 @pytest.mark.parametrize("tp", [4, 8])
 @pytest.mark.parametrize("pd", [False, True])
 def test_default_state_estimate_preserves_estimator_identity(local_k3_prediction, tp, pd):
@@ -876,12 +963,21 @@ def test_default_state_estimate_preserves_estimator_identity(local_k3_prediction
 
 
 @pytest.mark.parametrize("scope", ["engine", "worker"])
-def test_default_state_estimate_preserves_snapshot_cache_geometry(local_k3_prediction, tmp_path, scope, recwarn):
+@pytest.mark.parametrize("nested_architecture", [False, True])
+def test_default_state_estimate_preserves_snapshot_cache_geometry(
+    local_k3_prediction, tmp_path, scope, nested_architecture, recwarn
+):
     from aisim.predict import run_prediction
     from aisim_core.sdk import RustForwardPassPerfModel
 
     raw = local_k3_prediction
     engine = raw["engine"]
+    if nested_architecture:
+        path = Path(engine["model"]) / "config.json"
+        checkpoint = json.loads(path.read_text())
+        checkpoint["text_config"]["architectures"] = checkpoint["architectures"]
+        checkpoint["architectures"] = []
+        path.write_text(json.dumps(checkpoint))
     engine.pop("database_mode")
     engine["estimation_mode"] = "fpm_regression"
     worker = engine["workers"]["aggregated"]

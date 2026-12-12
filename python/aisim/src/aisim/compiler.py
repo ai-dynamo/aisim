@@ -576,19 +576,11 @@ def _with_default_state_cache(engine: EnginePredictionConfig) -> tuple[EnginePre
         worker.kv_cache.state_cache is not None or worker.timing.type != "default" for worker in workers
     ):
         return engine, frozenset()
-    from aisim_core.sdk.models import _get_model_info
-
-    try:
-        architecture = _get_model_info(engine.model)["architecture"]
-    except (OSError, ValueError, KeyError, HuggingFaceDownloadError):
-        # The unchanged compilation below reports a checkpoint it cannot read.
-        return engine, frozenset()
-    if architecture not in _DEFAULT_STATE_ESTIMATE_ARCHITECTURES:
-        return engine, frozenset()
     from .sweeper.state_snapshot import saved_snapshot_config
 
     # A fitted snapshot can restore an FPM profile even when engine.fpm_profile is unset.
-    # Its resources own that role's cache geometry; do not replace them with an estimate.
+    # Its resources own that role's cache geometry. Exclude it before parsing a checkpoint
+    # that the profile-backed path may not need to read at all.
     roles = [
         role
         for role, worker in zip(roles, workers, strict=True)
@@ -598,6 +590,15 @@ def _with_default_state_cache(engine: EnginePredictionConfig) -> tuple[EnginePre
         is None
     ]
     if not roles:
+        return engine, frozenset()
+    from aisim_core.sdk.models import _get_model_info
+
+    try:
+        architecture = _get_model_info(engine.model)["architecture"]
+    except (OSError, ValueError, KeyError, HuggingFaceDownloadError):
+        # The unchanged compilation below reports a checkpoint it cannot read.
+        return engine, frozenset()
+    if architecture not in _DEFAULT_STATE_ESTIMATE_ARCHITECTURES:
         return engine, frozenset()
     # Validate what an authored `state_cache: {}` would have to pass. Only authored fields are
     # reloaded, because the compiler reads `model_fields_set` to tell them from defaults.
@@ -620,10 +621,7 @@ def _with_default_state_cache(engine: EnginePredictionConfig) -> tuple[EnginePre
     for role in roles:
         raw.setdefault("workers", {}).setdefault(role, {}).setdefault("kv_cache", {})["state_cache"] = {}
     try:
-        with warnings.catch_warnings():
-            # The first validation already reported every warning this configuration raises.
-            warnings.simplefilter("ignore")
-            return type(engine).model_validate(raw), frozenset(roles)
+        return type(engine).model_validate(raw), frozenset(roles)
     except ValueError as error:
         raise _default_state_cache_error(engine, error) from error
 
