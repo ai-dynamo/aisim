@@ -60,6 +60,47 @@ def _profile():
     }
 
 
+@pytest.fixture
+def hardware_profile(tmp_path):
+    """Independent synthetic metadata for hardware tests; no private model files."""
+    model = tmp_path / "synthetic-hardware-model"
+    model.mkdir()
+    (model / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["GlmMoeDsaForCausalLM"],
+                "torch_dtype": "bfloat16",
+                "num_hidden_layers": 1,
+                "hidden_size": 128,
+                "intermediate_size": 256,
+                "moe_intermediate_size": 256,
+                "vocab_size": 1024,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 8,
+                "n_routed_experts": 256,
+                "num_experts_per_tok": 2,
+                "max_position_embeddings": 8192,
+                "q_lora_rank": 64,
+                "kv_lora_rank": 64,
+                "qk_nope_head_dim": 16,
+                "qk_rope_head_dim": 16,
+                "v_head_dim": 16,
+                "index_head_dim": 16,
+                "index_n_heads": 8,
+                "index_topk": 32,
+                "quantization_config": {
+                    "quant_method": "modelopt",
+                    "quant_algo": "NVFP4",
+                    "kv_cache_quant_algo": "FP8",
+                },
+            }
+        )
+    )
+    profile = _profile()
+    profile["model"] = str(model)
+    return profile
+
+
 def _argv(profile):
     return [
         "--model-path",
@@ -1820,18 +1861,18 @@ def test_legacy_equal_capacity_hardware_uses_verified_probe_placement(
 
 @pytest.mark.parametrize("valid_database", [False, True])
 def test_legacy_terminal_publication_survives_pruned_cell_manifests(
-    tmp_path, monkeypatch, no_models_or_timing_data, valid_database
+    tmp_path, monkeypatch, no_models_or_timing_data, hardware_profile, valid_database
 ):
     from types import SimpleNamespace
 
     from collector.fpm_forward import database, entry
     from collector.fpm_forward.runtime_memory import saved_plan_sha256
 
-    current = _plan(_profile())
+    current = _plan(hardware_profile)
     saved = current.to_dict()
     saved.pop("system_spec")
     saved["sha256"] = saved_plan_sha256(saved)
-    artifacts = tmp_path / "artifacts"
+    artifacts = tmp_path / "fpm-artifacts"
     campaign = artifacts / saved["sha256"][:16]
     campaign.mkdir(parents=True)
     (campaign / "collection-plan.json").write_text(json.dumps(saved))
@@ -1852,6 +1893,12 @@ def test_legacy_terminal_publication_survives_pruned_cell_manifests(
         },
     }
     (checkpoints / "fpm_forward.json").write_text(json.dumps(checkpoint))
+    smoke = campaign / "smoke"
+    smoke.mkdir()
+    (smoke / "collection-plan.json").write_text(json.dumps(saved))
+    (checkpoints / "fpm_forward_smoke.json").write_text(
+        json.dumps({key: value for key, value in checkpoint.items() if key != "database"})
+    )
     validated = []
 
     def validate(parquet_path, metadata_path, plan, **kwargs):
@@ -1887,13 +1934,22 @@ def test_legacy_terminal_publication_survives_pruned_cell_manifests(
             entry.resolve_run_inputs(args, None)
         assert len(validated) == 1
     assert not (campaign / "cells").exists()
+    if valid_database:
+        from aisim.support.plan import _retained_collector_hardware_matches
+
+        hardware = tmp_path / "b200_sxm.yaml"
+        hardware.write_text(yaml.safe_dump(current.system_spec))
+        # Guided collection selects hardware before reaching the runner. Smoke
+        # and formal placement may both be pruned after the verified commit.
+        assert _retained_collector_hardware_matches(tmp_path, hardware, checkpoints) is True
 
 
-@pytest.mark.parametrize("change", [None, "capacity", "placement"])
+@pytest.mark.parametrize("change", [None, "capacity", "placement", "bandwidth"])
 @pytest.mark.parametrize("memory_ready", [False, True])
 @pytest.mark.parametrize("checkpoint_name", ["fpm_forward.json", "fpm_forward_smoke.json"])
+@pytest.mark.parametrize("spec_bound", [False, True])
 def test_legacy_campaign_selects_retained_collector_hardware(
-    tmp_path, monkeypatch, no_models_or_timing_data, change, memory_ready, checkpoint_name
+    tmp_path, monkeypatch, no_models_or_timing_data, hardware_profile, change, memory_ready, checkpoint_name, spec_bound
 ):
     from collector.fpm_forward.repeatability import load_repeatability_source
     from collector.fpm_forward.runtime_memory import saved_plan_sha256
@@ -1903,7 +1959,7 @@ def test_legacy_campaign_selects_retained_collector_hardware(
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
     from aisim_core.sdk import perf_database
 
-    profile = _profile()
+    profile = hardware_profile
     if not memory_ready:
         for deployment in profile["deployments"]:
             for key in ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes"):
@@ -1936,7 +1992,8 @@ def test_legacy_campaign_selects_retained_collector_hardware(
     if memory_ready:
         # Equal capacity leaves placement as the only way to distinguish the
         # retained two-node SDK hardware from the packaged single-node spec.
-        spec["node"]["num_gpus_per_node"] = 4
+        if change != "bandwidth":
+            spec["node"]["num_gpus_per_node"] = 4
     else:
         spec["gpu"]["mem_capacity"] *= 2
     hardware = sdk / "b200_sxm.yaml"
@@ -1951,7 +2008,8 @@ def test_legacy_campaign_selects_retained_collector_hardware(
     command = fpm.fpm_cli_args(request, output_dir=root, plan_only=True, hardware_path=hardware)
     _, (current, overrides) = fpm._resolve_execution(command)
     saved = current.to_dict()
-    saved.pop("system_spec")
+    if not spec_bound:
+        saved.pop("system_spec")
     saved["sha256"] = saved_plan_sha256(saved)
     campaign = root / "fpm-artifacts" / saved["sha256"][:16]
     if checkpoint_name == "fpm_forward_smoke.json":
@@ -1975,13 +2033,24 @@ def test_legacy_campaign_selects_retained_collector_hardware(
         )
     )
     retained = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    if change is None:
+        refresh = request.model_copy(update={"search": request.search.model_copy(update={"seed": 42})})
+        with pytest.raises(ValueError, match="overwrite would change.*binding"):
+            plan.create_plan(refresh, root, overwrite=True)
+        assert retained == {p: p.read_bytes() for p in retained}
     if change == "capacity":
         spec["gpu"]["mem_capacity"] += 1
     elif change == "placement":
         spec["node"]["num_gpus_per_node"] = 2 if memory_ready else 4
+    elif change == "bandwidth":
+        spec["node"]["inter_node_bw"] = 1
     hardware.write_text(yaml.safe_dump(spec))
-    if change is None:
-        assert plan.check_plan(request, root, for_collection=True) == hardware.resolve()
+    if change is None or (change == "bandwidth" and not spec_bound):
+        selected = plan.check_plan(request, root, for_collection=True)
+        if change == "bandwidth" and memory_ready:
+            assert selected in (hardware.resolve(), root / "systems/b200_sxm.yaml")
+        else:
+            assert selected == hardware.resolve()
         recovered = runner.resume_legacy_profile_plan(
             current,
             checkpoint,
@@ -1991,6 +2060,10 @@ def test_legacy_campaign_selects_retained_collector_hardware(
         )
         assert recovered.sha256 == archived.sha256
         assert recovered.system_spec == current.system_spec
+    elif change == "bandwidth" and memory_ready:
+        # Both candidates have identical capacity and layout. Only the entire
+        # retained specification distinguishes the unchanged campaign YAML.
+        assert plan.check_plan(request, root, for_collection=True) == root / "systems/b200_sxm.yaml"
     else:
         with pytest.raises(ValueError, match="no hardware candidate matches"):
             plan.check_plan(request, root, for_collection=True)

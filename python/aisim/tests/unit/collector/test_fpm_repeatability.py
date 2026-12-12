@@ -3331,6 +3331,30 @@ def test_new_repeatability_freeze_binds_source_manifest_digest(legacy_campaign, 
     assert len(calls) == 2
 
 
+def test_freeze_hashes_the_manifest_snapshot_it_parsed(tmp_path, monkeypatch):
+    plan = SimpleNamespace(system_spec=None)
+    cell = SimpleNamespace(topology=SimpleNamespace(total_gpus=8))
+    directory = tmp_path
+    manifest = directory / "k8s_deploy.yaml"
+    manifest.write_text("kind: Pod\nmetadata:\n  name: source\n")
+    (directory / "fpm_env.sh").write_text("export FPM_NODE_COUNT=1\n")
+    original = manifest.read_bytes()
+    read_bytes, read_text = Path.read_bytes, Path.read_text
+
+    def mutate(self, raw):
+        if self == manifest:
+            # An independent two-node workload replaces the one-node snapshot.
+            self.write_text("kind: LeaderWorkerSet\nspec:\n  leaderWorkerTemplate:\n    size: 2\n")
+        return raw
+
+    monkeypatch.setattr(Path, "read_bytes", lambda self: mutate(self, read_bytes(self)))
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **kw: mutate(self, read_text(self, *a, **kw)))
+    placement = repeatability._freeze_source_placement(plan, cell, directory)
+    assert placement["layout"] == {"nodes": 1, "gpus_per_node": 8}
+    assert placement["manifest"]["sha256"] == hashlib.sha256(original).hexdigest()
+    assert read_bytes(manifest) != original
+
+
 @pytest.mark.parametrize("missing", ["fpm_env.sh", "k8s_deploy.yaml"])
 def test_absent_archive_placement_remains_diagnostic_without_new_launches(campaign, tmp_path, monkeypatch, missing):
     plan, source, checkpoint = campaign

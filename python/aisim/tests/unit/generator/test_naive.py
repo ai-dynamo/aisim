@@ -62,6 +62,21 @@ def test_system_config_reads_hardware_without_operation_data(tmp_path, monkeypat
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("source", ["sdk", "env", "frozen"])
+def test_capacity_only_gb200_override_keeps_four_gpu_nodes(tmp_path, monkeypatch, source):
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)] if source == "sdk" else None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    if source == "env":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    capacity = 80 * 1024**3
+    (tmp_path / "gb200.yaml").write_text(f"gpu: {{mem_capacity: {capacity}}}\n")
+    spec = {"gpu": {"mem_capacity": capacity}} if source == "frozen" else None
+    assert _get_system_config("gb200", system_spec=spec) == {"gpus_per_node": 4, "vram_per_gpu": capacity}
+
+
+@pytest.mark.unit
 def test_system_config_rejects_corrupt_environment_yaml(tmp_path, monkeypatch):
     import yaml
 

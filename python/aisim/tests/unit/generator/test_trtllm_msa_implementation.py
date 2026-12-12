@@ -192,6 +192,48 @@ def test_m3_sizing_override_requires_sm_for_kernel_selection(tmp_path, monkeypat
 _RC29 = "1.3.0rc29"
 
 
+@pytest.mark.parametrize("ambient_sm", [None, 90])
+def test_scored_m3_candidate_keeps_kernel_selection_with_ambient_hardware(tmp_path, monkeypatch, ambient_sm):
+    from aisim.generator.api import generate_from_request
+    from aisim.generator.request import ModelFacts, from_sweeper_candidate
+    from aisim_core.sdk import perf_database
+
+    from .test_sweeper_request import _agg_candidate
+
+    selected = tmp_path / "scoring"
+    selected.mkdir()
+    (selected / "b200_sxm.yaml").write_text(
+        "gpu: {mem_capacity: 200000000000, sm_version: 100}\nnode: {num_gpus_per_node: 8}\n"
+    )
+    ambient = tmp_path / "ambient"
+    ambient.mkdir()
+    spec = {"gpu": {"mem_capacity": 80 * 1024**3}, "node": {"num_gpus_per_node": 4}}
+    if ambient_sm is not None:
+        spec["gpu"]["sm_version"] = ambient_sm
+    (ambient / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(ambient))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(ambient)])
+    # Kernel selection needs only the architecture; this test does not claim
+    # checkpoint geometry or measure MiniMax performance.
+    monkeypatch.setattr(
+        "aisim_core.sdk.utils.get_model_config_from_model_path", lambda _: {"architecture": "MiniMaxM3ForCausalLM"}
+    )
+    candidate = _agg_candidate(
+        model_name="example/synthetic-m3", backend="trtllm", backend_version=_RC29, hardware_sku="b200_sxm", adapters={}
+    )
+    candidate["config"]["forward_pass_estimators"] = {"agg": {"config": {"systems_paths": [str(selected)]}}}
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 4000, "osl": 1000},
+        model_facts=ModelFacts(is_moe=True, architecture="MiniMaxM3ForCausalLM"),
+        generator_overrides={"K8sConfig": {"k8s_image": "example/trtllm:1.3.0rc29"}},
+    )
+    assert _engine_yaml(generate_from_request(request))["sparse_attention_config"] == {
+        "algorithm": "minimax_m3",
+        "implementation": "msa",
+    }
+
+
 def test_rc29_template_renders_algorithm_for_m3_without_implementation():
     """SM90 M3 (no fmha_sm100 prescription) still needs algorithm=minimax_m3 at rc29."""
     artifacts = generate_backend_artifacts(

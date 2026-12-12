@@ -1598,14 +1598,7 @@ def build_collection_plan(
         from aisim_core.sdk.perf_database import load_hardware_spec
 
         if system_spec is None:
-            if runtime_launch is not None:
-                from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
-                from aisim_core.sdk.perf_database import load_system_spec
-
-                # Launch-only probes use onboarding's packaged node layout.
-                system_spec = load_system_spec(system, systems_paths=[str(PACKAGED_SYSTEMS_DIR)])
-            else:
-                system_spec = load_hardware_spec(system)
+            system_spec = load_hardware_spec(system)
         if not isinstance(system_spec, dict):
             raise ValueError(f"invalid hardware specification for system {system!r}")
         gpu = system_spec.get("gpu")
@@ -1615,10 +1608,10 @@ def build_collection_plan(
             raise ValueError(f"invalid gpu.mem_capacity for system {system!r}")
         # Freeze an owned copy once, before admission and rendering can see different roots.
         system_spec = json.loads(json.dumps(system_spec))
+        from aisim.generator.naive import _get_system_config
+
+        count = _get_system_config(system, system_spec=system_spec)["gpus_per_node"]
         node = system_spec.setdefault("node", {})
-        count = node.get("num_gpus_per_node", 8) if isinstance(node, dict) else None
-        if type(count) is not int or count <= 0:
-            raise ValueError(f"invalid node.num_gpus_per_node for system {system!r}")
         node["num_gpus_per_node"] = count
         system_spec_json = json.dumps(system_spec, sort_keys=True, separators=(",", ":"))
     topologies, topology_memory_admission = filter_memory_infeasible_topologies(

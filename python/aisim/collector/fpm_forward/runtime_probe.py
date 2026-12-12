@@ -775,8 +775,8 @@ def _node_layout(total_gpus: int, system_spec: dict[str, Any]) -> dict[str, int]
     return {"nodes": nodes, "gpus_per_node": total_gpus // nodes}
 
 
-def _rendered_node_layout(total_gpus: int, manifest: Path) -> dict[str, int]:
-    nodes = runner._expected_nodes(manifest)
+def _rendered_node_layout(total_gpus: int, manifest: Path, *, raw: bytes | None = None) -> dict[str, int]:
+    nodes = runner.fpm_workload_node_count(runner._workload_document(runner._manifest_documents(manifest, raw=raw)))
     if nodes < 1 or total_gpus % nodes:
         raise ValueError("accepted runtime probe has invalid rendered node layout")
     return {"nodes": nodes, "gpus_per_node": total_gpus // nodes}
@@ -798,8 +798,8 @@ def probe_node_layout(provenance, root: Path, total_gpus: int) -> dict[str, int]
     if not provenance["launch_artifacts"]:
         raise ValueError("accepted runtime probe has no retained node layout; run a fresh probe")
     for reference in provenance["launch_artifacts"]:
-        context_path = _verified_artifact(root, reference)
-        context = read_json(context_path)
+        context = _read_probe_artifact(root, reference)
+        context_path = contained_file(root, reference["path"])
         recorded = context.get("node_layout")
         if recorded is not None:
             _checked_node_layout(recorded)

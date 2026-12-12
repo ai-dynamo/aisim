@@ -469,8 +469,8 @@ def terminate_active_commands() -> int:
     return len(processes)
 
 
-def _manifest_documents(manifest: Path) -> list[dict[str, Any]]:
-    documents = list(yaml.safe_load_all(manifest.read_text()))
+def _manifest_documents(manifest: Path, *, raw: bytes | None = None) -> list[dict[str, Any]]:
+    documents = list(yaml.safe_load_all(manifest.read_bytes() if raw is None else raw))
     if not documents or any(not isinstance(document, dict) for document in documents):
         raise TypeError("generated k8s_deploy.yaml must contain only YAML mappings")
     unsupported = {
@@ -2117,7 +2117,7 @@ def _profile_free_system_spec(system: str) -> dict:
 
     # Historical profile-free renders used SDK roots, ignoring the environment
     # hardware override. Fall back to packaged hardware for operation-only roots,
-    # and read afresh: these plans do not freeze hardware between renders.
+    # and read afresh: these plans do not freeze hardware between attempts.
     for root in [*(explicit_systems_paths() or []), PACKAGED_SYSTEMS_DIR]:
         path = Path(root) / f"{system}.yaml"
         if path.is_file():
@@ -2139,6 +2139,7 @@ def _render_cell(
     resolve_environment: bool = True,
     worker_environment: dict[str, str] | None = None,
     check_worker_environment: bool = True,
+    system_spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if getattr(plan, "backend", "vllm") == "sglang":
         # The Generator's FPM target renders Dynamo vLLM cells only. The SGLang builder asks this function for the
@@ -2158,6 +2159,7 @@ def _render_cell(
                 resolve_environment=resolve_environment,
                 worker_environment=delivered,
                 check_worker_environment=False,
+                system_spec=system_spec,
             ),
         )
         if worker_environment is not None:
@@ -2208,7 +2210,8 @@ def _render_cell(
     # A Dynamo release is provenance, not collection compatibility or template
     # intent. Strip it before schema defaults can derive an image/backend from it.
     overrides.pop("generator_dynamo_version", None)
-    system_spec = getattr(plan, "system_spec", None)
+    if system_spec is None:
+        system_spec = getattr(plan, "system_spec", None)
     if system_spec is None and getattr(plan, "fpm_profile", None) is None:
         system_spec = _profile_free_system_spec(plan.system)
     # The Generator owns deployment rendering, but its naive serving defaults
@@ -3283,9 +3286,22 @@ def _run_collection_impl(
         try:
             base_record.update(_configured_sampling_metadata(plan, cell, smoke=smoke, bundle=instrumentation))
             _atomic_json(checkpoint_path, checkpoint)
+            # Public evidence and private delivery belong to one allocation.
+            # Profile-free plans resolve afresh per attempt without changing their hash.
+            system_spec = getattr(plan, "system_spec", None)
+            if system_spec is None and getattr(plan, "fpm_profile", None) is None:
+                system_spec = _profile_free_system_spec(plan.system)
             worker_dir = cell_dir
             if private_delivery:
-                _render_cell(plan, cell, cell_dir, generator_overrides, smoke=smoke, resolve_environment=False)
+                _render_cell(
+                    plan,
+                    cell,
+                    cell_dir,
+                    generator_overrides,
+                    smoke=smoke,
+                    resolve_environment=False,
+                    system_spec=system_spec,
+                )
                 # Retain only digest references. Pyxis staging must share the
                 # campaign filesystem, while the directory remains private.
                 delivery_directory = new_delivery_directory(
@@ -3300,6 +3316,7 @@ def _run_collection_impl(
                     worker_dir,
                     generator_overrides,
                     smoke=smoke,
+                    system_spec=system_spec,
                     **({"worker_environment": worker_environment} if private_delivery else {}),
                 )
             manifest = worker_dir / FPM_MANIFEST_FILENAME

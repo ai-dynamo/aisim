@@ -625,13 +625,14 @@ def _freeze_source_placement(plan, cell, directory):
 
     layout = _source_node_layout(cell, directory) if (directory / "fpm_env.sh").is_file() else None
     manifest = directory / FPM_MANIFEST_FILENAME
-    rendered = _rendered_node_layout(cell.topology.total_gpus, manifest) if manifest.is_file() else None
+    raw = manifest.read_bytes() if manifest.is_file() else None
+    rendered = _rendered_node_layout(cell.topology.total_gpus, manifest, raw=raw) if raw is not None else None
     if layout is not None and (
         (rendered is not None and rendered != layout)
         or (plan.system_spec is not None and _node_layout(cell.topology.total_gpus, plan.system_spec) != layout)
     ):
         raise ValueError("repeatability source manifest node layout differs from its frozen launcher or hardware")
-    return {"layout": layout, "manifest": file_evidence(manifest) if manifest.is_file() else None}
+    return {"layout": layout, "manifest": file_evidence(manifest, raw) if raw is not None else None}
 
 
 def _verify_source_placement(plan, selected, source):

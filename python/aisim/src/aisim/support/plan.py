@@ -912,7 +912,9 @@ def _check_paths(root: Path) -> None:
             pending.extend(path.iterdir())
 
 
-def _retained_collector_hardware_matches(root: Path, hardware: Path, checkpoint_dir: Path) -> bool | None:
+def _retained_collector_hardware_matches(
+    root: Path, hardware: Path, checkpoint_dir: Path, *, system_spec: dict[str, Any] | None = None
+) -> bool | None:
     """Compare hardware with hashed collector admission and retained placement.
 
     Collector admission records capacity even for pending-memory profiles;
@@ -923,9 +925,17 @@ def _retained_collector_hardware_matches(root: Path, hardware: Path, checkpoint_
     from collector.fpm_forward.runner import CHECKPOINT_SCHEMA, FPM_MANIFEST_FILENAME, _validated_terminal_database
     from collector.fpm_forward.runtime_probe import _node_layout, _rendered_node_layout
 
-    spec = yaml.safe_load(hardware.read_text())
+    # Match the collector's JSON normalization, including integer YAML mapping keys.
+    spec = json.loads(json.dumps(yaml.safe_load(hardware.read_text()) if system_spec is None else system_spec))
+    from aisim.generator.naive import _get_system_config
+
+    spec.setdefault("node", {})["num_gpus_per_node"] = _get_system_config(hardware.stem, system_spec=spec)[
+        "gpus_per_node"
+    ]
     verified = False
-    for name in ("fpm_forward_smoke.json", "fpm_forward.json"):
+    # A committed formal publication closes the campaign, including smoke.
+    # Check it before asking for placement files that may already be pruned.
+    for name in ("fpm_forward.json", "fpm_forward_smoke.json"):
         checkpoint = checkpoint_dir / name
         if not checkpoint.exists():
             continue
@@ -943,6 +953,8 @@ def _retained_collector_hardware_matches(root: Path, hardware: Path, checkpoint_
         plan = load_repeatability_source(campaign)
         if plan.sha256 != digest:
             raise ValueError("retained collector plan differs from its checkpoint")
+        if plan.system_spec is not None and plan.system_spec != spec:
+            return False
         capacities = {
             estimate.gpu_capacity_bytes
             for decision in plan.topology_memory_admission
@@ -955,8 +967,7 @@ def _retained_collector_hardware_matches(root: Path, hardware: Path, checkpoint_
         if checkpoint.name == "fpm_forward.json" and _validated_terminal_database(plan, saved):
             # A verified formal publication is terminal even after raw placement
             # evidence is reclaimed. Nonterminal attempts still need manifests.
-            verified = True
-            continue
+            return True
         for cell in plan.cells:
             entry = saved.get("cells", {}).get(cell.cell_id)
             if entry is None:
@@ -1187,6 +1198,35 @@ def create_plan(request: SupportRequest, output_dir: str | Path, *, overwrite: b
             if not overwrite:
                 raise ValueError(f"output directory {root} is nonempty; use overwrite only for the same collection")
             check_plan(request, root, allow_missing=True)
+            checkpoints = root / "fpm-checkpoint"
+            if any((checkpoints / name).is_file() for name in ("fpm_forward.json", "fpm_forward_smoke.json")):
+                prior_path = root / "support-plan.json"
+                prior = json.loads(prior_path.read_text()) if prior_path.is_file() else None
+                hardware = Path("systems") / f"{request.identity.gpu}.yaml"
+                previous_hardware = root / hardware
+                if (prior is not None and prior.get("resources") != plan.get("resources")) or (
+                    previous_hardware.is_file()
+                    and yaml.safe_load(previous_hardware.read_bytes()) != yaml.safe_load(documents[hardware])
+                ):
+                    raise ValueError(
+                        "overwrite would change the hardware or memory binding of retained collection; "
+                        "keep the saved plan or choose a new output directory"
+                    )
+                archives = root / "fpm-artifacts"
+                has_archive = any(archives.glob("*/collection-plan.json")) or any(
+                    archives.glob("*/smoke/collection-plan.json")
+                )
+                if (
+                    has_archive
+                    and _retained_collector_hardware_matches(
+                        root, previous_hardware, checkpoints, system_spec=yaml.safe_load(documents[hardware])
+                    )
+                    is False
+                ):
+                    raise ValueError(
+                        "overwrite would change the hardware binding of retained collection; "
+                        "keep the saved plan or choose a new output directory"
+                    )
         # Inspect every generated file before writing any file. Existing data,
         # checkpoints and results are never replaced or deleted. Only verified
         # generated inputs may change after an evaluation-only request edit.

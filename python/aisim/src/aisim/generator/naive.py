@@ -187,7 +187,13 @@ def _get_system_config(system_name: str, *, system_spec: dict[str, Any] | None =
         if not isinstance(gpu, dict) or type(gpu.get("mem_capacity")) is not int or gpu["mem_capacity"] <= 0:
             raise ValueError(f"missing or invalid gpu.mem_capacity for system {system_name!r}")
         node = system_spec.get("node", {})
-        count = node.get("num_gpus_per_node", _DEFAULT_GPUS_PER_NODE) if isinstance(node, dict) else None
+        count = node.get("num_gpus_per_node") if isinstance(node, dict) else None
+        if isinstance(node, dict) and "num_gpus_per_node" not in node:
+            from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+            # A capacity-only override still describes this SKU's physical nodes.
+            packaged = perf_database.load_system_spec(system_name, systems_paths=[str(PACKAGED_SYSTEMS_DIR)])
+            count = packaged.get("node", {}).get("num_gpus_per_node", _DEFAULT_GPUS_PER_NODE)
         if type(count) is not int or count <= 0:
             raise ValueError(f"invalid node.num_gpus_per_node for system {system_name!r}")
         result.update(gpus_per_node=count, vram_per_gpu=gpu["mem_capacity"])

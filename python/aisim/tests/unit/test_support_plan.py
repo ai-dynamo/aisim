@@ -84,6 +84,9 @@ def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch, caps
 
     fixture = Path(__file__).parents[1] / "fixtures/legacy_onboarding" / name
     frozen = json.loads(fixture.read_text())
+    original_plan = json.loads(frozen["documents"]["support-plan.json"])
+    for relative, digest in original_plan["generated_files_sha256"].items():
+        assert hashlib.sha256(frozen["documents"][relative].encode()).hexdigest() == digest
     gpu = SupportRequest.model_validate(yaml.safe_load(frozen["documents"]["request.yaml"])).identity.gpu
     override = tmp_path / "hardware"
     override.mkdir()

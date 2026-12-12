@@ -868,13 +868,89 @@ def test_guided_probe_and_collection_render_the_same_hardware(tmp_path, monkeypa
     # Both must fit the same one-node Slurm allocation, despite the ambient
     # two-GPU layout that would require two nodes for this TP4 launch.
     assert probe.system_spec == collection.system_spec
-    # Low-level formal collection with accepted probe facts also defaults to
-    # the probe's layout; an explicit incompatible layout must fail admission.
+    # Standalone collection keeps the active roots. A probe cannot replace
+    # those hardware settings; incompatible placement must fail admission.
     defaults = cli._parser().parse_args([*argv, *extra])
-    assert entry.resolve_inputs(defaults, cases)[0].system_spec == collection.system_spec
+    with pytest.raises(ValueError, match="hardware node layout differs"):
+        entry.resolve_inputs(defaults, cases)
     mismatch = cli._parser().parse_args([*argv, *extra, "--fpm-system-spec", str(override / "gb200.yaml")])
     with pytest.raises(ValueError, match="hardware node layout differs"):
         entry.resolve_inputs(mismatch, cases)
+
+
+@pytest.mark.parametrize("override_source", ["env", "sdk"])
+@pytest.mark.parametrize("with_probe", [False, True])
+def test_standalone_probe_preserves_active_memory_budget(tmp_path, monkeypatch, override_source, with_probe):
+    from collector.fpm_forward import cli, entry
+    from collector.model_cases import build_collection_case_plan
+
+    from aisim_core.sdk import perf_database
+
+    argv, extra, _ = _formal_cli_inputs(tmp_path)
+    hardware = tmp_path / "hardware"
+    hardware.mkdir()
+    # Both sources place TP4 on one node, but 103 GB cannot fit an 80 GiB GPU
+    # at 85% utilization: the independent bound is 68 GiB = 73,014,444,032 B.
+    (hardware / "gb200.yaml").write_text(f"gpu: {{mem_capacity: {80 * 1024**3}}}\n")
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(hardware)] if override_source == "sdk" else None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    if override_source == "env":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(hardware))
+    args = cli._parser().parse_args([*argv, *(extra if with_probe else [])])
+    cases = build_collection_case_plan(backend="vllm", model_path=args.model_path, gpu_type=args.gpu)
+    with pytest.raises(ValueError, match="no memory-feasible|No memory-feasible|memory budget|memory admission"):
+        entry.resolve_inputs(args, cases)
+
+
+def test_probe_layout_parses_only_the_verified_context_snapshot(tmp_path, monkeypatch):
+    from collector.fpm_forward import runtime_probe
+
+    path = tmp_path / "launch.json"
+    original = json.dumps({"node_layout": {"nodes": 1, "gpus_per_node": 4}}).encode()
+    path.write_bytes(original)
+    read_bytes = Path.read_bytes
+
+    def replace_after_read(self):
+        raw = read_bytes(self)
+        if self == path:
+            self.write_text(json.dumps({"node_layout": {"nodes": 2, "gpus_per_node": 2}}))
+        return raw
+
+    monkeypatch.setattr(Path, "read_bytes", replace_after_read)
+    provenance = {
+        "launch_artifacts": [{"path": path.name, "sha256": hashlib.sha256(original).hexdigest()}],
+        "runtime_artifacts": [],
+    }
+    assert runtime_probe.probe_node_layout(provenance, tmp_path, 4) == {"nodes": 1, "gpus_per_node": 4}
+
+
+def test_capacity_only_gb200_collection_renders_two_four_gpu_nodes(tmp_path, monkeypatch):
+    from collector.fpm_forward import cli, entry, runner
+    from collector.model_cases import build_collection_case_plan
+
+    from aisim_core.sdk import perf_database
+
+    argv, _, _ = _formal_cli_inputs(tmp_path)
+    for option in ("--fpm-max-gpus", "--fpm-gpu-counts"):
+        argv[argv.index(option) + 1] = "8"
+    profile_path = tmp_path / "profile.json"
+    profile = json.loads(profile_path.read_text())
+    profile["deployments"][0].update(tp=8, moe_ep=8)
+    profile_path.write_text(json.dumps(profile))
+    hardware = tmp_path / "hardware"
+    hardware.mkdir()
+    (hardware / "gb200.yaml").write_text(f"gpu: {{mem_capacity: {200 * 1024**3}}}\n")
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(hardware))
+    args = cli._parser().parse_args(argv)
+    cases = build_collection_case_plan(backend="vllm", model_path=args.model_path, gpu_type=args.gpu)
+    plan, overrides = entry.resolve_inputs(args, cases)
+    assert plan.system_spec["node"]["num_gpus_per_node"] == 4
+    directory = tmp_path / "rendered"
+    directory.mkdir()
+    runner._render_cell(plan, plan.cells[0], directory, overrides)
+    assert runner._expected_nodes(directory / "k8s_deploy.yaml") == 2
+    assert "export FPM_NODE_COUNT=2" in (directory / "fpm_env.sh").read_text()
 
 
 @pytest.mark.parametrize("legacy", [False, True])
