@@ -210,7 +210,11 @@ the candidate because it cannot preserve the evaluated precision. Dtype resoluti
 checks the root declaration before component configs. Inline
 `quantization_config` takes precedence over `hf_quant_config.json`; a KV
 prescription in the selected config, including a nested ModelOpt `quantization`
-block, prevents the BF16-to-`auto` fallback. The 0.10.2
+block, prevents the BF16-to-`auto` fallback. DeepSeek-V3.2
+(`DeepseekV32ForCausalLM`) keeps the literal `bfloat16` flag on vLLM 0.11.0 and
+newer under the same checkpoint conditions: vLLM 0.11.0 turns `auto` into its
+`fp8_ds_mla` cache for that architecture, while its config hook maps literal
+BF16 to the BF16 cache before attention backend selection. The 0.10.2
 template also retains its BF16-to-`auto` compatibility mapping for direct calls.
 For newer releases, a float16 checkpoint with explicit BF16 KV cache is
 rejected: the generated command leaves model dtype selection to vLLM, and

@@ -114,7 +114,7 @@ def _flatten_overrides(overrides: Mapping[str, Any] | None) -> dict[str, Any]:
     return raw
 
 
-def _vllm_checkpoint_precision(model_path: str) -> tuple[str | None, bool]:
+def _vllm_checkpoint_precision(model_path: str) -> tuple[str | None, bool, bool]:
     from aisim_core.sdk.utils import _load_model_config_documents
 
     # Inspect the checkpoint declaration, not the SDK's inferred quantization
@@ -149,7 +149,9 @@ def _vllm_checkpoint_precision(model_path: str) -> tuple[str | None, bool]:
         for section in (checkpoint, quantization, quantization.get("quantization") or {})
         for key in kv_keys
     )
-    return model_dtype, has_kv_prescription
+    # vLLM selects its DeepSeek-V3.2 cache dtype hook by this architecture name.
+    is_deepseek_v32 = "DeepseekV32ForCausalLM" in (checkpoint.get("architectures") or ())
+    return model_dtype, has_kv_prescription, is_deepseek_v32
 
 
 def _validate_vllm_nvfp4(config: Mapping[str, Any], role: str, resolved: Mapping[str, Any]) -> None:
@@ -238,7 +240,7 @@ def _vllm_cache_dtype(config: Mapping[str, Any], role: str, backend_version: str
         if dtype == "nvfp4":
             _validate_vllm_nvfp4(config, role, resolved)
         elif dtype == "bfloat16":
-            model_dtype, _ = _vllm_checkpoint_precision(config["model_name"])
+            model_dtype, _, _ = _vllm_checkpoint_precision(config["model_name"])
             # No --dtype is emitted: vLLM preserves FP16 checkpoints, while
             # FlashInfer requires the non-quantized KV dtype to match Q.
             if model_dtype in ("float16", "half"):
@@ -252,8 +254,14 @@ def _vllm_cache_dtype(config: Mapping[str, Any], role: str, backend_version: str
     # releases whose CLI accepts it. Auto is lossless only for a BF16
     # checkpoint without a quantized KV prescription.
     if dtype == "bfloat16":
-        model_dtype, has_kv_prescription = _vllm_checkpoint_precision(config["model_name"])
+        model_dtype, has_kv_prescription, is_deepseek_v32 = _vllm_checkpoint_precision(config["model_name"])
         if model_dtype == "bfloat16" and not has_kv_prescription:
+            # vLLM 0.11.0 turns auto into the fp8_ds_mla cache for DeepSeek-V3.2.
+            # From that release on, its config hook maps literal BF16 to the BF16
+            # cache before attention backend selection, so the literal is safe
+            # for this architecture. Earlier releases cannot serve the model.
+            if is_deepseek_v32 and Version(backend_version).release >= (0, 11):
+                return "bfloat16"
             return "auto"
     raise SweeperCandidateError(
         f"explicit {dtype} KV cache dtype requires vLLM >= {minimum[dtype]}; "

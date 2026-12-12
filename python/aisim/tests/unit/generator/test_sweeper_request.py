@@ -595,6 +595,84 @@ def test_vllm_bf16_auto_inline_quantization_takes_precedence_over_sidecar(tmp_pa
     assert request.topology.roles["agg"].extra["kv_cache_dtype"] == "auto"
 
 
+# The published DeepSeek-V3.2 declaration: FP8 weights and no KV cache prescription.
+_DEEPSEEK_V32_CHECKPOINT = {
+    "architectures": ["DeepseekV32ForCausalLM"],
+    "torch_dtype": "bfloat16",
+    "index_topk": 2048,
+    "quantization_config": {"quant_method": "fp8", "fmt": "e4m3"},
+}
+
+
+@pytest.mark.parametrize("version", ["0.11.0", "0.11.2", "0.12.0", "0.14.1"])
+def test_vllm_deepseek_v32_older_bf16_keeps_literal_cache_dtype(tmp_path, version):
+    (tmp_path / "config.json").write_text(json.dumps(_DEEPSEEK_V32_CHECKPOINT))
+    request = from_sweeper_candidate(
+        _agg_candidate(model_name=str(tmp_path), kvcache_quant_mode="bfloat16", backend_version=version),
+        workload={"isl": 128, "osl": 16},
+        model_facts=ModelFacts(is_moe=True),
+    )
+    # vLLM 0.11.0 turns auto into fp8_ds_mla for this architecture and maps
+    # literal BF16 to the BF16 cache.
+    assert request.topology.roles["agg"].extra["kv_cache_dtype"] == "bfloat16"
+    artifacts = generate_from_request(request)
+    for name in ("run_0.sh", "k8s_deploy.yaml"):
+        assert re.search(r"--kv-cache-dtype['\"]?\s+(?:-\s+)?['\"]?bfloat16\b", artifacts[name])
+        assert not re.search(r"--kv-cache-dtype['\"]?\s+(?:-\s+)?['\"]?auto\b", artifacts[name])
+
+
+def test_vllm_deepseek_v32_older_bf16_reaches_both_disagg_workers(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps(_DEEPSEEK_V32_CHECKPOINT))
+    request = from_sweeper_candidate(
+        _disagg_candidate(
+            backend="vllm",
+            backend_version="0.11.0",
+            model_name=str(tmp_path),
+            hardware_sku="h200_sxm",
+            kvcache_quant_mode="bfloat16",
+            adapters={},
+        ),
+        workload={"isl": 128, "osl": 16},
+        model_facts=ModelFacts(is_moe=True),
+        deployment_target="llm-d-kustomize",
+    )
+    artifacts = generate_from_request(request)
+    for role in ("prefill", "decode"):
+        patch = yaml.safe_load(artifacts[f"patch-{role}.yaml"])
+        args = patch["spec"]["template"]["spec"]["containers"][0]["args"]
+        assert args[args.index("--kv-cache-dtype") + 1] == "bfloat16"
+
+
+@pytest.mark.parametrize(
+    ("checkpoint", "version"),
+    [
+        # Dense MLA DeepSeek-V3 has no cache dtype hook, so auto keeps BF16.
+        ({**_DEEPSEEK_V32_CHECKPOINT, "architectures": ["DeepseekV3ForCausalLM"]}, "0.11.0"),
+        # vLLM 0.10.2 predates DeepSeek-V3.2 and its template does not accept literal BF16.
+        (_DEEPSEEK_V32_CHECKPOINT, "0.10.2"),
+    ],
+)
+def test_vllm_deepseek_bf16_literal_is_limited_to_the_v32_hook(tmp_path, checkpoint, version):
+    (tmp_path / "config.json").write_text(json.dumps(checkpoint))
+    request = from_sweeper_candidate(
+        _agg_candidate(model_name=str(tmp_path), kvcache_quant_mode="bfloat16", backend_version=version),
+        workload={"isl": 128, "osl": 16},
+        model_facts=ModelFacts(is_moe=True),
+    )
+    assert request.topology.roles["agg"].extra["kv_cache_dtype"] == "auto"
+
+
+def test_vllm_deepseek_v32_older_bf16_rejects_quantized_kv_metadata(tmp_path):
+    checkpoint = {**_DEEPSEEK_V32_CHECKPOINT, "kv_cache_quant_algo": "fp8"}
+    (tmp_path / "config.json").write_text(json.dumps(checkpoint))
+    with pytest.raises(SweeperCandidateError, match="verified BF16 checkpoint"):
+        from_sweeper_candidate(
+            _agg_candidate(model_name=str(tmp_path), kvcache_quant_mode="bfloat16", backend_version="0.11.0"),
+            workload={"isl": 128, "osl": 16},
+            model_facts=ModelFacts(is_moe=True),
+        )
+
+
 @pytest.mark.parametrize("version", ["0.10.2", "0.20.1"])
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
 def test_llmd_data_parallel_args_match_gpu_allocation(version, mode):
