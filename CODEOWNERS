@@ -121,6 +121,7 @@
 /tests/test_aic_sync.py                                @ai-dynamo/aisim-infra-codeowners
 /tests/test_pages_site.py                              @ai-dynamo/aisim-infra-codeowners
 /tests/test_release_fpe.py                             @ai-dynamo/aisim-infra-codeowners
+/tests/test_review_gate.py                             @ai-dynamo/aisim-infra-codeowners
 /tests/e2e_accuracy_source/                            @ai-dynamo/aisim-infra-codeowners
 /tests/test_agentx_curves.py                           @ai-dynamo/aisim-infra-codeowners
 /tests/test_agentx_inputs.py                           @ai-dynamo/aisim-infra-codeowners

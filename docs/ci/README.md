@@ -41,8 +41,9 @@ The diagram shows the high-level validation flow. Full CI verifies the
 standalone Fast CI result at its entry check. In the actual workflow, this
 check and component selection run in parallel; selected tests wait for both
 to succeed. The arrows describe prerequisites, not automatic dispatch.
-Review policy controls admission; the YAML does not automatically dispatch
-Full CI when a review finishes.
+Review policy controls admission. The YAML does not admit a PR when a review
+finishes; it only [holds an admitted run until review has settled](#review-hold)
+and reruns it afterwards.
 
 ### Nightly CIs
 
@@ -107,6 +108,7 @@ Manual dispatches and site-change triggers are listed below.
 | [Fast CI](../../.github/workflows/fast-ci.yml) | PR open/update/reopen and ready-for-review; pushes to `main`, `release/*`, and trusted `pull-request/*`; manual dispatch with `expected_sha` | Quick checks and `Fast CI Success` |
 | [Full CI](../../.github/workflows/ci.yml) | Pushes to `main`, `release/*`, and trusted `pull-request/*`; manual dispatch with `expected_sha` | Selects and aggregates compiled validation |
 | [Full CI fail-fast](../../.github/workflows/full-ci-fail-fast.yml) | Full CI enters `in_progress`, including reruns | Cancels that attempt's remaining computation after a blocking job fails |
+| [Full CI review admission](../../.github/workflows/full-ci-review-admit.yml) | Every five minutes; manual dispatch from `main` | Reruns the Full CI attempts that the [review hold](#review-hold) stopped, once their PR is approved and its conversations are resolved |
 | [Main branch nightly CI](../../.github/workflows/nightly-ci.yml) | Daily at 08:00 UTC; manual dispatch from `main` | Builds, stages, qualifies, and hands off artifacts for publication; skips unchanged scheduled `main` and requires approval for manual sources |
 | [Validate platform wheels](../../.github/workflows/validate-platform-wheels.yml) | Called by Full CI; manual dispatch | Linux x86-64/ARM64 and macOS ARM64 package validation |
 | [Collector Data Check](../../.github/workflows/collector-check.yml) | Called by Full CI; manual dispatch | Collector-data integrity and informational sanity reports |
@@ -164,8 +166,11 @@ configures automated review separately from GitHub Actions.
 2. Complete the reviews required for the risk level on the current commit:
    CodeRabbit for all tiers, plus Codex for medium/high risk.
 3. A maintainer admits Full CI after the required initial reviews complete with
-   no unresolved P0/P1 finding. Lower-priority findings and CODEOWNER review may
-   proceed while Full CI runs.
+   no unresolved P0/P1 finding. For a PR that targets `main`, the admitted run
+   starts its expensive jobs once the PR is approved and every review
+   conversation is resolved (see [review hold](#review-hold)). For other
+   targets, lower-priority findings and CODEOWNER review may proceed while
+   Full CI runs.
 4. Before merge, confirm the current head, applicable CODEOWNER approval,
    required conversation resolution, CI results, and effective branch rules.
    High-risk changes also need the relevant domain, architecture, security,
@@ -178,8 +183,42 @@ explicitly (see [copy-pr-bot.yaml](../../.github/copy-pr-bot.yaml)).
 Check that the copy's SHA matches the PR head before using its result.
 If that run already validates the current head, a second manual launch is
 unnecessary. The maintainer admission boundary remains in place. Conditional
-Codex review and a review-completion dispatcher are not implemented by these
-workflow files.
+Codex review is not implemented by these workflow files. The only step they
+take when a review completes is the rerun of a held attempt, described next.
+
+### Review hold
+
+Without a hold, every push to an admitted PR starts a full validation: a PR
+that needs three review rounds runs Full CI three times and merges on the last
+one. For a PR that targets `main`, the automatic run on its trusted copy
+therefore waits for the state that `main` requires for a merge anyway: the
+required approval and no unresolved review conversation.
+
+- **Require Settled Review** is the first Full CI job after the target check.
+  [The gate](../../scripts/ci/review_gate.py) reads the PR's review decision
+  and conversations. If the PR has not settled, the job fails and no expensive
+  job starts: every one of them waits for **Require Fast CI**, which waits
+  for this job. A held attempt is not a test failure. Its summary says
+  "Full CI held for review" and names what is missing.
+- **Full CI review admission** runs from `main` every five minutes. It lists
+  the open PRs that target `main` and have settled, and reruns the newest
+  automatic run of each PR head when that run's latest attempt was held. A
+  rerun keeps the push event, so the selected components and the required
+  check are those of a normal PR run. An attempt that passed the gate is never
+  rerun, whatever its result.
+- A maintainer can rerun a held run at any time with `gh run rerun <run-id>`.
+  The gate decides again on each attempt.
+
+The hold does not apply to pushes to `main` and `release/*`, to manual
+dispatches, or to PRs with another target branch (a release branch or the
+branch of a parent PR); those have different merge rules. A commit pushed
+after the PR settled starts a new run, which passes the gate while the
+approval stands and no new conversation is open.
+
+The gate is an efficiency rule, not a security boundary: a trusted copy runs
+its own workflow and scripts, as it does for **Require Fast CI**. The admission
+workflow checks out only `scripts/ci` from the default branch, never reads PR
+code, and can only rerun an attempt that already exists.
 
 
 ## Fast CI
@@ -249,9 +288,10 @@ clean environment, check dependencies and versions, and exercise both CLIs.
 Standalone release builders still build a fresh wheel by default; only callers
 supplying a verified `--prebuilt-wheel` reuse one.
 
-Full CI first verifies the target commit, checks the standalone Fast CI
-prerequisite, and calculates validation scope. Expensive jobs wait for the
-prerequisite and scope selection.
+Full CI first verifies the target commit, applies the
+[review hold](#review-hold) to an automatic PR run, checks the standalone
+Fast CI prerequisite, and calculates validation scope. Expensive jobs wait for
+the hold, the prerequisite and scope selection.
 
 [The prerequisite checker](../../scripts/ci/require_fast_ci.py) waits up to ten minutes
 for the latest Fast run on the exact branch and SHA. A push requires a Fast push
@@ -579,6 +619,7 @@ timeout behavior. Local editable installs do not replace installed-wheel CI.
 
 | What you see | Meaning and next check |
 | --- | --- |
+| **Require Settled Review** failed with "Full CI held for review" | No validation ran. The PR is not approved or has an unresolved review conversation; the summary names which. The next five-minute sweep after the PR settles reruns the attempt ([review hold](#review-hold)) |
 | **Require Fast CI** failed or timed out | Open the linked/latest standalone Fast run for the same branch and SHA; resolve its failure or dispatch Fast CI first, then rerun Full CI |
 | `Fast CI Success` failed with missing or skipped substantive jobs | Inspect the required job results and cancellation history; draft status and labels do not skip Fast CI |
 | Full CI job skipped | Read **Select Full CI Scope** and the aggregate summary; only explicit N/A is acceptable |

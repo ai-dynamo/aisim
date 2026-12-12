@@ -16,6 +16,8 @@ on:
     # Keep trusted copy-pr-bot branches as an automatic coverage backstop until
     # the main ruleset requires the exact-SHA Full CI checks. Reviewed PR
     # validation may also be admitted explicitly through workflow_dispatch.
+    # For a PR that targets main, the review-gate job holds this automatic run
+    # until the PR is approved and its review conversations are resolved.
     branches:
       - main
       - "pull-request/*"
@@ -247,9 +249,33 @@ jobs:
           echo "::notice title=Superseded main commit::This run builds, verifies, and stages
           the wheel only; the full test suite runs with a newer main commit."
 
+  review-gate:
+    # An automatic run on a trusted PR copy does no expensive work before the
+    # PR is approved and its review conversations are resolved. A held attempt
+    # fails here; the Full CI review admission workflow reruns it afterwards.
+    # Keep the name equal to GATE_JOB in scripts/ci/review_gate.py.
+    name: Require Settled Review
+    needs: verify-target
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      - name: Hold an automatic pull request run until review has settled
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/review_gate.py check
+
   fast-ci:
     name: Require Fast CI
-    needs: verify-target
+    # Every expensive job needs this job, so they all wait for the review gate too.
+    needs: [verify-target, review-gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     permissions:
@@ -1189,6 +1215,7 @@ jobs:
     needs:
       - verify-target
       - select-full-ci
+      - review-gate
       - fast-ci
       - op-latency-data
       - platform-wheels
@@ -1241,6 +1268,7 @@ jobs:
           expected = {
               "verify-target": "success",
               "select-full-ci": "success",
+              "review-gate": "success",
               "fast-ci": "success",
               "python-compliance": "success",
               "license-crate-inventory": "success",
