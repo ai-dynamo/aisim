@@ -22,6 +22,7 @@ from aisim.generator.request import (
     from_sweeper_candidate,
     to_legacy_params,
 )
+from aisim.generator.request.sweeper import require_rendered_fixed_kv_capacity
 from aisim.sweeper.config import Workload
 
 _TRACE_WORKLOAD = {
@@ -1648,6 +1649,71 @@ def test_slurm_fixed_kv_capacity_reaches_the_bundle(backend, backend_version, tm
     else:
         engine_args = yaml.safe_load((output / "agg_config.yaml").read_text())
         assert engine_args["kv_cache_config"]["max_tokens"] == 16384
+
+
+def _fixed_capacity_target_request(deployment_target: str, backend_version: str):
+    request = from_sweeper_candidate(
+        _agg_candidate(
+            backend_version=backend_version,
+            agg_gpu_memory_utilization=None,
+            agg_num_gpu_blocks=256,
+            replicas=1,
+            used_gpus=2,
+        ),
+        workload={"isl": 4000, "osl": 1000},
+        deployment_target=deployment_target,
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides={"K8sConfig": {"k8s_image": f"example/vllm:{backend_version}"}},
+    )
+    if deployment_target != "fpm":
+        return request
+    # FPM launches only in a benchmark mode.
+    role = request.topology.roles["agg"]
+    roles = {
+        **request.topology.roles,
+        "agg": replace(role, extra={**role.extra, "extra_cli_args": ["--benchmark-mode", "agg"]}),
+    }
+    return replace(request, topology=replace(request.topology, roles=roles))
+
+
+def _fpm_engine_argv(run_sh: str) -> str:
+    line = next(line for line in run_sh.splitlines() if line.startswith("engine_command=("))
+    return line[len("engine_command=(") : -1]
+
+
+_FIXED_CAPACITY_TARGETS = ["dynamo-python", "llm-d-helm", "llm-d-kustomize", "fpm"]
+
+
+@pytest.mark.parametrize("deployment_target", _FIXED_CAPACITY_TARGETS)
+def test_fixed_kv_capacity_rejects_a_template_that_cannot_render_it_on_every_target(deployment_target, tmp_path):
+    # FPM emits no cli_args_<role>; the capacity is read from the engine argv in run.sh.
+    artifact = "run.sh" if deployment_target == "fpm" else "cli_args_agg"
+    output = tmp_path / "out"
+
+    with pytest.raises(
+        SweeperCandidateError,
+        match=rf"agg_num_gpu_blocks requires a vllm template .* {re.escape(artifact)} has no fixed KV capacity",
+    ):
+        generate_from_request(_fixed_capacity_target_request(deployment_target, "0.20.0"), output_dir=str(output))
+    assert not output.exists() or not any(output.iterdir())
+
+
+@pytest.mark.parametrize("deployment_target", _FIXED_CAPACITY_TARGETS)
+def test_fixed_kv_capacity_reaches_every_target(deployment_target):
+    artifacts = generate_from_request(_fixed_capacity_target_request(deployment_target, "0.20.1"))
+
+    cli_args = _fpm_engine_argv(artifacts["run.sh"]) if deployment_target == "fpm" else artifacts["cli_args_agg"]
+    assert _cli_flag_value(cli_args, "--num-gpu-blocks-override") == "256"
+
+
+def test_fixed_kv_capacity_fails_closed_without_a_role_artifact():
+    request = _fixed_capacity_vllm_request("0.20.1")
+
+    with pytest.raises(
+        SweeperCandidateError,
+        match=r"no rendered artifact carries the agg engine arguments to show a fixed KV capacity of 256",
+    ):
+        require_rendered_fixed_kv_capacity(request, {"k8s_deploy.yaml": ""}, backend_version="0.20.1")
 
 
 @pytest.mark.parametrize(("backend", "backend_version"), _FIXED_CAPACITY_UNRENDERABLE_VERSIONS)

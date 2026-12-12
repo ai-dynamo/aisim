@@ -158,8 +158,8 @@ def _rendered_fixed_kv_capacity(backend: str, artifacts: Mapping[str, str], role
     """Return the artifact a role's fixed KV capacity renders into and the value found there.
 
     A Slurm bundle replaces the role artifacts: the worker argv lands in ``deployment.json`` and the TRT-LLM engine
-    config in ``<role>_config.yaml``, so those are read instead. ``None`` means this deployment target does not
-    produce any of them, so there is nothing to check.
+    config in ``<role>_config.yaml``, so those are read instead; for FPM the engine argv is read from ``run.sh``.
+    ``None`` means no artifact carries the role's engine arguments, which the caller treats as a missing capacity.
     """
     if backend == "trtllm":
         name = next(
@@ -192,6 +192,16 @@ def _rendered_fixed_kv_capacity(backend: str, artifacts: Mapping[str, str], role
         values = [_flag_value([str(arg) for arg in worker.get("argv") or []], flag) for worker in workers]
         # Every worker of a role must carry the same capacity; a worker without it counts as a missing capacity.
         return "deployment.json", values[0] if all(value == values[0] for value in values) else None
+    if "run.sh" in artifacts:
+        # FPM replaces the role artifacts with a launch script whose ``engine_command=(...)`` line holds the argv.
+        import shlex
+
+        line = next(
+            (line for line in (artifacts["run.sh"] or "").splitlines() if line.startswith("engine_command=(")), None
+        )
+        if line is None or not line.endswith(")"):
+            return None
+        return "run.sh", _flag_value(shlex.split(line[len("engine_command=(") : -1]), flag)
     return None
 
 
@@ -219,9 +229,8 @@ def require_rendered_fixed_kv_capacity(
         if backend not in _FIXED_KV_CAPACITY_TEMPLATES:
             raise SweeperCandidateError(f"{path} cannot be rendered for backend {backend!r}")
         rendered = _rendered_fixed_kv_capacity(backend, artifacts, role)
-        if rendered is None:
-            continue
-        artifact, value = rendered
+        # Fail closed: when no artifact carries the role's engine arguments, nothing shows the capacity was rendered.
+        artifact, value = rendered if rendered is not None else (None, None)
         expected = blocks if backend == "vllm" else extra.get("kv_cache_max_tokens")
         if value is not None and str(value) == str(expected):
             continue
@@ -229,11 +238,15 @@ def require_rendered_fixed_kv_capacity(
         newer = f"{backend} >= {first}" if first else f"a newer {backend} backend_version"
         source = f" in {templates_dir}" if templates_dir is not None else ""
         found = "no fixed KV capacity" if value is None else f"a fixed KV capacity of {value}"
+        where = (
+            f"{artifact} has {found} instead of {expected}"
+            if artifact is not None
+            else f"no rendered artifact carries the {role} engine arguments to show a fixed KV capacity of {expected}"
+        )
         raise SweeperCandidateError(
             f"{path} requires a {backend} template that renders a fixed KV capacity; backend_version "
-            f"{backend_version!r} selects {template or 'no template'}{source}, and {artifact} has {found} instead of "
-            f"{expected}, so the deployment would use the backend's default memory sizing instead. Use {newer} or a "
-            "GPU memory utilization candidate"
+            f"{backend_version!r} selects {template or 'no template'}{source}, and {where}, so the deployment would "
+            f"use the backend's default memory sizing instead. Use {newer} or a GPU memory utilization candidate"
         )
 
 
