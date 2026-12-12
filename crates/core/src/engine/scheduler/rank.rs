@@ -329,9 +329,17 @@ impl RankEngine for SchedulerRank {
                         .and_then(|n| n.checked_add(2)),
                 }
                 .context("AFD request scheduler positions exceed usize range")?;
+                // A fresh prompt at or over the context limit is not charged:
+                // SGLang rejects that request alone and the replay goes on.
+                // Decode rows hold transferred KV and never take that path.
+                let over_context = role != WorkerType::Decode
+                    && match &self.core {
+                        EngineCore::Sglang(core) => input >= core.context_input_limit(),
+                        EngineCore::Vllm(_) => false,
+                    };
                 // Reject before any scheduler, handoff or pending-pass mutation.
                 ensure!(
-                    capacity >= required,
+                    over_context || capacity >= required,
                     "AFD KV capacity {capacity} tokens cannot hold {required} required scheduler positions for {role:?}"
                 );
             }

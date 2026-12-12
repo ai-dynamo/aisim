@@ -1136,6 +1136,36 @@ def test_native_afd_caps_output_by_context_before_checking_kv(
 
 @pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.parametrize("window", [None, 23])
+def test_native_afd_rejects_an_over_context_prompt_alone(window, local_moe_checkpoint):
+    from aisim import _runtime
+
+    raw = prediction(*COMBINATIONS[0])
+    raw["engine"].pop("context_length")
+    raw["engine"].update(
+        model=str(local_moe_checkpoint), database_mode="SOL", systems_paths=[str(PACKAGED_SYSTEMS_DIR)]
+    )
+    raw["traffic"]["source"].update(input_tokens=16, output_tokens=4)
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=1, record_per_request=True)
+    wire["spec"]["engine"]["rank"].update(max_model_len=window, block_size=1, num_gpu_blocks=64)
+    wire.pop("traffic")
+    # The omitted window resolves to 23 positions for a 16+4 reference, so the
+    # 58-token prompt is over the context whatever the pool holds. The
+    # scheduler rejects that request alone; the capacity check must not turn
+    # it into a failure of the whole aggregated replay.
+    wire["spec"]["requests"] = [
+        {"id": "fits", "arrival_time_ms": 0.0, "input_tokens": 16, "output_tokens": 4},
+        {"id": "over-context", "arrival_time_ms": 0.0, "input_tokens": 58, "output_tokens": 4},
+    ]
+    report = json.loads(_runtime.run_replay_json(json.dumps(wire)))
+    rows = {row["request_id"]: (row["terminal_status"], row["output_length"]) for row in report["per_request"]}
+    assert rows == {"fits": ("completed", 4), "over-context": ("rejected", 0)}
+    assert report["completed_requests"] == 1
+    assert report["total_output_tokens"] == 4
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("window", [None, 23])
 def test_native_afd_pd_retraction_restores_at_fresh_input_limit(window):
     from aisim import _runtime
 
