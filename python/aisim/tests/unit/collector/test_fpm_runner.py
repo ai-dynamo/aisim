@@ -3280,6 +3280,34 @@ def test_recovery_requires_verified_cleanup_and_diagnostics(tmp_path, monkeypatc
     assert recovered is not None and recovered["status"] == "passed"
 
 
+@pytest.mark.parametrize("status", ["failed", "interrupted"])
+@pytest.mark.parametrize("placement", ["missing", "invalid", "mismatched", "matching"])
+def test_legacy_recovery_requires_placement_for_reused_measurements(tmp_path, status, placement):
+    cell = _cell()
+    plan = _plan(cell)
+    plan.system_spec = {"node": {"num_gpus_per_node": 8}}
+    plan._execution_system_spec_json = json.dumps(plan.system_spec)
+    cell_dir = tmp_path / "cells" / cell.cell_id
+    raw = cell_dir / "raw" / "pod-0"
+    raw.mkdir(parents=True)
+    _write_provenance(raw / "collector-provenance.json", cell_id=cell.cell_id)
+    (raw / "benchmark.json").write_text(json.dumps(_native_payload(phase="prefill", rank=0, dp=1)))
+    manifest = cell_dir / "k8s_deploy.yaml"
+    if placement == "matching":
+        manifest.write_text("apiVersion: v1\nkind: Pod\nmetadata:\n  name: cell\n")
+    elif placement == "mismatched":
+        _multinode_manifest(manifest)
+    elif placement == "invalid":
+        manifest.write_text("not a workload\n")
+    entry = {"status": status, "attempt_id": "attempt"}
+    recovered = fpm_runner._recover_completed_attempt(plan, cell, tmp_path, entry)
+    if placement == "matching":
+        assert recovered is not None and recovered["status"] == "passed"
+    else:
+        assert recovered is None
+    assert entry["status"] == status
+
+
 @pytest.mark.parametrize("status", ["cleanup_failed", "running"])
 def test_legacy_kubernetes_resume_scrubs_diagnostics_even_if_recovery_is_ineligible(tmp_path, status):
     cell = _cell()

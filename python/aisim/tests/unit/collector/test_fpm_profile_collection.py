@@ -1522,8 +1522,9 @@ def test_pre_hardware_profile_checkpoint_keeps_completed_cells(
 
 
 @pytest.mark.parametrize("retained_nodes", [1, 2, None, "invalid"])
+@pytest.mark.parametrize("pending_status", [None, "running", "interrupted", "failed"])
 def test_legacy_resume_renders_pending_cells_with_verified_hardware(
-    tmp_path, monkeypatch, no_models_or_timing_data, retained_nodes
+    tmp_path, monkeypatch, no_models_or_timing_data, retained_nodes, pending_status
 ):
     from collector.fpm_forward.runtime_memory import saved_plan_sha256, validate_saved_plan
 
@@ -1548,12 +1549,17 @@ def test_legacy_resume_renders_pending_cells_with_verified_hardware(
     checkpoint_dir.mkdir()
     checkpoint = checkpoint_dir / "fpm_forward.json"
     completed = {"status": "passed", "attempt_id": "historical"}
+    entries = {current.cells[0].cell_id: completed}
+    if pending_status is not None:
+        # Interrupted before _render_cell: the checkpoint exists, but the
+        # attempt has no manifest or measurements that could be reused.
+        entries[current.cells[1].cell_id] = {"status": pending_status, "attempt_id": "before-render"}
     checkpoint.write_text(
         json.dumps(
             {
                 "schema": runner.CHECKPOINT_SCHEMA,
                 "plan_sha256": saved["sha256"],
-                "cells": {current.cells[0].cell_id: completed},
+                "cells": entries,
             }
         )
     )
@@ -1575,7 +1581,7 @@ def test_legacy_resume_renders_pending_cells_with_verified_hardware(
                 checkpoint_dir=str(checkpoint_dir),
                 artifact_root=str(artifacts),
                 resume=True,
-                retry_failed=False,
+                retry_failed=pending_status == "failed",
                 publish_database=False,
             )
         assert before == {path: path.read_bytes() for path in before}
@@ -1599,7 +1605,7 @@ def test_legacy_resume_renders_pending_cells_with_verified_hardware(
         checkpoint_dir=str(checkpoint_dir),
         artifact_root=str(artifacts),
         resume=True,
-        retry_failed=False,
+        retry_failed=pending_status == "failed",
         publish_database=False,
     )
     assert rendered == [cell.cell_id for cell in current.cells[1:]]
@@ -1609,6 +1615,7 @@ def test_legacy_resume_renders_pending_cells_with_verified_hardware(
     assert result["plan_sha256"] == saved["sha256"]
     assert result["cells"][current.cells[0].cell_id]["attempt_id"] == completed["attempt_id"]
     assert result["cells"][current.cells[0].cell_id]["status"] == "passed"
+    assert result["cells"][current.cells[1].cell_id]["attempt_id"] != "before-render"
     assert json.loads(plan_path.read_text()) == saved
     validate_saved_plan(json.loads(plan_path.read_text()))
 

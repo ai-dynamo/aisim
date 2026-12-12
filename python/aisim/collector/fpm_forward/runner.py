@@ -2360,6 +2360,11 @@ def resume_legacy_profile_plan(
                             if cell.cell_id not in previous.get("cells", {}):
                                 continue
                             manifest = archived / "cells" / cell.cell_id / FPM_MANIFEST_FILENAME
+                            if previous["cells"][cell.cell_id].get("status") != "passed" and not manifest.exists():
+                                # A checkpoint is written before rendering. An
+                                # unrendered attempt can retry; recovery below
+                                # still requires placement proof to reuse data.
+                                continue
                             try:
                                 layout = _rendered_node_layout(cell.topology.total_gpus, manifest)
                             except (OSError, TypeError, ValueError, yaml.YAMLError) as error:
@@ -2587,6 +2592,13 @@ def _recover_completed_attempt(
     ):
         return None
     try:
+        if getattr(plan, "_execution_system_spec_json", None) is not None:
+            from .runtime_probe import _node_layout, _rendered_node_layout
+
+            if _rendered_node_layout(cell.topology.total_gpus, cell_dir / FPM_MANIFEST_FILENAME) != _node_layout(
+                cell.topology.total_gpus, plan.system_spec
+            ):
+                raise ValueError("legacy recovery node layout differs from selected hardware")
         attempt_id = _required_attempt_id(entry, cell.cell_id)
         _validate_points_receipts(plan, cell, cell_dir / "raw", attempt_id, smoke=smoke)
         _runtime_collection_summary(
@@ -2599,7 +2611,7 @@ def _recover_completed_attempt(
             is_moe=plan_is_moe(plan),
             points_source=plan_points_source(plan),
         )
-    except (OSError, TypeError, ValueError) as error:
+    except (OSError, TypeError, ValueError, yaml.YAMLError) as error:
         logger.info(
             "FPM cell %s (status=%s) is not recoverable from local artifacts: %s",
             cell.cell_id,

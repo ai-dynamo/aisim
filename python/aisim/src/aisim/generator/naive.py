@@ -181,6 +181,8 @@ def _get_system_config(system_name: str, *, system_spec: dict[str, Any] | None =
                 raise ValueError(f"invalid hardware specification for system {system_name!r}")
             break
     if system_spec is not None:
+        if not isinstance(system_spec, dict):
+            raise ValueError(f"invalid hardware specification for system {system_name!r}")
         gpu = system_spec.get("gpu")
         if not isinstance(gpu, dict) or type(gpu.get("mem_capacity")) is not int or gpu["mem_capacity"] <= 0:
             raise ValueError(f"missing or invalid gpu.mem_capacity for system {system_name!r}")

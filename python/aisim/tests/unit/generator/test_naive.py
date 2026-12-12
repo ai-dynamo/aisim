@@ -75,6 +75,23 @@ def test_system_config_rejects_corrupt_environment_yaml(tmp_path, monkeypatch):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("spec", [[1], 1, "invalid", True])
+@pytest.mark.parametrize("source", ["env", "frozen"])
+def test_generator_rejects_non_mapping_hardware(tmp_path, monkeypatch, spec, source):
+    import yaml
+
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    (tmp_path / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    with pytest.raises(ValueError, match="invalid hardware specification"):
+        build_naive_generator_params(
+            "MiniMaxAI/MiniMax-M3", 8, "b200_sxm", "trtllm", **({"system_spec": spec} if source == "frozen" else {})
+        )
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("gpu", [None, {}, {"mem_capacity": 0}, {"mem_capacity": -1}, {"mem_capacity": True}])
 def test_generator_rejects_selected_hardware_without_valid_memory(tmp_path, monkeypatch, gpu):
     import yaml
