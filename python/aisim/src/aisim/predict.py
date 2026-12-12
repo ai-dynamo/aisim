@@ -211,7 +211,14 @@ def run_prediction(
         if isinstance(metadata, dict) and "state_cache" in metadata
     }
     if state_sizes:
-        native = {**native, "state_cache": state_sizes}
+        # Preserve runner-only diagnostics without mutating its original report.
+        # Compiler geometry and provenance remain authoritative for each role.
+        reported_state = native.get("state_cache")
+        merged_state = dict(reported_state) if isinstance(reported_state, dict) else {}
+        for role, size in state_sizes.items():
+            reported_role = merged_state.get(role)
+            merged_state[role] = {**(reported_role if isinstance(reported_role, dict) else {}), **size}
+        native = {**native, "state_cache": merged_state}
     # The aggregated or the prefill worker hosts the measured frontend stages.
     for role in ("aggregated", "prefill"):
         vl = (spec.backend_deployment.performance_model_metadata.get(role) or {}).get("vl")

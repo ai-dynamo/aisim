@@ -971,7 +971,9 @@ vLLM widens the page by the decode CP width, so each rank stores
 with FP8 KV, `decode_context: 8` and `block_size: 12288` resolves to 1,728
 bytes per token and a 61,046,784-byte state: the bytes of a 1,536-token block
 without decode CP. A numeric `bytes_per_token` is already the rank's rate. The
-SDK takes the width as `dcp_size`.
+SDK takes the width as `dcp_size`; its input and returned `block_size` are both
+logical token counts. When omitted, the requested size is 64 tokens per rank,
+or `64 * dcp_size` logical tokens, before enlargement to fit a state.
 
 Kimi K3.1 requires explicit state accounting at the native Replay entry point,
 including fixed-capacity configurations and saved estimators. Supply manual

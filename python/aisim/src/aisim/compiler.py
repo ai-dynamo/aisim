@@ -19,7 +19,12 @@ from aisim_core._native import validate_afd_attention_tp, validate_afd_routing_l
 from aisim_core.sdk.common import DefaultHFModels
 from aisim_core.sdk.hf_model_files import HuggingFaceDownloadError
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
-from aisim_core.sdk.utils import _download_hf_config, _load_available_hf_config, _load_local_config
+from aisim_core.sdk.utils import (
+    _download_hf_config,
+    _load_available_hf_config,
+    _load_local_config,
+    _load_model_config_from_model_path,
+)
 
 from .capacity import (
     estimate_kv_bytes_per_token,
@@ -591,14 +596,21 @@ def _with_default_state_cache(engine: EnginePredictionConfig) -> tuple[EnginePre
     ]
     if not roles:
         return engine, frozenset()
-    from aisim_core.sdk.models import _get_model_info
-
     try:
-        architecture = _get_model_info(engine.model)["architecture"]
+        raw = _load_model_config_from_model_path(engine.model, include_processor=False)
     except (OSError, ValueError, KeyError, HuggingFaceDownloadError):
         # The unchanged compilation below reports a checkpoint it cannot read.
         return engine, frozenset()
-    if architecture not in _DEFAULT_STATE_ESTIMATE_ARCHITECTURES:
+    # Fitted token-only models can have only text_config.architectures, or no SDK
+    # parser at all. Inspect the raw declaration before asking the K3 sizing path
+    # to parse model geometry; native Replay still validates every other model.
+    architectures = raw.get("architectures")
+    if (
+        not isinstance(architectures, list)
+        or not architectures
+        or not isinstance(architectures[0], str)
+        or architectures[0] not in _DEFAULT_STATE_ESTIMATE_ARCHITECTURES
+    ):
         return engine, frozenset()
     # Validate what an authored `state_cache: {}` would have to pass. Only authored fields are
     # reloaded, because the compiler reads `model_fields_set` to tell them from defaults.

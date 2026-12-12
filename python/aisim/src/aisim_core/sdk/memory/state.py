@@ -22,7 +22,7 @@ def estimate_state_cache(
     num_speculative_tokens: int = 0,
     dcp_size: int = 1,
 ) -> dict[str, Any]:
-    """Resolve the physical block size and ONE state copy per rank.
+    """Resolve token/state cache geometry and ONE state copy per rank.
 
     DeepSeek V4: see ``deepseek_v4``. Block size and token bytes follow
     vLLM's allocation; ``indexer_cache_dtype`` selects its FP8 (``auto``) or
@@ -33,11 +33,13 @@ def estimate_state_cache(
     pools, not this one-copy size. Model configuration loading follows the
     SDK's normal model loader.
 
-    ``block_size`` is the requested page granularity (default 64).
+    For Kimi K3, ``block_size`` takes and returns logical token counts. The
+    requested granularity defaults to ``64 * dcp_size`` logical tokens
+    (64 tokens per rank).
     It must satisfy the attention kernel's alignment. Automatic sizing follows
     the pinned vLLM KDA none/align layout and Triton MLA's 16-token minimum;
     supply a larger granularity for kernels requiring it (e.g. 128 for CUTLASS).
-    The returned block size grows to fit a recurrent state. An explicit token
+    The returned logical block size grows to fit a recurrent state. An explicit token
     byte rate overrides the model's rate, including caller-normalized geometry.
 
     State bytes include per-layer page padding, before pool-block rounding.

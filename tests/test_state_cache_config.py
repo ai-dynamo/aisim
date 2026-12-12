@@ -965,6 +965,155 @@ def test_opted_in_runner_retains_default_state_estimate_in_saved_result(
         assert state["warning"] in {str(warning.message) for warning in caught}
 
 
+@pytest.mark.parametrize("pd", [False, True])
+@pytest.mark.parametrize("state_mode", ["manual", "inferred", "default_estimate"])
+def test_prediction_preserves_runner_state_report_fields(local_k3_prediction, tmp_path, pd, state_mode):
+    from aisim.output import write_prediction_report
+    from aisim.predict import run_prediction
+    from aisim.sweeper.replay import ReplayReport, RunnerCapabilities
+
+    if pd:
+        _to_pd(local_k3_prediction)
+    roles = ("prefill", "decode") if pd else ("aggregated",)
+    for role in roles:
+        cache = local_k3_prediction["engine"]["workers"][role]["kv_cache"]
+        if state_mode == "manual":
+            cache.update(block_size=64, bytes_per_token=16, state_cache=STATE)
+        elif state_mode == "inferred":
+            cache["state_cache"] = {}
+    native = {
+        "summary": {"completed_requests": 2, "total_output_tokens": 4},
+        "state_cache": {
+            "runtime_totals": {"allocated_bytes": 4096},
+            **{role: {"runtime_allocations": 2, "source": "runner"} for role in roles},
+        },
+    }
+    original = copy.deepcopy(native)
+
+    class Runner:
+        def run(self, spec, *, output_requirements=None):
+            return ReplayReport(metrics=native["summary"], metadata={"native_report": native})
+
+        def close(self):
+            pass
+
+    class Factory:
+        def capabilities(self):
+            return RunnerCapabilities(
+                supported_backend_topologies=(("vllm", "agg"), ("vllm", "disagg")),
+                supports_state_cache=True,
+                uses_compiler_state_cache_estimate=state_mode == "default_estimate",
+            )
+
+        def create(self, worker_id):
+            return Runner()
+
+    warning = (
+        pytest.warns(UserWarning, match="estimates state at") if state_mode == "default_estimate" else nullcontext()
+    )
+    with warning:
+        result = run_prediction(
+            CorePredictionConfig.model_validate(local_k3_prediction), stack="custom", runner_factory=Factory()
+        )
+    write_prediction_report(tmp_path, result.native)
+    saved = json.loads((tmp_path / "prediction.json").read_text())
+    assert saved["state_cache"]["runtime_totals"] == original["state_cache"]["runtime_totals"]
+    for role in roles:
+        compiled = result.replay_spec.backend_deployment.performance_model_metadata[role]["state_cache"]
+        assert saved["state_cache"][role] == {**original["state_cache"][role], **compiled}
+    assert native == original
+    assert result.report.metadata["native_report"] == original
+
+
+@pytest.mark.parametrize("scope", ["engine", "worker"])
+@pytest.mark.parametrize("root_architectures", [None, [], ["Qwen3ForCausalLM"]])
+def test_run_prediction_preserves_fitted_token_only_nested_decoder(tmp_path, scope, root_architectures, recwarn):
+    from aisim.predict import PredictionExecutionError, run_prediction
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    checkpoint = tmp_path / "token-only"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": root_architectures,
+                "text_config": {
+                    "architectures": ["Qwen3ForCausalLM"],
+                    "num_hidden_layers": 2,
+                    "hidden_size": 64,
+                    "num_attention_heads": 8,
+                    "num_key_value_heads": 4,
+                    "intermediate_size": 128,
+                    "vocab_size": 256,
+                    "max_position_embeddings": 2048,
+                    "dtype": "bfloat16",
+                },
+            }
+        )
+    )
+    raw = _public(timing="default", state_cache=None)
+    engine = raw["engine"]
+    engine.update(model=str(checkpoint), backend_version="0.32.0", estimation_mode="fpm_regression")
+    raw["traffic"]["source"]["output_tokens"] = 2
+    raw["traffic"]["stop"]["requests"] = 2
+    request = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw)).backend_deployment.agg_engine_args[
+        "timing_model"
+    ]["config"]
+    for name in (
+        "gpu_memory_utilization",
+        "mem_fraction_static",
+        "free_gpu_memory_fraction",
+        "cuda_graph_reserved_bytes",
+    ):
+        request.pop(name, None)
+    model = RustForwardPassPerfModel.best_available(request)
+    try:
+        # Synthetic timing observations exercise restoration, not serving accuracy.
+        model.tune_with_fpms(
+            [
+                [
+                    {
+                        "version": 1,
+                        "wall_time": 0.001 + index * 0.000001,
+                        "scheduled_requests": {
+                            "num_prefill_requests": int(index % 3 != 0),
+                            "sum_prefill_tokens": 32 * (index + 1) if index % 3 != 0 else 0,
+                            "num_decode_requests": 1 + index % 8 if index % 3 != 1 else 0,
+                            "sum_decode_kv_tokens": 64 * (index + 1) if index % 3 != 1 else 0,
+                        },
+                    }
+                ]
+                for index in range(120)
+            ]
+        )
+        assert model.readiness_report()["ready"]
+        saved = model.save_state_snapshot(tmp_path / "snapshot")
+        assert saved.get("fpm_profile") is None
+    finally:
+        model.close()
+    target = engine if scope == "engine" else engine["workers"]["aggregated"]["timing"]
+    target["estimator_config"] = saved["estimator_config"]
+    if root_architectures == []:
+        # Native Replay permits null/missing wrapper metadata but rejects an
+        # explicitly empty architecture list. The default probe must preserve that gate.
+        with pytest.raises(
+            PredictionExecutionError, match="checkpoint architectures must contain a nonempty architecture"
+        ):
+            run_prediction(
+                CorePredictionConfig.model_validate(raw), stack="engine", runner_factory=EngineReplayRunnerFactory()
+            )
+        return
+    result = run_prediction(
+        CorePredictionConfig.model_validate(raw), stack="engine", runner_factory=EngineReplayRunnerFactory()
+    )
+    assert (result.summary["completed_requests"], result.summary["total_output_tokens"]) == (2, 4)
+    args = result.replay_spec.backend_deployment.agg_engine_args
+    assert "state_cache" not in args
+    assert "state_cache" not in result.native
+    assert args["timing_model"]["config"]["estimator_config"] == saved["estimator_config"]
+    assert not [warning for warning in recwarn if "default estimate" in str(warning.message)]
+
+
 @pytest.mark.parametrize("timing", [_FIXED_TIMING, {"type": "polynomial"}])
 def test_custom_timing_keeps_token_only_cache_without_checkpoint_validation(
     local_k3_prediction, timing, monkeypatch, recwarn
