@@ -584,6 +584,56 @@ def test_vllm_bf16_auto_rejects_nested_modelopt_kv_quantization(tmp_path, layout
         )
 
 
+@pytest.mark.parametrize("root_quantization", [None, {}])
+@pytest.mark.parametrize("layout", ["flat", "nested", "compressed-tensors"])
+def test_vllm_bf16_auto_uses_root_quantization_before_text_config(tmp_path, root_quantization, layout):
+    quantization = {"quant_algo": "FP8", "kv_cache_quant_algo": "FP8"}
+    if layout == "nested":
+        quantization = {"quantization": quantization}
+    quantization = {"quant_method": "modelopt", **quantization}
+    if layout == "compressed-tensors":
+        quantization = {"quant_method": "compressed-tensors", "kv_cache_scheme": {"num_bits": 8, "type": "float"}}
+    checkpoint = {
+        "torch_dtype": "bfloat16",
+        "text_config": {"quantization_config": quantization},
+    }
+    if root_quantization is not None:
+        checkpoint["quantization_config"] = root_quantization
+    # A sidecar without KV quantization cannot override text-level inline metadata.
+    (tmp_path / "hf_quant_config.json").write_text(json.dumps({"quantization": {"quant_algo": "FP8"}}))
+    (tmp_path / "config.json").write_text(json.dumps(checkpoint))
+    candidate = _agg_candidate(model_name=str(tmp_path), kvcache_quant_mode="bfloat16", backend_version="0.14.0")
+    if root_quantization is None:
+        with pytest.raises(SweeperCandidateError, match="verified BF16 checkpoint"):
+            from_sweeper_candidate(candidate, workload={"isl": 128, "osl": 16}, model_facts=ModelFacts(is_moe=False))
+    else:
+        # Even an empty root declaration takes precedence over text_config.
+        request = from_sweeper_candidate(
+            candidate, workload={"isl": 128, "osl": 16}, model_facts=ModelFacts(is_moe=False)
+        )
+        assert request.topology.roles["agg"].extra["kv_cache_dtype"] == "auto"
+
+
+@pytest.mark.parametrize("text_quantization", [None, {}, {"quant_method": "fp8"}])
+def test_vllm_bf16_auto_text_config_takes_precedence_over_sidecar(tmp_path, text_quantization):
+    checkpoint = {"torch_dtype": "bfloat16", "text_config": {"quantization_config": text_quantization}}
+    (tmp_path / "config.json").write_text(json.dumps(checkpoint))
+    (tmp_path / "hf_quant_config.json").write_text(
+        json.dumps({"quantization": {"quant_algo": "FP8", "kv_cache_quant_algo": "FP8"}})
+    )
+    candidate = _agg_candidate(model_name=str(tmp_path), kvcache_quant_mode="bfloat16", backend_version="0.14.0")
+    if text_quantization is None:
+        with pytest.raises(SweeperCandidateError, match="verified BF16 checkpoint"):
+            from_sweeper_candidate(candidate, workload={"isl": 128, "osl": 16}, model_facts=ModelFacts(is_moe=False))
+    else:
+        request = from_sweeper_candidate(
+            candidate, workload={"isl": 128, "osl": 16}, model_facts=ModelFacts(is_moe=False)
+        )
+        artifacts = generate_from_request(request)
+        for name in ("run_0.sh", "k8s_deploy.yaml"):
+            assert re.search(r"--kv-cache-dtype['\"]?\s+(?:-\s+)?['\"]?auto\b", artifacts[name])
+
+
 def test_vllm_bf16_auto_inline_quantization_takes_precedence_over_sidecar(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps({"torch_dtype": "bfloat16", "quantization_config": {}}))
     (tmp_path / "hf_quant_config.json").write_text(json.dumps({"quantization": {"kv_cache_quant_algo": "FP8"}}))

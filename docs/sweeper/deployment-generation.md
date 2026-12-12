@@ -209,8 +209,11 @@ FlashAttention supports literal BF16 starting with vLLM 0.15.0. When lowering
 Sweeper candidates for older releases, the generator uses `auto` only if the
 checkpoint declares BF16 and has no quantized KV metadata; otherwise it rejects
 the candidate because it cannot preserve the evaluated precision. Dtype resolution
-checks the root declaration before component configs. Inline
-`quantization_config` takes precedence over `hf_quant_config.json`; a KV
+checks the root declaration before component configs. Quantization lookup checks
+the root `quantization_config`, then `text_config.quantization_config`, then
+`hf_quant_config.json`, following
+[vLLM's inline configuration precedence](https://github.com/vllm-project/vllm/blob/v0.14.0/vllm/model_executor/model_loader/weight_utils.py#L240-L250).
+An empty inline config still takes precedence over later sources. A KV
 prescription in the selected config, including a nested ModelOpt `quantization`
 block, prevents the BF16-to-`auto` fallback. DeepSeek-V3.2
 (`DeepseekV32ForCausalLM`) keeps the literal `bfloat16` flag on vLLM 0.11.0 and

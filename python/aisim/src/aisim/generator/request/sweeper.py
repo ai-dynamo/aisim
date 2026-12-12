@@ -136,7 +136,11 @@ def _vllm_checkpoint_precision(model_path: str) -> tuple[str | None, bool, bool]
         ),
         None,
     )
+    # Match vLLM v0.14.0 get_quant_config: root, then text_config, then sidecar.
+    # https://github.com/vllm-project/vllm/blob/v0.14.0/vllm/model_executor/model_loader/weight_utils.py#L240-L250
     quantization = checkpoint.get("quantization_config")
+    if quantization is None:
+        quantization = (checkpoint.get("text_config") or {}).get("quantization_config")
     if quantization is None:
         quantization = checkpoint.get("hf_quant_config")
     quantization = quantization or {}
