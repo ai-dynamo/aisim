@@ -4496,6 +4496,9 @@ def _fetched_model_config_dir(model_id: str) -> Path | None:
 
 def _fetched_model_config_file(model_id: str, fetched: Path, kind: str) -> str | None:
     """Read a file's presence from an already resolved commit, including its absence marker."""
+    from collector.provenance import record_downloaded_model_config
+
+    record_downloaded_model_config(model_id, fetched)
     path = fetched / f"{kind}.json"
     if path.is_file():
         return str(path)

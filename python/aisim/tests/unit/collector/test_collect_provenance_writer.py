@@ -297,6 +297,33 @@ def _single_table_finalization(tmp_path):
     return output_root, checkpoint_dir, checkpoint_path, staging_path, parquet_path
 
 
+def test_finalization_binds_downloaded_metadata_after_cache_refresh(tmp_path, monkeypatch):
+    from aisim_core.sdk.hf_model_files import ModelFileCache
+
+    output_root, checkpoint_dir, _, staging_path, _ = _single_table_finalization(tmp_path)
+    cache = ModelFileCache(root=tmp_path / "model-cache")
+    monkeypatch.setattr(helper_mod, "_model_config_cache_root", lambda: cache.root)
+    monkeypatch.setattr(helper_mod, "_AIC_MODEL_CONFIG_DIR", str(tmp_path / "empty-configs"))
+    monkeypatch.setenv("COLLECTOR_LOG_DIR", str(output_root / "run-logs"))
+    for commit, quant in [("a" * 40, b'{"quant_algo":"NVFP4"}'), ("b" * 40, b'{"quant_algo":"FP8"}')]:
+        cache.write("org/model", commit, "config.json", b"{}")
+        cache.write("org/model", commit, "hf_quant_config.json", quant)
+    cache.pin("org/model", "main", "a" * 40)
+    assert Path(helper_mod.model_config_path("org/model")).parent.name == "a" * 40
+    records = output_root / provenance.MODEL_CONFIG_PROVENANCE_DIRNAME
+    source_hash = provenance.collector_hash(collect_mod._REPO_ROOT)
+    selected_hash = provenance.collector_hash(collect_mod._REPO_ROOT, model_config_provenance_dir=records)
+    assert selected_hash != source_hash
+    # Refresh after collection selected A, before parquet/sidecar publication.
+    cache.pin("org/model", "main", "b" * 40, replace=True)
+    _finalize_single_table(output_root, checkpoint_dir, staging_path)
+    document = yaml.safe_load((output_root / "collection_meta.yaml").read_bytes())
+    assert document["tables"]["gemm_perf"]["collector_hash"] == selected_hash
+    record = json.loads(next(records.glob("*.json")).read_bytes())
+    assert record["commit"] == "a" * 40
+    assert record["files"]["hf_quant_config.json"] == "sha256:" + hashlib.sha256(b'{"quant_algo":"NVFP4"}').hexdigest()
+
+
 def _run_hard_exit(target, args, expected_exitcode, description):
     process = mp.get_context("spawn").Process(target=target, args=args)
     process.start()
