@@ -70,11 +70,16 @@ NO for combinations AISim handles).
 
 ## Prerequisites
 
-- `aisim` 0.14.x in a Python 3.11 to 3.13 environment. Before the first
-  AISim command, run this once, as one command. It installs AISim only
-  when it is missing, into a virtual environment in the working
-  directory. AISim is a CPU-only package, so this needs no separate
-  approval; carry on with the task afterwards:
+- `aisim` 0.14.x in a Python 3.11 to 3.13 environment. If `aisim` is
+  missing, the command below installs it into a virtual environment in
+  the working directory. Before running it, tell the user what it does:
+  it creates `.venv-aisim`, may download and run `get-pip.py` from
+  bootstrap.pypa.io, and installs `aisim==0.14.0` from the index pip is
+  configured with. On PyPI that release is a small package that fetches
+  its platform wheel from `pypi.nvidia.com` while it installs, so the
+  host needs that index as well. Once the user agrees, run it as one
+  command before the first AISim command, with the index they name if
+  any, then carry on with the task:
 
   ```bash
   command -v aisim >/dev/null || {

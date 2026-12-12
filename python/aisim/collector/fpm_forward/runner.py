@@ -193,6 +193,10 @@ _ADAPTER_NAMES = {"dsv41": "V4.1", "glm53flash": "GLM-5.3-Flash"}
 _SGLANG_RUNTIME_GLOB = "sglbench_*.py"
 # The distribution whose installed version a pod records as its runtime, by plan backend.
 _PROVENANCE_DISTRIBUTIONS = {"vllm": "vllm", "sglang": "sglang"}
+# A backend whose package can run from a source tree on PYTHONPATH, with no distribution metadata: the module whose
+# ``__version__`` the pod records then. The SGLang launcher and recorder read the same attribute
+# (runtime/sglbench_compat.py, runtime/sglbench_recorder.py).
+_PROVENANCE_MODULE_FALLBACKS = {"sglang": "sglang"}
 
 
 def _observe_runtime_memory(plan: FPMCollectionPlan, cell: FPMCell) -> bool:
@@ -589,11 +593,23 @@ def _attempt_provenance_command(
         sort_keys=True,
         separators=(",", ":"),
     )
+    module = _PROVENANCE_MODULE_FALLBACKS.get(backend)
+    if module is None:
+        prelude, version = "", f"importlib.metadata.version('{distribution}')"
+    else:
+        prelude = (
+            "def installed_version():\n"
+            "    try:\n"
+            f"        return importlib.metadata.version('{distribution}')\n"
+            "    except importlib.metadata.PackageNotFoundError:\n"
+            f"        return importlib.import_module('{module}').__version__\n"
+        )
+        version = "installed_version()"
     script = (
-        "import importlib.metadata, json, pathlib, sys; "
+        "import importlib.metadata, json, pathlib, sys\n"
+        f"{prelude}"
         "payload = json.loads(sys.argv[1]); "
-        f"payload['runtime'] = {{'backend': '{backend}', "
-        f"'backend_version': importlib.metadata.version('{distribution}')}}; "
+        f"payload['runtime'] = {{'backend': '{backend}', 'backend_version': {version}}}; "
         f"path = pathlib.Path('{FPM_RESULTS_DIR}') / sys.argv[2]; "
         "\ntry:\n"
         "    payload['runtime']['dynamo_version'] = importlib.metadata.version('ai-dynamo')\n"

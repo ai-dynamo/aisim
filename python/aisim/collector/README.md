@@ -382,6 +382,12 @@ other than the one-GPU cell, the pure TP cells, the TEP cells and the DEP
 cells ([MoE cells](#moe-cells)).
 Repeatability validation and the runtime probe remain vLLM only.
 
+The served tokenizer must hold at least 4,096 ordinary token ids, neither special
+nor added (`MIN_VOCAB_SIZE` in `runtime/sglbench_content.py`), and enough of them
+for the run's distinct first tokens: the slots of a batch plus the prompts it
+starts with nothing cached. A smaller range fails the cell with
+`token_range_too_small` once the engine is up.
+
 An SGLang plan measures no power. The launcher has no power window, so
 `--fpm-measure-power` is off by default for this backend, where it is on by
 default for vLLM, and is refused when it is given. The rows of an SGLang table
@@ -390,6 +396,43 @@ therefore carry no `power_w`, as those of a vLLM campaign collected with
 table is published with metadata schema 7. The option is refused and not
 ignored so that a saved plan never names a measurement its rows do not hold.
 `--no-fpm-measure-power` is accepted and changes nothing.
+
+#### Serving settings the launcher refuses
+
+A cell measures one SGLang engine as the launcher resolves it, not a serving
+deployment's own settings. Once SGLang has resolved its arguments, the launcher
+refuses a cell whose engine has any of the settings below other than the value
+shown (`_RESOLVED_CHECKS` in `runtime/sglbench_launcher.py`, whose comments say
+why). A deployment that serves with one of them measures here without it, or not
+at all. Compare the deployment's flags with this table before asking for GPU
+time: the refusal comes only once the engine is up in the pod.
+
+| Serving feature | Resolved settings | Accepted value |
+|---|---|---|
+| More than one node | `nnodes`, `node_rank` | 1, 0 |
+| Data-parallel replicas | `dp_size` | 1 |
+| DP attention width | `attn_dp_size` | a positive integer; [MoE cells](#moe-cells) say which layouts admit more than 1 |
+| Pipeline parallelism | `pp_size`, `pp_max_micro_batch_size` | 1, unset |
+| Context parallelism | `attn_cp_size`, `enable_prefill_cp`, `dcp_size` | 1, off, 1 |
+| DWDP | `dwdp_size` | at most 1 |
+| Elastic expert parallelism | `elastic_ep_backend`, `ep_join_mode`, `max_ep_size`, `enable_elastic_expert_backup` | unset, unset, unset, off |
+| MoE all-to-all dispatch | `moe_a2a_backend` | `none` |
+| Separate MoE layouts | `moe_dense_tp_size`, `moe_dp_size` | unset, 1 |
+| EPLB and redundant experts | `enable_eplb`, `ep_num_redundant_experts` | off, 0 |
+| Speculative decoding | `speculative_algorithm`, `decoupled_spec_role` | unset, `null` |
+| Disaggregated serving | `disaggregation_mode`, `enable_pdmux`, `enable_pd_role_switch` | `null`, off, off |
+| Diffusion language models | `dllm_algorithm` | unset |
+| Tokenizer | `tokenizer_worker_num`, `skip_tokenizer_init` | 1, off |
+| Radix cache off (SGLang turns it off for some models) | `disable_radix_cache` | off |
+| Cache tiers beyond the in-GPU radix cache | `enable_hierarchical_cache`, `enable_lmcache`, `enable_flexkv`, `enable_unified_cache_external_linker`, `enable_session_radix_cache`, `enable_hisparse`, `radix_cache_backend`, `hicache_storage_backend` | off or unset |
+| Mixed chunks | `enable_mixed_chunk` | off |
+| Scheduling | `scheduler_recv_interval`, `schedule_policy`, `enable_priority_scheduling`, `prefill_decode_interval`, `min_free_slots_delay`, `enable_prefill_delayer` | at most 1, `fcfs`, off, 0 or unset, unset, off |
+| KV cache sharding | `enable_kv_cache_sharding` | off |
+| Streaming | `incremental_streaming_output`, `stream_interval` | on (the launcher passes it), 1 |
+| Default sampling parameters | `preferred_sampling_params` | unset |
+
+Overlap scheduling must stay on as well: the pod refuses a run without it from
+the recorder headers.
 
 With the default benchmark timeout of 10,800 seconds, SGLang can start points
 for 10,200 seconds, measured from launcher startup. A point started just before

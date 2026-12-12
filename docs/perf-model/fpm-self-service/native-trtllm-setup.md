@@ -275,7 +275,7 @@ with a positive size from each of the four decode ranks.
 
 ```bash
 FPM_ROLE=aggregated  # prefill, then decode, in the P/D deployment
-python3 "$AIS_REPO/scripts/fpm_accuracy/validate_native_capture.py" \
+PYTHONPATH="$AIS_REPO" python3 -m scripts.fpm_accuracy.validate_native_capture \
   --trace-dir "$RUN/$FPM_ROLE/traces" \
   --expect "$FPM_ROLE" "$DYN_NAMESPACE" "${COMPONENT:?}" "${PRODUCER_ID:?}" "${WORKER_ID:?}" 0 \
   --report "$RUN/$FPM_ROLE/capture.json"

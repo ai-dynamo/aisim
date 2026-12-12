@@ -100,6 +100,7 @@ import http.client
 import inspect
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -5491,3 +5492,14 @@ def test_a_fault_in_the_pool_note_changes_neither_the_outcome_nor_the_exit_code(
     lines = _stderr_lines(capsys)
     assert [line for line in lines if "KV pool" in line] == [note, note]
     assert lines[-2:] == [note, f"[sglbench] complete: wrote {launch.rank_path}, {launch.merged_path}"]
+
+
+def test_the_collector_readme_lists_every_setting_the_launcher_refuses():
+    # A user compares a deployment with this table before asking for GPU time; a check without a row would only
+    # show in the pod.
+    readme = (Path(launcher.__file__).resolve().parents[2] / "README.md").read_text(encoding="utf-8")
+    section = readme.split("#### Serving settings the launcher refuses", 1)[1].split("\n#", 1)[0]
+    rows = [line for line in section.splitlines() if line.startswith("| ") and not line.startswith("| Serving")]
+    listed = {name for line in rows for name in re.findall(r"`([a-z0-9_]+)`", line.split(" | ")[1])}
+
+    assert {name for name, _check, _text in launcher._RESOLVED_CHECKS} == listed

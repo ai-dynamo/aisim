@@ -38,9 +38,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
-from aisim_core.data.ensure import DEFAULT_MAX_BYTES, DataTooLargeError, MissingDataError
+from aisim_core.data.ensure import DEFAULT_MAX_BYTES, DataPin, DataTooLargeError, MissingDataError, _command
 from aisim_core.data.fetch import (
-    BudgetExceededError,
     Cache,
     DataFetchError,
     OfflineMissingError,
@@ -197,10 +196,8 @@ def _ensure_tree(
     try:
         with _download_marker():
             return _fetch_all(repo, revision, cache, offline=False, max_bytes=max_bytes, transport=transport)
-    except BudgetExceededError as exc:
-        raise DataTooLargeError(
-            exc.plan.uncached_bytes, max_bytes, f"aisim data fetch --category op-latency --repo {repo}"
-        ) from exc
+    except DataTooLargeError:
+        raise
     except (DataFetchError, SelectionError, OSError) as exc:
         raise MissingDataError(f"cannot obtain op-latency data {where}: {exc}", source=where) from exc
 
@@ -221,7 +218,8 @@ def _download_marker() -> Iterator[None]:
 
 
 def _download(transport: Transport, cache: Cache, repo: str, sha: str, f: PlannedFile) -> None:
-    cache.discard(repo, sha, f.path)
+    # ``store`` verifies a temporary file and atomically replaces the destination, so a file another cold-cache
+    # process verified after this one planned it stays in place if this transfer fails (as in ``fetch``).
     cache.store(repo, sha, f.path, transport.open_file(repo, sha, f.path), f)
 
 
@@ -242,8 +240,14 @@ def _fetch_all(
         with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
             plans = list(pool.map(lambda sel: plan(sel, **common), selections))
             todo = {f.path: f for p in plans for f in p.uncached}
-            if sum(f.bytes or 0 for f in todo.values()) > max_bytes:
-                raise BudgetExceededError(plans[0], max_bytes)
+            needed = sum(f.bytes or 0 for f in todo.values())
+            if needed > max_bytes:
+                # The whole commit, at the resolved SHA, with no cap: the command must succeed where this did not.
+                command = _command(
+                    DataPin(repo=repo, revision=sha, cache_dir=cache.root),
+                    Selection(category="op-latency", select_all=True),
+                )
+                raise DataTooLargeError(needed, max_bytes, command)
             list(pool.map(lambda f: _download(transport, cache, repo, sha, f), todo.values()))
     for selection in selections:  # verifies every cached file again; offline, so no transfer can happen here
         fetch(selection, repo=repo, revision=sha, transport=None, cache=cache, offline=True)

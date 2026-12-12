@@ -56,7 +56,10 @@ aisim onboard init --help
 ```
 
 Source installation needs `uv`, Cargo/Rust, and a C/C++ compiler/linker. A missing
-guided command is a build/version mismatch for that workflow. Existing-profile
+guided command is a build/version mismatch for that workflow. CPU-only means no GPU,
+not no build: every `aisim` command, even `--help` and `--version`, and
+`python -m collector.fpm_forward` import AISim's compiled extension. Check an install
+with `python -c 'import aisim._runtime'`. Existing-profile
 consumers such as Example A can skip the `onboard` checks; they use the canonical
 SDK and ordinary prediction in a compatible consumer build. Inspect each later
 subcommand's help before using it. Keep the same activated Bash or Zsh session for the examples. No serving
@@ -79,8 +82,10 @@ and [recovery and cleanup](#recovery-and-cleanup).
 
 For **end-to-end offline profiling**, use the GBDT chapter's
 [training environment](e2e-gbdt.md#before-you-start) and native producer checks.
-Collection uses your serving deployment and workload client; Kubernetes, Slurm
-and internal services are not prerequisites. Completed captures need no cluster
+Collection uses your serving deployment and workload client. The chapter's recipes
+capture through Dynamo's workers; a plain SGLang server can be recorded with
+`aisim_core.fpm_hooks` instead ([profiling routes](README.md#choose-a-profiling-route)).
+Kubernetes, Slurm and internal services are not prerequisites. Completed captures need no cluster
 access. The standalone trainer and helpers handle native JSONL; the
 self-benchmark collector and `onboard finalize` do not.
 

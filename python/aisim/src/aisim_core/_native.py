@@ -7,7 +7,14 @@ from __future__ import annotations
 
 import copyreg
 
-from aisim import _runtime
+try:
+    from aisim import _runtime
+except ImportError as exc:  # every estimator, the FPM planner and its CLI start here, even for --help
+    raise ImportError(
+        "AISim's compiled extension aisim._runtime cannot be imported. Install a platform wheel, or build this "
+        "checkout (docs/getting-started/installation.md#use-current-source); check with "
+        "python -c 'import aisim._runtime'."
+    ) from exc
 
 __all__ = tuple(sorted(name for name in dir(_runtime) if not name.startswith("_")))
 globals().update({name: getattr(_runtime, name) for name in __all__})
