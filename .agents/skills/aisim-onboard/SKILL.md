@@ -74,9 +74,9 @@ Planning uses no GPU. The full procedure is in [plan](references/plan.md).
 | Model code | AISim must build the model (step 1) | Not needed for direct interpolation |
 | Compute | None when published op data covers the model; otherwise one GPU for most op families | None when a published profile matches the deployment exactly, or when published native step captures of it exist (GBDT training runs on the CPU); otherwise the deployment's GPUs, through a Kubernetes or Slurm executor |
 | Covers | The parallelism and shapes the op tables cover | Only the measured configuration and its query shapes |
-| Frameworks | Those with a collector registry (`python/aisim/collector/<framework>/registry.py`) | What `aisim onboard init --help` lists for self-benchmarking; the guide's other [profiling route](../../../docs/perf-model/fpm-self-service/README.md#choose-a-profiling-route) covers more |
+| Frameworks | Those with a collector registry (`python/aisim/collector/<framework>/registry.py`) | What `aisim onboard init --help` lists for self-benchmarking, SGLang through the collector entry point, and the guide's other [profiling route](../../../docs/perf-model/fpm-self-service/README.md#choose-a-profiling-route) |
 
-Pick the FPM route in these three cases and the op route in every other case; record why, per cell.
+Pick the FPM route in these cases and the op route in every other case; record why, per cell.
 
 - A published profile matches the deployment exactly.
 - Published native step captures of the exact deployment exist, and the user agrees to train a
@@ -87,6 +87,23 @@ Pick the FPM route in these three cases and the op route in every other case; re
 - `aisim onboard` supports the framework and worker role, and the user can run the deployment's
   GPUs. Read `aisim onboard init --help` and `aisim onboard collect-fpm --help` in this checkout;
   never assume a framework, worker role or executor they do not list.
+- The deployment is SGLang at a release and in a cell that
+  [SGLang cells](../../../python/aisim/collector/README.md#sglang-cells) admits, and the user can
+  run its GPUs. `aisim onboard` does not take SGLang: run the collector entry point
+  (`python -m collector.fpm_forward --backend sglang`) as
+  [Example E](../../../docs/perf-model/fpm-self-service/examples.md#example-e-collect-an-sglang-profile-with-the-collector)
+  maps it onto the six stages, and record the guided steps it lacks (repeatability validation,
+  runtime probe, memory finalization, guided Replay and serving validation) as not available.
+  A passing `--plan-only` does not show that a cell can run: the cell builder can still refuse
+  a flag of the rendered command, and the launcher refuses an engine with a serving setting it
+  does not admit (`_RESOLVED_CHECKS` in
+  `python/aisim/collector/fpm_forward/runtime/sglbench_launcher.py`) only once the engine is up.
+  Before asking for the go-ahead, compare the deployment's serving flags with those refusals and
+  record each the cell would hit; then run `--smoke` before the full collection.
+- The user runs the deployment themselves with native capture on its Dynamo workers, and agrees
+  to train a GBDT from their own workload's captures on the CPU: start at step 1 of the
+  [collection and GBDT chapter](../../../docs/perf-model/fpm-self-service/e2e-gbdt.md#1-collect).
+  `aisim onboard` neither reads native captures nor trains a GBDT.
 
 Before you pick `aisim onboard` for a cell, check the guide's
 [environment](../../../docs/perf-model/fpm-self-service/implementation.md#prepare-the-environment)
