@@ -725,11 +725,18 @@ def estimate_kv_bytes_per_token(
 def resolve_model_context_length(model_name: str) -> int:
     """Resolve ``context_length: max`` from a local, cached, or HF config."""
 
-    from aisim_core.decoder_config import decoder_config_key, decoder_config_problem, wrapper_key_problem
     from aisim_core.sdk.memory import NaiveKVCacheEstimator
 
     # Both modules ship in the same distribution; reuse the canonical loader.
     config, _ = NaiveKVCacheEstimator._load_config(model_name, allow_hf_config_download=True)
+    return resolve_model_context_length_from_config(config, model_name)
+
+
+def resolve_model_context_length_from_config(config: dict[str, Any], model_name: str) -> int:
+    """Resolve the same decoder aliases from an already loaded checkpoint."""
+
+    from aisim_core.decoder_config import decoder_config_key, decoder_config_problem, wrapper_key_problem
+
     if not isinstance(config, dict):
         raise ValueError(f"could not load Hugging Face config for {model_name!r}")
     if (problem := wrapper_key_problem(config)) is not None:

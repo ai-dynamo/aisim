@@ -147,7 +147,8 @@ the fixed workload, including SGLang's reserved positions, and supplies the
 default prefill token budget so multiple cold prompts can batch together.
 Explicit `afd.chunked_prefill_size` (or `max_num_batched_tokens` in a native
 spec) overrides that prefill budget. An explicit `context_length: max`
-reserves the model window; an explicit numeric `context_length`, or the model window resolved for
+reserves the model window, including after compact serialization with
+`exclude_defaults=True`; an explicit numeric `context_length`, or the model window resolved for
 trace/agentic traffic, remains a full KV reservation. Aggregated AFD checks both
 phases. See [worker context limits](workers.md#context-limits) for inheritance.
 For fixed-length synthetic traffic, an explicit AFD window must include
@@ -157,6 +158,9 @@ Prefill hands off after its first output token and need not reserve the full
 decode output. Smaller windows are rejected before replay instead of allowing
 the scheduler to truncate the requested output. An omitted window derives these
 role-specific scheduler limits without adding headroom to the KV reservation.
+The physical KV pool must still cover those required positions. An omitted-window
+deployment whose pool fits the reservation but lacks scheduler headroom fails
+preflight rather than reporting completion with fewer output tokens.
 Native prefill specs also retain `isl + osl` as a scheduler-limit floor, so
 traffic whose lengths differ from the provider's reference workload keeps its
 existing admission range.
