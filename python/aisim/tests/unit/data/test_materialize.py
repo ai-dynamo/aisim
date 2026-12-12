@@ -53,7 +53,7 @@ def test_composes_specs_and_pinned_data_without_packaged_tables(tmp_path, layout
     assert (root / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").read_bytes() == b"pinned-table"
     assert not (root / "data/h200_sxm/gemm/vllm/0.9").exists()  # packaged op data is never mixed in
     assert (out.data_files, out.data_bytes) == (1, len(b"pinned-table"))
-    assert out.env == {"AICONFIGURATOR_SYSTEMS_PATH": str(root)}
+    assert out.env == {"AISIM_SYSTEMS_PATH": str(root)}
     assert out.to_dict()["dataset"]["revision"] == "a" * 40
     assert (root / mat.MARKER).is_file()
     assert stub_ensure[0].categories == ("op-latency",)  # forced regardless of the pin

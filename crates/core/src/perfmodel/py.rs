@@ -38,6 +38,7 @@ use pyo3::types::PyType;
 
 use crate::common::error::AicError;
 use crate::perfmodel::EngineConfig;
+use crate::perfmodel::common::systems_env;
 use crate::perfmodel::engine::runtime::{
     DEFAULT_STATIC_STRIDE, Engine, MixedStepPerOpValuesWithMetadata, PerOpSolValue, PerOpValue,
     PerOpValueWithMetadata, RuntimeConfig, StaticMode, StaticPerOpValuesWithCoverage, StaticResult,
@@ -270,15 +271,19 @@ pub(crate) fn resolve_forward_pass_systems_roots() -> Result<Vec<PathBuf>, AicEr
 /// Mirrors the systems-root half of `DataRoots::discover` but does NOT require
 /// a `model_configs` root: `compile_engine` (the only thing that needs model
 /// configs) runs in Python, so the Rust side only loads the perf database.
-/// Precedence: explicit `systems_path` arg → `AICONFIGURATOR_SYSTEMS_PATH` env
+/// Precedence: explicit `systems_path` arg → `AISIM_SYSTEMS_PATH` env (or the
+/// deprecated `AICONFIGURATOR_SYSTEMS_PATH`, see [`systems_env`])
 /// → the installed core wheel's SDK resource path → repo-relative
 /// `python/aisim/src/aisim_core/systems`.
 pub(crate) fn resolve_systems_root(systems_path: Option<&str>) -> PyResult<PathBuf> {
     if let Some(p) = systems_path {
         return Ok(PathBuf::from(p));
     }
-    if let Some(p) = std::env::var_os("AICONFIGURATOR_SYSTEMS_PATH") {
-        return Ok(PathBuf::from(p));
+    if let Some(found) = systems_env::systems_path_from_env().map_err(PyValueError::new_err)? {
+        if found.deprecated_name {
+            warn_deprecated_systems_path_name()?;
+        }
+        return Ok(PathBuf::from(found.root));
     }
     let installed_root = Python::attach(|py| -> PyResult<Option<PathBuf>> {
         let Ok(perf_database) = py.import("aisim_core.sdk.perf_database") else {
@@ -293,9 +298,21 @@ pub(crate) fn resolve_systems_root(systems_path: Option<&str>) -> PyResult<PathB
     crate::repo_relative("python/aisim/src/aisim_core/systems").ok_or_else(|| {
         PyValueError::new_err(
             "could not resolve systems path: pass systems_path, set \
-             AICONFIGURATOR_SYSTEMS_PATH, install aisim, or run \
+             AISIM_SYSTEMS_PATH, install aisim, or run \
              from an AIC checkout",
         )
+    })
+}
+
+/// Warn that the deprecated name supplied the root. The Python helper owns the warning, so a
+/// process that reads the old name from both languages is told once.
+fn warn_deprecated_systems_path_name() -> PyResult<()> {
+    Python::attach(|py| match py.import("aisim_core.sdk.systems_env") {
+        Ok(helper) => helper.call_method0("warn_deprecated_name").map(drop),
+        Err(_) => {
+            systems_env::warn_deprecated_name_on_stderr();
+            Ok(())
+        }
     })
 }
 

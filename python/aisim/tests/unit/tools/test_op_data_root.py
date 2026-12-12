@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -42,7 +44,7 @@ def composed(tmp_path, monkeypatch):
 
     root = tmp_path / "composed"
     (root / "data").mkdir(parents=True)
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     monkeypatch.setattr(default_systems, "default_systems_path", lambda **_: str(root))
     return root
 
@@ -54,9 +56,29 @@ def test_default_root_is_the_composed_dataset_not_the_source_tree(op_data_root_m
 
 
 def test_environment_root_and_explicit_flag_take_precedence(op_data_root_module, composed, tmp_path, monkeypatch):
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path / "env"))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(tmp_path / "env"))
     assert op_data_root_module.op_data_root() == tmp_path / "env" / "data"
     assert op_data_root_module.op_data_root(tmp_path / "flag") == tmp_path / "flag"
+
+
+@pytest.mark.parametrize("name", ["AISIM_SYSTEMS_PATH", "AICONFIGURATOR_SYSTEMS_PATH"])
+def test_the_data_checks_read_the_environment_root_without_aisim_installed(tmp_path, name):
+    """The cross-backend check runs from a checkout with no AISim installed and finds its data through the
+    environment. ``-S -I`` gives the tool such an interpreter: no installed packages and no ``PYTHONPATH``."""
+    script = (
+        "import sys, warnings; "
+        f"sys.path.insert(0, {str(PERF_DATABASE)!r}); "
+        "warnings.simplefilter('ignore', FutureWarning); "
+        "import op_data_root; "
+        "assert 'aisim_core' not in sys.modules; "  # importing the tool must not need the package either
+        "print(op_data_root.op_data_root())"
+    )
+    environment = {"PATH": os.environ.get("PATH", ""), name: str(tmp_path / "env")}
+    result = subprocess.run(
+        [sys.executable, "-S", "-I", "-c", script], env=environment, capture_output=True, text=True, timeout=60
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(tmp_path / "env" / "data")
 
 
 def test_prediction_gate_discovers_combos_in_the_composed_root(composed, monkeypatch):

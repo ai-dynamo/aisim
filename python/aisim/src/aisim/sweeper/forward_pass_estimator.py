@@ -71,7 +71,7 @@ def request_systems_paths(configured: list[str] | None, *, require_directories: 
 
     # Keep the token and normalize the other roots in place, never composing the default dataset: a pin selects its
     # data from these request roots first. Each custom root stays where it was written; resolving one alone would
-    # read a default-root path as an expansion of unset roots and swap in AICONFIGURATOR_SYSTEMS_PATH.
+    # read a default-root path as an expansion of unset roots and swap in AISIM_SYSTEMS_PATH.
     def normalize(entry: object) -> str:
         if not isinstance(entry, str) or not entry.strip():
             raise ValueError("systems_paths entries must be nonempty strings")

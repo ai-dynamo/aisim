@@ -14,7 +14,7 @@ Operation tables are no longer packaged. The default systems root is composed on
 
 Overrides, all explicit and never silently replaced by other data:
 
-* ``systems_paths`` / ``AICONFIGURATOR_SYSTEMS_PATH`` name a root directly and skip this module.
+* ``systems_paths`` / ``AISIM_SYSTEMS_PATH`` name a root directly and skip this module.
 * ``AISIM_OP_LATENCY_DATASET=<repo>@<full commit SHA>`` selects another revision.
 * ``AISIM_OP_LATENCY_LOCAL=<dir>`` uses a local dataset-layout directory (no network).
 * ``AISIM_DATA_OFFLINE=1`` forbids any download; ``AISIM_DATA_CACHE`` and ``AISIM_DATA_MAX_BYTES`` apply as for

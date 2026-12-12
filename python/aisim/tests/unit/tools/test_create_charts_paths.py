@@ -192,7 +192,7 @@ def test_cli_smoke_preserves_explicit_systems_root_in_temporary_yaml(
             "from aisim.config.cli import CoreRecommendationConfig; "
             "config = CoreRecommendationConfig.from_yaml(sys.argv[1]); "
             "root = config.engine.systems_paths[0]; "
-            "assert root == os.environ['AICONFIGURATOR_SYSTEMS_PATH']; "
+            "assert root == os.environ['AISIM_SYSTEMS_PATH']; "
             "assert (Path(root) / 'data/h200_sxm/sglang/0.5.21/gemm_perf.parquet').is_file(); "
             "print(root)"
         )
@@ -376,6 +376,8 @@ def test_cli_smoke_uses_chart_tables_despite_another_data_source(
         (root / relative).write_text(rows)
     (chart_root / "h200_sxm.yaml").write_bytes((PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml").read_bytes())
     monkeypatch.setattr(create_charts_module, "_systems_data_root", lambda: str(chart_root / "data"))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(other_root))
+    # A shell may still export the deprecated name. The child would refuse it next to the chart's root.
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(other_root))
     monkeypatch.delenv("AISIM_DATA_LOCAL", raising=False)
     monkeypatch.delenv("AISIM_DATASET", raising=False)
@@ -416,6 +418,7 @@ def test_failed_chart_smoke_report_replays_data_environment(create_charts_module
     monkeypatch.setattr(charts, "_systems_data_root", lambda: str(chart_root / "data"))
     monkeypatch.setenv("AISIM_DATA_LOCAL", str(tmp_path / "empty-dataset"))
     monkeypatch.setenv("AISIM_DATASET", "other/data@" + "a" * 40)
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(tmp_path / "other systems"))
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path / "other systems"))
     monkeypatch.setattr(charts, "get_database", lambda **kwargs: object())
     monkeypatch.setattr(charts, "should_run_cli_smoke_test", lambda *args, **kwargs: (True, ""))
@@ -428,7 +431,8 @@ def test_failed_chart_smoke_report_replays_data_environment(create_charts_module
         "import os; from pathlib import Path; "
         "assert 'AISIM_DATA_LOCAL' not in os.environ; "
         "assert 'AISIM_DATASET' not in os.environ; "
-        "print((Path(os.environ['AICONFIGURATOR_SYSTEMS_PATH']) / 'rows.txt').read_text()); "
+        "assert 'AICONFIGURATOR_SYSTEMS_PATH' not in os.environ; "
+        "print((Path(os.environ['AISIM_SYSTEMS_PATH']) / 'rows.txt').read_text()); "
         "raise SystemExit(1)"
     )
     real_popen = subprocess.Popen
@@ -505,9 +509,9 @@ def test_chart_report_uses_one_root_for_plots_and_smoke(
         for name in charts.CLI_SMOKE_REQUIRED_PERF_FILES[1:]:
             pq.write_table(pa.Table.from_pylist([attention]), root / "data/h200_sxm/sglang/0.5.14" / name)
     if environment_root:
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(staged))
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(staged))
     else:
-        monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+        monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(default)])
     default_database = charts.get_database("h200_sxm", "sglang", "0.5.14", allow_unlisted_version=True)
     charts._load_chart_op_data(default_database, "gemm")

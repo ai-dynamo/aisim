@@ -1883,7 +1883,7 @@ def external_fpm_config(tmp_path, monkeypatch):
     systems_root = tmp_path / "systems"
     systems_root.mkdir()
     shutil.copy(Path(_CORE_SYSTEMS) / f"{SYSTEM}.yaml", systems_root / f"{SYSTEM}.yaml")
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(systems_root))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(systems_root))
     monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
     model = models.get_model("Qwen/Qwen3-0.6B", _model_config(forward_model="fpm"), BACKEND)
     identity = dict(zip(_CELL_MATCH_COLUMNS, model.context_ops[0]._match_identity, strict=True))

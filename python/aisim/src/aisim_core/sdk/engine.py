@@ -44,7 +44,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from typing import Any
 
 import aisim_core
@@ -69,6 +68,7 @@ from aisim_core.sdk.models.helpers import (
 from aisim_core.sdk.operations import FPMForwardOp
 from aisim_core.sdk.operations.base import Operation
 from aisim_core.sdk.perf_database import load_system_spec
+from aisim_core.sdk.systems_env import systems_path_from_env
 
 PerOpValue = tuple[str, float, float, str]
 _MoeCommFallbackPayload = tuple[str, str, int, int, int, int]
@@ -1233,7 +1233,7 @@ def _probe_spec_key(database: Any, mode_token: str | None) -> tuple[str, str | N
     key is cheap; callers that fetch many views per database
     (``engine_table_view``) still memoize it to skip the JSON assembly."""
     _require_real_database(database)
-    systems_path = getattr(database, "systems_root", None) or os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
+    systems_path = getattr(database, "systems_root", None) or systems_path_from_env()
     key = build_database_probe_spec_json(database, systems_path=systems_path, database_mode=mode_token)
     return key, systems_path
 

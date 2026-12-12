@@ -6,7 +6,7 @@
 :class:`~aisim_core.data.loaders.OpLatencyLoader` materializes one catalog entry (one
 ``system/family/backend/version``). A predictor needs many entries at once, so this module walks the
 category index, verifies every selected entry through that loader and writes a single root that
-``systems_paths`` / ``AICONFIGURATOR_SYSTEMS_PATH`` can point at, next to the packaged path (which it never
+``systems_paths`` / ``AISIM_SYSTEMS_PATH`` can point at, next to the packaged path (which it never
 modifies). The two lookup YAML files (``perf_data_reuse_manifest.yaml``, ``query_versions.yaml``) are rebuilt
 byte-for-byte from the source text embedded in their published Parquet tables. Packaged system specs and other
 non-op files are copied from the packaged systems directory because the op-latency category does not publish them.

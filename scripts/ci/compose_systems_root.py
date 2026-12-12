@@ -4,11 +4,12 @@
 """Compose the default systems root (packaged specs plus the pinned op-latency dataset) and print its path.
 
 Rust tests and other consumers that never run the Python data library read operation tables from a directory named
-by ``AICONFIGURATOR_SYSTEMS_PATH``. The first call downloads the pinned dataset into the data cache; later calls
+by ``AISIM_SYSTEMS_PATH``. The first call downloads the pinned dataset into the data cache; later calls
 reuse it. Only needs ``pydantic``, ``pyarrow``, ``pyyaml`` and ``huggingface_hub`` (the download transport; it does not
 import the native extension)::
 
-    export AICONFIGURATOR_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"
+    unset AICONFIGURATOR_SYSTEMS_PATH
+    export AISIM_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"
     # GitHub Actions: python scripts/ci/compose_systems_root.py --github-env
 """
 
@@ -25,14 +26,19 @@ sys.path.insert(0, str(ROOT / "python" / "aisim" / "src"))
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--github-env", action="store_true", help="append AICONFIGURATOR_SYSTEMS_PATH to $GITHUB_ENV")
+    parser.add_argument("--github-env", action="store_true", help="append AISIM_SYSTEMS_PATH to $GITHUB_ENV")
     args = parser.parse_args(argv)
     from aisim_core.data.default_systems import default_systems_path
+    from aisim_core.sdk.systems_env import DEPRECATED_SYSTEMS_PATH_ENV, SYSTEMS_PATH_ENV
 
     root = default_systems_path()
     if args.github_env:
         with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-            env.write(f"AICONFIGURATOR_SYSTEMS_PATH={root}\n")
+            env.write(f"{SYSTEMS_PATH_ENV}={root}\n")
+            # GITHUB_ENV cannot unset an inherited variable. Keep an existing old name in sync so the next
+            # step's readers do not reject two different roots, without introducing the old name in new jobs.
+            if DEPRECATED_SYSTEMS_PATH_ENV in os.environ:
+                env.write(f"{DEPRECATED_SYSTEMS_PATH_ENV}={root}\n")
     print(root)
     return 0
 

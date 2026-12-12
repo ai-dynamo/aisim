@@ -4,7 +4,7 @@
 """Prepare a standalone ``systems/`` root for consumers that cannot run the Python data library.
 
 Rust ``perf_database`` users, sweeper/planner embeddings and Rust tests read operation data
-from a directory (``systems_paths`` / ``AICONFIGURATOR_SYSTEMS_PATH``) and never call
+from a directory (``systems_paths`` / ``AISIM_SYSTEMS_PATH``) and never call
 :func:`~aisim_core.data.ensure.ensure_data`. :func:`materialize_systems_root` runs
 that step once, in Python, and writes one self-contained root those consumers can be
 pointed at: the packaged system specs and small support files plus the verified
@@ -26,9 +26,9 @@ from typing import Any
 from aisim_core.data.ensure import DataPin, MissingDataError, ensure_data
 from aisim_core.data.fetch import Transport
 from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+from aisim_core.sdk.systems_env import SYSTEMS_PATH_ENV
 
 MARKER = ".aisim-systems-root.json"
-SYSTEMS_ENV = "AICONFIGURATOR_SYSTEMS_PATH"
 # Packaged production op data is the part a later release removes from the wheel; everything
 # else under ``systems/`` (specs, version tables, profiles) stays packaged.
 _DATA_DIR = "data"
@@ -46,7 +46,7 @@ class MaterializedSystems:
     @property
     def env(self) -> dict[str, str]:
         """Environment for a child process (Rust CLI, sweeper, planner) to use this root."""
-        return {SYSTEMS_ENV: str(self.root)}
+        return {SYSTEMS_PATH_ENV: str(self.root)}
 
     def to_dict(self) -> dict[str, Any]:
         return {

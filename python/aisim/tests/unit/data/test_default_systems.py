@@ -176,7 +176,7 @@ def cold_offline(monkeypatch):
 
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     monkeypatch.setattr(pdb, "_SYSTEMS_PATHS", None)
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     with pytest.raises(MissingDataError):
         ds.default_systems_path()
     return pdb
@@ -187,7 +187,7 @@ def test_environment_root_is_used_before_the_default_is_composed(cold_offline, t
 
     custom = tmp_path / "custom"
     custom.mkdir()
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(custom))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(custom))
     assert _resolve_forward_pass_systems_paths(()) == [str(custom)]
 
 
@@ -199,7 +199,7 @@ def test_a_process_override_is_used_without_composing_the_default(cold_offline, 
     other.mkdir()
     cold_offline.set_systems_paths(str(custom))
     assert _resolve_forward_pass_systems_paths(()) == [str(custom)]
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(other))  # an explicit override still outranks the variable
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(other))  # an explicit override still outranks the variable
     assert _resolve_forward_pass_systems_paths(()) == [str(custom)]
 
 
@@ -235,7 +235,7 @@ def test_custom_roots_never_compose_the_default_even_when_the_environment_names_
     custom, environment = tmp_path / "custom", tmp_path / "environment"
     custom.mkdir()
     environment.mkdir()
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(environment))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(environment))
     # Only the default root alone is an expansion of unset roots, and it is not composed in this process.
     assert _resolve_forward_pass_systems_paths((str(custom),)) == [str(custom)]
 
@@ -251,7 +251,7 @@ def test_naming_roots_is_decided_without_composing_the_default(cold_offline, tmp
     cold_offline.set_systems_paths(str(custom))
     assert _names_systems_paths({}) is True
     monkeypatch.setattr(cold_offline, "_SYSTEMS_PATHS", None)  # drop the override; only the variable names roots
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(custom))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(custom))
     assert _names_systems_paths({}) is True
 
 

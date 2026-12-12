@@ -10,7 +10,7 @@ description: >-
 
 inputs:
   github-env:
-    description: Also export AICONFIGURATOR_SYSTEMS_PATH to the rest of the job (for Rust and other native consumers).
+    description: Also export AISIM_SYSTEMS_PATH to the rest of the job (for Rust and other native consumers).
     required: false
     default: "false"
 

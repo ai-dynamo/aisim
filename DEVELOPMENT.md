@@ -52,7 +52,8 @@ tests read a systems directory instead; compose it once and export it before `ca
 (about 180 MB downloaded to the data cache on the first run):
 
 ```bash
-export AICONFIGURATOR_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"
+unset AICONFIGURATOR_SYSTEMS_PATH
+export AISIM_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"
 cargo test --workspace
 ```
 
