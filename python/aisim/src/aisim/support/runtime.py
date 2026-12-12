@@ -766,7 +766,10 @@ def _request_launch(request: SupportRequest, launch: dict[str, Any]) -> dict[str
     if request.system_spec is None:
         result.pop("system_spec", None)
     else:
-        result["system_spec"] = normalize_system_spec(request.system_spec, request.identity)
+        # Probe launches are frozen through JSON, which stringifies numeric YAML mapping keys.
+        result["system_spec"] = json.loads(
+            json.dumps(normalize_system_spec(request.system_spec, request.identity), allow_nan=False)
+        )
     parallel = request.parallelism()
     result["topology"].update(
         tp=parallel["tensor"],

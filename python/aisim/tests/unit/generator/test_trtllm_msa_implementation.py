@@ -463,3 +463,90 @@ def test_m3_candidate_refuses_conflicting_role_implementations(tmp_path):
             workload={"isl": 4000, "osl": 1000},
             model_facts=ModelFacts(is_moe=True, architecture="MiniMaxM3ForCausalLM"),
         )
+
+
+@pytest.mark.parametrize(
+    ("mode", "hardware"),
+    [
+        ("agg", "missing"),
+        ("agg", "missing-no-override"),
+        ("agg", "frozen"),
+        ("agg", "invalid"),
+        ("agg", "empty-file"),
+        ("agg", "malformed-file"),
+        ("disagg", "missing"),
+        ("disagg", "missing-no-override"),
+        ("disagg", "frozen"),
+        ("disagg", "invalid"),
+        ("disagg", "empty-file"),
+        ("disagg", "malformed-file"),
+        ("disagg", "conflicting"),
+    ],
+)
+def test_legacy_m3_candidate_explicit_implementation_with_missing_hardware(tmp_path, monkeypatch, mode, hardware):
+    from aisim.generator.api import generate_from_request
+    from aisim.generator.request import ModelFacts, SweeperCandidateError, from_sweeper_candidate
+
+    from .test_sweeper_request import _agg_candidate, _disagg_candidate
+
+    # Kernel selection needs only the architecture, not a private checkpoint configuration.
+    monkeypatch.setattr(
+        "aisim_core.sdk.utils.get_model_config_from_model_path", lambda _: {"architecture": "MiniMaxM3ForCausalLM"}
+    )
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name="example/synthetic-m3",
+        backend="trtllm",
+        backend_version=_RC29,
+        hardware_sku="b200_sxm",
+        systems_paths=[str(tmp_path / "removed-scoring-root")],
+        adapters={},
+    )
+    roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+    if hardware.endswith("-file"):
+        root = tmp_path / "removed-scoring-root"
+        root.mkdir()
+        (root / "b200_sxm.yaml").write_text("" if hardware == "empty-file" else "gpu: [")
+    elif not hardware.startswith("missing"):
+        candidate["config"]["forward_pass_estimators"] = {
+            role: {"hardware_facts": {} if hardware == "invalid" else {"sm_version": 100}} for role in roles
+        }
+        if hardware == "conflicting":
+            # A retained non-SM100 role conflicts with the override used for a missing role.
+            candidate["config"]["forward_pass_estimators"][roles[0]]["hardware_facts"] = {"sm_version": 90}
+            candidate["config"]["forward_pass_estimators"]["decode"].pop("hardware_facts")
+    overrides = {
+        "ModelConfig": {"msa_sparse_implementation": "msa"},
+        "K8sConfig": {"k8s_image": "example/trtllm:1.3.0rc29"},
+    }
+    if hardware == "missing-no-override":
+        overrides.pop("ModelConfig")
+
+    def request():
+        return from_sweeper_candidate(
+            candidate,
+            workload={"isl": 4000, "osl": 1000},
+            model_facts=ModelFacts(is_moe=True, architecture="MiniMaxM3ForCausalLM"),
+            generator_overrides=overrides,
+        )
+
+    if hardware in {"invalid", "missing-no-override", "empty-file"}:
+        with pytest.raises(ValueError, match="requires gpu.sm_version"):
+            request()
+    elif hardware == "malformed-file":
+        with pytest.raises(yaml.YAMLError):
+            request()
+    elif hardware == "conflicting":
+        with pytest.raises(SweeperCandidateError, match="different sparse-attention implementations"):
+            request()
+    else:
+        artifacts = generate_from_request(request())
+        engines = [
+            yaml.safe_load(content)
+            for name, content in artifacts.items()
+            if "extra_engine_args" in name and name.endswith(".yaml")
+        ]
+        assert len(engines) == len(roles)
+        assert all(
+            engine["sparse_attention_config"] == {"algorithm": "minimax_m3", "implementation": "msa"}
+            for engine in engines
+        )

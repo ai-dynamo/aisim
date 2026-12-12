@@ -664,6 +664,7 @@ def from_sweeper_candidate(
                     hardware_sku,
                     system_spec={"gpu": facts} if facts is not None else None,
                     systems_paths=paths,
+                    missing_hardware_implementation=raw.get("ModelConfig.msa_sparse_implementation"),
                 )
             )
         if len(implementations) != 1:

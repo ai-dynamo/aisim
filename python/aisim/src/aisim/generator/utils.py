@@ -145,6 +145,7 @@ def msa_sparse_implementation(
     *,
     system_spec: dict[str, Any] | None = None,
     systems_paths: list[str] | None = None,
+    missing_hardware_implementation: str | None = None,
 ) -> str | None:
     """MiniMax-M3 x TRT-LLM on the SM100 family: prescribe the msa
     (fmha_sm100) sparse-attention implementation.
@@ -158,6 +159,8 @@ def msa_sparse_implementation(
     data represents (PR #1507 review 4969690316). Keyed on the checkpoint
     ARCHITECTURE (never model-name patterns) and the system's sm_version
     fact; returns None everywhere else so the field is dropped.
+    Legacy candidates without retained hardware can supply their explicit
+    implementation override when the selected hardware file is no longer available.
     """
     if backend_name != "trtllm":
         return None
@@ -187,6 +190,19 @@ def msa_sparse_implementation(
         spec = load_system_spec(system_name, systems_paths=paths)
     else:
         spec = load_hardware_spec(system_name)
+    if (
+        not spec
+        and system_spec is None
+        and systems_paths
+        and missing_hardware_implementation is not None
+        and all(
+            path.lower() != "default" and not os.path.lexists(os.path.join(path, f"{system_name}.yaml"))
+            for path in paths
+        )
+    ):
+        # Only recover absent files from a legacy candidate's explicit roots. An
+        # empty or malformed file, or retained but incomplete facts, still fails.
+        return missing_hardware_implementation
     sm_version = spec.get("gpu", {}).get("sm_version")
     if sm_version is None:
         raise ValueError("MiniMax-M3 TRT-LLM generation requires gpu.sm_version in the selected hardware specification")

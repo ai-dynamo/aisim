@@ -314,12 +314,18 @@ def test_custom_hardware_probe_import_can_be_accepted_without_explicit_defaults(
 
 
 @pytest.mark.parametrize("edit", [None, "equivalent", "capacity", "layout", "remove", "add"])
-def test_standalone_plan_binds_imported_probe_to_draft_hardware(tmp_path, capsys, monkeypatch, edit):
+@pytest.mark.parametrize("packaged_hardware", [False, True])
+def test_standalone_plan_binds_imported_probe_to_draft_hardware(tmp_path, capsys, monkeypatch, edit, packaged_hardware):
     import yaml
+
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
     from .collector.test_runtime_observations import _replace_launch
 
     hardware = {"gpu": {"mem_capacity": 1000000000, "sm_version": 103}, "node": {"num_gpus_per_node": 8}}
+    if packaged_hardware:
+        hardware = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "gb300.yaml").read_text())
+        assert all(type(key) is int for key in hardware["misc"]["nccl_mem"])
     original = observation_fixture
 
     def with_hardware(*args, **kwargs):
@@ -350,6 +356,8 @@ def test_standalone_plan_binds_imported_probe_to_draft_hardware(tmp_path, capsys
         hardware["gpu"]["mem_capacity"] *= 2
     elif edit == "layout":
         hardware["node"]["num_gpus_per_node"] = 1
+    elif edit == "equivalent":
+        hardware.pop("data_dir", None)
     if edit == "remove":
         payload.pop("system_spec")
     elif edit is not None:

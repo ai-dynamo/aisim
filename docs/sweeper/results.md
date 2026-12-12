@@ -74,7 +74,9 @@ Every materialized or capability-gated candidate attempt has one record when ret
 
 MiniMax-M3 deployment rendering uses the saved SM fact to preserve the evaluated sparse-attention
 implementation after a scoring cache is edited or removed. Ledgers without hardware facts retain
-the earlier root-based resolution path; keep their selected hardware YAML available for rendering.
+the earlier root-based resolution path; keep their selected hardware YAML available for rendering,
+or pass an explicit `ModelConfig.msa_sparse_implementation` generator override if those files are
+missing. Retained hardware facts still participate in consistency checks across roles.
 
 Metric names and units are explicit: throughput is `*_tok_s`, latency is `*_ms`, energy is `*_j`,
 power is `*_w`, duration is `duration_ms`, and `gpu_hours` is GPU-hours. `score` is not assumed to
