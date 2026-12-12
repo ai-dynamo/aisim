@@ -721,9 +721,13 @@ def _materialize_afd_engine_role(
     required_window = {"prefill": isl + 7, "decode": isl + osl + 2, "aggregated": max(isl + 7, isl + osl + 2)}[role]
     if declared_window and not variable_length_traffic and declared_window < required_window:
         requirement = {"prefill": "isl+7", "decode": "isl+osl+2", "aggregated": "max(isl+7, isl+osl+2)"}[role]
+        remedy = (
+            "Reduce the workload to fit the model's maximum context length."
+            if context_length is None
+            else f"Raise context_length to at least {required_window}, or use 'max'."
+        )
         raise InvalidRunnerError(
-            f"AFD {role} context_length={declared_window} cannot hold {requirement}={required_window}. "
-            f"Raise context_length to at least {required_window}, or use 'max'."
+            f"AFD {role} context_length={declared_window} cannot hold {requirement}={required_window}. {remedy}"
         )
     # Continuous-batching scheduler derivation (SglangCore injection):
     # - max_num_seqs mirrors the pool's in-flight capacity

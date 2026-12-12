@@ -3,6 +3,8 @@
 
 """Role composition, search, saved replay and native P/D execution contracts."""
 
+import json
+import os
 from copy import deepcopy
 from pathlib import Path
 
@@ -708,15 +710,12 @@ def test_native_afd_topology_drives_both_timing_and_gpu_accounting():
 @pytest.mark.parametrize("window,expected", [(None, None), ("max", 40960), (1154, 1154)])
 @pytest.mark.parametrize("mode,roles", COMBINATIONS)
 @pytest.mark.parametrize("serialization", [None, "python", "json"])
-def test_predict_afd_distinguishes_omitted_and_explicit_windows(
-    window, expected, mode, roles, serialization, monkeypatch
-):
+def test_predict_afd_distinguishes_omitted_and_explicit_windows(window, expected, mode, roles, serialization):
     raw = prediction(mode, roles)
     raw["engine"]["systems_paths"] = [str(PACKAGED_SYSTEMS_DIR)]
     raw["engine"].pop("context_length")
     if window is not None:
         raw["engine"]["context_length"] = window
-    monkeypatch.setattr("aisim.compiler.resolve_model_context_length", lambda model: 40960)
     config = CorePredictionConfig.model_validate(raw)
     if serialization == "python":
         config = CorePredictionConfig.model_validate(config.model_dump())
@@ -726,6 +725,51 @@ def test_predict_afd_distinguishes_omitted_and_explicit_windows(
     spec = prediction_to_replay_spec(config)
     for role in roles:
         assert spec.backend_deployment.performance_model_metadata[role]["context_length"] == expected
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("mode,roles", [COMBINATIONS[0], COMBINATIONS[-1]])
+@pytest.mark.parametrize("window", [None, "max"])
+@pytest.mark.parametrize("home_relative", [False, True])
+def test_predict_afd_reuses_resolved_local_checkpoint_context(
+    mode, roles, window, home_relative, tmp_path, monkeypatch
+):
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    bundled = Path(__file__).parents[2] / "python/aisim/src/aisim_core/model_configs/Qwen--Qwen3-30B-A3B_config.json"
+    model_config = json.loads(bundled.read_text())
+    # Distinguish this checkpoint from the bundled model's 40960-token ceiling.
+    model_config["max_position_embeddings"] = 64
+    (checkpoint / "config.json").write_text(json.dumps(model_config))
+
+    def unexpected_lookup(model):
+        pytest.fail("AFD must use the context from its already resolved model facts")
+
+    monkeypatch.setattr("aisim.compiler.resolve_model_context_length", unexpected_lookup)
+    raw = prediction(mode, roles)
+    raw["engine"].pop("context_length")
+    raw["engine"].update(
+        model=f"~/{os.path.relpath(checkpoint, Path.home())}" if home_relative else str(checkpoint),
+        database_mode="SOL",
+        systems_paths=[str(PACKAGED_SYSTEMS_DIR)],
+    )
+    if window is not None:
+        raw["engine"]["context_length"] = window
+    config = CorePredictionConfig.model_validate(raw)
+    restored = CorePredictionConfig.model_validate_json(config.model_dump_json())
+    spec = prediction_to_replay_spec(restored)
+    for role in roles:
+        metadata = spec.backend_deployment.performance_model_metadata[role]
+        assert metadata["context_length"] == (None if window is None else 64)
+        if window is None:
+            assert metadata["default_context_length"] == 64
+    runner = EngineReplayRunnerFactory(determinism="canonical_v1").create(0)
+    try:
+        report = runner.run(spec)
+    finally:
+        runner.close()
+    assert report.metrics["completed_requests"] == 4
+    assert report.metrics["total_output_tokens"] == 16
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")
@@ -777,8 +821,10 @@ def test_predict_afd_omitted_window_enforces_model_ceiling(role, at_limit):
         rank = (descriptor if role == "aggregated" else descriptor[role])["rank"]
         assert rank["max_model_len"] is None
     else:
-        with pytest.raises(InvalidRunnerError, match=f"AFD {role} context_length=40960 cannot hold"):
+        with pytest.raises(InvalidRunnerError, match=f"AFD {role} context_length=40960 cannot hold") as error:
             _materialize_engine_execution_spec(spec, trace_block_size=1, record_per_request=False)
+        assert "Reduce the workload" in str(error.value)
+        assert "or use 'max'" not in str(error.value)
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")
@@ -806,8 +852,10 @@ def test_native_afd_prefill_omitted_window_preserves_reference_admission_range()
     assert report["per_request"][0]["terminal_status"] == "completed"
 
 
-@pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
-def test_prediction_adapters_receive_default_context_length(mode):
+@pytest.mark.parametrize("mode,roles", COMBINATIONS + [("aggregated", ()), ("disaggregated", ())])
+@pytest.mark.parametrize("window", [None, "max", 2048])
+@pytest.mark.parametrize("serialization", [None, "python", "json"])
+def test_prediction_adapters_receive_default_context_length(mode, roles, window, serialization):
     from aisim.predict import compile_prediction_adapters
     from aisim.sweeper.provider import AdapterReplaySpec
 
@@ -815,11 +863,18 @@ def test_prediction_adapters_receive_default_context_length(mode):
         def compile_prediction(self, raw, context):
             return AdapterReplaySpec(config={"context_length": context.engine["context_length"]})
 
-    raw = prediction(mode, ())
+    raw = prediction(mode, roles)
     raw["engine"].pop("context_length")
+    if window is not None:
+        raw["engine"]["context_length"] = window
     config = CorePredictionConfig.model_validate(raw)
+    if serialization == "python":
+        config = CorePredictionConfig.model_validate(config.model_dump())
+    elif serialization == "json":
+        config = CorePredictionConfig.model_validate_json(config.model_dump_json())
     replays = compile_prediction_adapters(config, {"router": {}}, {"test.router": Adapter()}, stack="test")
-    assert replays["test.router"].config["context_length"] == "max"
+    assert replays["test.router"].config["context_length"] == ("max" if window is None else window)
+    assert ("context_length" in config.engine.model_dump()) == (not roles or window is not None)
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")
