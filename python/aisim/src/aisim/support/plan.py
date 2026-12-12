@@ -44,7 +44,7 @@ SOURCE_MANIFEST_RELEASES = ("0.32.0", "0.33.0")
 
 
 class _PlannerVersion(IntEnum):
-    """The successive planner changes that altered a grouped plan's files or cache bound."""
+    """The successive planner changes that altered a plan's files or a grouped plan's cache bound."""
 
     BEFORE_CLI_RENAME = auto()
     BEFORE_GROUPED_PREFIX_CACHING = auto()
@@ -53,6 +53,11 @@ class _PlannerVersion(IntEnum):
     BEFORE_CONVOLUTION_PREFIX_CACHING = auto()
     BEFORE_COLD_REASON = auto()
     BEFORE_NATIVE_GEOMETRY_CHECK = auto()
+    # The planners up to this one wrote the estimator under engine and timing, not under engine.ais_perf_model.
+    BEFORE_AIS_PERF_MODEL = auto()
+    # This planner with the grouped prefix caching releases of every planner before it (see _plan_documents). It
+    # verifies a plan that this planner saved cold after a later release models one more vLLM release.
+    BEFORE_NEWER_GROUPED_RELEASES = auto()
     CURRENT = auto()
 
 
@@ -158,8 +163,19 @@ def _probe_observed_resources(request: SupportRequest) -> dict[str, Any] | None:
 
 
 def _configs(
-    request: SupportRequest, root: Path, *, grouped_cold: bool = False, restore_unchecked_geometry: bool = False
+    request: SupportRequest,
+    root: Path,
+    *,
+    grouped_cold: bool = False,
+    restore_unchecked_geometry: bool = False,
+    old_estimator_fields: bool = False,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], list[dict[str, int]], str | None]:
+    """Return the pilot prediction (or the role document), the pilot recommendations, the presets and the cold reason.
+
+    The documents state the estimator as one ``engine.ais_perf_model`` entry for the worker type of the request.
+    ``old_estimator_fields`` gives the documents of an earlier planner, which wrote the same settings under
+    ``engine`` and under the worker's ``timing``.
+    """
     historical_warm = False
     preset = request.parallelism()
     workload = request.workload
@@ -181,20 +197,24 @@ def _configs(
         "hardware": request.identity.gpu,
         "backend": request.identity.framework,
         "backend_version": request.identity.framework_version,
-        "systems_paths": [str(root / "systems")],
+        **({"systems_paths": [str(root / "systems")]} if old_estimator_fields else {}),
         "context_length": request.search.context_length,
     }
+    # The estimator settings, in the order of the keys of an entry.
+    estimator: dict[str, Any] = {"estimation_mode": "fpm_interpolation", "fallback_policy": "deny"}
     # Recommendation otherwise expands scheduler defaults into extra domains.
     worker = {
         "scheduler": request.scheduler_limits(),
-        "timing": {"type": "default", "estimation_mode": "fpm_interpolation", "fallback_policy": "deny"},
+        "timing": {"type": "default", **(estimator if old_estimator_fields else {})},
     }
     if request.collection.gpu_memory_utilization is not None:
         worker["kv_cache"] = {"capacity": {"memory_fraction": request.collection.gpu_memory_utilization}}
     reason = None
     if request.fpm_profile is not None:
-        engine["fpm_profile"] = request.fpm_profile.model_dump(mode="json")
-        worker["timing"]["estimator_config"] = {"fpm_interpolation": {"method": "direct"}}
+        estimator["estimator_config"] = {"fpm_interpolation": {"method": "direct"}}
+        if old_estimator_fields:
+            engine["fpm_profile"] = request.fpm_profile.model_dump(mode="json")
+            worker["timing"]["estimator_config"] = estimator["estimator_config"]
         deployment = request.profile_deployment()
         resources = deployment.resources
         if resources.cache_layout == "grouped":
@@ -221,12 +241,18 @@ def _configs(
             block_size = None if observed is None else linear_block_size(observed)
             if block_size is not None:
                 worker.setdefault("kv_cache", {})["block_size"] = block_size
+    if not old_estimator_fields:
+        estimator["systems_paths"] = [str(root / "systems")]
+        if request.fpm_profile is not None:
+            estimator["fpm_profile"] = request.fpm_profile.model_dump(mode="json")
+        engine["ais_perf_model"] = [{"worker_type": request.worker_type or "aggregated", **estimator}]
     if request.worker_type in {"prefill", "decode"}:
         # A role is independently collectable. A complete P/D serving config
         # also needs the independently accepted counterpart and runtime support.
         if historical_warm:
             worker["kv_cache"]["prefix_caching"] = True
-        worker["timing"]["systems_paths"] = [str(root / "systems")]
+        if old_estimator_fields:
+            worker["timing"]["systems_paths"] = [str(root / "systems")]
         return (
             {
                 "schema_version": "aisimulate-onboarding-worker/v1",
@@ -437,6 +463,7 @@ def _plan_documents(
         root,
         grouped_cold=grouped_cold,
         restore_unchecked_geometry=planner <= _PlannerVersion.BEFORE_NATIVE_GEOMETRY_CHECK,
+        old_estimator_fields=planner <= _PlannerVersion.BEFORE_AIS_PERF_MODEL,
     )
     commands = _commands(request, root, list(recommendations), legacy_cli=legacy_cli)
     runtime_prerequisite = (
@@ -854,9 +881,10 @@ def _check_paths(root: Path) -> None:
 def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = False) -> None:
     """Verify saved identity before collecting or reusing any local output.
 
-    A saved support-plan.json must equal one of four renderings of the saved request, and each generated file must hold
-    the bytes of that rendering, or may be absent with allow_missing: the plan of this planner, the same plan under the
-    older command and product name, and each of the two with the grouped replay cold, as an earlier planner wrote it.
+    A saved support-plan.json must equal one of the renderings of the saved request, and each generated file must hold
+    the bytes of that rendering, or may be absent with allow_missing: the plan of this planner, the same plan with
+    the estimator under engine and timing in place of engine.ais_perf_model, that plan under the older command and
+    product name, and each of these with the grouped replay cold, as an earlier planner wrote it.
     The text of fpm.prefix_caching_reason, the reason of a cold plan, is not compared: a rendering that holds the key
     takes the string of the saved plan, so only the presence of the key is compared, and a value that is not a string
     is refused. A cold rendering of a grouped profile keeps the string of the saved plan also when this planner
@@ -903,7 +931,9 @@ def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = Fal
         # A plan saved before replay modeled grouped prefix caching keeps its
         # grouped replay cold until `onboard plan --overwrite` writes it again.
         # A plan saved before the peak bound counted vLLM's startup blocks keeps
-        # its value until `onboard plan --overwrite` writes it again. When its
+        # its value until `onboard plan --overwrite` writes it again. A plan saved
+        # before its configs stated the estimator under engine.ais_perf_model keeps
+        # the old estimator fields until `onboard plan --overwrite` writes it again. When its
         # pool is too small for the plan of this checkout, it keeps its value,
         # because the planner refuses to write it again. Only the pool refusal of
         # a rendering is caught; every other error of a rendering is raised.

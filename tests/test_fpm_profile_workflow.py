@@ -32,13 +32,9 @@ from aisim.sweeper.forward_pass_estimator import (
 from aisim.sweeper.model_hw import parallel_configs_for
 from aisim.sweeper.replay import ReplaySpec
 from aisim.sweeper.sample import unroll_sample
-from aisim_core.ais_perf_model import AisPerfModelDeprecationWarning
 from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
 pytestmark = pytest.mark.unit
-
-# AISim still writes the old estimator fields into the configs it saves, so reading one back warns.
-reads_saved_config = pytest.mark.filterwarnings("ignore::aisim_core.ais_perf_model.AisPerfModelDeprecationWarning")
 
 
 @pytest.fixture
@@ -188,6 +184,36 @@ def _engine(profile):
         "backend_version": "0.25.1",
         "workers": {"aggregated": _worker()},
     }
+
+
+_ESTIMATOR_FIELDS = (
+    "estimation_mode",
+    "fallback_policy",
+    "estimator_config",
+    "systems_paths",
+    "database_mode",
+    "transfer_policy",
+)
+
+
+def _as_written(engine):
+    """An engine mapping as a config file states it: the estimator under ``engine.ais_perf_model``.
+
+    The tests build an engine as the validated models store it, with the estimator fields under ``engine`` and
+    under each worker's ``timing``. The result has one entry for each worker: the fields of the engine, replaced
+    by those of the worker. Nothing is validated, so a test of a config with a mistake can use it.
+    """
+    written = deepcopy(engine)
+    shared = {name: written.pop(name) for name in (*_ESTIMATOR_FIELDS, "fpm_profile") if name in written}
+    entries = []
+    for worker_type, worker in written["workers"].items():
+        timing = worker.get("timing", {})
+        own = {name: timing.pop(name) for name in _ESTIMATOR_FIELDS if name in timing}
+        if "timing" in worker and not timing:
+            del worker["timing"]
+        entries.append({"worker_type": worker_type, **shared, **own})
+    written["ais_perf_model"] = entries
+    return written
 
 
 def test_prediction_materializes_rank_local_capacity_without_a_model(profile, timing_systems):
@@ -767,7 +793,7 @@ def test_public_commands_report_pending_memory_before_missing_timings(profile, t
         CorePredictionConfig.model_validate(raw)
     monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
     path = tmp_path / f"{command}.json"
-    path.write_text(json.dumps(raw))
+    path.write_text(json.dumps({**raw, "engine": _as_written(engine)}))
     try:
         status = cli.main(
             [command, "--config", str(path), "--output-dir", str(tmp_path / "output"), "--format", "json"]
@@ -1288,7 +1314,7 @@ def test_profile_recommendation_cli_reports_invalid_version_mapping(profile, tmp
     engine.update(mode="aggregated", backend_version=backend_version)
     engine["workers"]["aggregated"]["parallelism"] = {"preset": "default"}
     path = tmp_path / "recommend.json"
-    path.write_text(json.dumps({"engine": engine}))
+    path.write_text(json.dumps({"engine": _as_written(engine)}))
     with pytest.raises(SystemExit) as exc:
         cli.main(["recommend", "--config", str(path), "--output-dir", str(tmp_path / "output")])
     assert exc.value.code == 2
@@ -1321,7 +1347,7 @@ def test_profile_recommendation_cli_accepts_version_mapping_and_exports_literal(
         "optimizer": {"algorithm": "random", "max_trials": 1, "parallelism": 1},
     }
     path = tmp_path / "recommend.json"
-    path.write_text(json.dumps(raw))
+    path.write_text(json.dumps({**raw, "engine": _as_written(engine)}))
     output = tmp_path / "output"
     assert cli.main(["recommend", "--config", str(path), "--output-dir", str(output), "--format", "json"]) == 0
     exported = yaml.safe_load((output / "recommendations/0001.yaml").read_text())
@@ -1362,7 +1388,7 @@ def test_public_linear_runtime_kv_load_preserves_selected_context(profile, timin
     path.write_text(
         json.dumps(
             {
-                "engine": engine,
+                "engine": _as_written(engine),
                 "traffic": {
                     "source": {"type": "synthetic", "input_tokens": 1, "output_tokens": 1},
                     "load": {"type": "kv_capacity_fraction", "fraction": 0.0001},
@@ -1376,8 +1402,7 @@ def test_public_linear_runtime_kv_load_preserves_selected_context(profile, timin
     monkeypatch.setattr("aisim.recommend.run_recommendation", _run_recommendation)
     output = tmp_path / "recommendation"
     assert cli.main(["recommend", "--config", str(path), "--output-dir", str(output)]) == 0
-    with pytest.warns(AisPerfModelDeprecationWarning):
-        exported = CorePredictionConfig.from_yaml(output / "recommendations/0001.yaml")
+    exported = CorePredictionConfig.from_yaml(output / "recommendations/0001.yaml")
     assert exported.engine.context_length == 1024
     assert all(item.resources.runtime_memory.max_model_len == 2048 for item in exported.engine.fpm_profile.deployments)
 
@@ -1473,7 +1498,6 @@ def test_invalid_profile_predictions_fail_before_runtime(profile, update, error)
         CorePredictionConfig.model_validate({"engine": {**_engine(profile), **update}})
 
 
-@reads_saved_config
 def test_onboard_dep_keeps_full_identity_and_checks_resources_before_collection(profile, tmp_path, monkeypatch):
     from aisim_core.sdk import RustForwardPassPerfModel
 
@@ -1508,9 +1532,9 @@ def test_onboard_dep_keeps_full_identity_and_checks_resources_before_collection(
     assert plan["resources"]["total_kv_size_tokens"] > 4096
     loaded = CorePredictionConfig.from_yaml(tmp_path / "predict/pilot.yaml")
     assert loaded.engine.workers.aggregated.parallelism.attention_data == 2
-    assert loaded.engine.workers.aggregated.timing.estimator_config["fpm_interpolation"]["method"] == "direct"
-    assert loaded.engine.workers.aggregated.timing.estimation_mode == "fpm_interpolation"
-    assert loaded.engine.workers.aggregated.timing.fallback_policy == "deny"
+    assert loaded.engine.estimator_config["fpm_interpolation"]["method"] == "direct"
+    assert loaded.engine.estimation_mode == "fpm_interpolation"
+    assert loaded.engine.fallback_policy == "deny"
     command = fpm_cli_args(request, output_dir=tmp_path, plan_only=True)
     assert command[command.index("--fpm-parallel-presets") + 1] == "dep"
     assert command[command.index("--fpm-gpu-counts") + 1] == "2"
@@ -1526,7 +1550,6 @@ def test_onboard_dep_keeps_full_identity_and_checks_resources_before_collection(
     assert {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
 
 
-@reads_saved_config
 @pytest.mark.parametrize(
     "preset,max_tokens,max_sequences,moe_backend",
     [
@@ -1650,7 +1673,6 @@ def test_onboard_rejects_profile_below_collector_minimum_token_axis(profile, tmp
     assert not output.exists()
 
 
-@reads_saved_config
 @pytest.mark.parametrize(
     "tp,dp,moe_tp,moe_ep,preset", [(2, 1, 2, 1, "pure_tp"), (1, 2, 1, 2, "dep"), (2, 1, 1, 2, "tep")]
 )

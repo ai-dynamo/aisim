@@ -24,9 +24,11 @@ from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from aisim.config import CorePredictionConfig, CoreRecommendationConfig
+from aisim.config.ais_perf_model import written_old_keys
 from aisim.support.fpm import run_fpm
 from aisim.support.plan import check_plan, create_plan, plan_lock, request_id, validation_id
 from aisim.support.schema import SupportRequest
@@ -35,11 +37,7 @@ from .test_support_serving_validation import materialized_workload  # noqa: F401
 from .test_support_validation import validation_case  # noqa: F401
 from .test_support_validation_workflow import quality_case  # noqa: F401
 
-pytestmark = [
-    pytest.mark.unit,
-    # Onboarding still writes the old estimator fields into its replay configs, so reading one back warns.
-    pytest.mark.filterwarnings("ignore::aisim_core.ais_perf_model.AisPerfModelDeprecationWarning"),
-]
+pytestmark = pytest.mark.unit
 
 
 def _pre_rename_plan(root: Path, case: str) -> SupportRequest:
@@ -267,8 +265,20 @@ def test_plan_does_not_resolve_unknown_model_and_reloads_public_configs(tmp_path
     assert prediction.engine.model == "unregistered/Example Model"
     worker = prediction.engine.workers.aggregated
     assert worker.timing.type == "default"
-    assert worker.timing.estimation_mode == "fpm_interpolation"
-    assert worker.timing.fallback_policy == "deny"
+    # The plan states the estimator once, as the entry of the aggregated worker, and in no old place.
+    for name, loaded in (("predict", prediction), ("recommend", recommendation)):
+        written = yaml.safe_load((root / name / "pilot.yaml").read_text())
+        assert written["engine"]["ais_perf_model"] == [
+            {
+                "worker_type": "aggregated",
+                "estimation_mode": "fpm_interpolation",
+                "fallback_policy": "deny",
+                "systems_paths": [str(root / "systems")],
+            }
+        ]
+        assert written_old_keys(written, name) == []
+        assert loaded.engine.estimation_mode == "fpm_interpolation"
+        assert loaded.engine.fallback_policy == "deny"
     assert worker.parallelism.model_dump() == {
         "replicas": 1,
         "tensor": 4,
@@ -279,8 +289,6 @@ def test_plan_does_not_resolve_unknown_model_and_reloads_public_configs(tmp_path
         "prefill_context": None,
         "decode_context": None,
     }
-    assert recommendation.engine.workers.aggregated.timing.estimation_mode == "fpm_interpolation"
-    assert recommendation.engine.workers.aggregated.timing.fallback_policy == "deny"
     assert recommendation.optimizer.max_trials == 1
     assert recommendation.optimizer.parallelism == 1
     assert plan["search"]["candidate_count"] == 1
@@ -290,6 +298,51 @@ def test_plan_does_not_resolve_unknown_model_and_reloads_public_configs(tmp_path
     assert (root / "systems/h200_sxm.yaml").is_file()
     assert not list((root / "systems/data").iterdir())
     assert not (root / "evidence.yaml").exists()
+
+
+def test_plan_saved_with_the_old_estimator_fields_verifies_until_overwrite_writes_the_key(tmp_path):
+    from aisim.support import plan as support_plan
+
+    request = _request()
+    root = tmp_path / "plan"
+    # The planner before this one stated the same estimator under engine and under the worker's timing.
+    earlier_planner = support_plan._PlannerVersion.BEFORE_AIS_PERF_MODEL
+    _, earlier = support_plan._plan_documents(request, root, planner=earlier_planner)
+    _, current = support_plan._plan_documents(request, root)
+    assert earlier.keys() == current.keys()
+    assert sorted(str(path) for path in earlier if earlier[path] != current[path]) == [
+        "predict/pilot.yaml",
+        "recommend/pilot.yaml",
+        "support-plan.json",
+    ]
+    for name in ("predict", "recommend"):
+        engine = yaml.safe_load(earlier[Path(name) / "pilot.yaml"])["engine"]
+        assert "ais_perf_model" not in engine
+        assert engine["systems_paths"] == [str(root / "systems")]
+        assert engine["workers"]["aggregated"]["timing"] == {
+            "type": "default",
+            "estimation_mode": "fpm_interpolation",
+            "fallback_policy": "deny",
+        }
+    for path, data in earlier.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_bytes(data)
+
+    # The saved plan verifies as it is, and verification leaves its bytes alone.
+    check_plan(request, root)
+    assert all((root / path).read_bytes() == data for path, data in earlier.items())
+
+    # One file of this planner inside that plan is no planner's plan.
+    pilot = Path("predict/pilot.yaml")
+    (root / pilot).write_bytes(current[pilot])
+    with pytest.raises(ValueError, match="modified"):
+        check_plan(request, root)
+    (root / pilot).write_bytes(earlier[pilot])
+
+    # Writing the plan again with this planner states the estimator under engine.ais_perf_model.
+    create_plan(request, root, overwrite=True)
+    assert all((root / path).read_bytes() == data for path, data in current.items())
+    check_plan(request, root)
 
 
 def test_memory_observation_versions_mirror_the_collector_observer():
@@ -678,11 +731,17 @@ if __name__ == "__main__":
         else:
             prediction = CorePredictionConfig.from_yaml(exported)
             assert prediction.engine.workers.aggregated.parallelism.replicas == 1
-            assert prediction.engine.systems_paths == [str(workdir / "aisim-support/systems")]
-            timing = prediction.engine.workers.aggregated.timing
-            assert timing.estimation_mode == "fpm_interpolation"
-            assert timing.fallback_policy == "deny"
-            assert timing.systems_paths == prediction.engine.systems_paths
+            # The candidate file states the estimator of the plan as one entry, and in no old place.
+            written = yaml.safe_load(exported.read_text())
+            (entry,) = written["engine"]["ais_perf_model"]
+            assert entry["worker_type"] == "aggregated"
+            assert entry["estimation_mode"] == "fpm_interpolation"
+            assert entry["fallback_policy"] == "deny"
+            assert entry["systems_paths"] == [str(workdir / "aisim-support/systems")]
+            assert written_old_keys(written, "predict") == []
+            assert prediction.engine.systems_paths == entry["systems_paths"]
+            assert prediction.engine.estimation_mode == "fpm_interpolation"
+            assert prediction.engine.fallback_policy == "deny"
 
 
 def test_collection_bounds_are_independent_of_synthetic_validation(tmp_path):

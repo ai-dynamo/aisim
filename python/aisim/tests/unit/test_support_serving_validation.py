@@ -21,6 +21,7 @@ import yaml
 from aisim import main as cli
 from aisim.compiler import prediction_to_replay_spec
 from aisim.config import CorePredictionConfig
+from aisim.config.ais_perf_model import written_old_keys
 from aisim.support import serving_validation as serving
 from aisim_core.ais_perf_model import AisPerfModelError
 
@@ -950,9 +951,23 @@ def _copied_forward_data(engine, folder):
     return external / "forward.parquet"
 
 
+def _as_an_earlier_release_wrote_it(config, folder):
+    """State the estimator where onboarding of an earlier release wrote it: under the engine and the worker's timing.
+
+    Onboarding writes one ``engine.ais_perf_model`` entry. The earlier file had
+    the systems paths and the profile on the engine and the rest on the timing.
+    """
+    engine = config["engine"]
+    (entry,) = engine.pop("ais_perf_model")
+    engine["systems_paths"] = entry["systems_paths"]
+    engine["fpm_profile"] = entry["fpm_profile"]
+    engine["workers"]["aggregated"]["timing"].update({key: entry[key] for key in ESTIMATOR_FIELDS})
+    return config
+
+
 def _estimator_on_the_engine(config, folder):
     """State the estimator once for the engine and leave the worker without a timing key."""
-    engine = config["engine"]
+    engine = _as_an_earlier_release_wrote_it(config, folder)["engine"]
     timing = engine["workers"]["aggregated"].pop("timing")
     engine.update({key: timing[key] for key in ESTIMATOR_FIELDS})
     return config
@@ -960,7 +975,7 @@ def _estimator_on_the_engine(config, folder):
 
 def _estimator_on_the_engine_with_a_parquet_file(config, folder):
     """State the estimator once for the engine with one more parquet file and leave the worker's timing empty."""
-    engine = config["engine"]
+    engine = _as_an_earlier_release_wrote_it(config, folder)["engine"]
     worker = engine["workers"]["aggregated"]
     engine.update({key: worker["timing"][key] for key in ESTIMATOR_FIELDS})
     worker["timing"] = {}
@@ -970,7 +985,7 @@ def _estimator_on_the_engine_with_a_parquet_file(config, folder):
 
 def _estimator_on_the_engine_with_an_old_parquet_path(config, folder):
     """State the estimator once for the engine and name one more parquet file by the worker's old path field."""
-    engine = config["engine"]
+    engine = _as_an_earlier_release_wrote_it(config, folder)["engine"]
     worker = engine["workers"]["aggregated"]
     engine.update({key: worker["timing"][key] for key in ESTIMATOR_FIELDS})
     # The timing takes the old path field only next to ``forward_model: fpm``.
@@ -984,7 +999,7 @@ def _estimator_under_ais_perf_model(config, folder):
     The systems path and one more parquet file are written relative to the
     folder of the config file, the way a hand-written config names them.
     """
-    engine = config["engine"]
+    engine = _as_an_earlier_release_wrote_it(config, folder)["engine"]
     timing = engine["workers"]["aggregated"].pop("timing")
     estimator_config = copy.deepcopy(timing["estimator_config"])
     estimator_config["fpm_interpolation"]["fpm_parquet_path"] = os.path.relpath(
@@ -1082,7 +1097,7 @@ def test_forward_samples_are_priced_from_the_file_of_the_old_fpm_parquet_path_as
     request, tmp_path, materialized_workload, estimator_stated_on
 ):
     def respell(config, folder):
-        engine = config["engine"]
+        engine = _as_an_earlier_release_wrote_it(config, folder)["engine"]
         worker = engine["workers"]["aggregated"]
         if estimator_stated_on == "engine":
             engine.update({key: worker["timing"][key] for key in ESTIMATOR_FIELDS})
@@ -1094,8 +1109,13 @@ def test_forward_samples_are_priced_from_the_file_of_the_old_fpm_parquet_path_as
     assert (case.recipe["status"], case.recipe["issues"]) == ("ready", [])
     assert _timing_artifacts(case.recipe, tmp_path) == COLLECTED_FORWARD_DATA + COPIED_FORWARD_DATA
     matched = case.recipe["matched_workload"]
-    source_config = yaml.safe_load(case.prediction_config.read_text())
-    assert yaml.safe_load(Path(matched["prediction_config"]["path"]).read_text())["engine"] == source_config["engine"]
+    # The matched config states the old path field as the parquet file of its one entry, and no old place.
+    written = yaml.safe_load(Path(matched["prediction_config"]["path"]).read_text())
+    (entry,) = written["engine"]["ais_perf_model"]
+    assert entry["estimator_config"]["fpm_interpolation"]["fpm_parquet_path"] == str(
+        tmp_path / "validation/external/forward.parquet"
+    )
+    assert written_old_keys(written, "predict") == []
 
     report = _assess(case, forward_evidence_path=_forward_samples(case))
     predicted = {phase: result["samples"][0]["predicted_ms"] for phase, result in report["forward"]["phases"].items()}
@@ -1108,7 +1128,7 @@ def test_forward_samples_are_priced_from_the_file_of_the_old_fpm_parquet_path_as
 
 def _forward_data_named_only_by_the_old_parquet_path(config, folder):
     """Move the forward pass data out of the engine's systems path and name it by the worker's old path field."""
-    engine = config["engine"]
+    engine = _as_an_earlier_release_wrote_it(config, folder)["engine"]
     (collected,) = Path(engine["systems_paths"][0]).rglob("fpm_forward_perf.parquet")
     external = folder / "external"
     external.mkdir()
@@ -1131,14 +1151,14 @@ def test_forward_data_that_only_the_old_fpm_parquet_path_names_is_found(request,
 
 def _systems_paths_on_the_worker_timing_only(config, folder):
     """Move the systems paths from the engine to the worker's timing."""
-    engine = config["engine"]
+    engine = _as_an_earlier_release_wrote_it(config, folder)["engine"]
     engine["workers"]["aggregated"]["timing"]["systems_paths"] = engine.pop("systems_paths")
     return config
 
 
 def _systems_paths_of_the_engine_name_a_folder_without_data(config, folder):
     """State the systems paths on the worker's timing too and point those of the engine at an empty folder."""
-    engine = config["engine"]
+    engine = _as_an_earlier_release_wrote_it(config, folder)["engine"]
     empty = folder / "no-data"
     empty.mkdir()
     engine["workers"]["aggregated"]["timing"]["systems_paths"] = engine["systems_paths"]
@@ -1148,7 +1168,7 @@ def _systems_paths_of_the_engine_name_a_folder_without_data(config, folder):
 
 def _estimator_config_of_the_engine_names_one_more_parquet_file(config, folder):
     """State the estimator config for the engine too, with a parquet file the worker's timing does not name."""
-    engine = config["engine"]
+    engine = _as_an_earlier_release_wrote_it(config, folder)["engine"]
     stated_for_the_engine = copy.deepcopy(engine["workers"]["aggregated"]["timing"]["estimator_config"])
     stated_for_the_engine["fpm_interpolation"]["fpm_parquet_path"] = str(_copied_forward_data(engine, folder))
     engine["estimator_config"] = stated_for_the_engine
@@ -1183,13 +1203,39 @@ def test_setting_stated_on_the_worker_timing_and_on_the_engine_is_read_from_the_
     assert _timing_artifacts(case.recipe, tmp_path) == COLLECTED_FORWARD_DATA
 
 
-def test_matched_config_for_old_fields_is_the_source_config_with_the_derived_trace(serving_case, tmp_path):
+def test_matched_config_is_the_config_onboarding_wrote_with_the_derived_trace(serving_case, tmp_path):
     matched = serving_case.recipe["matched_workload"]
     expected = yaml.safe_load(serving_case.prediction_config.read_text())
-    assert "ais_perf_model" not in expected["engine"]
+    assert written_old_keys(expected, "predict") == []
     expected["traffic"]["source"] = {"type": "trace", "paths": [matched["trace"]["path"]], "format": "agentic_mooncake"}
     assert Path(matched["prediction_config"]["path"]).read_text() == yaml.safe_dump(expected, sort_keys=False)
     assert _timing_artifacts(serving_case.recipe, tmp_path) == COLLECTED_FORWARD_DATA
+
+
+def test_matched_config_for_old_fields_states_them_under_ais_perf_model(request, tmp_path, materialized_workload):
+    written_by_onboarding = {}
+
+    def respell(config, folder):
+        written_by_onboarding.update(copy.deepcopy(config))
+        return _as_an_earlier_release_wrote_it(config, folder)
+
+    case = _prepared_case(request, tmp_path, respell)
+    source = yaml.safe_load(case.prediction_config.read_text())
+    assert written_old_keys(source, "predict") == [
+        "engine.systems_paths",
+        "engine.fpm_profile",
+        "engine.workers.aggregated.timing.estimation_mode",
+        "engine.workers.aggregated.timing.fallback_policy",
+        "engine.workers.aggregated.timing.estimator_config",
+    ]
+
+    # The matched config states that estimator the way onboarding writes it: one entry and no old place.
+    matched = case.recipe["matched_workload"]
+    expected = written_by_onboarding
+    assert written_old_keys(expected, "predict") == []
+    expected["traffic"]["source"] = {"type": "trace", "paths": [matched["trace"]["path"]], "format": "agentic_mooncake"}
+    assert yaml.safe_load(Path(matched["prediction_config"]["path"]).read_text()) == expected
+    assert _timing_artifacts(case.recipe, tmp_path) == COLLECTED_FORWARD_DATA
 
 
 def test_matched_config_keeps_ais_perf_model_with_paths_that_name_the_same_files(

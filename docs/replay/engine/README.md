@@ -560,7 +560,7 @@ rejected with an error listing the accepted versions. Set
 `engine.backend_version: current` or use a version in that list.
 See [the support-matrix version boundary](../../perf-model/support-matrix.md#versions-the-cli-accepts).
 
-With `engine.fpm_profile`, set `engine.backend_version` to the literal version
+With an `fpm_profile` in `engine.ais_perf_model`, set `engine.backend_version` to the literal version
 recorded by the selected deployment, such as `0.33.0`. This also applies when
 a catalog alias resolves to that version.
 
@@ -656,8 +656,9 @@ In this release the key is another spelling of the estimator fields. Entries
 that agree are the engine-level spelling, entries that differ the per-worker
 spelling. The example above is the same as the three prefill keys under
 `engine.workers.prefill.timing` and `estimation_mode: op_level` under
-`engine.workers.decode.timing`. Saved configurations and the candidate YAML
-of `recommend` show those fields, not `ais_perf_model`.
+`engine.workers.decode.timing`. A dump of a validated configuration shows
+those fields, not `ais_perf_model`. The candidate YAML of `recommend` and the
+other files AISim writes state the key.
 
 Limits in this release:
 

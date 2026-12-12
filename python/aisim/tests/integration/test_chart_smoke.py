@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from aisim.compiler import prediction_to_replay_spec
 from aisim.config.cli import CorePredictionConfig
 from aisim.sweeper import SweepResult
 
@@ -78,8 +79,12 @@ def test_chart_smoke_search_selects_and_writes_a_recommendation(charts, smoke_ar
     assert selected, "the real search must evaluate and select a feasible candidate"
     assert len(smoke_artifacts["configs"]) == len(selected)
     for candidate, raw in zip(selected, smoke_artifacts["configs"], strict=True):
-        assert raw == candidate.prediction_config
+        # The ledger keeps the dump of the candidate. Its file states the same estimator under engine.ais_perf_model,
+        # so the two are compared by the replay they compile to.
+        assert "ais_perf_model" in raw["engine"]
         config = CorePredictionConfig.model_validate(raw)
+        saved = CorePredictionConfig.model_validate(candidate.prediction_config)
+        assert prediction_to_replay_spec(config) == prediction_to_replay_spec(saved)
         assert config.engine.estimation_mode == "op_level"
         assert (config.engine.model, config.engine.hardware, config.engine.backend, config.engine.backend_version) == (
             "Qwen/Qwen3-32B",

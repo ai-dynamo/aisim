@@ -1236,8 +1236,9 @@ engine:
 
 In this release, `engine.ais_perf_model` and `search_space.ais_perf_model` are
 another spelling of the existing estimator fields. Validation rewrites the
-entries into those fields. Saved configurations, candidate YAML and
-`model_dump()` output show the existing fields and leave `ais_perf_model` out.
+entries into those fields. `model_dump()` output shows the existing fields and
+leaves `ais_perf_model` out. The files that AISim writes state the key; see
+"Generated files" under [Limits in this release](#limits-in-this-release).
 
 An entry has two kinds of keys here:
 
@@ -1417,18 +1418,34 @@ warning then says to remove the old field; see
   the snapshot.
 - **Identity keys in `recommend`.** Only the keys in the table above can be
   checked. Every other identity key is an error.
-- **Generated files.** Candidate files written by `recommend`
-  (`recommendations/NNNN.yaml`) and replay configurations written by
-  `aisim onboard` still use the old fields. Reading one back prints the
-  deprecation warning. Do not migrate a replay configuration written by
-  `aisim onboard`. For such a file the warning ends with
+- **Generated files.** AISim writes the estimator under
+  `engine.ais_perf_model` in the files it generates: the candidate files of
+  `recommend` (`recommendations/NNNN.yaml`), the plan files of
+  `aisim onboard plan` (`predict/pilot.yaml`, `recommend/pilot.yaml` and
+  `worker.yaml`), the `predict.yaml` of `aisim onboard validate-fpm` and the
+  `matched/predict.yaml` of serving validation. Reading one back prints no
+  warning. A candidate of a configuration that the key cannot describe (the
+  AFD, encoder and timing cases above) keeps the old fields, which are its
+  only spelling. A candidate file is not a copy of the `prediction_config`
+  that `recommendation.json` records for the candidate: the record lists the
+  estimator fields, as every dump of a validated configuration does. Both
+  state the same settings and give the same prediction.
+- **Files of AISim 0.15.0 and earlier.** The same files written by AISim
+  0.15.0 or an earlier release use the old fields. They load as before, and
+  reading one back prints the deprecation warning. The commands of
+  `aisim onboard` that verify a saved plan or saved replay evidence accept
+  these files as they were saved. `aisim onboard plan --overwrite` and
+  `aisim onboard validate-fpm --overwrite` write them again with the key. Do
+  not migrate a configuration that `aisim onboard` wrote. For such a
+  file the warning ends with
   `('aisim onboard' wrote this file and rejects it once it is changed, so leave it as it is)`
   in place of the `migrate` command. This holds for the `predict.yaml` that
-  `onboard` writes next to its `validation.json`, and for the
+  `onboard` writes next to its `validation.json`, for the
   `matched/predict.yaml` that serving validation writes in the folder of its
-  `recipe.json`, while the file is unchanged and that report is in place. A
-  copy in another folder, or a file that was changed, gets the `migrate`
-  command.
+  `recipe.json`, and for the configuration files of a saved plan, which its
+  `support-plan.json` records. It holds while the file is unchanged and that
+  record is in place. A copy in another folder, or a file that was changed,
+  gets the `migrate` command.
 - **Simulated router.** The key sets the simulated engines. A `router`
   section is read only by the router adapter of a serving-stack integration;
   the `engine` stack rejects a configuration that has one. The adapter defines
@@ -1519,8 +1536,8 @@ shows the old and the new spelling of one search side by side.
   null override. `--set engine.ais_perf_model.<key>` after the null override
   is an error, also when the warning of that run ends with the `--set` hint
   above.
-- For a replay configuration that `aisim onboard` wrote and that is
-  unchanged, the warning ends with
+- For a configuration that `aisim onboard` of AISim 0.15.0 or earlier
+  wrote and that is unchanged, the warning ends with
   `('aisim onboard' wrote this file and rejects it once it is changed, so leave it as it is)`;
   see [Limits in this release](#limits-in-this-release).
 - The warning category is `AisPerfModelDeprecationWarning`, a `FutureWarning`
@@ -1591,16 +1608,18 @@ engine:
   hardware: h200_sxm
   workers:
     prefill: {}
-    decode:
-      timing:
-        estimator_config:
-          state_snapshot:
-            path: /mnt/planner/decode-snapshot  # sha256 optional
+    decode: {}
+  ais_perf_model:
+    - worker_type: prefill
+    - worker_type: decode
+      from: {state_snapshot: {path: /mnt/planner/decode-snapshot}}  # sha256 optional
 ```
 
-This per-worker field is deprecated. The same role is written as a
-[snapshot entry](#state-snapshot-entries) of `engine.ais_perf_model`, and the
-rules below apply to it unchanged. They are about the `engine` section. A
+The decode role is a [snapshot entry](#state-snapshot-entries) of
+`engine.ais_perf_model`. The deprecated per-worker field
+`engine.workers.decode.timing.estimator_config.state_snapshot` names the same
+snapshot, and the rules below apply to both unchanged. They are about the
+`engine` section, and where they say `timing` they mean the entry as well. A
 snapshot entry may also restate `backend_version`, `nextn` or an engine-wide
 control as an [identity key](#identity-keys), but only when `engine` sets it.
 

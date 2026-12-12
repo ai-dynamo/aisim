@@ -25,11 +25,7 @@ from aisim.support.schema import SupportRequest
 from .collector.test_fpm_runtime_probe import shared_private_delivery_root  # noqa: F401
 from .collector.test_runtime_observations import _derive_observer_copies, _mutate, _shift_group, observation_fixture
 
-pytestmark = [
-    pytest.mark.unit,
-    # Onboarding still writes the old estimator fields into its replay configs, so reading one back warns.
-    pytest.mark.filterwarnings("ignore::aisim_core.ais_perf_model.AisPerfModelDeprecationWarning"),
-]
+pytestmark = pytest.mark.unit
 
 
 def _write(path, value):
@@ -2070,7 +2066,7 @@ def test_archived_warm_grouped_plan_and_pilot_integrity(tmp_path, monkeypatch):
 
 
 def test_glm_plan_saved_with_the_earlier_peak_bound_still_verifies(tmp_path, capsys):
-    from aisim.support.plan import check_plan
+    from aisim.support import plan
 
     # The planner before the bound counted vLLM's startup blocks stored, for a request at the 1,048,576-token context,
     # 482 attention blocks of 2,176 tokens and the blocks_per_request of each state group: 1 block of the 4-token tail
@@ -2078,11 +2074,16 @@ def test_glm_plan_saved_with_the_earlier_peak_bound_still_verifies(tmp_path, cap
     _, _, _, files = _imported(tmp_path, capsys, tp=4, layout="glm_tp4")
     root = tmp_path / "collection"
     assert cli.main(["onboard", "plan", "--config", files["request"], "--output-dir", str(root)]) == 0
+    request = SupportRequest.from_yaml(root / "request.yaml")
+    # That planner also stated the estimator under engine and timing, so the saved plan holds those files.
+    _, earlier = plan._plan_documents(request, root, planner=plan._PlannerVersion.BEFORE_AIS_PERF_MODEL)
+    for name, data in earlier.items():
+        (root / name).write_bytes(data)
     path = root / "support-plan.json"
     saved = json.loads(path.read_text())
     saved["resources"]["request_peak_cache_bytes"] = 487 * 13_516_800
     path.write_text(json.dumps(saved, indent=2, sort_keys=True) + "\n")
-    check_plan(SupportRequest.from_yaml(root / "request.yaml"), root)
+    plan.check_plan(request, root)
 
 
 def test_checkpoint_rejects_duplicate_probe_configuration_with_the_valid_value_last(tmp_path, capsys):
