@@ -70,6 +70,17 @@ native long-context route is an unmeasured gap, not zero collection cost.
 Follow the [benchmark guidelines](../../../docs/perf-model/collector/README.md#benchmark-guidelines)
 for settings, workload, warmup, boundaries, ranks, GPU time and provenance.
 
+Downloaded model metadata is recorded in `model_config_provenance/*.json`
+beside the output tables. Each content-addressed record identifies the upstream
+model repository, immutable commit and SHA-256 of `config.json` and any cached
+`hf_quant_config.json`; a null digest means confirmed absence at that commit.
+These records contain no model configuration content. Keep the directory with
+the collection: finalization includes its records in `collector_hash`, together
+with the checkout sources and restored configs. Records accumulate across ops,
+refreshes and resumed invocations in that output directory, so the hash covers
+all selected inputs retained there. An unselected cache refresh does not change
+it, and records for earlier selections remain available after a refresh.
+
 # Preparation
 
 SGLang 0.5.14 standalone MLA rows distinguish kernel compute from KV storage.

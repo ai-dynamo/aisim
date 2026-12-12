@@ -141,7 +141,13 @@ python-packages = [
 ]
 abi3 = true
 features = ["extension-module", "jemalloc"]
-exclude = ["**/__pycache__/**", "**/*.pyc"]
+exclude = [
+    "**/__pycache__/**",
+    "**/*.pyc",
+    # AISim distributes no model configuration. Full CI restores reviewed copies into this directory for the
+    # tests (scripts/ci/private_test_configs.py); a wheel built from such a tree must not pick them up.
+    "**/aisim_core/model_configs/**",
+]
 include = [
     "src/aisim/replay/dashboard*.html",
     "src/aisim/replay/dashboard.css",
@@ -190,7 +196,6 @@ include = [
     "src/aisim_core/systems/**/*.parquet",
     "src/aisim_core/systems/profiles/**/*.yaml",
     "src/aisim_core/systems/profiles/**/*.md",
-    "src/aisim_core/model_configs/*.json",
 ]
 
 [tool.ruff]
