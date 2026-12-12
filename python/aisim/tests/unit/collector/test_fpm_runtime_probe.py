@@ -3782,6 +3782,9 @@ def test_legacy_instrumented_plan_archives_observations_with_rendered_layout(tmp
         )
     )
     assert repeatability.load_repeatability_source(root).system_spec is None
+    retained = root / "cells" / plan.cells[0].cell_id
+    retained.mkdir(parents=True)
+    runner._render_cell(plan, plan.cells[0], retained, overrides)
     if context_change is not None:
         from dataclasses import replace
 
@@ -3814,7 +3817,7 @@ def test_legacy_instrumented_plan_archives_observations_with_rendered_layout(tmp
     runtime_probe.prepare_collection_observations(plan, root, parent)
     cell = plan.cells[0]
     directory = root / "cells" / cell.cell_id
-    directory.mkdir(parents=True)
+    directory.mkdir(parents=True, exist_ok=True)
     runner._render_cell(plan, cell, directory, overrides)
     context = runtime_probe.launch_context(
         plan,
@@ -3865,3 +3868,41 @@ def test_formal_context_accepts_verified_import_without_direct_resource_referenc
     context_path = tmp_path / "prefill/launch.json"
     context = json.loads(context_path.read_text())
     assert load_collection_probe_context(context_path, "tp2") == context
+
+
+@pytest.mark.parametrize("mutation", [None, "phase", "checksum", "layout"])
+def test_formal_context_validates_captured_cohort_and_placement(tmp_path, mutation):
+    from collector.fpm_forward.runtime_observations import validate_observations
+    from collector.fpm_forward.runtime_probe import load_collection_probe_context
+
+    from ..test_onboard_runtime import _formal_bindings
+    from .test_runtime_observations import observation_fixture
+
+    index, launches = observation_fixture(tmp_path)
+    _formal_bindings(index)
+    document = json.loads(index.read_text())
+    attempt = document["configurations"]["tp2"]["attempts"][0]
+    attempt["status"] = "captured"
+    index.write_text(json.dumps(document))
+    assert validate_observations(index, launches)["tp2"]["status"] == "complete"
+    context_path = tmp_path / "prefill/launch.json"
+    context = json.loads(context_path.read_text())
+    if mutation == "phase":
+        attempt["phases"]["decode"]["status"] = "failed"
+    elif mutation == "checksum":
+        reference = attempt["phases"]["decode"]["artifacts"][0]
+        artifact = tmp_path / reference["path"]
+        artifact.write_bytes(artifact.read_bytes() + b"\n")
+    elif mutation == "layout":
+        reference = attempt["phases"]["decode"]["launch_manifest"]
+        artifact = tmp_path / reference["path"]
+        changed = json.loads(artifact.read_text())
+        changed["node_layout"] = {"nodes": 2, "gpus_per_node": 2}
+        artifact.write_text(json.dumps(changed))
+        reference["sha256"] = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    index.write_text(json.dumps(document))
+    if mutation is None:
+        assert load_collection_probe_context(context_path, "tp2") == context
+    else:
+        with pytest.raises(ValueError, match="evidence|SHA-256"):
+            load_collection_probe_context(context_path, "tp2")

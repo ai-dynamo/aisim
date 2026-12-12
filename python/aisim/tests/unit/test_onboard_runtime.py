@@ -3743,13 +3743,15 @@ def test_finalization_compares_the_cache_geometry_of_every_formal_phase(tmp_path
     assert not target.exists()
 
 
-def _reviewed_capacity_revision(tmp_path, capsys, resource_overrides=None):
+def _reviewed_capacity_revision(tmp_path, capsys, resource_overrides=None, *, formal_status=None):
     checkpoint, original, files, root = _completed_runtime_collection(
         tmp_path, capsys, resource_overrides=resource_overrides
     )
     collection = json.loads((root / "fpm-checkpoint/fpm_forward.json").read_text())
     index = Path(collection["runtime_observations"])
     document = json.loads(index.read_text())
+    if formal_status is not None:
+        document["configurations"]["tp2"]["attempts"][0]["status"] = formal_status
     for phase in document["configurations"]["tp2"]["attempts"][0]["phases"].values():
         for ref in phase["artifacts"]:
             path = index.parent / ref["path"]
@@ -3766,6 +3768,21 @@ def _reviewed_capacity_revision(tmp_path, capsys, resource_overrides=None):
     state = _load(checkpoint)
     save_checkpoint(checkpoint, patch={}, expected_revision=state.revision, accept=["tp2"])
     return checkpoint, original, files, root, revised
+
+
+def test_guided_collection_accepts_reviewed_formal_observation_cohort(tmp_path, capsys):
+    from aisim.support.fpm import _resolve_execution
+
+    _, _, _, _, revised = _reviewed_capacity_revision(tmp_path, capsys, formal_status="captured")
+    root = tmp_path / "revised-collection"
+    assert cli.main(["onboard", "plan", "--config", str(revised), "--output-dir", str(root)]) == 0
+    capsys.readouterr()
+    commands = json.loads((root / "commands.json").read_text())
+    _, (low_level, _) = _resolve_execution(commands["fpm_plan_local"])
+    assert len(low_level.cells) == 2
+    guided_preview = [argument for argument in commands["fpm_run_local"][1:] if argument != "--execute"]
+    assert cli.main(guided_preview) == 0
+    assert "--plan-only" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("claim", [False, True])

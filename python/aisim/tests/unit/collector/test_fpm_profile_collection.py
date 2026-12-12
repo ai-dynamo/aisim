@@ -1482,6 +1482,10 @@ def test_pre_hardware_profile_checkpoint_keeps_completed_cells(
     checkpoint.write_text(
         json.dumps({"schema": runner.CHECKPOINT_SCHEMA, "plan_sha256": saved["sha256"], "cells": completed})
     )
+    for cell in current.cells:
+        directory = campaign / "cells" / cell.cell_id
+        directory.mkdir(parents=True)
+        runner._render_cell(current, cell, directory, {})
     monkeypatch.setattr(runner, "_cell_runner", lambda *a: pytest.fail("recollected completed cells"))
     if changed:
         profile["model_revision"] = "different-snapshot"
@@ -1517,10 +1521,21 @@ def test_pre_hardware_profile_checkpoint_keeps_completed_cells(
         assert json.loads((campaign / "collection-plan.json").read_text()) == saved
 
 
-def test_legacy_resume_renders_pending_cells_with_verified_hardware(tmp_path, monkeypatch, no_models_or_timing_data):
+@pytest.mark.parametrize("retained_nodes", [1, 2, None, "invalid"])
+def test_legacy_resume_renders_pending_cells_with_verified_hardware(
+    tmp_path, monkeypatch, no_models_or_timing_data, retained_nodes
+):
     from collector.fpm_forward.runtime_memory import saved_plan_sha256, validate_saved_plan
 
+    original = _plan(_profile())
+    spec = original.system_spec
+    spec["node"]["num_gpus_per_node"] = 4
+    override = tmp_path / "override"
+    override.mkdir()
+    (override / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
     current = _plan(_profile())
+    assert current.system_spec["node"]["num_gpus_per_node"] == 4
     saved = current.to_dict()
     saved.pop("system_spec")
     saved["sha256"] = saved_plan_sha256(saved)
@@ -1542,21 +1557,38 @@ def test_legacy_resume_renders_pending_cells_with_verified_hardware(tmp_path, mo
             }
         )
     )
-    # An equal-capacity ambient override must not change the explicit hardware
-    # already checked by the current planner. Eight GPUs still fit on one node.
-    override = tmp_path / "override"
-    override.mkdir()
-    spec = current.system_spec
-    spec["node"]["num_gpus_per_node"] = 4
-    (override / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+    retained = campaign / "cells" / current.cells[0].cell_id
+    retained.mkdir(parents=True)
+    if retained_nodes is not None:
+        if retained_nodes == "invalid":
+            (retained / runner.FPM_MANIFEST_FILENAME).write_text("not a workload\n")
+        else:
+            runner._render_cell(original if retained_nodes == 1 else current, current.cells[0], retained, {})
+            assert runner._expected_nodes(retained / runner.FPM_MANIFEST_FILENAME) == retained_nodes
+    if retained_nodes != 2:
+        before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+        monkeypatch.setattr(runner, "_cell_runner", lambda *a: pytest.fail("launched incompatible legacy plan"))
+        with pytest.raises(ValueError, match="retained.*node layout"):
+            runner.run_collection(
+                current,
+                generator_overrides={},
+                checkpoint_dir=str(checkpoint_dir),
+                artifact_root=str(artifacts),
+                resume=True,
+                retry_failed=False,
+                publish_database=False,
+            )
+        assert before == {path: path.read_bytes() for path in before}
+        return
+    # Later ambient changes must not alter the hardware already verified by
+    # the current plan or the matching two-node retained placement.
+    (override / "b200_sxm.yaml").write_text(yaml.safe_dump(original.system_spec))
     rendered = []
 
     def stop_after_render(plan, cell, manifest, directory):
         rendered.append(cell.cell_id)
         assert plan.system_spec == current.system_spec
-        assert "kind: Pod" in manifest.read_text()
-        assert "LeaderWorkerSet" not in manifest.read_text()
+        assert runner._expected_nodes(manifest) == 2
         assert plan.to_dict() == saved
         raise RuntimeError("synthetic stop before external execution")
 

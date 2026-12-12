@@ -2351,6 +2351,27 @@ def resume_legacy_profile_plan(
                         )
                     candidate["sha256"] = digest
                     if candidate == saved:
+                        from .runtime_probe import _node_layout, _rendered_node_layout
+
+                        # The legacy hash did not bind hardware. Retained cells
+                        # may have run with a different node count even when
+                        # memory admission and every other plan input match.
+                        for cell in historical.cells:
+                            if cell.cell_id not in previous.get("cells", {}):
+                                continue
+                            manifest = archived / "cells" / cell.cell_id / FPM_MANIFEST_FILENAME
+                            try:
+                                layout = _rendered_node_layout(cell.topology.total_gpus, manifest)
+                            except (OSError, TypeError, ValueError, yaml.YAMLError) as error:
+                                raise ValueError(
+                                    f"legacy retained cell {cell.cell_id!r} node layout cannot be verified; "
+                                    "use a fresh collection directory"
+                                ) from error
+                            if layout != _node_layout(cell.topology.total_gpus, plan.system_spec):
+                                raise ValueError(
+                                    f"legacy retained cell {cell.cell_id!r} node layout differs from selected hardware;"
+                                    " use a fresh collection directory"
+                                )
                         return replace(historical, _execution_system_spec_json=json.dumps(plan.system_spec))
     return plan
 

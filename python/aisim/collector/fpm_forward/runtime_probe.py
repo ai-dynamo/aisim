@@ -861,10 +861,11 @@ def load_collection_probe_context(path: Path, configuration: str) -> dict[str, A
         root = index_path.parent
         bundle = load_instrumentation(contained_file(root, attempt["bundle"]["manifest"]))
         launch = entry["launch"]
-        if "status" not in attempt:
+        if "status" not in attempt or attempt.get("status") == "captured":
             # Historical imported indexes predate the aggregate attempt status.
-            # Their complete lifecycle/cache evidence must still pass the import
-            # validator; missing state alone cannot authorize a context.
+            # Formal cohorts use captured/passed rather than completed phases.
+            # Both must pass the import validator's lifecycle, cache and native
+            # attempt bindings before their retained placement can be trusted.
             from .runtime_observations import validate_observations
 
             result = validate_observations(index_path, {configuration: launch})[configuration]
