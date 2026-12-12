@@ -1872,6 +1872,137 @@ def _synthetic_alias_snapshot(tmp_path, model, role, version, *, backend="sglang
     return snapshot
 
 
+@pytest.fixture
+def learned_default_policy(tmp_path, monkeypatch):
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    policy = tmp_path / "default-policy"
+    policy.mkdir()
+    shutil.copy(PACKAGED_SYSTEMS_DIR / f"{_SYSTEM}.yaml", policy)
+    (policy / "query_versions.yaml").write_text(
+        yaml.safe_dump({"defaults": {"vllm": {"current": "1.0", "previous": "0.9"}}})
+    )
+    # Only version-presence evidence for `next`; learned timings need no op tables.
+    newer = policy / "data" / "other" / "gemm" / "vllm" / "2.0"
+    newer.mkdir(parents=True)
+    (newer / "gemm.parquet").touch()
+    (policy / "other.yaml").write_text("data_dir: data/other\n")
+    monkeypatch.setattr("aisim_core.data.default_systems.default_systems_path", lambda: str(policy))
+
+    other = tmp_path / "other-policy"
+    shutil.copytree(policy, other)
+    (other / "query_versions.yaml").write_text(yaml.safe_dump({"defaults": {"vllm": {"current": "9.0"}}}))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(other)])
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(other))
+    return policy
+
+
+@pytest.mark.parametrize("alias,version", [("current", "1.0"), ("previous", "0.9"), ("next", "2.0")])
+def test_learned_companion_default_policy_alias(tmp_path, learned_default_policy, alias, version):
+    from aisim.sweeper.forward_pass_estimator import prepare_snapshot_companion
+
+    config = {
+        "model": _synthetic_alias_model(tmp_path),
+        "system": _SYSTEM,
+        "backend": "vllm",
+        "backend_version": alias,
+        "worker_type": "decode",
+        "systems_paths": ["default"],
+        "estimation_mode": "fpm_learned",
+        "estimator_config": {
+            "fpm_learned": {
+                "artifact_path": str(_frozen_forest(tmp_path / "decode.json", "decode")),
+                "adaptation": "frozen",
+            }
+        },
+    }
+    resolved = prepare_snapshot_companion(config, "decode")
+    assert resolved["backend_version"] == version
+    assert resolved["systems_paths"] == ["default"]
+    assert config["backend_version"] == alias
+    perf = RustForwardPassPerfModel.best_available(resolved)
+    try:
+        assert perf.diagnostics()["provenance"]["config"]["backend_version"] == version
+    finally:
+        perf.close()
+
+
+def test_learned_companion_default_policy_rejects_missing_alias(tmp_path, learned_default_policy):
+    from aisim.sweeper.forward_pass_estimator import prepare_snapshot_companion
+
+    (learned_default_policy / "query_versions.yaml").write_text(
+        yaml.safe_dump({"defaults": {"vllm": {"current": "1.0"}}})
+    )
+    with pytest.raises(ValueError, match="cannot resolve.*previous.*decode role on h200_sxm"):
+        prepare_snapshot_companion(
+            {
+                "model": _synthetic_alias_model(tmp_path),
+                "system": _SYSTEM,
+                "backend": "vllm",
+                "backend_version": "previous",
+                "worker_type": "decode",
+                "systems_paths": ["default"],
+                "estimation_mode": "fpm_learned",
+                "estimator_config": {
+                    "fpm_learned": {
+                        "artifact_path": str(_frozen_forest(tmp_path / "decode.json", "decode")),
+                        "adaptation": "frozen",
+                    }
+                },
+            },
+            "decode",
+        )
+
+
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+def test_learned_companion_explicit_default_matches_literal(tmp_path, learned_default_policy, command):
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "prefill", "1.0", backend="vllm")
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend_version="current")
+    for worker in raw["engine"]["workers"].values():
+        worker.update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+        )
+    raw["engine"]["workers"]["prefill"]["timing"] = {
+        "systems_paths": [str(learned_default_policy)],
+        "estimator_config": {"state_snapshot": {"path": str(snapshot)}},
+    }
+    raw["engine"]["workers"]["decode"]["timing"] = {
+        "systems_paths": ["default"],
+        "estimation_mode": "fpm_learned",
+        "estimator_config": {
+            "fpm_learned": {
+                "artifact_path": str(_frozen_forest(tmp_path / "decode.json", "decode")),
+                "adaptation": "frozen",
+            }
+        },
+    }
+
+    def run(request):
+        if command == "predict":
+            return _replay(_alias_prediction(request).model_dump(mode="json")).metrics
+        from aisim.sweeper.search import Sweeper
+
+        # Materialize in this process so the synthetic default-root override
+        # applies; the native replay workers consume the resolved config.
+        smart = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(request))
+        result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(smart)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+        [candidate] = result.selected_candidates
+        assert candidate.config["forward_pass_estimators"]["decode"]["config"]["backend_version"] == "1.0"
+        return candidate.metrics
+
+    aliased = run(raw)
+    raw["engine"]["backend_version"] = "1.0"
+    literal = run(raw)
+    assert aliased["completed_requests"] == literal["completed_requests"] == 8
+    for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+        assert aliased[metric] == literal[metric]
+
+
 @pytest.mark.parametrize("timing_type", ["fixed", "polynomial"])
 @pytest.mark.parametrize("saved_as_alias", [False, True])
 def test_snapshot_alias_sizes_default_custom_timing_capacity(tmp_path, timing_type, saved_as_alias):

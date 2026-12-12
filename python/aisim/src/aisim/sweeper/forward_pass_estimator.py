@@ -223,11 +223,16 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str) -> None:
         if pinned is not None:
             config["backend_version"] = pinned
             return
+    from aisim_core.data.default_systems import default_systems_path
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
     # An unset root has a packaged policy even on hosts with no operation
-    # dataset. Honor explicit SDK/environment roots without composing that dataset.
-    roots = list(request_systems_paths(config.get("systems_paths"))) or [str(PACKAGED_SYSTEMS_DIR)]
+    # dataset. Expand an explicit default only for this lookup, preserving
+    # the request token's precedence during dataset selection.
+    roots = [
+        default_systems_path() if root == "default" else root
+        for root in request_systems_paths(config.get("systems_paths"))
+    ] or [str(PACKAGED_SYSTEMS_DIR)]
     slots = get_version_slots(system, backend, roots, snapshot_backed=True) or {}
     if alias not in slots:
         raise ValueError(f"cannot resolve engine.backend_version={alias!r} for the {role} role on {system}")
