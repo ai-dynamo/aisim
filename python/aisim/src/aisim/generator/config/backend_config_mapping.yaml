@@ -247,6 +247,33 @@ parameters:
   sglang: attention-backend
   trtllm: null
 
+# SGLang Gated DeltaNet kernel lanes (Task linear_attention_{prefill,decode}_backend).
+# vLLM and TRT-LLM have no such selector; rendering rejects a set lane there and
+# on an SGLang launch template without the flags (generator/linear_attention.py).
+- param_key: linear_attention_prefill_backend
+  vllm: null
+  sglang: linear-attn-prefill-backend
+  trtllm: null
+
+- param_key: linear_attention_decode_backend
+  vllm: null
+  sglang: linear-attn-decode-backend
+  trtllm: null
+
+# SGLang MTP verify selectors (Task linear_attention_verify_backend and
+# linear_attention_replayssm_spec). SGLang has both flags from 0.5.17; the
+# templates render them from cli_args.0.5.17.j2 on, and rendering rejects a set
+# value on an older template or another backend (generator/linear_attention.py).
+- param_key: linear_attention_verify_backend
+  vllm: null
+  sglang: linear-attn-verify-backend
+  trtllm: null
+
+- param_key: linear_attention_replayssm_spec
+  vllm: null
+  sglang: enable-linear-replayssm-spec
+  trtllm: null
+
 - param_key: elastic_ep_backend
   vllm: null
   sglang: elastic-ep-backend
@@ -291,10 +318,12 @@ parameters:
   sglang: null
   trtllm: sparse_attention_config.algorithm
 
-# sglang >= 0.5.20 prefill CUDA-graph backend ({full,breakable,tc_piecewise,disabled}).
-# Rendered only when a deployment sets it: `breakable` is already the CUDA default
-# (runner/prefill_cuda_graph_runner.py:17 @0.5.21), which mixed-chunk prefill requires
-# (:291-296). CLI only on sglang.
+# SGLang prefill CUDA-graph backend (Task / Sweeper cuda_graph_backend_prefill:
+# full, breakable or disabled). Rendered only when a deployment sets it: `breakable`
+# is already the CUDA default (runner/prefill_cuda_graph_runner.py:17 @0.5.21), which
+# mixed-chunk prefill requires (:291-296). The templates render it from
+# cli_args.0.5.15.j2 on, and rendering rejects a set value on an older template or
+# another backend (generator/prefill_cuda_graph.py). CLI only on sglang.
 - param_key: cuda_graph_backend_prefill
   vllm: null
   sglang: cuda-graph-backend-prefill

@@ -64,9 +64,10 @@ pub use moe_dispatch::{DispatchFlavor, MoEDispatchOp};
 pub use moe_expert_compute::MoeExpertComputeOp;
 pub use msa::MsaModuleOp;
 #[allow(unused_imports)]
-pub use op::{FallbackOp, Op, OverlapOp, RuntimeContext};
+pub use op::{FallbackOp, Op, OverlapOp, RuntimeContext, TokenSwitchOp};
 pub use vision::VisionEncoderOp;
 pub use wideep_mla::{WideEpContextMlaOp, WideEpGenerationMlaOp};
 
 pub mod glm53flash;
 pub use glm53flash::{Glm53AttentionOp, Glm53FfnOp, Glm53MhcOp, Glm53PrimitiveOp, Glm53RouterOp};
+pub mod qwen38;

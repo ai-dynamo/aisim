@@ -292,6 +292,11 @@ ENGINE_MODEL_CONTROL_FIELDS = (
     "wideep_num_slots",
     "moe_backend",
     "moe_kernel_source",
+    "linear_attention_prefill_backend",
+    "linear_attention_decode_backend",
+    "linear_attention_verify_backend",
+    "linear_attention_replayssm_spec",
+    "cuda_graph_backend_prefill",
     "attention_backend",
     "gemm_quant_mode",
     "moe_quant_mode",
@@ -303,15 +308,26 @@ ENGINE_MODEL_CONTROL_FIELDS = (
 # Kernel selectors consumed by the native AFD per-pool models.
 AFD_KERNEL_CONTROL_FIELDS = ("attention_backend", "moe_kernel_source")
 
-# Pool-shaping controls not consumed by native AFD models.
-AFD_UNSUPPORTED_MODEL_CONTROLS = frozenset({"enable_eplb", "wideep_num_slots", "moe_backend"})
+# Pool-shaping and kernel-lane controls not consumed by native AFD models.
+AFD_UNSUPPORTED_MODEL_CONTROLS = frozenset(
+    {
+        "enable_eplb",
+        "wideep_num_slots",
+        "moe_backend",
+        "linear_attention_prefill_backend",
+        "linear_attention_decode_backend",
+        "linear_attention_verify_backend",
+        "linear_attention_replayssm_spec",
+        "cuda_graph_backend_prefill",
+    }
+)
 
 
 def is_active_engine_model_control(name: str, value: Any) -> bool:
     """Distinguish inactive defaults without treating invalid numeric zero as False."""
     if value is None:
         return False
-    if name == "enable_eplb":
+    if name in {"enable_eplb", "linear_attention_replayssm_spec"}:
         return value is not False
     if name == "moe_backend":
         return value != "default"
@@ -328,7 +344,18 @@ def omit_inactive_moe_controls(config: dict[str, Any]) -> dict[str, Any]:
     estimator_config = result.get("estimator_config")
     if isinstance(estimator_config, dict) and estimator_config.get("state_snapshot") is not None:
         return result
-    for name in ("moe_backend", "moe_kernel_source", "wideep_num_slots", "enable_eplb", "encoder_parallel"):
+    for name in (
+        "moe_backend",
+        "moe_kernel_source",
+        "linear_attention_prefill_backend",
+        "linear_attention_decode_backend",
+        "linear_attention_verify_backend",
+        "linear_attention_replayssm_spec",
+        "cuda_graph_backend_prefill",
+        "wideep_num_slots",
+        "enable_eplb",
+        "encoder_parallel",
+    ):
         if not is_active_engine_model_control(name, result.get(name)):
             result.pop(name, None)
     return result

@@ -775,6 +775,12 @@ def _normalize_mixed_precision_layer_algo(value: object) -> str | None:
         "nvfp4": "nvfp4",
         "fp4": "nvfp4",
         "w4a16_nvfp4": "w4a16_nvfp4",
+        # ModelOpt's canonical 2D block-FP8 name; SGLang treats it and the
+        # older FP8_BLOCK_SCALES label as one layout (sglang v0.5.23
+        # srt/layers/quantization/modelopt_quant.py:800-803, _BLOCK_FP8_ALGOS),
+        # and nvidia/Qwen3.8-Flash-Next-NVFP4 lists the MTP experts under
+        # both names (config.json and hf_quant_config.json).
+        "fp8_pb_wo": "fp8_block_scales",
     }
     return aliases.get(algo, algo)
 
@@ -1029,20 +1035,22 @@ def _infer_quant_modes_from_raw_config(raw_config: dict, architecture: str | Non
         if kv_cache_algo is None:
             overrides["kvcache_quant_mode"] = common.KVCacheQuantMode.fp8
 
-    # Qwen3.8-Flash-Next quantizes routed experts only: the config carries no
-    # kv_cache_scheme and lists every attention projection (``self_attn.q/k/v/o``,
-    # the indexer and its QSA merge) in modules_to_not_convert, so both
-    # runtimes run the QSA module at the checkpoint dtype over a BF16 KV pool.
-    # The weight-precision rule above would otherwise infer an FP8 pool, which
-    # describes a serving state this checkpoint never enters and demands an MSA
-    # row keyed on a quantization the kernel cannot produce. This guard fires
-    # when the checkpoint names no pool or names an unquantized one, so an
-    # explicit ``bf16``/``none`` declaration is preserved and an explicit ``fp8``
-    # still resolves to an FP8 pool.
-    if (
-        architecture == "Qwen4ExpForConditionalGeneration"
-        and kv_cache_algo in (None, "bfloat16", "none")
-        and any("self_attn" in str(pattern).lower() for pattern in quant_exclude_patterns(raw_config))
+    # Qwen3.8-Flash-Next quantizes routed experts only and declares no KV
+    # quantization: the FP8 config lists every attention projection
+    # (``self_attn.q/k/v/o``, the indexer and its QSA merge) in
+    # modules_to_not_convert, and the ModelOpt NVFP4 checkpoints carry no
+    # kv_cache scheme. Both runtimes' default ``--kv-cache-dtype auto`` keep the
+    # model dtype (BF16) for the QSA cache whatever the expert precision. The
+    # weight-precision rule above would otherwise infer an FP8 pool, a serving
+    # state this checkpoint never enters. An explicit ``bf16``/``none``
+    # declaration is preserved, and FP8 KV stays an explicit deployment choice
+    # (kvcache_quant_mode=fp8).
+    if architecture == "Qwen4ExpForConditionalGeneration" and (
+        kv_cache_algo is None
+        or (
+            kv_cache_algo in ("bfloat16", "none")
+            and any("self_attn" in str(pattern).lower() for pattern in quant_exclude_patterns(raw_config))
+        )
     ):
         overrides["kvcache_quant_mode"] = common.KVCacheQuantMode.bfloat16
         overrides["fmha_quant_mode"] = common.FMHAQuantMode.bfloat16

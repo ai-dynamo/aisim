@@ -34,7 +34,7 @@ use std::sync::Arc;
 use pyo3::exceptions::{PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::PyType;
+use pyo3::types::{PyTuple, PyType};
 
 use crate::common::error::AicError;
 use crate::perfmodel::EngineConfig;
@@ -1239,6 +1239,11 @@ struct EngineBuildRequest {
     enable_eplb: bool,
     wideep_num_slots: Option<u32>,
     moe_kernel_source: Option<String>,
+    linear_attention_prefill_backend: Option<String>,
+    linear_attention_decode_backend: Option<String>,
+    linear_attention_verify_backend: Option<String>,
+    linear_attention_replayssm_spec: bool,
+    cuda_graph_backend_prefill: Option<crate::PrefillCudaGraphBackend>,
     nextn: u32,
     speculation: Option<crate::ForwardPassSpeculationConfig>,
     kv_block_size: Option<u32>,
@@ -1300,6 +1305,11 @@ impl AicEngineBuilder {
                 enable_eplb: false,
                 wideep_num_slots: None,
                 moe_kernel_source: None,
+                linear_attention_prefill_backend: None,
+                linear_attention_decode_backend: None,
+                linear_attention_verify_backend: None,
+                linear_attention_replayssm_spec: false,
+                cuda_graph_backend_prefill: None,
                 nextn: 0,
                 speculation: None,
                 kv_block_size: None,
@@ -1450,6 +1460,36 @@ impl AicEngineBuilder {
         self
     }
 
+    /// Select the SGLang GDN prefill kernel lane (`"triton"` or `"flashinfer"`).
+    pub fn linear_attention_prefill_backend(mut self, value: impl Into<String>) -> Self {
+        self.request.linear_attention_prefill_backend = Some(value.into());
+        self
+    }
+
+    /// Select the SGLang GDN decode kernel lane (`"triton"` or `"flashinfer"`).
+    pub fn linear_attention_decode_backend(mut self, value: impl Into<String>) -> Self {
+        self.request.linear_attention_decode_backend = Some(value.into());
+        self
+    }
+
+    /// Select the SGLang GDN MTP verify kernel lane (`"triton"` or `"flashinfer"`).
+    pub fn linear_attention_verify_backend(mut self, value: impl Into<String>) -> Self {
+        self.request.linear_attention_verify_backend = Some(value.into());
+        self
+    }
+
+    /// Enable SGLang's ReplaySSM spec-verify (`--enable-linear-replayssm-spec`).
+    pub fn linear_attention_replayssm_spec(mut self, enabled: bool) -> Self {
+        self.request.linear_attention_replayssm_spec = enabled;
+        self
+    }
+
+    /// Record the deployment's SGLang `--cuda-graph-backend-prefill`.
+    pub fn cuda_graph_backend_prefill(mut self, value: crate::PrefillCudaGraphBackend) -> Self {
+        self.request.cuda_graph_backend_prefill = Some(value);
+        self
+    }
+
     /// Configure speculative decoding.
     pub fn speculative_decoding(mut self, nextn: u32) -> Self {
         self.request.nextn = nextn;
@@ -1490,6 +1530,11 @@ mod builder_tests {
         assert!(builder.request.moe_ep_size.is_none());
         assert!(builder.request.attention_backend.is_none());
         assert!(builder.request.moe_kernel_source.is_none());
+        assert!(builder.request.linear_attention_prefill_backend.is_none());
+        assert!(builder.request.linear_attention_decode_backend.is_none());
+        assert!(builder.request.linear_attention_verify_backend.is_none());
+        assert!(!builder.request.linear_attention_replayssm_spec);
+        assert!(builder.request.cuda_graph_backend_prefill.is_none());
         assert!(builder.request.kv_block_size.is_none());
         assert!(builder.request.fpm_parquet_path.is_none());
         assert!(builder.request.database_mode.is_none());
@@ -1508,6 +1553,11 @@ mod builder_tests {
             .moe_parallelism(Some(1), Some(8))
             .attention_backend("fa3")
             .moe_kernel_source("sglang_flashinfer_trtllm_moe")
+            .linear_attention_prefill_backend("flashinfer")
+            .linear_attention_decode_backend("triton")
+            .linear_attention_verify_backend("flashinfer")
+            .linear_attention_replayssm_spec(true)
+            .cuda_graph_backend_prefill(crate::PrefillCudaGraphBackend::Disabled)
             .database_mode(DatabaseMode::Empirical)
             .shared_layer(true)
             .transfer_policy(vec!["xshape".to_owned(), "xquant".to_owned()])
@@ -1528,6 +1578,19 @@ mod builder_tests {
         assert_eq!(
             builder.request.moe_kernel_source.as_deref(),
             Some("sglang_flashinfer_trtllm_moe")
+        );
+        assert_eq!(
+            (
+                builder.request.linear_attention_prefill_backend.as_deref(),
+                builder.request.linear_attention_decode_backend.as_deref(),
+                builder.request.linear_attention_verify_backend.as_deref(),
+                builder.request.linear_attention_replayssm_spec,
+            ),
+            (Some("flashinfer"), Some("triton"), Some("flashinfer"), true)
+        );
+        assert_eq!(
+            builder.request.cuda_graph_backend_prefill,
+            Some(crate::PrefillCudaGraphBackend::Disabled)
         );
         assert_eq!(builder.request.database_mode.as_deref(), Some("EMPIRICAL"));
         assert_eq!(builder.request.shared_layer, Some(true));
@@ -1720,6 +1783,22 @@ fn compile_engine_from_request(
         kwargs.set_item("enable_eplb", request.enable_eplb)?;
         kwargs.set_item("wideep_num_slots", request.wideep_num_slots)?;
         kwargs.set_item("moe_kernel_source", request.moe_kernel_source.as_deref())?;
+        // Additive kwargs: only an explicit lane reaches compile_engine.
+        if let Some(value) = request.linear_attention_prefill_backend.as_deref() {
+            kwargs.set_item("linear_attention_prefill_backend", value)?;
+        }
+        if let Some(value) = request.linear_attention_decode_backend.as_deref() {
+            kwargs.set_item("linear_attention_decode_backend", value)?;
+        }
+        if let Some(value) = request.linear_attention_verify_backend.as_deref() {
+            kwargs.set_item("linear_attention_verify_backend", value)?;
+        }
+        if request.linear_attention_replayssm_spec {
+            kwargs.set_item("linear_attention_replayssm_spec", true)?;
+        }
+        if let Some(value) = request.cuda_graph_backend_prefill {
+            kwargs.set_item("cuda_graph_backend_prefill", value.as_str())?;
+        }
         kwargs.set_item("forward_model", request.forward_model.as_deref())?;
         kwargs.set_item("fpm_profile", request.fpm_profile.as_deref())?;
         if let Some(worker_type) = request.worker_type.as_deref() {
@@ -1958,6 +2037,11 @@ pub(crate) fn compile_forward_pass_model_to_engine(
         enable_eplb: config.enable_eplb,
         wideep_num_slots: config.wideep_num_slots,
         moe_kernel_source: config.moe_kernel_source.clone(),
+        linear_attention_prefill_backend: config.linear_attention_prefill_backend.clone(),
+        linear_attention_decode_backend: config.linear_attention_decode_backend.clone(),
+        linear_attention_verify_backend: config.linear_attention_verify_backend.clone(),
+        linear_attention_replayssm_spec: config.linear_attention_replayssm_spec,
+        cuda_graph_backend_prefill: config.cuda_graph_backend_prefill,
         nextn: config.nextn,
         speculation: config.speculation.clone(),
         kv_block_size: config.kv_block_size,
@@ -2124,6 +2208,11 @@ fn engine_build_request(
         enable_eplb: false,
         wideep_num_slots: None,
         moe_kernel_source: config.moe_kernel_source.clone(),
+        linear_attention_prefill_backend: config.linear_attention_prefill_backend.clone(),
+        linear_attention_decode_backend: config.linear_attention_decode_backend.clone(),
+        linear_attention_verify_backend: config.linear_attention_verify_backend.clone(),
+        linear_attention_replayssm_spec: config.linear_attention_replayssm_spec,
+        cuda_graph_backend_prefill: config.cuda_graph_backend_prefill,
         nextn,
         speculation: None,
         kv_block_size: config.kv_block_size,
@@ -2479,6 +2568,11 @@ impl PyForwardPassPerfModel {
             enable_eplb: request.enable_eplb,
             wideep_num_slots: request.wideep_num_slots,
             moe_kernel_source: request.moe_kernel_source,
+            linear_attention_prefill_backend: request.linear_attention_prefill_backend,
+            linear_attention_decode_backend: request.linear_attention_decode_backend,
+            linear_attention_verify_backend: request.linear_attention_verify_backend,
+            linear_attention_replayssm_spec: request.linear_attention_replayssm_spec,
+            cuda_graph_backend_prefill: request.cuda_graph_backend_prefill,
             enable_shared_layer: request.shared_layer,
             strict_provenance: legacy.strict_provenance,
             encoder_parallel: None,
@@ -2901,6 +2995,22 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "AFD_DEFAULT_ROUTING_LOCATION",
         crate::AfdRoutingLocation::default().as_str(),
     )?;
+    // The SGLang linear-attention lane names; Python validates against these.
+    m.add(
+        "LINEAR_ATTENTION_BACKENDS",
+        PyTuple::new(
+            m.py(),
+            crate::perf_database::state_space::LINEAR_ATTENTION_BACKENDS,
+        )?,
+    )?;
+    // The SGLang `--cuda-graph-backend-prefill` values; Python validates against these.
+    m.add(
+        "CUDA_GRAPH_BACKENDS_PREFILL",
+        PyTuple::new(
+            m.py(),
+            crate::PrefillCudaGraphBackend::ALL.map(crate::PrefillCudaGraphBackend::as_str),
+        )?,
+    )?;
     m.add_function(wrap_pyfunction!(validate_afd_routing_location, m)?)?;
     m.add_function(wrap_pyfunction!(validate_afd_attention_tp, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_afd_parallelism, m)?)?;
@@ -3054,6 +3164,11 @@ mod tests {
             fpm_parquet_path: None,
             decoder_replay: false,
             moe_kernel_source: None,
+            linear_attention_prefill_backend: None,
+            linear_attention_decode_backend: None,
+            linear_attention_verify_backend: None,
+            linear_attention_replayssm_spec: false,
+            cuda_graph_backend_prefill: None,
             kv_block_size: None,
             parallel: ParallelMapping {
                 dcp_size: None,

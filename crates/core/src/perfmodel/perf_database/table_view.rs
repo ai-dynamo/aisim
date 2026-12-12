@@ -819,6 +819,14 @@ fn view_gdn_like(
     let mut root = ViewNode::branch();
     let found = fold_sources(sources, |ctx| {
         let r = ctx.reader;
+        // The raw GDN view keeps its historical untyped key, which is FP32
+        // state: rows typed with another `mamba_ssm_dtype` never enter it.
+        if alias && r.col_optional("mamba_ssm_dtype").is_some() {
+            let dtype = str_cell_or_empty(ctx, "mamba_ssm_dtype")?;
+            if dtype != "float32" {
+                return Ok(());
+            }
+        }
         let raw_ks = str_cell_or_empty(ctx, "kernel_source")?;
         // The alias map is the query loader's (state_space.rs) — one home
         // for the sglang decode-kernel rename drift.
@@ -851,7 +859,8 @@ fn view_gdn_like(
 
 /// `operations/mamba.py::load_gdn_data` — model key
 /// `(d_model, num_k_heads, head_k_dim, num_v_heads, head_v_dim, d_conv)`;
-/// only "context" is 2-D; decode kernel names alias-normalized.
+/// "context" and the SGLang target-verify rows (`seq_len` carries the
+/// draft-token count) are 2-D; decode kernel names alias-normalized.
 pub fn view_gdn(sources: &[PerfSource]) -> Result<Option<ViewNode>, AicError> {
     view_gdn_like(
         sources,
@@ -863,7 +872,7 @@ pub fn view_gdn(sources: &[PerfSource]) -> Result<Option<ViewNode>, AicError> {
             "head_v_dim",
             "d_conv",
         ],
-        &["context"],
+        &["context", "verify"],
         true,
     )
 }

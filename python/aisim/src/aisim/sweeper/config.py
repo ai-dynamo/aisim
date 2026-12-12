@@ -651,6 +651,17 @@ class SearchSpace(BaseModel):
     wideep_num_slots: int | None = Field(default=None, strict=True, gt=0)
     moe_backend: str | None = None
     moe_kernel_source: str | None = None
+    # SGLang Gated DeltaNet kernel lanes, fixed for every candidate; None keeps
+    # SGLang's default lane. They require an SGLang-only search.
+    linear_attention_prefill_backend: str | None = None
+    linear_attention_decode_backend: str | None = None
+    # SGLang --linear-attn-verify-backend (None follows the decode lane) and
+    # --enable-linear-replayssm-spec, fixed for every candidate; SGLang only.
+    linear_attention_verify_backend: str | None = None
+    linear_attention_replayssm_spec: bool = Field(default=False, strict=True)
+    # SGLang --cuda-graph-backend-prefill, fixed for every candidate; None is
+    # unknown. SGLang only.
+    cuda_graph_backend_prefill: str | None = None
     attention_backend: str | None = None
     gemm_quant_mode: str | None = None
     moe_quant_mode: str | None = None
@@ -970,6 +981,28 @@ class SearchSpace(BaseModel):
 
         return normalize_kernel_source(value, "moe_kernel_source")
 
+    @field_validator(
+        "linear_attention_prefill_backend", "linear_attention_decode_backend", "linear_attention_verify_backend"
+    )
+    @classmethod
+    def _validate_linear_attention_backend(cls, value, info):
+        if value is None:
+            # An unset lane keeps SGLang's default; checking it needs no native runtime.
+            return None
+        from aisim_core.sdk.config import normalize_linear_attention_backend
+
+        return normalize_linear_attention_backend(value, info.field_name)
+
+    @field_validator("cuda_graph_backend_prefill")
+    @classmethod
+    def _validate_cuda_graph_backend_prefill(cls, value):
+        if value is None:
+            # Unset is unknown; checking it needs no native runtime.
+            return None
+        from aisim_core.sdk.config import normalize_cuda_graph_backend_prefill
+
+        return normalize_cuda_graph_backend_prefill(value)
+
     @model_validator(mode="after")
     def _validate_estimator_controls(self):
         from aisim_core.sdk.common import resolve_transfer_policy
@@ -1097,6 +1130,21 @@ class SearchSpace(BaseModel):
     def _validate_engine_controls(self):
         if self.decode_radix_cache and "sglang" not in self.backend:
             raise ValueError("decode_radix_cache requires a search with backend=sglang")
+        # Every candidate builds its estimator with the lanes, and only SGLang
+        # accepts them: another searched backend would fail every candidate.
+        lanes = [
+            name
+            for name in (
+                "linear_attention_prefill_backend",
+                "linear_attention_decode_backend",
+                "linear_attention_verify_backend",
+                "linear_attention_replayssm_spec",
+                "cuda_graph_backend_prefill",
+            )
+            if is_active_engine_model_control(name, getattr(self, name))
+        ]
+        if lanes and set(self.backend) != {"sglang"}:
+            raise ValueError(f"{', '.join(lanes)} require a search with backend=sglang only, got {self.backend}")
         if self.decode_radix_cache and "disagg" in self.deployment_mode:
             if not self.decode_enable_prefix_caching:
                 raise ValueError("decode_radix_cache requires decode_enable_prefix_caching=true for SGLang decode")

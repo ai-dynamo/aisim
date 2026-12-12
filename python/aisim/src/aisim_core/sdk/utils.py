@@ -2073,7 +2073,11 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
         # described separately under ``mtp.layer_types``. Trim defensively if a
         # future revision concatenates them, matching the Step3p7 branch.
         layer_types_raw = config.get("layer_types", [])
-        mtp_layers = int(config.get("mtp_num_hidden_layers", 0) or 0)
+        mtp_cfg = config.get("mtp") if isinstance(config.get("mtp"), dict) else {}
+        mtp_layers = int(config.get("mtp_num_hidden_layers") or mtp_cfg.get("num_hidden_layers") or 0)
+        mtp_layer_types = tuple(mtp_cfg.get("layer_types") or ())
+        if mtp_layer_types and set(mtp_layer_types) != {"full_attention"}:
+            raise ValueError(f"Qwen3.8-Flash-Next MTP layers must be full_attention, got {mtp_layer_types}")
         if mtp_layers and len(layer_types_raw) == layers + mtp_layers:
             layer_types_raw = layer_types_raw[:layers]
         if len(layer_types_raw) != layers:
@@ -2154,6 +2158,25 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
                     f"missing or non-positive: {non_positive}"
                 )
 
+        # PLE table placement (SGLang writes ``ple_offload_embedding`` /
+        # ``ple_offload_backend`` onto the text config,
+        # model_runner_components/load_model_utils.py). None leaves the
+        # backend's default in place; a backend alone implies offload.
+        ple_offload = config.get("ple_offload_embedding")
+        ple_backend = config.get("ple_offload_backend")
+        if ple_offload is not None and type(ple_offload) is not bool:
+            raise ValueError(f"Qwen3.8-Flash-Next ple_offload_embedding must be a boolean; got {ple_offload!r}")
+        if ple_offload is False:
+            ple_placement = "resident"
+        elif ple_offload or ple_backend is not None:
+            ple_placement = ple_backend or "pinned"
+            if ple_placement not in ("pinned", "file"):
+                raise ValueError(
+                    f"Qwen3.8-Flash-Next ple_offload_backend must be 'pinned' or 'file'; got {ple_placement!r}"
+                )
+        else:
+            ple_placement = None
+
         output_gate_type = config.get("output_gate_type")
         if output_gate_type not in (None, "sigmoid"):
             raise ValueError(
@@ -2186,6 +2209,9 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
             moe_inter_size=moe_inter_size,
             shared_expert_inter_size=config.get("shared_expert_intermediate_size", 0),
             mtp_num_hidden_layers=mtp_layers,
+            make_ngram_vocab_size_divisible_by=int(config.get("make_ngram_vocab_size_divisible_by", 128)),
+            ple_embedding_dtype=str(config.get("ple_embedding_dtype") or "bfloat16"),
+            ple_placement=ple_placement,
             vision_config=_parse_qwen_vision_encoder_config(
                 vision_cfg,
                 expected_out_hidden_size=hidden_size,

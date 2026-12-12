@@ -1,15 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Pinned framework sources for every citation in this file: SGLang v0.5.21
-# (python/sglang/srt/models/qwen4_exp.py, layers/attention/qsa/) and vLLM
-# v0.31.0 (vllm/model_executor/models/qwen4_exp/).
+# Pinned framework sources for the citations in this file: SGLang v0.5.23
+# (python/sglang/srt/models/qwen4_exp.py, layers/attention/qsa/) unless a
+# comment names v0.5.21, and vLLM v0.31.0 (vllm/model_executor/models/qwen4_exp/).
 schema_version: 1
 architecture: Qwen4ExpForConditionalGeneration
 model_path: Qwen/Qwen3.8-Flash-Next
 model_paths:
   - Qwen/Qwen3.8-Flash-Next
   - Qwen/Qwen3.8-Flash-Next-FP8
+  - RadixArk/Qwen3.8-Flash-Next-NVFP4
+  - nvidia/Qwen3.8-Flash-Next-NVFP4
 include_base: true
 base_ops:
   # No dense (GQA) attention rows: all 48 decoder layers are GDN or QSA, and
@@ -25,45 +27,113 @@ framework_specific_base_ops:
     - encoder_attention
 description: >
   Qwen3.8-Flash-Next (Qwen4-Exp) GDN + QSA hybrid MoE model-centric plan.
-  48 decoder layers: 36 GDN linear-attention layers and 12 QSA compressed
-  sparse-attention layers (full_attention_interval 4, indices 3,7,...,47),
-  one n-gram PLE branch at layer 2, 512 routed experts top-10 with a 640-wide
-  shared expert, gated residual ("hyper-connection", hc_count 4 /
-  hc_lowrank 320), and a 1-layer QSA MTP draft. Both artifacts
-  (Qwen/Qwen3.8-Flash-Next bf16, Qwen/Qwen3.8-Flash-Next-FP8) are the same
-  multimodal architecture; the FP8 recipe quantizes routed experts only.
+  48 decoder layers: 36 GDN linear-attention layers (16 key / 48 value heads
+  of 128) and 12 QSA compressed sparse-attention layers (24 query / 2 KV heads
+  of 256, compressed indexer 4x128, budget 2048, ratio 4; indices 3,7,...,47),
+  one n-gram PLE branch at layer 2, 512 routed experts top-10 (intermediate
+  640) with a 640-wide shared expert, gated residual ("hyper-connection",
+  hc_count 4 / hc_lowrank 320), and a 1-layer QSA MTP draft. Checkpoints
+  (SGLang revisions pinned in collector/sglang/qwen38_checkpoints.py; their
+  configs are read from the Hub at run time, never packaged):
+  Qwen/Qwen3.8-Flash-Next is BF16; Qwen/Qwen3.8-Flash-Next-FP8 routes FP8
+  block-128 experts (MTP experts too) and keeps everything else BF16;
+  RadixArk/Qwen3.8-Flash-Next-NVFP4 routes NVFP4 experts and leaves mtp.*
+  BF16; nvidia/Qwen3.8-Flash-Next-NVFP4 routes NVFP4 experts with FP8
+  block-128 MTP experts. Attention, GDN, PLE projections and hyper-connections
+  are BF16 in all of them.
 
 model_case_values:
   moe:
-    # One row covers both artifacts: the checkpoints are shape-identical and
-    # the only quantized module family is mlp.experts.* (the FP8
-    # quantization_config lists 943 modules_to_not_convert entries covering
-    # self_attn.*, indexer, linear_attn.*, mlp.shared_expert.*,
-    # mlp.gate/shared_expert_gate, attn/mlp hyper-connections, ple.*,
-    # visual.*, mtp.*, lm_head and embed_tokens — every family except the
-    # routed experts). So the routed-MoE dtype axis is exactly
-    # {bfloat16 (base), fp8_block (-FP8)} and no other mode describes a real
-    # artifact. The row applies to every CUDA backend; TRT-LLM leaves the whole
-    # model out of its plans (collector/skips.py: no Qwen4-Exp model class).
+    # Qwen4-Exp layers build Qwen2MoeSparseMoeBlock (models/qwen3_5.py:1148,
+    # 1382 via qwen4_exp.py:1748-1830), whose TopK routes softmax top-k with
+    # renormalize=norm_topk_prob (default True, configs/qwen3_next.py:214) and
+    # routing_method_type=RenormalizeNaive (models/qwen2_moe.py:309, 336).
+    # Blackwell serving passes --moe-runner-backend flashinfer_trtllm, which the
+    # target and its MTP draft share; H200 serving keeps the default (Triton for
+    # FP8 block). Each row declares every quant mode the checkpoint's MoE layers
+    # run (routed experts and MTP experts): two rows of one checkpoint and
+    # geometry would be one row to the MoE plan (op_plans._expand_moe keys a
+    # row by checkpoint and geometry).
+    #
+    # model_sweeps: the routed experts of the MTP target-verify forward under
+    # the Zipf routing fitted to serving (base_ops/moe.yaml zipf_verify), at the
+    # MoE layouts of the serving cells: H200 FP8 at TP2/EP2 and TP4/EP4 (moe_tp
+    # 1, moe_ep 2 and 4); NVFP4 on B200/B300/GB300 at TP1, B200 TP2 (moe_tp 2,
+    # moe_ep 1) and TP4/EP4. The NVFP4 checkpoints quantize the MTP layer's
+    # experts differently from the routed ones, so those run the sweep in
+    # their own mode: FP8 block on the nvidia checkpoint (B300 and GB300 at
+    # TP1 and TP4/EP4), BF16 on the RadixArk one (B200 at TP1 and TP2).
+    # SGLang runs the MTP draft's MoE on the target's runner
+    # (layers/moe/utils.py:471-477, 493-497: --speculative-moe-runner-backend
+    # defaults to --moe-runner-backend), so these cases take the row's
+    # sglang_moe_backends pin, as its power-law rows do. The plan does not
+    # depend on the SM, so they also run, on Triton, on the other SMs where
+    # their mode runs.
+    #
+    # The BF16 base checkpoint quantizes nothing; its routed experts run in
+    # bfloat16 on every CUDA backend. The RadixArk row's BF16 MTP experts share
+    # these cases (same layer, first owner).
     - model_path: Qwen/Qwen3.8-Flash-Next
-      model_aliases:
-        - Qwen/Qwen3.8-Flash-Next-FP8
       hidden_size: 2560
       inter_size: 640
       topk: 10
       num_experts: 512
-      # RoutingMethodType.RenormalizeNaive is hardcoded at the
-      # get_moe_impl_class(...) call inside Qwen2MoeSparseMoeBlock.__init__
-      # (models/qwen2_moe.py@v0.5.21): softmax scores, top-k, renormalize —
-      # no scoring_func override, no e_score_correction_bias and no expert
-      # groups in the checkpoint config. Qwen4-Exp reaches that block through
-      # Qwen3_5ForCausalLM's MoE layer (qwen3_5.py:1272 builds
-      # Qwen2MoeSparseMoeBlock for the qwen4_exp text config).
-      # The shared expert (shared_expert_intermediate_size 640) is modeled by
-      # the SDK as its own GEMM rows (shared_gate_up / shared_down), never as
-      # part of the routed-MoE benchmark shape.
       sglang_moe_routing_method_type: RenormalizeNaive
-      quantization_modes: [bfloat16, fp8_block]
+      sglang_moe_backends:
+        bfloat16: {100: flashinfer_trtllm, 103: flashinfer_trtllm}
+      quantization_modes: [bfloat16]
+    - model_path: Qwen/Qwen3.8-Flash-Next-FP8
+      hidden_size: 2560
+      inter_size: 640
+      topk: 10
+      num_experts: 512
+      sglang_moe_routing_method_type: RenormalizeNaive
+      sglang_moe_backends:
+        fp8_block: {100: flashinfer_trtllm, 103: flashinfer_trtllm}
+      quantization_modes: [fp8_block]
+      model_sweeps:
+        - sweep: zipf_verify
+          quantization_modes: [fp8_block]
+          parallel_sizes: [[1, 2], [1, 4]]  # [tp, ep]
+    # Routed experts NVFP4; mtp.* is excluded from quantization (BF16 MTP experts).
+    - model_path: RadixArk/Qwen3.8-Flash-Next-NVFP4
+      hidden_size: 2560
+      inter_size: 640
+      topk: 10
+      num_experts: 512
+      sglang_moe_routing_method_type: RenormalizeNaive
+      sglang_moe_backends:
+        nvfp4: {100: flashinfer_trtllm, 103: flashinfer_trtllm}
+        bfloat16: {100: flashinfer_trtllm, 103: flashinfer_trtllm}
+      quantization_modes: [nvfp4, bfloat16]
+      # B200 serves this checkpoint; its BF16 MTP experts at TP1 and TP2.
+      model_sweeps:
+        - sweep: zipf_verify
+          quantization_modes: [bfloat16]
+          parallel_sizes: [[1, 1], [2, 1]]  # [tp, ep]
+    # Routed experts NVFP4; MTP experts FP8_BLOCK_SCALES (hf_quant_config.json
+    # quantized_layers mtp.layers.0.mlp.experts).
+    - model_path: nvidia/Qwen3.8-Flash-Next-NVFP4
+      hidden_size: 2560
+      inter_size: 640
+      topk: 10
+      num_experts: 512
+      sglang_moe_routing_method_type: RenormalizeNaive
+      sglang_moe_backends:
+        nvfp4: {100: flashinfer_trtllm, 103: flashinfer_trtllm}
+        fp8_block: {100: flashinfer_trtllm, 103: flashinfer_trtllm}
+      quantization_modes: [nvfp4, fp8_block]
+      # The Blackwell cells run NVFP4 routed experts at TP1, TP2 and TP4/EP4.
+      # B300 and GB300 serve this checkpoint; its FP8 block MTP experts at
+      # TP1 and TP4/EP4. The FP8 checkpoint's row times the same fp8_block
+      # moe_ep 4 key, and the plan keeps that case under its first owner.
+      model_sweeps:
+        - sweep: zipf_verify
+          quantization_modes: [nvfp4]
+          parallel_sizes: [[1, 1], [2, 1], [1, 4]]  # [tp, ep]
+        - sweep: zipf_verify
+          quantization_modes: [fp8_block]
+          parallel_sizes: [[1, 1], [1, 4]]  # [tp, ep]
   mla_module:
     # model_aliases (NOT model_paths): the QSA module benchmark builds dummy
     # weights of the real serving layer and takes compute/KV/GEMM precision as
@@ -85,13 +155,15 @@ model_case_values:
       native_num_heads: 24
       tensor_parallel_sizes: [1, 2, 4, 8]
   gdn:
-    # 36 GDN layers: 16 key heads x 128, 48 value heads x 128, conv width 4.
-    # mamba_ssm_dtype float32 pins SGLang to the Triton recurrent decode
-    # kernel on every SM (server_args.py _handle_linear_attn_backend picks the
-    # FlashInfer bf16-state kernel only when mamba_ssm_dtype is bfloat16).
-    - model_path: Qwen/Qwen3.8-Flash-Next
+    # Every checkpoint config declares mamba_ssm_dtype float32 (H200 serving,
+    # and the only state vLLM runs); SGLang Blackwell serving passes
+    # --mamba-ssm-dtype bfloat16. The state dtype is part
+    # of the GDN case and persisted key, so the geometry is declared once per state.
+    - model_path: Qwen/Qwen3.8-Flash-Next-FP8
       model_aliases:
-        - Qwen/Qwen3.8-Flash-Next-FP8
+        - Qwen/Qwen3.8-Flash-Next
+        - RadixArk/Qwen3.8-Flash-Next-NVFP4
+        - nvidia/Qwen3.8-Flash-Next-NVFP4
       d_model: 2560
       d_conv: 4
       num_k_heads: 16
@@ -100,6 +172,19 @@ model_case_values:
       head_v_dim: 128
       tensor_parallel_sizes: [1, 2, 4, 8]
       mamba_ssm_dtype: float32
+    - model_path: Qwen/Qwen3.8-Flash-Next-FP8
+      model_aliases:
+        - Qwen/Qwen3.8-Flash-Next
+        - RadixArk/Qwen3.8-Flash-Next-NVFP4
+        - nvidia/Qwen3.8-Flash-Next-NVFP4
+      d_model: 2560
+      d_conv: 4
+      num_k_heads: 16
+      head_k_dim: 128
+      num_v_heads: 48
+      head_v_dim: 128
+      tensor_parallel_sizes: [1, 2, 4]
+      mamba_ssm_dtype: bfloat16
   gemm:
     # Exact per-rank (n, k) shapes this model looks up that the base feature
     # grid cannot express. They are listed here rather than left to
@@ -111,42 +196,56 @@ model_case_values:
     - model_path: Qwen/Qwen3.8-Flash-Next
       model_aliases:
         - Qwen/Qwen3.8-Flash-Next-FP8
+        - RadixArk/Qwen3.8-Flash-Next-NVFP4
+        - nvidia/Qwen3.8-Flash-Next-NVFP4
       output_feature_sizes: [248320, 124160, 62080, 31040]
       input_feature_sizes: [2560]
     # Hyper-connection inject: hc_count rows x (hc_count * hidden).
     - model_path: Qwen/Qwen3.8-Flash-Next
       model_aliases:
         - Qwen/Qwen3.8-Flash-Next-FP8
+        - RadixArk/Qwen3.8-Flash-Next-NVFP4
+        - nvidia/Qwen3.8-Flash-Next-NVFP4
       output_feature_sizes: [4]
       input_feature_sizes: [10240]
     # Shared-expert scalar gate: hidden -> 1.
     - model_path: Qwen/Qwen3.8-Flash-Next
       model_aliases:
         - Qwen/Qwen3.8-Flash-Next-FP8
+        - RadixArk/Qwen3.8-Flash-Next-NVFP4
+        - nvidia/Qwen3.8-Flash-Next-NVFP4
       output_feature_sizes: [1]
       input_feature_sizes: [2560]
     # GDN in_proj_ba: 2 * num_v_heads / tp (48 value heads sharded by TP).
     - model_path: Qwen/Qwen3.8-Flash-Next
       model_aliases:
         - Qwen/Qwen3.8-Flash-Next-FP8
+        - RadixArk/Qwen3.8-Flash-Next-NVFP4
+        - nvidia/Qwen3.8-Flash-Next-NVFP4
       output_feature_sizes: [96, 48, 24, 12]
       input_feature_sizes: [2560]
     # Shared-expert gate+up: 2 * shared_inter_size / tp.
     - model_path: Qwen/Qwen3.8-Flash-Next
       model_aliases:
         - Qwen/Qwen3.8-Flash-Next-FP8
+        - RadixArk/Qwen3.8-Flash-Next-NVFP4
+        - nvidia/Qwen3.8-Flash-Next-NVFP4
       output_feature_sizes: [1280, 640, 320, 160]
       input_feature_sizes: [2560]
     # Shared-expert down: hidden <- shared_inter_size / tp.
     - model_path: Qwen/Qwen3.8-Flash-Next
       model_aliases:
         - Qwen/Qwen3.8-Flash-Next-FP8
+        - RadixArk/Qwen3.8-Flash-Next-NVFP4
+        - nvidia/Qwen3.8-Flash-Next-NVFP4
       output_feature_sizes: [2560]
       input_feature_sizes: [640, 320, 160, 80]
     # Hyper-connection up (replicated): (hc_count * hidden) <- hc_lowrank.
     - model_path: Qwen/Qwen3.8-Flash-Next
       model_aliases:
         - Qwen/Qwen3.8-Flash-Next-FP8
+        - RadixArk/Qwen3.8-Flash-Next-NVFP4
+        - nvidia/Qwen3.8-Flash-Next-NVFP4
       output_feature_sizes: [10240]
       input_feature_sizes: [320]
     # Vision tower (TP-invariant; weights are replicated per rank):
@@ -156,28 +255,90 @@ model_case_values:
     - model_path: Qwen/Qwen3.8-Flash-Next
       model_aliases:
         - Qwen/Qwen3.8-Flash-Next-FP8
+        - RadixArk/Qwen3.8-Flash-Next-NVFP4
+        - nvidia/Qwen3.8-Flash-Next-NVFP4
       output_feature_sizes: [1152]
       input_feature_sizes: [1152, 1536, 4304]
     - model_path: Qwen/Qwen3.8-Flash-Next
       model_aliases:
         - Qwen/Qwen3.8-Flash-Next-FP8
+        - RadixArk/Qwen3.8-Flash-Next-NVFP4
+        - nvidia/Qwen3.8-Flash-Next-NVFP4
       output_feature_sizes: [3456]
       input_feature_sizes: [1152]
     - model_path: Qwen/Qwen3.8-Flash-Next
       model_aliases:
         - Qwen/Qwen3.8-Flash-Next-FP8
+        - RadixArk/Qwen3.8-Flash-Next-NVFP4
+        - nvidia/Qwen3.8-Flash-Next-NVFP4
       output_feature_sizes: [4304]
       input_feature_sizes: [1152]
     - model_path: Qwen/Qwen3.8-Flash-Next
       model_aliases:
         - Qwen/Qwen3.8-Flash-Next-FP8
+        - RadixArk/Qwen3.8-Flash-Next-NVFP4
+        - nvidia/Qwen3.8-Flash-Next-NVFP4
       output_feature_sizes: [4608]
       input_feature_sizes: [4608]
     - model_path: Qwen/Qwen3.8-Flash-Next
       model_aliases:
         - Qwen/Qwen3.8-Flash-Next-FP8
+        - RadixArk/Qwen3.8-Flash-Next-NVFP4
+        - nvidia/Qwen3.8-Flash-Next-NVFP4
       output_feature_sizes: [2560]
       input_feature_sizes: [4608]
+
+    # GDN input projection SGLang fuses on CUDA (the widths at TP 1, 2, 4).
+    # SGLang's fusion: finalize_fused_in_proj
+    # concatenates the BF16 in_proj_qkvz and in_proj_ba weights
+    # (models/qwen3_5.py:697-732), and _forward_input_proj runs them as one
+    # bf16_gemm_dispatch GEMM at up to 1024 tokens (:855-873), the dispatch the
+    # BF16 GEMM collector times (UnquantizedLinearMethod.apply,
+    # layers/quantization/unquant.py). Its width is
+    # (2 * num_k_heads * head_k_dim + 2 * num_v_heads * head_v_dim) / tp
+    # + 2 * num_v_heads / tp = (4096 + 12288 + 96) / tp: 16480, 8240, 4120
+    # and 2060 for TP 1, 2, 4, 8. The base token grid gives the token counts
+    # (1 to 32768). Serving runs the fused GEMM in BF16 on SGLang only, but the
+    # shared GEMM shape list cannot name a dtype or a backend: these widths
+    # also run on vLLM (TRT-LLM leaves the model out) and in fp8, fp8_block and
+    # nvfp4 where the SM runs them, and past 1024 tokens. They add about 1200 small GEMM cases per SM and
+    # backend (1184 on SM100/103/120, 888 on SM89/90, 296 on SM80/86), of which
+    # serving reads only the BF16 ones up to 1024 tokens on SGLang.
+    - model_path: Qwen/Qwen3.8-Flash-Next
+      model_aliases:
+        - Qwen/Qwen3.8-Flash-Next-FP8
+        - RadixArk/Qwen3.8-Flash-Next-NVFP4
+        - nvidia/Qwen3.8-Flash-Next-NVFP4
+      output_feature_sizes: [16480, 8240, 4120, 2060]
+      input_feature_sizes: [2560]
+  mhc:
+    # GatedResidual hyper-connections (hc_count 4, hidden 2560); the SGLang mHC
+    # collector builds them from the checkpoint's text config.
+    - model_path: Qwen/Qwen3.8-Flash-Next-FP8
+      model_aliases:
+        - RadixArk/Qwen3.8-Flash-Next-NVFP4
+        - nvidia/Qwen3.8-Flash-Next-NVFP4
+      hidden_size: 2560
+      hc_mult: 4
+  qwen38_module:
+    # The QSA attention module and the PLE of one layer. Geometry is checked
+    # against the checkpoint config at run time; attention and PLE projections
+    # are BF16 and the PLE table FP8 in every alias.
+    - model_path: Qwen/Qwen3.8-Flash-Next-FP8
+      model_aliases:
+        - RadixArk/Qwen3.8-Flash-Next-NVFP4
+        - nvidia/Qwen3.8-Flash-Next-NVFP4
+      hidden_size: 2560
+      num_attention_heads: 24
+      num_key_value_heads: 2
+      head_dim: 256
+      indexer_n_heads: 4
+      indexer_head_dim: 128
+      indexer_budget: 2048
+      indexer_compress_ratio: 4
+      max_position_embeddings: 262144
+      tensor_parallel_sizes: [1, 2, 4]
+      ple_table_dtypes: [float8_e4m3fn]
 
 all_frameworks_op_cases:
   gemm:
@@ -197,4 +358,9 @@ framework_specific_op_cases:
     msa_context_module:
       cases: all
     msa_generation_module:
+      cases: all
+  sglang:
+    mhc_module:
+      cases: all
+    qwen38_module:
       cases: all

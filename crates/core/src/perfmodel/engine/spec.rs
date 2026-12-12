@@ -294,6 +294,19 @@ pub(crate) mod tests {
         }
     }
 
+    fn token_switch() -> crate::operators::op::TokenSwitchOp {
+        let mut fused = gemm();
+        fused.n += 96;
+        let mut ba = gemm();
+        ba.n = 96;
+        crate::operators::op::TokenSwitchOp {
+            name: "gdn_in_proj_gemm".into(),
+            max_tokens: 1024,
+            at_most: Box::new(OpSpec::Gemm(fused)),
+            above: vec![OpSpec::Gemm(gemm()), OpSpec::Gemm(ba)],
+        }
+    }
+
     fn embedding() -> EmbeddingOp {
         EmbeddingOp {
             name: "embedding".into(),
@@ -632,9 +645,14 @@ pub(crate) mod tests {
             head_k_dim: 128,
             num_v_heads: 32,
             head_v_dim: 128,
-            // Non-default value so the round-trip notices a
-            // `#[serde(default)]` swallowing the carried field.
+            // Non-default values so the round-trip notices a
+            // `#[serde(default)]` swallowing a carried field.
             mamba_ssm_dtype: "bfloat16".into(),
+            linear_attention_backend: Some("flashinfer".into()),
+            draft_tokens: 4,
+            linear_attention_verify_backend: Some("triton".into()),
+            linear_attention_replayssm_spec: true,
+            linear_attention_prefill_backend: Some("triton".into()),
         }
     }
 
@@ -1020,6 +1038,37 @@ pub(crate) mod tests {
                     shared_exposed_ms: 0.0,
                 }],
             }),
+            // Appended AFTER KimiK31FusedMoe (schema 33): Qwen3.8-Flash-Next modules.
+            OpSpec::Qwen38Qsa(crate::operators::qwen38::tests::qsa(false)),
+            OpSpec::Qwen38Ple(crate::operators::qwen38::tests::ple("pinned")),
+            OpSpec::Qwen38Hc(crate::operators::qwen38::tests::hc("combine_and_normalize")),
+            OpSpec::Qwen38PrefillHost(crate::operators::qwen38::Qwen38PrefillHostOp {
+                name: "context_host_launch".into(),
+                tp_size: 4,
+                moe_ep_size: 4,
+                cuda_graph_backend_prefill: Some(crate::PrefillCudaGraphBackend::Disabled),
+            }),
+            OpSpec::Qwen38MtpGraph(crate::operators::qwen38::Qwen38MtpGraphOp {
+                name: "draft_mtp_extend_glue".into(),
+                graph: "draft_extend".into(),
+                tp_size: 4,
+                nextn: 3,
+                fallback_kernels: 26,
+            }),
+            // Appended AFTER Qwen38MtpGraph (schema 33): the token-count switch.
+            OpSpec::TokenSwitch(token_switch()),
+            // Appended AFTER TokenSwitch (schema 33): the MTP decode iteration term.
+            OpSpec::Qwen38MtpIteration(crate::operators::qwen38::Qwen38MtpIterationOp {
+                name: "iteration_verify_post_sampling".into(),
+                part: "sampling".into(),
+                tp_size: 4,
+                moe_ep_size: 4,
+                nextn: 3,
+                gdn_verify_lane: Some(crate::operators::qwen38::tests::lane_inputs(
+                    crate::perf_database::state_space::GdnVerifyLane::ReplaySsm,
+                    "bfloat16",
+                )),
+            }),
         ];
 
         // Exhaustiveness guard: if a variant is added to `Op`, this match
@@ -1078,7 +1127,14 @@ pub(crate) mod tests {
                 | OpSpec::AfdFAllGather(_)
                 | OpSpec::AfdFReduceScatter(_)
                 | OpSpec::AfdCombine(_)
-                | OpSpec::TokenScale(_) => {}
+                | OpSpec::Qwen38Qsa(_)
+                | OpSpec::Qwen38Ple(_)
+                | OpSpec::Qwen38Hc(_)
+                | OpSpec::Qwen38PrefillHost(_)
+                | OpSpec::Qwen38MtpGraph(_)
+                | OpSpec::TokenScale(_)
+                | OpSpec::TokenSwitch(_)
+                | OpSpec::Qwen38MtpIteration(_) => {}
             }
         }
         ops
@@ -1096,6 +1152,11 @@ pub(crate) mod tests {
             fpm_parquet_path: None,
             decoder_replay: false,
             moe_kernel_source: None,
+            linear_attention_prefill_backend: None,
+            linear_attention_decode_backend: None,
+            linear_attention_verify_backend: None,
+            linear_attention_replayssm_spec: false,
+            cuda_graph_backend_prefill: None,
             kv_block_size: Some(64),
             parallel: ParallelMapping {
                 tp_size: 8,
@@ -1213,6 +1274,7 @@ pub(crate) mod tests {
             vec![47, 48, 49, 50],
             "AFD appended indices moved"
         );
+        // Kimi K3.1 fused all-reduce and MoE append tags 51 and 52 under v32.
         assert_eq!(
             index_of(&all_op_variants()[51]),
             51,
@@ -1223,15 +1285,43 @@ pub(crate) mod tests {
             52,
             "Kimi fused MoE index moved"
         );
+        // Qwen3.8-Flash-Next modules append after the Kimi variants (schema 33).
         assert_eq!(
-            53,
+            all_op_variants()
+                .iter()
+                .skip(53)
+                .take(5)
+                .map(index_of)
+                .collect::<Vec<_>>(),
+            vec![53, 54, 55, 56, 57],
+            "Qwen3.8 appended indices moved"
+        );
+        // The token-count switch appends after them, in the same schema 33.
+        assert_eq!(
+            index_of(&all_op_variants()[58]),
+            58,
+            "TokenSwitch index moved"
+        );
+        assert!(matches!(all_op_variants()[58], OpSpec::TokenSwitch(_)));
+        // The MTP decode-iteration term appends after it, in the same schema 33.
+        assert_eq!(
+            index_of(&all_op_variants()[59]),
+            59,
+            "Qwen38MtpIteration index moved"
+        );
+        assert!(matches!(
+            all_op_variants()[59],
+            OpSpec::Qwen38MtpIteration(_)
+        ));
+        assert_eq!(
+            60,
             all_op_variants().len(),
             "all_op_variants() must cover exactly the pinned variant count"
         );
     }
 
     #[test]
-    fn v33_engine_spec_matches_frozen_bytes() {
+    fn v34_engine_spec_matches_frozen_bytes() {
         use sha2::{Digest, Sha256};
 
         let spec = |schema_version: u32| -> EngineSpec {
@@ -1246,27 +1336,21 @@ pub(crate) mod tests {
             }))
             .unwrap()
         };
-        // SHA-256 of this complete EngineSpec written by the v33 reader/writer.
-        // Until v33 this test pinned the v32 encoding (written at 9d743d1af);
-        // v33 refuses that version before decoding its ops.
-        let bytes = spec(33).to_bincode().unwrap();
+        // SHA-256 of this complete EngineSpec written by the v34 reader/writer.
+        // Ops appended under v34 must leave it unchanged. Until v34 this test
+        // pinned the v33 encoding (e0ead84e...f0e8, written at fb9a9140e);
+        // v34 refuses that version before decoding its ops.
+        let bytes = spec(34).to_bincode().unwrap();
         assert_eq!(
             format!("{:x}", Sha256::digest(&bytes)),
-            "e0ead84e9aeb43a9fb4c01be2e875437e9724f620e286084444ea6554ec5f0e8"
+            "77a2be83877f5344f9c1c54c4a57ef2e36d44635d0434c6198a646b2679cdb07"
         );
-        assert_eq!(EngineSpec::from_bincode(&bytes).unwrap(), spec(33));
-        // This spec holds no MSA op, so its v32 stamp still encodes to the
-        // bytes main froze; only the version gate turns it away.
-        let legacy = spec(32).to_bincode().unwrap();
-        assert_eq!(
-            format!("{:x}", Sha256::digest(&legacy)),
-            "045cb4007cdcd10dd26bdea4e4d006b21671c878ddf937a690d16d72ac5f0b75"
-        );
+        assert_eq!(EngineSpec::from_bincode(&bytes).unwrap(), spec(34));
         assert!(matches!(
-            EngineSpec::from_bincode(&legacy),
+            EngineSpec::from_bincode(&spec(33).to_bincode().unwrap()),
             Err(AicError::UnsupportedSchemaVersion {
-                got: 32,
-                expected: 33,
+                got: 33,
+                expected: 34,
                 ..
             })
         ));
@@ -1421,6 +1505,119 @@ pub(crate) mod tests {
                 expected: ENGINE_SPEC_SCHEMA_VERSION,
             })
         ));
+    }
+
+    #[test]
+    fn linear_attention_lanes_round_trip_in_engine_config_and_gdn_op() {
+        // Schema 33 carries the engine-wide SGLang lane selectors on
+        // EngineConfig and each GDN op's lane positionally; both wire forms
+        // must keep explicit lanes and the unset default distinct.
+        let mut config = sample_engine_config();
+        config.backend = crate::BackendKind::Sglang;
+        config.linear_attention_prefill_backend = Some("triton".into());
+        config.linear_attention_decode_backend = Some("flashinfer".into());
+        config.linear_attention_verify_backend = Some("triton".into());
+        config.linear_attention_replayssm_spec = true;
+        let mut decode = gdn();
+        decode.linear_attention_backend = Some("flashinfer".into());
+        decode.draft_tokens = 0;
+        decode.linear_attention_verify_backend = None;
+        decode.linear_attention_replayssm_spec = false;
+        decode.linear_attention_prefill_backend = None;
+        // The MTP target-verify op also carries its width and verify lane.
+        let mut verify = gdn();
+        verify.phase = "verify".into();
+        let mut context = gdn();
+        context.phase = "context".into();
+        context.linear_attention_backend = None;
+        let spec = EngineSpec::new(
+            config,
+            vec![OpSpec::Gdn(context)],
+            vec![OpSpec::Gdn(decode), OpSpec::Gdn(verify)],
+        );
+        assert_eq!(spec.schema_version, 34);
+        let decoded = EngineSpec::from_bincode(&spec.to_bincode().unwrap()).unwrap();
+        assert_eq!(decoded, spec);
+        let json: EngineSpec =
+            serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
+        assert_eq!(json, spec);
+
+        // Pre-field JSON (no lane keys) reads as SGLang's own defaults.
+        let mut value = serde_json::to_value(&spec).unwrap();
+        value["engine"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|key, _| !key.starts_with("linear_attention_"));
+        value["generation_ops"][1]["Gdn"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|key, _| {
+                !matches!(
+                    key.as_str(),
+                    "draft_tokens"
+                        | "linear_attention_verify_backend"
+                        | "linear_attention_replayssm_spec"
+                        | "linear_attention_prefill_backend"
+                )
+            });
+        let legacy: EngineSpec = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.engine.linear_attention_prefill_backend, None);
+        assert_eq!(legacy.engine.linear_attention_decode_backend, None);
+        assert_eq!(legacy.engine.linear_attention_verify_backend, None);
+        assert!(!legacy.engine.linear_attention_replayssm_spec);
+        let OpSpec::Gdn(verify) = &legacy.generation_ops[1] else {
+            panic!("expected the GDN verify op");
+        };
+        assert_eq!(verify.draft_tokens, 0);
+        assert_eq!(verify.linear_attention_verify_backend, None);
+        assert!(!verify.linear_attention_replayssm_spec);
+        assert_eq!(verify.linear_attention_prefill_backend, None);
+    }
+
+    #[test]
+    fn prefill_graph_backend_round_trips_in_engine_config_and_host_floor() {
+        // Schema 33 carries the engine-wide SGLang prefill graph backend on
+        // EngineConfig and the host floor's copy positionally; both wire forms
+        // keep each value and the unknown (`None`) distinct.
+        use crate::PrefillCudaGraphBackend;
+        for backend in PrefillCudaGraphBackend::ALL
+            .map(Some)
+            .into_iter()
+            .chain([None])
+        {
+            let mut config = sample_engine_config();
+            config.backend = crate::BackendKind::Sglang;
+            config.cuda_graph_backend_prefill = backend;
+            let floor = crate::operators::qwen38::Qwen38PrefillHostOp {
+                name: "context_host_launch".into(),
+                tp_size: 4,
+                moe_ep_size: 4,
+                cuda_graph_backend_prefill: backend,
+            };
+            let spec = EngineSpec::new(config, vec![OpSpec::Qwen38PrefillHost(floor)], vec![]);
+            let decoded = EngineSpec::from_bincode(&spec.to_bincode().unwrap()).unwrap();
+            assert_eq!(decoded, spec);
+            let json: EngineSpec =
+                serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
+            assert_eq!(json, spec);
+
+            // Pre-field JSON reads as unknown.
+            let mut value = serde_json::to_value(&spec).unwrap();
+            value["engine"]
+                .as_object_mut()
+                .unwrap()
+                .remove("cuda_graph_backend_prefill");
+            value["context_ops"][0]["Qwen38PrefillHost"]
+                .as_object_mut()
+                .unwrap()
+                .remove("cuda_graph_backend_prefill");
+            let legacy: EngineSpec = serde_json::from_value(value).unwrap();
+            assert_eq!(legacy.engine.cuda_graph_backend_prefill, None);
+            let OpSpec::Qwen38PrefillHost(floor) = &legacy.context_ops[0] else {
+                panic!("expected the prefill host floor");
+            };
+            assert_eq!(floor.cuda_graph_backend_prefill, None);
+        }
     }
 
     /// A version skew combined with an op-layout change must surface as a clear
@@ -1658,6 +1855,13 @@ pub(crate) mod tests {
     fn from_bincode_rejects_v13_gdn_producer_at_the_version_gate() {
         let mut legacy_gdn = gdn();
         legacy_gdn.mamba_ssm_dtype.clear();
+        // The schema-33 lane and verify fields are later tail fields; their
+        // defaults keep the payload ending in zero bytes.
+        legacy_gdn.linear_attention_backend = None;
+        legacy_gdn.draft_tokens = 0;
+        legacy_gdn.linear_attention_verify_backend = None;
+        legacy_gdn.linear_attention_replayssm_spec = false;
+        legacy_gdn.linear_attention_prefill_backend = None;
         let spec = EngineSpec::new(
             sample_engine_config(),
             vec![],

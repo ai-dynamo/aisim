@@ -63,7 +63,8 @@ def prediction_to_replay_spec(
     pinned ``host-cost`` dataset (:mod:`aisim_core.host_cost.replay`) for offline token replay without adapters. It
     fills ``engine.tokenization`` and ``engine.extra_cpu_overhead`` only where the config leaves them unset, and only
     for a deployment that has been measured; there is no default for any other. ``cpu_overhead_host_cpu`` is the
-    serving nodes' host CPU model (for example ``"Intel(R) Xeon(R) Platinum 8559C"``) and is required with it: a
+    serving nodes' host CPU model as ``lscpu`` reports it (for example ``"Intel(R) Xeon(R) Platinum 8559C"``, or
+    ``"Neoverse-V2"`` on Grace) and is required with it: a
     system name does not say which CPU its hosts have, and a measurement is used only on the CPU it was taken on.
     """
     if (cpu_overhead_endpoint is None) != (cpu_overhead_host_cpu is None):
@@ -1464,7 +1465,16 @@ def _resolve_kv_bytes_per_token(
             else {}
         ),
         **_kv_geometry_controls(engine, worker),
+        nextn=_mtp_depth(engine),
     )
+
+
+def _mtp_depth(engine: EnginePredictionConfig) -> int:
+    """MTP draft depth, from `nextn` or the equivalent `speculation: {kind: mtp}`."""
+    speculation = engine.speculation
+    if speculation is not None and getattr(speculation, "kind", None) == "mtp":
+        return speculation.num_speculative_tokens
+    return engine.nextn or 0
 
 
 def _traffic(

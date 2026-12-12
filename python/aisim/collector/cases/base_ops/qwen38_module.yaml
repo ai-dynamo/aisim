@@ -1,0 +1,157 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+schema_version: 1
+op: qwen38_module
+description: >
+  Shared sweeps of the Qwen3.8-Flash-Next module op (qwen38_module_perf): the QSA
+  attention module (component qsa: prefill and decode; its MTP target-verify points
+  are declared, and collector/skips.py leaves them out), its indexer's score kernel
+  alone (component qsa_indexer) and the
+  per-layer embedding (components ple and ple_gather). Model geometry, TP shards and the PLE table dtype come from the
+  model row (cases/models/Qwen4ExpForConditionalGeneration_cases.yaml,
+  model_case_values.qwen38_module); collector/op_plans.py expands them.
+common_case_values:
+  qwen38_module:
+    # Serving KV-cache and QSA indexer storage dtypes (--kv-cache-dtype,
+    # --qsa-indexer-dtype). The KV dtype "fp8" is SGLang's fp8_e4m3.
+    kv_cache_dtypes: [bfloat16, fp8]
+    indexer_dtypes: [bfloat16, fp8_e4m3]
+    # QSA prefill: every request extends x new tokens over a cached prefix.
+    qsa_context_batch_sizes: [1, 2, 4, 8]
+    qsa_context_new_tokens: [128, 256, 512, 1024, 2048, 4096, 8192, 16384]
+    qsa_context_prefix_lengths: [0, 4096, 32768, 131072]
+    # Budgets: batch * x new tokens per forward (one prefill chunk) and
+    # batch * (x + prefix) KV tokens per forward.
+    qsa_context_max_new_tokens: 16384
+    qsa_context_max_kv_tokens: 1048576
+    # QSA decode: one query token per request at absolute KV length x (the
+    # cached tokens plus the decoded one). The indexer budget is 2048 tokens;
+    # up to it every compressed block is selected, so the grid brackets it.
+    # The indexer's decode MQA kernel runs 256, 16 or 1 CTAs per query row,
+    # the smallest level reaching 4 * SMs / rows (qsa/mqa.py
+    # _decode_ctas_per_row). 256 -> 16 falls at 33 rows on H200 (132 SMs), 37 on
+    # B200/B300 (148) and 38 on GB300 (152), between 32 and 48. MTP verify runs 4 rows per
+    # request at the padded graph batch (10 for 9 or 10 requests,
+    # arg_groups/cuda_graph_hook.py generate_decode_cuda_graph_batch_sizes), so
+    # 40 rows is the first verify batch past the switch; 40 is also a captured
+    # decode batch, which the collector times.
+    qsa_generation_batch_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 64, 96, 128]
+    qsa_generation_kv_lengths:
+    - 512
+    - 1024
+    - 1536
+    - 2048
+    - 2052
+    - 2560
+    - 3072
+    - 4096
+    - 8192
+    - 16384
+    - 32768
+    - 65536
+    - 131072
+    - 262144
+    # Budget: batch * x KV tokens per decode forward.
+    qsa_generation_max_kv_tokens: 4194304
+    # Wide decode batches: the same decode rows at batch sizes past 128, at every
+    # declared x, with no KV-token budget. A verify forward of b requests reads the
+    # decode rows at b * q_len query rows, past 128 from 33 requests at q_len 4.
+    # They are declared on one decode key: TP 1, serving's FP8 KV cache and the BF16
+    # indexer. Add values to widen them; each wide build fills a cache of up to
+    # 512 x 262144 tokens before its points. Each batch is a captured decode batch
+    # where serving's decode graph reaches 512 (arg_groups/cuda_graph_hook.py
+    # generate_decode_cuda_graph_batch_sizes; max_bs 512 at >= 160 GiB or TP 4,
+    # runtime_limits.serving_memory_defaults); collector/skips.py leaves out the
+    # batches serving would run eagerly. They run on a module build of their own
+    # (op_plans._sglang_qwen38_rows), so the rows above keep their build and their
+    # values. A point the KV pool cannot hold is refused before allocation and
+    # recorded.
+    # On the same key the regular batches also take the contexts the KV-token budget
+    # leaves out, up to the cap: a verify at 24-32 requests reads 96-128 query rows,
+    # often past x 32768, where the budget stops batches 96 and 128.
+    qsa_generation_wide_batch_sizes: [192, 256, 384, 512]
+    # The wide points stop at x 131072: at 262144 a point fills 50-134M cache tokens
+    # through the layer's own prefill before it is timed, and the reader holds the
+    # 131072 value past it.
+    qsa_generation_wide_max_kv_length: 131072
+    qsa_generation_wide_tp_sizes: [1]
+    qsa_generation_wide_kv_cache_dtypes: [fp8]
+    qsa_generation_wide_indexer_dtypes: [bfloat16]
+    # QSA target verify (MTP): each of batch requests holds x - q_len cached tokens
+    # and verifies q_len draft tokens in one TARGET_VERIFY forward, so its last query
+    # token attends x KV entries, as a decode row's one token does. q_len is
+    # --speculative-num-draft-tokens (NEXTN with --speculative-num-steps 3: 4). The
+    # query rows (batch * q_len) cross the indexer's 256 -> 16 CTA switch above
+    # between batches 8 and 9 on H200 (32 -> 36 rows) and 9 and 10 on
+    # B200/B300/GB300 (36 -> 40 rows). Every batch to 16 is declared, so the padded
+    # verify graph batch of any deployment would be a measured row. These points are
+    # not collected: collector/skips.py leaves them out until a GPU smoke passes
+    # (benchmarks/evidence/qwen38-qsa-verify-smoke/README.md).
+    qsa_verify_batch_sizes: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    qsa_verify_kv_lengths: [16384, 32768, 65536, 98304, 131072, 196608, 262144]
+    qsa_verify_query_lengths: [4]
+    # QSA indexer score kernel alone (component qsa_indexer, phase generation): the
+    # TileLang decode MQA kernel of the indexer on R query rows, 4 per request as MTP
+    # target verify scores them, one request at absolute KV length L_long and the other
+    # R/4 - 1 at L_short (collector/sglang/collect_qwen38_module.py
+    # _run_qsa_indexer_point). Past the 256 -> 16 CTA switch above, the kernel's time
+    # follows the batch's longest request, which the qsa rows (every request at one
+    # length) cannot show. The point columns mean something else for this component:
+    # batch_size is R, the query rows (not requests); prefix is L_short, the length of
+    # the short requests (not a cached prefix); x is L_long, the long request's absolute
+    # KV length. L_short = L_long is the uniform batch. Each grid crosses its rows with
+    # its (L_short, L_long) pairs: the first is past the switch on every declared GPU
+    # (40 rows and up), the second past it on H200 only (36 rows: the switch is at 33
+    # there, 37 on B200 and B300, 38 on GB300), the third a control below it (32 rows:
+    # 256 CTAs per row on H200, B200, B300 and GB300). The indexer dtype is the kernel's
+    # scoring dtype. The KV-cache dtype is serving's and labels the row only: the kernel
+    # reads no KV cache. B300 serves fp8_e4m3; H200 serves auto, BF16 on the FP8
+    # checkpoint.
+    qsa_indexer_kv_cache_dtypes: [fp8, bfloat16]
+    qsa_indexer_dtypes: [bfloat16]
+    qsa_indexer_grids:
+    - rows: [40, 48, 64, 96, 128, 192, 256, 384, 512]
+      length_pairs:
+      - [2048, 8192]
+      - [2048, 32768]
+      - [2048, 65536]
+      - [2048, 131072]
+      - [2048, 196608]
+      - [2048, 262144]
+      - [32768, 32768]
+      - [32768, 65536]
+      - [32768, 131072]
+      - [32768, 196608]
+      - [32768, 262144]
+      - [131072, 131072]
+      - [131072, 196608]
+      - [131072, 262144]
+    - rows: [36]
+      length_pairs:
+      - [2048, 8192]
+      - [2048, 32768]
+      - [2048, 65536]
+      - [2048, 131072]
+      - [2048, 196608]
+      - [2048, 262144]
+      - [32768, 32768]
+      - [32768, 65536]
+      - [32768, 131072]
+      - [32768, 196608]
+      - [32768, 262144]
+      - [131072, 131072]
+      - [131072, 196608]
+      - [131072, 262144]
+    - rows: [32]
+      length_pairs:
+      - [2048, 8192]
+      - [2048, 32768]
+      - [2048, 65536]
+      - [2048, 131072]
+      - [2048, 196608]
+      - [2048, 262144]
+    # PLE is priced token-major: a context row is one request of x new tokens,
+    # a generation row is batch_size decode tokens.
+    ple_context_tokens: [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384]
+    ple_generation_batch_sizes: [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128]

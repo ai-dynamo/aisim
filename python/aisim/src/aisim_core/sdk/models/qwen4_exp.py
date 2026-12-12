@@ -132,6 +132,12 @@ class Qwen4ExpModel(Qwen35Model):
 
     @classmethod
     def create(cls, model_info: dict, model_config, backend_name: str) -> BaseModel:
+        if backend_name == common.BackendName.sglang.value:
+            # SGLang has its own measured module ops for QSA, PLE and the
+            # hyper-connections, and its own memory layout.
+            from aisim_core.sdk.models.qwen4_exp_sglang import Qwen4ExpSglangModel
+
+            return Qwen4ExpSglangModel.create(model_info, model_config, backend_name)
         return cls(
             model_info["model_path"],
             model_info["model_family"],

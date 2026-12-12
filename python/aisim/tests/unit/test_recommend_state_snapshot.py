@@ -1212,6 +1212,25 @@ def test_exported_fitted_predictions_leave_unknown_facts_to_the_snapshot(planner
     assert _replay(aliased).metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
 
 
+def test_a_switch_the_saved_configuration_omits_restores_as_false_not_null():
+    """A saved configuration leaves a false ReplaySSM switch out, and the Rust
+    identity reads the switch as a plain boolean: restoring it spells False,
+    and the wire form drops an unset switch instead of sending null."""
+    from aisim.sweeper.state_snapshot import spell_as_saved
+
+    spelled = spell_as_saved({"backend": "vllm"}, {"linear_attention_replayssm_spec": None})
+    assert spelled["linear_attention_replayssm_spec"] is False
+    assert spelled["linear_attention_verify_backend"] is None
+    config = ForwardPassPerfModelConfig(
+        model="Qwen/Qwen3-0.6B",
+        system="h200_sxm",
+        backend="vllm",
+        worker_type="aggregated",
+        linear_attention_replayssm_spec=None,
+    )
+    assert "linear_attention_replayssm_spec" not in config.to_dict(resolve_systems_paths=False)
+
+
 def test_recommended_fitted_candidate_with_unknown_kv_dtype_generates_deployment(tmp_path):
     from aisim.generator.api import generate_from_request
     from aisim.generator.request import from_sweeper_candidate

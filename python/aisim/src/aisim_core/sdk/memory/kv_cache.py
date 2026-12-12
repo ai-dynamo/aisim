@@ -87,6 +87,7 @@ from aisim_core.sdk.common import (
     GEMMQuantMode,
     KVCacheQuantMode,
     MoEQuantMode,
+    Qwen4ExpConfig,
     indexer_cache_entry_bytes,
     parse_support_matrix_version,
 )
@@ -1396,6 +1397,11 @@ class KVCacheEstimator:
         comm_quant_mode: str | None = None,
         moe_backend: str | None = None,
         moe_kernel_source: str | None = None,
+        linear_attention_prefill_backend: str | None = None,
+        linear_attention_decode_backend: str | None = None,
+        linear_attention_verify_backend: str | None = None,
+        linear_attention_replayssm_spec: bool = False,
+        cuda_graph_backend_prefill: str | None = None,
         attention_backend: str | None = None,
         enable_eplb: bool = False,
         wideep_num_slots: int | None = None,
@@ -1459,6 +1465,11 @@ class KVCacheEstimator:
             comm_quant_mode=comm_quant_mode,
             moe_backend=moe_backend,
             moe_kernel_source=moe_kernel_source,
+            linear_attention_prefill_backend=linear_attention_prefill_backend,
+            linear_attention_decode_backend=linear_attention_decode_backend,
+            linear_attention_verify_backend=linear_attention_verify_backend,
+            linear_attention_replayssm_spec=linear_attention_replayssm_spec,
+            cuda_graph_backend_prefill=cuda_graph_backend_prefill,
             attention_backend=attention_backend,
             enable_eplb=enable_eplb,
             wideep_num_slots=wideep_num_slots,
@@ -1526,9 +1537,10 @@ class KVCacheEstimator:
             resident_weights = weight_memory()
             if resident_weights is not None:
                 weights_bytes = float(resident_weights)
-        if colocated_encoder:
+        if colocated_encoder and not getattr(model, "encoder_weights_resident", False):
             # The language worker loads the vision tower; its weights never enter
-            # the context-op inventory above.
+            # the context-op inventory above (unless the model's own resident
+            # inventory already holds them, as for Qwen3.8-Flash-Next).
             weights_bytes += float(sum(op.get_weights() for op in getattr(model, "encoder_ops", ())))
         activations_bytes = float(memory["activations"]) * _ONE_GIB
         runtime_overhead_bytes = float(memory["others"]) * _ONE_GIB
@@ -2973,6 +2985,18 @@ class NaiveKVCacheEstimator:
             types = getattr(extra, "layer_types", ()) or hf_config.get("layer_types") or ()
             return {
                 **({"deepseek_v4": extra} if isinstance(extra, DeepSeekV4Config) else {}),
+                **(
+                    {
+                        "qsa_layers": types.count("full_attention"),
+                        "mtp_layers": extra.mtp_num_hidden_layers,
+                        "qsa_index_key_bytes": extra.indexer_kv_heads
+                        * extra.indexer_head_dim
+                        * 2  # SGLang's default BF16 indexer cache (--qsa-indexer-dtype)
+                        / extra.indexer_compress_ratio,
+                    }
+                    if isinstance(extra, Qwen4ExpConfig) and backend == "sglang"
+                    else {}
+                ),
                 **cls._recurrent_layout(types),
                 "layers": parsed.get("layers"),
                 "num_attention_heads": parsed.get("n"),
@@ -3095,6 +3119,8 @@ class NaiveKVCacheEstimator:
             if self._v4_cache_mode not in (None, KVCacheQuantMode.fp8):
                 raise ValueError("DeepSeek V4 stores fp8_ds_mla KV; use kvcache_quant_mode fp8")
             return deepseek_v4_state_cache(geom["deepseek_v4"], indexer_cache_dtype="auto")["kv_bytes_per_token"]
+        if "qsa_layers" in geom:
+            return self._qsa_layer_bytes() * geom["qsa_layers"]
         if not layers:
             return None
         # Recurrent (linear-attention) layers keep per-request state, not token-linear K/V.
@@ -3118,6 +3144,26 @@ class NaiveKVCacheEstimator:
         if (geom.get("swa_kv_heads") or geom.get("swa_head_dim")) and geom.get("num_swa_layers") is not None:
             return sum(self._attention_group_rates())
         return self._kv_layer_bytes(geom["num_kv_heads"], geom["head_dim"]) * int(kv_layers)
+
+    def draft_kv_bytes_per_token(self) -> float:
+        """Per-token K/V of the MTP draft layers a speculative worker also keeps, beyond
+        :meth:`kv_bytes_per_token`; 0 for a model whose draft KV this estimator does not
+        model (only Qwen3.8-Flash-Next's QSA MTP layer today)."""
+        geom = self.geometry
+        if "qsa_layers" not in geom:
+            return 0.0
+        return self._qsa_layer_bytes() * geom["mtp_layers"]
+
+    def _qsa_layer_bytes(self) -> float:
+        """Per-token bytes of one Qwen3.8-Flash-Next QSA layer on SGLang: its full K/V
+        (QSATokenToKVPool on HybridLinearKVPool, mem_cache/qsa_kv_pool.py) plus its
+        replicated compressed indexer key (one per compress-ratio tokens, :60-73). HiCache
+        keeps the indexer keys in their own host pool and P/D transfer sends them with
+        each KV page (mem_cache/hybrid_pool_assembler.py:1375-1391,
+        disaggregation/utils.py:1645-1697), so both move per token. GDN and PLE state are
+        per-request pools and are not counted here."""
+        geom = self.geometry
+        return self._kv_layer_bytes(geom["num_kv_heads"], geom["head_dim"]) + geom["qsa_index_key_bytes"]
 
     def _validate_attention_tp(self) -> None:
         geom = self.geometry
@@ -3850,6 +3896,11 @@ def estimate_kv_cache(
     comm_quant_mode: str | None = None,
     moe_backend: str | None = None,
     moe_kernel_source: str | None = None,
+    linear_attention_prefill_backend: str | None = None,
+    linear_attention_decode_backend: str | None = None,
+    linear_attention_verify_backend: str | None = None,
+    linear_attention_replayssm_spec: bool = False,
+    cuda_graph_backend_prefill: str | None = None,
     attention_backend: str | None = None,
     enable_eplb: bool = False,
     wideep_num_slots: int | None = None,
@@ -4140,6 +4191,11 @@ def estimate_kv_cache(
             comm_quant_mode=comm_quant_mode,
             moe_backend=moe_backend,
             moe_kernel_source=moe_kernel_source,
+            linear_attention_prefill_backend=linear_attention_prefill_backend,
+            linear_attention_decode_backend=linear_attention_decode_backend,
+            linear_attention_verify_backend=linear_attention_verify_backend,
+            linear_attention_replayssm_spec=linear_attention_replayssm_spec,
+            cuda_graph_backend_prefill=cuda_graph_backend_prefill,
             attention_backend=attention_backend,
             enable_eplb=enable_eplb,
             wideep_num_slots=wideep_num_slots,
@@ -4168,6 +4224,10 @@ def estimate_kv_cache(
             or wideep_num_slots is not None
             or moe_backend not in (None, "default")
             or moe_kernel_source is not None
+            or linear_attention_prefill_backend is not None
+            or linear_attention_decode_backend is not None
+            or linear_attention_verify_backend is not None
+            or linear_attention_replayssm_spec
             or attention_backend is not None
             or colocated_encoder
             or reserved_bytes
@@ -4413,6 +4473,11 @@ def estimate_num_gpu_blocks(
     comm_quant_mode: str | None = None,
     moe_backend: str | None = None,
     moe_kernel_source: str | None = None,
+    linear_attention_prefill_backend: str | None = None,
+    linear_attention_decode_backend: str | None = None,
+    linear_attention_verify_backend: str | None = None,
+    linear_attention_replayssm_spec: bool = False,
+    cuda_graph_backend_prefill: str | None = None,
     attention_backend: str | None = None,
     enable_eplb: bool = False,
     wideep_num_slots: int | None = None,
@@ -4486,6 +4551,11 @@ def estimate_num_gpu_blocks(
         comm_quant_mode=comm_quant_mode,
         moe_backend=moe_backend,
         moe_kernel_source=moe_kernel_source,
+        linear_attention_prefill_backend=linear_attention_prefill_backend,
+        linear_attention_decode_backend=linear_attention_decode_backend,
+        linear_attention_verify_backend=linear_attention_verify_backend,
+        linear_attention_replayssm_spec=linear_attention_replayssm_spec,
+        cuda_graph_backend_prefill=cuda_graph_backend_prefill,
         attention_backend=attention_backend,
         enable_eplb=enable_eplb,
         wideep_num_slots=wideep_num_slots,

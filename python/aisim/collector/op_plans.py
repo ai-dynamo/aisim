@@ -69,6 +69,7 @@ from collector.case_generator import (
     get_mla_module_model_specs,
     get_mla_module_precision_specs,
     get_mla_module_sweep_spec,
+    get_model_sweep_moe_test_cases,
     get_moe_quantization_module_config,
     get_sglang_moe_backend,
     get_shared_base_op_case_specs,
@@ -459,23 +460,26 @@ def _moe_layer_identity(layer: MoeCommonTestCase, moe_type: str) -> tuple:
 
 
 def _expand_moe() -> list[MoeCase]:
-    """Each model row's checkpoint quant modes times the shared TP, EP and distribution grid.
+    """Each model row's checkpoint quant modes times the shared TP, EP and distribution grid, then its model sweeps.
 
     A row plans its ``quantization_modes``, or every mode of the shared axis
-    when it declares none (:func:`case_generator.moe_planned_modes`). Rows
-    that time the same layer share one case, owned by the first row. Two rows
-    that would time different layers under one consumer key raise: the
-    moe_perf consumer cannot tell them apart.
+    when it declares none (:func:`case_generator.moe_planned_modes`); a model
+    sweep's cases plan the modes the sweep names
+    (:func:`case_generator.get_model_sweep_moe_test_cases`). Rows that time
+    the same layer share one case, owned by the first row. Two rows that would
+    time different layers under one consumer key raise: the moe_perf consumer
+    cannot tell them apart.
     """
     modes: dict[tuple, list[str]] = {}
     identities: dict[tuple, tuple] = {}
     owners: dict[MoeCase, tuple[tuple, str]] = {}
     cases = []
-    for layer in get_common_moe_test_cases():
+    for layer in [*get_common_moe_test_cases(), *get_model_sweep_moe_test_cases()]:
         row = (layer.model_name, layer.hidden_size, layer.inter_size, layer.topk, layer.num_experts)
-        if row not in modes:
-            modes[row] = moe_planned_modes(layer.model_name, layer.quantization_modes)
-        for moe_type in modes[row]:
+        planned = (row, layer.quantization_modes)
+        if planned not in modes:
+            modes[planned] = moe_planned_modes(layer.model_name, layer.quantization_modes)
+        for moe_type in modes[planned]:
             case = MoeCase(
                 moe_type,
                 tuple(layer.num_tokens_list),
@@ -502,7 +506,7 @@ def _expand_moe() -> list[MoeCase]:
                     f"MoE rows {owner[1]!r} and {layer.model_name!r} time different layers under one "
                     f"consumer key {consumer_key}; moe_perf cannot represent both"
                 )
-    empty = sorted({row[0] for row, row_modes in modes.items() if not row_modes})
+    empty = sorted({row[0] for (row, _declared), row_modes in modes.items() if not row_modes})
     if empty:
         logger.info("moe: %d model row(s) plan no case (quantization_modes: []): %s", len(empty), ", ".join(empty))
     return cases
@@ -825,7 +829,11 @@ def _expand_encoder_attention() -> list[EncoderAttentionCase]:
 
 
 class GdnCase(NamedTuple):
-    """One Gated DeltaNet case: a TP-local head geometry and its batch (and, for context, sequence) sweep."""
+    """One Gated DeltaNet case: a TP-local head geometry and its batch (and sequence) sweep.
+
+    ``seq_lens`` is the prefill sequence sweep of a context case, the draft
+    tokens per request of a verify case, and None for generation.
+    """
 
     phase: str
     d_model: int
@@ -837,7 +845,8 @@ class GdnCase(NamedTuple):
     batch_sizes: tuple[int, ...] | None
     seq_lens: tuple[int, ...] | None
     model_name: str
-    # Always float32: the persisted GDN key has no state-dtype dimension.
+    # The SSM state dtype, float32 or bfloat16: part of the case identity and of
+    # SGLang's persisted GDN key (its mamba_ssm_dtype column).
     mamba_ssm_dtype: str
 
     __str__ = __repr__ = _list_form
@@ -858,7 +867,7 @@ def _expand_gdn() -> list[GdnCase]:
             case.num_v_heads,
             case.head_v_dim,
             _tuple_or_none(case.batch_size_list),
-            _tuple_or_none(case.seq_len_list) if case.phase == "context" else None,
+            _tuple_or_none(case.seq_len_list) if case.phase in ("context", "verify") else None,
             case.model_name,
             case.mamba_ssm_dtype,
         )
@@ -869,6 +878,80 @@ def _expand_gdn() -> list[GdnCase]:
 def _gdn_rows_without_state_dtype(case: GdnCase, sm_version: int | None, runner: str | None) -> list[list]:
     """TRT-LLM's and vLLM's GDN run functions take no SSM state dtype; they run the float32 state."""
     return [[list(value) if isinstance(value, tuple) else value for value in case[:10]]]
+
+
+def _sglang_gdn_dispatch(case: GdnCase, sm_version: int | None) -> str | tuple[str, ...]:
+    """The GDN kernel backend SGLang serves a case on (Source: sglang v0.5.23).
+
+    Prefill: "auto" is the backend SGLang resolves by default
+    (collect_gdn._resolve_flashinfer_gdn_prefill mirrors
+    srt/layers/attention/linear/gdn_backend.py:191-236). On SM100/103 that default
+    takes FlashInfer only up to an 8192-token chunk (:205-221), and serving's default
+    chunk is 16384 on those GPUs (arg_groups/memory_hook.py:159-167), so it is Triton;
+    an explicit --linear-attn-prefill-backend flashinfer wins whatever the chunk
+    (layers/attention/linear/utils.py:81-94). A bfloat16-state context case with
+    128/128 heads there is also timed on "flashinfer". On SM90 the default already
+    takes FlashInfer for a float32 state (chunk bound 32768).
+
+    Decode: on SM100/103 a bfloat16 state flips the default decode backend to
+    FlashInfer (srt/arg_groups/attention_hook.py:288-307; capability major 10
+    exactly), and FlashInfer decode on SM100+ refuses any other state
+    (:334-345), so a float32 state stays on Triton there. On SM90 the default
+    is Triton for both states; a deployment that passes
+    ``--linear-attn-decode-backend flashinfer`` with the float32 state (the
+    pool dtype FlashInfer's SM90 path keeps, kernels/gdn_flashinfer.py:1-9)
+    runs FlashInferGDNKernel.decode's gather/scatter path
+    (kernels/gdn_flashinfer.py:207-208, 387-480), so a float32 SM90 case is
+    timed on both kernels. Every other case runs Triton.
+
+    Verify (speculative target-verify, GDNAttnBackend.forward_extend in
+    TARGET_VERIFY mode, srt/layers/attention/linear/gdn_backend.py:948-1228): the
+    recurrence runs on one of three lanes.
+      * "replayssm": --enable-linear-replayssm-spec allocates the spec ring
+        (mem_cache/memory_pool.py MambaPool, :760-862) and verify runs
+        _replayssm_target_verify -> gdn_replayssm_spec_decode (:1104-1137,
+        :1441-1527), a Triton kernel on every SM and for either state dtype
+        (arg_groups/attention_hook.py:450-524 warns, not refuses, a non-fp32
+        state). B300/GB300 and H200 TP2 serving enable it.
+      * "flashinfer": FlashInferGDNKernel.target_verify, the FlashInfer MTP
+        kernel (gated_delta_rule_mtp; kernels/gdn_flashinfer.py:211, 600-730),
+        when the verify backend resolves to flashinfer: unset, it follows the
+        decode backend (layers/attention/linear/utils.py:96-99), so the SM100/103
+        bfloat16 default (decode flips to FlashInfer, attention_hook.py:288-307)
+        and an SM90 float32 server with --linear-attn-decode-backend flashinfer
+        (H200 serving without ReplaySSM) run it; on SM100+ it refuses a
+        non-bfloat16 state (attention_hook.py:367-377), and the kernel supports
+        verify on SM 9 and 10 only (gdn_flashinfer.py:211).
+      * "triton": TritonGDNKernel.target_verify (fused_sigmoid_gating_delta_rule_update
+        with per-draft intermediate states, kernels/gdn_triton.py:217-257), the
+        default everywhere else (GDNKernelDispatcher, gdn_backend.py:347-362).
+    The default lane is listed first; it also times the split and the Conv1D
+    update, which every lane runs the same way (collect_gdn.run_gdn_verify_benchmark).
+    """
+    major = None if sm_version is None else sm_version // 10
+    if case.phase == "verify":
+        if major == 10 and case.mamba_ssm_dtype == "bfloat16":
+            return ("flashinfer", "replayssm")
+        if major == 9 and case.mamba_ssm_dtype == "float32":
+            return ("triton", "flashinfer", "replayssm")
+        return ("triton", "replayssm")
+    if case.phase != "generation":
+        flashinfer_prefill = (
+            major == 10 and case.mamba_ssm_dtype == "bfloat16" and case.head_k_dim == case.head_v_dim == 128
+        )
+        return ("auto", "flashinfer") if flashinfer_prefill else "auto"
+    if major == 10 and case.mamba_ssm_dtype == "bfloat16":
+        return "flashinfer"
+    if major == 9 and case.mamba_ssm_dtype == "float32":
+        return ("triton", "flashinfer")
+    return "triton"
+
+
+def _sglang_gdn_rows(case: GdnCase, sm_version: int | None, runner: str | None) -> list[list]:
+    """SGLang's run_gdn_torch takes the case, then the kernel backend or verify lane its dispatch names (None: auto)."""
+    return [
+        [*(list(value) if isinstance(value, tuple) else value for value in case), None if runner == "auto" else runner]
+    ]
 
 
 class KdaCase(NamedTuple):
@@ -2129,12 +2212,22 @@ _DSV4_ARCHITECTURE = "DeepseekV4ForCausalLM"
 # contract change (SDK pricing, aiconfigurator#1580), not a pin-bump item: a pin
 # bump keeps these two sites and only notes framework-specific gaps at the
 # collectors. Reopen it with an end-to-end measurement that shows the gap.
+#
+# Qwen3.8-Flash-Next (Qwen4ExpForConditionalGeneration) runs SGLang's GatedResidual:
+# a read is mix (own norm) or, after a fused write, mix_prenormed; a write is
+# combine or, when attention DP/CP and MoE EP are 1 without an all-to-all,
+# combine_and_normalize (collector/sglang/collect_mhc_module.py, Qwen4-Exp section).
 _MHC_SITES = {
     _DSV4_ARCHITECTURE: ("pre", "post"),
     "Glm5NextForConditionalGeneration": ("pre", "post", "fused_post_pre", "expand", "contract"),
+    "Qwen4ExpForConditionalGeneration": ("mix", "combine", "mix_prenormed", "combine_and_normalize"),
 }
 # The case-ID prefix of each architecture's rows.
-_MHC_ID_PREFIX = {_DSV4_ARCHITECTURE: "mhc", "Glm5NextForConditionalGeneration": "mhc_glm5next"}
+_MHC_ID_PREFIX = {
+    _DSV4_ARCHITECTURE: "mhc",
+    "Glm5NextForConditionalGeneration": "mhc_glm5next",
+    "Qwen4ExpForConditionalGeneration": "mhc_qwen4exp",
+}
 
 
 class MhcCase(NamedTuple):
@@ -2197,6 +2290,283 @@ def _sglang_mhc_rows(case: MhcCase, sm_version: int | None, runner: str | None) 
             "params": [case.site, case.model_name, *architecture],
         }
     ]
+
+
+# --- Qwen3.8-Flash-Next modules: qwen38_module (SGLang) -----------------------------
+
+_QWEN38_COMPONENTS = ("qsa", "qsa_indexer", "ple", "ple_gather")
+# A field a component does not have (the PLE rows' attention dtypes, the QSA rows' table dtype).
+_QWEN38_NONE = "none"
+
+
+class Qwen38ModuleCase(NamedTuple):
+    """One timed point of a Qwen3.8-Flash-Next module (one qwen38_module_perf row).
+
+    ``component`` is qsa, qsa_indexer, ple or ple_gather; ``role`` target. QSA context:
+    each of ``batch_size`` requests extends ``x`` new tokens over ``prefix`` cached ones;
+    QSA generation: one decode token per request at absolute KV length ``x`` (prefix 0);
+    QSA verify (MTP target verify): each request verifies ``x - prefix`` draft tokens
+    over ``prefix`` cached ones, so its last query token attends ``x`` KV entries.
+    QSA indexer (generation): the indexer's score kernel on ``batch_size`` query rows,
+    4 per request, one request at absolute KV length ``x`` and the others at ``prefix``.
+    PLE rows are token-major: context is one request of ``x`` tokens (batch 1,
+    prefix 0), generation is ``batch_size`` decode tokens (x 1, prefix 0).
+    """
+
+    component: str
+    phase: str
+    role: str
+    tp_size: int
+    kv_cache_dtype: str
+    indexer_dtype: str
+    ple_table_dtype: str
+    batch_size: int
+    prefix: int
+    x: int
+    model_path: str
+
+    __str__ = __repr__ = _list_form
+
+
+_QWEN38_GROUP = (
+    "model_path",
+    "component",
+    "phase",
+    "role",
+    "tp_size",
+    "kv_cache_dtype",
+    "indexer_dtype",
+    "ple_table_dtype",
+)
+
+
+def _qwen38_qsa_points(phase: str, sweep: dict, max_position: int) -> list[tuple[int, int, int]]:
+    """The (batch, prefix, x) QSA points of one phase within the sweep's budgets and the model's context."""
+    if phase == "context":
+        return [
+            (batch, prefix, x)
+            for batch in sweep["qsa_context_batch_sizes"]
+            for prefix in sweep["qsa_context_prefix_lengths"]
+            for x in sweep["qsa_context_new_tokens"]
+            if batch * x <= int(sweep["qsa_context_max_new_tokens"])
+            and batch * (x + prefix) <= int(sweep["qsa_context_max_kv_tokens"])
+            and prefix + x <= max_position
+        ]
+    if phase == "verify":
+        # The draft width rides in the point as x - prefix, so the context and decode
+        # cases keep their identity.
+        return [
+            (int(batch), int(x) - int(q_len), int(x))
+            for q_len in sweep["qsa_verify_query_lengths"]
+            for batch in sweep["qsa_verify_batch_sizes"]
+            for x in sweep["qsa_verify_kv_lengths"]
+            if int(q_len) < int(x) <= max_position
+        ]
+    return [
+        (batch, 0, x)
+        for batch in sweep["qsa_generation_batch_sizes"]
+        for x in sweep["qsa_generation_kv_lengths"]
+        if batch * x <= int(sweep["qsa_generation_max_kv_tokens"]) and x <= max_position
+    ]
+
+
+_NO_QWEN38_WIDE = {"qsa_generation_batch_sizes": []}
+
+
+def _qwen38_wide_decode_batches(sweep: dict) -> set[int]:
+    """The wide QSA decode batch sizes, which no regular decode batch may repeat."""
+    wide = {int(batch) for batch in sweep.get("qsa_generation_wide_batch_sizes", [])}
+    overlap = wide & {int(batch) for batch in sweep["qsa_generation_batch_sizes"]}
+    if overlap:
+        raise ValueError(f"qsa_generation_wide_batch_sizes repeat decode batch sizes {sorted(overlap)}")
+    return wide
+
+
+def _qwen38_wide_decode_points(sweep: dict, max_position: int) -> list[tuple[int, int, int]]:
+    """The (batch, 0, x) wide QSA decode points, up to the wide cap and with no KV-token budget
+    (the worker refuses what the KV pool cannot hold): every wide batch at every decode KV
+    length, then the regular batches' points beyond the decode budget."""
+    cap = min(max_position, int(sweep.get("qsa_generation_wide_max_kv_length", max_position)))
+    lengths = [int(x) for x in sweep["qsa_generation_kv_lengths"] if int(x) <= cap]
+    budget = int(sweep["qsa_generation_max_kv_tokens"])
+    wide = [(batch, 0, x) for batch in sorted(_qwen38_wide_decode_batches(sweep)) for x in lengths]
+    beyond = [
+        (int(batch), 0, x) for batch in sweep["qsa_generation_batch_sizes"] for x in lengths if int(batch) * x > budget
+    ]
+    return wide + beyond
+
+
+# A wide QSA decode point from this KV length on fills millions of cache tokens through the
+# layer's prefill before it is timed (192 x 32768 = 6.3M; minutes at batch 512), so it takes
+# a module build of its own: collect.py checkpoints per build, and a timeout then loses
+# that one point. Shorter points of one wide batch share a build.
+_QWEN38_WIDE_SOLO_KV_LENGTH = 32768
+
+
+def _qwen38_wide_decode_keys(sweep: dict, shards: list[int]) -> set[tuple[int, str, str]]:
+    """The (tp, kv dtype, indexer dtype) decode keys that take the wide batches; each declared
+    value must be one the model row's shards and the decode sweep already plan."""
+    declared = {
+        "qsa_generation_wide_tp_sizes": ([int(tp) for tp in sweep.get("qsa_generation_wide_tp_sizes", [])], shards),
+        "qsa_generation_wide_kv_cache_dtypes": (
+            [str(dtype) for dtype in sweep.get("qsa_generation_wide_kv_cache_dtypes", [])],
+            sweep["kv_cache_dtypes"],
+        ),
+        "qsa_generation_wide_indexer_dtypes": (
+            [str(dtype) for dtype in sweep.get("qsa_generation_wide_indexer_dtypes", [])],
+            sweep["indexer_dtypes"],
+        ),
+    }
+    for name, (values, planned) in declared.items():
+        if not set(values) <= set(planned):
+            raise ValueError(f"{name} {values} must be among the decode rows' {sorted(planned)}")
+    tps, kvs, indexers = (values for values, _planned in declared.values())
+    return {(tp, kv, indexer) for tp in tps for kv in kvs for indexer in indexers}
+
+
+def _qwen38_indexer_points(sweep: dict, max_position: int) -> list[tuple[int, int, int]]:
+    """The (rows, L_short, L_long) points of the QSA indexer kernel: each declared grid's
+    rows crossed with its (L_short, L_long) pairs, within the model's context."""
+    points = []
+    for grid in sweep["qsa_indexer_grids"]:
+        for short, long in grid["length_pairs"]:
+            if not int(short) <= int(long):
+                raise ValueError(f"qsa_indexer length pair {[short, long]} needs L_short <= L_long")
+            if int(long) <= max_position:
+                points += [(int(rows), int(short), int(long)) for rows in grid["rows"]]
+    return points
+
+
+def _expand_qwen38_module() -> list[Qwen38ModuleCase]:
+    """Every QSA and PLE point of each Qwen4-Exp model row, one module build after another.
+
+    A row declares the checkpoint (its aliases share the module: attention and PLE
+    projections are BF16 and the PLE table FP8 in every declared artifact), its
+    attention TP shards and its PLE table dtype; the base sweep gives the points.
+    QSA runs every phase (prefill, decode and MTP target verify) on every TP shard, KV
+    dtype and indexer dtype; collector/skips.py leaves SGLang's verify cases out. QSA
+    decode also runs the wide batches on their declared TP sizes, KV dtypes and indexer
+    dtypes, without the decode KV-token budget.
+    ``qsa_indexer`` runs every TP shard on each declared indexer dtype, as ``ple`` does:
+    the indexer is replicated across attention TP (a ReplicatedLinear with unsharded
+    heads, layers/attention/qsa/qsa_indexer.py:82-88), so its score kernel's inputs are
+    the same on every rank and the TP size labels the row with the rank it times, as the
+    QSA op's key reads it. Its declared KV-cache dtype is serving's and only labels the
+    row: the kernel reads only the compressed index keys.
+    ``ple`` runs every TP shard:
+    the rank's PLE compute is replicated across attention TP, so each row times the
+    same module, and the vocabulary-shard all-reduce stays out of the local-compute
+    scope. ``ple_gather`` runs TP 1 only: a TP>1 rank gathers from a vocabulary
+    shard that a single-GPU collector cannot build without fabricating its range
+    (collector/sglang/collect_qwen38_module.py).
+    """
+    sweep = get_base_common_case_values("qwen38_module")
+    if not sweep:
+        raise RuntimeError(f"{BASE_OP_CASES_DIR} is missing common_case_values.qwen38_module")
+    cases = []
+    for row in _model_case_values("qwen38_module"):
+        model_path = str(row["model_path"])
+        max_position = int(row["max_position_embeddings"])
+        shards = [int(tp) for tp in row["tensor_parallel_sizes"]]
+        ple_dtypes = [str(dtype) for dtype in row["ple_table_dtypes"]]
+        wide_points = _qwen38_wide_decode_points(sweep, max_position)
+        wide_keys = _qwen38_wide_decode_keys(sweep, shards)
+        for phase in ("context", "generation", "verify"):
+            points = _qwen38_qsa_points(phase, sweep, max_position)
+            for tp in shards:
+                for kv_dtype in sweep["kv_cache_dtypes"]:
+                    for indexer_dtype in sweep["indexer_dtypes"]:
+                        # A decode group's wide points follow its regular ones, so the
+                        # group's cases stay contiguous.
+                        wide = phase == "generation" and (tp, kv_dtype, indexer_dtype) in wide_keys
+                        cases += [
+                            Qwen38ModuleCase(
+                                "qsa", phase, "target", tp, kv_dtype, indexer_dtype, _QWEN38_NONE, *point, model_path
+                            )
+                            for point in points + (wide_points if wide else [])
+                        ]
+        indexer_points = _qwen38_indexer_points(sweep, max_position)
+        for tp in shards:
+            for kv_dtype in sweep["qsa_indexer_kv_cache_dtypes"]:
+                for indexer_dtype in sweep["qsa_indexer_dtypes"]:
+                    cases += [
+                        Qwen38ModuleCase(
+                            "qsa_indexer",
+                            "generation",
+                            "target",
+                            tp,
+                            str(kv_dtype),
+                            str(indexer_dtype),
+                            _QWEN38_NONE,
+                            *point,
+                            model_path,
+                        )
+                        for point in indexer_points
+                    ]
+        for component, component_shards in (("ple", shards), ("ple_gather", [1])):
+            for phase in ("context", "generation"):
+                points = (
+                    [(1, 0, int(tokens)) for tokens in sweep["ple_context_tokens"]]
+                    if phase == "context"
+                    else [(int(batch), 0, 1) for batch in sweep["ple_generation_batch_sizes"]]
+                )
+                for tp in component_shards:
+                    for ple_dtype in ple_dtypes:
+                        cases += [
+                            Qwen38ModuleCase(
+                                component,
+                                phase,
+                                "target",
+                                tp,
+                                _QWEN38_NONE,
+                                _QWEN38_NONE,
+                                ple_dtype,
+                                *point,
+                                model_path,
+                            )
+                            for point in points
+                        ]
+    return cases
+
+
+def _sglang_qwen38_rows(cases: list[Qwen38ModuleCase], sm_version: int | None) -> list[tuple[list, tuple]]:
+    """One run_qwen38_module_worker task per module build: a QSA prefill batch, every
+    point of one QSA verify draft width, the regular or the wide points of a QSA decode
+    group, or every point of a QSA indexer or PLE group (a QSA indexer row builds no
+    module: it times the kernel alone).
+
+    A verify build sizes its CUDA-graph state by its draft width (q_len tokens per
+    request), so a row holds one width. A build sizes its KV pool for its largest point,
+    so the wide decode points (qsa_generation_wide_batch_sizes, and regular batches past
+    the decode KV-token budget) take builds of their own and leave the regular decode
+    build unchanged: one per wide batch, and one per wide point from
+    _QWEN38_WIDE_SOLO_KV_LENGTH on. A row keeps
+    the module key, then the [batch, prefix, x] points, shortest prefix and fewest
+    tokens first, so a fault at a long point leaves the shorter ones measured.
+    """
+    sweep = get_base_common_case_values("qwen38_module") or _NO_QWEN38_WIDE
+    wide = _qwen38_wide_decode_batches(sweep)
+    budget = sweep.get("qsa_generation_max_kv_tokens")
+    tasks: dict[tuple, list[Qwen38ModuleCase]] = {}
+    for case in cases:
+        if (case.component, case.phase) == ("qsa", "context"):
+            split = case.batch_size
+        elif case.phase == "verify":
+            split = case.x - case.prefix
+        elif (case.component, case.phase) == ("qsa", "generation") and (
+            case.batch_size in wide or (budget is not None and case.batch_size * case.x > int(budget))
+        ):
+            solo = case.x if case.x >= _QWEN38_WIDE_SOLO_KV_LENGTH else 0
+            split = ("wide", case.batch_size, solo)
+        else:
+            split = 0
+        key = tuple(getattr(case, field) for field in _QWEN38_GROUP)
+        tasks.setdefault((*key, split), []).append(case)
+    rows = []
+    for (model, component, phase, role, tp, kv, indexer, ple, _split), members in tasks.items():
+        points = sorted(([case.batch_size, case.prefix, case.x] for case in members), key=lambda p: (p[1], p[0] * p[2]))
+        rows.append(([component, phase, role, tp, kv, indexer, ple, model, points], tuple(members)))
+    return rows
 
 
 # --- Attention ----------------------------------------------------------------
@@ -2519,7 +2889,12 @@ OP_PLANS: dict[str, OpPlan] = {
         _expand_gdn,
         dtype_field="dtype",
         group_fields=GdnCase._fields,
-        rows={"trtllm": _gdn_rows_without_state_dtype, "vllm": _gdn_rows_without_state_dtype},
+        dispatch={"sglang": _sglang_gdn_dispatch},
+        rows={
+            "sglang": _sglang_gdn_rows,
+            "trtllm": _gdn_rows_without_state_dtype,
+            "vllm": _gdn_rows_without_state_dtype,
+        },
     ),
     "kda": OpPlan(KdaCase, _expand_kda, dtype_field="dtype", group_fields=KdaCase._fields),
     "mamba2": OpPlan(Mamba2Case, _expand_mamba2, dtype_field="dtype", group_fields=Mamba2Case._fields),
@@ -2580,6 +2955,13 @@ OP_PLANS: dict[str, OpPlan] = {
     ),
     "mla_bmm_gen_post": OpPlan(
         MlaBmmCase, _mla_bmm_expand("mla_bmm_gen_post"), dtype_field="dtype", group_fields=MlaBmmCase._fields
+    ),
+    "qwen38_module": OpPlan(
+        Qwen38ModuleCase,
+        _expand_qwen38_module,
+        dtype_field=("kv_cache_dtype", "indexer_dtype", "ple_table_dtype"),
+        group_fields=_QWEN38_GROUP,
+        batch_rows={"sglang": _sglang_qwen38_rows},
     ),
     "mhc_module": OpPlan(
         MhcCase,

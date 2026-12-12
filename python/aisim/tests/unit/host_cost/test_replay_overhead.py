@@ -23,6 +23,7 @@ from aisim_core.data.host_cost import (
     write_unqueued_entry,
 )
 from aisim_core.host_cost import replay
+from aisim_core.host_cost.lookup import tokenizer_key
 
 pytestmark = pytest.mark.unit
 
@@ -31,7 +32,7 @@ QWEN = "Qwen/Qwen3.5-397B-A17B"
 GLM = "nvidia/GLM-5.3-NVFP4"
 
 
-def _tokenizer_run(tmp_path, name, *, framework, version, tokenizer, per_token_us, base_ms=0.0):
+def _tokenizer_run(tmp_path, name, *, framework, version, tokenizer, per_token_us, base_ms=0.0, cpu=CPU):
     rng = random.Random(name)
     rows = []
     for index in range(60):
@@ -59,7 +60,7 @@ def _tokenizer_run(tmp_path, name, *, framework, version, tokenizer, per_token_u
         "tokenizer_class": "Tokenizer",
         "tokenizer_is_fast": True,
         "tokenizer_workers": 1,
-        "host": {"cpu_model": CPU, "cpu_threads": 192},
+        "host": {"cpu_model": cpu, "cpu_threads": 192},
     }
     (run / "environment.json").write_text(json.dumps(environment))
     return run
@@ -212,6 +213,38 @@ def test_both_measured_deployments_read_tokenization_and_unqueued_overhead(local
 )
 def test_unmeasured_deployments_have_no_default(local, kwargs):
     assert _measured(**kwargs) is None
+
+
+QWEN38_CHECKPOINTS = (
+    "Qwen/Qwen3.8-Flash-Next-FP8",
+    "RadixArk/Qwen3.8-Flash-Next-NVFP4",
+    "nvidia/Qwen3.8-Flash-Next-NVFP4",
+)
+
+
+def test_every_qwen38_checkpoint_reads_the_grace_measurement_by_its_lscpu_name(dataset, tmp_path, monkeypatch):
+    root = _copy(dataset, tmp_path)
+    # lscpu's model name on a GB300 host, as the collector records it.
+    grace = "Neoverse-V2"
+    run = _tokenizer_run(
+        tmp_path, "qwen38", framework="sglang", version="0.5.23", tokenizer="qwen38", per_token_us=1.4, cpu=grace
+    )
+    # Measured from a repository that is none of the served checkpoints, so each one resolves through the mapping.
+    path = write_entry(root, run, system="gb300", model="example/qwen38-tokenizer", gpu_time=None)
+    register_entries(root, [path])
+    monkeypatch.setenv(replay.LOCAL_ENV, str(root))
+    expected = Manifest.model_validate_json((root / path).read_bytes()).configuration_id
+    for model in QWEN38_CHECKPOINTS:
+        assert tokenizer_key(model, []) == "qwen38"
+        measured = _measured(backend="sglang", backend_version="0.5.23", system="gb300", host_cpu=grace, model=model)
+        assert measured.provenance["tokenization"]["configuration_id"] == expected
+        assert measured.tokenization["per_input_token_us"] == pytest.approx(1.4, rel=0.01)
+    # The /proc/cpuinfo IDs lscpu derives that name from are not a host CPU name: nothing matches them.
+    fingerprint = "ARM CPU implementer 0x41 part 0xd4f"
+    model = QWEN38_CHECKPOINTS[-1]
+    assert (
+        _measured(backend="sglang", backend_version="0.5.23", system="gb300", host_cpu=fingerprint, model=model) is None
+    )
 
 
 CONFIG = {

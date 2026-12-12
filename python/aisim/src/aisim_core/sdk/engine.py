@@ -174,6 +174,12 @@ from aisim_core.sdk.rust_engine_step import (
 #   `architecture` between `scale_factor` and `num_heads` (positional bincode),
 #   so Qwen QSA rows resolve on their own identity instead of the hardcoded M3
 #   architecture.
+# - 34 (Qwen3.8-Flash-Next on SGLang; claimed 33 on its branch, renumbered
+#   after the MSA architecture identity took 33): the Qwen3.8 module ops, the prefill host floor,
+#   the MTP graph term and the TokenSwitch token-count branch; GdnOp's SGLang
+#   lane and verify-phase fields; EngineConfig carries the engine-wide
+#   `linear_attention_{prefill,decode,verify}_backend` selectors and
+#   `linear_attention_replayssm_spec`.
 # Single owner: the Rust crate constant. Python re-exports it for
 # diagnostics/tests instead of declaring a twin to keep in sync.
 # Schema 30 adds P2P fabric selectors and independent AFD F-node width.
@@ -417,6 +423,11 @@ def _engine_config_dict(
         "backend_version": _literal_backend_version(system, backend, backend_version, systems_path, database),
         "fpm_parquet_path": fpm_parquet_path,
         "moe_kernel_source": getattr(cfg, "moe_kernel_source", None),
+        "linear_attention_prefill_backend": getattr(cfg, "linear_attention_prefill_backend", None),
+        "linear_attention_decode_backend": getattr(cfg, "linear_attention_decode_backend", None),
+        "linear_attention_verify_backend": getattr(cfg, "linear_attention_verify_backend", None),
+        "linear_attention_replayssm_spec": bool(getattr(cfg, "linear_attention_replayssm_spec", False)),
+        "cuda_graph_backend_prefill": getattr(cfg, "cuda_graph_backend_prefill", None),
         "kv_block_size": kv_block_size,
         "forward_model": getattr(model, "forward_model", getattr(cfg, "forward_model", None)),
         "decoder_replay": bool(getattr(cfg, "decoder_replay", False)),
@@ -539,6 +550,11 @@ def compile_engine(
     comm_quant_mode: str | None = None,
     attention_backend: str | None = None,
     moe_kernel_source: str | None = None,
+    linear_attention_prefill_backend: str | None = None,
+    linear_attention_decode_backend: str | None = None,
+    linear_attention_verify_backend: str | None = None,
+    linear_attention_replayssm_spec: bool = False,
+    cuda_graph_backend_prefill: str | None = None,
     moe_backend: str | None = None,
     enable_eplb: bool = False,
     wideep_num_slots: int | None = None,
@@ -568,6 +584,18 @@ def compile_engine(
     ``engine_spec_bincode_from_json`` pyfunction. ``encoder_parallel`` (``"tp"``
     or ``"dp"``) additionally compiles the model's vision tower with that layout
     so the engine can price encoder calls; it requires a VL model.
+    ``linear_attention_prefill_backend`` and ``linear_attention_decode_backend``
+    (``"triton"`` or ``"flashinfer"``) force SGLang's Gated DeltaNet kernel lane
+    per phase; ``None`` keeps SGLang's default, which the Rust lookup resolves.
+    They require backend ``sglang``, a GDN model and op-level estimation.
+    ``linear_attention_verify_backend`` (SGLang ``--linear-attn-verify-backend``,
+    ``None`` follows the decode lane) and ``linear_attention_replayssm_spec``
+    (``--enable-linear-replayssm-spec``) have the same requirements; the engine
+    configuration carries them and the Rust engine validates them.
+    ``cuda_graph_backend_prefill`` (SGLang ``--cuda-graph-backend-prefill``:
+    ``"breakable"``, ``"full"`` or ``"disabled"``; ``None`` is unknown) requires
+    backend ``sglang`` and op-level estimation; the Qwen3.8-Flash-Next prefill
+    host floor prices it.
 
     ``fpm_profile`` supplies independent decoder metadata and rank-local
     resource bounds. This is internal compilation plumbing: the canonical
@@ -641,6 +669,18 @@ def compile_engine(
     if profile is not None:
         if moe_kernel_source is not None:
             raise InvalidEngineConfigurationError("FPM profiles do not support moe_kernel_source")
+        if (
+            linear_attention_prefill_backend is not None
+            or linear_attention_decode_backend is not None
+            or linear_attention_verify_backend is not None
+            or linear_attention_replayssm_spec
+        ):
+            raise InvalidEngineConfigurationError(
+                "FPM profiles do not support linear_attention_prefill_backend, linear_attention_decode_backend, "
+                "linear_attention_verify_backend or linear_attention_replayssm_spec"
+            )
+        if cuda_graph_backend_prefill is not None:
+            raise InvalidEngineConfigurationError("FPM profiles do not support cuda_graph_backend_prefill")
         direct_sglang_dcp1 = (
             backend == "sglang"
             and type(dcp_size) is int
@@ -753,6 +793,11 @@ def compile_engine(
             forward_model=forward_model,
             attention_backend=attention_backend,
             moe_kernel_source=moe_kernel_source,
+            linear_attention_prefill_backend=linear_attention_prefill_backend,
+            linear_attention_decode_backend=linear_attention_decode_backend,
+            linear_attention_verify_backend=linear_attention_verify_backend,
+            linear_attention_replayssm_spec=linear_attention_replayssm_spec,
+            cuda_graph_backend_prefill=cuda_graph_backend_prefill,
             moe_backend=moe_backend,
             enable_eplb=enable_eplb,
             wideep_num_slots=wideep_num_slots,

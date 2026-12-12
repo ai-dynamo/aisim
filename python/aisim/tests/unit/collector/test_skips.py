@@ -223,3 +223,18 @@ def test_vllm_plans_mxfp8_activation_moe_for_deepseek_v4_only(monkeypatch):
     assert {"openai/gpt-oss-120b", "openai/gpt-oss-20b", "moonshotai/Kimi-K3"} <= vllm
     sglang = {case.model_name for case in plan("moe", "sglang", 100).cases if case.moe_type == "w4a8_mxfp4_mxfp8"}
     assert {"openai/gpt-oss-120b", "moonshotai/Kimi-K3"} <= sglang
+
+
+def test_zipf_moe_cases_run_on_sglang_only():
+    from collector.op_plans import MoeCase
+
+    def case(distribution, alpha):
+        return MoeCase("fp8_block", (32,), 2560, 640, 10, 512, 1, 2, "Qwen/Qwen3.8-Flash-Next-FP8", distribution, alpha)
+
+    zipf, power_law = case("zipf", 1.04), case("power_law", 1.2)
+    for sm in (90, 100, 103, 120):
+        for backend in ("trtllm", "vllm"):
+            kept, skipped = filter_cases([zipf, power_law], backend, "moe", sm)
+            assert kept == [power_law]
+            assert [(entry["op"], region) for _case, entry, region in skipped] == [("moe", "distribution=zipf")]
+        assert filter_cases([zipf, power_law], "sglang", "moe", sm)[0] == [zipf, power_law]

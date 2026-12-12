@@ -8,6 +8,9 @@
 Covers:
 - _round_robin_adjust_per_rank: device preservation and exact-total invariant
 - _generate_power_law_distribution: sum == num_tokens * topk, per-expert upper bound
+- zipf_topk_ids / zipf_logits: the torch draws the routing core takes,
+  reproducible draws, the logits and the CPU draw (the core's statistics are in
+  test_helper_zipf_routing.py, which needs no torch)
 
 The add_sequence_batch shim in collect_mla._run_attn_for_backend is embedded
 inside a large function that takes live TRT-LLM objects; testing it in isolation
@@ -25,6 +28,10 @@ with real_torch() as torch:
     from collector.helper import (
         _generate_power_law_distribution,
         _round_robin_adjust_per_rank,
+        _zipf_topk_ids_from_draws,
+        zipf_logits,
+        zipf_routing_generator,
+        zipf_topk_ids,
     )
 
 pytestmark = pytest.mark.unit
@@ -144,3 +151,48 @@ def test_power_law_distribution_assignment_shape():
     num_tokens, num_experts, topk, ep, alpha = 128, 8, 2, 2, 1.5
     _, assignments = _generate_power_law_distribution(num_tokens, num_experts, topk, ep, alpha)
     assert assignments.shape == (num_tokens, topk)
+
+
+# ---------------------------------------------------------------------------
+# zipf_topk_ids / zipf_logits
+# ---------------------------------------------------------------------------
+
+
+def test_zipf_topk_ids_feeds_the_core_the_points_draws_in_order():
+    # The generator yields the expert order, then the uniforms; the core turns them into the routing.
+    generator = zipf_routing_generator(32)
+    order = torch.randperm(512, generator=generator)
+    uniform = torch.rand(32, 512, generator=generator, dtype=torch.float64)
+    expected = _zipf_topk_ids_from_draws(order.numpy(), uniform.numpy(), 10, 2, 1.04)
+    topk_ids = zipf_topk_ids(32, 512, 10, 2, 1.04, zipf_routing_generator(32))
+    assert topk_ids.dtype == torch.int64 and topk_ids.device.type == "cpu"
+    assert topk_ids.tolist() == expected.tolist()
+
+
+def test_zipf_routing_draws_are_reproducible_per_token_point():
+    first = [zipf_topk_ids(8, 512, 10, 2, 1.04, zipf_routing_generator(8)) for _ in range(2)]
+    assert torch.equal(*first)
+    generator = zipf_routing_generator(8)
+    draws = [zipf_topk_ids(8, 512, 10, 2, 1.04, generator) for _ in range(2)]
+    assert torch.equal(draws[0], first[0])
+    assert not torch.equal(draws[0], draws[1])  # the draws of one point differ
+    # Another token point has its own seed.
+    assert not torch.equal(zipf_topk_ids(8, 512, 10, 2, 1.04, zipf_routing_generator(12)), first[0])
+
+
+def test_zipf_logits_route_each_token_to_its_drawn_experts():
+    topk_ids = zipf_topk_ids(16, 64, 4, 2, 1.04, zipf_routing_generator(16))
+    logits = zipf_logits(16, 64, 4, 2, 1.04, zipf_routing_generator(16))
+    assert logits.shape == (16, 64) and logits.dtype == torch.bfloat16
+    chosen = logits.float().topk(4, dim=-1).indices
+    assert [set(row) for row in chosen.tolist()] == [set(row) for row in topk_ids.tolist()]
+
+
+def test_zipf_routing_draws_on_the_cpu_under_a_device_default():
+    # The SGLang worker sets the default device to its GPU before drawing.
+    torch.set_default_device("meta")
+    try:
+        topk_ids = zipf_topk_ids(4, 512, 10, 2, 1.04, zipf_routing_generator(4))
+    finally:
+        torch.set_default_device("cpu")
+    assert topk_ids.device.type == "cpu"

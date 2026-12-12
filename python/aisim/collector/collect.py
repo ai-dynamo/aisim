@@ -3139,27 +3139,11 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _git_collector_ref(repo_root: Path) -> str:
-    """The repo SHA the collector ran from (design §5), "unknown" outside a repo.
+    """The repo SHA the collector ran from (provenance.collector_ref, which standalone
+    collectors' records share)."""
+    from collector import provenance
 
-    ``AISIM_COLLECTOR_REF`` (legacy ``AIC_COLLECTOR_REF``) wins when set: the
-    framework images carry no git, so pipelines that check the collector out
-    by SHA pass it in; without it every shard run records 'unknown'.
-    """
-    forced = (os.environ.get("AISIM_COLLECTOR_REF") or os.environ.get("AIC_COLLECTOR_REF") or "").strip()
-    if forced:
-        return forced
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return result.stdout.strip()
-    except (OSError, subprocess.CalledProcessError) as error:
-        logger.warning(f"collector_ref: `git rev-parse HEAD` failed ({error}); recording 'unknown'")
-        return "unknown"
+    return provenance.collector_ref(repo_root)
 
 
 def _split_image_digest(image_ref: str) -> tuple[str, str | None]:

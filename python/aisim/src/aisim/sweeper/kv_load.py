@@ -16,6 +16,9 @@ from .kv_estimate import DEFAULT_MEMORY_FRACTION, NoGroupedKVCapacity, estimate_
 from .parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
 from .sample import sample_systems_paths
 
+# Boolean engine controls whose ``False`` default stays out of KV requests.
+_BOOLEAN_CONTROLS = frozenset({"enable_eplb", "linear_attention_replayssm_spec"})
+
 
 class InfeasibleKVCapacity(ValueError):
     """A candidate's selected shape and batching leave no usable KV capacity."""
@@ -125,7 +128,7 @@ def _role_capacity_tokens(
             name: resolved.get(name, sample.get(name))
             for name in ENGINE_MODEL_CONTROL_FIELDS
             if resolved.get(name, sample.get(name)) is not None
-            and not (name == "enable_eplb" and resolved.get(name, sample.get(name)) is False)
+            and not (name in _BOOLEAN_CONTROLS and resolved.get(name, sample.get(name)) is False)
         }
         vision = sample.get(f"{role}_vision")
         if vision is not None:
@@ -219,7 +222,7 @@ def _role_grouped_budget(
         name: resolved.get(name, sample.get(name))
         for name in ENGINE_MODEL_CONTROL_FIELDS
         if resolved.get(name, sample.get(name)) is not None
-        and not (name == "enable_eplb" and resolved.get(name, sample.get(name)) is False)
+        and not (name in _BOOLEAN_CONTROLS and resolved.get(name, sample.get(name)) is False)
     }
     try:
         budget = estimate_grouped_cache_budget(

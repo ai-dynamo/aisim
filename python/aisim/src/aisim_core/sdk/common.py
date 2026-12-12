@@ -435,6 +435,16 @@ class Qwen4ExpConfig:
     moe_inter_size: int = 0
     shared_expert_inter_size: int = 0
     mtp_num_hidden_layers: int = 0
+    # Per-layer n-gram table rows are padded to this multiple (SGLang
+    # ``Qwen4ExpPLEEmbedding._build_head_vocab_and_offsets``).
+    make_ngram_vocab_size_divisible_by: int = 128
+    # Declared PLE table dtype (``ple_embedding_dtype``); the SGLang model also
+    # applies the checkpoint's quantization metadata (``_ple_table_is_fp8``).
+    ple_embedding_dtype: str = "bfloat16"
+    # PLE table placement from ``ple_offload_embedding`` / ``ple_offload_backend``:
+    # "pinned" (host), "file" or "resident". None when the config is silent;
+    # each backend then applies its own default (SGLang pins the table).
+    ple_placement: str | None = None
     vision_config: VisionEncoderConfig | None = None
     image_token_id: int = 0
     video_token_id: int = 0

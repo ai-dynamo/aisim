@@ -121,9 +121,14 @@ multiplies the measured scope latency by its repetition factor. It performs
 no interpolation, extrapolation, correction, or SOL substitution. Missing
 cells fail explicitly. Exact measured results report `silicon` source and zero
 energy to indicate missing energy evidence. Existing operations keep their
-own lookup rules. Profiles may use `Overlap` for parallel operation groups;
-fallback graphs, speculative token scaling, whole-forward, vision and other
-nested stage wrappers are rejected.
+own lookup rules. Profiles may use `Overlap` for parallel operation groups
+and `TokenSwitch` for work whose implementation changes with the forward's
+token count (`at_most` up to `max_tokens` tokens, the sequential `above`
+operations past it; both branches are validated and must hold the same
+weights). The switch reads the token count the step is priced at: a
+prefill-only step of `n` requests is priced at `n x floor(tokens / n)`, up to
+`n - 1` below the forward's count. Fallback graphs, speculative token scaling,
+whole-forward, vision and other nested stage wrappers are rejected.
 
 Construction verifies the profile pin, compares the actual compiled basis,
 and copies verified retained-file bytes into engine-owned storage. Configuration

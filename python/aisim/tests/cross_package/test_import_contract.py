@@ -116,6 +116,7 @@ CORE_SDK_LEAF_MODULES = [
     "models.qwen35",
     "models.qwen3vl",
     "models.qwen4_exp",
+    "models.qwen4_exp_sglang",
     "models.step3p7",
     "models.vit_ops",
     "operations.attention",

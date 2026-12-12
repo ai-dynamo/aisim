@@ -1658,6 +1658,92 @@ fn mtp_bursts_with_external_timing_provider() {
     assert_eq!(decode.end_ms, 6.0);
 }
 
+/// SGLang runs a formed prefill batch alone (prefill and decode share a forward
+/// only with `--enable-mixed-chunk`, which replay does not model), so the
+/// [`RankWork`](crate::engine::RankWork) an MTP pass hands the pricer
+/// (`predict_iteration_ms`) never holds both prefill and decode work. A rank
+/// with both would reach the engine's mixed-step composition, whose shared pass
+/// prices the decode tokens with the context-phase target operations (for
+/// Qwen3.8, the context GDN kernels and MoE routing instead of the verify ones).
+#[rstest::rstest]
+fn mtp_passes_never_compose_prefill_with_decode(#[values(false, true)] host_loop: bool) {
+    struct FixedTiming;
+    impl crate::engine::TimingModel for FixedTiming {
+        fn predict_prefill_ms(&self, _: usize, _: usize, _: usize) -> anyhow::Result<f64> {
+            Ok(5.0)
+        }
+        fn predict_decode_ms(&self, _: usize, _: usize, _: usize, _: usize) -> anyhow::Result<f64> {
+            Ok(1.0)
+        }
+    }
+    let args = MockEngineArgs::builder()
+        .engine_type(EngineType::Sglang)
+        .num_gpu_blocks(256)
+        .block_size(4)
+        .speedup_ratio(0.0)
+        .aic_nextn(Some(3))
+        .aic_nextn_accept_rates(Some("1,1,1".to_string()))
+        .perf_model(std::sync::Arc::new(
+            crate::engine::common::perf_model::PerfModel::External {
+                timing: std::sync::Arc::new(FixedTiming),
+            },
+        ))
+        .sglang(Some(SglangArgs {
+            page_size: Some(4),
+            chunked_prefill_size: Some(16),
+            host_loop,
+            ..Default::default()
+        }))
+        .build()
+        .unwrap();
+    let mut core = SglangCore::new(args);
+    let mut collector = crate::engine::trace::TraceCollector::default();
+    // Requests arrive while earlier ones decode; prompts span several chunks.
+    let arrivals = [(0, 4), (0, 24), (2, 40), (4, 8), (5, 36), (9, 20)];
+    let (mut now, mut prefill_passes, mut decode_passes) = (0.0, 0, 0);
+    let mut prefill_beside_running = 0;
+    for pass_index in 0..256 {
+        for (id, &(at, prompt)) in arrivals.iter().enumerate() {
+            if at == pass_index {
+                core.receive(DirectRequest {
+                    uuid: Some(Uuid::from_u128(300 + id as u128)),
+                    ..direct_request((0..prompt).map(|t| t + 1000 * id as u32).collect(), 12)
+                });
+            }
+        }
+        let running = !core.running.is_empty();
+        // Replay's group pricing path: schedule, price the returned work, resolve.
+        let work = core.schedule_pass(Some(&mut collector), now).unwrap();
+        assert!(
+            work.prefill.is_none() || work.decode.is_none(),
+            "pass {pass_index} hands the pricer prefill and decode together: {work:?}"
+        );
+        let pass = core.resolve_pass(None).unwrap();
+        core.complete_engine_boundary(pass.end_ms);
+        now = pass.end_ms;
+        let fpm = pass.fpm.expect("an SGLang pass reports its FPM");
+        assert!(
+            fpm.sum_prefill_tokens == 0 || fpm.num_decode_requests == 0,
+            "pass {pass_index} computes prefill and decode together: {fpm:?}"
+        );
+        if work.prefill.is_some() {
+            prefill_passes += 1;
+            prefill_beside_running += usize::from(running);
+        } else if work.decode.is_some() {
+            decode_passes += 1;
+        }
+        if pass_index > 9 && core.is_drained() {
+            break;
+        }
+    }
+    assert!(core.is_drained());
+    assert!(prefill_passes > 0 && decode_passes > 0);
+    assert!(
+        prefill_beside_running > 0,
+        "a prefill must form while decodes are running"
+    );
+}
+
 #[test]
 fn handed_off_request_bursts_on_destination_with_external_timing() {
     // afd+pd decode-role shape: the destination rank runs SglangCore with a

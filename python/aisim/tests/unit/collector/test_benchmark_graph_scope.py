@@ -202,6 +202,23 @@ def test_success_preserves_timing_body_and_scopes_cleanup(monkeypatch, explicit)
 
 
 @pytest.mark.parametrize("eager", [False, True])
+def test_repeat_n_runs_its_calls_per_timed_run_and_divides_by_them(monkeypatch, eager):
+    """Callers that time several calls per graph (repeat_n > 1, as the GEMM collectors do) rely
+    on this: one graph holds repeat_n calls, and the latency is per call, not per replay."""
+    observed = trace_benchmark(monkeypatch, eager=eager, repeat_n=4)
+    events = observed["events"]
+    assert observed["error"] is None
+    assert observed["result"]["latency_ms"] == 1.0  # 12 ms over 3 runs of 4 calls
+    if eager:
+        assert events.count("kernel") == 2 + 3 * 4  # eager warmups, then 4 calls per timed run
+        return
+    captured = events[events.index("capture:begin") + 1 : events.index("capture:end")]
+    assert captured.count("kernel") == 4
+    assert events.count("kernel") == 2 + 4  # eager warmups + one capture of 4 calls
+    assert events.count("graph:replay") == 5  # two warmups + three runs, each of the whole graph
+
+
+@pytest.mark.parametrize("eager", [False, True])
 def test_a_trace_marks_exactly_the_timed_work(monkeypatch, eager):
     """probe.trace_case keeps the kernels inside this range: the warmups, capture and timed runs,
     not the caller's module build before it nor its body after; a collection never opens it."""
