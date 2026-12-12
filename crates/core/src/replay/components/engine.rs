@@ -199,6 +199,34 @@ impl LogicalWorker {
     fn total_in_flight(&self) -> usize {
         self.in_flight_by_rank.iter().map(BTreeSet::len).sum()
     }
+
+    /// The worker's next internal deadline, which a pass in flight hides.
+    fn internal_deadline_ms(&self) -> Option<f64> {
+        // vLLM consumes connector completions with model-step output.
+        // A transfer may physically finish mid-pass, but its residency and
+        // LRU effects become scheduler-visible only at the group boundary.
+        if self.pending_pass.is_some() {
+            return None;
+        }
+        self.engine
+            .next_internal_deadline_ms()
+            .filter(|deadline| deadline.is_finite())
+    }
+}
+
+/// What can move a worker's next internal deadline, besides a change to that
+/// worker.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeadlineReach {
+    /// Nothing: the worker's ranks own every tier that they wait on.
+    Worker,
+    /// A change to any worker of the component, through the G3 tier that they
+    /// share.
+    Component,
+    /// A change that the component does not see: to a worker of the other
+    /// role in a cluster-shared G2 pool, or to the KVCR registry between
+    /// passes.
+    Unseen,
 }
 
 #[derive(Clone, Copy)]
@@ -324,6 +352,18 @@ where
     pending_emissions: BTreeSet<(u64, usize)>,
     /// The release time bits each worker has in `pending_emissions`, by worker id.
     indexed_emission_bits: Vec<Option<u64>>,
+    /// Every idle worker's next internal deadline, as `(deadline bits, worker
+    /// id)`, so that the driver finds the earliest one without polling each
+    /// rank of each worker. Deadlines are never negative, so their bits order
+    /// as the times do. Kept current by `refresh_internal_deadline`, except
+    /// while `internal_deadlines_stale`.
+    internal_deadlines: BTreeSet<(u64, usize)>,
+    /// The deadline bits each worker has in `internal_deadlines`, by worker id.
+    indexed_deadline_bits: Vec<Option<u64>>,
+    /// Whether a deadline may have moved since `internal_deadlines` last
+    /// indexed every worker. Always set with `DeadlineReach::Unseen`.
+    internal_deadlines_stale: bool,
+    deadline_reach: DeadlineReach,
     pending_removal: BTreeSet<usize>,
     pending_startup: BTreeSet<usize>,
     factory: ReplayRoleFactory,
@@ -363,6 +403,13 @@ where
         if let Some(config) = factory.kvcr_config.clone() {
             factory.kvcr = Some(crate::engine::kvcr::KvcrRegistry::new(config));
         }
+        let deadline_reach = if factory.g2_registry().is_some() || factory.kvcr.is_some() {
+            DeadlineReach::Unseen
+        } else if factory.g3_tier.is_some() {
+            DeadlineReach::Component
+        } else {
+            DeadlineReach::Worker
+        };
         let mut component = Self {
             stage,
             _pass_mode: pass_mode,
@@ -377,6 +424,10 @@ where
             deferred_ready_workers: BTreeSet::new(),
             pending_emissions: BTreeSet::new(),
             indexed_emission_bits: Vec::new(),
+            internal_deadlines: BTreeSet::new(),
+            indexed_deadline_bits: Vec::new(),
+            internal_deadlines_stale: deadline_reach != DeadlineReach::Worker,
+            deadline_reach,
             pending_removal: BTreeSet::new(),
             pending_startup: BTreeSet::new(),
             factory,
@@ -555,6 +606,42 @@ where
         if self.factory.can_hold_outputs() {
             self.refresh_emission(worker_id);
         }
+        self.refresh_internal_deadline(worker_id);
+    }
+
+    /// Bring `internal_deadlines` up to date with `worker_id`, after the
+    /// worker or its engine may have changed.
+    fn refresh_internal_deadline(&mut self, worker_id: usize) {
+        if !self.factory.can_have_internal_deadlines() {
+            return;
+        }
+        match self.deadline_reach {
+            DeadlineReach::Worker => self.index_internal_deadline(worker_id),
+            DeadlineReach::Component => self.internal_deadlines_stale = true,
+            DeadlineReach::Unseen => {}
+        }
+    }
+
+    fn index_internal_deadline(&mut self, worker_id: usize) {
+        let next = self
+            .workers
+            .get(worker_id)
+            .and_then(Option::as_ref)
+            .and_then(LogicalWorker::internal_deadline_ms)
+            .map(f64::to_bits);
+        if self.indexed_deadline_bits.len() <= worker_id {
+            self.indexed_deadline_bits.resize(worker_id + 1, None);
+        }
+        let indexed = std::mem::replace(&mut self.indexed_deadline_bits[worker_id], next);
+        if indexed == next {
+            return;
+        }
+        if let Some(bits) = indexed {
+            self.internal_deadlines.remove(&(bits, worker_id));
+        }
+        if let Some(bits) = next {
+            self.internal_deadlines.insert((bits, worker_id));
+        }
     }
 
     /// Index `worker_id`'s earliest held-output release again, after its
@@ -700,6 +787,7 @@ where
             .context("worker disappeared during removal")?
             .take()
             .context("worker disappeared during removal")?;
+        self.refresh_internal_deadline(worker_id);
         self.total_in_flight = next_total_in_flight;
         self.live_worker_count = next_live_worker_count;
         if let (Some(telemetry), Some(next_retired)) =
@@ -1357,6 +1445,8 @@ where
                 }
             }
             self.required_worker_mut(worker_id)?.pending_pass = Some(pending);
+            // The pass hides the worker's internal deadline until it completes.
+            self.refresh_internal_deadline(worker_id);
 
             if loading {
                 // `finish_connector_io` schedules the completion.
@@ -1865,16 +1955,48 @@ where
         if !self.factory.can_have_internal_deadlines() {
             return None;
         }
+        if self.internal_deadlines_stale {
+            return self.polled_internal_deadline_ms();
+        }
+        self.indexed_internal_deadline_ms()
+    }
+
+    /// The earliest internal deadline, asked of every worker.
+    fn polled_internal_deadline_ms(&self) -> Option<f64> {
         self.workers
             .iter()
             .filter_map(Option::as_ref)
-            // vLLM consumes connector completions with model-step output.
-            // A transfer may physically finish mid-pass, but its residency and
-            // LRU effects become scheduler-visible only at the group boundary.
-            .filter(|worker| worker.pending_pass.is_none())
-            .filter_map(|worker| worker.engine.next_internal_deadline_ms())
-            .filter(|deadline| deadline.is_finite())
+            .filter_map(LogicalWorker::internal_deadline_ms)
             .min_by(f64::total_cmp)
+    }
+
+    /// The earliest internal deadline, read from an index that is not stale.
+    fn indexed_internal_deadline_ms(&self) -> Option<f64> {
+        let next = self
+            .internal_deadlines
+            .first()
+            .map(|&(bits, _)| f64::from_bits(bits));
+        debug_assert_eq!(
+            next,
+            self.polled_internal_deadline_ms(),
+            "internal deadline index is out of date"
+        );
+        next
+    }
+
+    /// Whether an idle worker may have an internal deadline due at `now_ms`.
+    fn internal_deadline_may_be_due(&mut self, now_ms: f64) -> bool {
+        if self.internal_deadlines_stale {
+            if self.deadline_reach == DeadlineReach::Unseen {
+                return true;
+            }
+            for worker_id in 0..self.workers.len() {
+                self.index_internal_deadline(worker_id);
+            }
+            self.internal_deadlines_stale = false;
+        }
+        self.indexed_internal_deadline_ms()
+            .is_some_and(|deadline| deadline <= now_ms)
     }
 
     /// Process every idle worker whose internal deadline is due at `now_ms`.
@@ -1885,7 +2007,8 @@ where
         &mut self,
         now_ms: f64,
     ) -> Result<InternalEngineEffects<Observation::Batch>> {
-        if !self.factory.can_have_internal_deadlines() {
+        if !self.factory.can_have_internal_deadlines() || !self.internal_deadline_may_be_due(now_ms)
+        {
             return Ok(InternalEngineEffects {
                 engine_events: Observation::Batch::default(),
                 made_progress: false,
@@ -1901,9 +2024,8 @@ where
                 .workers
                 .get(worker_id)
                 .and_then(Option::as_ref)
-                .filter(|worker| worker.pending_pass.is_none())
-                .and_then(|worker| worker.engine.next_internal_deadline_ms())
-                .is_some_and(|deadline| deadline.is_finite() && deadline <= now_ms);
+                .and_then(LogicalWorker::internal_deadline_ms)
+                .is_some_and(|deadline| deadline <= now_ms);
             if !due {
                 continue;
             }
@@ -2532,6 +2654,77 @@ mod tests {
         assert!(!component.process_internal_work(0.5).unwrap().made_progress);
         assert!(component.process_internal_work(1.0).unwrap().made_progress);
         assert_eq!(component.try_remove_drained().unwrap(), vec![worker]);
+    }
+
+    #[test]
+    fn internal_deadline_index_follows_each_workers_passes() {
+        // One 1 MB block per prompt: a pass takes 4 ms, then its D2H 1 ms.
+        let config = ReplayEngineConfig {
+            rank: EngineConfig {
+                num_gpu_blocks: 4,
+                block_size: 4,
+                max_num_seqs: 1,
+                max_num_batched_tokens: 4,
+                kv_cache_bytes_per_token: Some(250_000),
+                native_host_offload: Some(
+                    NativeHostOffloadConfig::new(4).with_bandwidths(1.0, 1.0),
+                ),
+                timing_model: TimingModelConfig::Fixed {
+                    prefill_ms: 4.0,
+                    decode_ms: 0.0,
+                },
+                ..EngineConfig::default()
+            },
+            ..ReplayEngineConfig::default()
+        };
+        let factory = ReplayEngineFactory::new()
+            .role_factory(&config, WorkerStage::Aggregated, false)
+            .unwrap();
+        let mut component: EngineComponent = EngineComponent::new_with_factory(
+            SimulationWorkerStage::Aggregated,
+            EnginePassMode::Visible,
+            factory,
+            2,
+            None,
+        )
+        .unwrap();
+        let start = |component: &mut EngineComponent, worker, id: u32, now: f64| {
+            let request = DirectRequest {
+                tokens: vec![id; 4],
+                max_output_tokens: 0,
+                uuid: Some(Uuid::from_u128(id.into())),
+                ..Default::default()
+            };
+            component.dispatch(worker, request, None, now).unwrap();
+            let pass = component.drive_ready(now, None).unwrap();
+            pass.scheduled_completion.unwrap()
+        };
+        let complete =
+            |component: &mut EngineComponent,
+             pass: crate::replay::components::ScheduledEngineCompletion| {
+                component
+                    .on_scheduled_completion(pass.completion, pass.at_ms)
+                    .unwrap();
+            };
+
+        let first = start(&mut component, 0, 1, 0.0);
+        assert_eq!(component.next_internal_deadline_ms(), None);
+        complete(&mut component, first);
+        assert_eq!(component.next_internal_deadline_ms(), Some(5.0));
+
+        // Worker 1's pass leaves worker 0's deadline in place; worker 0's own
+        // pass hides it.
+        let other = start(&mut component, 1, 2, 4.0);
+        assert_eq!(component.next_internal_deadline_ms(), Some(5.0));
+        let second = start(&mut component, 0, 3, 4.5);
+        assert_eq!(component.next_internal_deadline_ms(), None);
+
+        complete(&mut component, other);
+        assert_eq!(component.next_internal_deadline_ms(), Some(9.0));
+        complete(&mut component, second);
+        assert_eq!(component.next_internal_deadline_ms(), Some(9.0));
+        assert!(component.process_internal_work(9.0).unwrap().made_progress);
+        assert_eq!(component.next_internal_deadline_ms(), Some(9.5));
     }
 
     #[test]
