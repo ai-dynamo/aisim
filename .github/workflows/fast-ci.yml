@@ -118,6 +118,7 @@ jobs:
           WORKFLOW_CONTRACT_TESTS: >-
             tests/test_ci_workflow_contracts.py
             tests/test_full_ci_fail_fast.py
+            tests/test_review_gate.py
             tests/test_pr_wheel_report.py
             tests/test_pr_wheel_manifest.py
             tests/test_artifactory_wheel_handoff.py
