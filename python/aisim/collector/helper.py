@@ -4494,6 +4494,19 @@ def _fetched_model_config_dir(model_id: str) -> Path | None:
     return directory if _FULL_COMMIT.fullmatch(commit) and (directory / "config.json").is_file() else None
 
 
+def _fetched_model_config_file(model_id: str, fetched: Path, kind: str) -> str | None:
+    """Read a file's presence from an already resolved commit, including its absence marker."""
+    path = fetched / f"{kind}.json"
+    if path.is_file():
+        return str(path)
+    if kind != "config" and not (fetched / f"{kind}.json.absent").is_file():
+        raise FileNotFoundError(
+            f"The download of {model_id} in {fetched} does not say whether the model has {kind}.json. "
+            f"While online, run `{_MODEL_CONFIG_FETCH_COMMAND} --model {model_id}`."
+        )
+    return None
+
+
 def model_config_path(model_id: str, kind: str = "config", *, directory: str | os.PathLike | None = None) -> str:
     """Where the model's ``config.json`` (``kind`` "config") or ``hf_quant_config.json`` is read from.
 
@@ -4513,15 +4526,7 @@ def model_config_path(model_id: str, kind: str = "config", *, directory: str | o
     fetched = _fetched_model_config_dir(model_id)
     if fetched is None:
         return packaged
-    path = fetched / f"{kind}.json"
-    if path.is_file():
-        return str(path)
-    if kind != "config" and not (fetched / f"{kind}.json.absent").is_file():
-        raise FileNotFoundError(
-            f"The download of {model_id} in {fetched} does not say whether the model has {kind}.json. "
-            f"While online, run `{_MODEL_CONFIG_FETCH_COMMAND} --model {model_id}`."
-        )
-    return packaged
+    return _fetched_model_config_file(model_id, fetched, kind) or packaged
 
 
 def missing_model_configs(models: Iterable[str], directory: str | os.PathLike | None = None) -> FileNotFoundError:
@@ -4534,7 +4539,7 @@ def missing_model_configs(models: Iterable[str], directory: str | os.PathLike | 
 
 
 def _materialize_aic_cached_config(model_id: str, slug: str, cached_config: str) -> str:
-    """Materialize a bundled AIC config as an immutable per-content snapshot.
+    """Materialize a restored or downloaded AIC config as an immutable per-content snapshot.
 
     ``auto_map`` is stripped so that ``trust_remote_code=True`` consumers
     (e.g. SGLang's ServerArgs) do not try to import ``configuration_*.py``
@@ -4561,9 +4566,15 @@ def _materialize_aic_cached_config(model_id: str, slug: str, cached_config: str)
     config.pop("auto_map", None)
     desired = json.dumps(config).encode()
 
-    quant_side_car = model_config_path(model_id, "hf_quant_config")
+    # Use the selected config's directory: resolving refs/main again could pair
+    # this config with a different commit's side-car (or absence marker).
+    source = Path(cached_config)
+    if source.name == "config.json":
+        quant_side_car = _fetched_model_config_file(model_id, source.parent, "hf_quant_config")
+    else:
+        quant_side_car = str(source.with_name(f"{slug}_hf_quant_config.json"))
     quant_desired = None
-    if os.path.exists(quant_side_car):
+    if quant_side_car is not None and os.path.exists(quant_side_car):
         with open(quant_side_car, "rb") as f:
             quant_desired = f.read()
 

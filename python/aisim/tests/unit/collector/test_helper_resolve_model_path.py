@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import threading
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -318,15 +319,15 @@ class TestBundledConfigRefresh:
 _COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 
-def _download(model_id, files, absent=()):
+def _download(model_id, files, absent=(), *, commit=_COMMIT):
     """Cache a model's files as ``aisim data fetch --category model-config`` does, through the SDK's own writer."""
     cache = ModelFileCache()
     for name, document in files.items():
-        cache.write(model_id, _COMMIT, name, json.dumps(document).encode())
+        cache.write(model_id, commit, name, json.dumps(document).encode())
     for name in absent:
-        cache.mark_absent(model_id, _COMMIT, name)
-    cache.pin(model_id, "main", _COMMIT)
-    return cache.repo_dir(model_id) / _COMMIT
+        cache.mark_absent(model_id, commit, name)
+    cache.pin(model_id, "main", commit)
+    return cache.repo_dir(model_id) / commit
 
 
 class TestModelConfigPath:
@@ -399,3 +400,55 @@ class TestModelConfigPath:
             assert json.load(f) == {"model_type": "fake"}
         with open(os.path.join(result, "hf_quant_config.json")) as f:
             assert json.load(f) == {"q": 1}
+
+    @pytest.mark.parametrize("quant_before, quant_after", [(1, 2), (None, 2), (1, None)])
+    def test_a_refresh_keeps_each_materialized_pair_on_one_commit(
+        self, checkout, isolated_tmp, monkeypatch, quant_before, quant_after
+    ):
+        import helper
+
+        def cache_revision(rev, quant, commit):
+            files = {"config.json": {"model_type": "fake", "rev": rev}}
+            if quant is not None:
+                files["hf_quant_config.json"] = {"q": quant}
+            return _download(
+                "org/model", files, absent=["hf_quant_config.json"] if quant is None else [], commit=commit
+            )
+
+        cache_revision(1, quant_before, _COMMIT)
+        materialize = helper._materialize_aic_cached_config
+
+        def refresh_then_materialize(*args):
+            # The resolver has selected the first commit, but has not read the side-car yet.
+            cache_revision(2, quant_after, "f" * 40)
+            return materialize(*args)
+
+        with monkeypatch.context() as refreshing:
+            refreshing.setattr(helper, "_materialize_aic_cached_config", refresh_then_materialize)
+            first = Path(_resolve_local_model_path("org/model"))
+        second = Path(_resolve_local_model_path("org/model"))
+
+        assert first != second
+        for snapshot, rev, quant in ((first, 1, quant_before), (second, 2, quant_after)):
+            assert json.loads((snapshot / "config.json").read_text()) == {"model_type": "fake", "rev": rev}
+            side_car = snapshot / "hf_quant_config.json"
+            if quant is None:
+                assert not side_car.exists()
+            else:
+                assert json.loads(side_car.read_text()) == {"q": quant}
+
+    def test_a_refresh_cannot_hide_an_unknown_side_car_in_the_selected_commit(
+        self, checkout, isolated_tmp, monkeypatch
+    ):
+        import helper
+
+        _download("org/model", {"config.json": {}})
+        materialize = helper._materialize_aic_cached_config
+
+        def refresh_then_materialize(*args):
+            _download("org/model", {"config.json": {}}, absent=["hf_quant_config.json"], commit="f" * 40)
+            return materialize(*args)
+
+        monkeypatch.setattr(helper, "_materialize_aic_cached_config", refresh_then_materialize)
+        with pytest.raises(FileNotFoundError, match="does not say whether the model has hf_quant_config.json"):
+            _resolve_local_model_path("org/model")
