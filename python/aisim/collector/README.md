@@ -382,6 +382,12 @@ other than the one-GPU cell, the pure TP cells, the TEP cells and the DEP
 cells ([MoE cells](#moe-cells)).
 Repeatability validation and the runtime probe remain vLLM only.
 
+The served tokenizer must hold at least 4,096 ordinary token ids, neither special
+nor added (`MIN_VOCAB_SIZE` in `runtime/sglbench_content.py`), and enough of them
+for the run's distinct first tokens: the slots of a batch plus the prompts it
+starts with nothing cached. A smaller range fails the cell with
+`token_range_too_small` once the engine is up.
+
 An SGLang plan measures no power. The launcher has no power window, so
 `--fpm-measure-power` is off by default for this backend, where it is on by
 default for vLLM, and is refused when it is given. The rows of an SGLang table
