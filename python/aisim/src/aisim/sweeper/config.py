@@ -634,6 +634,9 @@ class SearchSpace(BaseModel):
     fallback_policy: Literal["deny", "allow"] = "deny"
     estimator_config: dict[str, Any] = Field(default_factory=dict)
     role_estimator_controls: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    # The shared literal sizes candidates, but companions must first resolve
+    # the original request through their actual estimator and selected root.
+    snapshot_version_alias: Literal["current", "previous", "next"] | None = None
     # Another spelling of the estimator fields above. It is rewritten into them
     # before validation and is never dumped.
     # It is left out of repr() too, so the repr of an existing space stays what it was before this field.

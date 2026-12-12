@@ -41,6 +41,8 @@ from typing import Any
 
 from tqdm import tqdm
 
+from aisim_core.data.ensure import data_download_budget
+
 from ..aiperf_metrics import AIPerfMetric, NoSamplesError, metric_value
 from ..power import POWER_FIELDS, normalize_power_summary
 from ..resources import ResourceLimitError
@@ -1304,6 +1306,7 @@ class Sweeper:
         self._prediction_config_factory = prediction_config_factory
         self._fixed_capacity_resolver = fixed_capacity_resolver
 
+    @data_download_budget()
     def run(
         self,
         config: SmartSearchConfig,

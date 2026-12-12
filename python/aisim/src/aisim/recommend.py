@@ -14,6 +14,7 @@ from copy import deepcopy
 from functools import cache
 from typing import Any
 
+from aisim_core.data.ensure import data_download_budget
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
 
 from .capacity import resolve_model_context_length
@@ -91,6 +92,7 @@ def run_recommendation(
     return _run_recommendation(config, **kwargs)
 
 
+@data_download_budget()
 def _run_recommendation(
     config: CoreRecommendationConfig,
     *,

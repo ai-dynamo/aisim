@@ -94,6 +94,39 @@ from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR, packaged_system_specs
 DEFAULT_MAX_BYTES = 256 * 1024 * 1024
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _ensuring: contextvars.ContextVar[bool] = contextvars.ContextVar("aisim_ensuring_data", default=False)
+_download_budgets: contextvars.ContextVar[dict | None] = contextvars.ContextVar("aisim_download_budgets", default=None)
+
+
+@contextmanager
+def data_download_budget():
+    """Share each pin's allowance across one request's preflight and construction.
+
+    Nested compilation reuses the request's accounting; an independent request
+    starts fresh and may reuse everything the earlier request cached.
+    """
+    if _download_budgets.get() is not None:
+        yield
+        return
+    token = _download_budgets.set({})
+    try:
+        yield
+    finally:
+        _download_budgets.reset(token)
+
+
+@contextmanager
+def _pin_download_budget(out, pin):
+    budgets = _download_budgets.get()
+    key = (pin.repo, pin.revision, pin.local_root, pin.cache_dir)
+    previous = 0 if budgets is None else budgets.get(key, 0)
+    out.downloaded_bytes = previous
+    try:
+        yield
+    finally:
+        if budgets is not None:
+            budgets[key] = out.downloaded_bytes
+        # Provenance still reports only what this ensure call downloaded.
+        out.downloaded_bytes -= previous
 
 
 # --------------------------------------------------------------------------- errors
@@ -336,7 +369,7 @@ def ensure_data(
             pin = replace(pin, revision=resolve_revision(transport, pin.repo, pin.revision, offline=pin.offline))
         except RevisionError as exc:
             raise MissingDataError(f"cannot resolve {pin.repo}@{pin.revision} to a commit: {exc}") from exc
-    with _guard():
+    with _pin_download_budget(out, pin), _guard():
         if "op-latency" in pin.categories:
             _resolve_backend_version(out, pin, transport)
         owner = _configuration_owner(pin, transport, out)
@@ -844,11 +877,15 @@ def _fetch_pinned(
             out.downloaded_bytes += result.downloaded_bytes + result.plan.metadata_bytes
         return result
     except BudgetExceededError as exc:
+        if out is not None:
+            # Planning may have fetched catalog/manifest metadata before
+            # rejecting the artifacts. A later candidate must pay for it too.
+            out.downloaded_bytes += exc.plan.metadata_bytes
         raise DataTooLargeError(
             spent + exc.plan.uncached_bytes + exc.plan.metadata_bytes,
             pin.max_bytes,
             _command(pin, selection),
-            already_downloaded=spent,
+            already_downloaded=spent + exc.plan.metadata_bytes,
         ) from exc
     except SelectionError as exc:
         raise MissingDataError(

@@ -1122,10 +1122,18 @@ def test_a_valid_policy_without_an_applicable_entry_keeps_the_latest_held_versio
     ],
 )
 @pytest.mark.parametrize("current", ["1.0", "2.0"])
+@pytest.mark.parametrize("companion", ["op_level", "fpm_learned"])
 def test_snapshot_companion_resolves_alias_using_the_pinned_dataset_policy(
-    native_dataset, tmp_path, monkeypatch, command, current, categories
+    native_dataset, tmp_path, monkeypatch, command, current, categories, companion
 ):
-    from ..test_recommend_state_snapshot import _compile_alias_request, _planner, _policy_root, _request
+    from ..test_recommend_state_snapshot import (
+        _compile_alias_request,
+        _frozen_forest,
+        _planner,
+        _policy_root,
+        _request,
+        _space,
+    )
 
     _, systems, config = native_dataset
     snapshot = tmp_path / "prefill-snapshot"
@@ -1187,11 +1195,35 @@ def test_snapshot_companion_resolves_alias_using_the_pinned_dataset_policy(
             "moe_expert": 1,
         }
         worker["kv_cache"] = {"block_size": 16, "capacity": {"type": "fixed", "blocks": 1024}}
+    if companion == "fpm_learned":
+        raw["engine"]["workers"]["decode"]["timing"] = {
+            "estimation_mode": "fpm_learned",
+            "estimator_config": {
+                "fpm_learned": {
+                    "artifact_path": str(_frozen_forest(tmp_path / "forest.json", "decode")),
+                    "adaptation": "frozen",
+                }
+            },
+        }
     monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
     monkeypatch.setenv("AISIM_DATA_CATEGORIES", categories)
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "dataset-cache"))
+    if "fpm" in categories:
+        # This fixture publishes operations only. Preflight can still derive
+        # the shared version and preserve the companion's original alias;
+        # actual candidate construction must reject the missing FPM category.
+        space = _space(raw)
+        assert space.backend_version == "1.0"
+        assert space.snapshot_version_alias == "current"
+        prepared = res._ensure_dataset({**config.to_dict(), "backend_version": "current"}, None, op_latency_only=True)
+        assert prepared.config["backend_version"] == current
+        with pytest.raises(ValueError, match="no fpm data"):
+            _compile_alias_request(raw, command)
+        return
     if current == "2.0":
-        with pytest.raises(ValueError, match="(decode role.*snapshot records|different backend versions)"):
+        with pytest.raises(
+            ValueError, match="(decode role.*snapshot records|(different|inconsistent) backend versions)"
+        ):
             _compile_alias_request(raw, command)
     else:
         assert _compile_alias_request(raw, command).backend_version == "1.0"
@@ -1211,3 +1243,109 @@ def test_multi_category_preflight_loads_only_operations(two_families, tmp_path, 
     # construction path must still require every category explicitly pinned.
     with pytest.raises(MissingDataError, match="fpm"):
         res._ensure_dataset(CONFIG, None)
+
+
+def test_preflight_and_construction_share_one_download_allowance(two_families, tmp_path, monkeypatch):
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.config import CorePredictionConfig
+    from aisim.sweeper.forward_pass_estimator import resolve_systems_paths
+    from aisim_core.data import Identity
+    from aisim_core.data.ensure import data_download_budget
+    from aisim_core.data.loaders import FpmData, FpmLoader
+
+    from . import test_fetch
+
+    # Synthetic remote artifacts exercise the real catalog, planning, transfer,
+    # cache and operation loader. FPM preparation supplies no timing model.
+    monkeypatch.setattr(
+        test_fetch,
+        "_identity",
+        lambda model: Identity(
+            hardware=CONFIG["system"],
+            framework=CONFIG["backend"],
+            framework_version=CONFIG["backend_version"],
+            operation_family=None,
+            model=model,
+            effective_settings={},
+            unresolved_identity=None,
+        ),
+    )
+    files = _tree_files(two_families)
+    fpm_files = test_fetch.build_repo(tmp_path, models=("m1",), rows=4096)
+    dataset = json.loads(files["catalog/dataset.json"])
+    dataset["categories"].update(json.loads(fpm_files.pop("catalog/dataset.json"))["categories"])
+    files.update(fpm_files)
+    files["catalog/dataset.json"] = json.dumps(dataset).encode()
+
+    def prepare(self, root, manifest_path, *, output_dir, config):
+        manifest = self.read_manifest(root, manifest_path, config)
+        prepared = {
+            **config,
+            "estimator_config": {
+                "op_level": {
+                    "execution_profile": {
+                        "path": str(tmp_path / "unused-profile.json"),
+                        "sha256": "f" * 64,
+                    }
+                }
+            },
+        }
+        return FpmData(manifest, config=prepared)
+
+    monkeypatch.setattr(FpmLoader, "load", prepare)
+    config = {**CONFIG, "model": "m1"}
+    kwargs = dict(repo=test_fetch.REPO, revision=test_fetch.SHA, categories=("op-latency", "fpm"))
+    unlimited = test_fetch.FakeTransport(files)
+    total = ensure_data(config, DataPin(**kwargs, cache_dir=tmp_path / "measure"), transport=unlimited).downloaded_bytes
+    assert total == sum(len(files[path]) for path in unlimited.opened)
+    cap = total - 1
+    cold = test_fetch.FakeTransport(files)
+    with pytest.raises(DataTooLargeError):
+        ensure_data(config, DataPin(**kwargs, max_bytes=cap, cache_dir=tmp_path / "cold"), transport=cold)
+
+    monkeypatch.setenv("AISIM_DATASET", f"{test_fetch.REPO}@{test_fetch.SHA}")
+    monkeypatch.setenv("AISIM_DATA_CATEGORIES", "op-latency,fpm")
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "staged"))
+    monkeypatch.setenv("AISIM_DATA_MAX_BYTES", str(cap))
+    staged = test_fetch.FakeTransport(files)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: staged)
+
+    def stages(engine, *, workload):
+        roots = resolve_systems_paths(None, dataset_config=config)
+        assert roots and staged.opened
+        return res._ensure_dataset(config, None)
+
+    # Keep the real stages and remote accounting inside the public compiler's
+    # request boundary; a new allowance at either stage would exceed the cap.
+    monkeypatch.setattr("aisim.compiler._deployment", stages)
+    with pytest.raises(DataTooLargeError):
+        prediction_to_replay_spec(
+            CorePredictionConfig.model_validate(
+                {
+                    "engine": {
+                        "model": "Qwen/Qwen3-0.6B",
+                        "hardware": "h200_sxm",
+                        "mode": "aggregated",
+                        "workers": {"aggregated": {}},
+                    },
+                    "traffic": {
+                        "source": {"type": "synthetic", "input_tokens": 4, "output_tokens": 2},
+                        "load": {"type": "concurrency", "concurrency": 1},
+                        "stop": {"requests": 1},
+                    },
+                }
+            )
+        )
+    assert sum(len(files[path]) for path in staged.opened) <= cap
+
+    # A fresh request may reuse the earlier cached operation data. Nested
+    # compilation still shares accounting, and a warm request needs no bytes.
+    with data_download_budget(), data_download_budget():
+        completed = res._ensure_dataset(config, None)
+        assert completed.downloaded_bytes > 0
+    staged.opened.clear()
+    monkeypatch.setenv("AISIM_DATA_MAX_BYTES", "0")
+    with data_download_budget():
+        resolve_systems_paths(None, dataset_config=config)
+        assert res._ensure_dataset(config, None).downloaded_bytes == 0
+    assert staged.opened == []

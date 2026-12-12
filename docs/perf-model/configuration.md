@@ -1626,17 +1626,23 @@ resolve to the saved version under each known snapshot role's hardware and
 configured `systems_paths` policy, or the default fleet when roots are unset.
 Packed snapshot data does not define this policy: it covers only the saved
 system and cannot establish the fleet-wide `next` slot. Ordinary roles must
-resolve the original alias to the same version before the shared version is
-pinned, using the pinned operation catalog's policy even when the pin names
-additional categories such as FPM. Preflight loads only the operation category;
-model construction still validates every pinned category. AFD
+resolve the original alias to the same version through their actual estimator
+and its selected inputs before a candidate is accepted. An incomplete earlier
+operation root cannot substitute its policy for a later root selected by the
+estimator. A hardware-only learned companion uses its hardware policy without
+requiring operation tables. Dataset pins use the pinned catalog's policy even
+when the pin names additional categories such as FPM. Preflight loads only the
+operation category; model construction still validates every pinned category.
+Both stages share one `AISIM_DATA_MAX_BYTES` download allowance per request;
+bytes already cached before the request do not count. AFD
 companions check both attention and FFN hardware under their worker's roots.
 Predict also resolves known snapshot versions before automatic KV-transfer
 sizing and resolves learned companions before validating artifact identity. A disagreement
 or an unavailable slot is an error; use a literal saved version when the alias
 policy cannot be established. Fitted roles whose saved version is `"unknown"`
-do not constrain that shared version; their KV-transfer sizing uses the agreed
-known snapshot version while their estimator identity remains `"unknown"`.
+do not constrain that shared version; their estimator identity remains
+`"unknown"`. Automatic KV-transfer sizing uses the agreed known snapshot
+version for every role, including fixed timing and learned companions.
 
 The role takes every estimator control from the snapshot, so `timing` may
 name only the snapshot, plus `estimation_mode` equal to the saved mode,

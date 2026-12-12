@@ -497,6 +497,31 @@ class RustForwardPassPerfModel:
         ensured = _ensure_dataset(config, dataset) if state_snapshot is None else None
         if ensured is not None:
             config = ensured.config
+        # Dataset policy has first refusal. A self-contained learned artifact
+        # may then need the hardware policy's literal before identity checks;
+        # resolving it in a caller before ensure would override a pinned policy.
+        if isinstance(config, ForwardPassPerfModelConfig):
+            mode, version, controls = config.estimation_mode, config.backend_version, config.estimator_config
+        else:
+            mode, version, controls = (
+                config.get("estimation_mode"),
+                config.get("backend_version"),
+                config.get("estimator_config"),
+            )
+        if (
+            mode == "fpm_learned"
+            and version in ("current", "previous", "next")
+            and not _carries_state_snapshot(controls)
+        ):
+            from .perf_database import get_version_slots
+
+            config = cls.normalize_config(config)
+            roots = _resolve_forward_pass_systems_paths(tuple(config.get("systems_paths") or ()))
+            slots = get_version_slots(config["system"], config["backend"], roots, snapshot_backed=True) or {}
+            alias = config["backend_version"]
+            if alias not in slots:
+                raise ValueError(f"cannot resolve backend_version={alias!r} for {config['system']}/{config['backend']}")
+            config["backend_version"] = slots[alias]
         model = cls(aisim_core.RustForwardPassPerfModel.best_available(_forward_pass_config_json(config)))
         model.dataset_revisions = {} if ensured is None else ensured.revisions
         return model

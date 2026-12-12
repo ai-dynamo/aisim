@@ -13,6 +13,7 @@ from dataclasses import replace
 from typing import Any
 
 from aisim_core._native import validate_afd_attention_tp, validate_afd_routing_location
+from aisim_core.data.ensure import data_download_budget
 from aisim_core.sdk.common import DefaultHFModels
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
 from aisim_core.sdk.utils import _load_local_config, _load_pre_downloaded_hf_config
@@ -48,6 +49,7 @@ from .sweeper.provider import AdapterReplaySpec, JSONValue, validate_router_pref
 from .sweeper.replay import BackendDeploymentSpec, ReplaySpec, resolve_afd_replay_identity
 
 
+@data_download_budget()
 def prediction_to_replay_spec(
     config: CorePredictionConfig,
     *,
@@ -238,11 +240,8 @@ def _pin_estimator_version_aliases(
             )
             if name in config
         }
-        # Resolve before construction: a learned artifact may bind the exact
-        # deployment identity and reject a raw alias before diagnostics exist.
-        # Other estimators resolve through their own operation/profile inputs.
-        if config["estimation_mode"] == "fpm_learned":
-            resolve_policy_alias(config, role)
+        # The canonical constructor resolves learned aliases after dataset
+        # selection and before the artifact's identity checks.
         model = RustForwardPassPerfModel.best_available(config)
         try:
             diagnostics = model.diagnostics()
@@ -1513,6 +1512,25 @@ def _resolve_kv_bytes_per_token(
 ) -> int:
     if configured != "auto":
         return configured
+    # KV layout belongs to the shared engine version, including for custom
+    # timing and hardware-only learned roles. Keep the original alias on the
+    # engine so each estimator still checks its own effective policy.
+    version = engine.backend_version
+    if version in {"current", "previous", "next"}:
+        from .sweeper.state_snapshot import saved_snapshot_config
+
+        versions = set()
+        for other_role in ("aggregated", "prefill", "decode"):
+            other = getattr(engine.workers, other_role)
+            if other is None or is_afd_worker(other) or other.timing.type != "default":
+                continue
+            controls = other.timing.estimator_config
+            saved = saved_snapshot_config(controls if controls is not None else engine.estimator_config)
+            if saved.get("backend_version") not in (None, UNKNOWN_IDENTITY):
+                versions.add(_snapshot_backend_version(engine, other, other_role, saved=saved))
+        if len(versions) > 1:
+            raise ValueError("estimator version alias resolves to different backend versions across snapshot roles")
+        version = next(iter(versions)) if versions else _snapshot_backend_version(engine, worker, role)
     paths = worker.timing.systems_paths or engine.systems_paths
     parallel = worker.parallelism
     sharded_moe = parallel.moe_tensor * parallel.moe_expert > 1
@@ -1523,7 +1541,7 @@ def _resolve_kv_bytes_per_token(
         moe_tp_size=parallel.moe_tensor if sharded_moe else None,
         moe_ep_size=parallel.moe_expert if sharded_moe else None,
         backend=engine.backend,
-        backend_version=_snapshot_backend_version(engine, worker, role),
+        backend_version=version,
         attention_dp_size=parallel.attention_data,
         cp_size=_prefill_cp(parallel),
         dcp_size=_decode_cp(parallel),

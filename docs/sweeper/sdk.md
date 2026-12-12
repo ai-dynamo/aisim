@@ -100,6 +100,7 @@ spaces. Public config adapters and SDK providers are distinct contracts; see
 | `deployment_mode` | `[disagg, agg]` | deployment branches to search |
 | `backend` | `[vllm]` | engine backends to search |
 | `backend_version` | `None` | exact version for one backend, or a per-backend version mapping; omitted backends resolve once to latest |
+| `snapshot_version_alias` | `None` | Derived when a known snapshot pins an alias to a shared literal. Retained in serialized search spaces so companion estimators still validate the original alias against their selected inputs before a trial is accepted. |
 | `ais_perf_model` | `None` | one perf-model config, or a list with one config per worker type; sets the estimator of each role and replaces the deprecated estimator fields below. See [Perf model](#ais-perf-model) |
 | `database_mode` | `SILICON` | Deprecated; use [`ais_perf_model`](#ais-perf-model). Forward-pass estimator data-source policy; see [performance-model configuration](../perf-model/configuration.md) |
 | `transfer_policy` | `None` (all) | Deprecated; use [`ais_perf_model`](#ais-perf-model). Core-owned empirical-transfer preset or tier list; used only by `HYBRID` and `EMPIRICAL` |
@@ -116,6 +117,11 @@ spaces. Public config adapters and SDK providers are distinct contracts; see
 | `parallel_configs` | `[]` | optional pinned parallel configurations |
 | `startup_time` | `None` | optional simulated worker startup time |
 | `aic_nextn` | `None` | optional speculative-decoding depth |
+
+When a snapshot derives a literal `backend_version`, `snapshot_version_alias`
+keeps the original alias for companion validation. Preserve this derived field
+when saving and reloading a search space; it does not change the snapshot's
+identity or the version used to size candidates.
 
 <a id="ais-perf-model"></a>
 

@@ -119,6 +119,21 @@ def _role_prefix(role: str) -> str:
     return "" if role == "agg" else f"{role}_"
 
 
+def resolve_estimator_policy_alias(config: dict[str, Any], role: str) -> None:
+    """Resolve a self-contained estimator's version without requiring operation data."""
+    alias = config.get("backend_version")
+    if alias not in {"current", "previous", "next"}:
+        return
+    from aisim_core.sdk.perf_database import get_version_slots
+
+    system, backend = config["system"], config["backend"]
+    roots = list(resolve_systems_paths(config.get("systems_paths")))
+    slots = get_version_slots(system, backend, roots, snapshot_backed=True) or {}
+    if alias not in slots:
+        raise ValueError(f"cannot resolve engine.backend_version={alias!r} for the {role} role on {system}")
+    config["backend_version"] = slots[alias]
+
+
 class ForwardPassEstimatorResolver:
     """Resolve and cache Core-owned estimator identities for concrete roles.
 
@@ -204,7 +219,8 @@ class ForwardPassEstimatorResolver:
             system=_role_hardware_sku(sample, role),
             backend=backend,
             worker_type="aggregated" if role == "agg" else role,
-            backend_version=self._search_space.requested_backend_version(backend),
+            backend_version=(self._search_space.snapshot_version_alias if snapshot is None else None)
+            or self._search_space.requested_backend_version(backend),
             tp=int(sample[f"{prefix}tp"]),
             pp=int(sample[f"{prefix}pp"]),
             attention_dp=int(sample[f"{prefix}attention_dp"]),
@@ -291,6 +307,8 @@ class ForwardPassEstimatorResolver:
                 f"Core returned no resolved provenance for {request.system}/{request.backend}/{role}"
             )
         resolved_config = dict(provenance["config"])
+        resolve_estimator_policy_alias(resolved_config, role)
+        provenance["config"] = resolved_config
         if diagnostics.get("readiness") != "ready":
             raise ForwardPassEstimatorResolutionError(
                 f"estimator for {role} is not ready: {unready_estimator_message(diagnostics)}"
@@ -359,6 +377,10 @@ class ForwardPassEstimatorResolver:
         }
         # A regression or learned role may not know its version; the others agree.
         versions = {spec.backend_version for spec in resolved.values()} - {UNKNOWN_IDENTITY}
+        if self._search_space.snapshot_version_alias is not None:
+            # A snapshot in another searched deployment mode still pins the
+            # shared engine identity used by enumeration and memory sizing.
+            versions.add(self._search_space.requested_backend_version(str(sample["backend"])))
         if len(versions) > 1:
             raise ForwardPassEstimatorResolutionError(
                 f"Core resolved inconsistent backend versions across candidate roles: {sorted(versions)}"
