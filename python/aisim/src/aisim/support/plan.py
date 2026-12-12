@@ -997,32 +997,17 @@ def _retained_collector_hardware_matches(
     return True if verified else None
 
 
-def check_plan(
-    request: SupportRequest,
-    root: Path,
-    *,
-    allow_missing: bool = False,
-    for_collection: bool = False,
-    checkpoint_dir: Path | None = None,
-) -> Path | None:
-    """Verify saved identity and optionally select the hardware source for collection.
-
-    A saved support-plan.json must equal one of four renderings of the saved request, and each generated file must hold
-    the bytes of that rendering, or may be absent with allow_missing: the plan of this planner, the same plan under the
-    older command and product name, and each of the two with the grouped replay cold, as an earlier planner wrote it.
-    The text of fpm.prefix_caching_reason, the reason of a cold plan, is not compared: a rendering that holds the key
-    takes the string of the saved plan, so only the presence of the key is compared, and a value that is not a string
-    is refused. A cold rendering of a grouped profile keeps the string of the saved plan also when this planner
-    computes no reason, so a plan that was saved cold with its reason verifies when this planner plans its profile
-    with prefix caching on.
-    """
+def _verified_plan_documents(
+    request: SupportRequest, root: Path, *, allow_missing: bool = False
+) -> tuple[SupportRequest, dict[str, Any], dict[Path, bytes], _PlannerVersion]:
+    """Return the complete matched rendering after verifying retained inputs."""
 
     _check_paths(root)
     matched_planner = _PlannerVersion.CURRENT
     if allow_missing and not (root / "support-plan.json").exists():
-        _, documents = _plan_documents(request, root)
+        plan, documents = _plan_documents(request, root)
         _check_interrupted_plan(request, root, documents)
-        return
+        return request, plan, documents, matched_planner
     try:
         prior = json.loads((root / "support-plan.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -1099,6 +1084,33 @@ def check_plan(
     from .finalization import verify_finalized_data
 
     verify_finalized_data(saved, root)
+    return saved, prior, documents, matched_planner
+
+
+def check_plan(
+    request: SupportRequest,
+    root: Path,
+    *,
+    allow_missing: bool = False,
+    for_collection: bool = False,
+    checkpoint_dir: Path | None = None,
+) -> Path | None:
+    """Verify saved identity and optionally select the hardware source for collection.
+
+    A saved support-plan.json must equal one of four renderings of the saved request, and each generated file must hold
+    the bytes of that rendering, or may be absent with allow_missing: the plan of this planner, the same plan under the
+    older command and product name, and each of the two with the grouped replay cold, as an earlier planner wrote it.
+    The text of fpm.prefix_caching_reason, the reason of a cold plan, is not compared: a rendering that holds the key
+    takes the string of the saved plan, so only the presence of the key is compared, and a value that is not a string
+    is refused. A cold rendering of a grouped profile keeps the string of the saved plan also when this planner
+    computes no reason, so a plan that was saved cold with its reason verifies when this planner plans its profile
+    with prefix caching on.
+    """
+
+    saved, prior, _, matched_planner = _verified_plan_documents(request, root, allow_missing=allow_missing)
+    recorded_reason = prior.get("fpm", {}).get("prefix_caching_reason")
+    if not isinstance(recorded_reason, str):
+        recorded_reason = None
     if allow_missing or not for_collection:
         # Archive validation and repair do not launch workers. Ambiguous
         # historical placement only needs resolution when preparing collection.
@@ -1206,15 +1218,20 @@ def create_plan(request: SupportRequest, output_dir: str | Path, *, overwrite: b
     """Write a plan or safely refresh validation inputs for the same collection."""
 
     root = Path(output_dir).expanduser().resolve()
-    plan, documents = _plan_documents(request, root)
+    # Validate a fresh request before creating any output. Existing campaigns
+    # must first identify their historical rendering, which may fit an older bound.
+    fresh = _plan_documents(request, root) if not root.exists() else None
     root.mkdir(parents=True, exist_ok=True)
     with plan_lock(root):
         _check_paths(root)
         nonempty = any(path.name != _LOCK_NAME for path in root.iterdir())
+        checkpoint_dirs = set()
+        planner = _PlannerVersion.CURRENT
+        recorded_reason = None
         if nonempty:
             if not overwrite:
                 raise ValueError(f"output directory {root} is nonempty; use overwrite only for the same collection")
-            check_plan(request, root, allow_missing=True)
+            _, prior, verified_documents, matched_planner = _verified_plan_documents(request, root, allow_missing=True)
             checkpoints = root / "fpm-checkpoint"
             checkpoint_dirs = {
                 checkpoint.parent
@@ -1223,41 +1240,48 @@ def create_plan(request: SupportRequest, output_dir: str | Path, *, overwrite: b
                 if checkpoint.is_file()
             }
             if checkpoint_dirs:
-                prior_path = root / "support-plan.json"
-                prior = json.loads(prior_path.read_text()) if prior_path.is_file() else None
-                hardware = Path("systems") / f"{request.identity.gpu}.yaml"
-                previous_hardware = root / hardware
-                if (prior is not None and prior.get("resources") != plan.get("resources")) or (
-                    previous_hardware.is_file()
-                    and yaml.safe_load(previous_hardware.read_bytes()) != yaml.safe_load(documents[hardware])
-                ):
-                    raise ValueError(
-                        "overwrite would change the hardware or memory binding of retained collection; "
-                        "keep the saved plan or choose a new output directory"
-                    )
-                archives = root / "fpm-artifacts"
-                has_archive = any(archives.glob("*/collection-plan.json")) or any(
-                    archives.glob("*/smoke/collection-plan.json")
+                # Retained collection keeps the exact verified historical writer,
+                # including its cache bound and collector command encoding.
+                planner = matched_planner
+                recorded_reason = prior.get("fpm", {}).get("prefix_caching_reason")
+                if not isinstance(recorded_reason, str):
+                    recorded_reason = None
+        plan, documents = (
+            fresh
+            if fresh is not None and planner == _PlannerVersion.CURRENT and recorded_reason is None
+            else _plan_documents(request, root, planner=planner, recorded_reason=recorded_reason)
+        )
+        if checkpoint_dirs:
+            hardware = Path("systems") / f"{request.identity.gpu}.yaml"
+            previous_hardware = root / hardware
+            if yaml.safe_load(verified_documents[hardware]) != yaml.safe_load(documents[hardware]):
+                raise ValueError(
+                    "overwrite would change the hardware or memory binding of retained collection; "
+                    "keep the saved plan or choose a new output directory"
                 )
-                if (
-                    request.fpm_profile is not None
-                    and has_archive
-                    and any(
-                        _retained_collector_hardware_matches(
-                            root,
-                            previous_hardware,
-                            checkpoint_dir,
-                            system=request.identity.gpu,
-                            system_spec=yaml.safe_load(documents[hardware]),
-                        )
-                        is False
-                        for checkpoint_dir in sorted(checkpoint_dirs)
+            archives = root / "fpm-artifacts"
+            has_archive = any(archives.glob("*/collection-plan.json")) or any(
+                archives.glob("*/smoke/collection-plan.json")
+            )
+            if (
+                request.fpm_profile is not None
+                and has_archive
+                and any(
+                    _retained_collector_hardware_matches(
+                        root,
+                        previous_hardware,
+                        checkpoint_dir,
+                        system=request.identity.gpu,
+                        system_spec=yaml.safe_load(documents[hardware]),
                     )
-                ):
-                    raise ValueError(
-                        "overwrite would change the hardware binding of retained collection; "
-                        "keep the saved plan or choose a new output directory"
-                    )
+                    is False
+                    for checkpoint_dir in sorted(checkpoint_dirs)
+                )
+            ):
+                raise ValueError(
+                    "overwrite would change the hardware binding of retained collection; "
+                    "keep the saved plan or choose a new output directory"
+                )
         # Inspect every generated file before writing any file. Existing data,
         # checkpoints and results are never replaced or deleted. Only verified
         # generated inputs may change after an evaluation-only request edit.

@@ -893,6 +893,43 @@ def _matches_finalized_resources(
     return False
 
 
+def _matches_saved_launch(request: SupportRequest, expected: dict[str, Any], saved: dict[str, Any]) -> bool:
+    """Keep the pre-hardware launch encoding only for an unchanged accepted checkpoint."""
+    if expected == saved:
+        return True
+    if "system_spec" not in expected or "system_spec" in saved:
+        return False
+    legacy = {key: value for key, value in expected.items() if key != "system_spec"}
+    if legacy != saved:
+        return False
+    manifest = runtime_probe_manifest(request)
+    if manifest is None:
+        return False
+    from .checkpoint import _context, _load, _resolve, _target
+
+    try:
+        checkpoint = _target(manifest["checkpoint"])
+        state = _load(checkpoint)
+        config = state.configurations[manifest["configuration"]]
+        if (
+            config.acceptance is None
+            or config.acceptance.sha256 != _context(state, config, "acceptance")
+            or SupportRequest.model_validate(config.draft_request) != request
+        ):
+            return False
+        # Acceptance binds the original request and inputs, including artifact
+        # hashes. Check their bytes without recursively verifying request/profile
+        # artifacts through this same compatibility path.
+        for ref in (*state.artifacts.values(), *config.artifacts.values()):
+            if ref.scope == "input" and not ref.archived:
+                path = _resolve(checkpoint.parent, ref.path)
+                if not path.is_file() or _hash(path) != ref.sha256:
+                    return False
+    except (OSError, ValueError, KeyError):
+        return False
+    return True
+
+
 def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
     """Revalidate source files and the exact runtime binding of an imported draft."""
     manifest = runtime_probe_manifest(request)
@@ -932,7 +969,7 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
             if not _matches_finalized_resources(request, original, observations, evidence, finalized):
                 raise ValueError("finalized runtime resources differ from verified formal observations")
             launch = source["provenance"]["launch"]
-            if _request_launch(request, launch) != launch:
+            if _request_launch(request, launch) != _request_launch(original, launch):
                 raise ValueError("finalized runtime settings changed; a compatible fresh probe is required")
             metadata = {
                 key: getattr(request.fpm_profile, key) for key in ("architecture", "context_length", "num_experts")
@@ -966,7 +1003,7 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
     result = validate_observations(index, {name: launch})[name]
     if result["status"] != "complete":
         raise ValueError("runtime probe evidence is incomplete: " + "; ".join(result["diagnostics"]))
-    if _request_launch(request, launch) != launch:
+    if not _matches_saved_launch(request, _request_launch(request, launch), launch):
         raise ValueError("runtime-affecting draft edits require a compatible fresh probe")
     expected = as_saved_resources(manifest["observed_resources"], _resource_values(result["resources"]))
     if manifest["observed_resources"] != expected:
@@ -1130,7 +1167,7 @@ def verify_checkpoint_runtime(state: Any, name: str, checkpoint: Path) -> None:
 
     _, launch, _ = checkpoint_launch(state, name, checkpoint)
     saved = read_json(Path(manifest["observations_index"]))["configurations"][name]["launch"]
-    if launch != saved:
+    if not _matches_saved_launch(request, launch, saved):
         raise ValueError("checkpoint runtime inputs changed; a compatible fresh probe is required")
 
 

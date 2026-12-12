@@ -313,6 +313,88 @@ def test_custom_hardware_probe_import_can_be_accepted_without_explicit_defaults(
     assert report(state, checkpoint)["configurations"]["tp2"]["profile_accepted"]
 
 
+@pytest.mark.parametrize("edit", [None, "capacity", "layout", "deployment", "source", "unaccepted"])
+def test_accepted_legacy_probe_keeps_only_unchanged_hardware(tmp_path, capsys, monkeypatch, edit):
+    import yaml
+
+    from aisim.support import runtime
+    from aisim.support.checkpoint import Acceptance, _atomic_save, _context
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    checkpoint, index, _ = _campaign(tmp_path, capacity_multiplier=10)
+    state = _load(checkpoint)
+    hardware = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "gb300.yaml").read_text())
+    state.configurations["tp2"].draft_request["system_spec"] = yaml.safe_dump(hardware)
+    _atomic_save(state, checkpoint)
+    checkpoint_launch = runtime.checkpoint_launch
+
+    def historical_launch(*args, **kwargs):
+        payload, launch, overrides = checkpoint_launch(*args, **kwargs)
+        launch.pop("system_spec")
+        return payload, launch, overrides
+
+    # Reproduce the earlier writer: keep hardware in the imported request but
+    # omit it from the archived launch. The acceptance below is synthetic.
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "checkpoint_launch", historical_launch)
+        assert _import(checkpoint, index, tmp_path / "drafts", configurations=["tp2"]) == 0
+    capsys.readouterr()
+    state = _load(checkpoint)
+    config = state.configurations["tp2"]
+    config.acceptance = Acceptance(sha256=_context(state, config, "acceptance"), revision=state.revision)
+    _atomic_save(state, checkpoint)
+    before = checkpoint.read_bytes()
+    request = SupportRequest.model_validate(config.draft_request)
+    assert runtime.verify_runtime_profile(request) is not None
+    runtime.verify_checkpoint_runtime(state, "tp2", checkpoint)
+    assert cli.main(["onboard", "resume", "--checkpoint", str(checkpoint)]) == 0
+    assert json.loads(capsys.readouterr().out)["configurations"]["tp2"]["profile_accepted"]
+    assert checkpoint.read_bytes() == before
+    # Even accepted legacy sessions qualify their next probe with hardware.
+    assert "system_spec" in checkpoint_launch(state, "tp2", checkpoint)[1]
+    if edit is None:
+        return
+    if edit in {"capacity", "layout"}:
+        if edit == "capacity":
+            hardware["gpu"]["mem_capacity"] *= 2
+        else:
+            hardware["node"]["num_gpus_per_node"] = 1
+        config.draft_request["system_spec"] = yaml.safe_dump(hardware)
+    elif edit == "deployment":
+        config.inputs["collection_deployment"]["cpus_per_task"] *= 2
+    elif edit == "source":
+        source = tmp_path / "accepted-input.txt"
+        source.write_text("original")
+        from aisim.support.checkpoint import Artifact
+
+        state.artifacts["accepted-source"] = Artifact(
+            path=str(source), sha256=hashlib.sha256(source.read_bytes()).hexdigest()
+        )
+        config.acceptance.sha256 = _context(state, config, "acceptance")
+        source.write_text("changed")
+    else:
+        config.acceptance = None
+    _atomic_save(state, checkpoint)
+    assert not report(state, checkpoint)["configurations"]["tp2"]["profile_accepted"]
+    changed = SupportRequest.model_validate(config.draft_request)
+    with pytest.raises(ValueError, match="compatible fresh probe"):
+        runtime.verify_runtime_profile(changed)
+
+
+def test_unbound_probe_cannot_qualify_new_hardware(tmp_path, capsys):
+    from aisim.support.checkpoint import _atomic_save
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    checkpoint, index, _ = _campaign(tmp_path)
+    state = _load(checkpoint)
+    state.configurations["tp2"].draft_request["system_spec"] = (PACKAGED_SYSTEMS_DIR / "gb300.yaml").read_text()
+    _atomic_save(state, checkpoint)
+    assert _import(checkpoint, index, tmp_path / "drafts", configurations=["tp2"]) == 1
+    result = json.loads(capsys.readouterr().out)["configurations"]["tp2"]
+    assert result["status"] == "incomplete"
+    assert not _load(checkpoint).configurations["tp2"].draft_request.get("fpm_profile")
+
+
 @pytest.mark.parametrize("edit", [None, "equivalent", "capacity", "layout", "remove", "add"])
 @pytest.mark.parametrize("packaged_hardware", [False, True])
 def test_standalone_plan_binds_imported_probe_to_draft_hardware(tmp_path, capsys, monkeypatch, edit, packaged_hardware):
@@ -2181,6 +2263,39 @@ def test_saved_490_block_plan_verifies_with_the_historical_startup_bound(tmp_pat
         path.write_bytes(data)
     plan.check_plan(earlier, root)
     assert all((root / name).read_bytes() == data for name, data in files.items())
+
+
+@pytest.mark.parametrize("smoke", [False, True])
+def test_historical_grouped_plan_repairs_files_with_retained_collection(tmp_path, capsys, smoke):
+    from aisim.support import plan
+
+    from .test_support_plan import _seed_verified_plan_archive
+
+    _, _, request, _ = _imported(tmp_path, capsys, layout="mamba_hybrid", capacity_multiplier=10)
+    root = tmp_path / "collection"
+    historical, documents = plan._plan_documents(request, root, planner=plan._PlannerVersion.BEFORE_STATE_STARTUP_BOUND)
+    current, _ = plan._plan_documents(request, root)
+    assert historical["resources"]["request_peak_cache_bytes"] != current["resources"]["request_peak_cache_bytes"]
+    for relative, content in documents.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    _seed_verified_plan_archive(root, request, smoke=smoke)
+    pilot = root / "predict/pilot.yaml"
+    original = pilot.read_bytes()
+    pilot.write_bytes(original + b"# edited\n")
+    with pytest.raises(ValueError, match="modified"):
+        plan.create_plan(request, root, overwrite=True)
+    pilot.unlink()
+    plan.check_plan(request, root, allow_missing=True)
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    assert (
+        cli.main(["onboard", "plan", "-c", str(root / "request.yaml"), "--output-dir", str(root), "--overwrite"]) == 0
+    )
+    assert pilot.read_bytes() == original
+    assert {path: path.read_bytes() for path in before} == before
+    assert json.loads((root / "support-plan.json").read_text()) == historical
+    plan.check_plan(request, root, for_collection=True)
 
 
 def test_archived_warm_grouped_plan_and_pilot_integrity(tmp_path, monkeypatch):
