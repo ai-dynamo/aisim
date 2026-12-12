@@ -1990,34 +1990,109 @@ def perf_transaction_artifact_paths(output_root: Path) -> tuple[Path, Path, Path
     )
 
 
-def _rename_noreplace(source: Path, target: Path) -> None:
-    """Atomically move one path only while the destination is absent."""
+# Linux renameat2() flag and macOS renamex_np()/renameatx_np() flag that make a
+# rename fail with EEXIST instead of replacing an existing target.
+_LINUX_RENAME_NOREPLACE = 1
+_DARWIN_RENAME_EXCL = 0x00000004
+_LINUX_AT_FDCWD = -100
+
+# errno values by which a kernel or filesystem refuses the no-replace flag
+# itself, never by path. A Linux filesystem that does not implement the flag
+# returns EINVAL (the Lustre client does); a kernel without renameat2()
+# returns ENOSYS; ENOTSUP and EOPNOTSUPP report the flag as unsupported. macOS
+# uses EINVAL for argument errors, so EINVAL counts only on Linux.
+_NOREPLACE_REFUSED_ERRNOS = frozenset({errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP})
+# errno values by which link() refuses to create a hard link at all: the
+# filesystem has no hard links (EPERM on Linux, ENOTSUP or EOPNOTSUPP
+# elsewhere), or the source is a directory (EPERM).
+_LINK_REFUSED_ERRNOS = frozenset({errno.EPERM, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP})
+_noreplace_fallback_logged = False
+
+
+def _noreplace_refused(error_number: int) -> bool:
+    if error_number in _NOREPLACE_REFUSED_ERRNOS:
+        return True
+    return error_number == errno.EINVAL and sys.platform.startswith("linux")
+
+
+def _native_rename_noreplace(source: bytes, target: bytes, directory_fd: int | None) -> int:
+    """Call the platform's no-replace rename and return 0 or its errno.
+
+    A C library without the call reports ENOSYS, as an old kernel would.
+    """
     libc = ctypes.CDLL(None, use_errno=True)
-    source_bytes = os.fsencode(source)
-    target_bytes = os.fsencode(target)
     if sys.platform.startswith("linux"):
         try:
             rename = libc.renameat2
-        except AttributeError as error:
-            raise RuntimeError("Atomic no-replace rename is unavailable on this platform") from error
+        except AttributeError:
+            return errno.ENOSYS
         rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
         rename.restype = ctypes.c_int
-        result = rename(-100, source_bytes, -100, target_bytes, 1)
+        at_fd = _LINUX_AT_FDCWD if directory_fd is None else directory_fd
+        result = rename(at_fd, source, at_fd, target, _LINUX_RENAME_NOREPLACE)
     elif sys.platform == "darwin":
         try:
-            rename = libc.renamex_np
-        except AttributeError as error:
-            raise RuntimeError("Atomic no-replace rename is unavailable on this platform") from error
-        rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
-        rename.restype = ctypes.c_int
-        result = rename(source_bytes, target_bytes, 0x00000004)
+            rename = libc.renamex_np if directory_fd is None else libc.renameatx_np
+        except AttributeError:
+            return errno.ENOSYS
+        if directory_fd is None:
+            rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+            rename.restype = ctypes.c_int
+            result = rename(source, target, _DARWIN_RENAME_EXCL)
+        else:
+            rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            rename.restype = ctypes.c_int
+            result = rename(directory_fd, source, directory_fd, target, _DARWIN_RENAME_EXCL)
     else:
         raise RuntimeError("Atomic no-replace rename is unavailable on this platform")
-    if result != 0:
-        error_number = ctypes.get_errno()
-        if error_number in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
-            raise RuntimeError("Atomic no-replace rename is unsupported by this filesystem")
-        raise OSError(error_number, os.strerror(error_number), str(source), str(target))
+    return 0 if result == 0 else ctypes.get_errno()
+
+
+def _link_unlink_noreplace(source, target, directory_fd: int | None, refused_errno: int) -> None:
+    """Move ``source`` to ``target`` without replacement on a filesystem that
+    refuses the no-replace rename flag.
+
+    link() fails with EEXIST whenever ``target`` exists, so no entry is ever
+    replaced: the same guarantee as RENAME_NOREPLACE. Readers of ``target``
+    see the complete file from the moment it appears. The move is not atomic:
+    a process killed between link() and unlink() leaves both names on one
+    inode. The collector's writers refuse a temporary or publication with more
+    than one link, so the next run stops on that state instead of writing
+    through either name.
+    """
+    global _noreplace_fallback_logged
+    if not _noreplace_fallback_logged:
+        _noreplace_fallback_logged = True
+        logging.getLogger(__name__).warning(
+            "The filesystem refuses the atomic no-replace rename (%s); using the link()+unlink() no-clobber fallback",
+            errno.errorcode.get(refused_errno, str(refused_errno)),
+        )
+    dir_kwargs = {} if directory_fd is None else {"dir_fd": directory_fd}
+    try:
+        if directory_fd is None:
+            os.link(source, target, follow_symlinks=False)
+        else:
+            os.link(source, target, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
+    except FileExistsError:
+        raise
+    except OSError as error:
+        if error.errno in _LINK_REFUSED_ERRNOS:
+            raise RuntimeError("Atomic no-replace rename is unsupported by this filesystem") from error
+        raise
+    linked = os.stat(target, follow_symlinks=False, **dir_kwargs)
+    remaining = os.stat(source, follow_symlinks=False, **dir_kwargs)
+    if (linked.st_dev, linked.st_ino) != (remaining.st_dev, remaining.st_ino):
+        raise RuntimeError(f"No-replace rename source changed during the link fallback: {source}")
+    os.unlink(source, **dir_kwargs)
+
+
+def _rename_noreplace(source: Path, target: Path) -> None:
+    """Atomically move one path only while the destination is absent."""
+    error_number = _native_rename_noreplace(os.fsencode(source), os.fsencode(target), None)
+    if error_number != 0:
+        if not _noreplace_refused(error_number):
+            raise OSError(error_number, os.strerror(error_number), str(source), None, str(target))
+        _link_unlink_noreplace(source, target, None, error_number)
     _fsync_directory(source.parent)
     if target.parent != source.parent:
         _fsync_directory(target.parent)
@@ -2027,37 +2102,13 @@ def _rename_noreplace_at(source: str, target: str, directory_fd: int) -> None:
     """Atomically rename two entries relative to one held directory."""
     if any(not name or name in (".", "..") or "\0" in name or Path(name).name != name for name in (source, target)):
         raise ValueError("Descriptor-relative rename requires direct entry names")
-    libc = ctypes.CDLL(None, use_errno=True)
-    source_bytes = os.fsencode(source)
-    target_bytes = os.fsencode(target)
-    if sys.platform.startswith("linux"):
-        try:
-            rename = libc.renameat2
-        except AttributeError as error:
-            raise RuntimeError("Atomic no-replace rename is unavailable on this platform") from error
-        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-        rename.restype = ctypes.c_int
-        result = rename(directory_fd, source_bytes, directory_fd, target_bytes, 1)
-    elif sys.platform == "darwin":
-        try:
-            rename = libc.renameatx_np
-        except AttributeError as error:
-            raise RuntimeError("Atomic no-replace rename is unavailable on this platform") from error
-        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-        rename.restype = ctypes.c_int
-        result = rename(directory_fd, source_bytes, directory_fd, target_bytes, 0x00000004)
-    else:
-        raise RuntimeError("Atomic no-replace rename is unavailable on this platform")
-    if result != 0:
-        error_number = ctypes.get_errno()
-        if error_number == errno.EEXIST:
-            raise FileExistsError(error_number, os.strerror(error_number), target)
-        unsupported_errors = {errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP}
-        if sys.platform.startswith("linux"):
-            unsupported_errors.add(errno.EINVAL)
-        if error_number in unsupported_errors:
-            raise RuntimeError("Atomic no-replace rename is unsupported by this filesystem")
-        raise OSError(error_number, os.strerror(error_number), source, None, target)
+    error_number = _native_rename_noreplace(os.fsencode(source), os.fsencode(target), directory_fd)
+    if error_number == errno.EEXIST:
+        raise FileExistsError(error_number, os.strerror(error_number), target)
+    if error_number != 0:
+        if not _noreplace_refused(error_number):
+            raise OSError(error_number, os.strerror(error_number), source, None, target)
+        _link_unlink_noreplace(source, target, directory_fd, error_number)
     os.fsync(directory_fd)
 
 
