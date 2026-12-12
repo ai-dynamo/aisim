@@ -1759,6 +1759,7 @@ impl EngineConfig {
     }
 
     /// Recognize legacy scheduler declarations, which omitted headroom.
+    #[cfg(any(feature = "python", test))]
     pub(crate) fn afd_workload_window(timing: &serde_json::Value) -> Result<usize> {
         let (isl, osl) = Self::afd_workload_lengths(timing)?;
         usize::try_from(isl + osl).context("AFD workload window exceeds usize range")

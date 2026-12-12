@@ -588,7 +588,11 @@ def _afd_role(engine, worker, role, workload):
     context_length = worker.context_length or engine.context_length
     default_context_length = None
     if context_length == "max":
-        default_context_length = resolve_model_context_length(engine.model)
+        # Reuse the checkpoint already resolved for this role. A second loader
+        # can resolve a different Hub revision or misinterpret a local ~/ path.
+        default_context_length = facts.max_context
+        if default_context_length is None or default_context_length <= 0:
+            raise ValueError(f"model {engine.model!r} does not declare a maximum context length")
         fixed_workload = workload.get("source_type") == "synthetic" and workload.get("random_range_ratio", 1) == 1
         if fixed_workload and "context_length" not in engine.model_fields_set:
             context_length = None
