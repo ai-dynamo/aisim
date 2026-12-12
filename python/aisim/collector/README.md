@@ -1924,7 +1924,9 @@ deserves a `skips.py` entry or a registry `unverified` marker — live in
 `--gpu <type>` resolves the SM version from
 `src/aisim_core/systems/<gpu>.yaml`; use `--sm <version>` on an
 unregistered GPU. Without either, the local device capability is detected
-automatically.
+automatically. XPU has no SM: vLLM XPU collection requires `--gpu` (for
+example `--gpu b60`), which collect.py exports as `COLLECTOR_SYSTEM` to select
+that system's `system` entries in `collector/skips.py`.
 
 To add a new architecture, create one `cases/models/<architecture>_cases.yaml`
 file. To add a new model in an existing architecture, add the model path to
