@@ -70,9 +70,11 @@ def _pre_rename_plan(root: Path, case: str) -> SupportRequest:
         ("hardware-override-required-plan.json", "insufficient rank-local KV capacity"),
         ("hardware-override-no-budget-plan.json", "no KV budget"),
         ("hardware-override-grouped-no-budget-plan.json", "no KV budget after"),
+        ("hardware-override-observed-kv-plan.json", "GPU memory budget is smaller than the recorded runtime KV"),
     ],
 )
 def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch, capsys, name, refusal):
+    import yaml
     from collector.fpm_forward import cli as collector_cli
     from collector.fpm_forward import entry
 
@@ -82,9 +84,11 @@ def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch, caps
 
     fixture = Path(__file__).parents[1] / "fixtures/legacy_onboarding" / name
     frozen = json.loads(fixture.read_text())
+    gpu = SupportRequest.model_validate(yaml.safe_load(frozen["documents"]["request.yaml"])).identity.gpu
     override = tmp_path / "hardware"
     override.mkdir()
-    (override / "b200_sxm.yaml").write_text("gpu: {mem_capacity: 200000000000}\n")
+    sdk_hardware = override / f"{gpu}.yaml"
+    sdk_hardware.write_text(f"gpu: {{mem_capacity: {frozen['sdk_capacity_bytes']}}}\n")
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(override)])
 
     def forbidden(*_args, **_kwargs):
@@ -156,8 +160,16 @@ def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch, caps
 
     monkeypatch.setattr(fpm, "_resolve_execution", resolve)
     assert cli.main(["onboard", "collect-fpm", "-c", str(root / "request.yaml"), "--output-dir", str(root)]) == 0
-    assert str(override / "b200_sxm.yaml") in capsys.readouterr().out
+    assert str(sdk_hardware) in capsys.readouterr().out
     assert before == {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    assert check_plan(request, root, for_collection=True) == sdk_hardware.resolve()
+    if name == "hardware-override-observed-kv-plan.json":
+        assert plan["resources"]["total_kv_size_bytes"] == 279_680_000_000
+        assert plan["resources"]["total_kv_size_tokens"] == 2_185_000_000
+        sdk_hardware.unlink()
+        with pytest.raises(ValueError, match="legacy plan hardware specification.*missing"):
+            check_plan(request, root, for_collection=True)
+        sdk_hardware.write_text(f"gpu: {{mem_capacity: {frozen['sdk_capacity_bytes']}}}\n")
     # The compatibility rendering must still reject edited saved evidence.
     plan["resources"]["total_gpu_capacity_bytes"] += 1
     manifest.write_text(json.dumps(plan))
@@ -169,6 +181,37 @@ def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch, caps
         monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
         with pytest.raises(ValueError, match=refusal):
             check_plan(request, root)
+
+
+def test_packaged_historical_plan_collects_without_alternative_sdk_hardware(tmp_path, monkeypatch):
+    from aisim_core.sdk import perf_database
+
+    fixture = Path(__file__).parents[1] / "fixtures/legacy_onboarding/packaged-capacity-plan.json"
+    frozen = json.loads(fixture.read_text())
+    root = tmp_path / "campaign"
+    for relative, content in frozen["documents"].items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content.replace(frozen["root_placeholder"], str(root)))
+    manifest = root / "support-plan.json"
+    plan = json.loads(manifest.read_text())
+    plan["generated_files_sha256"] = {
+        relative: hashlib.sha256((root / relative).read_bytes()).hexdigest()
+        for relative in plan["generated_files_sha256"]
+    }
+    manifest.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
+    sdk = tmp_path / "other-gpu-only"
+    sdk.mkdir()
+    (sdk / "h200_sxm.yaml").write_text("gpu: {mem_capacity: 150000000000}\n")
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(sdk)])
+    monkeypatch.setattr(
+        perf_database, "_default_systems_path", lambda: pytest.fail("legacy verification composed operation data")
+    )
+    before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    request = SupportRequest.from_yaml(root / "request.yaml")
+    check_plan(request, root)
+    assert check_plan(request, root, for_collection=True) == root / "systems/b200_sxm.yaml"
+    assert before == {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
 @pytest.mark.parametrize("case", ["aggregated", "prefill", "decode", "pending"])

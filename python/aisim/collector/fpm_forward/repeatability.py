@@ -595,8 +595,21 @@ def _sample_evidence(plan: FPMCollectionPlan, selected: dict[str, Any], director
     }
 
 
+def _verify_sample_placement(plan, selected, directory, source):
+    from .runtime_probe import _rendered_node_layout
+
+    cell = plan.cells[0]
+    original = source / "cells" / selected["cell_id"] / FPM_MANIFEST_FILENAME
+    sample = directory / "artifacts" / plan.sha256[:16] / "cells" / cell.cell_id / FPM_MANIFEST_FILENAME
+    if _rendered_node_layout(cell.topology.total_gpus, sample) != _rendered_node_layout(
+        cell.topology.total_gpus, original
+    ):
+        raise ValueError("repeatability sample node layout differs from the retained source render")
+
+
 def _record_sample_evidence(plan, selected, directory, frozen, report, attempt):
     evidence = _sample_evidence(plan, selected, directory)
+    _verify_sample_placement(plan, selected, directory, Path(frozen["source_campaign_dir"]))
     used_attempts = {cell["source_attempt_id"] for cell in frozen["cells"]}
     used_runs = {cell["source_runtime_run_id"] for cell in frozen["cells"]}
     for entries in report["samples"].values():
@@ -1281,6 +1294,7 @@ def _validate_saved_samples(source, frozen, report, root, *, reclaim=False):
                 if attempt_index != len(sample["attempts"]):
                     raise ValueError("repeatability valid measurement was superseded")
                 evidence = _sample_evidence(plan, cell, directory)
+                _verify_sample_placement(plan, cell, directory, Path(frozen["source_campaign_dir"]))
                 if evidence != attempt.get("evidence"):
                     raise ValueError("saved repeatability sample evidence changed")
                 if (
@@ -1473,6 +1487,12 @@ def run_repeatability(
                 # equal memory admission alone cannot prove equal node placement.
                 from .runtime_probe import _rendered_node_layout
 
+                if plan.system_spec is None:
+                    from aisim_core.sdk.perf_database import load_hardware_spec
+
+                    # Bind the exact preview hardware to execution without changing
+                    # the legacy serialized plan or its measurement identity.
+                    plan = replace(plan, _execution_system_spec_json=json.dumps(load_hardware_spec(plan.system)))
                 source_manifest = source / "cells" / selected["cell_id"] / FPM_MANIFEST_FILENAME
                 source_layout = _rendered_node_layout(plan.cells[0].topology.total_gpus, source_manifest)
                 with tempfile.TemporaryDirectory(prefix="aisim-repeatability-placement-") as preview:

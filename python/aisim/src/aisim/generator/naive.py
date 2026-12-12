@@ -487,7 +487,11 @@ def build_naive_generator_params(
     """
     # Get system config (GPUs per node and VRAM)
     hardware_spec = perf_database.load_hardware_spec(system_name) if system_spec is None else system_spec
-    system_config = _get_system_config(system_name, system_spec=hardware_spec or None)
+    # Only omitted hardware can use the missing-file fallback. Explicit empty
+    # specifications must reach validation without reading ambient roots.
+    system_config = _get_system_config(
+        system_name, system_spec=hardware_spec if system_spec is not None else hardware_spec or None
+    )
     gpus_per_node = system_config["gpus_per_node"]
     vram_per_gpu = system_config["vram_per_gpu"]
 

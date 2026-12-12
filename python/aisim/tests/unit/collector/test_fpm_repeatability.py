@@ -3133,3 +3133,95 @@ def test_legacy_repeatability_checks_source_placement_before_launch(
         report = repeatability.run_repeatability(**kwargs)
         assert len(calls) == 2
         assert report["source_qualification"]["status"] == "qualified"
+
+
+@pytest.fixture
+def legacy_campaign(campaign):
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    plan, source, checkpoint = campaign
+    saved = plan.to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    legacy = repeatability.load_repeatability_source(source, saved_plan=saved)
+    _write_campaign(source, checkpoint, legacy)
+    return legacy, source, checkpoint
+
+
+def test_legacy_repeatability_freezes_preview_hardware_for_execution(legacy_campaign, tmp_path, monkeypatch):
+    import yaml
+
+    from aisim_core.sdk import perf_database
+
+    plan, _, _ = legacy_campaign
+    hardware = perf_database.load_hardware_spec(plan.system)
+    override = tmp_path / "hardware"
+    override.mkdir()
+    path = override / f"{plan.system}.yaml"
+    path.write_text(yaml.safe_dump(hardware))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(override)])
+    render = repeatability._render_cell
+
+    def change_after_preview(*args, **kwargs):
+        result = render(*args, **kwargs)
+        hardware["node"]["num_gpus_per_node"] = 4
+        path.write_text(yaml.safe_dump(hardware))
+        return result
+
+    monkeypatch.setattr(repeatability, "_render_cell", change_after_preview)
+    monkeypatch.setattr(repeatability.planner, "_git_revision", lambda: plan.aic_revision)
+    calls = _fake_collector(monkeypatch)
+    report = repeatability.run_repeatability(**_args(legacy_campaign, tmp_path, samples=2))
+    assert report["source_qualification"]["status"] == "qualified", report
+    assert len(calls) == 2
+    for executed, kwargs in calls:
+        assert executed.system_spec["node"]["num_gpus_per_node"] == 8
+        assert "system_spec" not in executed.to_dict()  # Preserve historical sample hashes.
+        manifest = Path(kwargs["artifact_root"]) / executed.sha256[:16] / "cells" / executed.cells[0].cell_id
+        assert runner._expected_nodes(manifest / repeatability.FPM_MANIFEST_FILENAME) == 1
+
+
+@pytest.mark.parametrize("retained", ["new", "interrupted", "passed"])
+def test_legacy_repeatability_rejects_retained_wrong_placement(legacy_campaign, tmp_path, monkeypatch, retained):
+    from aisim_core.sdk import perf_database
+
+    plan, _, _ = legacy_campaign
+    wrong_spec = perf_database.load_hardware_spec(plan.system)
+    wrong_spec["node"]["num_gpus_per_node"] = 4
+    monkeypatch.setattr(repeatability.planner, "_git_revision", lambda: plan.aic_revision)
+
+    def wrong_render(root, index):
+        executed = calls[-1][0]
+        wrong_plan = replace(executed, _execution_system_spec_json=json.dumps(wrong_spec))
+        runner._render_cell(wrong_plan, wrong_plan.cells[0], root / "cells" / wrong_plan.cells[0].cell_id, {})
+        if retained == "interrupted":
+            raise KeyboardInterrupt
+
+    calls = _fake_collector(monkeypatch, mutate=wrong_render)
+    kwargs = _args(legacy_campaign, tmp_path, samples=2)
+    if retained == "interrupted":
+        with pytest.raises(KeyboardInterrupt):
+            repeatability.run_repeatability(**kwargs)
+        report = repeatability.run_repeatability(**kwargs, resume=True)
+    elif retained == "passed":
+        # Reproduce a report accepted by the old worker, then verify it using
+        # today's offline assessment and resume paths without launching again.
+        with monkeypatch.context() as old_worker:
+            old_worker.setattr(repeatability, "_verify_sample_placement", lambda *_: None)
+            report = repeatability.run_repeatability(**kwargs)
+        assert report["source_qualification"]["status"] == "qualified"
+        frozen = json.loads((kwargs["output_dir"] / repeatability.PLAN_FILENAME).read_text())
+        with pytest.raises(ValueError, match="sample node layout differs from the retained source"):
+            repeatability.assess_repeatability(frozen, report, cv_threshold=0.05)
+        with pytest.raises(ValueError, match="sample node layout differs from the retained source"):
+            repeatability.run_repeatability(**kwargs, resume=True)
+        assert len(calls) == 2
+        return
+    else:
+        report = repeatability.run_repeatability(**kwargs)
+    attempt = report["samples"][plan.cells[0].cell_id][0]["attempts"][0]
+    assert attempt["status"] == "failed"
+    assert attempt["failure_kind"] == "validation_failed"
+    assert "sample node layout differs from the retained source" in attempt["error"]
+    assert report["source_qualification"]["status"] != "qualified"
+    assert len(calls) == 1

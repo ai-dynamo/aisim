@@ -62,14 +62,20 @@ class _PoolRefusal(ValueError):
     """The planner's refusal of a cache pool that cannot hold one full-context request."""
 
 
+class _MissingLegacyHardware(ValueError):
+    """The original SDK hardware source is unavailable for historical verification."""
+
+
 def _pool_refusal(exc: ValueError) -> bool:
-    # The linear memory estimator refuses a non-positive budget before the
-    # planner can compare its token capacity. Other validation errors must not
-    # trigger compatibility retries.
+    # Native sizing may refuse the budget before the planner can compare its
+    # token capacity, including an observed allocation exceeding that budget.
+    # Other validation errors must not trigger compatibility retries.
     return (
         isinstance(exc, _PoolRefusal)
         or str(exc).startswith("no KV budget:")
         or str(exc) == "invalid engine config: no KV budget after non-KV resources and CUDA graphs"
+        or str(exc)
+        == "invalid engine config: GPU memory budget is smaller than the recorded runtime KV cache allocation"
     )
 
 
@@ -84,7 +90,7 @@ def _legacy_hardware_path(request: SupportRequest) -> Path:
         path = Path(directory) / f"{request.identity.gpu}.yaml"
         if path.is_file():
             return path.resolve()
-    raise ValueError(f"legacy plan hardware specification for {request.identity.gpu!r} is missing")
+    raise _MissingLegacyHardware(f"legacy plan hardware specification for {request.identity.gpu!r} is missing")
 
 
 def audited_memory_release(version: str | None) -> str | None:
@@ -1013,10 +1019,17 @@ def check_plan(
             # Capacity-only historical renderings cannot distinguish node layouts.
             # Keep every matching source until verified probe placement settles it.
             candidates = []
-            for planner, hardware in (
-                (_PlannerVersion.BEFORE_OFFLINE_HARDWARE, _legacy_hardware_path(saved)),
-                (_PlannerVersion.BEFORE_CAMPAIGN_HARDWARE, campaign_hardware),
-            ):
+            for planner in (_PlannerVersion.BEFORE_OFFLINE_HARDWARE, _PlannerVersion.BEFORE_CAMPAIGN_HARDWARE):
+                try:
+                    hardware = (
+                        _legacy_hardware_path(saved)
+                        if planner == _PlannerVersion.BEFORE_OFFLINE_HARDWARE
+                        else campaign_hardware
+                    )
+                except _MissingLegacyHardware:
+                    # This is an alternative to an already verified rendering.
+                    # Required legacy sources still fail during verification above.
+                    continue
                 try:
                     rendered, _ = _plan_documents(saved, root, planner=planner, recorded_reason=recorded_reason)
                 except ValueError as exc:

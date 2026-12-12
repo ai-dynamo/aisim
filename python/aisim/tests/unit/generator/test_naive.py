@@ -92,6 +92,23 @@ def test_generator_rejects_non_mapping_hardware(tmp_path, monkeypatch, spec, sou
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("backend", ["trtllm", "vllm", "sglang"])
+def test_generator_rejects_explicit_empty_hardware_without_reading_ambient(tmp_path, monkeypatch, backend):
+    from aisim_core.sdk import perf_database
+
+    (tmp_path / "h100_sxm.yaml").write_text("node: {num_gpus_per_node: 4}\ngpu: {mem_capacity: 123456789}\n")
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)])
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("explicit hardware must not read ambient roots")
+
+    monkeypatch.setattr(perf_database, "hardware_systems_paths", forbidden)
+    monkeypatch.setattr(perf_database, "load_hardware_spec", forbidden)
+    with pytest.raises(ValueError, match="gpu.mem_capacity"):
+        build_naive_generator_params("synthetic/model", 8, "h100_sxm", backend, system_spec={})
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("gpu", [None, {}, {"mem_capacity": 0}, {"mem_capacity": -1}, {"mem_capacity": True}])
 def test_generator_rejects_selected_hardware_without_valid_memory(tmp_path, monkeypatch, gpu):
     import yaml

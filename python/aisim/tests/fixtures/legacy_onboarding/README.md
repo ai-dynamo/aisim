@@ -60,3 +60,21 @@ and 2,048 bytes per page. The 175,000,000,000 declared weight bytes and 200
 other non-KV bytes leave the same negative packaged budget and positive legacy
 budget above. This exercises the native grouped-budget refusal before the
 compatibility retry. These are synthetic declarations, not measured resources.
+
+`hardware-override-observed-kv-plan.json` was emitted by the original plan and
+command writers at `582e54b5f85f628c25a6406e76ed1d139f8b76b5`, with local
+synthetic checkpoint metadata and a 312,000,000,000-byte GB300 SDK capacity.
+Its synthetic runtime allocation is 279,680,000,000 KV bytes, or 2,185,000,000
+128-byte tokens. At 90% utilization it fits the SDK budget of 280,800,000,000
+bytes, but exceeds the packaged budget of
+`floor(298013687808 * 0.9) = 268212319027` bytes. Native sizing must still
+refuse a fresh packaged plan while allowing exact historical verification.
+These declarations are not serving measurements or accuracy evidence.
+
+`packaged-capacity-plan.json` was emitted by the same original writers with an
+SDK capacity equal to the packaged B200 capacity, 193,273,528,320 bytes. It
+retains the synthetic 1,200-byte non-KV bound and 128-byte token size above:
+`floor((193273528320 * 0.9 - 1200) / 128) = 1358954486` tokens. It verifies
+that collection of a packaged-priced historical plan does not require an
+unavailable alternative SDK hardware source. Both fixtures preserve the
+original writer's complete documents; tests relocate paths and their hashes.
