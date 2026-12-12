@@ -1008,6 +1008,12 @@ impl FpmForwardOp {
     /// Return the padded-graph bracket rows for an off-lattice decode batch.
     /// Exact rows and legacy tables without rung pairs intentionally return
     /// `None` so their existing resolver path remains intact.
+    ///
+    /// Above the last rung the engine pads nothing, so the collected rows on
+    /// either side of the batch bracket it, as they would on an eager table
+    /// whose only "rung" is the (1, 2) pair. A batch above every collected
+    /// row keeps the last segment; decode queries reject it on the collected
+    /// domain before reaching here.
     fn decode_bracket_rows(cell: &FpmForwardCell, batch: f64) -> Option<(u32, u32)> {
         if cell.decode_rungs.is_empty()
             || cell.decode_curve_bounds.keys().any(|&b| b as f64 == batch)
@@ -1020,13 +1026,29 @@ impl FpmForwardOp {
             .rev()
             .find(|&&r| (r as f64) < batch)?;
         let lo_row = lower_rung + 1;
-        let hi_row = cell
-            .decode_rungs
+        if let Some(&upper_rung) = cell.decode_rungs.iter().find(|&&r| (r as f64) >= batch) {
+            return Some((lo_row, upper_rung));
+        }
+        let Some(hi_row) = cell
+            .decode_batches
             .iter()
             .copied()
-            .find(|&r| (r as f64) >= batch)
-            .unwrap_or(*cell.decode_batches.last().expect("non-empty lattice"));
-        Some((lo_row, hi_row))
+            .find(|&b| (b as f64) > batch)
+        else {
+            return Some((
+                lo_row,
+                *cell.decode_batches.last().expect("non-empty lattice"),
+            ));
+        };
+        // `lo_row` is itself a collected row below `batch`, so this finds one.
+        let below = cell
+            .decode_batches
+            .iter()
+            .copied()
+            .rev()
+            .find(|&b| (b as f64) < batch)
+            .unwrap_or(lo_row);
+        Some((below, hi_row))
     }
 
     /// Whether `row`'s own collected KV curve covers `kv`. The ONE coverage
@@ -2316,6 +2338,65 @@ mod tests {
         // Own-site hits untouched by any of this.
         let got = dec.query_totals(&db, &[512.0, 2048.0]).unwrap();
         assert!((got.latency_ms - 11.5).abs() < 1e-9);
+    }
+
+    /// Above the last rung nothing is padded, so a tail batch is priced from
+    /// the collected rows beside it, never from the last row of the table.
+    /// The graph rows follow the collector's axis: `c, c + 1` for each graph
+    /// size up to 256, then a doubling tail without `+ 1` rows. The eager
+    /// table has only powers of two, whose (1, 2) pair is its one rung.
+    #[test]
+    fn decode_tail_batches_bracket_between_neighbouring_rows() {
+        use crate::perf_database::fpm_forward::tests::RowSpec;
+        let rows_at = |bases: &[(u32, f64)]| -> Vec<RowSpec> {
+            bases
+                .iter()
+                .flat_map(|&(b, base)| {
+                    [1024u32, 2048, 4096]
+                        .into_iter()
+                        .enumerate()
+                        .map(move |(i, kv)| decode_row(b, kv, base + i as f64))
+                })
+                .collect()
+        };
+        let lerp = |lo: (f64, f64), hi: (f64, f64), b: f64| {
+            lo.1 + (hi.1 - lo.1) * (b - lo.0) / (hi.0 - lo.0)
+        };
+        let dec = op(FpmPhase::Decode);
+
+        // Rungs {128, 256}; tail rows 512 and 1024. Latencies at kv=2048.
+        let (_graph_dir, graph) = db_for(rows_at(&[
+            (128, 5.0),
+            (129, 9.0),
+            (256, 9.5),
+            (257, 20.0),
+            (512, 40.0),
+            (1024, 50.0),
+        ]));
+        let at = |db: &PerfDatabase, b: f64| dec.query_totals(db, &[b, 2048.0]).unwrap().latency_ms;
+        close(at(&graph, 384.0), lerp((257.0, 21.0), (512.0, 41.0), 384.0));
+        close(
+            at(&graph, 768.0),
+            lerp((512.0, 41.0), (1024.0, 51.0), 768.0),
+        );
+        // Inside a padded segment the rung bracket is unchanged.
+        close(at(&graph, 200.0), lerp((129.0, 10.0), (256.0, 10.5), 200.0));
+        // The pass baseline shares the bracket: floors are each row's kv=1024.
+        let baseline = dec.query_pass_baseline(&graph, 384, 2048.0).unwrap();
+        close(
+            baseline.latency_ms,
+            lerp((257.0, 20.0), (512.0, 40.0), 384.0),
+        );
+
+        let (_eager_dir, eager) = db_for(rows_at(&[
+            (1, 1.0),
+            (2, 1.2),
+            (4, 1.6),
+            (8, 2.4),
+            (16, 6.0),
+        ]));
+        close(at(&eager, 12.0), lerp((8.0, 3.4), (16.0, 7.0), 12.0));
+        close(at(&eager, 3.0), lerp((2.0, 2.2), (4.0, 2.6), 3.0));
     }
 
     #[test]
