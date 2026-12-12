@@ -774,15 +774,18 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
             current = version
         if current is not None and str(current).strip() != version:
             if version in aliases:
-                controls = value["role_estimator_controls"][owner.role]
-                resolve_snapshot_version(
-                    current,
-                    version,
-                    system=value.get(f"{owner.role}_hardware_sku") or value["hardware_sku"],
-                    backend=backend,
-                    roots=controls.get("systems_paths", value.get("systems_paths")),
-                    role=owner.role,
-                )
+                # Identical saved aliases can name different releases under
+                # each role's policy. Validate the literal before replacing it.
+                for snapshot in known:
+                    controls = value["role_estimator_controls"][snapshot.role]
+                    resolve_snapshot_version(
+                        current,
+                        snapshot.identity["backend_version"],
+                        system=value.get(f"{snapshot.role}_hardware_sku") or value["hardware_sku"],
+                        backend=backend,
+                        roots=controls.get("systems_paths", value.get("systems_paths")),
+                        role=snapshot.role,
+                    )
             else:
                 raise _conflict(owner, "engine.backend_version", current, version)
         value["backend_version"] = version

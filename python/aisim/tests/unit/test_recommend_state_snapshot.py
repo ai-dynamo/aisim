@@ -2592,3 +2592,42 @@ def test_mixed_op_level_and_learned_recommendation_preserves_artifact_alias(tmp_
     assert replayed.metrics["completed_requests"] == 8
     assert replayed.metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
     assert replayed.metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"]
+
+
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+def test_explicit_literal_checks_every_alias_saved_snapshot(tmp_path, command):
+    model = _synthetic_alias_model(tmp_path)
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend_version="1.0")
+    policies = {}
+    for role in ("prefill", "decode"):
+        policy = _policy_root(tmp_path / f"{role}-policy", current="1.0" if role == "prefill" else "2.0")
+        policies[role] = str(policy)
+        snapshot = _synthetic_alias_snapshot(tmp_path, model, role, "current", backend="vllm")
+        raw["engine"]["workers"][role].update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"systems_paths": [str(policy)], "estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+        )
+    # Both fitted identities use the same saved spelling, but decode's policy
+    # disagrees with the caller's literal. Reject it before candidate search.
+    with pytest.raises(ValueError, match="1.0.*1.0.*decode snapshot records 'current'"):
+        if command == "recommend":
+            _space(raw)
+        else:
+            _compile_alias_request(raw, command)
+
+    # Sharing prefill's policy makes the literal valid for both roles. Keep
+    # their authored aliases in the timing models and exercise native replay.
+    raw["engine"]["workers"]["decode"]["timing"]["systems_paths"] = [policies["prefill"]]
+    _compile_alias_request(raw, command)
+    if command == "recommend":
+        result = _planner_run(raw)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+        payload = result.selected_candidates[0].prediction_config
+    else:
+        payload = _alias_prediction(raw).model_dump(mode="json")
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(payload)).backend_deployment
+    assert deployment.backend_version == "1.0"
+    for args in (deployment.prefill_engine_args, deployment.decode_engine_args):
+        assert args["timing_model"]["config"]["backend_version"] == "current"
+    assert _replay(payload).metrics["completed_requests"] == 8

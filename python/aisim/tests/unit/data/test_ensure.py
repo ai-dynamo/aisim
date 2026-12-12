@@ -8,6 +8,7 @@ import json
 import shutil
 from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import create_autospec
 
 import pytest
 
@@ -148,6 +149,8 @@ def test_failed_fetches_keep_the_request_download_allowance(tmp_path, files, fai
 
 @pytest.mark.parametrize("target", ["catalog/fpm.json", "fpm/m1/data.parquet"])
 def test_hub_failure_before_yield_keeps_the_request_download_allowance(tmp_path, files, monkeypatch, target):
+    from huggingface_hub import hf_hub_download
+
     from aisim_core.data.ensure import data_download_budget
     from aisim_core.data.fetch import HfTransport, TransferError
 
@@ -176,7 +179,9 @@ def test_hub_failure_before_yield_keeps_the_request_download_allowance(tmp_path,
         path.write_bytes(files[filename])
         return str(path)
 
-    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    # Bind against the installed Hub API so a permissive fake cannot hide an
+    # unsupported keyword, including at the declared minimum dependency.
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", create_autospec(hf_hub_download, side_effect=download))
     monkeypatch.setattr(HfTransport, "file_size", lambda self, repo, sha, path: len(files[path]))
     transport = HfTransport(token=False)
     limited = pin(tmp_path / "limited", max_bytes=cap)
