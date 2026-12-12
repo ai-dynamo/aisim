@@ -1113,7 +1113,7 @@ def verify_checkpoint_runtime(state: Any, name: str, checkpoint: Path) -> None:
 
 
 def runtime_collection_inputs(
-    request: SupportRequest, deployment: FPMDeployment | None
+    request: SupportRequest, deployment: FPMDeployment | None, *, system_spec: dict[str, Any] | None = None
 ) -> tuple[list[str], FPMDeployment | None]:
     """Supply the collector's explicit opt-in flags from verified source evidence."""
     manifest = runtime_probe_manifest(request)
@@ -1123,6 +1123,15 @@ def runtime_collection_inputs(
     if result is None:
         return [], deployment
     root = Path(manifest["observations_index"]).parent
+    launch_path = root / "launch.json"
+    if system_spec is not None:
+        from collector.fpm_forward.runtime_instrumentation import read_json
+        from collector.fpm_forward.runtime_probe import validate_probe_node_layout
+
+        validate_probe_node_layout(result["provenance"], root, system_spec, request.worker_gpus)
+        context_path = root / result["provenance"]["launch_artifacts"][0]["path"]
+        if "node_layout" in read_json(context_path):
+            launch_path = context_path
     from collector.fpm_forward.config import archive_generator_overrides, generator_environment_identity
 
     observed = deepcopy(result["provenance"]["launch"]["deployment"])
@@ -1146,7 +1155,7 @@ def runtime_collection_inputs(
         "--fpm-runtime-instrumentation",
         str(root / result["provenance"]["instrumentation"]["manifest"]),
         "--fpm-runtime-launch",
-        str(root / "launch.json"),
+        str(launch_path),
         "--fpm-runtime-configuration",
         manifest["configuration"],
     ], observed_deployment

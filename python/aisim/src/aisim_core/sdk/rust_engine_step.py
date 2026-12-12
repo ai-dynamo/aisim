@@ -580,9 +580,17 @@ class RustForwardPassPerfModel:
         """
         import aisim_core
 
+        # Capacity is supplied in the budget; Rust needs profile geometry and
+        # identity validation, not operation tables or their resolved roots.
+        payload = (
+            config.to_dict(resolve_systems_paths=False)
+            if isinstance(config, ForwardPassPerfModelConfig)
+            else dict(config)
+        )
+        payload["systems_paths"] = []
         return json.loads(
             aisim_core.RustForwardPassPerfModel.estimate_cache_budget(
-                _forward_pass_config_json(config), _json_dumps(dict(budget))
+                _forward_pass_config_json(payload, resolve_systems_paths=False), _json_dumps(dict(budget))
             )
         )
 
@@ -1110,12 +1118,17 @@ def _names_systems_paths(config: ForwardPassPerfModelConfig | Mapping[str, Any])
 
 
 def _forward_pass_config_json(
-    config: ForwardPassPerfModelConfig | Mapping[str, Any], *, resolve_default_systems_paths: bool = True
+    config: ForwardPassPerfModelConfig | Mapping[str, Any],
+    *,
+    resolve_default_systems_paths: bool = True,
+    resolve_systems_paths: bool = True,
 ) -> str:
     payload = (
         config.to_dict(resolve_systems_paths=False) if isinstance(config, ForwardPassPerfModelConfig) else dict(config)
     )
-    if payload.get("estimation_mode") not in {"fpm_regression", "fpm_learned"} or payload.get("systems_paths"):
+    if resolve_systems_paths and (
+        payload.get("estimation_mode") not in {"fpm_regression", "fpm_learned"} or payload.get("systems_paths")
+    ):
         # A snapshot owns its packed performance data; Rust points those paths
         # into the snapshot before it reads them.
         payload["systems_paths"] = _resolve_forward_pass_systems_paths(

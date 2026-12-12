@@ -63,8 +63,218 @@ def _pre_rename_plan(root: Path, case: str) -> SupportRequest:
     return SupportRequest.from_yaml(root / "request.yaml")
 
 
+@pytest.mark.parametrize(
+    "name,refusal",
+    [
+        ("hardware-override-plan.json", None),
+        ("hardware-override-required-plan.json", "insufficient rank-local KV capacity"),
+        ("hardware-override-no-budget-plan.json", "no KV budget"),
+        ("hardware-override-grouped-no-budget-plan.json", "no KV budget after"),
+        ("hardware-override-observed-kv-plan.json", "GPU memory budget is smaller than the recorded runtime KV"),
+    ],
+)
+def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch, capsys, name, refusal):
+    import yaml
+    from collector.fpm_forward import cli as collector_cli
+    from collector.fpm_forward import entry
+
+    from aisim import main as cli
+    from aisim.support import fpm
+    from aisim_core.sdk import perf_database
+
+    fixture = Path(__file__).parents[1] / "fixtures/legacy_onboarding" / name
+    frozen = json.loads(fixture.read_text())
+    gpu = SupportRequest.model_validate(yaml.safe_load(frozen["documents"]["request.yaml"])).identity.gpu
+    override = tmp_path / "hardware"
+    override.mkdir()
+    sdk_hardware = override / f"{gpu}.yaml"
+    sdk_hardware.write_text(f"gpu: {{mem_capacity: {frozen['sdk_capacity_bytes']}}}\n")
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(override)])
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("legacy verification composed operation data")
+
+    monkeypatch.setattr(perf_database, "_default_systems_path", forbidden)
+    root = tmp_path / "campaign"
+    root.mkdir()
+    # Grouped native sizing also validates checkpoint architecture. Keep that
+    # independent metadata local for the fictional archived model identity.
+    metadata = tmp_path / "model"
+    metadata.mkdir()
+    (metadata / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["SyntheticDecoder"],
+                "torch_dtype": "bfloat16",
+                "num_hidden_layers": 1,
+                "num_attention_heads": 1,
+                "num_key_value_heads": 1,
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "vocab_size": 128,
+            }
+        )
+    )
+    monkeypatch.setattr("aisim_core.sdk.utils._resolved_model_source", lambda _: str(metadata))
+    for relative, content in frozen["documents"].items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content.replace(frozen["root_placeholder"], str(root)))
+    manifest = root / "support-plan.json"
+    plan = json.loads(manifest.read_text())
+    assert plan["resources"]["total_gpu_capacity_bytes"] == frozen["sdk_capacity_bytes"]
+    # Relocate only paths and their byte hashes; all numerical outputs come from
+    # the pre-PR planner fixture, independently of the current implementation.
+    plan["generated_files_sha256"] = {
+        relative: hashlib.sha256((root / relative).read_bytes()).hexdigest()
+        for relative in plan["generated_files_sha256"]
+    }
+    manifest.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
+    before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    request = SupportRequest.from_yaml(root / "request.yaml")
+    if refusal is not None:
+        # A fresh plan must still refuse the packaged capacity. Only an exact
+        # match to a historical rendering may preserve the older SDK budget.
+        if request.profile_deployment().resources.cache_layout == "linear":
+            assert plan["resources"]["total_kv_size_tokens"] > request.search.context_length
+        with pytest.raises(ValueError, match=refusal):
+            create_plan(request, tmp_path / "new-campaign")
+    check_plan(request, root)
+    assert before == {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    # The historical fixture has a fictional checkpoint. Supply its metadata
+    # locally, while exercising the actual collector's profile admission.
+    config = metadata / "config.json"
+
+    def resolve(command):
+        args = collector_cli._parser().parse_args(command[3:])
+        args.fpm_model_config = str(config)
+        cases = SimpleNamespace(
+            model_path=request.identity.model,
+            selected_ops={"fpm_forward"},
+            model_architecture="SyntheticDecoder",
+            model_cases_paths=(),
+        )
+        resolved = entry.resolve_run_inputs(args, cases)
+        assert resolved[0].system_spec["gpu"]["mem_capacity"] == frozen["sdk_capacity_bytes"]
+        return args, resolved
+
+    monkeypatch.setattr(fpm, "_resolve_execution", resolve)
+    assert cli.main(["onboard", "collect-fpm", "-c", str(root / "request.yaml"), "--output-dir", str(root)]) == 0
+    assert str(sdk_hardware) in capsys.readouterr().out
+    assert before == {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    assert check_plan(request, root, for_collection=True) == sdk_hardware.resolve()
+    if name == "hardware-override-observed-kv-plan.json":
+        assert plan["resources"]["total_kv_size_bytes"] == 279_680_000_000
+        assert plan["resources"]["total_kv_size_tokens"] == 2_185_000_000
+        sdk_hardware.unlink()
+        with pytest.raises(ValueError, match="legacy plan hardware specification.*missing"):
+            check_plan(request, root, for_collection=True)
+        sdk_hardware.write_text(f"gpu: {{mem_capacity: {frozen['sdk_capacity_bytes']}}}\n")
+    # The compatibility rendering must still reject edited saved evidence.
+    plan["resources"]["total_gpu_capacity_bytes"] += 1
+    manifest.write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match="modified"):
+        check_plan(request, root)
+    if refusal is not None:
+        # When no rendering fits, report the capacity refusal rather than
+        # treating it as a successful legacy verification.
+        monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+        with pytest.raises(ValueError, match=refusal):
+            check_plan(request, root)
+
+
+def test_packaged_historical_plan_collects_without_alternative_sdk_hardware(tmp_path, monkeypatch):
+    from aisim_core.sdk import perf_database
+
+    fixture = Path(__file__).parents[1] / "fixtures/legacy_onboarding/packaged-capacity-plan.json"
+    frozen = json.loads(fixture.read_text())
+    root = tmp_path / "campaign"
+    for relative, content in frozen["documents"].items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content.replace(frozen["root_placeholder"], str(root)))
+    manifest = root / "support-plan.json"
+    plan = json.loads(manifest.read_text())
+    plan["generated_files_sha256"] = {
+        relative: hashlib.sha256((root / relative).read_bytes()).hexdigest()
+        for relative in plan["generated_files_sha256"]
+    }
+    manifest.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
+    sdk = tmp_path / "other-gpu-only"
+    sdk.mkdir()
+    (sdk / "h200_sxm.yaml").write_text("gpu: {mem_capacity: 150000000000}\n")
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(sdk)])
+    monkeypatch.setattr(
+        perf_database, "_default_systems_path", lambda: pytest.fail("legacy verification composed operation data")
+    )
+    before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    request = SupportRequest.from_yaml(root / "request.yaml")
+    check_plan(request, root)
+    assert check_plan(request, root, for_collection=True) == root / "systems/b200_sxm.yaml"
+    assert before == {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("planner_name", ["BEFORE_CLI_RENAME", "BEFORE_GROUPED_PREFIX_CACHING"])
+@pytest.mark.parametrize("sdk_gpus_per_node", [1, 8])
+def test_pre_rename_hardware_candidates_use_verified_probe_placement(
+    tmp_path, monkeypatch, capsys, planner_name, sdk_gpus_per_node
+):
+    import yaml
+    from collector.fpm_forward import runner
+
+    from aisim.support import fpm
+    from aisim.support import plan as plan_module
+    from aisim.support.runtime import verify_runtime_profile
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    from .test_onboard_runtime import _imported
+
+    # Use the complete import path: two GB300 workers on one node, with
+    # SHA-bound launch context, rank observations and memory geometry.
+    _, _, request, _ = _imported(tmp_path, capsys, capacity_multiplier=10)
+    assert request.worker_gpus == 2 and request.identity.gpu == "gb300"
+    verify_runtime_profile(request)
+    hardware = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "gb300.yaml").read_text())
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    hardware["node"]["num_gpus_per_node"] = sdk_gpus_per_node
+    sdk_hardware = sdk / "gb300.yaml"
+    sdk_hardware.write_text(yaml.safe_dump(hardware))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(sdk)])
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation data"))
+    root = tmp_path / "campaign"
+    _, documents = plan_module._plan_documents(request, root, planner=plan_module._PlannerVersion[planner_name])
+    for relative, content in documents.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    check_plan(request, root)
+    selected = check_plan(request, root, for_collection=True)
+    campaign_hardware = root / "systems/gb300.yaml"
+    if sdk_gpus_per_node == 1:
+        assert selected == campaign_hardware
+    else:
+        # Identical capacity and effective placement need no source tie-break.
+        assert selected in (campaign_hardware, sdk_hardware.resolve())
+    command = fpm.fpm_cli_args(request, output_dir=root, plan_only=True, hardware_path=selected)
+    _, (collection, overrides) = fpm._resolve_execution(command)
+    rendered = tmp_path / "verified-render"
+    rendered.mkdir()
+    runner._render_cell(collection, collection.cells[0], rendered, overrides)
+    assert runner._expected_nodes(rendered / runner.FPM_MANIFEST_FILENAME) == 1
+    if sdk_gpus_per_node == 1:
+        with pytest.raises(ValueError, match="hardware node layout differs"):
+            fpm.fpm_cli_args(request, output_dir=root, plan_only=True, hardware_path=sdk_hardware)
+    assert before == {path: path.read_bytes() for path in before}
+
+
 @pytest.mark.parametrize("case", ["aggregated", "prefill", "decode", "pending"])
-def test_pre_rename_plan_is_verified_and_previewed_without_rewriting(tmp_path, capsys, monkeypatch, case):
+@pytest.mark.parametrize("ambient_override", [False, True])
+def test_pre_rename_plan_is_verified_and_previewed_without_rewriting(
+    tmp_path, capsys, monkeypatch, case, ambient_override
+):
     from aisim import main as cli
     from aisim.support import fpm
 
@@ -78,6 +288,14 @@ def test_pre_rename_plan_is_verified_and_previewed_without_rewriting(tmp_path, c
 
     root = (tmp_path / "campaign").resolve()
     request = _pre_rename_plan(root, case)
+    if ambient_override:
+        from aisim_core.sdk import perf_database
+
+        override = tmp_path / "hardware"
+        override.mkdir()
+        (override / "h200_sxm.yaml").write_text("gpu: {mem_capacity: 150000000000}\n")
+        monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
     before = {str(path.relative_to(root)): path.read_bytes() for path in root.rglob("*") if path.is_file()}
     check_plan(request, root)
     assert (
@@ -87,6 +305,42 @@ def test_pre_rename_plan_is_verified_and_previewed_without_rewriting(tmp_path, c
     output = capsys.readouterr().out
     assert ("pending_runtime_version" if case == "pending" else "--plan-only") in output
     assert before == {str(path.relative_to(root)): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+def test_legacy_profile_plan_overwrite_repairs_missing_hardware(tmp_path, monkeypatch):
+    import yaml
+
+    from aisim.support import plan as plan_module
+    from aisim_core.sdk import perf_database
+
+    fixture = Path(__file__).parents[1] / "fixtures/legacy_onboarding/hardware-override-plan.json"
+    frozen = json.loads(fixture.read_text())
+    request = SupportRequest.model_validate(yaml.safe_load(frozen["documents"]["request.yaml"]))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    _, documents = plan_module._plan_documents(
+        request, tmp_path, planner=plan_module._PlannerVersion.BEFORE_OFFLINE_HARDWARE
+    )
+    for relative, contents in documents.items():
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+    hardware = tmp_path / "systems/b200_sxm.yaml"
+    expected_hardware = hardware.read_bytes()
+    hardware.unlink()
+    (tmp_path / "systems/data").mkdir()
+    checkpoint, timing = _seed_campaign(tmp_path)
+    retained = {path: path.read_bytes() for path in (checkpoint, timing, tmp_path / "systems/data/collected.parquet")}
+    # Execution still refuses missing generated hardware before any collector
+    # import. Only overwrite may restore the verified generated bytes.
+    with monkeypatch.context() as patch:
+        _reject_collector_import(patch)
+        with pytest.raises(ValueError, match="generated plan input .*b200_sxm.yaml.*missing"):
+            run_fpm(request, execute=True, resume=True, output_dir=tmp_path)
+    create_plan(request, tmp_path, overwrite=True)
+    assert hardware.read_bytes() == expected_hardware
+    assert {path: path.read_bytes() for path in retained} == retained
+    assert check_plan(request, tmp_path, for_collection=True) == hardware
 
 
 @pytest.mark.parametrize("target", ["commands.json", "predict/pilot.yaml", "systems/h200_sxm.yaml", "plan"])
@@ -1390,3 +1644,45 @@ def test_overwrite_requires_frozen_request_for_interrupted_plan(tmp_path, saved_
         create_plan(request, tmp_path, overwrite=True)
 
     assert _file_contents(tmp_path) == before_repair
+
+
+def test_execute_binds_hardware_returned_under_plan_lock(tmp_path, monkeypatch):
+    from aisim.support import fpm, plan
+
+    request = _request()
+    create_plan(request, tmp_path)
+    calls = []
+    _mock_collector_execution(monkeypatch, calls)
+    locked = False
+    real_lock = plan.plan_lock
+    real_check = plan.check_plan
+    real_args = fpm.fpm_cli_args
+    verified = tmp_path / "locked-hardware.yaml"
+    hardware = (tmp_path / "systems" / f"{request.identity.gpu}.yaml").read_text()
+    verified.write_text(hardware)
+    (tmp_path / "superseded.yaml").write_text(hardware)
+    constructions = []
+
+    @contextmanager
+    def observed_lock(root):
+        nonlocal locked
+        with real_lock(root):
+            locked = True
+            try:
+                yield
+            finally:
+                locked = False
+
+    def checked(*args, **kwargs):
+        real_check(*args, **kwargs)
+        return verified if locked else tmp_path / "superseded.yaml"
+
+    def command(*args, **kwargs):
+        constructions.append((locked, kwargs.get("hardware_path")))
+        return real_args(*args, **kwargs)
+
+    monkeypatch.setattr(plan, "plan_lock", observed_lock)
+    monkeypatch.setattr(plan, "check_plan", checked)
+    monkeypatch.setattr(fpm, "fpm_cli_args", command)
+    assert run_fpm(request, output_dir=tmp_path, execute=True, smoke=True, limit=1) == 1
+    assert constructions[-1] == (True, verified)

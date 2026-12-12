@@ -138,7 +138,9 @@ def resolve_backend_version_for_dynamo(
     return str(backend_version)
 
 
-def msa_sparse_implementation(backend_name: str, model_path: str, system_name: str) -> str | None:
+def msa_sparse_implementation(
+    backend_name: str, model_path: str, system_name: str, *, system_spec: dict[str, Any] | None = None
+) -> str | None:
     """MiniMax-M3 x TRT-LLM on the SM100 family: prescribe the msa
     (fmha_sm100) sparse-attention implementation.
 
@@ -154,7 +156,7 @@ def msa_sparse_implementation(backend_name: str, model_path: str, system_name: s
     """
     if backend_name != "trtllm":
         return None
-    from aisim_core.sdk.perf_database import load_system_spec
+    from aisim_core.sdk.perf_database import load_hardware_spec
     from aisim_core.sdk.utils import get_model_config_from_model_path
 
     try:
@@ -169,8 +171,11 @@ def msa_sparse_implementation(backend_name: str, model_path: str, system_name: s
     # text-backbone architecture, the NVFP4 bundle the raw hub VL wrapper.
     if architecture not in ("MiniMaxM3ForCausalLM", "MiniMaxM3SparseForConditionalGeneration"):
         return None
-    spec = load_system_spec(system_name)
-    if int(spec.get("gpu", {}).get("sm_version", -1)) in (100, 103):
+    spec = load_hardware_spec(system_name) if system_spec is None else system_spec
+    sm_version = spec.get("gpu", {}).get("sm_version")
+    if sm_version is None:
+        raise ValueError("MiniMax-M3 TRT-LLM generation requires gpu.sm_version in the selected hardware specification")
+    if int(sm_version) in (100, 103):
         return "msa"
     return None
 

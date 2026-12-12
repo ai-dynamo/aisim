@@ -2189,6 +2189,14 @@ def _render_cell(
     # A Dynamo release is provenance, not collection compatibility or template
     # intent. Strip it before schema defaults can derive an image/backend from it.
     overrides.pop("generator_dynamo_version", None)
+    system_spec = getattr(plan, "system_spec", None)
+    if system_spec is None and getattr(plan, "fpm_profile", None) is None:
+        from aisim_core.sdk.perf_database import load_system_spec
+
+        # Profile-free campaigns predate hardware-only roots. Preserve their
+        # operation-data lookup so an environment hardware override cannot move
+        # pending cells under an unchanged historical plan hash.
+        system_spec = load_system_spec(plan.system)
     # The Generator owns deployment rendering, but its naive serving defaults
     # intentionally synthesize max batch/token/sequence limits from an SLA.
     # Native self-benchmarking must instead observe the limits resolved by the
@@ -2209,6 +2217,7 @@ def _render_cell(
         # plan.model_path — which may identify a checkpoint reachable only
         # inside the cluster (--fpm-model-config campaigns).
         model_config=plan.capability.model_config.parsed_payload(),
+        system_spec=system_spec,
     )
     request = from_legacy_params(params, plan.backend)
     request = replace(
@@ -2316,6 +2325,123 @@ def _runtime_collection_summary(
     if cell.workload_kind == "prefill":
         summary["measured_new_token_axis_count"] = len({int(point["total_prefill_tokens"]) for point in points})
     return summary
+
+
+def _validated_terminal_database(plan: FPMCollectionPlan, checkpoint: dict[str, Any]) -> bool:
+    """A validated publication can outlive all raw cell artifacts."""
+    database_entry = checkpoint.get("database")
+    if (
+        isinstance(database_entry, dict)
+        and database_entry.get("status") == "passed"
+        and database_entry.get("plan_cells") == len(plan.cells)
+        and database_entry.get("missing_cells") == []
+    ):
+        try:
+            from .database import validate_formal_database_commit
+
+            validate_formal_database_commit(
+                Path(str(database_entry.get("parquet", ""))).expanduser(),
+                Path(str(database_entry.get("metadata", ""))).expanduser(),
+                plan,
+                expected_attempt_ids={
+                    cell.cell_id: _required_attempt_id(checkpoint["cells"].get(cell.cell_id, {}), cell.cell_id)
+                    for cell in plan.cells
+                },
+                reused_cell_ids=tuple(database_entry.get("skipped_first_publisher_wins", ())),
+                expected_cell_rows=database_entry.get("cell_rows"),
+            )
+        except (OSError, RuntimeError, TypeError, ValueError, json.JSONDecodeError) as error:
+            logger.warning("Completed FPM database checkpoint failed validation; rebuilding: %s", error)
+        else:
+            logger.info("Validated completed FPM database; resume has no publication work")
+            return True
+
+    return False
+
+
+def resume_legacy_profile_plan(
+    plan: FPMCollectionPlan,
+    checkpoint_path: Path,
+    artifact_root: str | Path,
+    *,
+    smoke: bool,
+    generator_overrides: dict[str, Any],
+    publish_database: bool = False,
+) -> FPMCollectionPlan:
+    """Keep historical identity while binding the newly verified hardware and probe evidence."""
+    if checkpoint_path.is_file():
+        previous = json.loads(checkpoint_path.read_text())
+        digest = previous.get("plan_sha256")
+        if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) and digest != plan.sha256:
+            # Only additive hardware and probe-context fields may differ. Verify
+            # the original plan, keeping its hash, completed cells and artifact root.
+            archived = Path(artifact_root).expanduser().resolve() / digest[:16]
+            if smoke:
+                archived /= "smoke"
+            source = archived / "collection-plan.json"
+            if source.is_file() and plan.fpm_profile is not None:
+                from .repeatability import load_repeatability_source
+
+                saved = json.loads(source.read_text())
+                if "system_spec" not in saved and saved.get("sha256") == digest:
+                    historical = load_repeatability_source(archived, saved_plan=saved)
+                    candidate = plan.to_dict()
+                    candidate.pop("system_spec", None)
+                    observation = candidate.get("runtime_observation")
+                    if isinstance(observation, dict) and "probe_context" not in saved.get("runtime_observation", {}):
+                        from .runtime_probe import validate_collection_probe_launch
+
+                        # The old plan did not serialize probe placement. Verify
+                        # the additive context against its unchanged collection
+                        # inputs before excluding it from the legacy comparison.
+                        validate_collection_probe_launch(
+                            plan.runtime_launch,
+                            plan.runtime_instrumentation,
+                            model_path=plan.model_path,
+                            system=plan.system,
+                            backend=plan.backend,
+                            backend_version=plan.capability.aic_database_version,
+                            cells=plan.cells,
+                            options=plan.options,
+                            profile=plan.fpm_profile,
+                            generator_overrides=generator_overrides,
+                            system_spec=plan.system_spec,
+                            probe_context=observation.pop("probe_context", None),
+                        )
+                    candidate["sha256"] = digest
+                    if candidate == saved:
+                        from .runtime_probe import _node_layout, _rendered_node_layout
+
+                        if publish_database and not smoke and _validated_terminal_database(historical, previous):
+                            # The committed database binds identity and attempts;
+                            # pruning cell manifests does not reopen collection.
+                            return replace(historical, _execution_system_spec_json=json.dumps(plan.system_spec))
+                        # The legacy hash did not bind hardware. Retained cells
+                        # may have run with a different node count even when
+                        # memory admission and every other plan input match.
+                        for cell in historical.cells:
+                            if cell.cell_id not in previous.get("cells", {}):
+                                continue
+                            manifest = archived / "cells" / cell.cell_id / FPM_MANIFEST_FILENAME
+                            if previous["cells"][cell.cell_id].get("status") != "passed" and not manifest.exists():
+                                # A checkpoint is written before rendering. An
+                                # unrendered attempt can retry; recovery below
+                                # still requires placement proof to reuse data.
+                                continue
+                            try:
+                                layout = _rendered_node_layout(cell.topology.total_gpus, manifest)
+                            except (OSError, TypeError, ValueError, yaml.YAMLError) as error:
+                                raise ValueError(
+                                    f"legacy retained cell {cell.cell_id!r} node layout cannot be verified; "
+                                    "use a fresh collection directory"
+                                ) from error
+                            if layout != _node_layout(cell.topology.total_gpus, plan.system_spec):
+                                raise ValueError(
+                                    f"legacy retained cell {cell.cell_id!r} node layout differs from selected hardware;"
+                                    " use a fresh collection directory"
+                                )
+                        return replace(historical, _execution_system_spec_json=json.dumps(plan.system_spec))
+    return plan
 
 
 def _load_checkpoint(path: Path, plan: FPMCollectionPlan, resume: bool) -> dict[str, Any]:
@@ -2529,6 +2655,13 @@ def _recover_completed_attempt(
     ):
         return None
     try:
+        if getattr(plan, "_execution_system_spec_json", None) is not None:
+            from .runtime_probe import _node_layout, _rendered_node_layout
+
+            if _rendered_node_layout(cell.topology.total_gpus, cell_dir / FPM_MANIFEST_FILENAME) != _node_layout(
+                cell.topology.total_gpus, plan.system_spec
+            ):
+                raise ValueError("legacy recovery node layout differs from selected hardware")
         attempt_id = _required_attempt_id(entry, cell.cell_id)
         _validate_points_receipts(plan, cell, cell_dir / "raw", attempt_id, smoke=smoke)
         _runtime_collection_summary(
@@ -2541,7 +2674,7 @@ def _recover_completed_attempt(
             is_moe=plan_is_moe(plan),
             points_source=plan_points_source(plan),
         )
-    except (OSError, TypeError, ValueError) as error:
+    except (OSError, TypeError, ValueError, yaml.YAMLError) as error:
         logger.info(
             "FPM cell %s (status=%s) is not recoverable from local artifacts: %s",
             cell.cell_id,
@@ -2756,6 +2889,18 @@ def _run_collection_impl(
         root /= "smoke"
     checkpoint_name = "fpm_forward_smoke.json" if smoke else "fpm_forward.json"
     checkpoint_path = Path(checkpoint_dir).expanduser().resolve() / checkpoint_name
+    if resume:
+        plan = resume_legacy_profile_plan(
+            plan,
+            checkpoint_path,
+            artifact_root,
+            smoke=smoke,
+            generator_overrides=generator_overrides,
+            publish_database=publish_database,
+        )
+        root = Path(artifact_root).expanduser().resolve() / plan.sha256[:16]
+        if smoke:
+            root /= "smoke"
     checkpoint = _load_checkpoint(checkpoint_path, plan, resume)
     root.mkdir(parents=True, exist_ok=True)
     _atomic_json(root / "collection-plan.json", plan.to_dict())
@@ -2907,36 +3052,9 @@ def _run_collection_impl(
                 observation_archive_failed.add(cell.cell_id)
                 _atomic_json(checkpoint_path, checkpoint)
 
-    formal_database_terminal = False
-    database_entry = checkpoint.get("database")
-    if (
-        publish_database
-        and resume
-        and not smoke
-        and isinstance(database_entry, dict)
-        and database_entry.get("status") == "passed"
-        and database_entry.get("plan_cells") == len(plan.cells)
-        and database_entry.get("missing_cells") == []
-    ):
-        try:
-            from .database import validate_formal_database_commit
-
-            validate_formal_database_commit(
-                Path(str(database_entry.get("parquet", ""))).expanduser(),
-                Path(str(database_entry.get("metadata", ""))).expanduser(),
-                plan,
-                expected_attempt_ids={
-                    cell.cell_id: _required_attempt_id(checkpoint["cells"].get(cell.cell_id, {}), cell.cell_id)
-                    for cell in plan.cells
-                },
-                reused_cell_ids=tuple(database_entry.get("skipped_first_publisher_wins", ())),
-                expected_cell_rows=database_entry.get("cell_rows"),
-            )
-        except (OSError, RuntimeError, TypeError, ValueError, json.JSONDecodeError) as error:
-            logger.warning("Completed FPM database checkpoint failed validation; rebuilding: %s", error)
-        else:
-            formal_database_terminal = True
-            logger.info("Validated completed FPM database; resume has no publication work")
+    formal_database_terminal = (
+        publish_database and resume and not smoke and _validated_terminal_database(plan, checkpoint)
+    )
 
     checkpoint_changed = False
     # Recovery starts no workload, so it runs on every resume: it acknowledges
@@ -3216,7 +3334,11 @@ def _run_collection_impl(
                 from .runtime_probe import launch_context, stage_runtime_instrumentation
 
                 context = launch_context(
-                    plan, cell, configuration=plan.runtime_configuration, attempt_id=observation_attempt_id
+                    plan,
+                    cell,
+                    configuration=plan.runtime_configuration,
+                    attempt_id=observation_attempt_id,
+                    resource_manifest=manifest,
                 )
                 context["collector_attempt_id"] = attempt_id
                 context["cell_id"] = cell.cell_id

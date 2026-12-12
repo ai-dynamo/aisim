@@ -2070,6 +2070,7 @@ def test_archived_warm_grouped_plan_and_pilot_integrity(tmp_path, monkeypatch):
 
 
 def test_glm_plan_saved_with_the_earlier_peak_bound_still_verifies(tmp_path, capsys):
+    from aisim.support import plan as support_plan
     from aisim.support.plan import check_plan
 
     # The planner before the bound counted vLLM's startup blocks stored, for a request at the 1,048,576-token context,
@@ -2077,7 +2078,15 @@ def test_glm_plan_saved_with_the_earlier_peak_bound_still_verifies(tmp_path, cap
     # ring (not one per 4 tokens of the context) and 1 block of each of the four KDA groups: 487 blocks.
     _, _, _, files = _imported(tmp_path, capsys, tp=4, layout="glm_tp4")
     root = tmp_path / "collection"
-    assert cli.main(["onboard", "plan", "--config", files["request"], "--output-dir", str(root)]) == 0
+    commands = support_plan._commands
+
+    def earlier_commands(*args, **kwargs):
+        # That planner also wrote its commands without --fpm-system-spec.
+        return commands(*args, **{**kwargs, "bind_hardware": False})
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(support_plan, "_commands", earlier_commands)
+        assert cli.main(["onboard", "plan", "--config", files["request"], "--output-dir", str(root)]) == 0
     path = root / "support-plan.json"
     saved = json.loads(path.read_text())
     saved["resources"]["request_peak_cache_bytes"] = 487 * 13_516_800
@@ -2333,6 +2342,7 @@ def _completed_runtime_collection(
     from collector.fpm_forward.entry import _load_generator_overrides
     from collector.fpm_forward.planner import build_collection_plan
     from collector.fpm_forward.runner import CHECKPOINT_SCHEMA
+    from collector.fpm_forward.runtime_probe import load_collection_probe_context
 
     from aisim.support.runtime import runtime_probe_manifest
 
@@ -2386,6 +2396,7 @@ def _completed_runtime_collection(
         generator_overrides=_load_generator_overrides(args),
         runtime_instrumentation=args.fpm_runtime_instrumentation,
         runtime_launch=launch,
+        runtime_probe_context=load_collection_probe_context(Path(args.fpm_runtime_launch), "tp2"),
         runtime_configuration="tp2",
     )
     artifact_root = root / "fpm-artifacts" / plan.sha256[:16]
@@ -2548,13 +2559,15 @@ def test_a_session_planned_cold_before_vllm_0330_rules_still_finalizes(tmp_path,
         return worker["kv_cache"]["prefix_caching"]
 
     _, request, files, root = _completed_runtime_collection(tmp_path, capsys, layout="mamba_hybrid")
-    # The earlier planner used another cache peak and wrote cold pilots. Its collection inputs were identical.
+    # The earlier planner used another cache peak, wrote cold pilots and did not name the hardware definition in its
+    # commands. Its other collection inputs were identical.
     earlier = support_plan._PlannerVersion.BEFORE_GROUPED_PREFIX_CACHING
     _, cold = support_plan._plan_documents(request, root, planner=earlier)
     _, warm = support_plan._plan_documents(request, root)
     assert cold.keys() == warm.keys()
     changed = sorted(path for path in cold if cold[path] != warm[path])
     assert [str(path) for path in changed] == [
+        "commands.json",
         "predict/pilot.yaml",
         "recommend/pilot.yaml",
         "support-plan.json",
@@ -3730,13 +3743,15 @@ def test_finalization_compares_the_cache_geometry_of_every_formal_phase(tmp_path
     assert not target.exists()
 
 
-def _reviewed_capacity_revision(tmp_path, capsys, resource_overrides=None):
+def _reviewed_capacity_revision(tmp_path, capsys, resource_overrides=None, *, formal_status=None):
     checkpoint, original, files, root = _completed_runtime_collection(
         tmp_path, capsys, resource_overrides=resource_overrides
     )
     collection = json.loads((root / "fpm-checkpoint/fpm_forward.json").read_text())
     index = Path(collection["runtime_observations"])
     document = json.loads(index.read_text())
+    if formal_status is not None:
+        document["configurations"]["tp2"]["attempts"][0]["status"] = formal_status
     for phase in document["configurations"]["tp2"]["attempts"][0]["phases"].values():
         for ref in phase["artifacts"]:
             path = index.parent / ref["path"]
@@ -3753,6 +3768,21 @@ def _reviewed_capacity_revision(tmp_path, capsys, resource_overrides=None):
     state = _load(checkpoint)
     save_checkpoint(checkpoint, patch={}, expected_revision=state.revision, accept=["tp2"])
     return checkpoint, original, files, root, revised
+
+
+def test_guided_collection_accepts_reviewed_formal_observation_cohort(tmp_path, capsys):
+    from aisim.support.fpm import _resolve_execution
+
+    _, _, _, _, revised = _reviewed_capacity_revision(tmp_path, capsys, formal_status="captured")
+    root = tmp_path / "revised-collection"
+    assert cli.main(["onboard", "plan", "--config", str(revised), "--output-dir", str(root)]) == 0
+    capsys.readouterr()
+    commands = json.loads((root / "commands.json").read_text())
+    _, (low_level, _) = _resolve_execution(commands["fpm_plan_local"])
+    assert len(low_level.cells) == 2
+    guided_preview = [argument for argument in commands["fpm_run_local"][1:] if argument != "--execute"]
+    assert cli.main(guided_preview) == 0
+    assert "--plan-only" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("claim", [False, True])

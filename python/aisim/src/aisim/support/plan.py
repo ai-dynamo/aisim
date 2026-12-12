@@ -53,11 +53,44 @@ class _PlannerVersion(IntEnum):
     BEFORE_CONVOLUTION_PREFIX_CACHING = auto()
     BEFORE_COLD_REASON = auto()
     BEFORE_NATIVE_GEOMETRY_CHECK = auto()
+    BEFORE_OFFLINE_HARDWARE = auto()
+    BEFORE_CAMPAIGN_HARDWARE = auto()
     CURRENT = auto()
 
 
 class _PoolRefusal(ValueError):
-    """The planner's refusal of a pool that cannot hold the grouped cache peak of one request."""
+    """The planner's refusal of a cache pool that cannot hold one full-context request."""
+
+
+class _MissingLegacyHardware(ValueError):
+    """The original SDK hardware source is unavailable for historical verification."""
+
+
+def _pool_refusal(exc: ValueError) -> bool:
+    # Native sizing may refuse the budget before the planner can compare its
+    # token capacity, including an observed allocation exceeding that budget.
+    # Other validation errors must not trigger compatibility retries.
+    return (
+        isinstance(exc, _PoolRefusal)
+        or str(exc).startswith("no KV budget:")
+        or str(exc) == "invalid engine config: no KV budget after non-KV resources and CUDA graphs"
+        or str(exc)
+        == "invalid engine config: GPU memory budget is smaller than the recorded runtime KV cache allocation"
+    )
+
+
+def _legacy_hardware_path(request: SupportRequest) -> Path:
+    """Locate the hardware used by the pre-offline planner, without composing op data."""
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk.perf_database import explicit_systems_paths
+
+    roots = explicit_systems_paths()
+    roots = [str(PACKAGED_SYSTEMS_DIR)] if roots is None else roots
+    for directory in roots:
+        path = Path(directory) / f"{request.identity.gpu}.yaml"
+        if path.is_file():
+            return path.resolve()
+    raise _MissingLegacyHardware(f"legacy plan hardware specification for {request.identity.gpu!r} is missing")
 
 
 def audited_memory_release(version: str | None) -> str | None:
@@ -329,11 +362,16 @@ def prefix_caching_note(request: SupportRequest) -> str | None:
 
 
 def _commands(
-    request: SupportRequest, root: Path, recommendation_names: list[str], *, legacy_cli: bool = False
+    request: SupportRequest,
+    root: Path,
+    recommendation_names: list[str],
+    *,
+    legacy_cli: bool = False,
+    bind_hardware: bool = True,
 ) -> dict[str, Any]:
     command_name = "aisimulate" if legacy_cli else "aisim"
     commands = {
-        "fpm_plan_local": fpm_cli_args(request, output_dir=root, plan_only=True),
+        "fpm_plan_local": fpm_cli_args(request, output_dir=root, plan_only=True, bind_hardware=bind_hardware),
         "fpm_run_local": [
             command_name,
             "onboard",
@@ -407,6 +445,7 @@ def _plan_documents(
     *,
     planner: _PlannerVersion = _PlannerVersion.CURRENT,
     recorded_reason: str | None = None,
+    memory_hardware_path: Path | None = None,
 ) -> tuple[dict[str, Any], dict[Path, bytes]]:
     spec_name = f"{request.identity.gpu}.yaml"
     if request.system_spec is None:
@@ -438,7 +477,13 @@ def _plan_documents(
         grouped_cold=grouped_cold,
         restore_unchecked_geometry=planner <= _PlannerVersion.BEFORE_NATIVE_GEOMETRY_CHECK,
     )
-    commands = _commands(request, root, list(recommendations), legacy_cli=legacy_cli)
+    commands = _commands(
+        request,
+        root,
+        list(recommendations),
+        legacy_cli=legacy_cli,
+        bind_hardware=planner > _PlannerVersion.BEFORE_CAMPAIGN_HARDWARE,
+    )
     runtime_prerequisite = (
         "Prepare and verify the declared model/tokenizer snapshots, visible GPUs, model access and compatible "
         "Dynamo self-benchmark runtime. At collection, choose Kubernetes with the packaged Generator and "
@@ -540,6 +585,20 @@ def _plan_documents(
 
         deployment = request.profile_deployment()
         scheduler = request.scheduler_limits()
+        capacity = None
+        if deployment.resources.memory_ready:
+            if memory_hardware_path is not None:
+                spec = yaml.safe_load(memory_hardware_path.read_text())
+            elif request.system_spec is None and planner <= _PlannerVersion.BEFORE_OFFLINE_HARDWARE:
+                # Older v2 plans used SDK overrides or the composed default,
+                # whose hardware was packaged. The environment hardware root
+                # was not consulted. Reproduce that without composing op data.
+                spec = yaml.safe_load(_legacy_hardware_path(request).read_text())
+            else:
+                spec = yaml.safe_load(
+                    request.system_spec if request.system_spec is not None else source_spec.read_text()
+                )
+            capacity = spec["gpu"]["mem_capacity"]
         estimate = (
             estimate_kv_cache(
                 request.identity.model,
@@ -557,9 +616,9 @@ def _plan_documents(
                 moe_ep_size=deployment.moe_ep,
                 fpm_profile=request.fpm_profile,
                 context_length=request.search.context_length,
-                gpu_memory_capacity_bytes_override=(
-                    yaml.safe_load(request.system_spec)["gpu"]["mem_capacity"] if request.system_spec else None
-                ),
+                # Price memory against the exact hardware definition this plan saves. No operation-data lookup is
+                # needed when creating or verifying an FPM-only plan on an offline host.
+                gpu_memory_capacity_bytes_override=capacity,
                 **({"worker_type": request.worker_type} if request.worker_type is not None else {}),
             )
             if deployment.resources.memory_ready
@@ -603,11 +662,13 @@ def _plan_documents(
         elif deployment.resources.memory_source == "runtime":
             # vLLM starts when one full-context request fills the observed capacity exactly.
             if estimate["total_kv_size_tokens"] < request.search.context_length:
-                raise ValueError(
+                raise _PoolRefusal(
                     "observed FPM resources leave insufficient rank-local KV capacity for the runtime context"
                 )
         elif estimate["total_kv_size_tokens"] <= request.search.context_length:
-            raise ValueError("declared FPM resources leave insufficient rank-local KV capacity for the runtime context")
+            raise _PoolRefusal(
+                "declared FPM resources leave insufficient rank-local KV capacity for the runtime context"
+            )
         plan["resources"] = estimate
         plan["search"]["baseline_rule"] = (
             "Selected profile deployment; declared topology and rank-local resource bounds pass CPU admission. "
@@ -851,8 +912,61 @@ def _check_paths(root: Path) -> None:
             pending.extend(path.iterdir())
 
 
-def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = False) -> None:
-    """Verify saved identity before collecting or reusing any local output.
+def _retained_collector_hardware_matches(root: Path, hardware: Path) -> bool | None:
+    """Compare hardware with hashed collector admission and retained placement.
+
+    Pending-memory support plans did not record capacity, but their collector
+    plans did. Selection here does not replace the collector's full resume gate.
+    """
+    from collector.fpm_forward.repeatability import load_repeatability_source
+    from collector.fpm_forward.runner import CHECKPOINT_SCHEMA, FPM_MANIFEST_FILENAME
+    from collector.fpm_forward.runtime_probe import _node_layout, _rendered_node_layout
+
+    spec = yaml.safe_load(hardware.read_text())
+    verified = False
+    for checkpoint in (root / "fpm-checkpoint").rglob("fpm_forward*.json"):
+        saved = json.loads(checkpoint.read_text())
+        digest = saved.get("plan_sha256")
+        if (
+            saved.get("schema") != CHECKPOINT_SCHEMA
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        ):
+            raise ValueError("invalid retained collector checkpoint identity")
+        campaign = root / "fpm-artifacts" / digest[:16]
+        if checkpoint.name == "fpm_forward_smoke.json":
+            campaign /= "smoke"
+        plan = load_repeatability_source(campaign)
+        if plan.sha256 != digest:
+            raise ValueError("retained collector plan differs from its checkpoint")
+        capacities = {
+            estimate.gpu_capacity_bytes
+            for decision in plan.topology_memory_admission
+            for estimate in decision.estimates
+        }
+        if not capacities or None in capacities:
+            raise ValueError("retained collector admission has no verifiable GPU capacity")
+        if capacities != {spec["gpu"]["mem_capacity"]}:
+            return False
+        for cell in plan.cells:
+            entry = saved.get("cells", {}).get(cell.cell_id)
+            if entry is None:
+                continue
+            manifest = campaign / "cells" / cell.cell_id / FPM_MANIFEST_FILENAME
+            if entry.get("status") != "passed" and not manifest.exists():
+                continue  # The attempt was checkpointed before rendering.
+            if _rendered_node_layout(cell.topology.total_gpus, manifest) != _node_layout(
+                cell.topology.total_gpus, spec
+            ):
+                return False
+        verified = True
+    return True if verified else None
+
+
+def check_plan(
+    request: SupportRequest, root: Path, *, allow_missing: bool = False, for_collection: bool = False
+) -> Path | None:
+    """Verify saved identity and optionally select the hardware source for collection.
 
     A saved support-plan.json must equal one of four renderings of the saved request, and each generated file must hold
     the bytes of that rendering, or may be absent with allow_missing: the plan of this planner, the same plan under the
@@ -865,6 +979,7 @@ def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = Fal
     """
 
     _check_paths(root)
+    matched_planner = _PlannerVersion.CURRENT
     if allow_missing and not (root / "support-plan.json").exists():
         _, documents = _plan_documents(request, root)
         _check_interrupted_plan(request, root, documents)
@@ -895,13 +1010,17 @@ def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = Fal
     try:
         expected, documents = _plan_documents(saved, root, recorded_reason=recorded_reason)
         refusal, completed = None, True
-    except _PoolRefusal as exc:
+    except ValueError as exc:
+        if not _pool_refusal(exc):
+            raise
         expected, refusal, completed = None, exc, False
     if prior != expected:
         # Validate the entire original presentation, including its generated-file
         # hashes. Do not rewrite saved commands/evidence or ignore differing fields.
         # A plan saved before replay modeled grouped prefix caching keeps its
         # grouped replay cold until `onboard plan --overwrite` writes it again.
+        # A plan saved before hardware was priced from the saved YAML may need
+        # its original SDK capacity to fit even one full-context request.
         # A plan saved before the peak bound counted vLLM's startup blocks keeps
         # its value until `onboard plan --overwrite` writes it again. When its
         # pool is too small for the plan of this checkout, it keeps its value,
@@ -911,10 +1030,13 @@ def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = Fal
         for planner in reversed(tuple(_PlannerVersion)[:-1]):
             try:
                 expected, documents = _plan_documents(saved, root, planner=planner, recorded_reason=recorded_reason)
-            except _PoolRefusal:
+            except ValueError as exc:
+                if not _pool_refusal(exc):
+                    raise
                 continue
             completed = True
             if prior == expected:
+                matched_planner = planner
                 break
         else:
             # The pool refusal stands only when every rendering refused the pool.
@@ -938,6 +1060,83 @@ def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = Fal
     from .finalization import verify_finalized_data
 
     verify_finalized_data(saved, root)
+    if allow_missing or not for_collection:
+        # Archive validation and repair do not launch workers. Ambiguous
+        # historical placement only needs resolution when preparing collection.
+        return None
+    if saved.fpm_profile is not None and saved.system_spec is None:
+        campaign_hardware = root / "systems" / f"{saved.identity.gpu}.yaml"
+        if matched_planner <= _PlannerVersion.BEFORE_CAMPAIGN_HARDWARE:
+            # Capacity-only historical renderings cannot distinguish node layouts.
+            # Vary the source within the matched presentation: a CLI rename or
+            # an older cache bound must not hide an otherwise matching candidate.
+            # Keep every matching source until verified probe placement settles it.
+            candidates = []
+            for planner in (_PlannerVersion.BEFORE_OFFLINE_HARDWARE, _PlannerVersion.BEFORE_CAMPAIGN_HARDWARE):
+                try:
+                    hardware = (
+                        _legacy_hardware_path(saved)
+                        if planner == _PlannerVersion.BEFORE_OFFLINE_HARDWARE
+                        else campaign_hardware
+                    )
+                except _MissingLegacyHardware:
+                    # This is an alternative to an already verified rendering.
+                    # Required legacy sources still fail during verification above.
+                    continue
+                try:
+                    rendered, _ = _plan_documents(
+                        saved,
+                        root,
+                        planner=matched_planner,
+                        recorded_reason=recorded_reason,
+                        memory_hardware_path=hardware,
+                    )
+                except ValueError as exc:
+                    if not _pool_refusal(exc):
+                        raise
+                    continue
+                if rendered == prior:
+                    from collector.fpm_forward.runtime_probe import _node_layout
+
+                    try:
+                        _node_layout(saved.worker_gpus, yaml.safe_load(hardware.read_text()))
+                    except ValueError:
+                        continue  # A capacity match may still be impossible to place.
+                    if not saved.profile_deployment().resources.memory_ready:
+                        retained = _retained_collector_hardware_matches(root, hardware)
+                        if retained is False or (retained is None and hardware != campaign_hardware):
+                            continue
+                    candidates.append(hardware)
+            if not candidates:
+                raise ValueError("no hardware candidate matches the retained legacy collection")
+            if len(candidates) == 1:
+                return candidates[0]
+            if len(candidates) == 2:
+                layouts = [_node_layout(saved.worker_gpus, yaml.safe_load(path.read_text())) for path in candidates]
+                if layouts[0] != layouts[1]:
+                    from collector.fpm_forward.runtime_probe import probe_node_layout
+
+                    from .runtime import runtime_probe_manifest, verify_runtime_profile
+
+                    manifest = runtime_probe_manifest(saved)
+                    result = verify_runtime_profile(saved) if manifest is not None else None
+                    if result is None:
+                        raise ValueError(
+                            "legacy plan hardware node layout is ambiguous; accept a matching runtime probe "
+                            "or regenerate in a new output directory"
+                        )
+                    layout = probe_node_layout(
+                        result["provenance"], Path(manifest["observations_index"]).parent, saved.worker_gpus
+                    )
+                    if layout not in layouts:
+                        raise ValueError("legacy plan hardware node layout differs from the accepted runtime probe")
+                    return candidates[layouts.index(layout)]
+        if (
+            matched_planner <= _PlannerVersion.BEFORE_OFFLINE_HARDWARE
+            and saved.profile_deployment().resources.memory_ready
+        ):
+            return _legacy_hardware_path(saved)
+        return campaign_hardware
 
 
 def _check_interrupted_plan(request: SupportRequest, root: Path, documents: dict[Path, bytes]) -> None:

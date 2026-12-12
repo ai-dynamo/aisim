@@ -1872,6 +1872,9 @@ def _staged_run(monkeypatch, root: Path, plan, *, smoke: bool, overrides=None, e
         (cell_dir / "k8s_deploy.yaml").write_text("apiVersion: v1\nkind: Pod\nmetadata:\n  name: cell\n")
         for name in ("run.sh", "fpm_env.sh", "collector-runtime-env.sh"):
             (cell_dir / name).write_text("#!/bin/sh\n")
+        # This receipt-only fixture allocates the single Pod above. Preserve
+        # that synthetic placement in the launcher evidence too.
+        (cell_dir / "fpm_env.sh").write_text("#!/bin/sh\nexport FPM_NODE_COUNT=1\n")
 
     class FakeResource:
         def __init__(self, _manifest, cell_dir):
@@ -3278,6 +3281,34 @@ def test_recovery_requires_verified_cleanup_and_diagnostics(tmp_path, monkeypatc
     entry["attempt_id"] = "attempt-1"
     recovered = fpm_runner._recover_completed_attempt(plan, cell, root, entry)
     assert recovered is not None and recovered["status"] == "passed"
+
+
+@pytest.mark.parametrize("status", ["failed", "interrupted"])
+@pytest.mark.parametrize("placement", ["missing", "invalid", "mismatched", "matching"])
+def test_legacy_recovery_requires_placement_for_reused_measurements(tmp_path, status, placement):
+    cell = _cell()
+    plan = _plan(cell)
+    plan.system_spec = {"node": {"num_gpus_per_node": 8}}
+    plan._execution_system_spec_json = json.dumps(plan.system_spec)
+    cell_dir = tmp_path / "cells" / cell.cell_id
+    raw = cell_dir / "raw" / "pod-0"
+    raw.mkdir(parents=True)
+    _write_provenance(raw / "collector-provenance.json", cell_id=cell.cell_id)
+    (raw / "benchmark.json").write_text(json.dumps(_native_payload(phase="prefill", rank=0, dp=1)))
+    manifest = cell_dir / "k8s_deploy.yaml"
+    if placement == "matching":
+        manifest.write_text("apiVersion: v1\nkind: Pod\nmetadata:\n  name: cell\n")
+    elif placement == "mismatched":
+        _multinode_manifest(manifest)
+    elif placement == "invalid":
+        manifest.write_text("not a workload\n")
+    entry = {"status": status, "attempt_id": "attempt"}
+    recovered = fpm_runner._recover_completed_attempt(plan, cell, tmp_path, entry)
+    if placement == "matching":
+        assert recovered is not None and recovered["status"] == "passed"
+    else:
+        assert recovered is None
+    assert entry["status"] == status
 
 
 @pytest.mark.parametrize("status", ["cleanup_failed", "running"])
@@ -6303,3 +6334,29 @@ def test_render_cell_rejects_an_empty_private_value_that_run_script_defaults(tmp
     else:
         with pytest.raises(ValueError, match="extra_env cannot override DYN_FPM_WORKER_ID"):
             _render_cell(_plan(_cell()), _cell(), tmp_path, overrides, worker_environment=worker_environment)
+
+
+@pytest.mark.parametrize("override_gpus", [8, 4])
+def test_profile_free_render_keeps_operation_hardware_lookup(tmp_path, monkeypatch, override_gpus):
+    import yaml
+
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    cell = _cell(dp=8)
+    plan = _plan(cell)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: str(PACKAGED_SYSTEMS_DIR))
+    hardware = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml").read_text())
+    hardware["node"]["num_gpus_per_node"] = override_gpus
+    override = tmp_path / "hardware"
+    override.mkdir()
+    (override / "b200_sxm.yaml").write_text(yaml.safe_dump(hardware))
+    before = plan.to_dict()
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+    rendered = tmp_path / "rendered"
+    rendered.mkdir()
+    _render_cell(plan, cell, rendered, {})
+    assert fpm_runner._expected_nodes(rendered / "k8s_deploy.yaml") == 1
+    assert "export FPM_NODE_COUNT=1" in (rendered / "fpm_env.sh").read_text()
+    assert plan.to_dict() == before

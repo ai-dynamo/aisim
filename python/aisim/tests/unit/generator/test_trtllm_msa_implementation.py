@@ -122,6 +122,72 @@ def test_naive_generator_carries_the_msa_prescription():
     assert "msa_sparse_implementation" not in off_family["ModelConfig"]
 
 
+@pytest.mark.parametrize("source", ["packaged", "sdk", "env", "frozen"])
+def test_naive_m3_explicit_version_renders_with_cold_offline_cache(tmp_path, monkeypatch, source):
+    from aisim.generator.naive import build_naive_generator_params
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty-cache"))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    spec = {"gpu": {"mem_capacity": 200_000_000_000, "sm_version": 90}, "node": {"num_gpus_per_node": 4}}
+    (tmp_path / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    if source == "sdk":
+        monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)])
+    elif source == "env":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    params = build_naive_generator_params(
+        model_name="MiniMaxAI/MiniMax-M3",
+        total_gpus=8,
+        system_name="b200_sxm",
+        backend_name="trtllm",
+        backend_version=_RC29,
+        **({"system_spec": spec} if source == "frozen" else {}),
+    )
+    artifacts = generate_backend_artifacts(backend="trtllm", backend_version=_RC29, params=params)
+    expected = {"algorithm": "minimax_m3"}
+    if source == "packaged":
+        expected["implementation"] = "msa"
+    assert _engine_yaml(artifacts)["sparse_attention_config"] == expected
+    assert params["NodeConfig"]["num_gpus_per_node"] == (8 if source == "packaged" else 4)
+    assert not (tmp_path / "empty-cache").exists()
+
+
+@pytest.mark.parametrize("source", ["sdk", "env", "frozen"])
+@pytest.mark.parametrize("sm_version", [None, 100])
+def test_m3_sizing_override_requires_sm_for_kernel_selection(tmp_path, monkeypatch, source, sm_version):
+    from aisim.generator.naive import build_naive_generator_params
+    from aisim_core.sdk import perf_database
+
+    spec = {"gpu": {"mem_capacity": 192 << 30}, "node": {"num_gpus_per_node": 8}}
+    if sm_version is not None:
+        spec["gpu"]["sm_version"] = sm_version
+    (tmp_path / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)] if source == "sdk" else None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    if source == "env":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+
+    def build():
+        return build_naive_generator_params(
+            "MiniMaxAI/MiniMax-M3",
+            8,
+            "b200_sxm",
+            "trtllm",
+            backend_version=_BACKEND_VERSION,
+            **({"system_spec": spec} if source == "frozen" else {}),
+        )
+
+    if sm_version is None:
+        with pytest.raises(ValueError, match="requires gpu.sm_version"):
+            build()
+    else:
+        artifacts = generate_backend_artifacts(backend="trtllm", backend_version=_BACKEND_VERSION, params=build())
+        assert _engine_yaml(artifacts)["sparse_attention_config"] == {"implementation": "msa"}
+
+
 # --- rc29: sparse_attention_config.algorithm (required on every SM) ---------------------
 _RC29 = "1.3.0rc29"
 
@@ -175,3 +241,44 @@ def test_naive_generator_carries_the_algorithm_on_every_system():
             model_name="MiniMaxAI/MiniMax-M3", total_gpus=8, system_name=system, backend_name="trtllm", mode="agg"
         )
         assert params["ModelConfig"]["msa_sparse_algorithm"] == "minimax_m3"
+
+
+@pytest.mark.parametrize("source", ["sdk", "env"])
+@pytest.mark.parametrize("sm_version", [90, 100])
+def test_optimized_m3_uses_the_same_selected_hardware_as_naive(tmp_path, monkeypatch, source, sm_version):
+    from aisim.generator.api import generate_from_request
+    from aisim.generator.module_bridge import _msa_sparse_implementation
+    from aisim.generator.naive import build_naive_generator_params
+    from aisim.generator.request import ModelFacts, from_sweeper_candidate
+    from aisim_core.sdk import perf_database
+
+    from .test_sweeper_request import _agg_candidate
+
+    spec = {"gpu": {"mem_capacity": 200_000_000_000, "sm_version": sm_version}, "node": {"num_gpus_per_node": 8}}
+    (tmp_path / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)] if source == "sdk" else None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    if source == "env":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation data"))
+    expected = "msa" if sm_version == 100 else None
+    assert _msa_sparse_implementation(_FakeTask()) == expected
+    naive = build_naive_generator_params("MiniMaxAI/MiniMax-M3", 8, "b200_sxm", "trtllm", backend_version=_RC29)
+    assert naive["ModelConfig"].get("msa_sparse_implementation") == expected
+    request = from_sweeper_candidate(
+        _agg_candidate(
+            model_name="MiniMaxAI/MiniMax-M3",
+            backend="trtllm",
+            backend_version=_RC29,
+            hardware_sku="b200_sxm",
+            moe_ep=2,
+            adapters={},
+        ),
+        workload={"isl": 4000, "osl": 1000},
+        model_facts=ModelFacts(is_moe=True, architecture="MiniMaxM3ForCausalLM"),
+        generator_overrides={"K8sConfig": {"k8s_image": "example/trtllm:1.3.0rc29"}},
+    )
+    assert _engine_yaml(generate_from_request(request))["sparse_attention_config"] == {
+        "algorithm": "minimax_m3",
+        **({"implementation": expected} if expected else {}),
+    }
