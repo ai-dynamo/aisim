@@ -291,7 +291,7 @@ Copy closed native files into `traces/ROLE/`. Validate them locally, replacing
 the identity placeholders with your deployment's native source/worker values:
 
 ```bash
-python3 "$AIS_REPO/scripts/fpm_accuracy/validate_native_capture.py" \
+PYTHONPATH="$AIS_REPO" python3 -m scripts.fpm_accuracy.validate_native_capture \
   --trace-dir "$FPM_RUN/traces/$FPM_ROLE" \
   --expect "$FPM_ROLE" NAMESPACE COMPONENT PRODUCER_ID WORKER_ID 0 \
   --report "$FPM_RUN/receipts/$FPM_ROLE.capture.json"
@@ -300,7 +300,10 @@ python3 "$AIS_REPO/scripts/fpm_accuracy/validate_native_capture.py" \
 The last argument to `--expect` is the attention-DP rank. Repeat that option for
 each expected stream. Validate P/D roles separately and keep worker restarts in
 separate inputs. The helper reads full `dynamo.fpm.trace.v1` envelopes; it is a
-source-checkout utility, not an installed AISim command.
+source-checkout utility, not an installed AISim command. Run it and
+`prepare_native_training` as modules, as shown: run as files, the helpers'
+directory comes first on the import path, and its `types/` package shadows
+the standard library's `types` in a virtual environment.
 
 **Proceed when** the report is `valid`, every expected worker has busy rows, and
 your client completion checks passed. Inspect counts and warnings. Exit 1 means
@@ -329,7 +332,7 @@ after another, in line order, without overlap. Then prepare an initial 50/50
 split within each work kind:
 
 ```bash
-python3 "$AIS_REPO/scripts/fpm_accuracy/prepare_native_training.py" \
+PYTHONPATH="$AIS_REPO" python3 -m scripts.fpm_accuracy.prepare_native_training \
   --run-dir "$FPM_RUN" --role "$FPM_ROLE"
 ```
 
@@ -525,7 +528,7 @@ Copy the closed later capture into a new `traces/ROLE-online/` directory under
 exports unchanged. Validate the later files with their actual worker identity:
 
 ```bash
-python3 "$AIS_REPO/scripts/fpm_accuracy/validate_native_capture.py" \
+PYTHONPATH="$AIS_REPO" python3 -m scripts.fpm_accuracy.validate_native_capture \
   --trace-dir "$FPM_RUN/traces/${FPM_ROLE}-online" \
   --expect "$FPM_ROLE" NAMESPACE COMPONENT PRODUCER_ID WORKER_ID 0 \
   --report "$FPM_RUN/receipts/$FPM_ROLE.online.capture.json"
@@ -538,7 +541,7 @@ segments in capture order. Exclude smoke/pilot rows and record warmup/drain
 choices as before. Then prepare the feedback file:
 
 ```bash
-python3 "$AIS_REPO/scripts/fpm_accuracy/prepare_native_training.py" \
+PYTHONPATH="$AIS_REPO" python3 -m scripts.fpm_accuracy.prepare_native_training \
   --run-dir "$FPM_RUN" --role "$FPM_ROLE" --mode online
 ```
 
