@@ -782,17 +782,25 @@ impl SglangCore {
         self.kv_manager.set_host_offload_observer(observer);
     }
 
+    /// Context-only output cap, before physical KV constraints. Admission
+    /// guards must not use the pool itself to hide insufficient KV headroom.
+    pub(crate) fn context_output_limit(&self, prompt_len: usize) -> usize {
+        self.config.max_model_len.map_or(usize::MAX, |window| {
+            window
+                .saturating_sub(1)
+                .saturating_sub(prompt_len.saturating_add(1))
+        })
+    }
+
     fn build_request(&self, request: DirectRequest) -> SglangRequest {
         let prompt_len = request.tokens.len();
-        let limit = self
-            .config
-            .max_request_len()
-            .saturating_sub(prompt_len + 1)
-            .min(self.config.total_kv_tokens.saturating_sub(
-                super::config::ceil_to_block(prompt_len, self.config.block_size)
-                    + self.config.block_size
-                    + 1,
-            ));
+        let limit =
+            self.context_output_limit(prompt_len)
+                .min(self.config.total_kv_tokens.saturating_sub(
+                    super::config::ceil_to_block(prompt_len, self.config.block_size)
+                        + self.config.block_size
+                        + 1,
+                ));
         let max_output_tokens = request.effective_max_output_tokens().min(limit);
         // With an exact output plan, `max_output_tokens` on the request is the requested maximum.
         let budget_max_output_tokens = request.max_output_tokens.min(limit).max(max_output_tokens);

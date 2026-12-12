@@ -429,6 +429,85 @@ mod tests {
         }
     }
 
+    #[test]
+    fn afd_kv_headroom_uses_context_capped_output_and_keeps_rejections_atomic() {
+        use crate::engine::generalized::SchedulerCommand;
+        use crate::engine::{Command, HandoffId, Request, WorkerType};
+
+        let timing = EngineConfig::default().built_in_timing_model().unwrap();
+        for (role, destination) in [
+            (WorkerType::Aggregated, false),
+            (WorkerType::Decode, false),
+            (WorkerType::Prefill, false),
+            (WorkerType::Aggregated, true),
+            (WorkerType::Decode, true),
+        ] {
+            for capacity in [145, 146, 200] {
+                for exact_output in [None, Some(4), Some(256)] {
+                    let mut declaration = afd_declaration(None);
+                    declaration.worker_type = role;
+                    declaration.block_size = 1;
+                    declaration.num_gpu_blocks = capacity;
+                    declaration.sglang.num_reserved_decode_tokens = 0;
+                    let factory =
+                        EngineFactory::with_timing_model(declaration, Arc::clone(&timing)).unwrap();
+                    let mut engine = factory
+                        .build(EngineIdentity::new(0), NonZeroU32::MIN)
+                        .unwrap();
+                    let request = Request {
+                        request_id: uuid::Uuid::from_u128(1),
+                        tokens: vec![1; 16],
+                        max_output_tokens: 256,
+                        output_token_ids: exact_output.map(|n| vec![2; n]),
+                        session_id: None,
+                        cache_salt: None,
+                        images: Vec::new(),
+                        kv_hint: None,
+                    };
+                    let command = |request| {
+                        if destination {
+                            Command::ReserveDestination {
+                                handoff_id: HandoffId::new(uuid::Uuid::from_u128(2)),
+                                request,
+                            }
+                        } else if role == WorkerType::Prefill {
+                            Command::SubmitHandoffPrefill {
+                                handoff_id: HandoffId::new(uuid::Uuid::from_u128(2)),
+                                request,
+                            }
+                        } else {
+                            Command::Submit(request)
+                        }
+                    };
+                    let result = engine.apply_command_effects(
+                        SchedulerCommand::new(0, command(request.clone())),
+                        0.0,
+                    );
+                    // A 146-position context caps this 16-token prompt at
+                    // 128 outputs even when its maximum or plan is 256.
+                    let required = if role == WorkerType::Prefill {
+                        23
+                    } else if exact_output == Some(4) {
+                        22
+                    } else {
+                        146
+                    };
+                    assert_eq!(result.is_ok(), capacity >= required, "{result:?}");
+                    if let Err(error) = result {
+                        assert!(format!("{error:#}").contains("AFD KV capacity"));
+                        assert!(engine.is_drained());
+                        let mut retry = request;
+                        retry.max_output_tokens = 4;
+                        retry.output_token_ids = None;
+                        engine
+                            .apply_command_effects(SchedulerCommand::new(0, command(retry)), 0.0)
+                            .expect("capacity rejection must not claim request or handoff IDs");
+                    }
+                }
+            }
+        }
+    }
+
     #[rstest::rstest]
     fn afd_zero_output_destination_keeps_native_capacity_checks(
         #[values(
