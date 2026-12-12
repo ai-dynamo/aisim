@@ -198,14 +198,18 @@ def _requirement_name(requirement: str) -> str:
 def _verify_wheel(wheel: Path, expected_payload: set[str]) -> set[str]:
     names, metadata = _wheel_files(wheel)
     payload = _payload_files(names)
-    legacy = sorted(name for name in names if name.startswith(("aiconfigurator/", "aiconfigurator_core/")))
-    if legacy:
-        raise RuntimeError(f"{wheel.name}: removed legacy import packages are still present: {legacy}")
+    # Checked before the alias package, so a retired AIC file is reported as one.
     retired = sorted(
         name for name in names if name in RETIRED_AIC_FILES or name.startswith("aisim/sdk/config_adapter/")
     )
     if retired:
         raise RuntimeError(f"{wheel.name}: retired AIC payload is still present: {retired}")
+    # AISim 0.15.0 is the last release that ships ``aisim/sdk/``, the aliases of the core SDK.
+    legacy = sorted(
+        name for name in names if name.startswith(("aiconfigurator/", "aiconfigurator_core/", "aisim/sdk/"))
+    )
+    if legacy:
+        raise RuntimeError(f"{wheel.name}: removed legacy import packages are still present: {legacy}")
     removed = _spica_entries(names)
     if removed:
         raise RuntimeError(f"{wheel.name}: removed Spica payload is still present: {removed}")

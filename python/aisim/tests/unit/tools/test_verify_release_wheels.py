@@ -43,8 +43,7 @@ def test_release_verifier_rejects_stale_spica_archive_member(verifier, monkeypat
     required = {
         "aisim/generator/api.py",
         "aisim/logging_utils.py",
-        "aisim/sdk/_compat.py",
-        "aisim/sdk/engine.py",
+        "aisim_core/sdk/engine.py",
     }
     with zipfile.ZipFile(wheel, "w") as archive:
         for name in required:
@@ -148,7 +147,7 @@ def test_rust_crate_package_rejects_infra_roots(verifier, monkeypatch, root):
         verifier._verify_rust_crate_package()
 
 
-@pytest.mark.parametrize("package", ["aiconfigurator", "aiconfigurator_core"])
+@pytest.mark.parametrize("package", ["aiconfigurator", "aiconfigurator_core", "aisim/sdk"])
 def test_release_verifier_rejects_removed_import_packages(verifier, tmp_path, package):
     wheel = tmp_path / "aisim-1.2.0-py3-none-any.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
@@ -195,7 +194,7 @@ def test_release_verifier_accepts_a_wheel_with_the_pin_and_no_operation_data(ver
     wheel = _release_wheel(
         tmp_path,
         verifier,
-        extra=["aisim/sdk/engine.py", "aisim/config_adapter.py", "aisim/config_adapter/config/server_knob_groups.yaml"],
+        extra=["aisim/config_adapter.py", "aisim/config_adapter/config/server_knob_groups.yaml"],
     )
     monkeypatch.setattr(verifier, "PACKAGE_ROOT", tmp_path)
     assert "aisim_core/data/op_latency_pin.json" in verifier._verify_wheel(wheel, set())

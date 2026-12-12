@@ -31,10 +31,14 @@ never enter generated patches, including upstream additions. Review their
 changes in the manual report against surviving APIs, such as
 `generator.request.from_sweeper_candidate` and `generator.api.generate_from_request`.
 The released-adapter test fixture is frozen to the old wheel it represents; do not
-apply upstream changes to it. Upstream `src/aiconfigurator/cli/`, root `main.py`
+apply upstream changes to it. AISim also removed its aliases of the
+core SDK: core SDK changes arrive through the `aiconfigurator_core` mirror, and
+a change to `sdk/moe_comm_resolver.py` is adapted by hand into
+`python/aisim/tools/support_matrix/moe_comm_resolver.py`. Upstream
+`src/aiconfigurator/cli/`, root `main.py`
 and `deprecation.py` have no AISim target because AISim removed the
 `aiconfigurator` command; their changes appear only in that report. Removed
-resource aliases must not be restored. Update imported code to use
+resource and module aliases must not be restored. Update imported code to use
 `aisim` and `aisim_core` while preserving immutable upstream citations.
 Rust composition, Replay, and PyO3 integration remain outside the estimator
 source mirror.
