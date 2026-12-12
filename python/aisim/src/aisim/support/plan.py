@@ -912,11 +912,12 @@ def _check_paths(root: Path) -> None:
             pending.extend(path.iterdir())
 
 
-def _retained_collector_hardware_matches(root: Path, hardware: Path) -> bool | None:
+def _retained_collector_hardware_matches(root: Path, hardware: Path, checkpoint_dir: Path) -> bool | None:
     """Compare hardware with hashed collector admission and retained placement.
 
-    Pending-memory support plans did not record capacity, but their collector
-    plans did. Selection here does not replace the collector's full resume gate.
+    Collector admission records capacity even for pending-memory profiles;
+    retained renders also distinguish equal-capacity hardware with different
+    placement. Selection here does not replace the collector's full resume gate.
     """
     from collector.fpm_forward.repeatability import load_repeatability_source
     from collector.fpm_forward.runner import CHECKPOINT_SCHEMA, FPM_MANIFEST_FILENAME, _validated_terminal_database
@@ -924,7 +925,10 @@ def _retained_collector_hardware_matches(root: Path, hardware: Path) -> bool | N
 
     spec = yaml.safe_load(hardware.read_text())
     verified = False
-    for checkpoint in (root / "fpm-checkpoint").rglob("fpm_forward*.json"):
+    for name in ("fpm_forward_smoke.json", "fpm_forward.json"):
+        checkpoint = checkpoint_dir / name
+        if not checkpoint.exists():
+            continue
         saved = json.loads(checkpoint.read_text())
         digest = saved.get("plan_sha256")
         if (
@@ -969,7 +973,12 @@ def _retained_collector_hardware_matches(root: Path, hardware: Path) -> bool | N
 
 
 def check_plan(
-    request: SupportRequest, root: Path, *, allow_missing: bool = False, for_collection: bool = False
+    request: SupportRequest,
+    root: Path,
+    *,
+    allow_missing: bool = False,
+    for_collection: bool = False,
+    checkpoint_dir: Path | None = None,
 ) -> Path | None:
     """Verify saved identity and optionally select the hardware source for collection.
 
@@ -1075,7 +1084,8 @@ def check_plan(
             # Capacity-only historical renderings cannot distinguish node layouts.
             # Vary the source within the matched presentation: a CLI rename or
             # an older cache bound must not hide an otherwise matching candidate.
-            # Keep every matching source until verified probe placement settles it.
+            # Retained collection placement, then verified probe placement,
+            # disambiguates otherwise matching sources.
             candidates = []
             for planner in (_PlannerVersion.BEFORE_OFFLINE_HARDWARE, _PlannerVersion.BEFORE_CAMPAIGN_HARDWARE):
                 try:
@@ -1107,10 +1117,15 @@ def check_plan(
                         _node_layout(saved.worker_gpus, yaml.safe_load(hardware.read_text()))
                     except ValueError:
                         continue  # A capacity match may still be impossible to place.
-                    if not saved.profile_deployment().resources.memory_ready:
-                        retained = _retained_collector_hardware_matches(root, hardware)
-                        if retained is False or (retained is None and hardware != campaign_hardware):
-                            continue
+                    retained = _retained_collector_hardware_matches(
+                        root, hardware, checkpoint_dir or root / "fpm-checkpoint"
+                    )
+                    if retained is False or (
+                        retained is None
+                        and not saved.profile_deployment().resources.memory_ready
+                        and hardware != campaign_hardware
+                    ):
+                        continue
                     candidates.append(hardware)
             if not candidates:
                 raise ValueError("no hardware candidate matches the retained legacy collection")

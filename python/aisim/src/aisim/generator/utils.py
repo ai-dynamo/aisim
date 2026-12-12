@@ -139,7 +139,12 @@ def resolve_backend_version_for_dynamo(
 
 
 def msa_sparse_implementation(
-    backend_name: str, model_path: str, system_name: str, *, system_spec: dict[str, Any] | None = None
+    backend_name: str,
+    model_path: str,
+    system_name: str,
+    *,
+    system_spec: dict[str, Any] | None = None,
+    systems_paths: list[str] | None = None,
 ) -> str | None:
     """MiniMax-M3 x TRT-LLM on the SM100 family: prescribe the msa
     (fmha_sm100) sparse-attention implementation.
@@ -156,7 +161,7 @@ def msa_sparse_implementation(
     """
     if backend_name != "trtllm":
         return None
-    from aisim_core.sdk.perf_database import load_hardware_spec
+    from aisim_core.sdk.perf_database import load_hardware_spec, load_system_spec
     from aisim_core.sdk.utils import get_model_config_from_model_path
 
     try:
@@ -171,7 +176,17 @@ def msa_sparse_implementation(
     # text-backbone architecture, the NVFP4 bundle the raw hub VL wrapper.
     if architecture not in ("MiniMaxM3ForCausalLM", "MiniMaxM3SparseForConditionalGeneration"):
         return None
-    spec = load_hardware_spec(system_name) if system_spec is None else system_spec
+    if system_spec is not None:
+        spec = system_spec
+    elif systems_paths is not None:
+        # These roots belong to the evaluated candidate. Even a previously
+        # composed default root must keep its identity after ambient changes.
+        paths = [
+            path if path.lower() == "default" else os.path.abspath(os.path.expanduser(path)) for path in systems_paths
+        ]
+        spec = load_system_spec(system_name, systems_paths=paths)
+    else:
+        spec = load_hardware_spec(system_name)
     sm_version = spec.get("gpu", {}).get("sm_version")
     if sm_version is None:
         raise ValueError("MiniMax-M3 TRT-LLM generation requires gpu.sm_version in the selected hardware specification")

@@ -292,3 +292,81 @@ def test_optimized_m3_uses_the_same_selected_hardware_as_naive(tmp_path, monkeyp
         "algorithm": "minimax_m3",
         **({"implementation": expected} if expected else {}),
     }
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("roots_field", ["global", "role", "resolved", "resolved-default"])
+@pytest.mark.parametrize("sm_version", [90, 100, 103])
+def test_m3_candidate_render_uses_its_hardware_roots(tmp_path, monkeypatch, mode, roots_field, sm_version):
+    from aisim.generator.api import generate_from_request
+    from aisim.generator.request import ModelFacts, from_sweeper_candidate
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    from .test_sweeper_request import _agg_candidate, _disagg_candidate
+
+    selected, ambient = tmp_path / "selected", tmp_path / "ambient"
+    for directory, sm in ((selected, sm_version), (ambient, 100 if sm_version == 90 else 90)):
+        directory.mkdir()
+        spec = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml").read_text())
+        spec["gpu"]["sm_version"] = sm
+        (directory / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(ambient)])
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(ambient))
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation data"))
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name="MiniMaxAI/MiniMax-M3", backend="trtllm", backend_version=_RC29, hardware_sku="b200_sxm", adapters={}
+    )
+    roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+    config = candidate["config"]
+    config["systems_paths"] = [str(selected if roots_field == "global" else ambient)]
+    if roots_field == "role":
+        config.update({f"{role}_systems_paths": [str(selected)] for role in roles})
+    elif roots_field.startswith("resolved"):
+        config["forward_pass_estimators"] = {role: {"config": {"systems_paths": [str(selected)]}} for role in roles}
+        if roots_field == "resolved-default":
+            from aisim_core.data import default_systems
+
+            monkeypatch.setattr(default_systems, "resolved_default_systems_path", lambda: str(selected))
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 4000, "osl": 1000},
+        model_facts=ModelFacts(is_moe=True, architecture="MiniMaxM3ForCausalLM"),
+        generator_overrides={"K8sConfig": {"k8s_image": "example/trtllm:1.3.0rc29"}},
+    )
+    engines = [
+        yaml.safe_load(content)
+        for name, content in generate_from_request(request).items()
+        if "extra_engine_args" in name and name.endswith(".yaml")
+    ]
+    assert len(engines) == len(roles)
+    for engine in engines:
+        assert engine["sparse_attention_config"] == {
+            "algorithm": "minimax_m3",
+            **({"implementation": "msa"} if sm_version in (100, 103) else {}),
+        }
+
+
+def test_m3_candidate_refuses_conflicting_role_implementations(tmp_path):
+    from aisim.generator.request import ModelFacts, SweeperCandidateError, from_sweeper_candidate
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    from .test_sweeper_request import _disagg_candidate
+
+    roots = {}
+    for role, sm in (("prefill", 100), ("decode", 90)):
+        directory = tmp_path / role
+        directory.mkdir()
+        spec = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml").read_text())
+        spec["gpu"]["sm_version"] = sm
+        (directory / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+        roots[f"{role}_systems_paths"] = [str(directory)]
+    candidate = _disagg_candidate(
+        model_name="MiniMaxAI/MiniMax-M3", backend_version=_RC29, hardware_sku="b200_sxm", **roots
+    )
+    with pytest.raises(SweeperCandidateError, match="different sparse-attention implementations"):
+        from_sweeper_candidate(
+            candidate,
+            workload={"isl": 4000, "osl": 1000},
+            model_facts=ModelFacts(is_moe=True, architecture="MiniMaxM3ForCausalLM"),
+        )

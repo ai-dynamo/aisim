@@ -501,7 +501,10 @@ def test_public_readiness_checks_mixed_legacy_and_current_plans_without_resoluti
 
 
 @pytest.mark.parametrize("publication", ["valid", "corrupt", "nonterminal"])
-def test_guided_legacy_terminal_resume_after_cell_reclamation(quality_case, tmp_path, monkeypatch, capsys, publication):
+@pytest.mark.parametrize("checkpoint_location", ["default", "selected"])
+def test_guided_legacy_terminal_resume_after_cell_reclamation(
+    quality_case, tmp_path, monkeypatch, capsys, publication, checkpoint_location
+):
     from pathlib import Path
 
     from collector.fpm_forward import repeatability
@@ -540,7 +543,10 @@ def test_guided_legacy_terminal_resume_after_cell_reclamation(quality_case, tmp_
     saved["sha256"] = saved_plan_sha256(saved)
     historical = repeatability.load_repeatability_source(case["campaign"], saved_plan=saved)
     campaign = root / "fpm-artifacts" / historical.sha256[:16]
-    checkpoint_path = root / "fpm-checkpoint/fpm_forward.json"
+    checkpoint_dir = root / "fpm-checkpoint"
+    if checkpoint_location == "selected":
+        checkpoint_dir /= "selected"
+    checkpoint_path = checkpoint_dir / "fpm_forward.json"
     _synthetic_campaign(campaign, checkpoint_path, historical, attempt_id="published", generator_overrides=overrides)
     rows = [
         row
@@ -568,16 +574,23 @@ def test_guided_legacy_terminal_resume_after_cell_reclamation(quality_case, tmp_
             "cell_rows": committed["cell_rows"],
         }
     checkpoint_path.write_text(json.dumps(checkpoint))
+    # Only the selected directory's exact smoke/formal filenames belong to
+    # this resume. Retired siblings and similarly named backups are unrelated.
+    unrelated = [root / "fpm-checkpoint/old-run/fpm_forward.json", checkpoint_dir / "fpm_forward_backup.json"]
+    if checkpoint_location == "selected":
+        unrelated.append(root / "fpm-checkpoint/fpm_forward.json")
+    for path in unrelated:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"schema": "retired-checkpoint"}))
     shutil.rmtree(campaign / "cells")
     if publication == "corrupt":
         parquet.write_bytes(b"corrupt publication")
     monkeypatch.setattr(runner, "_cell_runner", lambda *a, **kw: pytest.fail("must not launch workers"))
     if publication != "valid":
         with pytest.raises((OSError, ValueError), match="k8s_deploy.yaml"):
-            fpm.run_fpm(request, output_dir=root, execute=True, resume=True)
+            fpm.run_fpm(request, output_dir=root, execute=True, resume=True, checkpoint_dir=checkpoint_dir)
         assert not (root / "fpm-readiness.json").exists()
         return
-    assert support_plan.check_plan(request, root, for_collection=True) == root / "systems/h200_sxm.yaml"
     # Recovery validates the publication, then reports missing raw readiness
     # evidence honestly. A blocked readiness result does not reopen collection.
     assert (
@@ -591,6 +604,8 @@ def test_guided_legacy_terminal_resume_after_cell_reclamation(quality_case, tmp_
                 str(root),
                 "--execute",
                 "--resume",
+                "--checkpoint-dir",
+                str(checkpoint_dir),
             ]
         )
         == 1

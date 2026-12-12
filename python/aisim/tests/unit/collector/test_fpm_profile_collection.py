@@ -1775,8 +1775,10 @@ def test_legacy_terminal_publication_survives_pruned_cell_manifests(
 
 
 @pytest.mark.parametrize("change", [None, "capacity", "placement"])
-def test_pending_memory_legacy_campaign_selects_retained_collector_hardware(
-    tmp_path, monkeypatch, no_models_or_timing_data, change
+@pytest.mark.parametrize("memory_ready", [False, True])
+@pytest.mark.parametrize("checkpoint_name", ["fpm_forward.json", "fpm_forward_smoke.json"])
+def test_legacy_campaign_selects_retained_collector_hardware(
+    tmp_path, monkeypatch, no_models_or_timing_data, change, memory_ready, checkpoint_name
 ):
     from collector.fpm_forward.repeatability import load_repeatability_source
     from collector.fpm_forward.runtime_memory import saved_plan_sha256
@@ -1787,9 +1789,10 @@ def test_pending_memory_legacy_campaign_selects_retained_collector_hardware(
     from aisim_core.sdk import perf_database
 
     profile = _profile()
-    for deployment in profile["deployments"]:
-        for key in ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes"):
-            deployment["resources"].pop(key)
+    if not memory_ready:
+        for deployment in profile["deployments"]:
+            for key in ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes"):
+                deployment["resources"].pop(key)
     request = SupportRequest.model_validate(
         {
             "identity": {
@@ -1811,11 +1814,16 @@ def test_pending_memory_legacy_campaign_selects_retained_collector_hardware(
             "fpm_profile": profile,
         }
     )
-    assert not request.profile_deployment().resources.memory_ready
+    assert request.profile_deployment().resources.memory_ready == memory_ready
     sdk = tmp_path / "sdk"
     sdk.mkdir()
     spec = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml").read_text())
-    spec["gpu"]["mem_capacity"] *= 2
+    if memory_ready:
+        # Equal capacity leaves placement as the only way to distinguish the
+        # retained two-node SDK hardware from the packaged single-node spec.
+        spec["node"]["num_gpus_per_node"] = 4
+    else:
+        spec["gpu"]["mem_capacity"] *= 2
     hardware = sdk / "b200_sxm.yaml"
     hardware.write_text(yaml.safe_dump(spec))
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(sdk)])
@@ -1831,6 +1839,8 @@ def test_pending_memory_legacy_campaign_selects_retained_collector_hardware(
     saved.pop("system_spec")
     saved["sha256"] = saved_plan_sha256(saved)
     campaign = root / "fpm-artifacts" / saved["sha256"][:16]
+    if checkpoint_name == "fpm_forward_smoke.json":
+        campaign /= "smoke"
     campaign.mkdir(parents=True)
     (campaign / "collection-plan.json").write_text(json.dumps(saved))
     archived = load_repeatability_source(campaign)
@@ -1838,7 +1848,7 @@ def test_pending_memory_legacy_campaign_selects_retained_collector_hardware(
     rendered = campaign / "cells" / cell.cell_id
     rendered.mkdir(parents=True)
     runner._render_cell(archived, cell, rendered, overrides)
-    checkpoint = root / "fpm-checkpoint/fpm_forward.json"
+    checkpoint = root / "fpm-checkpoint" / checkpoint_name
     checkpoint.parent.mkdir(parents=True)
     checkpoint.write_text(
         json.dumps(
@@ -1853,12 +1863,16 @@ def test_pending_memory_legacy_campaign_selects_retained_collector_hardware(
     if change == "capacity":
         spec["gpu"]["mem_capacity"] += 1
     elif change == "placement":
-        spec["node"]["num_gpus_per_node"] = 4
+        spec["node"]["num_gpus_per_node"] = 2 if memory_ready else 4
     hardware.write_text(yaml.safe_dump(spec))
     if change is None:
         assert plan.check_plan(request, root, for_collection=True) == hardware.resolve()
         recovered = runner.resume_legacy_profile_plan(
-            current, checkpoint, root / "fpm-artifacts", smoke=False, generator_overrides=overrides
+            current,
+            checkpoint,
+            root / "fpm-artifacts",
+            smoke=checkpoint_name == "fpm_forward_smoke.json",
+            generator_overrides=overrides,
         )
         assert recovered.sha256 == archived.sha256
         assert recovered.system_spec == current.system_spec
