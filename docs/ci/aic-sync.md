@@ -31,15 +31,19 @@ collector/runtime identities and performance-data hashes when changing it.
 | --- | --- |
 | `src/aiconfigurator/generator/` (except `module_bridge.py`) | `python/aisim/src/aisim/generator/` |
 | `aic-core/src/aiconfigurator_core/` | `python/aisim/src/aisim_core/` |
+| `src/aiconfigurator/sdk/moe_comm_resolver.py` | MoE communication helpers now inlined in [python/aisim/tools/support_matrix/support_matrix.py](../../python/aisim/tools/support_matrix/support_matrix.py) |
 | `tests/` | `python/aisim/tests/`, without the tests of removed APIs |
-| `collector/`, `tools/` | matching folders under `python/aisim/` |
+| `tests/unit/cli/test_estimate_speculative.py` | [python/aisim/tests/unit/sdk/test_speculative_estimate.py](../../python/aisim/tests/unit/sdk/test_speculative_estimate.py) |
+| `collector/`, `tools/` (except `tools/support_matrix/support_matrix.py`) | matching folders under `python/aisim/` |
+| `tools/support_matrix/support_matrix.py` | adapt inventory and `MatrixTask` changes to the retained FPE support matrix in `python/aisim/tools/support_matrix/support_matrix.py`; the Task-based runner is retired |
 | `docs/` | adapted into the component documentation under `docs/` |
 | `aic-core/rust/aiconfigurator-core/src/` | `crates/core/src/perfmodel/` |
 | `aic-core/rust/aiconfigurator-core/tests/` | `crates/core/tests/perfmodel/` |
 | `aic-core/rust/aiconfigurator-core/parity_tests/` | `crates/core/parity_tests/perfmodel/` |
 
-AISim removed the rest of the import: the AIC SDK under
-`src/aiconfigurator/sdk/` (including `config_adapter/`), the Task bridge
+AISim removed the rest of the AIC SDK under `src/aiconfigurator/sdk/`
+(including `config_adapter/`), retaining only the MoE resolver helpers mapped
+above. AISim also removed the Task bridge
 `generator/module_bridge.py`, the `aiconfigurator` command
 (`src/aiconfigurator/cli/`, root `main.py` and `deprecation.py`), and the
 tests of those APIs. The `aiconfigurator` and `aiconfigurator_core` import
@@ -47,6 +51,13 @@ aliases that AISim once provided are gone as well. Their history remains in
 Git.
 
 Rust composition, Replay and PyO3 integration sit outside those locations.
+
+Adapt useful coverage of retired APIs to surviving AISim APIs and tests:
+generator changes go to `generator.request.from_sweeper_candidate` and
+`generator.api.generate_from_request`, adapter coverage to
+`tests/test_e2e_accuracy_nightly.py` or the current AISim adapter tests, and
+FPE coverage to the support-matrix tests. The released-adapter fixture remains
+frozen to the old wheel it represents; do not apply upstream changes to it.
 
 ## Port an upstream change
 
