@@ -4372,7 +4372,7 @@ where
     }
 }
 
-/// The detokenizer server an active request was assigned when it arrived.
+/// The detokenizer server an active request was assigned at language replay admission.
 fn detokenizer_of(requests: &FxHashMap<Uuid, DisaggRequestState>, uuid: Uuid) -> u32 {
     requests.get(&uuid).map_or(0, |state| state.detokenizer)
 }

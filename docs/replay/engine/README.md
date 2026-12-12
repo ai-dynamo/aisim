@@ -297,7 +297,9 @@ output of the job when it ends.
 - With more workers, the outputs of a pass are split over the servers and
   each server handles fewer of them.
 - A request is assigned to a server by a hash of the request ID an agentic
-  trace gives it, and otherwise of its position among the arriving requests.
+  trace gives it, and otherwise of its ordinal among unnamed requests admitted
+  to language replay. When an encoder pool is supplied through the Rust API,
+  this happens after encoding, so a later arrival can receive an earlier ordinal.
   This stands in for how the serving engine spreads connections over its
   server processes, and repeated runs of a workload give every request the
   same server.

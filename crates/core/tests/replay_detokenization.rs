@@ -416,10 +416,11 @@ fn mooncake_driver() -> WorkloadDriver {
 #[test]
 fn repeated_trace_runs_give_each_request_the_same_client_times() {
     // Requests with and without an authored id, on both topologies.
-    let cases: [(&str, fn() -> WorkloadDriver, bool); 3] = [
+    let cases: [(&str, fn() -> WorkloadDriver, bool); 4] = [
         ("agentic", agentic_driver, false),
         ("mooncake", mooncake_driver, false),
         ("agentic", agentic_driver, true),
+        ("mooncake", mooncake_driver, true),
     ];
     for (trace, driver, disagg) in cases {
         let client_times = || {

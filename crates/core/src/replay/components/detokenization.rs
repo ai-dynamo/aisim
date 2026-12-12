@@ -128,12 +128,14 @@ impl DetokenizationStage {
         }
     }
 
-    /// The detokenizer server of a request that arrives now, or `None` when
-    /// every request belongs to the one server. A hash of the id the workload
-    /// authored for the request (agentic traces) stands in for how connections
-    /// spread over the serving engine's server processes; a request without
-    /// one is hashed by its position among such arrivals. Neither depends on
-    /// the run's random request UUIDs, so a repeated run assigns every request
+    /// The detokenizer server of a request admitted to language replay now,
+    /// or `None` when every request belongs to the one server. A hash of the id
+    /// the workload authored for the request (agentic traces) stands in for how
+    /// connections spread over the serving engine's server processes; a request
+    /// without one is hashed by its ordinal among unnamed language admissions.
+    /// With an encoder pool this happens after encoding, so admission order can
+    /// differ from arrival order but remains deterministic. Neither key depends
+    /// on the run's random request UUIDs, so a repeated run assigns every request
     /// the same server.
     pub(crate) fn assign_server(&mut self, authored_request_id: Option<&str>) -> Option<u32> {
         if self.detokenization.workers == 1 {
