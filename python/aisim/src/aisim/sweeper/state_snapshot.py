@@ -677,12 +677,12 @@ def _agreed(snapshots: list[SnapshotRole], read) -> tuple[Any, SnapshotRole]:
 
 
 def resolve_snapshot_version(alias, saved, *, system, backend, roots, role):
-    """Validate a version alias against the concrete identity of one snapshot."""
+    """Validate an alias against a snapshot, preserving an already saved alias."""
     from aisim_core.sdk.perf_database import get_version_slots
 
     from .forward_pass_estimator import resolve_systems_paths
 
-    if alias not in {"current", "previous", "next"} or saved in {None, UNKNOWN}:
+    if alias not in {"current", "previous", "next"} or saved in {None, UNKNOWN, alias}:
         return alias
     # Packed data covers only the saved system, so it cannot establish the
     # fleet-wide `next` slot. Interpret aliases under the request's policy
@@ -715,7 +715,7 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
     if isinstance(current, dict):
         current = current.get(backend)
     if version != UNKNOWN:
-        if current in {"current", "previous", "next"}:
+        if current in {"current", "previous", "next"} and version not in {"current", "previous", "next"}:
             value["snapshot_version_alias"] = current
             for snapshot in snapshots:
                 controls = value["role_estimator_controls"][snapshot.role]

@@ -94,12 +94,22 @@ from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR, packaged_system_specs
 DEFAULT_MAX_BYTES = 256 * 1024 * 1024
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _ensuring: contextvars.ContextVar[bool] = contextvars.ContextVar("aisim_ensuring_data", default=False)
-_download_budgets: contextvars.ContextVar[dict | None] = contextvars.ContextVar("aisim_download_budgets", default=None)
+
+
+@dataclass
+class _RequestData:
+    downloaded_bytes: dict[tuple, int] = field(default_factory=dict)
+    revisions: dict[tuple[str, str], str] = field(default_factory=dict)
+
+
+_download_budgets: contextvars.ContextVar[_RequestData | None] = contextvars.ContextVar(
+    "aisim_download_budgets", default=None
+)
 
 
 @contextmanager
 def data_download_budget():
-    """Share each pin's allowance across one request's preflight and construction.
+    """Share each pin's revision and allowance across preflight and construction.
 
     Nested compilation reuses the request's accounting; an independent request
     starts fresh and may reuse everything the earlier request cached.
@@ -107,7 +117,7 @@ def data_download_budget():
     if _download_budgets.get() is not None:
         yield
         return
-    token = _download_budgets.set({})
+    token = _download_budgets.set(_RequestData())
     try:
         yield
     finally:
@@ -118,13 +128,13 @@ def data_download_budget():
 def _pin_download_budget(out, pin):
     budgets = _download_budgets.get()
     key = (pin.repo, pin.revision, pin.local_root, pin.cache_dir)
-    previous = 0 if budgets is None else budgets.get(key, 0)
+    previous = 0 if budgets is None else budgets.downloaded_bytes.get(key, 0)
     out.downloaded_bytes = previous
     try:
         yield
     finally:
         if budgets is not None:
-            budgets[key] = out.downloaded_bytes
+            budgets.downloaded_bytes[key] = out.downloaded_bytes
         # Provenance still reports only what this ensure call downloaded.
         out.downloaded_bytes -= previous
 
@@ -363,10 +373,17 @@ def ensure_data(
     if pin.local_root is None:
         repo, revision, transport = _resolve_source(pin.repo, pin.revision, transport)
         pin = replace(pin, repo=repo, revision=revision)
-        # One commit for the whole call: policy, primary and dependency fetches must read the same revision even if
-        # a branch moves meanwhile. A full SHA needs no network.
+        # Pin symbolic refs across every stage of the request, not just this
+        # call: a moving ref must not mix catalogs or refresh the allowance.
+        request = _download_budgets.get()
+        key = (pin.repo, pin.revision)
         try:
-            pin = replace(pin, revision=resolve_revision(transport, pin.repo, pin.revision, offline=pin.offline))
+            sha = None if request is None else request.revisions.get(key)
+            if sha is None:
+                sha = resolve_revision(transport, pin.repo, pin.revision, offline=pin.offline)
+                if request is not None:
+                    request.revisions[key] = sha
+            pin = replace(pin, revision=sha)
         except RevisionError as exc:
             raise MissingDataError(f"cannot resolve {pin.repo}@{pin.revision} to a commit: {exc}") from exc
     with _pin_download_budget(out, pin), _guard():
@@ -507,6 +524,9 @@ def _fetch_preselection(fetcher, category, pin, transport, out):
     """Charge policy and ownership reads to the same allowance as primary and dependency fetches."""
     spent = out.downloaded_bytes if out is not None else 0
     accounting = FetchPlan(repo=pin.repo, revision=pin.revision, requested_revision=pin.revision, offline=False)
+    # Select category-specific path rewriting before wrapping the transport:
+    # the fetch layer must still see and unwrap a retired FPM alias for ops.
+    _, _, transport = _resolve_source(pin.repo, pin.revision, transport, category)
     counted = _CountingTransport(transport)
     try:
         return fetcher(
@@ -886,6 +906,7 @@ def _fetch_pinned(
         raise MissingDataError(
             f"{exc} ({_describe(selection)} in {where}){_categories_hint(pin)}", selection=selection, source=where
         ) from exc
+    _, _, transport = _resolve_source(pin.repo, pin.revision, transport, selection.category)
     counted = _CountingTransport(transport)
     try:
         # The auto-download allowance belongs to the whole pin: a donor fetched after the primary selection gets only

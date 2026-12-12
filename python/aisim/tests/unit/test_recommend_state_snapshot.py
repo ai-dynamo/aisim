@@ -2040,3 +2040,150 @@ def test_synthetic_snapshot_companion_validates_literal_learned_identity(tmp_pat
     else:
         result = _planner_run(raw)
         assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+
+
+@pytest.mark.parametrize("alias", ["current", "previous", "next"])
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+def test_compiled_standalone_learned_identity_keeps_its_alias(tmp_path, alias, command):
+    model = _synthetic_alias_model(tmp_path)
+    artifact = _frozen_forest(tmp_path / "decode.json", "decode")
+    policy = _policy_root(tmp_path / "policy", current="unused")
+    (policy / "query_versions.yaml").write_text(
+        "defaults: {sglang: {current: '0.5.23', previous: '0.5.21', next: '0.5.23'}}\n"
+    )
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend="sglang", backend_version="0.5.23", systems_paths=[str(policy)])
+    for worker in raw["engine"]["workers"].values():
+        worker["parallelism"] = deepcopy(_DECODE_SHAPE)
+        worker["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 4096}
+    raw["engine"]["workers"]["prefill"]["timing"] = {"type": "fixed", "prefill_ms": 3.0, "decode_ms": 3.0}
+    raw["engine"]["workers"]["decode"]["timing"] = {
+        "estimation_mode": "fpm_learned",
+        "estimator_config": {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}},
+    }
+    literal = _compile_alias_request(raw, "predict")
+    config = {**literal.decode_engine_args["timing_model"]["config"], "backend_version": alias}
+    bound = json.loads(artifact.read_text())
+    bound["metadata"] = {"identity": RustForwardPassPerfModel.learned_identity(config)}
+    artifact.write_text(json.dumps(bound))
+    raw["engine"]["backend_version"] = alias
+    compiled = _compile_alias_request(raw, command)
+    assert compiled.backend_version == alias
+    if command == "predict":
+        restored = compiled.decode_engine_args["timing_model"]["config"]
+        assert restored["backend_version"] == alias
+        perf = RustForwardPassPerfModel.best_available(restored)
+        try:
+            # The authored one-leaf forest has a constant 5 ms baseline.
+            assert perf.estimate_forward_pass_time_ms([_rank(0, 2, 256)]) == 5.0
+        finally:
+            perf.close()
+        runner = EngineReplayRunnerFactory().create(0)
+        try:
+            spec = prediction_to_replay_spec(_alias_prediction(raw))
+            assert runner.run(spec).metrics["completed_requests"] == 8
+            # Preserving artifact identity must still reject a deployment
+            # whose literal disagrees with that alias's hardware policy.
+            conflicting = "0.5.23" if alias == "previous" else "0.5.21"
+            wrong = replace(spec.backend_deployment, backend_version=conflicting)
+            with pytest.raises(ValueError, match="backend.*conflicts"):
+                runner.run(replace(spec, backend_deployment=wrong))
+        finally:
+            runner.close()
+    else:
+        result = _planner_run(raw)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+
+
+@pytest.mark.parametrize("alias", ["current", "previous", "next"])
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+def test_compilation_preserves_a_snapshot_saved_with_an_alias(tmp_path, alias, command):
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "decode", alias)
+    raw = _planner_request(snapshot)
+    raw["engine"].update(model=model, backend="sglang", backend_version=alias)
+    raw["engine"]["workers"]["prefill"].update(
+        timing={"type": "fixed", "prefill_ms": 3.0, "decode_ms": 3.0},
+        kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 4096}},
+    )
+    compiled = _compile_alias_request(raw, command)
+    assert compiled.backend_version == alias
+    if command == "predict":
+        config = compiled.decode_engine_args["timing_model"]["config"]
+        assert config["backend_version"] == alias
+        # Memory controls belong to the replay/capacity wrapper, not the
+        # canonical timing constructor. Use its performance configuration.
+        timing_config = {
+            name: value
+            for name, value in config.items()
+            if name
+            not in {
+                "gpu_memory_utilization",
+                "mem_fraction_static",
+                "free_gpu_memory_fraction",
+                "cuda_graph_reserved_bytes",
+            }
+        }
+        perf = RustForwardPassPerfModel.best_available(timing_config)
+        try:
+            assert perf.estimate_forward_pass_time_ms([_rank(0, 2, 256)]) == 5.0
+        finally:
+            perf.close()
+        runner = EngineReplayRunnerFactory().create(0)
+        try:
+            assert runner.run(prediction_to_replay_spec(_alias_prediction(raw))).metrics["completed_requests"] == 8
+        finally:
+            runner.close()
+    else:
+        restored = SearchSpace.model_validate(compiled.model_dump(mode="json"))
+        assert restored.backend_version == alias
+        assert restored.snapshot_version_alias is None
+        result = _planner_run(raw)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+
+
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+def test_afd_snapshot_alias_rejects_a_literal_replay_root_switch(tmp_path, command):
+    model = _synthetic_alias_model(tmp_path, moe=True)
+    saved = "0.5.21"
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "prefill", saved, block_size=1)
+    roots = []
+    for name, current in (("earlier", "0.0.0"), ("selected", saved)):
+        root = _policy_root(tmp_path / name, current="unused")
+        (root / "query_versions.yaml").write_text(
+            f"defaults: {{sglang: {{current: '{current}', previous: '{saved}'}}}}\n"
+        )
+        (root / "data").symlink_to(Path(default_systems_path()) / "data", target_is_directory=True)
+        roots.append(str(root))
+    raw = _planner_request(None)
+    # The unavailable current at A is older than every possible donor, so
+    # default shared-layer reuse cannot make it constructible. Its explicit
+    # previous=0.5.21 remains available there for literal replay.
+    raw["engine"].update(model=model, backend="sglang", backend_version="current")
+    raw["engine"]["workers"]["prefill"].update(
+        parallelism=deepcopy(_DECODE_SHAPE),
+        kv_cache={"block_size": 1},
+        timing={"systems_paths": [roots[1]], "estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+    )
+    raw["engine"]["workers"]["decode"] = {
+        "type": "afd",
+        "afd": {"tp_a": 1, "a_batch_size": 12, "num_microbatches": 3},
+        "timing": {"systems_paths": roots},
+    }
+    raw["optimization"]["constraints"]["max_candidate_gpus"] = 32
+    if command == "predict":
+        raw["engine"]["workers"]["decode"]["afd"].update(n_a_nodes=1, n_f_nodes=1)
+    with pytest.raises(ValueError, match="AFD.*root"):
+        _compile_alias_request(raw, command)
+    # An explicit common root binds both alias validation and literal replay.
+    raw["engine"]["workers"]["decode"]["timing"]["systems_paths"] = [roots[1]]
+    _compile_alias_request(raw, command)
+    if command == "predict":
+        runner = EngineReplayRunnerFactory().create(0)
+        try:
+            assert runner.run(prediction_to_replay_spec(_alias_prediction(raw))).metrics["completed_requests"] == 8
+        finally:
+            runner.close()
+    else:
+        result = _planner_run(raw)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]

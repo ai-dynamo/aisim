@@ -287,6 +287,45 @@ def test_environment_successor_alias_keeps_mapping_through_ensure(tmp_path, file
     assert Path(result.config["estimator_config"]["op_level"]["execution_profile"]["path"]).is_file()
 
 
+def test_symbolic_revision_is_pinned_across_nested_request_stages(tmp_path, files):
+    from aisim_core.data.ensure import data_download_budget
+
+    cap = ensure_data(CONFIG, pin(tmp_path / "measure"), transport=FakeTransport(files)).downloaded_bytes
+    later = "b" * 40
+
+    class Moving(FakeTransport):
+        def __init__(self):
+            super().__init__(files)
+            self.commits = []
+
+        def resolve_revision(self, repo, revision):
+            self.resolves += 1
+            return SHA if self.resolves == 1 else later
+
+        def open_file(self, repo, sha, path):
+            self.commits.append(sha)
+            yield from super().open_file(repo, sha, path)
+
+    transport = Moving()
+    symbolic = DataPin(repo=REPO, revision="main", categories=("fpm",), cache_dir=tmp_path / "cache", max_bytes=cap)
+    with data_download_budget():
+        first = ensure_data(CONFIG, symbolic, transport=transport)
+        with data_download_budget():
+            warm = ensure_data(CONFIG, symbolic, transport=transport)
+            assert warm.revisions == first.revisions == {"fpm": SHA}
+            assert warm.downloaded_bytes == 0
+            # Another model needs additional bytes. A moving ref must not
+            # refresh the request's allowance or change its catalog.
+            with pytest.raises(DataTooLargeError):
+                ensure_data({**CONFIG, "model": "m2"}, symbolic, transport=transport)
+    assert transport.resolves == 1
+    assert set(transport.commits) == {SHA}
+    assert sum(len(files[path]) for path in transport.opened) == cap
+    with data_download_budget():
+        assert ensure_data(CONFIG, symbolic, transport=transport).revisions == {"fpm": later}
+    assert transport.resolves == 2
+
+
 def test_ensure_guard_blocks_recursion(tmp_path, files):
     seen = []
     real = FpmLoader.load

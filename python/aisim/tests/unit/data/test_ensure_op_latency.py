@@ -406,6 +406,25 @@ def _tree_files(root):
     return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
+@pytest.mark.parametrize("requested", ["1.0", "current"])
+def test_retired_symbolic_operation_pin_keeps_category_paths(two_families, tmp_path, requested):
+    from aisim_core.data.repos import PUBLIC_REPO, RETIRED_FPM_REPO
+
+    from .test_fetch import SHA, FakeTransport
+
+    files = _tree_files(two_families)
+    transport = FakeTransport(files)
+    remote = DataPin(repo=RETIRED_FPM_REPO, revision="main", cache_dir=tmp_path / "cache")
+    result = ensure_data({**CONFIG, "backend_version": requested}, remote, transport=transport)
+    assert result.revisions == {"op-latency": SHA}
+    assert result.datasets["op-latency"]["repo"] == PUBLIC_REPO
+    # The fixture overrides current=2.0 for h200_sxm and retains 1.0 as previous.
+    assert result.config["backend_version"] == ("2.0" if requested == "current" else requested)
+    assert result.downloaded_bytes == sum(len(files[path]) for path in transport.opened)
+    assert any(path.startswith("data/op-latency/") for path in transport.opened)
+    assert not any(path.startswith("data/fpm/") for path in transport.opened)
+
+
 def test_policy_preselection_obeys_the_whole_pin_budget_and_accounts_for_downloads(two_families, tmp_path):
     from .test_fetch import FakeTransport
 

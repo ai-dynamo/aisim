@@ -124,6 +124,18 @@ def resolve_afd_pool_version(model, backend, requested, hardware, topology, meta
     import aisim_core
     from aisim_core.sdk.rust_engine_step import _forward_pass_config_json
 
+    def pool_diagnostics(payload):
+        # Native AFD pools use their supplied roots directly, without the
+        # Python SDK's dataset-pin staging. Match the replay constructor.
+        perf = RustForwardPassPerfModel(aisim_core.RustForwardPassPerfModel.best_available(payload))
+        try:
+            diagnostics = perf.diagnostics()
+        finally:
+            perf.close()
+        if diagnostics["provenance"]["selected_estimation_mode"] != "op_level" or diagnostics["readiness"] != "ready":
+            raise ForwardPassEstimatorResolutionError("AFD requires ready op-level pool estimators")
+        return diagnostics
+
     versions = set()
     f_width = topology["n_f_nodes"] * topology.get("f_gpus_per_node", topology["gpus_per_node"])
     for pool, width, ep in (("a", topology["a_tp_size"], 1), ("f", f_width, topology["f_moe_ep_size"])):
@@ -147,19 +159,24 @@ def resolve_afd_pool_version(model, backend, requested, hardware, topology, meta
         if cache is not None and key in cache:
             versions.add(cache[key])
             continue
-        # Native AFD pools use their supplied roots directly, without the
-        # Python SDK's dataset-pin staging. Resolve through that same Rust
-        # constructor so an ambient pin cannot select a different policy.
-        perf = RustForwardPassPerfModel(
-            aisim_core.RustForwardPassPerfModel.best_available(_forward_pass_config_json(config))
-        )
-        try:
-            diagnostics = perf.diagnostics()
-        finally:
-            perf.close()
-        if diagnostics["provenance"]["selected_estimation_mode"] != "op_level" or diagnostics["readiness"] != "ready":
-            raise ForwardPassEstimatorResolutionError("AFD requires ready op-level pool estimators")
+        payload = _forward_pass_config_json(config)
+        diagnostics = pool_diagnostics(payload)
         version = diagnostics["provenance"]["config"]["backend_version"]
+        # Replay receives the literal version and the original ordered roots.
+        # An earlier root can support that literal while advertising a
+        # different alias. Validate the actual replay selection before caching.
+        replay_config = json.loads(payload)
+        # A single effective root cannot switch; avoid reconstructing those
+        # pools. Multi-root checks run once per cached pool configuration.
+        if requested != version and len(replay_config["systems_paths"]) > 1:
+            literal = pool_diagnostics(json.dumps({**replay_config, "backend_version": version}))
+            selected_root = diagnostics["provenance"]["selected_systems_root"]
+            replay_root = literal["provenance"]["selected_systems_root"]
+            if selected_root != replay_root:
+                raise ForwardPassEstimatorResolutionError(
+                    f"AFD {pool} pool alias {requested!r} selects root {selected_root!r}, but literal "
+                    f"{version!r} replay selects root {replay_root!r}; specify the intended systems_paths root"
+                )
         if cache is not None:
             cache[key] = version
         versions.add(version)
@@ -419,8 +436,6 @@ class ForwardPassEstimatorResolver:
                 f"Core returned no resolved provenance for {request.system}/{request.backend}/{role}"
             )
         resolved_config = dict(provenance["config"])
-        resolve_estimator_policy_alias(resolved_config, role)
-        provenance["config"] = resolved_config
         if diagnostics.get("readiness") != "ready":
             raise ForwardPassEstimatorResolutionError(
                 f"estimator for {role} is not ready: {unready_estimator_message(diagnostics)}"
