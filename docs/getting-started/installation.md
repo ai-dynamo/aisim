@@ -42,9 +42,17 @@ artifacts and use the documentation associated with the selected release.
 python3.13 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install 'aisimulate==0.12.1'
+python -m pip install --extra-index-url https://pypi.nvidia.com --only-binary=aisimulate 'aisimulate==0.12.1'
 aisimulate --help
 ```
+
+The `aisim` and `aisimulate` files on pypi.org are small source distributions
+(`wheel-stub`) that download the platform wheel from `https://pypi.nvidia.com`
+while pip builds them. A plain `pip install` therefore needs access to that index
+as well, and an index that only mirrors pypi.org cannot install AISim. Naming the
+NVIDIA index and `--only-binary`, as above and in the README's
+[With Dynamo](../../README.md#with-dynamo) install, takes the wheel directly;
+where neither index is reachable, [use current source](#use-current-source).
 
 An exact version pin makes the choice explicit. To discover newer published
 prereleases, use `python -m pip index versions --pre aisim`.
@@ -75,7 +83,7 @@ On Linux, check `uname -m` and `ldd --version`; on macOS, check `uname -m` and
 
 ```bash
 python -m pip download --no-deps --only-binary=:all: \
-  'aisimulate==0.12.1' --dest wheel-check
+  --extra-index-url https://pypi.nvidia.com 'aisimulate==0.12.1' --dest wheel-check
 ```
 
 This checks only AISim's wheel, not all transitive dependencies. A missing
