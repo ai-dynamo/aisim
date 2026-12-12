@@ -1428,9 +1428,8 @@ class TestGemma4MixModelBuilder:
         assert model.get_kvcache_max_tokens(saturated * 1000) == model._context_length
 
     def test_get_kvcache_max_tokens_saturated_without_context_length(self):
-        """A checkpoint that declares its context only through an alias leaves the
-        parsed context length unset. The saturated search treats that as unknown,
-        the same as zero, instead of failing on the comparison."""
+        """A checkpoint with no declared context remains unknown, the same as zero,
+        instead of failing on the comparison."""
         model = self._make_model(self._make_model_config(), layer_types=["sliding_attention"] * 6)
         saturated = model.get_kvcache_bytes_per_sequence(model._context_length)
         model._context_length = 0

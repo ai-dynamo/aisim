@@ -666,7 +666,7 @@ class BaseModel:
                 # KV saturated (a fully window-capped cache): memory never binds, so
                 # the real limit is the model's context length. Fall back to the
                 # current step only when the context length is unknown: zero, or
-                # unset for a checkpoint that declares it only through an alias.
+                # unset for a checkpoint that declares no supported context field.
                 return int(self._context_length) if (self._context_length or 0) > 0 else nxt
             hi, hi_bytes = nxt, nxt_bytes
 
