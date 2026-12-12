@@ -173,6 +173,9 @@ Native Rust callers must construct AFD ranks through `EngineFactory::build_rank`
 which resolves the scheduler window and installs the per-request capacity policy.
 Direct `SchedulerRank::new` and `SchedulerRank::new_with_timing_model` construction
 is unsupported for AFD because it bypasses that factory policy.
+The policy covers the built-in SGLang scheduler only. `EngineFactory::build_rank`
+returns a scheduler injected with `EngineFactory::with_scheduler` before it installs
+the check, so a custom scheduler owns KV admission for its requests.
 
 Aggregated replay fails the run with an error naming the available KV capacity
 and required scheduler positions. Disaggregated replay marks the affected request
