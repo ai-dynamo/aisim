@@ -292,6 +292,12 @@ impl RankEngine for SchedulerRank {
         | Command::ReserveDestination { request, .. } = &command
         {
             if let Some((capacity, role)) = self.afd_request_kv_capacity {
+                // Transferred KV bypasses prefill even on an aggregated rank.
+                let role = if matches!(command, Command::ReserveDestination { .. }) {
+                    WorkerType::Decode
+                } else {
+                    role
+                };
                 let input = request.tokens.len();
                 let output = request
                     .output_token_ids
