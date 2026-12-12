@@ -17,7 +17,14 @@ from .config.engine import (
 )
 
 
-def resolve_state_size(engine: EnginePredictionConfig, worker: WorkerPredictionConfig, role: str) -> dict[str, Any]:
+def resolve_state_size(
+    engine: EnginePredictionConfig,
+    worker: WorkerPredictionConfig,
+    role: str,
+    *,
+    kvcache_quant_mode: str | None,
+) -> dict[str, Any]:
+    """Resolve state geometry with the role's authored or snapshot-restored KV dtype."""
     cache = worker.kv_cache
     sizing = cache.state_cache
     if sizing is None:
@@ -42,7 +49,7 @@ def resolve_state_size(engine: EnginePredictionConfig, worker: WorkerPredictionC
             pp_size=worker.parallelism.pipeline,
             block_size=cache.block_size,
             kv_bytes_per_token=None if cache.bytes_per_token == "auto" else cache.bytes_per_token,
-            kvcache_quant_mode=worker.timing.kvcache_quant_mode or engine.kvcache_quant_mode,
+            kvcache_quant_mode=kvcache_quant_mode,
             mamba_cache_dtype=sizing.mamba_cache_dtype,
             indexer_cache_dtype=sizing.indexer_cache_dtype,
             num_speculative_tokens=engine.speculation.num_speculative_tokens if engine.speculation else engine.nextn,

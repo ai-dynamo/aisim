@@ -5,6 +5,7 @@
 
 import copy
 import json
+from contextlib import nullcontext
 from dataclasses import replace
 
 import pytest
@@ -983,6 +984,110 @@ def test_default_state_estimate_preserves_snapshot_cache_geometry(local_k3_predi
     assert "state_cache" not in args
     assert args["timing_model"]["config"]["estimator_config"] == saved["estimator_config"]
     assert not [warning for warning in recwarn if "default estimate" in str(warning.message)]
+
+
+def _save_timing_snapshot(raw, role, path):
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw)).backend_deployment
+    args = getattr(deployment, "agg_engine_args" if role == "aggregated" else f"{role}_engine_args")
+    request = copy.deepcopy(args["timing_model"]["config"])
+    # These capacity controls are not part of native Replay's timing-model request.
+    for name in (
+        "gpu_memory_utilization",
+        "mem_fraction_static",
+        "free_gpu_memory_fraction",
+        "cuda_graph_reserved_bytes",
+    ):
+        request.pop(name, None)
+    model = RustForwardPassPerfModel.best_available(request)
+    try:
+        saved = model.save_state_snapshot(path)
+        assert saved.get("fpm_profile") is None
+        return saved["estimator_config"]
+    finally:
+        model.close()
+
+
+@pytest.mark.parametrize("scope", ["engine", "worker", "pd", "pd_mixed"])
+@pytest.mark.parametrize("authored_state", [False, True])
+def test_state_estimate_uses_snapshot_kv_dtype(local_k3_prediction, tmp_path, scope, authored_state):
+    from aisim.predict import run_prediction
+
+    raw = local_k3_prediction
+    raw["engine"].update(estimation_mode="op_level", fallback_policy="deny", transfer_policy=[])
+    if scope.startswith("pd"):
+        _to_pd(raw, kv_transfer={"bytes_per_token": "auto", "bandwidth_gb_per_second": 0.000001})
+    workers = raw["engine"]["workers"]
+    dtypes = {role: "bfloat16" if scope == "pd_mixed" and role == "decode" else "fp8" for role in workers}
+    for role, worker in workers.items():
+        worker["timing"]["kvcache_quant_mode"] = dtypes[role]
+        worker["kv_cache"].update(block_size=128, state_cache={}, prefix_caching=False)
+    snapshots = {role: _save_timing_snapshot(raw, role, tmp_path / role) for role in workers}
+    for role, worker in workers.items():
+        saved = snapshots[role]
+        if scope == "engine":
+            raw["engine"]["estimator_config"] = saved
+        else:
+            # A worker snapshot overrides the engine's estimator controls.
+            raw["engine"]["estimator_config"] = {"correction": {"enabled": False}}
+            worker["timing"]["estimator_config"] = saved
+        del worker["timing"]["kvcache_quant_mode"]
+        if not authored_state:
+            del worker["kv_cache"]["state_cache"]
+
+    results = []
+    for restate_dtype in (False, True):
+        spelling = copy.deepcopy(raw)
+        if restate_dtype:
+            for role, worker in spelling["engine"]["workers"].items():
+                worker["timing"]["kvcache_quant_mode"] = dtypes[role]
+        with pytest.warns(UserWarning, match="reserves an estimated") if not authored_state else nullcontext():
+            result = run_prediction(
+                CorePredictionConfig.model_validate(spelling),
+                stack="engine",
+                runner_factory=EngineReplayRunnerFactory(),
+            )
+        assert (result.summary["completed_requests"], result.summary["total_output_tokens"]) == (2, 4)
+        results.append(result)
+
+    for role, dtype in dtypes.items():
+        expected_rate, expected_state = (16, 2048) if dtype == "fp8" else (32, 4096)
+        for result in results:
+            args = getattr(
+                result.replay_spec.backend_deployment,
+                "agg_engine_args" if role == "aggregated" else f"{role}_engine_args",
+            )
+            # Independent geometry: one MLA layer stores (8 latent + 8 rotary) elements/token;
+            # the KDA state is padded to one 128-token page, per TP8 rank.
+            assert args["kv_cache_bytes_per_token"] == expected_rate
+            assert args["state_cache"] == {"bytes_per_request": expected_state}
+            if scope.startswith("pd"):
+                assert args["kv_transfer_bytes_per_token"] == 16  # the prefill rank's FP8 payload
+    assert results[0].summary["mean_ttft_ms"] == pytest.approx(results[1].summary["mean_ttft_ms"])
+
+
+@pytest.mark.parametrize("pd", [False, True])
+def test_default_state_estimate_preserves_legacy_auto_fpm_timing(local_k3_prediction, tmp_path, pd):
+    raw = local_k3_prediction
+    if pd:
+        _to_pd(raw)
+    for role, worker in raw["engine"]["workers"].items():
+        worker["timing"].update(
+            forward_model="fpm", estimation_mode="auto", fpm_parquet_path=str(tmp_path / f"{role}.parquet")
+        )
+    authored = copy.deepcopy(raw)
+    for worker in authored["engine"]["workers"].values():
+        worker["kv_cache"]["state_cache"] = {}
+    expected = prediction_to_replay_spec(CorePredictionConfig.model_validate(authored)).backend_deployment
+    actual = _default_estimate(raw)
+    for role in raw["engine"]["workers"]:
+        field = "agg_engine_args" if role == "aggregated" else f"{role}_engine_args"
+        args = getattr(actual, field)
+        assert args == getattr(expected, field)
+        timing = args["timing_model"]["config"]
+        assert timing["estimation_mode"] == "auto"
+        assert timing["estimator_config"]["fpm_interpolation"]["fpm_parquet_path"] == str(tmp_path / f"{role}.parquet")
 
 
 def test_default_state_warning_describes_a_valid_manual_override(local_k3_prediction):

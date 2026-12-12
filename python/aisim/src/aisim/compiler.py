@@ -605,6 +605,13 @@ def _with_default_state_cache(engine: EnginePredictionConfig) -> tuple[EnginePre
     # This excluded field retains the normalized identities checked during compilation.
     if engine.ais_perf_model is not None:
         raw["ais_perf_model"] = engine.ais_perf_model
+    # Keep an excluded legacy choice without turning an unauthored default into an explicit op-level selection.
+    for role in ("aggregated", "prefill", "decode"):
+        worker = getattr(engine.workers, role)
+        if worker is not None and "forward_model" in worker.timing.model_fields_set:
+            raw.setdefault("workers", {}).setdefault(role, {}).setdefault("timing", {})["forward_model"] = (
+                worker.timing.forward_model
+            )
     for role in roles:
         raw.setdefault("workers", {}).setdefault(role, {}).setdefault("kv_cache", {})["state_cache"] = {}
     try:
@@ -623,11 +630,22 @@ def _resolve_state_cache(
     cache = worker.kv_cache
     if cache.state_cache is None:
         return worker, None
+    try:
+        size = resolve_state_size(
+            engine,
+            worker,
+            role,
+            kvcache_quant_mode=(
+                _kv_geometry_controls(engine, worker)["kvcache_quant_mode"]
+                if cache.state_cache.bytes_per_request is None
+                else None
+            ),
+        )
+    except ValueError as error:
+        if not default_estimate:
+            raise
+        raise _default_state_cache_error(engine, error) from error
     if default_estimate:
-        try:
-            size = resolve_state_size(engine, worker, role)
-        except ValueError as error:
-            raise _default_state_cache_error(engine, error) from error
         warning = (
             f"{engine.model} keeps a recurrent state for every request, and the {role} worker sets no "
             f"kv_cache.state_cache. This prediction reserves an estimated {size['bytes_per_request']} bytes "
@@ -638,8 +656,6 @@ def _resolve_state_cache(
         )
         warnings.warn(warning, UserWarning, stacklevel=2)
         size = {**size, "source": "default_estimate", "warning": warning}
-    else:
-        size = resolve_state_size(engine, worker, role)
     state = cache.state_cache.model_copy(
         update={
             "bytes_per_request": size["bytes_per_request"],

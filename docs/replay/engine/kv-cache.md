@@ -1129,9 +1129,12 @@ estimate, which also applies under `fallback_policy: deny`.
 
 The default applies to the vLLM backend with the default timing model. A role
 whose effective `estimator_config.state_snapshot` restores an FPM profile keeps
-that profile's cache geometry; other eligible roles use the estimate. These
-cases keep the native check and need explicit geometry: Kimi K3.1, another
-backend, a custom timing model, a
+that profile's cache geometry. In P/D, if only one role restores an FPM profile,
+adding the default estimate to its peer fails validation: `state_cache` must be
+set on both prefill and decode workers. Automatic estimation does not bridge
+this mixed case; configure a supported, compatible cache layout for both roles.
+Other eligible roles use the estimate. These cases keep the native check and
+need explicit geometry: Kimi K3.1, another backend, a custom timing model, a
 configuration with `engine.fpm_profile` (the profile's memory resources decide)
 and `aisim recommend`. A configuration that the estimate cannot size reports
 the rule it does not meet.
