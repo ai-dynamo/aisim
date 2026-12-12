@@ -98,11 +98,10 @@ class RuntimeProbePlan:
         from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
         from aisim_core.sdk.perf_database import load_system_spec
 
-        # Guided onboarding saves packaged hardware for formal collection.
-        # The launch-only probe must use that same physical node layout even
-        # when the process has an SDK/environment hardware override.
-        # Use the collection plan's JSON representation and return an owned
-        # mapping so callers cannot mutate the shared packaged-spec cache.
+        # Explicit campaign hardware is frozen in the launch identity. Guided
+        # campaigns without a binding retain the packaged, offline default.
+        if "system_spec" in self.launch:
+            return self.launch["system_spec"]
         return json.loads(json.dumps(load_system_spec(self.system, systems_paths=[str(PACKAGED_SYSTEMS_DIR)])))
 
     @property
@@ -147,6 +146,13 @@ def normalize_probe_launch(value: dict[str, Any], *, allow_pending_version: bool
             raise ValueError(f"runtime probe requires identity.{name}")
     if identity["framework"] != "vllm" or identity["model_kind"] not in {"dense", "moe"}:
         raise ValueError("runtime probe requires framework=vllm and explicit model_kind=dense|moe")
+    if "system_spec" in launch:
+        from aisim.generator.naive import _get_system_config
+
+        spec = _required_mapping(launch, "system_spec")
+        # Match collection's effective node size, including capacity-only YAML.
+        per_node = _get_system_config(identity["gpu"], system_spec=spec)["gpus_per_node"]
+        spec.setdefault("node", {})["num_gpus_per_node"] = per_node
     if identity["model_revision"].lower() in {"main", "master", "latest", "head"}:
         raise ValueError("runtime probe requires a pinned model revision")
     runtime_version = identity.get("runtime_framework_version")

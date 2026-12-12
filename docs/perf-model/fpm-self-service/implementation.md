@@ -1661,6 +1661,7 @@ changing that bundle's bytes or source identity.
 | Checkpoint input | Required meaning |
 | --- | --- |
 | Identity fields | `model`, `model_revision`, `model_kind`, `framework`, selected `framework_version` label, packaged `gpu`, and `interconnect`; optional `sm`. |
+| `draft_request.system_spec` | Optional hardware YAML string, as saved by `init --system-spec`. The probe freezes this hardware in its launch identity and renders its node layout. Without it, guided probes use packaged hardware. |
 | Search fields | Explicit `tensor_parallel`, `attention_data_parallel`, `moe_tensor_parallel`, `moe_expert_parallel`, and `context_length`. This route currently represents PP1/CP1. |
 | `model_config` | Local `config.json` path, or `{ "path": "...", "sha256": "..." }`. Relative paths are based on the checkpoint directory. The runtime must load matching config bytes from its actual checkpoint path or local HF cache. A discovered adjacent `hf_quant_config.json` is pinned separately in `model_config.source_files`; its contents are not merged into or written over `config.json`. |
 | `precision` | `gemm_quant_mode`, `moe_quant_mode`, `fmha_quant_mode`, `kv_cache_dtype`, and `comm_quant_mode`; optional selected backends and `enable_wideep`/`enable_eplb`. A complete existing profile can supply this exact precision identity. For an `fp8` KV cache, `fmha_quant_mode` is the checkpoint-native mode that the collector resolves, and the probe preview and the import refuse another label. For example, the packaged GLM-5.3-Flash FP8 and NVFP4 configurations resolve to `fp8`, and the NVFP4 configuration with `kv_cache_quant_algo: none` resolves to `bfloat16`. For a `bfloat16` KV cache, `fmha_quant_mode` is `bfloat16`, and the probe preview and the import refuse another label. The import also requires the label to equal the observed model dtype, so it accepts no label for a `bfloat16` KV cache of a float16 model. The probe preview refuses a `bfloat16` KV cache for an unquantized float16 checkpoint, whose `gemm_quant_mode` is `half`, under every `fmha_quant_mode`. Its text is `precision.kvcache_quant_mode='<label>' cannot be imported for an unquantized float16 checkpoint: the observation import accepts no FMHA label for it (a bfloat16 KV cache takes the label bfloat16, and the label must equal the compute dtype half)`. The preview makes this refusal for no other `gemm_quant_mode`. For a `half` KV cache, `fmha_quant_mode` is the compute dtype, `bfloat16` or `half`. The import checks it against the observed model dtype, and the probe preview does not check it. |
@@ -1670,6 +1671,14 @@ changing that bundle's bytes or source identity.
 | `resource_overrides` | Per-configuration metadata assumptions, if required for the model. Cache geometry can remain absent at probe entry. |
 
 Save source research and outstanding questions after each meaningful finding with `onboard checkpoint`, using its current revision. Register the local bundle files and source notes as input artifacts; do not put independent configurations' byte bounds into shared inputs. Probe and import also register their results, but they do not observe or save the agent's investigation automatically.
+
+For a custom collection node layout, bind the same hardware explicitly before probing.
+The low-level `probe_runtime` API accepts a `system_spec` mapping in each launch;
+copy the selected SDK hardware mapping there when using an SDK or environment
+override. `aisim_core.sdk.perf_database.load_hardware_spec(gpu)` reads that
+mapping without initializing operation data. Formal collection still verifies that its selected hardware matches
+the accepted probe's rendered node layout. Ambient overrides do not change an
+unbound guided probe's packaged default.
 
 For an audited runtime assembled from mounted dependencies, `collection_deployment.extra_env`
 accepts unique literal `{name, value}` entries through the existing Generator environment

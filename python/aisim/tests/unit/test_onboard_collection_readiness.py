@@ -440,8 +440,9 @@ def test_first_formal_collection_verifies_legacy_smoke_compatibility(quality_cas
 
 
 @pytest.mark.parametrize("change", [None, "revision", "placement"])
+@pytest.mark.parametrize("pruned_smoke_cell", [None, "superseded", "selected"])
 def test_public_readiness_checks_mixed_legacy_and_current_plans_without_resolution(
-    quality_case, monkeypatch, capsys, change
+    quality_case, monkeypatch, capsys, change, pruned_smoke_cell
 ):
     from collector.fpm_forward import repeatability
     from collector.fpm_forward.runtime_memory import saved_plan_sha256
@@ -477,6 +478,9 @@ def test_public_readiness_checks_mixed_legacy_and_current_plans_without_resoluti
     del checkpoint["cells"][current.cells[-1].cell_id]
     case["checkpoint"].write_text(json.dumps(checkpoint))
     shutil.rmtree(campaign / "cells" / current.cells[-1].cell_id)
+    if pruned_smoke_cell is not None:
+        cell = current.cells[0] if pruned_smoke_cell == "superseded" else current.cells[-1]
+        (smoke / "cells" / cell.cell_id / runner.FPM_MANIFEST_FILENAME).unlink()
     before = {path: path.read_bytes() for path in case["root"].rglob("*") if path.is_file()}
     monkeypatch.setattr(planner, "build_collection_plan", lambda **kwargs: pytest.fail("must not resolve models"))
     assert cli.main(
@@ -489,14 +493,16 @@ def test_public_readiness_checks_mixed_legacy_and_current_plans_without_resoluti
             str(case["root"]),
             "--check-readiness",
         ]
-    ) == (0 if change is None else 1)
+    ) == (0 if change is None and pruned_smoke_cell != "selected" else 1)
     report = json.loads(capsys.readouterr().out)
-    assert report["ready_for_full_collection"] == (change is None)
+    assert report["ready_for_full_collection"] == (change is None and pruned_smoke_cell != "selected")
     assert {item["plan_sha256"] for item in report["selected_cells"]} == {historical.sha256, current.sha256}
-    if change is not None:
+    if change is not None and pruned_smoke_cell != "selected":
         assert ("runtime/launch plan" if change == "revision" else "node layout differs") in " ".join(
             report["blockers"]
         )
+    if pruned_smoke_cell == "selected" and change != "revision":
+        assert "node layout cannot be verified" in " ".join(report["blockers"])
     assert {path: path.read_bytes() for path in case["root"].rglob("*") if path.is_file()} == before
 
 

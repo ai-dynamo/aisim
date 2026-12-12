@@ -246,9 +246,18 @@ def checkpoint_launch(
         raise ValueError("resolved collection max_num_tokens must be at least max_batch_size")
     if private_environment is not None:
         private_environment[name] = deepcopy(environment)
+    hardware = {}
+    if payload.get("system_spec") is not None:
+        if not isinstance(payload["system_spec"], str):
+            raise ValueError("draft_request.system_spec must be a hardware YAML string")
+        try:
+            hardware["system_spec"] = yaml.safe_load(payload["system_spec"])
+        except yaml.YAMLError as exc:
+            raise ValueError("draft_request.system_spec contains invalid hardware YAML") from exc
     launch = normalize_probe_launch(
         {
             **({"worker_type": payload["worker_type"]} if payload.get("worker_type") is not None else {}),
+            **hardware,
             "identity": identity.model_dump(mode="json", exclude_none=True),
             "topology": topology,
             "precision": precision,

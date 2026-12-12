@@ -774,8 +774,45 @@ def test_public_probe_partial_resume_recovers_saved_policy_before_validation(
     assert all(path.read_bytes() == contents for path, contents in before.items())
 
 
-def test_real_public_preview_parses_bundle_without_executing_python(tmp_path, capsys):
+@pytest.mark.parametrize(
+    "hardware,message",
+    [
+        ({}, "hardware YAML string"),
+        ("node: [", "invalid hardware YAML"),
+        ("null", "requires system_spec launch facts"),
+        ("gpu: {mem_capacity: 100}\nnode: {num_gpus_per_node: 0}\n", "invalid node.num_gpus_per_node"),
+    ],
+)
+def test_probe_rejects_invalid_explicit_hardware(tmp_path, hardware, message):
+    from aisim.support.runtime import checkpoint_launch
+
+    checkpoint, _, _ = _campaign(tmp_path)
+    state = _load(checkpoint)
+    state.configurations["tp2"].draft_request["system_spec"] = hardware
+    with pytest.raises(ValueError, match=message):
+        checkpoint_launch(state, "tp2", checkpoint)
+
+
+@pytest.mark.parametrize("custom_hardware", [False, True])
+def test_real_public_preview_parses_bundle_without_executing_python(tmp_path, capsys, custom_hardware):
     checkpoint, index, _ = _campaign(tmp_path)
+    if custom_hardware:
+        state = _load(checkpoint)
+        save_checkpoint(
+            checkpoint,
+            patch={
+                "configurations": {
+                    "tp2": {
+                        "draft_request": {
+                            "system_spec": "gpu: {mem_capacity: 200000000000, sm_version: 100}\n"
+                            "node: {num_gpus_per_node: 1}\n"
+                        }
+                    }
+                }
+            },
+            expected_revision=state.revision,
+            accept=[],
+        )
     assert (
         cli.main(
             [
@@ -796,6 +833,17 @@ def test_real_public_preview_parses_bundle_without_executing_python(tmp_path, ca
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "preview"
     assert set(result["configurations"]["tp2"]["phases"]) == {"prefill", "decode"}
+    preview = tmp_path / "preview"
+    launch = json.loads((preview / "probe-plan.json").read_text())["configurations"]["tp2"]
+    if custom_hardware:
+        assert launch["system_spec"]["node"]["num_gpus_per_node"] == 1
+        manifests = list((preview / "previews").glob("*/*/*/k8s_deploy.yaml"))
+        assert len(manifests) == 2
+        from collector.fpm_forward import runner
+
+        assert all(runner._expected_nodes(path) == 2 for path in manifests)
+    else:
+        assert "system_spec" not in launch
 
 
 @pytest.mark.parametrize("workload", [None, {"input_tokens": 1024, "output_tokens": 128}])

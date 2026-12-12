@@ -741,6 +741,57 @@ def _completed_cli_probe(tmp_path, launch, manifest):
     return output / phase["launch_manifest"]["path"]
 
 
+@pytest.mark.parametrize("override_source", ["env", "sdk"])
+def test_explicit_probe_hardware_qualifies_custom_collection_layout(tmp_path, monkeypatch, override_source):
+    from collector.fpm_forward import cli, entry, runner, runtime_probe
+    from collector.fpm_forward.runtime_instrumentation import load_instrumentation
+    from collector.model_cases import build_collection_case_plan
+
+    from aisim_core.sdk import perf_database
+
+    argv, extra, launch = _formal_cli_inputs(tmp_path)
+    hardware = tmp_path / "hardware"
+    hardware.mkdir()
+    (hardware / "gb200.yaml").write_text(f"gpu: {{mem_capacity: {200 * 1024**3}}}\nnode: {{num_gpus_per_node: 2}}\n")
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(hardware)] if override_source == "sdk" else None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    if override_source == "env":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(hardware))
+    launch["system_spec"] = perf_database.load_hardware_spec("gb200")
+    probe = runtime_probe.build_runtime_probe_plan("tp4", launch, load_instrumentation(extra[1]))
+    # The binding is owned and participates in the probe's frozen identity.
+    launch["system_spec"]["node"]["num_gpus_per_node"] = 4
+    assert probe.system_spec["node"]["num_gpus_per_node"] == 2
+    assert probe.sha256 != runtime_probe.build_runtime_probe_plan("tp4", launch, load_instrumentation(extra[1])).sha256
+    accepted = _completed_cli_probe(tmp_path, probe.launch, Path(extra[1]))
+    context = runtime_probe.load_collection_probe_context(accepted, "tp4")
+    assert context["node_layout"] == {"nodes": 2, "gpus_per_node": 2}
+    root = next(parent for parent in accepted.parents if (parent / "observations.json").is_file())
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "_cell_runner", lambda *_args: pytest.fail("completed probe must not relaunch"))
+        resumed = runtime_probe.probe_runtime(
+            {"tp4": probe.launch}, instrumentation=extra[1], output_dir=root, execute=True, resume=True
+        )
+    assert resumed["configurations"]["tp4"]["resumed"]
+    extra[extra.index("--fpm-runtime-launch") + 1] = str(accepted)
+    args = cli._parser().parse_args([*argv, *extra])
+    cases = build_collection_case_plan(backend="vllm", model_path=args.model_path, gpu_type=args.gpu)
+    collection, overrides = entry.resolve_inputs(args, cases)
+    directory = tmp_path / "formal"
+    directory.mkdir()
+    runner._render_cell(collection, collection.cells[0], directory, overrides)
+    assert runner._expected_nodes(directory / runner.FPM_MANIFEST_FILENAME) == 2
+    assert "export FPM_NODE_COUNT=2" in (directory / "fpm_env.sh").read_text()
+    # Formal admission still refuses a packaged one-node binding for this proof.
+    packaged = tmp_path / "packaged.yaml"
+    spec = collection.system_spec
+    spec["node"]["num_gpus_per_node"] = 4
+    packaged.write_text(yaml.safe_dump(spec))
+    args.fpm_system_spec = str(packaged)
+    with pytest.raises(ValueError, match="hardware node layout differs"):
+        entry.resolve_inputs(args, cases)
+
+
 def _formal_cli_inputs(tmp_path, *, version="0.28.0", pending=False):
     from .test_fpm_profile_collection import _profile
 

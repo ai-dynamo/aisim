@@ -256,7 +256,7 @@ def _matches_request(request: SupportRequest, plan) -> bool:
     )
 
 
-def _verify_plan_compatibility(expected_plan, plan, checkpoint_path, root, deployment, *, smoke):
+def _verify_plan_compatibility(expected_plan, plan, checkpoint_path, root, deployment, *, smoke, cell_ids):
     from collector.fpm_forward.runner import resume_legacy_profile_plan
 
     if plan.sha256 == expected_plan.sha256:
@@ -267,6 +267,7 @@ def _verify_plan_compatibility(expected_plan, plan, checkpoint_path, root, deplo
         root / "fpm-artifacts",
         smoke=smoke,
         generator_overrides=deployment,
+        placement_cell_ids=cell_ids,
     )
     if compatible.sha256 != plan.sha256:
         raise ValueError("saved collection differs from the current frozen runtime/launch plan; use a new campaign")
@@ -395,13 +396,19 @@ def assess_readiness(
         if expected_plan is None:
             blockers.append("selected phase evidence belongs to different frozen runtime/launch plans")
     if expected_plan is not None:
-        selected_sources = {(item["campaign"], item["plan_sha256"]) for item in selected.values()}
         for plan, checkpoint_path, deployment, smoke in sources:
             kind = "smoke" if smoke else "formal"
-            if (kind, plan.sha256) not in selected_sources:
+            cell_ids = {
+                cell_id
+                for cell_id, item in selected.items()
+                if (item["campaign"], item["plan_sha256"]) == (kind, plan.sha256)
+            }
+            if not cell_ids:
                 continue
             try:
-                _verify_plan_compatibility(expected_plan, plan, checkpoint_path, root, deployment, smoke=smoke)
+                _verify_plan_compatibility(
+                    expected_plan, plan, checkpoint_path, root, deployment, smoke=smoke, cell_ids=cell_ids
+                )
             except (OSError, TypeError, ValueError, KeyError) as error:
                 blockers.append(f"{kind}: {error}")
     # Validate placement only for archives contributing selected cells. Formal

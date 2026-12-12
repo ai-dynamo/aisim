@@ -2384,6 +2384,7 @@ def resume_legacy_profile_plan(
     smoke: bool,
     generator_overrides: dict[str, Any],
     publish_database: bool = False,
+    placement_cell_ids: set[str] | None = None,
 ) -> FPMCollectionPlan:
     """Keep historical identity while binding the newly verified hardware and probe evidence."""
     if checkpoint_path.is_file():
@@ -2437,6 +2438,8 @@ def resume_legacy_profile_plan(
                         # may have run with a different node count even when
                         # memory admission and every other plan input match.
                         for cell in historical.cells:
+                            if placement_cell_ids is not None and cell.cell_id not in placement_cell_ids:
+                                continue
                             if cell.cell_id not in previous.get("cells", {}):
                                 continue
                             manifest = archived / "cells" / cell.cell_id / FPM_MANIFEST_FILENAME
