@@ -1463,7 +1463,12 @@ impl SglangCore {
         {
             for _ in 0..self.waiting.len() {
                 let request = self.waiting.pop_front().expect("waiting request retained");
-                if request.prompt_len() < input_limit {
+                // Decode retractions restore an already admitted private row,
+                // without another prompt forward. Only fresh inputs (including
+                // aggregated re-prefills) must satisfy the input admission limit.
+                if (self.config.worker_type == WorkerType::Decode && request.retracted)
+                    || request.prompt_len() < input_limit
+                {
                     self.waiting.push_back(request);
                 } else {
                     rejected.push(request);

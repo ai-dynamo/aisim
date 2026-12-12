@@ -1069,7 +1069,10 @@ def test_native_afd_omitted_window_completes_full_outputs(mode, roles, input_tok
 @pytest.mark.parametrize("extra_bytes", [0, 1 << 20])
 @pytest.mark.parametrize("actual_output_tokens", [4, 128])
 @pytest.mark.parametrize("generated", [False, True])
-def test_native_afd_omitted_window_checks_physical_kv_headroom(tmp_path, extra_bytes, actual_output_tokens, generated):
+@pytest.mark.parametrize("replicas", [1, 2])
+def test_native_afd_omitted_window_checks_physical_kv_headroom(
+    tmp_path, extra_bytes, actual_output_tokens, generated, replicas
+):
     from aisim import _runtime
 
     system = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml").read_text())
@@ -1081,7 +1084,9 @@ def test_native_afd_omitted_window_checks_physical_kv_headroom(tmp_path, extra_b
     raw = prediction("aggregated", ("aggregated",))
     raw["engine"].pop("context_length")
     raw["engine"].update(database_mode="SOL", systems_paths=[str(tmp_path)])
-    raw["engine"]["workers"]["aggregated"]["afd"].update(a_system="kv_edge", tp_a=8, a_batch_size=1, num_microbatches=1)
+    raw["engine"]["workers"]["aggregated"]["afd"].update(
+        a_system="kv_edge", tp_a=8, n_a_nodes=replicas, a_batch_size=1, num_microbatches=1
+    )
     raw["traffic"]["source"].update(input_tokens=16, output_tokens=128)
     raw["traffic"]["load"]["concurrency"] = 1
     raw["traffic"]["stop"]["requests"] = 1
@@ -1112,6 +1117,27 @@ def test_native_afd_omitted_window_checks_physical_kv_headroom(tmp_path, extra_b
             native["afd_memory"]["aggregated"]["pools"][phase]["attention"]["components_gib_per_gpu"]["kvcache"]
             == expected_gib
         )
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("window", [None, 23])
+def test_native_afd_pd_retraction_restores_at_fresh_input_limit(window):
+    from aisim import _runtime
+
+    raw = prediction()
+    raw["engine"].pop("context_length")
+    raw["engine"].update(database_mode="SOL", systems_paths=[str(PACKAGED_SYSTEMS_DIR)])
+    raw["traffic"]["stop"]["requests"] = 2
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=1, record_per_request=True)
+    decode = wire["spec"]["engine"]["decode"]["rank"]
+    decode.update(max_model_len=window, block_size=1, num_gpu_blocks=37)
+    decode.setdefault("sglang", {})["num_reserved_decode_tokens"] = 0
+    report = json.loads(_runtime.run_replay_json(json.dumps(wire)))
+    assert report["completed_requests"] == 2
+    assert report["total_output_tokens"] == 8
+    assert len(report["per_request"]) == 2
+    assert all(row["terminal_status"] == "completed" and row["output_length"] == 4 for row in report["per_request"])
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")
