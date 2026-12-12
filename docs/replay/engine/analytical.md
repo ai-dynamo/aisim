@@ -145,6 +145,8 @@ For fixed synthetic prediction traffic without an explicit context window, prefl
 this omission across Python and JSON round trips. The model maximum still bounds
 the fixed workload, including SGLang's reserved positions, and supplies the
 default prefill token budget so multiple cold prompts can batch together.
+When resolving the model window, a non-null `max_position_embeddings` must be a
+positive integer; only an absent or null value permits a context-length alias.
 Explicit `afd.chunked_prefill_size` (or `max_num_batched_tokens` in a native
 spec) overrides that prefill budget. An explicit `context_length: max`
 reserves the model window, including after compact serialization with
@@ -163,6 +165,11 @@ request. An omitted-window deployment whose pool fits the reservation but lacks
 scheduler headroom rejects the request before submission rather than reporting
 completion with fewer output tokens. Native traffic may differ from the timing
 provider's reference lengths; those references alone do not require a larger pool.
+
+Native Rust callers must construct AFD ranks through `EngineFactory::build_rank`,
+which resolves the scheduler window and installs the per-request capacity policy.
+Direct `SchedulerRank::new` and `SchedulerRank::new_with_timing_model` construction
+is unsupported for AFD because it bypasses that factory policy.
 
 Aggregated replay fails the run with an error naming the available KV capacity
 and required scheduler positions. Disaggregated replay marks the affected request

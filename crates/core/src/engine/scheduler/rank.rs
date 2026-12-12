@@ -164,6 +164,11 @@ impl SchedulerRank {
         }
     }
 
+    /// Construct a low-level rank with an already resolved timing model.
+    ///
+    /// AFD is unsupported through this constructor or [`RankEngine::new`].
+    /// Use [`crate::engine::EngineFactory::build_rank`] for AFD so the factory
+    /// resolves the scheduler window and installs per-request KV capacity checks.
     pub fn new_with_timing_model(
         identity: RankIdentity,
         config: &EngineConfig,
@@ -275,6 +280,7 @@ impl RankEngine for SchedulerRank {
     type PassCompletionEffects = PassCompletionEffects;
     type InternalEffects = PassStartEffects;
 
+    /// Low-level construction; AFD requires [`crate::engine::EngineFactory`].
     fn new(identity: RankIdentity, config: &Self::Config) -> Result<Self> {
         let timing = config.built_in_timing_model()?;
         let seed_offset = engine_seed_offset(identity)?;
