@@ -1110,3 +1110,79 @@ def test_a_valid_policy_without_an_applicable_entry_keeps_the_latest_held_versio
         _slot_version("h200_sxm", "vllm", None, {("h200_sxm", "vllm", "1.0"), ("h200_sxm", "vllm", "2.0")}, document)
         == "2.0"
     )
+
+
+@pytest.mark.parametrize("command", ["recommend", "predict"])
+@pytest.mark.parametrize("current", ["1.0", "2.0"])
+def test_snapshot_companion_resolves_alias_using_the_pinned_dataset_policy(
+    native_dataset, tmp_path, monkeypatch, command, current
+):
+    from ..test_recommend_state_snapshot import _compile_alias_request, _planner, _policy_root, _request
+
+    _, systems, config = native_dataset
+    snapshot = tmp_path / "prefill-snapshot"
+    _planner(
+        "prefill",
+        kinds=("prefill",),
+        model=config.model,
+        system="h200_sxm",
+        backend_version="1.0",
+        tp=1,
+        pp=1,
+        attention_dp=1,
+    ).save_state_snapshot(snapshot)
+    # Extend the prefill fixture with one synthetic decode cell so Predict
+    # constructs the ordinary decode estimator through the real data loader.
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "batch_size": 1,
+                    "isl": 4,
+                    "step": 1,
+                    "num_heads": 2,
+                    "num_key_value_heads": 2,
+                    "head_dim": 4,
+                    "kv_cache_dtype": "bfloat16",
+                    "latency": 3.0,
+                }
+            ]
+        ),
+        systems / "data/h200_sxm/attention/vllm/1.0/generation_attention_perf.parquet",
+    )
+    # Both versions exist. Passing a prematurely pinned literal would succeed
+    # while silently replacing the ordinary decode role's requested current.
+    for family in ("gemm", "attention"):
+        shutil.copytree(systems / f"data/h200_sxm/{family}/vllm/1.0", systems / f"data/h200_sxm/{family}/vllm/2.0")
+    (systems / "query_versions.yaml").write_text(
+        f"schema_version: 1\ndefaults: {{vllm: {{current: '{current}', previous: '1.0'}}}}\noverrides: {{}}\n"
+    )
+    published = tmp_path / "two-versions"
+    _build(systems, published)
+    policy = _policy_root(tmp_path / "snapshot-policy", current="1.0")
+    (policy / "data").symlink_to(systems / "data", target_is_directory=True)
+    raw = _request(snapshot, mode="disaggregated", role="prefill")
+    raw["engine"].update(
+        model=config.model,
+        backend="vllm",
+        backend_version="current",
+        systems_paths=[str(policy)],
+    )
+    for worker in raw["engine"]["workers"].values():
+        worker["parallelism"] = {
+            "preset": False,
+            "replicas": 1,
+            "tensor": 1,
+            "pipeline": 1,
+            "attention_data": 1,
+            "moe_tensor": 1,
+            "moe_expert": 1,
+        }
+        worker["kv_cache"] = {"block_size": 16, "capacity": {"type": "fixed", "blocks": 1024}}
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "dataset-cache"))
+    if current == "2.0":
+        with pytest.raises(ValueError, match="(decode role.*snapshot records|different backend versions)"):
+            _compile_alias_request(raw, command)
+    else:
+        assert _compile_alias_request(raw, command).backend_version == "1.0"

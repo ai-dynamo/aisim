@@ -151,6 +151,30 @@ def prediction_to_replay_spec(
     )
 
 
+def _snapshot_backend_version(
+    engine: EnginePredictionConfig, worker: WorkerPredictionConfig, role: str, *, saved: dict | None = None
+) -> str | None:
+    """Resolve a snapshot's alias before preflight or memory sizing reads it."""
+    version = engine.backend_version
+    if worker.timing.type != "default" or version not in {"current", "previous", "next"}:
+        return version
+    from .sweeper.state_snapshot import resolve_snapshot_version, saved_snapshot_config
+
+    if saved is None:
+        controls = worker.timing.estimator_config
+        saved = saved_snapshot_config(controls if controls is not None else engine.estimator_config)
+    if not saved:
+        return version
+    return resolve_snapshot_version(
+        version,
+        saved.get("backend_version"),
+        system=worker.hardware or engine.hardware,
+        backend=engine.backend,
+        roots=worker.timing.systems_paths or engine.systems_paths,
+        role=role,
+    )
+
+
 def _pin_estimator_version_aliases(
     deployment: BackendDeploymentSpec, engine: EnginePredictionConfig
 ) -> BackendDeploymentSpec:
@@ -190,6 +214,22 @@ def _pin_estimator_version_aliases(
         if diagnostics["readiness"] != "ready":
             raise ValueError(unready_estimator_message(diagnostics))
         resolved = diagnostics["provenance"]["config"]
+        # Learned models can retain the requested alias in provenance. Their
+        # timings are self-contained, so an authored hardware policy suffices
+        # even when the role has no operation tables.
+        if resolved["backend_version"] in {"current", "previous", "next"}:
+            from aisim_core.sdk.perf_database import get_version_slots
+
+            from .sweeper.forward_pass_estimator import resolve_systems_paths
+
+            worker = getattr(engine.workers, role)
+            system = worker.hardware or engine.hardware
+            roots = list(resolve_systems_paths(resolved.get("systems_paths") or engine.systems_paths))
+            slots = get_version_slots(system, deployment.backend, roots, snapshot_backed=True) or {}
+            alias = resolved["backend_version"]
+            if alias not in slots:
+                raise ValueError(f"cannot resolve engine.backend_version={alias!r} for the {role} role on {system}")
+            resolved["backend_version"] = slots[alias]
         # A regression or learned identity may not know its version; it then
         # neither resolves the alias nor conflicts with a role that does.
         if resolved["backend_version"] != UNKNOWN_IDENTITY:
@@ -401,7 +441,7 @@ def _deployment(
                     "model": engine.model,
                     "system": worker.hardware or engine.hardware,
                     "backend": engine.backend,
-                    "backend_version": engine.backend_version,
+                    "backend_version": _snapshot_backend_version(engine, worker, role),
                     "estimation_mode": worker.timing.estimation_mode or engine.estimation_mode,
                     "estimator_config": worker.timing.estimator_config
                     if worker.timing.estimator_config is not None
@@ -663,6 +703,7 @@ def _roles_with_afd_deployment(engine, *, workload):
     from .sweeper.forward_pass_estimator import resolve_afd_backend_version, resolve_systems_paths
 
     systems = set()
+    snapshot_versions = set()
     for role in roles:
         worker = getattr(engine.workers, role)
         if is_afd_worker(worker):
@@ -678,9 +719,20 @@ def _roles_with_afd_deployment(engine, *, workload):
                 for system in (worker.afd.a_system or engine.hardware, worker.afd.f_system or engine.hardware)
             )
         else:
+            from .sweeper.state_snapshot import saved_snapshot_config
+
+            controls = worker.timing.estimator_config
+            saved = saved_snapshot_config(controls if controls is not None else engine.estimator_config)
+            if saved:
+                version = _snapshot_backend_version(engine, worker, role, saved=saved)
+                if version != engine.backend_version:
+                    snapshot_versions.add(version)
+                continue  # the snapshot supplies timing data; no ordinary data gate applies
             role_paths = list(resolve_systems_paths(worker.timing.systems_paths or engine.systems_paths))
             systems.add((worker.hardware or engine.hardware, tuple(role_paths)))
     version = resolve_afd_backend_version(engine.backend, engine.backend_version, tuple(sorted(systems)))
+    if snapshot_versions - {version}:
+        raise ValueError("estimator version alias resolves to different backend versions across AFD/snapshot roles")
     # Literal-version availability is validated by each pool's canonical Rust
     # model constructor. Rechecking it through the global Python catalog scans
     # unrelated platforms and duplicates the same validation at replay startup.
@@ -1447,7 +1499,7 @@ def _resolve_kv_bytes_per_token(
         moe_tp_size=parallel.moe_tensor if sharded_moe else None,
         moe_ep_size=parallel.moe_expert if sharded_moe else None,
         backend=engine.backend,
-        backend_version=engine.backend_version,
+        backend_version=_snapshot_backend_version(engine, worker, role),
         attention_dp_size=parallel.attention_data,
         cp_size=_prefill_cp(parallel),
         dcp_size=_decode_cp(parallel),

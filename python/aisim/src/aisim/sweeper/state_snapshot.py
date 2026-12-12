@@ -726,8 +726,8 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
                     roots=controls.get("systems_paths", value.get("systems_paths")),
                     role=snapshot.role,
                 )
-            # Pinning the shared version must not change what the original
-            # alias means to an ordinary role with its own hardware/policy.
+            # Validate the original alias before a shared literal reaches
+            # dataset selection or the AFD pool constructors.
             from aisim_core.sdk.perf_database import resolve_query_version
 
             from .forward_pass_estimator import resolve_systems_paths
@@ -736,20 +736,43 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
             for role in sorted(_active_roles(value) - snapshot_roles):
                 if value.get(f"{role}_timing_model") is not None:
                     continue
-                controls = value.get("role_estimator_controls", {}).get(role, {})
-                resolved = resolve_query_version(
-                    value.get(f"{role}_hardware_sku") or value["hardware_sku"],
-                    backend,
-                    current,
-                    systems_paths=list(
-                        resolve_systems_paths(controls.get("systems_paths", value.get("systems_paths")))
-                    ),
-                )
-                if resolved != version:
-                    raise ValueError(
-                        f"engine.backend_version={current!r} resolves to {resolved!r} for the {role} role, "
-                        f"but the {owner.role} snapshot records {version!r}"
+                public_role = _PUBLIC_ROLES[role]
+                afd = value.get("afd_roles", {}).get(public_role)
+                if afd is not None:
+                    controls = afd.get("timing") or {}
+                    topology = afd.get("afd") or {}
+                    systems = [topology.get(name) or value["hardware_sku"] for name in ("a_system", "f_system")]
+                else:
+                    controls = value.get("role_estimator_controls", {}).get(role, {})
+                    systems = [value.get(f"{role}_hardware_sku") or value["hardware_sku"]]
+                for system in dict.fromkeys(systems):
+                    dataset_config = None
+                    if afd is None:
+                        dataset_config = {
+                            "model": value["model_name"],
+                            "system": system,
+                            "backend": backend,
+                            "backend_version": current,
+                            "estimation_mode": controls.get("estimation_mode", value.get("estimation_mode", "auto")),
+                            "estimator_config": controls.get("estimator_config", value.get("estimator_config", {})),
+                            "enable_shared_layer": value.get("enable_shared_layer"),
+                        }
+                    resolved = resolve_query_version(
+                        system,
+                        backend,
+                        current,
+                        systems_paths=list(
+                            resolve_systems_paths(
+                                controls.get("systems_paths", value.get("systems_paths")),
+                                dataset_config=dataset_config,
+                            )
+                        ),
                     )
+                    if resolved != version:
+                        raise ValueError(
+                            f"engine.backend_version={current!r} resolves to {resolved!r} for the {role} role "
+                            f"on {system}, but the {owner.role} snapshot records {version!r}"
+                        )
             current = version
         if current is not None and str(current).strip() != version:
             raise _conflict(owner, "engine.backend_version", current, version)

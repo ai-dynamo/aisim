@@ -1309,3 +1309,171 @@ def test_exported_fitted_predictions_leave_unknown_facts_to_the_snapshot(planner
     assert spec.backend_deployment.backend_version == known != "unknown"
     assert spec.backend_deployment.performance_model_metadata["prefill"]["config"]["backend_version"] == "unknown"
     assert _replay(aliased).metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
+
+
+def test_predict_resolves_snapshot_alias_before_automatic_kv_transfer(tmp_path):
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+    # Serialized decoder wrappers use release-sensitive config-only sizing.
+    # This is a supported local checkpoint; no model metadata is downloaded.
+    checkpoint = tmp_path / "model"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(json.dumps({"text_config": _load_pre_downloaded_hf_config(_MODEL)}))
+    model = str(checkpoint)
+    policy = _policy_root(tmp_path / "hardware-only", current="0.32.0")
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend_version="current", kv_transfer={"bandwidth_gb_per_second": 50})
+    for role, worker in raw["engine"]["workers"].items():
+        snapshot = tmp_path / role
+        _planner(
+            role, kinds=(role,), model=model, system=_SYSTEM, backend_version="0.32.0", tp=1, pp=1, attention_dp=1
+        ).save_state_snapshot(snapshot)
+        worker["timing"] = {
+            "systems_paths": [str(policy)],
+            "estimator_config": {"state_snapshot": {"path": str(snapshot)}},
+        }
+        worker["parallelism"] = deepcopy(_DECODE_SHAPE)
+    aliased = _compile_alias_request(raw, "predict")
+    raw["engine"]["backend_version"] = "0.32.0"
+    literal = _compile_alias_request(raw, "predict")
+    # Qwen3-0.6B has 28 layers and 8 KV heads of width 128. K and V each
+    # use two bytes per element, independently giving 114,688 bytes/token.
+    expected = 28 * 8 * 128 * 2 * 2
+    assert aliased.prefill_engine_args["kv_transfer_bytes_per_token"] == expected
+    assert literal.prefill_engine_args["kv_transfer_bytes_per_token"] == expected
+    assert aliased.backend_version == literal.backend_version == "0.32.0"
+
+
+@pytest.mark.parametrize("current", ["0.30.0", "0.32.0"])
+def test_predict_compares_concrete_learned_companion_versions(tmp_path, current):
+    saved = "0.30.0"
+    snapshot = tmp_path / "prefill"
+    _calibrate(_native("prefill", backend_version=saved), "prefill").save_state_snapshot(snapshot, include_perf_db=True)
+    policy = _policy_root(tmp_path / "snapshot-policy", current=saved)
+    learned_policy = _policy_root(tmp_path / "learned-policy", current=current, previous=saved)
+    artifact = tmp_path / "forest.json"
+    artifact.write_text(
+        json.dumps(
+            {
+                "schema": "aic_fpm_learned_forward_perf",
+                "schema_version": 1,
+                "worker_type": "decode",
+                "target": "ms",
+                "features": ["num_decode_requests"],
+                "stores": {
+                    "pure_decode": {
+                        "baseline": 5.0,
+                        "trees": [{"left": [-1], "right": [-1], "feature": [-1], "threshold": [0.0], "value": [0.0]}],
+                    }
+                },
+            }
+        )
+    )
+    raw = _planner_request(None)
+    raw["engine"].update(backend_version="current")
+    raw["engine"]["workers"]["prefill"].update(
+        parallelism=deepcopy(_DECODE_SHAPE),
+        timing={"systems_paths": [str(policy)], "estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+    )
+    raw["engine"]["workers"]["decode"]["timing"] = {
+        "systems_paths": [str(learned_policy)],
+        "estimation_mode": "fpm_learned",
+        "estimator_config": {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}},
+    }
+    if current != saved:
+        with pytest.raises(ValueError, match="different backend versions"):
+            _compile_alias_request(raw, "predict")
+        return
+    deployment = _compile_alias_request(raw, "predict")
+    assert deployment.backend_version == saved
+    assert deployment.decode_engine_args["timing_model"]["config"]["backend_version"] == saved
+    assert deployment.performance_model_metadata["decode"]["config"]["backend_version"] == saved
+    raw["engine"]["backend_version"] = saved
+    literal = _compile_alias_request(raw, "predict")
+    # Construction fills defaults into alias provenance; compare the two
+    # canonical models and their actual queries, not the unexpanded input.
+    models = []
+    try:
+        for compiled in (deployment, literal):
+            config = dict(compiled.decode_engine_args["timing_model"]["config"])
+            for name in ("gpu_memory_utilization", "cuda_graph_reserved_bytes"):
+                config.pop(name, None)
+            models.append(RustForwardPassPerfModel.best_available(config))
+        assert models[0].diagnostics()["provenance"]["config"] == models[1].diagnostics()["provenance"]["config"]
+        # The synthetic frozen forest above is a constant 5 ms.
+        assert models[0].estimate_forward_pass_time_ms([_rank(0, 2, 256)]) == 5.0
+        assert models[1].estimate_forward_pass_time_ms([_rank(0, 2, 256)]) == 5.0
+    finally:
+        for model in models:
+            model.close()
+
+
+def _snapshot_with_afd_companion(tmp_path, *, known_version=True):
+    version = resolve_query_version(_SYSTEM, "sglang", "current")
+    snapshot = tmp_path / "prefill"
+    model = "Qwen/Qwen3-30B-A3B"
+    _planner(
+        "prefill",
+        kinds=("prefill",),
+        model=model,
+        backend="sglang",
+        system=_SYSTEM,
+        backend_version=version if known_version else "unknown",
+        tp=1,
+        pp=1,
+        attention_dp=1,
+    ).save_state_snapshot(snapshot)
+    policy = _policy_root(tmp_path / "hardware-only", current=version)
+    (policy / "query_versions.yaml").write_text(f"defaults: {{sglang: {{current: '{version}'}}}}\n")
+    raw = _planner_request(snapshot)
+    raw["engine"].update(model=model, backend="sglang", backend_version="current")
+    pool_policy = _policy_root(tmp_path / "pool-policy", current=version)
+    (pool_policy / "query_versions.yaml").write_text(f"defaults: {{sglang: {{current: '{version}'}}}}\n")
+    (pool_policy / "data").symlink_to(Path(default_systems_path()) / "data", target_is_directory=True)
+    raw["engine"]["systems_paths"] = [str(pool_policy)]
+    raw["engine"]["workers"]["prefill"] = {
+        "parallelism": deepcopy(_DECODE_SHAPE),
+        "kv_cache": {"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+        "timing": {"systems_paths": [str(policy)], "estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+    }
+    raw["engine"]["workers"]["decode"] = {
+        "type": "afd",
+        "afd": {"n_a_nodes": 1, "n_f_nodes": 1, "tp_a": 1, "a_batch_size": 12, "num_microbatches": 3},
+    }
+    return raw, version
+
+
+@pytest.mark.parametrize("known_version", [True, False])
+def test_predict_snapshot_companion_does_not_require_operation_data_for_afd_preflight(tmp_path, known_version):
+    raw, version = _snapshot_with_afd_companion(tmp_path, known_version=known_version)
+    deployment = _compile_alias_request(raw, "predict")
+    raw["engine"]["backend_version"] = version
+    literal = _compile_alias_request(raw, "predict")
+    assert deployment.backend_version == literal.backend_version == version
+    assert deployment.prefill_engine_args == literal.prefill_engine_args
+    assert deployment.decode_engine_args == literal.decode_engine_args
+
+
+@pytest.mark.parametrize("command", ["recommend", "predict"])
+@pytest.mark.parametrize("pool", ["a_system", "f_system"])
+def test_snapshot_alias_checks_afd_worker_roots_and_pool_hardware(tmp_path, command, pool):
+    raw, version = _snapshot_with_afd_companion(tmp_path)
+    policy = _policy_root(tmp_path / "afd-policy", current=version)
+    shutil.copy(Path(default_systems_path()) / "b200_sxm.yaml", policy)
+    (policy / "data").symlink_to(Path(default_systems_path()) / "data", target_is_directory=True)
+    (policy / "query_versions.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "defaults": {"sglang": {"current": version}},
+                "overrides": {"b200_sxm": {"sglang": {"current": "0.5.13", "previous": version}}},
+            }
+        )
+    )
+    worker = raw["engine"]["workers"]["decode"]
+    worker["timing"] = {"systems_paths": [str(policy)]}
+    worker["afd"][pool] = "b200_sxm"
+    if command == "recommend":
+        worker["afd"].pop("n_a_nodes")
+        worker["afd"].pop("n_f_nodes")
+    with pytest.raises(ValueError, match="(decode role.*snapshot records|resolve differently across AFD)"):
+        _compile_alias_request(raw, command)
