@@ -236,15 +236,9 @@ def packed_systems_root(estimator_config: Any) -> str | None:
     saved configuration names the snapshot instead of this root.
     """
 
-    from aisim_core.sdk import RustForwardPassPerfModel
+    from aisim_core.sdk.rust_engine_step import _packed_snapshot_systems_root
 
-    reference = state_snapshot_reference({"estimator_config": estimator_config})
-    if not isinstance(reference, dict) or not isinstance(reference.get("path"), str):
-        return None
-    path = os.path.abspath(os.path.expanduser(reference["path"]))
-    root = os.path.join(path, "perf_db", "systems")
-    identity = RustForwardPassPerfModel.inspect_state_snapshot(path)["identity"]
-    return root if identity.get("systems_paths") == [root] else None
+    return _packed_snapshot_systems_root(estimator_config)
 
 
 def load_snapshot_role(role: str, reference: Any) -> SnapshotRole:

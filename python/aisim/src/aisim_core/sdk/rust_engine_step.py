@@ -280,7 +280,9 @@ class ForwardPassPerfModelConfig:
             self.estimation_mode not in {"fpm_regression", "fpm_learned"} or self.systems_paths
         ):
             payload["systems_paths"] = _resolve_forward_pass_systems_paths(
-                self.systems_paths, require_directories=not _carries_state_snapshot(self.estimator_config)
+                self.systems_paths,
+                require_directories=not _carries_state_snapshot(self.estimator_config),
+                estimator_config=self.estimator_config,
             )
         else:
             payload["systems_paths"] = list(self.systems_paths)  # the wire form is a list either way
@@ -1058,6 +1060,17 @@ def _carries_state_snapshot(estimator_config: Any) -> bool:
     return isinstance(estimator_config, Mapping) and estimator_config.get("state_snapshot") is not None
 
 
+def _packed_snapshot_systems_root(estimator_config: Any) -> str | None:
+    """The packed root in Core's inspected snapshot identity, if any."""
+    reference = estimator_config.get("state_snapshot") if isinstance(estimator_config, Mapping) else None
+    if not isinstance(reference, Mapping) or not isinstance(reference.get("path"), str):
+        return None
+    path = os.path.abspath(os.path.expanduser(reference["path"]))
+    root = os.path.join(path, "perf_db", "systems")
+    identity = RustForwardPassPerfModel.inspect_state_snapshot(path)["identity"]
+    return root if isinstance(identity, Mapping) and identity.get("systems_paths") == [root] else None
+
+
 _FPM_ESTIMATION_MODES = frozenset({"fpm_interpolation", "fpm_regression", "fpm_learned"})
 
 
@@ -1164,6 +1177,7 @@ def _forward_pass_config_json(
             tuple(payload.get("systems_paths") or ()),
             require_directories=not _carries_state_snapshot(payload.get("estimator_config")),
             resolve_default=resolve_default_systems_paths,
+            estimator_config=payload.get("estimator_config"),
         )
     if "transfer_policy" in payload:
         payload["transfer_policy"] = _resolve_forward_pass_transfer_policy(payload["transfer_policy"])
@@ -1222,8 +1236,16 @@ def _is_default_systems_roots(roots: Iterable[str]) -> bool:
 
 
 def _resolve_forward_pass_systems_paths(
-    entries: tuple[str, ...], *, require_directories: bool = True, resolve_default: bool = True
+    entries: tuple[str, ...],
+    *,
+    require_directories: bool = True,
+    resolve_default: bool = True,
+    estimator_config: Mapping[str, Any] | None = None,
 ) -> list[str]:
+    if not entries and (packed := _packed_snapshot_systems_root(estimator_config)) is not None:
+        # Core restores this root before reading data. Unpacked snapshots still
+        # need the ordinary external-root resolution below.
+        return [packed]
     env_root = os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
     if not entries:
         from aisim_core.sdk import perf_database

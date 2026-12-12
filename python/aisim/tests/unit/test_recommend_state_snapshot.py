@@ -28,6 +28,7 @@ from aisim.sweeper.config import SearchSpace
 from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolutionError, ForwardPassEstimatorResolver
 from aisim.sweeper.state_snapshot import SnapshotRole, _validate_fitted, saved_snapshot_config
 from aisim_core.data.default_systems import default_systems_path
+from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
 from aisim_core.sdk.perf_database import resolve_query_version
 from tests.private_configs import require_model_config
@@ -896,7 +897,7 @@ def test_known_snapshot_resolves_version_alias_in_role_hardware_policy(tmp_path,
 
 def _policy_root(path: Path, *, current: str, previous: str | None = None) -> Path:
     path.mkdir()
-    shutil.copy(Path(default_systems_path()) / f"{_SYSTEM}.yaml", path)
+    shutil.copy(PACKAGED_SYSTEMS_DIR / f"{_SYSTEM}.yaml", path)
     slots = {"current": current, **({"previous": previous} if previous else {})}
     (path / "query_versions.yaml").write_text(yaml.safe_dump({"defaults": {"vllm": slots}}))
     return path

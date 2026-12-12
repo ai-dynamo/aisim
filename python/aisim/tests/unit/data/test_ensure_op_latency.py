@@ -153,6 +153,44 @@ def test_the_best_available_consumer_receives_the_complete_root(native_dataset, 
     assert model.predict_prefill_latency(1, 4) >= 7.0
 
 
+@pytest.mark.parametrize("packed", [False, True])
+def test_snapshot_without_roots_uses_packed_data_or_the_external_default(native_dataset, tmp_path, monkeypatch, packed):
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    _, systems, config = native_dataset
+    model = RustForwardPassPerfModel.best_available(config)
+    try:
+        expected = model.predict_prefill_latency(1, 4)
+        pinned = model.save_state_snapshot(tmp_path / "snapshot", include_perf_db=packed)
+    finally:
+        model.close()
+    pinned["systems_paths"] = []
+    if packed:
+        shutil.rmtree(systems)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr("aisim_core.sdk.perf_database._SYSTEMS_PATHS", None)
+
+    default_lookups = []
+
+    def default_root():
+        if packed:
+            pytest.fail("a packed snapshot must restore its own data without composing the default dataset")
+        default_lookups.append(True)
+        return str(systems)
+
+    monkeypatch.setattr("aisim_core.data.default_systems.default_systems_path", default_root)
+    typed = ForwardPassPerfModelConfig(**pinned)
+    for request in (pinned, typed, typed.to_dict()):
+        restored = RustForwardPassPerfModel.best_available(request)
+        try:
+            assert restored.predict_prefill_latency(1, 4) == expected
+            expected_root = tmp_path / "snapshot" / "perf_db" / "systems" if packed else systems
+            assert restored.diagnostics()["provenance"]["config"]["systems_paths"] == [str(expected_root)]
+        finally:
+            restored.close()
+    assert bool(default_lookups) is not packed
+
+
 def test_auto_selected_op_level_model_with_a_library_path_saves_and_restores(native_dataset, tmp_path):
     _, systems, config = native_dataset
     library = tmp_path / "library.parquet"
@@ -1766,6 +1804,11 @@ def test_packed_snapshot_records_concrete_release_and_checks_request_policy(
         _build(fleet, published)
         monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
         monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cache"))
+
+        def no_default():
+            pytest.fail("a local pin and packed snapshot must not compose the default dataset")
+
+        monkeypatch.setattr("aisim_core.data.default_systems.default_systems_path", no_default)
     if not matching:
         with pytest.raises(ValueError, match="next.*2.0.*prefill snapshot records '1.0'"):
             prediction_to_replay_spec(_alias_prediction(raw))
