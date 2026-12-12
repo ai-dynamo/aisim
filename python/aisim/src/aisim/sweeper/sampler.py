@@ -457,10 +457,13 @@ class RandomBranchSampler:
             # JSON identity preserves distinct bool/int/float and structured choices.
             values = list({canonical_json(value): value for value in choices}.values())
             # Adapters can retain a log flag on pinned or categorical choices.
+            # Numeric aliases such as 0 and 0.0 remain distinct JSON choices.
             logarithmic = (
                 name in branch.log_discrete_choices
                 and len(values) > 1
-                and all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in values)
+                and all(
+                    isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 for value in values
+                )
             )
             if logarithmic:
                 values.sort(key=float)
@@ -937,8 +940,12 @@ def _expand_conditional_arms(branch: BranchSpace) -> list[tuple[str, BranchSpace
             for arm_id, arm in _expand_conditional_arms(subspace)
         ]
     selectors = tuple(dict.fromkeys(condition.selector for condition in branch.conditional_dimensions))
+    selector_choices = (
+        list({canonical_json(value): value for value in branch.knob_choices[selector]}.values())
+        for selector in selectors
+    )
     arms: list[tuple[str, BranchSpace]] = []
-    for raw_values in product(*(branch.knob_choices[selector] for selector in selectors)):
+    for raw_values in product(*selector_choices):
         assignments = dict(zip(selectors, raw_values, strict=True))
         choices = {name: list(values) for name, values in branch.knob_choices.items()}
         for selector, value in assignments.items():
