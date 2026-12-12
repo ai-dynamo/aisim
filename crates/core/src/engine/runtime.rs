@@ -310,7 +310,11 @@ mod tests {
                 };
                 let result = engine
                     .apply_command_effects(SchedulerCommand::new(0, Command::Submit(request)), 0.0);
-                assert_eq!(result.is_ok(), capacity >= minimum);
+                // A plain submission to a decode rank is a fresh prompt. The
+                // 22-position decode window of osl=4 admits fresh prompts
+                // below 16 tokens, so SGLang rejects this one by itself.
+                let over_context = worker_type == WorkerType::Decode && osl == 4;
+                assert_eq!(result.is_ok(), over_context || capacity >= minimum);
                 if let Err(error) = result {
                     assert!(
                         format!("{error:#}").contains("AFD KV capacity"),
@@ -329,9 +333,14 @@ mod tests {
         use crate::engine::{Command, HandoffId, Request, WorkerType};
 
         let timing = EngineConfig::default().built_in_timing_model().unwrap();
-        // Reference lengths 16 and 128: the aggregated window is 146 and the
-        // prefill window 144, so fresh prompts are limited to 139 and 137.
-        for (role, limit) in [(WorkerType::Aggregated, 140), (WorkerType::Prefill, 138)] {
+        // Reference lengths 16 and 128: the aggregated and decode windows are
+        // 146 and the prefill window 144, so fresh prompts are limited to 139
+        // and 137. A plain submission to a decode rank is a fresh prompt too.
+        for (role, limit) in [
+            (WorkerType::Aggregated, 140),
+            (WorkerType::Prefill, 138),
+            (WorkerType::Decode, 140),
+        ] {
             let mut declaration = afd_declaration(None);
             declaration.worker_type = role;
             declaration.block_size = 1;

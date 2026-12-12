@@ -180,8 +180,9 @@ as `terminal_status: failed` in the per-request report (when per-request capture
 enabled); that report does not retain the capacity details. Other requests can
 still complete.
 A fresh prompt at or above the scheduler's context limit is not subject to this
-check on an aggregated or prefill rank: SGLang rejects that request alone, with
-`terminal_status: rejected`, as it does with an explicit window.
+check: SGLang rejects that request alone, with `terminal_status: rejected`, as
+it does with an explicit window. Only a destination reservation, which holds
+transferred KV, is always checked.
 
 `ReserveDestination` starts from transferred KV and uses the decode capacity rule,
 including on an aggregated rank, because it skips prefill.

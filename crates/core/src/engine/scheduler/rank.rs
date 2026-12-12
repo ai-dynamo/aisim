@@ -331,8 +331,9 @@ impl RankEngine for SchedulerRank {
                 .context("AFD request scheduler positions exceed usize range")?;
                 // A fresh prompt at or over the context limit is not charged:
                 // SGLang rejects that request alone and the replay goes on.
-                // Decode rows hold transferred KV and never take that path.
-                let over_context = role != WorkerType::Decode
+                // Only a destination reservation holds transferred KV; a plain
+                // submission to a decode rank is a fresh prompt as well.
+                let over_context = !matches!(command, Command::ReserveDestination { .. })
                     && match &self.core {
                         EngineCore::Sglang(core) => input >= core.context_input_limit(),
                         EngineCore::Vllm(_) => false,
