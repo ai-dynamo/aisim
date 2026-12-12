@@ -12,6 +12,8 @@ mod cache;
 mod common;
 mod config;
 mod external_kv_connector;
+#[cfg(test)]
+pub(crate) use external_kv_connector::tests as kv_connector_tests;
 pub(crate) mod fitted_timing;
 pub(crate) mod g3_offload;
 pub mod generalized;

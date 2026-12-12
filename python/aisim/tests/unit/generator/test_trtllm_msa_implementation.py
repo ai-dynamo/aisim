@@ -14,6 +14,7 @@ import pytest
 import yaml
 
 from aisim.generator.api import generate_backend_artifacts
+from aisim.generator.utils import msa_sparse_algorithm, msa_sparse_implementation
 
 pytestmark = pytest.mark.unit
 
@@ -57,7 +58,7 @@ def _engine_yaml(artifacts) -> dict:
     raise AssertionError(f"no agg engine args artifact in {sorted(artifacts)}")
 
 
-def test_msa_implementation_rendered_when_bridge_sets_it():
+def test_msa_implementation_rendered_when_the_model_config_sets_it():
     artifacts = generate_backend_artifacts(
         backend="trtllm",
         backend_version=_BACKEND_VERSION,
@@ -67,7 +68,7 @@ def test_msa_implementation_rendered_when_bridge_sets_it():
     assert engine.get("sparse_attention_config") == {"implementation": "msa"}
 
 
-def test_no_sparse_block_without_the_bridge_field():
+def test_no_sparse_block_without_the_model_config_field():
     artifacts = generate_backend_artifacts(
         backend="trtllm",
         backend_version=_BACKEND_VERSION,
@@ -75,13 +76,6 @@ def test_no_sparse_block_without_the_bridge_field():
     )
     engine = _engine_yaml(artifacts)
     assert "sparse_attention_config" not in engine
-
-
-class _FakeTask:
-    def __init__(self, backend="trtllm", model="MiniMaxAI/MiniMax-M3", system="b200_sxm"):
-        self.primary_backend_name = backend
-        self.primary_model_path = model
-        self.primary_system_name = system
 
 
 @pytest.mark.parametrize(
@@ -98,17 +92,15 @@ class _FakeTask:
         ("vllm", "MiniMaxAI/MiniMax-M3", "b200_sxm", None),  # trtllm-only knob
     ],
 )
-def test_bridge_prescribes_msa_only_for_m3_on_the_sm100_family(backend, model, system, expected):
-    from aisim.generator.module_bridge import _msa_sparse_implementation
-
-    assert _msa_sparse_implementation(_FakeTask(backend, model, system)) == expected
+def test_msa_is_prescribed_only_for_m3_on_the_sm100_family(backend, model, system, expected):
+    assert msa_sparse_implementation(backend, model, system) == expected
 
 
 def test_naive_generator_carries_the_msa_prescription():
-    """The naive entry point (`cli generate` path) must emit the same
-    MiniMax-M3/SM100-family prescription as the optimized path — otherwise a
-    naive deployment runs the TRT-LLM default the perf rows do not represent
-    (review 4972622548 item 1)."""
+    """The naive entry point (`cli generate` path) must emit the
+    MiniMax-M3/SM100-family prescription — otherwise a naive deployment runs
+    the TRT-LLM default the perf rows do not represent (review 4972622548
+    item 1)."""
     from aisim.generator.naive import build_naive_generator_params
 
     params = build_naive_generator_params(
@@ -238,9 +230,7 @@ def test_rc23_template_ignores_the_algorithm_key():
     ],
 )
 def test_algorithm_prescription_is_architecture_keyed_and_trtllm_only(backend, model, expected):
-    from aisim.generator.module_bridge import _msa_sparse_algorithm
-
-    assert _msa_sparse_algorithm(_FakeTask(backend, model, "h200_sxm")) == expected
+    assert msa_sparse_algorithm(backend, model) == expected
 
 
 def test_naive_generator_carries_the_algorithm_on_every_system():
@@ -257,7 +247,6 @@ def test_naive_generator_carries_the_algorithm_on_every_system():
 @pytest.mark.parametrize("sm_version", [90, 100])
 def test_optimized_m3_uses_the_same_selected_hardware_as_naive(tmp_path, monkeypatch, source, sm_version):
     from aisim.generator.api import generate_from_request
-    from aisim.generator.module_bridge import _msa_sparse_implementation
     from aisim.generator.naive import build_naive_generator_params
     from aisim.generator.request import ModelFacts, from_sweeper_candidate
     from aisim_core.sdk import perf_database
@@ -272,7 +261,6 @@ def test_optimized_m3_uses_the_same_selected_hardware_as_naive(tmp_path, monkeyp
         monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
     monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation data"))
     expected = "msa" if sm_version == 100 else None
-    assert _msa_sparse_implementation(_FakeTask()) == expected
     naive = build_naive_generator_params("MiniMaxAI/MiniMax-M3", 8, "b200_sxm", "trtllm", backend_version=_RC29)
     assert naive["ModelConfig"].get("msa_sparse_implementation") == expected
     request = from_sweeper_candidate(
@@ -370,44 +358,3 @@ def test_m3_candidate_refuses_conflicting_role_implementations(tmp_path):
             workload={"isl": 4000, "osl": 1000},
             model_facts=ModelFacts(is_moe=True, architecture="MiniMaxM3ForCausalLM"),
         )
-
-
-@pytest.mark.parametrize("source", ["env", "sdk"])
-@pytest.mark.parametrize("sm_version", [90, None])
-@pytest.mark.parametrize("node_override", [None, 4])
-def test_task_bridge_renders_msa_from_scoring_database(tmp_path, monkeypatch, source, sm_version, node_override):
-    from aisim.generator.module_bridge import task_config_to_generator_config
-    from aisim_core.sdk import perf_database
-
-    from .test_module_bridge_recommend_gpus import _result_row, _task
-
-    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
-    scoring_root = perf_database.get_systems_paths()[0]
-    database = perf_database.get_database("b200_sxm", "trtllm", _RC29)
-    assert database.system_spec["gpu"]["sm_version"] == 100
-    assert database.system_spec["node"]["num_gpus_per_node"] == 8
-
-    # Synthetic hardware-only overlay: deliberately conflicts with the pinned
-    # B200 scoring database, or omits the fact needed for kernel selection.
-    spec = {"gpu": {"mem_capacity": 192 << 30}, "node": {"num_gpus_per_node": 2}}
-    if sm_version is not None:
-        spec["gpu"]["sm_version"] = sm_version
-    (tmp_path / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
-    if source == "env":
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
-    else:
-        monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path), scoring_root])
-
-    task = _task(total_gpus=8)
-    task.primary_backend_name = "trtllm"
-    task.primary_backend_version = _RC29
-    task.primary_model_path = "MiniMaxAI/MiniMax-M3"
-    task.primary_system_name = task.system_name = "b200_sxm"
-    task.is_moe = True
-    params = task_config_to_generator_config(
-        task, _result_row(tp=8, moe_tp=1, moe_ep=8), num_gpus_per_node=node_override
-    )
-    assert params["NodeConfig"]["num_gpus_per_node"] == (node_override or 8)
-    engine = _engine_yaml(generate_backend_artifacts(backend="trtllm", backend_version=_RC29, params=params))
-    assert engine["sparse_attention_config"] == {"algorithm": "minimax_m3", "implementation": "msa"}
