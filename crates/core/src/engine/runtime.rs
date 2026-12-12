@@ -253,6 +253,45 @@ mod tests {
     }
 
     #[test]
+    fn afd_omitted_window_requires_physical_kv_headroom() {
+        use crate::engine::WorkerType;
+
+        let timing = EngineConfig::default().built_in_timing_model().unwrap();
+        for (osl, worker_type, minimum) in [
+            (4, WorkerType::Aggregated, 23),
+            (4, WorkerType::Prefill, 23),
+            (4, WorkerType::Decode, 22),
+            (128, WorkerType::Aggregated, 146),
+            // Prefill hands off after one output token; its admission floor
+            // of isl+osl must not become a physical KV requirement.
+            (128, WorkerType::Prefill, 23),
+            (128, WorkerType::Decode, 146),
+        ] {
+            for capacity in [minimum - 1, minimum, minimum + 1] {
+                let mut declaration = afd_declaration(None);
+                declaration.worker_type = worker_type;
+                declaration.block_size = 1;
+                declaration.num_gpu_blocks = capacity;
+                if let TimingModelConfig::External { config, .. } = &mut declaration.timing_model {
+                    config["osl"] = serde_json::json!(osl);
+                }
+                let saved = serde_json::to_value(&declaration).unwrap();
+                let result =
+                    EngineFactory::with_timing_model(declaration.clone(), Arc::clone(&timing));
+                if capacity < minimum {
+                    let error = result
+                        .err()
+                        .expect("undersized KV pool must fail preflight");
+                    assert!(error.to_string().contains("AFD KV capacity"), "{error}");
+                } else {
+                    assert!(result.is_ok());
+                }
+                assert_eq!(serde_json::to_value(&declaration).unwrap(), saved);
+            }
+        }
+    }
+
+    #[test]
     fn legacy_afd_provider_preserves_the_runtime_window_and_explicit_limits() {
         let timing = EngineConfig::default().built_in_timing_model().unwrap();
         for window in [None, Some(144), Some(2048)] {

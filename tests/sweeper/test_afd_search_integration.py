@@ -709,7 +709,7 @@ def test_native_afd_topology_drives_both_timing_and_gpu_accounting():
 
 @pytest.mark.parametrize("window,expected", [(None, None), ("max", 40960), (1154, 1154)])
 @pytest.mark.parametrize("mode,roles", COMBINATIONS)
-@pytest.mark.parametrize("serialization", [None, "python", "json"])
+@pytest.mark.parametrize("serialization", [None, "python", "json", "python_compact", "json_compact"])
 def test_predict_afd_distinguishes_omitted_and_explicit_windows(window, expected, mode, roles, serialization):
     raw = prediction(mode, roles)
     raw["engine"]["systems_paths"] = [str(PACKAGED_SYSTEMS_DIR)]
@@ -721,25 +721,65 @@ def test_predict_afd_distinguishes_omitted_and_explicit_windows(window, expected
         config = CorePredictionConfig.model_validate(config.model_dump())
     elif serialization == "json":
         config = CorePredictionConfig.model_validate_json(config.model_dump_json())
+    elif serialization == "python_compact":
+        saved = config.model_dump()
+        saved["engine"] = config.engine.model_dump(exclude_defaults=True)
+        config = CorePredictionConfig.model_validate(saved)
+    elif serialization == "json_compact":
+        saved = json.loads(config.model_dump_json())
+        saved["engine"] = json.loads(config.engine.model_dump_json(exclude_defaults=True))
+        config = CorePredictionConfig.model_validate_json(json.dumps(saved))
     assert ("context_length" in config.engine.model_fields_set) == (window is not None)
     spec = prediction_to_replay_spec(config)
     for role in roles:
         assert spec.backend_deployment.performance_model_metadata[role]["context_length"] == expected
 
 
+@pytest.mark.parametrize("mode,roles", COMBINATIONS)
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize(
+    "selection,expected",
+    [
+        ({"exclude": {"context_length"}}, False),
+        ({"exclude": {"context_length": True}}, False),
+        ({"exclude": {"context_length": ...}}, False),
+        ({"include": {"model", "workers"}}, False),
+        ({"exclude": {"context_length": False}}, True),
+        ({"exclude": {"context_length": {}}}, True),
+        ({"include": {"context_length": False}}, True),
+    ],
+)
+def test_afd_compact_dump_respects_context_field_selection(mode, roles, json_mode, selection, expected):
+    raw = prediction(mode, roles)
+    raw["engine"]["context_length"] = "max"
+    engine = CorePredictionConfig.model_validate(raw).engine
+    dump = (
+        json.loads(engine.model_dump_json(exclude_defaults=True, **selection))
+        if json_mode
+        else engine.model_dump(exclude_defaults=True, **selection)
+    )
+    assert ("context_length" in dump) == expected
+    if expected:
+        assert dump["context_length"] == "max"
+
+
 @pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.parametrize("mode,roles", [COMBINATIONS[0], COMBINATIONS[-1]])
 @pytest.mark.parametrize("window", [None, "max"])
 @pytest.mark.parametrize("home_relative", [False, True])
+@pytest.mark.parametrize(
+    "context_field", ["max_position_embeddings", "model_max_length", "max_sequence_length", "seq_length", "n_positions"]
+)
 def test_predict_afd_reuses_resolved_local_checkpoint_context(
-    mode, roles, window, home_relative, tmp_path, monkeypatch
+    mode, roles, window, home_relative, context_field, tmp_path, monkeypatch
 ):
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
     bundled = Path(__file__).parents[2] / "python/aisim/src/aisim_core/model_configs/Qwen--Qwen3-30B-A3B_config.json"
     model_config = json.loads(bundled.read_text())
     # Distinguish this checkpoint from the bundled model's 40960-token ceiling.
-    model_config["max_position_embeddings"] = 64
+    model_config["max_position_embeddings"] = None
+    model_config[context_field] = 64
     (checkpoint / "config.json").write_text(json.dumps(model_config))
 
     def unexpected_lookup(model):
@@ -919,6 +959,48 @@ def test_native_afd_omitted_window_completes_full_outputs(mode, roles, input_tok
         pools = native["afd_memory"][role]["pools"]
         for phase in ("prefill", "decode") if role == "aggregated" else (role,):
             assert pools[phase]["attention"]["components_gib_per_gpu"]["kvcache"] == expected_gib
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("extra_bytes", [0, 1 << 20])
+def test_native_afd_omitted_window_checks_physical_kv_headroom(tmp_path, extra_bytes):
+    system = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml").read_text())
+    (tmp_path / "h200_sxm.yaml").write_text(yaml.safe_dump(system))
+    # This A pool fits the 144-token reservation, but SGLang's two reserved
+    # positions leave only 126 output tokens. Extra VRAM admits the full 128.
+    system["gpu"]["mem_capacity"] = 6337352668 + extra_bytes
+    (tmp_path / "kv_edge.yaml").write_text(yaml.safe_dump(system))
+    raw = prediction("aggregated", ("aggregated",))
+    raw["engine"].pop("context_length")
+    raw["engine"].update(database_mode="SOL", systems_paths=[str(tmp_path)])
+    raw["engine"]["workers"]["aggregated"]["afd"].update(a_system="kv_edge", tp_a=8, a_batch_size=1, num_microbatches=1)
+    raw["traffic"]["source"].update(input_tokens=16, output_tokens=128)
+    raw["traffic"]["load"]["concurrency"] = 1
+    raw["traffic"]["stop"]["requests"] = 1
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+    runner = EngineReplayRunnerFactory(determinism="canonical_v1").create(0)
+    try:
+        if not extra_bytes:
+            with pytest.raises(RuntimeError, match="AFD KV capacity.*146"):
+                runner.run(spec)
+            return
+        report = runner.run(
+            spec, output_requirements=ReplayOutputRequirements(capture_per_request=True, include_raw_report=True)
+        )
+    finally:
+        runner.close()
+    assert report.metrics["completed_requests"] == 1
+    assert report.metrics["total_output_tokens"] == 128
+    native = report.metadata["native_report"]
+    assert native["per_request"][0]["terminal_status"] == "completed"
+    assert native["per_request"][0]["output_length"] == 128
+    # Physical headroom must not inflate the reported workload reservation.
+    expected_gib = 144 * (48 * 2 * 128 * 2) / (1 << 30)
+    for phase in ("prefill", "decode"):
+        assert (
+            native["afd_memory"]["aggregated"]["pools"][phase]["attention"]["components_gib_per_gpu"]["kvcache"]
+            == expected_gib
+        )
 
 
 def test_native_afd_backend_is_validated_before_model_loading():

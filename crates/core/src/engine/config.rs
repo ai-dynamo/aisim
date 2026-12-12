@@ -1700,13 +1700,29 @@ impl EngineConfig {
             let (isl, osl) = Self::afd_workload_lengths(config)?;
             // SGLang reserves positions for admission and generation. Keep
             // these runtime limits separate from workload-sized KV memory.
-            let window = match self.worker_type {
-                // Native traffic can differ from the provider's reference
-                // lengths. Retain the previous isl+osl admission range.
-                WorkerType::Prefill => (isl + 7).max(isl + osl),
+            let required_window = match self.worker_type {
+                WorkerType::Prefill => isl + 7,
                 WorkerType::Decode => isl + osl + 2,
                 WorkerType::Aggregated => (isl + 7).max(isl + osl + 2),
             };
+            let window = match self.worker_type {
+                // Native traffic can differ from the provider's reference
+                // lengths. Retain the previous isl+osl admission range.
+                WorkerType::Prefill => required_window.max(isl + osl),
+                _ => required_window,
+            };
+            // SGLang clamps the scheduler window to physical KV capacity
+            // before subtracting its reserved positions. A workload-sized
+            // reservation can fit while the resulting pool truncates outputs.
+            let kv_capacity = self
+                .num_gpu_blocks
+                .checked_mul(self.block_size)
+                .context("AFD KV capacity exceeds usize range")?;
+            ensure!(
+                u64::try_from(kv_capacity)? >= required_window,
+                "AFD KV capacity {kv_capacity} tokens cannot hold {required_window} required scheduler positions for {:?}",
+                self.worker_type
+            );
             self.max_model_len =
                 Some(usize::try_from(window).context("AFD scheduler window exceeds usize range")?);
         }
