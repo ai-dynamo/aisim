@@ -28,6 +28,7 @@ from aisim.config.engine import (
     GroupedPrefixGeometryError,
     grouped_prefix_caching_requirements,
 )
+from aisim.fpm_contract import FPM_DYNAMO_PRODUCER_IMAGE
 
 from .config_profile import _cache_group_shapes, linear_block_size, linear_runtime_resources
 from .fpm import fpm_cli_args
@@ -41,6 +42,16 @@ _GLM_ARCHITECTURE = "Glm5NextForConditionalGeneration"
 # and audited_release; onboard init must not import the observer. A test keeps the copies equal.
 MEMORY_OBSERVATION_VERSIONS = ("0.27.0", "0.32.0", "0.33.0")
 SOURCE_MANIFEST_RELEASES = ("0.32.0", "0.33.0")
+# Mirror collector.fpm_forward.planner.AISIM_VLLM_MIN_VERSION, the oldest vLLM release AISim's launcher starts on,
+# and the way collector.fpm_forward.runtime.vllmbench_timing.parse_version reads the release numbers that the
+# collector holds against it. Planning must not import the collector. Tests keep the copies equal.
+LAUNCHER_MIN_VERSION = (0, 33, 0)
+_LAUNCHER_STARTS_ON = f"AISim's vLLM launcher starts on vLLM {'.'.join(map(str, LAUNCHER_MIN_VERSION))} or later"
+_VERSION_RELEASE = re.compile(r"^v?(\d+(?:\.\d+)*)(.*)$")
+_VERSION_MARKER = re.compile(r"[.\-_]?(alpha|beta|preview|pre|post|rev|dev|rc|a|b|c|r)[.\-_]?\d*")
+_VERSION_LOCAL = re.compile(r"^[a-z0-9]+(?:[.\-_][a-z0-9]+)*$")
+# The page whose vLLM producers table says which vLLM releases AISim's launcher was run on, by repository path.
+_COLLECTOR_README = "python/aisim/collector/README.md"
 
 
 class _PlannerVersion(IntEnum):
@@ -75,6 +86,28 @@ def audited_memory_release(version: str | None) -> str | None:
         if release in SOURCE_MANIFEST_RELEASES and release.split(".")[:2] == line
     ]
     return max(candidates, key=lambda release: tuple(int(part) for part in release.split(".")), default=None)
+
+
+def _release_numbers(version: str | None) -> tuple[int, ...] | None:
+    """Return the release numbers of a version text, at least three of them, or None when it is not a version.
+
+    A pre-release, development, post-release or local build has the numbers of its release.
+    """
+    if not isinstance(version, str):
+        return None
+    match = _VERSION_RELEASE.match(version.strip().lower())
+    if match is None:
+        return None
+    suffix, plus, local = match.group(2).partition("+")
+    if plus and _VERSION_LOCAL.match(local) is None:
+        return None
+    while suffix:
+        marker = _VERSION_MARKER.match(suffix)
+        if marker is None:
+            return None
+        suffix = suffix[marker.end() :]
+    release = tuple(int(part) for part in match.group(1).split("."))
+    return release + (0,) * (3 - len(release))
 
 
 def request_id(request: SupportRequest) -> str:
@@ -328,6 +361,79 @@ def prefix_caching_note(request: SupportRequest) -> str | None:
     return _grouped_cold_reason(request, deployment, request.scheduler_limits()["max_batched_tokens"])
 
 
+def _launcher_refused_version(request: SupportRequest) -> str | None:
+    """The vLLM version on which the collector refuses AISim's launcher for the pending memory of this request.
+
+    The collector refuses that producer for a profile with pending memory once the image is seen to run a release
+    that the memory observers are audited for. The observed version of the image decides, and the data label of
+    the request stands for it until the image is read. None for every other version, and for a request without one.
+    An audited release that the launcher does not start on is refused for that first
+    (_launcher_unstarted_version).
+    """
+    version = request.identity.runtime_framework_version or request.identity.framework_version
+    return version if audited_memory_release(version) is not None else None
+
+
+def _launcher_unstarted_version(request: SupportRequest) -> str | None:
+    """The vLLM version of this request when it is older than the first release AISim's launcher starts on.
+
+    The collector refuses that producer once the image is seen to run such a release. It does so before it reads
+    the memory of the profile, so the request is refused with declared memory too. As in
+    _launcher_refused_version, the observed version of the image decides, and the data label of the request
+    stands for it until the image is read. None for every other version, and for a request without one.
+    """
+    version = request.identity.runtime_framework_version or request.identity.framework_version
+    release = _release_numbers(version)
+    return version if release is not None and release < LAUNCHER_MIN_VERSION else None
+
+
+def launcher_memory_note(request: SupportRequest, *, pending_version: bool = False) -> str | None:
+    """Why a collection of AISim's vLLM launcher leaves the pending memory of its profile pending, and the ways out.
+
+    The memory observers take the place of vLLM's worker and scheduler classes, which the launcher sets itself, and
+    their scheduler class is a subclass of Dynamo's vLLM scheduler. None for a request of Dynamo's worker, for a
+    profile whose memory is declared or observed, and for a request whose timings an external launcher collects.
+    None also for a request that names no vLLM version, unless ``pending_version`` asks for the text that holds
+    before the image is read; that text says nothing about whether timings can be collected.
+    On a release that the launcher does not start on, declared memory is no way out, and the note names the other
+    one alone.
+    The plan records the same text in its model_integration prerequisite.
+    """
+    if (
+        request.collection.producer != "aisim"
+        or request.fpm_profile is None
+        or request.system_spec is not None
+        or (request.identity.framework_version is None and not pending_version)
+        or request.profile_deployment().resources.memory_source != "pending"
+    ):
+        return None
+    ways_out = (
+        "Either declare the four non-KV memory values of the profile (weights_bytes, activations_bytes, "
+        "runtime_overhead_bytes and comm_overhead_bytes) and plan again, or collect with"
+    )
+    unstarted = _launcher_unstarted_version(request)
+    refused = _launcher_refused_version(request)
+    if unstarted is not None:
+        collection = f"{_LAUNCHER_STARTS_ON}, so this request collects no timings on an image of vLLM {unstarted}. "
+        ways_out = "Collect with"
+    elif refused is not None:
+        collection = (
+            f"The collector refuses this producer for a profile with pending memory on an image of vLLM {refused}, "
+            "a release that the memory observers are audited for, so this request collects no timings there. "
+        )
+    elif request.identity.framework_version is None:
+        collection = "Prediction, recommendation and replay require resolved memory. "
+    else:
+        collection = "Timings can be collected; prediction, recommendation and replay require resolved memory. "
+    return (
+        "The FPM profile has pending memory, and AISim's vLLM launcher (collection.vllm_producer: aisim) runs no "
+        "memory observer: its collection records no runtime memory, so onboard finalize cannot resolve the memory "
+        f"of this request. {collection}{ways_out} "
+        "collection.vllm_producer: dynamo on a vLLM release that its memory observers are audited for, which needs "
+        f"{FPM_DYNAMO_PRODUCER_IMAGE}."
+    )
+
+
 def _commands(
     request: SupportRequest, root: Path, recommendation_names: list[str], *, legacy_cli: bool = False
 ) -> dict[str, Any]:
@@ -384,8 +490,11 @@ def _commands(
             for item in value if name == "container_mount" else [value]:
                 encoded = json.dumps(item, ensure_ascii=False) if name == "extra_env" else str(item)
                 commands["fpm_run_local"].extend(("--" + name.replace("_", "-"), encoded))
-    if request.fpm_profile is not None and (
-        not request.profile_deployment().resources.memory_ready or runtime_probe_manifest(request) is not None
+    if (
+        request.fpm_profile is not None
+        # Finalization resolves pending memory from the records of observers that AISim's launcher does not run.
+        and launcher_memory_note(request) is None
+        and (not request.profile_deployment().resources.memory_ready or runtime_probe_manifest(request) is not None)
     ):
         commands["finalize"] = [
             command_name,
@@ -439,9 +548,20 @@ def _plan_documents(
         restore_unchecked_geometry=planner <= _PlannerVersion.BEFORE_NATIVE_GEOMETRY_CHECK,
     )
     commands = _commands(request, root, list(recommendations), legacy_cli=legacy_cli)
+    # The self-benchmark of the request's vLLM producer; a request of Dynamo's worker keeps its text byte for byte.
+    aisim_producer = request.collection.producer == "aisim"
+    benchmark = "AISim's vLLM self-benchmark" if aisim_producer else "Dynamo self-benchmark"
     runtime_prerequisite = (
-        "Prepare and verify the declared model/tokenizer snapshots, visible GPUs, model access and compatible "
-        "Dynamo self-benchmark runtime. At collection, choose Kubernetes with the packaged Generator and "
+        "Prepare and verify the declared model/tokenizer snapshots, visible GPUs, model access and "
+        + (
+            # The text names no release that the launcher was run on: that list grows, and check_plan compares a
+            # saved plan byte for byte.
+            "a stock vLLM image for AISim's vLLM self-benchmark. The launcher starts on release 0.33.0 or later; "
+            f"the Image row of the vLLM producers table in {_COLLECTOR_README} names the releases it was run on. "
+            if aisim_producer
+            else "compatible Dynamo self-benchmark runtime. "
+        )
+        + "At collection, choose Kubernetes with the packaged Generator and "
         "required deployment permissions, or a caller-owned sbatch/salloc Slurm allocation with Pyxis/Enroot, "
         "an explicit --image and a campaign directory shared at the same absolute path across allocated nodes. "
         "The Slurm allocation must match the collector plan's node count and provide the required GPUs per node. "
@@ -471,7 +591,7 @@ def _plan_documents(
             "plan_command": commands["fpm_plan_local"],
             "runtime_limits": request.collection_settings(),
             "sampling": (
-                "Dynamo self-benchmark generates the prefill/decode grid from CUDA graph sizes and the reviewed "
+                f"{benchmark} generates the prefill/decode grid from CUDA graph sizes and the reviewed "
                 "runtime limits. The new-token budget, per-request context, scheduler sequence bound and total KV "
                 "capacity are separate quantities. Exact points resolve at runtime; validation traffic and SLAs "
                 "do not change these collection settings. Smoke and limited runs do not publish formal FPM data."
@@ -532,8 +652,9 @@ def _plan_documents(
         plan["fpm"]["launch"] = (
             f"{'AISimulate' if legacy_cli else 'AISim'} launches and manages benchmark workers "
             "when collection is executed; no separately "
-            "launched HTTP server is required. vLLM initializes the model, caches and CUDA graphs; Dynamo "
-            "self-benchmark generates and measures the feasible grid. Initialization and planning do not launch GPUs."
+            "launched HTTP server is required. vLLM initializes the model, caches and CUDA graphs; "
+            + ("AISim's vLLM " if request.collection.producer == "aisim" else "Dynamo ")
+            + "self-benchmark generates and measures the feasible grid. Initialization and planning do not launch GPUs."
         )
     if request.fpm_profile is not None:
         from aisim_core.sdk.memory import estimate_kv_cache
@@ -667,6 +788,31 @@ def _plan_documents(
                 status="runtime_memory_resolved",
                 detail=f"Observed cache capacity and {geometry} are bound to this deployment and runtime envelope.",
             )
+        memory_note = launcher_memory_note(request)
+        if memory_note is not None:
+            # The pending-memory texts above describe the memory observation of a collection of Dynamo's worker,
+            # which finalization reads. They are not true of a collection of AISim's launcher, so its plan says
+            # what is.
+            plan["fpm"]["scheduling_policy"] = (
+                "Native timing collection policy; AISim's vLLM launcher observes no runtime memory."
+            )
+            unstarted = _launcher_unstarted_version(request)
+            refused = _launcher_refused_version(request)
+            plan["search"]["baseline_rule"] = (
+                "Selected profile deployment; memory is pending and AISim's vLLM launcher does not observe it. "
+                + (
+                    f"The collector refuses this collection on an image of vLLM {unstarted}: {_LAUNCHER_STARTS_ON}."
+                    if unstarted is not None
+                    else f"The collector refuses this collection on an image of vLLM {refused}, a release that the "
+                    "memory observers are audited for."
+                    if refused is not None
+                    else "Collection is permitted; prediction, recommendation and replay require resolved memory."
+                )
+            )
+            plan["prerequisites"][0].update(
+                status="runtime_memory_pending",
+                detail=f"Identity, precision, topology and cache geometry are declared. {memory_note}",
+            )
         plan["outputs"]["fpm_model_profile"] = str(root / "fpm-model-profile.json")
     role_only = request.worker_type in {"prefill", "decode"}
     if request.worker_type is not None:
@@ -682,7 +828,7 @@ def _plan_documents(
             "accepted prefill and decode profiles in an ordinary serving configuration before simulation."
         )
         plan["fpm"]["sampling"] = (
-            f"Dynamo self-benchmark generates only the {request.worker_type} grid for this accepted role. "
+            f"{benchmark} generates only the {request.worker_type} grid for this accepted role. "
             "The other role is collected independently. Decode initializes representative state locally; actual "
             "P/D transfer is not required. Timing collection and qualification do not establish replay readiness."
         )

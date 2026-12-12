@@ -60,8 +60,9 @@ fi
 # writes this switch into collector-runtime-env.sh for such a cell only. In
 # the mode etcd is neither started nor awaited, ETCD_ENDPOINTS is not
 # exported, sglbench_preflight.py replaces preflight.py, and the result files
-# are read once more after the launcher has exited. Unset or empty, every
-# step below is the one of a Dynamo cell.
+# are read once more after the launcher has exited. Unset or empty, and
+# without the vLLM launcher switch below, every step is the one of a Dynamo
+# cell.
 sglbench_mode=0
 case "${AISIMULATE_SGLBENCH_GATE:-}" in
   "") ;;
@@ -80,6 +81,46 @@ case "${AISIMULATE_SGLBENCH_GATE:-}" in
     exit 2
     ;;
 esac
+
+# A cell of AISim's vLLM self-benchmark is one vllmbench_launcher.py process
+# on one node, in a stock vLLM image. It has no Dynamo runtime either, so it
+# runs in the same mode without etcd: the Collector writes this switch and the
+# clock of the plan into collector-runtime-env.sh for such a cell only,
+# vllmbench_preflight.py replaces preflight.py and is given that clock, and
+# the result files are read once more after the launcher has exited.
+vllmbench_mode=0
+vllmbench_timing_source=""
+case "${AISIMULATE_VLLMBENCH_GATE:-}" in
+  "") ;;
+  1)
+    if (( sglbench_mode )); then
+      echo "AISIMULATE_VLLMBENCH_GATE and AISIMULATE_SGLBENCH_GATE cannot both be 1" >&2
+      exit 2
+    fi
+    # The mode has no multinode form, for the reason given at the SGLang switch.
+    if [[ "${FPM_NODE_COUNT}" != "1" || "${FPM_NODE_RANK}" != "0" ]]; then
+      echo "AISIMULATE_VLLMBENCH_GATE=1 requires FPM_NODE_COUNT=1 and FPM_NODE_RANK=0" >&2
+      exit 2
+    fi
+    case "${AISIMULATE_VLLMBENCH_TIMING_SOURCE:-}" in
+      auto|cuda-event|host)
+        vllmbench_timing_source="${AISIMULATE_VLLMBENCH_TIMING_SOURCE}"
+        ;;
+      *)
+        echo "AISIMULATE_VLLMBENCH_TIMING_SOURCE must be auto, cuda-event or host" >&2
+        exit 2
+        ;;
+    esac
+    vllmbench_mode=1
+    ;;
+  *)
+    echo "AISIMULATE_VLLMBENCH_GATE must be unset, empty or 1" >&2
+    exit 2
+    ;;
+esac
+# Either launcher runs without Dynamo. What the two modes share is asked of
+# this flag; only the preflight differs between them.
+launcher_mode=$(( sglbench_mode || vllmbench_mode ))
 
 if [[ -f "${workdir}/fpm_memory_worker.py" ]]; then
   # The wrappers are staged alongside this script and delegate all execution
@@ -179,7 +220,7 @@ trap 'exit 143' TERM
 # after it: preflight imports vLLM/torch, whose cold-vs-warm page-cache delta
 # across nodes is unbounded. Start etcd first so the probe budget only has to
 # cover pod-exec skew.
-if (( ! sglbench_mode )) && [[ "${FPM_NODE_RANK}" == "0" ]]; then
+if (( ! launcher_mode )) && [[ "${FPM_NODE_RANK}" == "0" ]]; then
   data_dir=/tmp/fpm-forward-etcd
   rm -rf "${data_dir}"
   etcd \
@@ -197,11 +238,16 @@ if (( sglbench_mode )); then
   # Started by path, as the launcher is: Python then puts this directory on
   # sys.path and the preflight finds its sglbench_* siblings without PYTHONPATH.
   python3 "${workdir}/sglbench_preflight.py"
+elif (( vllmbench_mode )); then
+  # Started by path for the same reason. The preflight is given the clock the
+  # launcher's command carries, so that it requires vLLM's GPU iteration timing
+  # exactly when the run does.
+  python3 "${workdir}/vllmbench_preflight.py" --benchmark-timing-source "${vllmbench_timing_source}"
 else
   python3 "${workdir}/preflight.py"
 fi
 
-if (( sglbench_mode )); then
+if (( launcher_mode )); then
   # No etcd was started, so there is no port to wait for.
   :
 elif [[ "${FPM_NODE_RANK}" == "0" ]]; then
@@ -246,7 +292,7 @@ else:
 PY
 fi
 
-if (( ! sglbench_mode )); then
+if (( ! launcher_mode )); then
   export ETCD_ENDPOINTS="${etcd_endpoint}"
 fi
 
@@ -343,7 +389,8 @@ for offset, path in enumerate(paths):
         invalid(path,
                 f"schema_version={value.get('schema_version')!r} "
                 f"status={value.get('status')!r} "
-                f"valid={value.get('valid')!r} errors={value.get('errors')!r}")
+                f"valid={value.get('valid')!r} errors={value.get('errors')!r} "
+                f"error={value.get('error')!r}")
     config = value.get("config")
     actual_mode = config.get("mode") if isinstance(config, dict) else None
     if actual_mode != expected_mode:
@@ -562,7 +609,7 @@ while true; do
     wait "$engine_pid"
     engine_status=$?
     set -e
-    if (( sglbench_mode )); then
+    if (( launcher_mode )); then
       # The launcher ends by itself once its files are in place. The check
       # above may have started before its last rename, so the files are read
       # once more before the exit counts as a failure. This stays in the

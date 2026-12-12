@@ -28,6 +28,7 @@ from pydantic import ValidationError
 import aisim_core
 from aisim_core.data import Manifest, _file, _verify, configuration_id
 from aisim_core.data.fpm_library import (
+    AUTOREGRESSIVE_CUDA_POLICIES,
     EVALUATION_ROLES,
     LIBRARY_SCHEMA_IDS,
     MAX_WORKLOAD_COORDINATE,
@@ -305,7 +306,7 @@ def _check_execution_rows(parquet: Path, columns: set[str], policy: str) -> tupl
                 or row["input_modality"] != "text"
             ):
                 return "library-execution-identity", "speculative-round data requires vLLM pure TP and text execution"
-            if policy == "vllm_native_ar_model_step_cuda_v1" and config_bound:
+            if policy in AUTOREGRESSIVE_CUDA_POLICIES and config_bound:
                 return (
                     "library-measurement-policy",
                     "the autoregressive native CUDA policy requires full text execution",
@@ -320,6 +321,7 @@ def _check_execution_rows(parquet: Path, columns: set[str], policy: str) -> tupl
             seed = row.get("kv_seed_regime")
             if median and seed == "fake_fallback":
                 return "library-measurement-policy", "native median measurements cannot use fake_fallback KV state"
+            # The self-benchmark CUDA policy is not listed: its legacy-execution rows keep every single-sample regime.
             if (
                 (config_bound or policy == "vllm_native_ar_model_step_cuda_v1")
                 and (row["workload_kind"] == "decode" or row["total_kv_read_tokens"] > 0)

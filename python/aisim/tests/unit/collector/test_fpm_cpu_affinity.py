@@ -16,7 +16,7 @@ from collector.fpm_forward.runtime import fpm_memory_observer as observer
 from .test_fpm_profile_collection import no_models_or_timing_data  # noqa: F401
 from .test_fpm_repeatability import _write_campaign, campaign  # noqa: F401
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 
 def _snapshot(host, pid, cpus):

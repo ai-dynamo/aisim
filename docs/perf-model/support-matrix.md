@@ -116,13 +116,20 @@ defines coverage and the 0.9 publication gate.
 | `fpm_interpolation` language-model workers under EPD | Withheld: the row would mix op-level encoder and FPM energy. See [withheld paths](power.md#withheld-or-unsupported). |
 | Non-speculative schema-8 `fpm_interpolation`, FPM components of an aggregate mixed step | Measured prefill energy and marginal decode energy with per-component coverage. Mixed-step watts remain unqualified pending measured validation. |
 | `fpm_interpolation` with a draft scheme, speculative Option 1 or Option 2, or a multimodal `text_only` model | Withheld or latency-only. |
-| `fpm_interpolation` over schema-6 or 7 tables, or schema-7 GLM-5.3-Flash native-median, SGLang native-FPM or native-CUDA tables | Latency-only; `power_w` is `null`. |
+| `fpm_interpolation` over schema-6 or 7 tables, or schema-7 GLM-5.3-Flash native-median, SGLang native-FPM or native-CUDA tables. This includes every table of the collector's default vLLM producer, AISim's own launcher: GPU-timed (`vllm_selfbench_ar_model_step_cuda_v1`) on vLLM 0.35.0 and later, host-clock schema 7 below | Latency-only; `power_w` is `null`. |
 | `fpm_regression`, `fpm_learned` | Latency-only. |
 
 Within a schema-8 table, decode points with short context per request, and
 decode points of hybrid, sliding-window and Mamba KV-warmup shadow layouts,
-carry no power. See [whole-forward FPM power](power.md#whole-forward-fpm-power)
-for the reasons and for the collection requirement.
+carry no power. A schema-8 table is collected by Dynamo's vLLM worker
+(`--fpm-vllm-producer dynamo`, in a Dynamo vLLM runtime image whose worker has
+`--benchmark-mode`), the only vLLM producer with a power window;
+the default producer does not measure power, observe runtime memory or run
+the DeepSeek-V4.1 and GLM-5.3-Flash adapters yet. See
+[whole-forward FPM power](power.md#whole-forward-fpm-power)
+for the reasons and for the collection requirement, and
+[vLLM producers](fpm-self-service/implementation.md#vllm-producers) for what
+each producer measures.
 
 ## Published FPE matrix
 

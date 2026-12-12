@@ -24,9 +24,11 @@ from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDEN
 
 from . import sglang_native_fpm
 from .capabilities import GENERIC_RUNTIME_TEMPLATE_ID
+from .config import TIMING_SOURCE_CUDA_EVENT, TIMING_SOURCE_HOST, TIMING_SOURCE_OPTION
 from .measurement_evidence import GLM_PRODUCER_PROTOCOL, extract_measurement_evidence
 from .native_artifact import (
     GLM_TIMING_BOUNDARY,
+    GPU_TIMING_SCOPE,
     TRTLLM_RUNTIME_VERSION,
     NativeCollection,
     _rank_artifacts,
@@ -35,7 +37,7 @@ from .native_artifact import (
     select_native_measurements,
     validate_native_collection,
 )
-from .planner import FPMCell, FPMCollectionPlan, backend_identity_columns
+from .planner import FPMCell, FPMCollectionPlan, aisim_vllm_plan, backend_identity_columns
 from .runtime_instrumentation import bind_backend_instrumentation
 
 if TYPE_CHECKING:
@@ -98,6 +100,13 @@ _POWER_POLICIES = {
     "vllm": POWER_WINDOW_MEASUREMENT_POLICY,
     "trtllm": TRTLLM_POWER_MEASUREMENT_POLICY,
 }
+# Sidecar and row policy of a cell that AISim's vLLM self-benchmark timed with vLLM's CUDA-event iteration records
+# (native_artifact.NativeCollection.gpu_timed): each row holds the GPU time of the model step, not the scheduler's
+# wall time. The FPM table loader of crates/core admits it for schema 7 and vLLM, with the sidecar and row form of
+# its other model-step CUDA policies: the sidecar and every row name the timing scope, and every row names how
+# its latency was reduced from the recorded steps and from how many.
+VLLM_SELFBENCH_CUDA_POLICY = "vllm_selfbench_ar_model_step_cuda_v1"
+_CUDA_ROW_COLUMNS = ("timing_scope", "measurement_reduction", "source_sample_count")
 
 
 def _dotted_get(payload: object, path: str) -> object:
@@ -153,6 +162,23 @@ def _validate_backend_markers(cell: FPMCell, cell_dir: Path) -> None:
 def _full_attention_group(group: object) -> bool:
     if not isinstance(group, dict):
         return False
+    if group.get("type") == "AttentionSpec":
+        # vLLM 0.35.0 has one attention spec class and keeps the retention policy on the manager of the group
+        # (vllm/v1/kv_cache_interface.py ``KVCacheGroup.manager_cls`` and ``sliding_window_reach``;
+        # vllm/v1/core/single_type_kv_cache_manager.py at
+        # https://github.com/vllm-project/vllm/tree/4cc0dd4cb95e7cbe783e2532778520cfda95b914). Only
+        # ``FullAttentionManager`` itself keeps every token readable: it takes no parameters, and its subclasses
+        # (``RSWAManager``, ``SinkFullAttentionManager``, ``HiSparseSourceManager``) and the window, chunk and
+        # state managers retain less. The producer records the manager's class name, its parameters and the
+        # reach of the group (runtime/vllmbench_types.py ``_bench_engine_kv_cache``, as Dynamo's scheduler does).
+        return (
+            "specs" not in group
+            and group.get("manager") == "FullAttentionManager"
+            and "manager_params" in group
+            and group["manager_params"] == {}
+            and type(group.get("sliding_window_reach")) is int
+            and group["sliding_window_reach"] == 0
+        )
     if group.get("type") == "FullAttentionSpec":
         # FullAttentionSpec also represents sliding/chunked attention when
         # vLLM disables its hybrid allocator; the type name is insufficient.
@@ -239,14 +265,28 @@ def _dense_synthetic_kv_eligible(
         ):
             return False
         if model.get("model") != plan.model_path:
-            from .execution_evidence import _effective_launch
+            from .execution_evidence import _effective_launch, _pinned_hub_snapshot_commit
 
             try:
-                launch_model = _effective_launch(plan, raw_root.parent).get("--model")
+                flags = _effective_launch(plan, raw_root.parent)
             except (OSError, TypeError, ValueError, KeyError):
                 return False
+            launch_model = flags.get("--model")
             if model.get("model") != launch_model:
-                return False
+                # With HF_HUB_OFFLINE set, vLLM replaces a Hub ID with its cached snapshot directory before it
+                # builds the engine (vllm/engine/arg_utils.py ``EngineArgs.create_model_config`` at
+                # https://github.com/vllm-project/vllm/tree/4cc0dd4cb95e7cbe783e2532778520cfda95b914), and the
+                # engine block records that directory. It is the launched model only when it is the snapshot of
+                # that Hub ID at the immutable revision the plan pins; the block holds no loaded-config commit,
+                # and its model type and architectures were compared with the plan's config above.
+                profile = getattr(plan, "fpm_profile", None)
+                revisions = {
+                    value
+                    for value in (getattr(profile, "model_revision", None), flags.get("--revision"))
+                    if value is not None
+                }
+                if _pinned_hub_snapshot_commit(launch_model, model.get("model"), revisions) is None:
+                    return False
         # Initialized group evidence, including vLLM's uniform-spec wrapper:
         # https://github.com/ai-dynamo/dynamo/blob/92cf45e2e6707ac32b1fee275f949270fdd61200/components/src/dynamo/vllm/instrumented_scheduler.py#L291
         groups = cache.get("groups")
@@ -343,6 +383,35 @@ def require_kda_real_kv(plan, cell, collection):
         raise KdaSeedError("KDA decode publication requires real_kv seeding of the request's recurrent state")
 
 
+def require_plan_clock(plan: FPMCollectionPlan, cell: FPMCell, collection: NativeCollection) -> None:
+    """Hold the clock a cell was collected on against the clock its plan freezes.
+
+    A plan of AISim's vLLM producer freezes one clock (``options.timing_source``, part of the plan hash). The
+    cell builder hands it to the launcher (vllm_fpm_builder.py), and the producer writes the request it ran with
+    into the ``gpu_timing`` block of every rank file. Rank files that name another request, or carry no block,
+    were not collected from the command this plan renders, and their rows would name a plan that freezes
+    another clock. The reader has already held the status of a block against its own request
+    (native_artifact.py ``_gpu_timing_block``), so the request alone is compared: ``cuda-event`` is always
+    GPU-timed, ``host`` never, and ``auto`` may end on either clock.
+
+    A plan that names no clock (every other producer and backend, and a stand-in) is not held to one.
+    """
+    planned = getattr(getattr(plan, "options", None), "timing_source", None)
+    if planned is None:
+        return
+    block = collection.gpu_timing
+    if block is None:
+        found = "its rank files carry no gpu_timing block"
+    elif block["requested"] == planned:
+        return
+    else:
+        found = f"its rank files were collected with the timing source {block['requested']!r}"
+    raise ValueError(
+        f"{cell.cell_id} does not match the clock of its plan: {found}, and the plan freezes {planned!r} "
+        f"({TIMING_SOURCE_OPTION}); collect the cell again from the plan"
+    )
+
+
 def aggregate_cell(
     plan: FPMCollectionPlan,
     cell: FPMCell,
@@ -363,6 +432,11 @@ def aggregate_cell(
     A row of a GLM-5.3-Flash producer cell carries the vLLM median policy with
     its counts, state protocol and timing boundary. Readers pass ``median_policy=False``
     for a historical single-sample publication verified against the collector checkpoint.
+    A cell whose rank artifacts all report complete GPU timing takes the latency
+    of each point from the GPU time instead, the maximum over the ranks as for the
+    wall time, under ``VLLM_SELFBENCH_CUDA_POLICY``. The KV seed regime of a row is
+    classified the same way under either clock. A cell of a plan that freezes a clock
+    must have been collected with it (``require_plan_clock``).
     """
 
     if not expected_attempt_id:
@@ -390,6 +464,7 @@ def aggregate_cell(
         deployment=deployment or plan_deployment,
         **attempt_pins,
     )
+    require_plan_clock(plan, cell, collection)
     require_kda_real_kv(plan, cell, collection)
     if collection.execution_mode == "native_graph_policy":
         # Raises on a malformed or contradictory record. A gap that the reader reports, such as prompt hashes that
@@ -454,6 +529,15 @@ def aggregate_cell(
             "measurement_policy": VLLM_PREFIX_SEED_MEDIAN_POLICY,
             "state_protocol": GLM_PRODUCER_PROTOCOL["state_protocol"],
             "timing_boundary": GLM_TIMING_BOUNDARY,
+        }
+    elif collection.gpu_timed:
+        # Native validation admits GPU timing only from AISim's vLLM producer, which writes neither a power block
+        # nor the execution mode of a model adapter. Each row adds its own reduction and sample count below.
+        policy_columns = {
+            "warmup_repeats": 0,
+            "measurement_repeats": 1,
+            "measurement_policy": VLLM_SELFBENCH_CUDA_POLICY,
+            "timing_scope": GPU_TIMING_SCOPE,
         }
     else:
         policy_columns = {
@@ -524,6 +608,22 @@ def aggregate_cell(
                 "cached prefill for this cache layout requires real_prefix seeding, "
                 f"got {measurement.kv_seed_regime or 'unreported'}"
             )
+        timing_columns: dict[str, Any] = {}
+        if collection.gpu_timed:
+            # The row is the estimate of the slowest rank, so it names the recorded steps of that rank: one step, or
+            # the upper median of several steady steps (native_artifact._gpu_estimate). The host wall time of the
+            # point stays in the rank artifacts and in ``measurement.rank_wall_times``; the row schema has no column
+            # for a second clock.
+            assert measurement.rank_gpu_times is not None and measurement.rank_gpu_sample_counts is not None
+            slowest_rank, gpu_time = max(measurement.rank_gpu_times, key=lambda item: item[1])
+            sample_count = dict(measurement.rank_gpu_sample_counts)[slowest_rank]
+            latency_ms = gpu_time * 1000.0
+            timing_columns = {
+                "measurement_reduction": "single_sample" if sample_count == 1 else "actual_upper_median",
+                "source_sample_count": sample_count,
+            }
+        else:
+            latency_ms = max(latency for _rank, latency in measurement.rank_wall_times) * 1000.0
         rows.append(
             {
                 "cell_id": cell.cell_id,
@@ -554,11 +654,12 @@ def aggregate_cell(
                 "total_kv_read_tokens": total_kv,
                 "partition_policy": "balanced_v1",
                 "kv_seed_regime": regime,
-                "latency_ms": max(latency for _rank, latency in measurement.rank_wall_times) * 1000.0,
+                "latency_ms": latency_ms,
                 # Power travels with the selected latency sample; never combined across samples.
                 **({"power_w": measurement.power_w} if powered else {}),
                 "global_warmup_iterations": plan.options.warmup_iterations,
                 **policy_columns,
+                **timing_columns,
                 "model_support_level": capability.support_level,
                 "model_template_id": capability.template_id,
                 "model_template_version": capability.template_version,
@@ -657,6 +758,173 @@ def _validate_median_publication(metadata: dict[str, Any], rows: list[dict[str, 
                 raise ValueError(f"FPM median row {key} must be the integer {expected}")
 
 
+def _validate_cuda_publication(metadata: dict[str, Any], rows: list[dict[str, Any]], backend: str) -> None:
+    """Hold a pair to the self-benchmark CUDA policy before accepting or republishing it.
+
+    These are the rules of the FPM table loader for the policy: schema 7, vLLM, the timing scope on the sidecar
+    and on every row, a reduction that agrees with its sample count, and the full text execution identity. A row
+    that carries the policy in a pair whose sidecar does not is refused too: the loader reads the sidecar.
+    """
+    policy = metadata.get("measurement_policy")
+    if policy != VLLM_SELFBENCH_CUDA_POLICY:
+        if any(row.get("measurement_policy") == VLLM_SELFBENCH_CUDA_POLICY for row in rows):
+            raise ValueError("FPM GPU-timed rows must match the sidecar measurement_policy")
+        return
+    schema = metadata.get("schema_version")
+    if (
+        type(schema) is not int
+        or schema != 7
+        or metadata.get("backend") != backend
+        or backend != "vllm"
+        or metadata.get("timing_scope") != GPU_TIMING_SCOPE
+    ):
+        raise ValueError(
+            f"FPM sidecar measurement_policy={policy!r} requires schema 7, vllm and timing_scope={GPU_TIMING_SCOPE!r}"
+        )
+    for row in rows:
+        if row.get("measurement_policy") != policy or row.get("timing_scope") != GPU_TIMING_SCOPE:
+            raise ValueError(
+                f"FPM GPU-timed rows must match the sidecar measurement_policy and timing_scope={GPU_TIMING_SCOPE!r}"
+            )
+        count, reduction = row.get("source_sample_count"), row.get("measurement_reduction")
+        if type(count) is not int or not (
+            (reduction == "single_sample" and count == 1) or (reduction == "actual_upper_median" and count >= 2)
+        ):
+            raise ValueError(
+                "FPM GPU-timed row measurement_reduction and source_sample_count disagree: "
+                f"found {reduction!r} with {count!r}"
+            )
+        if tuple(row.get(name) for name in EXECUTION_COLUMNS) != tuple(LEGACY_EXECUTION_IDENTITY):
+            raise ValueError(f"FPM GPU-timed rows of {policy!r} require the full text execution identity")
+
+
+# The two policies of AISim's vLLM producer, by the clock that collects them. Only a published pair of one of
+# these can take more rows of this collector by collecting on the clock of the pair.
+_CLOCK_OF_POLICY = {
+    SINGLE_SAMPLE_MEASUREMENT_POLICY: TIMING_SOURCE_HOST,
+    VLLM_SELFBENCH_CUDA_POLICY: TIMING_SOURCE_CUDA_EVENT,
+}
+# The two ways to publish a refused collection beside the published pair, as every refusal words them. The
+# database root is no input of the plan, so a resumed campaign publishes the cells it has collected into another
+# tree. The data label is an input of the plan, so another label makes another plan, which has collected no cell.
+_KEEP_BOTH_TABLES = (
+    "To keep both tables, publish this collection into another tree (--resume with --fpm-database-root publishes "
+    "the collected cells as they are) or collect it again under a data label of its own (--fpm-backend-version "
+    "makes a new plan, which collects every cell again)"
+)
+
+
+def _mixed_clock_refusal(
+    existing: list[dict[str, Any]],
+    incoming: list[dict[str, Any]],
+    *,
+    sidecar_policy: object,
+    path: Path,
+    clock_option: bool,
+) -> str:
+    """Why the incoming rows cannot share a pair with the published ones, naming the policies on both sides.
+
+    ``existing`` holds the rows of the published pair and ``sidecar_policy`` the policy of its sidecar, which a row
+    published before the row column existed carries without naming it. ``clock_option`` says whether collecting
+    on the clock of the pair would add a cell to it: the plan of the incoming rows has a clock to choose (AISim's
+    vLLM producer) and brings a cell that the pair does not hold.
+
+    Three cases. The cells of one collection ended on two clocks. The published pair holds the policy of the
+    other clock of AISim's vLLM producer: a plan of that producer adds the cells that the pair does not hold by
+    collecting on that clock, and is told so when it brings one. Or the published pair holds a policy that no
+    clock of this producer collects (another model-step CUDA policy, a power window, a median): then no clock is
+    advised, and the pair is not called a host-clock one.
+    """
+
+    def names(rows: list[dict[str, Any]], unnamed: object) -> list[str]:
+        return sorted({str(row.get("measurement_policy") or unnamed) for row in rows})
+
+    def policies(rows: list[dict[str, Any]], unnamed: object) -> str:
+        return ", ".join(repr(name) for name in names(rows, unnamed)) or "no rows"
+
+    held = (
+        f"The published pair holds {policies(existing, sidecar_policy)}; the incoming rows carry "
+        f"{policies(incoming, SINGLE_SAMPLE_MEASUREMENT_POLICY)}"
+    )
+    two_clocks = (
+        "cannot mix GPU-timed and host-clock FPM rows in one database: the sidecar holds one measurement_policy, "
+        f"and {VLLM_SELFBENCH_CUDA_POLICY!r} binds every row to the GPU time of the model step"
+    )
+    published = names(existing, sidecar_policy)
+    if len(names(incoming, SINGLE_SAMPLE_MEASUREMENT_POLICY)) > 1:
+        # The cells of one collection ended on different clocks: a cell fell back to the host clock under the
+        # timing source auto, or its GPU timing turned invalid.
+        action = (
+            "The cells of this collection ended on different clocks. Collect every cell on one clock: plan with "
+            f"{TIMING_SOURCE_OPTION} cuda-event, under which a cell that cannot time on the GPU fails instead of "
+            f"falling back, or with {TIMING_SOURCE_OPTION} host, and collect the cells again"
+        )
+    elif len(published) == 1 and published[0] in _CLOCK_OF_POLICY:
+        add = (
+            f" To add to the published pair, collect on its clock ({TIMING_SOURCE_OPTION} "
+            f"{_CLOCK_OF_POLICY[published[0]]})."
+            if clock_option
+            else ""
+        )
+        action = (
+            f"The published pair was collected on the other clock. {_KEEP_BOTH_TABLES}.{add} To replace the "
+            "published pair, move it away first"
+        )
+    else:
+        return (
+            "cannot add these FPM rows to a published pair of another measurement policy: the sidecar holds one "
+            f"measurement_policy, which binds every row of the pair. {held}. {_KEEP_BOTH_TABLES}. To replace the "
+            f"published pair, move it away first. Nothing was written: {path}"
+        )
+    return f"{two_clocks}. {held}. {action}. Nothing was written: {path}"
+
+
+def _refuse_other_producer_cells(
+    plan: FPMCollectionPlan, existing: list[dict[str, Any]], incoming: list[dict[str, Any]], path: Path
+) -> None:
+    """Refuse rows of a configuration that the other vLLM producer has already published into the pair.
+
+    A cell id names its configuration and its producer, so the cell that AISim's vLLM launcher collects and the
+    cell that Dynamo's vLLM worker collects for one configuration have different ids and are not caught by
+    first-publisher-wins. On the host clock both carry the same measurement policy, and their rows would give
+    every point of the configuration to two cells. The loader refuses such a pair as a whole
+    (crates/core/src/perfmodel/perf_database/fpm_forward.rs, the coordinate-collision check of ``load_pair``).
+    """
+    from .planner import other_producer_cell_id
+
+    published = {row.get("cell_id") for row in existing}
+    arriving = {row.get("cell_id") for row in incoming}
+    for cell in getattr(plan, "cells", ()):
+        if cell.cell_id not in arriving:
+            continue
+        twin = other_producer_cell_id(plan, cell)
+        if twin is not None and twin in published:
+            raise ValueError(
+                f"cannot publish cell {cell.cell_id} ({cell.point_source}) into a database that holds cell {twin}: "
+                "the two are the same configuration, collected by the two vLLM producers (AISim's vLLM launcher "
+                "and Dynamo's vLLM worker), and a table holds each point of a configuration once. "
+                f"{_KEEP_BOTH_TABLES}. To replace the published pair, move it away first. Nothing was written: "
+                f"{path}"
+            )
+
+
+def _validate_committed_clock(metadata: dict[str, Any], plan: FPMCollectionPlan) -> None:
+    """Hold the policy of a committed pair against the clock that the plan of its cells freezes.
+
+    The counterpart of ``require_plan_clock`` for a pair that is read back without its rank files. A plan of
+    AISim's vLLM producer that freezes ``cuda-event`` publishes GPU-timed rows only, and one that freezes
+    ``host`` none; a pair holds one policy, so the sidecar answers for every cell. ``auto`` may end on either
+    clock, and a plan that names no clock is not held to one.
+    """
+    planned = getattr(getattr(plan, "options", None), "timing_source", None)
+    gpu_timed = metadata.get("measurement_policy") == VLLM_SELFBENCH_CUDA_POLICY
+    if (planned == TIMING_SOURCE_CUDA_EVENT and not gpu_timed) or (planned == TIMING_SOURCE_HOST and gpu_timed):
+        raise ValueError(
+            f"committed FPM measurement_policy {metadata.get('measurement_policy')!r} differs from the clock of the "
+            f"plan, which freezes {planned!r} ({TIMING_SOURCE_OPTION})"
+        )
+
+
 def _validate_kv_seed_classification(metadata: dict[str, Any], rows: list[dict[str, Any]]) -> None:
     promoted = {row["cell_id"] for row in rows if row.get("kv_seed_regime") == "skip:dense_model_content_insensitive"}
     if published_dense_synthetic_cells(metadata) != promoted:
@@ -741,7 +1009,12 @@ def validate_formal_database_commit(
     except ImportError as error:
         raise RuntimeError("validating fpm_forward_perf.parquet requires pyarrow") from error
     parquet = pq.ParquetFile(parquet_path)
-    required = {*_ROW_KEY, *_RUN_IDENTITY_FIELDS, *(("power_w",) if payload["schema_version"] == 8 else ())}
+    required = {
+        *_ROW_KEY,
+        *_RUN_IDENTITY_FIELDS,
+        *(("power_w",) if payload["schema_version"] == 8 else ()),
+        *(_CUDA_ROW_COLUMNS if payload.get("measurement_policy") == VLLM_SELFBENCH_CUDA_POLICY else ()),
+    }
     missing = sorted(required - set(parquet.schema_arrow.names))
     if missing:
         raise ValueError(f"committed FPM database is missing schema-v{payload['schema_version']} columns: {missing}")
@@ -754,6 +1027,8 @@ def validate_formal_database_commit(
         )
     rows = parquet.read().to_pylist()
     _validate_median_publication(payload, rows, plan.backend)
+    _validate_cuda_publication(payload, rows, plan.backend)
+    _validate_committed_clock(payload, plan)
     if payload["schema_version"] == 8:
         _validate_power_rows(rows, payload["measurement_policy"])
     _validate_kv_seed_classification(payload, rows)
@@ -1009,6 +1284,7 @@ def write_formal_database(
     lock_path = destination / ".fpm_forward_perf.lock"
     with _publication_lock(lock_path):
         merged = []
+        committed_policy = committed_scope = None
         if parquet_path.exists():
             # The metadata sidecar is the commit record of the last successful
             # publication: refuse to merge onto a parquet whose bytes it does
@@ -1030,6 +1306,10 @@ def write_formal_database(
                 required.add("power_w")
             elif committed.get("schema_version") != 7:
                 raise ValueError("existing FPM database has unsupported schema version")
+            committed_policy = committed.get("measurement_policy")
+            committed_scope = committed.get("timing_scope")
+            if committed_policy == VLLM_SELFBENCH_CUDA_POLICY:
+                required.update(_CUDA_ROW_COLUMNS)
             missing = sorted(required - set(table.column_names))
             if missing:
                 raise ValueError(
@@ -1039,6 +1319,7 @@ def write_formal_database(
             _validate_power_schema(committed, table.schema)
             existing_rows = table.to_pylist()
             _validate_median_publication(committed, existing_rows, plan.backend)
+            _validate_cuda_publication(committed, existing_rows, plan.backend)
             if committed.get("schema_version") == 8:
                 _validate_power_rows(existing_rows, committed["measurement_policy"])
             _validate_kv_seed_classification(committed, existing_rows)
@@ -1067,12 +1348,49 @@ def write_formal_database(
                 )
         policies = {row.get("measurement_policy") for row in [*merged, *rows]}
         median = next((policy for policy in _MEDIAN_PROTOCOLS if policy in policies), None)
+        # The loader reads the measurement policy of the sidecar, and the self-benchmark CUDA policy binds every row
+        # to the GPU time of the model step. Refuse the other clock before anything is written and before a cell
+        # that is already published is skipped: the existing pair stays as committed.
+        cuda_timed = VLLM_SELFBENCH_CUDA_POLICY in policies
+        # The rule is one of the timing scope, not of this one policy name: a published pair whose sidecar names
+        # the scope of a model step holds the rows of its own policy alone, whichever policy of that scope it is.
+        # Rows of any other policy would be merged under a rewritten sidecar that names no scope, and the loader
+        # would then read the model-step rows of the pair as rows of the scheduler's wall time.
+        scope_bound = committed_scope == GPU_TIMING_SCOPE
+        # A pair of the power window or of a median policy takes no row of AISim's vLLM producer, which collects
+        # under neither policy on either clock and has no option that does. A sidecar policy that is no string
+        # names neither, and it is not looked up: a JSON list or object cannot be hashed.
+        no_policy_of_this_producer = (
+            aisim_vllm_plan(plan)
+            and isinstance(committed_policy, str)
+            and (committed_policy in _POWER_POLICIES.values() or committed_policy in _MEDIAN_PROTOCOLS)
+        )
+        # The rows are held against the sidecar policy as a list: no set holds a sidecar policy that is a JSON
+        # list or object, and such a policy is the policy of no row.
+        if (cuda_timed and policies != {VLLM_SELFBENCH_CUDA_POLICY}) or (
+            (scope_bound or no_policy_of_this_producer) and list(policies) != [committed_policy]
+        ):
+            # A configuration that the other producer has published is refused by name: no clock adds it.
+            _refuse_other_producer_cells(plan, merged, rows, parquet_path)
+            published_cells = {row.get("cell_id") for row in merged}
+            raise ValueError(
+                _mixed_clock_refusal(
+                    merged,
+                    rows,
+                    sidecar_policy=committed_policy,
+                    path=parquet_path,
+                    # The clock of the pair adds the cells that the pair does not hold, and no other.
+                    clock_option=aisim_vllm_plan(plan)
+                    and any(row.get("cell_id") not in published_cells for row in rows),
+                )
+            )
         if skipped_cells:
             skipped_set = set(skipped_cells)
             rows = [row for row in rows if row.get("cell_id") not in skipped_set]
             # A median collection also requires its reused cells to follow the same protocol.
             if not median:
                 policies = {row.get("measurement_policy") for row in [*merged, *rows]}
+        _refuse_other_producer_cells(plan, merged, rows, parquet_path)
         # Schema 8 binds every row to the power-window policy, so one pair
         # cannot hold power-window and latency-only rows. Refuse the merge
         # before anything is written; the existing pair stays as committed.
@@ -1149,8 +1467,11 @@ def write_formal_database(
                 "schema_version": 8 if powered else 7,
                 "coordinate_system": "iteration_totals_balanced_v1",
                 "measurement_policy": (
-                    median or (_POWER_POLICIES[plan.backend] if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY)
+                    median
+                    or (VLLM_SELFBENCH_CUDA_POLICY if cuda_timed else None)
+                    or (_POWER_POLICIES[plan.backend] if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY)
                 ),
+                **({"timing_scope": GPU_TIMING_SCOPE} if cuda_timed else {}),
                 "warmup_repeats": GLM_PRODUCER_PROTOCOL["warmup_repeats"] if median else 0,
                 "measurement_repeats": GLM_PRODUCER_PROTOCOL["measurement_repeats"] if median else 1,
                 "row_count": len(merged),
@@ -1166,6 +1487,7 @@ def write_formal_database(
                 "backend_version": version,
             }
             _validate_median_publication(metadata, merged, plan.backend)
+            _validate_cuda_publication(metadata, merged, plan.backend)
             dense_cells = sorted(
                 {
                     row["cell_id"]

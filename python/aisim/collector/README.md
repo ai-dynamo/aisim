@@ -191,8 +191,12 @@ in [the September 17 campaign](trtllm/gym-profiles-20260917.md).
 
 Use the dedicated `python3 -m collector.fpm_forward` entry point for
 whole-forward campaigns. `--backend` selects the engine: `vllm`, the default of
-this entry point, runs Dynamo's vLLM worker as described here, and `sglang` runs
-SGLang's own engine as described under [SGLang cells](#sglang-cells). The
+this entry point, runs vLLM's engine as described here, and `sglang` runs
+SGLang's own engine as described under [SGLang cells](#sglang-cells). A vLLM
+cell is produced by AISim's own launcher in a stock vLLM image by default, or by
+Dynamo's vLLM worker with `--fpm-vllm-producer dynamo`, which needs a Dynamo
+vLLM runtime image whose worker has `--benchmark-mode`; see
+[vLLM producers](#vllm-producers). The
 compatibility route
 `python3 collector/collect.py --ops fpm_forward` remains supported and must be
 selected alone. Both routes require a resolved model, `--gpu`, and
@@ -200,11 +204,11 @@ selected alone. Both routes require a resolved model, `--gpu`, and
 design from the model's AIC attention cases, asks Generator for three rendered
 artifacts per cell — a keepalive Pod, LeaderWorkerSet, or Grove PodCliqueSet
 manifest plus `fpm_env.sh` and a thin engine-launch `run.sh` — stages them with
-its own in-pod runtime `fpm_exec.sh` (etcd lifecycle, result gate and checker,
-completion barrier, exit-code policy), and publishes the formal table only
-after every frozen cell passes.
-For multinode runs, select the installed controller with
-`--fpm-orchestrator lws|grove`. Start with `--plan-only` or a one-cell
+its own in-pod runtime `fpm_exec.sh` (etcd lifecycle for Dynamo's worker,
+result gate and checker, completion barrier, exit-code policy), and publishes
+the formal table only after every frozen cell passes.
+For multinode runs, which need Dynamo's vLLM worker, select the installed
+controller with `--fpm-orchestrator lws|grove`. Start with `--plan-only` or a one-cell
 `--smoke --limit 1` run. `--smoke` without `--limit` runs the first cell of
 each phase that the plan collects, and `--smoke --limit N` runs the first
 `N` cells of the plan.
@@ -222,8 +226,9 @@ identity label. It may be a custom string such as `my-vllm-patch-3` and need not
 match the installed vLLM package version. The collector retains the actual
 container version separately in `collector-provenance.json` under
 `runtime.backend_version`; runtime capability, benchmark-schema, topology and
-precision checks still apply. An optional Dynamo version is provenance only and
-does not select FPM templates or resolve the backend version. See the
+precision checks still apply. An optional Dynamo version is provenance of a
+Dynamo-producer campaign only and does not select FPM templates or resolve the
+backend version. See the
 [onboarding version contract](../../../docs/perf-model/fpm-self-service/implementation.md#plan-preview-and-explicitly-execute)
 for guided setup, omitted-version detection inside the target image, and
 publication identity.
@@ -270,7 +275,8 @@ schema versions (2, and 3 with a power window) through the rendered
 and completion in-pod without a Collector-side text patch. It does not inspect
 the power block: the pod preflight rejects an image that does not record window
 step timings, and the Collector's native artifact reader rejects a schema-3
-power block without `step_wall_times_s`. `--fpm-measure-power` (default on, except with
+power block without `step_wall_times_s`. `--fpm-measure-power` (default on for Dynamo's vLLM worker
+only; off and refused for [AISim's vLLM launcher](#vllm-producers) and with
 `--backend sglang`; never run by `--smoke`) requests the per-point power window and publishes `power_w`; see the
 [onboarding guide](../../../docs/perf-model/fpm-self-service/implementation.md#how-the-collection-grid-is-determined)
 for its requirements and publication rules. Formal
@@ -309,7 +315,8 @@ them to a clean destination.
 
 To resume a campaign created before power collection was introduced, pass
 `--no-fpm-measure-power` along with its original arguments and `--resume`.
-The default now enables power, which changes the frozen plan and produces
+Such a campaign is a Dynamo-producer campaign, for which the default now
+enables power; that changes the frozen plan and produces
 `FPM checkpoint does not match the current frozen plan` for that archived
 campaign. Keep power enabled only in a new campaign; do not edit the old
 plan or checkpoint to bypass the mismatch.
@@ -317,6 +324,178 @@ plan or checkpoint to bypass the mismatch.
 `run-manifest.json` schema v2 is invocation-scoped: its `attempts` include the
 attempt ID, timestamps, final status, and partial phase timings for failed
 attempts; a no-op resume writes no historical attempts.
+
+### vLLM producers
+
+One of two producers measures a vLLM cell. `--fpm-vllm-producer` selects it:
+
+| | `aisim` (default) | `dynamo` |
+| --- | --- | --- |
+| What a cell starts | `runtime/vllmbench_preflight.py`, then `runtime/vllmbench_launcher.py`, by path, with every `runtime/vllmbench_*.py` staged beside them. The launcher builds vLLM's engine in its own process and runs the benchmark through its own scheduler class. No Dynamo worker, no etcd. | `python3 -m dynamo.vllm` in benchmark mode, with etcd and the Dynamo preflight. |
+| Image | A stock vLLM image. The plan must name it: `--generator-set K8sConfig.k8s_image=<image>` on Kubernetes, `--fpm-slurm-container-image` on Slurm. Without one the cell is refused, because the Generator's default is a Dynamo image. On Slurm the archived `k8s_deploy.yaml` of an AISim cell names the image of `--fpm-slurm-container-image` (the manifest is not applied there); a Dynamo cell keeps the manifest as the Generator renders it. The launcher starts on release 0.33.0 or later and refuses an older one. **Tested: 0.34.0 and 0.35.0** (`TESTED_VERSIONS` in `runtime/vllmbench_artifact.py`): real engines ran on 0.35.0 with the GPU time and on the host clock, and on 0.34.0 on the host clock. Release 0.33 was not run. On a release outside the tested set the launcher prints `not a tested version`, writes `producer.vllm_version_tested: false` into the rank file and goes on; the collector then logs a warning and records `producer_vllm_version_tested: false` in the cell's collection summary. Every run used the vLLM package without Dynamo, in a virtual environment or in a container made from one; no published vLLM container image was pulled ([evidence record](../../../benchmarks/evidence/fpm_vllmbench_gpu_timing_20261210/README.md)). | A Dynamo vLLM runtime image whose worker has `--benchmark-mode`, the vLLM self-benchmark of Dynamo (`python3 -m dynamo.vllm --benchmark-mode`). The in-pod preflight refuses any other image before the model loads. |
+| Executor | Every cell passes `--distributed-executor-backend mp`: each model worker is a process of its own. | The same flag. |
+| What a row's `latency_ms` is | GPU step time on vLLM 0.35.0 and later, host-clock wall time below; see the clock below. | Host-clock wall time of the iteration. |
+| Power | Not measured. `--fpm-measure-power` is off by default and refused. | Measured by default (`--fpm-measure-power`). |
+| Nodes per cell | One. | One or several. |
+| Attention DP | The ranks of a cell step together through the launcher's own synchronizer, and a row holds the largest rank value. The ranks share one clock. Under `auto`, when one rank has no GPU timing from the start, the others give theirs up before the first step, and every rank file says `gpu_timing.status: unavailable` with a reason (the rank's own, or `rank N: gpu_timing_unavailable` on a rank that gave it up); when a rank loses its GPU timing during the run, every rank file says `invalid`. Either way every rank finishes on the host clock, the launcher merges the rank files, and the collector reads them as host-clock files. Under `cuda-event` the run fails in both cases. The ranks of one launcher, which is what a cell starts, get one configuration and decide alike; ranks of launchers started by hand can differ from the start. Real engines ran attention DP with two ranks on one node, with and without expert parallelism, also with the launcher's files as they stand ([evidence record](../../../benchmarks/evidence/fpm_vllmbench_gpu_timing_20261210/README.md#two-gpus-on-the-later-states)). Not run: more than two ranks, attention DP together with tensor parallelism above 1, ranks of several launchers or nodes, and a DP cell exactly as the collector renders it ([limits of those runs](../../../benchmarks/evidence/fpm_vllmbench_gpu_timing_20261210/README.md#limits-of-the-later-two-gpu-runs)). | Dynamo's synchronizer, on one or several nodes. |
+
+The producer is part of the frozen plan. A plan of `aisim` records
+`options.vllm_producer`, `point_source: aisim_vllm_self_benchmark` and the
+launcher's scheduler class as `point_generation.owner`, so its hash and its
+cell IDs differ from those of a Dynamo plan of the same configuration. A plan
+that was saved before the option existed holds none of these keys and is a
+Dynamo plan: `--resume` without `--fpm-vllm-producer` keeps the producer of the
+archived plan, and a changed producer is a new campaign. When the archived plan
+of an existing checkpoint cannot be read, the default producer is planned and a
+warning says so; a checkpoint that does not match a plan of the AISim producer
+is then refused with `FPM checkpoint does not match the current frozen plan:
+the plan was built for the vLLM producer 'aisim'; when the campaign of the
+checkpoint was collected by the other producer, resume it with
+--fpm-vllm-producer`. The refusal under a Dynamo plan carries no such hint.
+The option does not apply to `--backend sglang` and is refused there.
+
+**The clock of an AISim plan.** One plan collects on one clock. The plan
+derives it from its vLLM version (`--fpm-runtime-backend-version`, else the
+`--fpm-backend-version` label), freezes it as `options.timing_source` and
+passes it to the preflight and to every cell (`--benchmark-timing-source`).
+`--fpm-timing-source` overrides the derived value and requires the `aisim`
+producer. A plan whose runtime version (`--fpm-runtime-backend-version`) is a
+release below 0.35.0 refuses `--fpm-timing-source cuda-event` when the plan is
+made; a plan that names a label only is planned, and its pods fail when the
+image has no GPU iteration timing. The collector holds every rank file against
+the clock of its plan: a cell whose launcher ran with another
+`--benchmark-timing-source` than the plan freezes, or whose rank files carry no
+`gpu_timing` block, fails when it is collected and is not published.
+
+| Clock | Derived for | What the cell records and publishes |
+| --- | --- | --- |
+| `cuda-event` | vLLM 0.35.0 and later | vLLM's own CUDA-event time of each engine step, from the start of the worker's `execute_model` to the return of `sample_tokens`. The two events are recorded on the CUDA stream of the worker that returns the output, and the time is the distance between them as the GPU reaches them: the forward pass and sampling with the gaps in which the host submits the step, without scheduling, hand-over or detokenization. The launcher writes it as `gpu_time` beside the unchanged host-clock `wall_time`, and the row's `latency_ms` is the maximum `gpu_time` over the ranks. The pair carries `measurement_policy: vllm_selfbench_ar_model_step_cuda_v1` and `timing_scope: model_step_cuda` ([contract](../../../docs/perf-model/methods/whole-forward.md#native-cuda-measured-rows)). A cell fails when the engine does not provide the GPU time. |
+| `host` | vLLM below 0.35.0, pre-releases of 0.35.0 included | The host-clock wall time only, as Dynamo's worker records it. The rows are published as those of a latency-only Dynamo cell (`dynamo_native_single_sample_v1`, schema 7). |
+| `auto` | A version label that is no release number, such as `my-vllm-patch-3`, or a plan that names no version | The GPU time when the engine provides it, else the host clock, with the reason in the rank file (`gpu_timing.reason`). |
+
+A cell is published on the GPU time only when every rank file of the cell
+reports `gpu_timing.status: complete`. The reader also holds the GPU time
+against the host interval that encloses it: the GPU time of a recorded step
+whose host interval runs from `schedule()` to the step's output (timing basis
+`schedule_to_output`: every prefill step and the admission step of a decode
+point) may not exceed that interval by more than 1 ms; an `inter_output` step
+has no such bound. One published pair holds one measurement
+policy, so the collector refuses to put GPU-timed rows into a pair of
+host-clock rows, or the other way round, and leaves the pair unchanged. The
+refusal names both policies and the ways out: collect every cell of the pair
+on one clock (`--fpm-timing-source`), or keep both tables. There are two ways
+to keep both: `--resume` with another `--fpm-database-root` publishes the
+collected cells as they are into another tree, and another
+`--fpm-backend-version` label is a new plan, which collects every cell again.
+The rule is one of the
+timing scope: a published pair of another model-step CUDA policy (sidecar
+`timing_scope: model_step_cuda`), of the power window or of a median policy
+takes no row of this producer on either clock; the refusal then names both
+policies and the two ways to keep both tables, and advises no clock. The
+advice to collect on the clock of the pair is given to a plan of the AISim
+producer only, and only when the plan brings a cell that the pair does not
+hold. The collector also refuses a cell whose configuration the other
+producer has already published into the pair; that refusal comes first,
+whatever the clock of the incoming rows and the policy of the pair.
+Repeatability compares a GPU-timed source collection on the GPU time
+(`timing_metric: gpu_time`).
+
+**The executor of a launcher run.** The host clock of a decode point depends
+on the executor. With vLLM's in-process executor (`UniProcExecutor`, vLLM's
+choice for one worker when no backend is named) the engine thread submits
+every step itself, and the last step of a decode point, the one its
+`wall_time` is taken from, has no submission after it: its host-clock interval
+can read short, by no more than the host time that submits a step. With worker
+processes the interval is the step
+([two clocks](../../../docs/perf-model/methods/whole-forward.md#native-cuda-measured-rows)).
+A collector cell always names `mp`. The launcher started by hand does the
+same: a command without `--distributed-executor-backend` is run with `mp`, and
+a backend that the command names is kept. The backend of the engine is
+recorded as `engine.distributed_executor_backend` in the `launcher` entry of
+the merged file and of every rank file that the launcher accepted, with
+`engine.distributed_executor_backend_defaulted`; the rank file of a run that
+the launcher refuses stays as the scheduler wrote it, without the entry; a run
+that fails while the launcher writes its files can leave rank files that
+already carry it; and a failed rank file that the launcher writes itself holds
+the same facts under `producer.engine`. When the engine runs the worker inside
+EngineCore (`uni`, `external_launcher`, or the import path of vLLM's
+`UniProcExecutor` or of a subclass) the launcher prints one `WARNING`: the
+host-clock `wall_time` of the last step of a decode point can then read short,
+and `gpu_time`, where the run has it, is not affected. The points, the steps
+and the step a point's time is taken from are the same with every backend, so
+host rows stay comparable with those of Dynamo's worker. Because the launcher
+sets `mp` before vLLM builds its config, vLLM's own choice for a command that
+names no backend does not run: a command whose tensor-parallel and
+pipeline-parallel workers outnumber the GPUs of the node is not refused when
+the config is built but fails at the engine build (`engine_failed`, exit code
+65), and vLLM does not pick its Ray executor by itself, so a command that
+wants it names `--distributed-executor-backend ray`.
+
+**How a launcher run ends.** The launcher exits with 0 for a complete run, 64
+for a command that it refuses before the engine is built, 65 for a failed run,
+66 when the soft deadline left a partial merged file and 70 for an internal
+error. A failure leaves one line `[vllmbench] FAILED: <reason>` on stderr and
+a failed rank file at every rank path that holds none (a few refusals of the
+command itself, such as an unknown benchmark mode, leave no file); a rank file
+that the scheduler wrote is kept as it is. When the engine ends early and a
+scheduler has left a failed rank file, the line names the file and its reason
+(`Failed rank files: ...`); under `cuda-event` a rank whose scheduler finds no
+GPU timing writes such a file before it fails. The launcher's own lines name
+the timing source that it asked the engine for and no clock at the end. The
+clock a run ended on is in its files: `gpu_timing.status` of every rank file
+and of the merged file says `complete` for GPU timing, and `unavailable` or
+`invalid` with the reason for the host clock; `timing` of the `launcher` entry
+keeps what the launcher decided before the engine was built. A rank file that is JSON and
+not a rank artifact is a failed run as well, and the launcher prints the
+traceback of what the file broke, so that a defect of the merge can be told
+from a damaged file. The preflight that a cell runs before the launcher
+refuses an image before the model is loaded when its vLLM lacks a name that
+the benchmark uses. That includes a vLLM in which `SchedulerOutput`,
+`NewRequestData` or `CachedRequestData`, which the scheduler builds by hand,
+has a field without a default that the scheduler does not pass. The launcher
+sets vLLM's `--scheduler-cls` itself: a value that does not name
+`VllmBenchScheduler` is refused; one that does must be a subclass of that
+class, which the launcher cannot check, and a class that is no subclass ends
+the run with `benchmark_timeout` (exit code 65) once `--benchmark-timeout` and
+the grace after it have passed. A positive `--shutdown-timeout` does not put
+the engine into vLLM's drain mode: the launcher builds EngineCore to abort at
+a shutdown, so that a stop ends the sweep at once with a failed rank file, and
+keeps the value as the time the engine processes get to exit.
+
+**What the AISim producer does not do yet.** Each of these is refused when the
+plan is made, with a message that names `--fpm-vllm-producer dynamo`. That way
+out needs a Dynamo vLLM runtime image whose worker has `--benchmark-mode`
+(the Image row above):
+
+- power (`--fpm-measure-power`);
+- runtime observers: an instrumentation bundle (`--fpm-runtime-instrumentation`,
+  `--fpm-runtime-launch`, `--fpm-runtime-configuration`) and the memory
+  observation of a profile with pending memory on an audited vLLM release.
+  That refusal reads the observed runtime version
+  (`--fpm-runtime-backend-version`); a plan that names a data label only is
+  planned;
+- the DeepSeek-V4.1 real-KV and GLM-5.3-Flash prefix-seed producer adapters,
+  Kimi K3.1, and any other model with an FPM execution identity;
+- a pinned backend identity (`--fpm-moe-backend`, `--fpm-enable-eplb`), which
+  the collector verifies against the resolved-config dump that only Dynamo's
+  worker writes. An attention-backend pin (`--fpm-attention-backend`) is
+  planned for Kimi K3.1 alone and eager execution (`--fpm-enforce-eager`) for
+  DeepSeek V4.1 alone, the models of the item above; on any other model
+  planning refuses them for either producer, with a message that names no
+  producer;
+- a vLLM runtime version (`--fpm-runtime-backend-version`) older than 0.33.0.
+  A plan that names no runtime version is planned, and the launcher refuses
+  an older vLLM in the pod;
+- a cell with more GPUs than one node of the system holds, which the
+  Generator would spread over several nodes. The builder refuses such a cell
+  again when it is rendered.
+
+No execution observer runs in an AISim cell, so
+the effective-execution inspection of the collection-quality checks reports
+`incomplete` for it, as it does for a vLLM release without audited observers.
+Repeatability then keeps the raw samples of every point, leaves the points
+`unestablished` and cannot qualify the table.
+A speculative execution profile is refused for either producer.
 
 ### SGLang cells
 
@@ -328,7 +507,7 @@ cells, the TEP cells and the DEP cells of an MoE model
 with no Dynamo worker and no etcd. The launcher builds SGLang's engine in its
 own process, plans the points from the limits and CUDA graph sizes that engine
 reports, and writes the rank and merged artifacts of the same result schema as
-the vLLM producer. Staging, the in-pod gate, validation and publication are
+the vLLM producers. Staging, the in-pod gate, validation and publication are
 therefore the ones described above, and the rows are published with
 `backend: sglang` under the same measurement policy.
 
@@ -384,7 +563,8 @@ Repeatability validation and the runtime probe remain vLLM only.
 
 An SGLang plan measures no power. The launcher has no power window, so
 `--fpm-measure-power` is off by default for this backend, where it is on by
-default for vLLM, and is refused when it is given. The rows of an SGLang table
+default only for Dynamo's vLLM worker (`--fpm-vllm-producer dynamo`), and is
+refused when it is given. The rows of an SGLang table
 therefore carry no `power_w`, as those of a vLLM campaign collected with
 `--no-fpm-measure-power`, the saved plan holds no `measure_power`, and the
 table is published with metadata schema 7. The option is refused and not
@@ -534,8 +714,9 @@ serving deployment, and the last two apply to DEP cells only
   accepts two SGLang releases, and neither is the collector's operator pin
   (`0.5.21` in `framework_manifest.yaml`). The formal FPM path does not consult
   that pin for any backend.
-- Power (`planner.py`, `_require_sglang_launcher_inputs`). A vLLM plan
-  measures the GPU power of each point by default. An SGLang plan measures
+- Power (`planner.py`, `_require_sglang_launcher_inputs`). A vLLM plan of
+  Dynamo's worker (`--fpm-vllm-producer dynamo`) measures the GPU power of each
+  point by default. An SGLang plan measures
   none, and the option that asks for it is refused.
 - KV cache of a `bfloat16` cell (`sglang_fpm_builder.py`). A cell whose
   KV-cache dtype is `bfloat16` passes `--kv-cache-dtype auto`, as the

@@ -3,10 +3,16 @@
 
 """Independent native sweep repetitions with auditable measurement evidence.
 
-AISim selects coordinates already measured by the source campaign. Dynamo
-owns their admission and execution through its existing explicit-point API:
-https://github.com/ai-dynamo/dynamo/blob/b83b1d9304ebfc624709ac46db32b1b6f1ff1615/components/src/dynamo/vllm/benchmark_points.py
-No runtime scheduler implementation is copied or replaced here.
+AISim selects coordinates already measured by the source campaign. The producer
+of the source plan owns their admission and execution through its explicit-point
+API: Dynamo's vLLM worker
+(https://github.com/ai-dynamo/dynamo/blob/b83b1d9304ebfc624709ac46db32b1b6f1ff1615/components/src/dynamo/vllm/benchmark_points.py)
+or AISim's vLLM launcher, which reads the same manifest. No runtime scheduler
+implementation is copied or replaced here.
+
+The time that is judged is the time the source campaign published: the GPU time
+of the model step for a campaign whose GPU timing is complete, and the
+scheduler's wall time for every other one.
 """
 
 from __future__ import annotations
@@ -244,6 +250,20 @@ def _regime(measurement: NativePointMeasurement) -> tuple[Any, ...]:
     )
 
 
+def _gpu_times(prefix: str, measurement: NativePointMeasurement) -> dict[str, Any]:
+    """The GPU time of a point of a GPU-timed collection, the slowest rank as for the wall time; else nothing.
+
+    A point of a host-clock collection gets no key, so the frozen plan and the evidence of such a campaign keep
+    the form they had before GPU timing existed.
+    """
+    if measurement.rank_gpu_times is None:
+        return {}
+    return {
+        f"{prefix}gpu_time_seconds": max(value for _, value in measurement.rank_gpu_times),
+        f"{prefix}rank_gpu_times": [list(value) for value in measurement.rank_gpu_times],
+    }
+
+
 def _select_points(collection: NativeCollection, limit: int | None, *, cell_id: str) -> list[dict[str, Any]]:
     """Cover extremes and regime/boundary representatives with a fixed budget."""
     points = sorted(
@@ -313,6 +333,7 @@ def _select_points(collection: NativeCollection, limit: int | None, *, cell_id: 
             "source_point": points[index].point,
             "source_wall_time_seconds": max(value for _, value in points[index].rank_wall_times),
             "source_rank_wall_times": [list(value) for value in points[index].rank_wall_times],
+            **_gpu_times("source_", points[index]),
             "kv_seed_regime": points[index].kv_seed_regime,
             "selection_reasons": sorted(roles[index]) if limit is not None else ["full_native_sweep"],
         }
@@ -581,6 +602,7 @@ def _sample_evidence(plan: FPMCollectionPlan, selected: dict[str, Any], director
             key: {
                 "wall_time_seconds": max(value for _, value in item.rank_wall_times),
                 "rank_wall_times": [list(value) for value in item.rank_wall_times],
+                **_gpu_times("", item),
                 "point": item.point,
                 "kv_seed_regime": item.kv_seed_regime,
             }
@@ -962,7 +984,23 @@ def _summarize(frozen: dict[str, Any], report: dict[str, Any]) -> None:
                     "status": "mismatch" if cell["execution"]["status"] == "failed" else "unestablished",
                     "reasons": [*source_comparison["reasons"], "source worker execution is not qualified"],
                 }
-            raw_values = [item["evidence"]["points"][key]["wall_time_seconds"] for item in measured]
+            # The judged time is the one the source published: its GPU time when its GPU timing was complete.
+            gpu_timed = "source_gpu_time_seconds" in point
+            metric = "gpu_time_seconds" if gpu_timed else "wall_time_seconds"
+            source_seconds = point[f"source_{metric}"]
+            observed = [item["evidence"]["points"][key] for item in measured]
+            if gpu_timed and any(metric not in sample for sample in observed) and comparable != "mismatch":
+                # compare_measurements reports a differing GPU-timing status of two runs; this covers a
+                # sample whose evidence predates that rule.
+                comparable = "mismatch"
+                comparisons.append(
+                    {
+                        "status": "mismatch",
+                        "reasons": ["a fresh sample has no GPU time for a GPU-timed source"],
+                        "scope": "timing clock of the source and of every fresh sample",
+                    }
+                )
+            raw_values = [sample[metric] for sample in observed if metric in sample]
             # Raw timings remain visible even when identity cannot be established;
             # they must not be pooled into a qualified numerical population.
             values = raw_values if comparable == "comparable" else []
@@ -970,11 +1008,11 @@ def _summarize(frozen: dict[str, Any], report: dict[str, Any]) -> None:
             median = statistics.median(values) if values else None
             stddev = statistics.stdev(values) if len(values) >= 2 else None
             cv = stddev / mean if stddev is not None else None
-            inclusive = [point["source_wall_time_seconds"], *values]
+            inclusive = [source_seconds, *values]
             inclusive_stddev = statistics.stdev(inclusive) if values else None
             inclusive_cv = inclusive_stddev / statistics.mean(inclusive) if inclusive_stddev is not None else None
             difference = (
-                abs(median / point["source_wall_time_seconds"] - 1)
+                abs(median / source_seconds - 1)
                 if median is not None and source_comparison["status"] == "comparable"
                 else None
             )
@@ -996,6 +1034,8 @@ def _summarize(frozen: dict[str, Any], report: dict[str, Any]) -> None:
                     "key": key,
                     "coordinates": point["coordinates"],
                     "source_wall_time_seconds": point["source_wall_time_seconds"],
+                    # Named only for a GPU-timed source: the samples and statistics below are then GPU times.
+                    **({"timing_metric": "gpu_time", "source_gpu_time_seconds": source_seconds} if gpu_timed else {}),
                     "raw_samples_seconds": raw_values,
                     "samples_seconds": values,
                     "sample_count": len(values),
@@ -1085,7 +1125,11 @@ def _summarize(frozen: dict[str, Any], report: dict[str, Any]) -> None:
         source_qualification={
             "status": source_status,
             "source_agreement_threshold": frozen["policy"]["source_agreement_threshold"],
-            "agreement_metric": "abs(fresh_median / source_wall_time - 1)",
+            "agreement_metric": (
+                "abs(fresh_median / source_gpu_time - 1)"
+                if points and all(point.get("timing_metric") == "gpu_time" for point in points)
+                else "abs(fresh_median / source_wall_time - 1)"
+            ),
             "scope": "original_source" if full_grid else "bounded_subset_cannot_qualify_full_source",
         },
         execution={

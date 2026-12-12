@@ -24,7 +24,7 @@ from .test_support_serving_validation import materialized_workload  # noqa: F401
 from .test_support_validation import validation_case  # noqa: F401
 from .test_support_validation_workflow import quality_case  # noqa: F401
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 
 def _read(case):
@@ -78,6 +78,44 @@ def test_readiness_rejects_measure_power_mismatch(quality_case, monkeypatch, bou
         }
     else:
         assert "saved collection differs from the reviewed onboarding request" in " ".join(report["blockers"])
+
+
+@pytest.mark.parametrize("quality_case", [{"measure_power": False}], indirect=True, ids=["dynamo-campaign"])
+def test_bound_readiness_rejects_the_plan_of_the_other_vllm_producer(quality_case, monkeypatch):
+    from aisim.support.schema import SupportRequest
+
+    case = quality_case
+    request = case["request"]
+    # A campaign of Dynamo's worker, whose saved plan names no producer.
+    assert "vllm_producer" not in json.loads((case["campaign"] / "collection-plan.json").read_text())["options"]
+    # This fixture supplies native timing artifacts; runtime-memory compatibility is independent of the producer.
+    monkeypatch.setattr("aisim.support.runtime.verify_collection_runtime_bindings", lambda *_: {"status": "compatible"})
+    bindings = [
+        {
+            "phase": cell.workload_kind,
+            "plan": {"path": str(case["campaign"] / "collection-plan.json")},
+            "checkpoint": {"path": str(case["checkpoint"])},
+        }
+        for cell in case["plan"].cells
+    ]
+
+    def read(producer):
+        payload = request.model_dump(mode="json")
+        if producer is not None:
+            payload["collection"]["vllm_producer"] = producer
+        value = SupportRequest.model_validate(payload)
+        return assess_readiness(value, case["root"], case["checkpoint"].parent, runtime_bindings=bindings)
+
+    # The request that names no producer was planned for Dynamo's worker, and so was the one that names it.
+    assert request.collection.vllm_producer is None
+    assert read(None)["ready_for_full_collection"]
+    assert read("dynamo")["ready_for_full_collection"]
+    # The campaign of Dynamo's worker is not the evidence of a request of AISim's launcher.
+    report = read("aisim")
+    assert report["status"] == "blocked" and not report["ready_for_full_collection"]
+    assert set(report["blockers"]) == {
+        f"{phase}: vllm_producer differs from the request" for phase in request.collection_phases
+    }
 
 
 def _decode(report):

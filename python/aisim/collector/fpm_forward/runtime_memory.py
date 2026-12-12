@@ -136,6 +136,8 @@ def cell_from_dict(payload: dict[str, Any]) -> FPMCell:
             execution_identity=execution,
             glm_producer_digests=digests,
             input_text_sha256=input_text_sha256,
+            # Every saved cell names its point source; the cell refuses a name it does not know.
+            point_source=payload["point_source"],
         )
     except (KeyError, TypeError) as error:
         raise ValueError(f"invalid saved FPM cell: {error}") from error
@@ -224,6 +226,9 @@ class _SavedOptions:
     worker_type: str | None = None
     benchmark_points_sha256: str | None = None
     slurm_container_image: str = ""
+    # The clock a plan of AISim's vLLM producer freezes; publication holds the rank files against it
+    # (database.py ``require_plan_clock``). None for every other plan, which saves no such key.
+    timing_source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,6 +289,7 @@ def saved_plan_identity(payload: dict[str, Any]) -> SavedCollectionIdentity:
             measure_power=payload["options"].get("measure_power") is True,
             benchmark_points_sha256=points["sha256"] if points is not None else None,
             slurm_container_image=payload["options"].get("slurm_container_image") or "",
+            timing_source=payload["options"].get("timing_source"),
         ),
         cells=tuple(cell_from_dict(item) for item in payload["cells"]),
         capability=_SavedCapability(

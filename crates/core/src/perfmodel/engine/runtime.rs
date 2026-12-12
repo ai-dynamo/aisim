@@ -9608,7 +9608,18 @@ pub(crate) mod tests {
         use crate::perf_database::fpm_forward::tests::{
             NativeCudaSampleSpec, default_rows, write_pair,
         };
-        for ar in [true, false] {
+        // (policy, KV seed regime of every row); `None` keeps the single-sample table.
+        for ar in [
+            Some((
+                crate::perf_database::fpm_forward::FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY,
+                "real_kv",
+            )),
+            Some((
+                crate::perf_database::fpm_forward::FPM_SELFBENCH_AR_CUDA_MEASUREMENT_POLICY,
+                "skip:dense_model_content_insensitive",
+            )),
+            None,
+        ] {
             let tmp = tempfile::tempdir().unwrap();
             let (spec, db) = fpm_hybrid_spec(
                 tmp.path(),
@@ -9617,14 +9628,14 @@ pub(crate) mod tests {
                 vec![generation_ops().remove(0)],
                 vec![],
             );
-            if ar {
+            if let Some((policy, regime)) = ar {
                 let rows: Vec<_> = default_rows()
                     .into_iter()
                     .map(|mut row| {
                         row.execution = Some(["", "full", "none", "text"]);
-                        row.kv_seed_regime = Some("real_kv");
+                        row.kv_seed_regime = Some(regime);
                         row.native_cuda = Some(NativeCudaSampleSpec {
-                            policy: crate::perf_database::fpm_forward::FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY,
+                            policy,
                             scope: "model_step_cuda",
                             reduction: "single_sample",
                             source_sample_count: 1,
@@ -9637,10 +9648,11 @@ pub(crate) mod tests {
             let engine = Engine::build(spec, Arc::new(db)).unwrap();
             let result =
                 engine.validate_forward_pass_readiness(crate::ForwardPassWorkerType::Decode);
-            if ar {
+            if let Some((policy, _)) = ar {
+                let message = result.unwrap_err().to_string();
                 assert!(
-                    result.unwrap_err().to_string().contains("verify_width=2"),
-                    "AR table must reject a speculative verify step"
+                    message.contains(&format!("verify_width=2 cannot use {policy} timings")),
+                    "AR table must reject a speculative verify step: {message}"
                 );
             } else {
                 result.unwrap();

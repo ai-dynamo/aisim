@@ -27,7 +27,7 @@ from aisim.support.schema import FPMDeployment, SupportRequest
 
 from .test_onboard_model_config import _args, _files
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 
 @pytest.fixture

@@ -1,0 +1,1482 @@
+{
+  "schema_version": 2,
+  "artifact_type": "merged",
+  "producer": {
+    "name": "aisim_vllmbench",
+    "artifact_format": 1,
+    "written_by": "scheduler",
+    "scheduler": "vllmbench_scheduler.VllmBenchScheduler",
+    "vllm_version": "0.35.0",
+    "tested_versions": [
+      "0.34.0",
+      "0.35.0"
+    ],
+    "vllm_version_tested": true
+  },
+  "status": "complete",
+  "valid": true,
+  "usable": true,
+  "stop_reason": null,
+  "timing_valid": true,
+  "run_id": "d3f8928d2b44474fabbb0452cd9141f2",
+  "grid_digest": "52fde0df967a0503571db6917216eeec0c849086c8e0793e64ca1996c9fc6ec0",
+  "timing": {
+    "started_at": "2026-12-11T05:50:52.891791Z",
+    "completed_at": "2026-12-11T05:50:53.086817Z",
+    "benchmark_elapsed_seconds": 0.19499483797699213,
+    "measured_iteration_seconds": 0.03570528840646148,
+    "measured_gpu_iteration_seconds": 0.034742207527160646,
+    "rank_benchmark_elapsed_seconds": {
+      "0": 0.19499483797699213
+    }
+  },
+  "gpu_timing": {
+    "requested": "cuda-event",
+    "status": "complete",
+    "reason": null,
+    "source": "vllm_iteration_record",
+    "timing_scope": "model_step_cuda",
+    "clock": "cuda_event",
+    "span": "execute_model_start_to_sample_tokens_return"
+  },
+  "dp": {
+    "ranks": [
+      0
+    ],
+    "source_ranks": [
+      0
+    ],
+    "managed_size": 1,
+    "global_size": 1
+  },
+  "synchronization": {
+    "enabled": false,
+    "coordinator_rank": 0,
+    "port": null
+  },
+  "coverage": {
+    "expected_points": 3,
+    "completed_points": 3,
+    "skipped_points": 0
+  },
+  "config": {
+    "mode": "prefill",
+    "randomize_kda_state": false,
+    "hybrid_live_state": false,
+    "warmup_iterations": 5,
+    "output_path": "/results/benchmark.json",
+    "timeout": 10800,
+    "prefill_max_new_token_samples": 64,
+    "prefill_max_kv_read_token_samples": 16,
+    "decode_max_kv_read_token_samples": 128,
+    "decode_max_batch_size_samples": 128,
+    "prefix_max_batch_size_samples": 3,
+    "max_batch_size": null,
+    "collect_imbalanced": false,
+    "timing_source": "cuda-event"
+  },
+  "limits": {
+    "max_num_scheduled_tokens": 256,
+    "max_num_running_reqs": 16,
+    "max_model_len": 1024,
+    "block_size": 64,
+    "num_gpu_blocks": 2880,
+    "configured_max_batch_size": 16,
+    "feasible_max_batch_size": 0
+  },
+  "recurrent_state": {
+    "initialization": "unchanged",
+    "policy": null,
+    "uniform_bound": null
+  },
+  "measurement_protocol": {
+    "schema_version": 1,
+    "content_identity": "coordinate_rank_slot_v1",
+    "content_seed": "0",
+    "synthetic_content": "random",
+    "synthetic_pool_tag": "",
+    "prompt_hash_encoding": "uint32_le",
+    "independent_repetitions": 1,
+    "timing_metric": "scheduler_wall_time",
+    "execution_evidence": {
+      "schema_version": 1,
+      "sample_field": "benchmark_sample",
+      "warmup_field": "warmup_evidence",
+      "forward_index_scope": "rank_process",
+      "timing_clock": "process_local_monotonic",
+      "cudagraph_source": "ModelRunnerOutput.cudagraph_stats",
+      "warmup_scope": "request_completion_and_existing_shape_validation"
+    },
+    "input_evidence_scope": "injected_prompt_token_ids",
+    "unobserved": [
+      "sampled_continuation_token_ids",
+      "kv_cache_tensors",
+      "recurrent_state_tensors",
+      "execution_history_equivalence",
+      "warmup_graph_kernel_and_cache_equivalence",
+      "decode_real_kv_chain_warmup_history"
+    ],
+    "preparation": {
+      "warmup_iterations": 5,
+      "prefill_real_seed": true,
+      "decode_real_kv_warmup": true,
+      "giant_kv_threshold": 1000000,
+      "giant_kv_repeats": 3
+    }
+  },
+  "measurement_policy": {
+    "decode": "steady_state_second_step",
+    "prefill": "single_step"
+  },
+  "synthetic_prompts": {
+    "mode": "salted_random",
+    "vocab_size": 151936
+  },
+  "capacity": {
+    "common": {
+      "max_model_len": 1024,
+      "max_num_scheduled_tokens": 256,
+      "max_num_running_reqs": 16,
+      "usable_blocks_without_watermark": 2879,
+      "usable_blocks_with_watermark": 2879,
+      "grid_invariants_digest": "768811417023edbc8891fb115ba604e5dc4c3ee927016f811f871aae0acc8adc",
+      "kvwarm_eligible": false,
+      "gpu_timing_enabled": true
+    }
+  },
+  "cudagraph": {
+    "mode": "FULL_AND_PIECEWISE",
+    "prefill_mode": "PIECEWISE",
+    "decode_mode": "FULL",
+    "max_capture_size": 32,
+    "capture_sizes": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      24,
+      32
+    ],
+    "prefill_capture_sizes": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      24,
+      32
+    ],
+    "decode_capture_sizes": [
+      1,
+      2,
+      4,
+      8,
+      16
+    ]
+  },
+  "engine": {
+    "attention": {
+      "backend_requested": null,
+      "backend_per_kind": {},
+      "mla_prefill_backend_requested": null,
+      "flash_attn_version": null,
+      "use_trtllm_attention": null,
+      "indexer_kv_dtype": null,
+      "indexer_kv_dtype_configured": "auto",
+      "backend_resolved": null,
+      "mla_prefill_backend_resolved": null,
+      "resolution": "pending_worker_probe"
+    },
+    "kv_cache": {
+      "cache_dtype": "bfloat16",
+      "block_size": 64,
+      "enable_prefix_caching": true,
+      "groups": [
+        {
+          "type": "AttentionSpec",
+          "dtype": "bfloat16",
+          "head_size": 128,
+          "num_kv_heads": 8,
+          "block_size": 64,
+          "kv_quant_mode": "NONE",
+          "manager": "FullAttentionManager",
+          "manager_params": {},
+          "sliding_window_reach": 0
+        }
+      ],
+      "kv_cache_layout": "LBNHC",
+      "num_hash_lookahead_tokens": 0
+    },
+    "quantization": {
+      "method": null,
+      "checkpoint_config": null,
+      "quant_config_class": null
+    },
+    "scheduler": {
+      "max_num_batched_tokens": 256,
+      "max_num_seqs": 16,
+      "async_scheduling": false,
+      "enable_chunked_prefill": true,
+      "long_prefill_token_threshold": 0
+    },
+    "model": {
+      "dtype": "bfloat16",
+      "model_type": "qwen3",
+      "architectures": [
+        "Qwen3ForCausalLM"
+      ],
+      "model": "/models/hub/models--Qwen--Qwen3-0.6B/snapshots/c1899de289a04d12100db370d81485cdf75e47ca"
+    },
+    "parallel": {
+      "data_parallel_size": 1,
+      "data_parallel_rank": null,
+      "tensor_parallel_size": 1,
+      "pipeline_parallel_size": 1,
+      "prefill_context_parallel_size": 1,
+      "decode_context_parallel_size": 1,
+      "enable_expert_parallel": false,
+      "enable_eplb": false,
+      "all2all_backend": "allgather_reducescatter",
+      "eplb_config": {
+        "window_size": 1000,
+        "step_interval": 3000,
+        "num_redundant_experts": 0,
+        "draft_num_redundant_experts": null,
+        "log_balancedness": false,
+        "log_balancedness_interval": 1,
+        "use_async": true,
+        "policy": null,
+        "communicator": null,
+        "enable_migration_batching": false
+      }
+    },
+    "speculative": null,
+    "graph": {
+      "cudagraph_mode": "FULL_AND_PIECEWISE",
+      "cudagraph_capture_sizes": [
+        1,
+        2,
+        4,
+        8,
+        16,
+        24,
+        32
+      ],
+      "resolution": "pre_resolution"
+    },
+    "versions": {
+      "vllm": "0.35.0",
+      "vllm_build_commit": "unknown",
+      "python": "3.12.3"
+    },
+    "resolved": null,
+    "resolution": "pending_worker_probe"
+  },
+  "results": [
+    {
+      "point": {
+        "point_type": "prefill",
+        "benchmark_id": 1,
+        "total_prefill_tokens": 128,
+        "total_kv_read_tokens": 0,
+        "batch_size": 1,
+        "expected_cudagraph_mode": "NONE",
+        "expected_capture_size": null,
+        "padding_tokens": null,
+        "sample_reasons": [
+          "explicit",
+          "eager_tail",
+          "geometric_tail"
+        ],
+        "partition": null,
+        "rows": null,
+        "dp_rank": 0
+      },
+      "fpms": [
+        {
+          "version": 1,
+          "worker_id": "",
+          "dp_rank": 0,
+          "counter_id": 1,
+          "wall_time": 0.011891638860106468,
+          "scheduled_requests": {
+            "num_prefill_requests": 1,
+            "sum_prefill_tokens": 128,
+            "var_prefill_length": 0.0,
+            "sum_prefill_kv_tokens": 0,
+            "num_decode_requests": 0,
+            "sum_decode_kv_tokens": 0,
+            "var_decode_kv_tokens": 0.0
+          },
+          "queued_requests": {
+            "num_prefill_requests": 0,
+            "sum_prefill_tokens": 0,
+            "var_prefill_length": 0.0,
+            "num_decode_requests": 0,
+            "sum_decode_kv_tokens": 0,
+            "var_decode_kv_tokens": 0.0
+          },
+          "iteration_id": null,
+          "gpu_time": 0.011571231842041016,
+          "benchmark_measurement": {
+            "schema_version": 1,
+            "point_key": "9f17c9840a4237f2858b74088a59b9ffe4122b7ba8af6434b89b32b355b0c5ff",
+            "dp_rank": 0,
+            "prompts": {
+              "status": "recorded",
+              "requests": [
+                {
+                  "slot": 0,
+                  "num_tokens": 128,
+                  "sha256": "d5586cfbf2bd9c8d16fdad9bfb4ba3ef8826fa87a66cc59361d83423f9bdcd7c"
+                }
+              ],
+              "sha256": "edf04236a1ee31a80b7024fc0ace68c29864f38de52b7f6d6fb8c41b709d0b14"
+            },
+            "preparation": {
+              "grid_digest": "52fde0df967a0503571db6917216eeec0c849086c8e0793e64ca1996c9fc6ec0",
+              "completed_points_before": 0,
+              "kv_seed_regime": "not_applicable",
+              "warmup_records_before": 6
+            },
+            "expected_internal_samples": 1,
+            "raw_fpms": [
+              {
+                "version": 1,
+                "worker_id": "",
+                "dp_rank": 0,
+                "counter_id": 1,
+                "wall_time": 0.011891638860106468,
+                "scheduled_requests": {
+                  "num_prefill_requests": 1,
+                  "sum_prefill_tokens": 128,
+                  "var_prefill_length": 0.0,
+                  "sum_prefill_kv_tokens": 0,
+                  "num_decode_requests": 0,
+                  "sum_decode_kv_tokens": 0,
+                  "var_decode_kv_tokens": 0.0
+                },
+                "queued_requests": {
+                  "num_prefill_requests": 0,
+                  "sum_prefill_tokens": 0,
+                  "var_prefill_length": 0.0,
+                  "num_decode_requests": 0,
+                  "sum_decode_kv_tokens": 0,
+                  "var_decode_kv_tokens": 0.0
+                },
+                "iteration_id": null,
+                "benchmark_sample": {
+                  "sample_index": 0,
+                  "forward_index": 10,
+                  "timing": {
+                    "basis": "schedule_to_output",
+                    "start_monotonic": 3233838.005307345,
+                    "end_monotonic": 3233838.017198984
+                  },
+                  "cudagraph": {
+                    "status": "observed",
+                    "runtime_mode": "NONE",
+                    "num_unpadded_tokens": 128,
+                    "num_padded_tokens": 128,
+                    "num_paddings": 0
+                  },
+                  "scheduler_skip_drafts": false,
+                  "gpu_timing": {
+                    "iteration_index": 10,
+                    "elapsed_ms": 11.571231842041016
+                  }
+                },
+                "gpu_time": 0.011571231842041016
+              }
+            ],
+            "estimate": {
+              "method": "single_step",
+              "raw_sample_indices": [
+                0
+              ]
+            }
+          }
+        }
+      ],
+      "kv_seed_regime": "not_applicable"
+    },
+    {
+      "point": {
+        "point_type": "prefill",
+        "benchmark_id": 2,
+        "total_prefill_tokens": 256,
+        "total_kv_read_tokens": 0,
+        "batch_size": 2,
+        "expected_cudagraph_mode": "NONE",
+        "expected_capture_size": null,
+        "padding_tokens": null,
+        "sample_reasons": [
+          "explicit",
+          "eager_tail",
+          "engine_limit"
+        ],
+        "partition": null,
+        "rows": null,
+        "dp_rank": 0
+      },
+      "fpms": [
+        {
+          "version": 1,
+          "worker_id": "",
+          "dp_rank": 0,
+          "counter_id": 2,
+          "wall_time": 0.011782359797507524,
+          "scheduled_requests": {
+            "num_prefill_requests": 2,
+            "sum_prefill_tokens": 256,
+            "var_prefill_length": 0.0,
+            "sum_prefill_kv_tokens": 0,
+            "num_decode_requests": 0,
+            "sum_decode_kv_tokens": 0,
+            "var_decode_kv_tokens": 0.0
+          },
+          "queued_requests": {
+            "num_prefill_requests": 0,
+            "sum_prefill_tokens": 0,
+            "var_prefill_length": 0.0,
+            "num_decode_requests": 0,
+            "sum_decode_kv_tokens": 0,
+            "var_decode_kv_tokens": 0.0
+          },
+          "iteration_id": null,
+          "gpu_time": 0.011455391883850098,
+          "benchmark_measurement": {
+            "schema_version": 1,
+            "point_key": "36fe54340ab2d1a7e9b396d76b4de3213d63a53ed3758b77c2f6e711deb8895a",
+            "dp_rank": 0,
+            "prompts": {
+              "status": "recorded",
+              "requests": [
+                {
+                  "slot": 0,
+                  "num_tokens": 128,
+                  "sha256": "75d5bae9473c83b172adb217c8bdf64981135e1dbcb390983f871335d9bb1f74"
+                },
+                {
+                  "slot": 1,
+                  "num_tokens": 128,
+                  "sha256": "8459832e662dd64609a2ce8c1b36a62d22f22a2b7b34472c18cc042d067ece72"
+                }
+              ],
+              "sha256": "9dacdea513cef3c7717d53b939d7b0285226ea2ec6d4cd0669b60153f0577338"
+            },
+            "preparation": {
+              "grid_digest": "52fde0df967a0503571db6917216eeec0c849086c8e0793e64ca1996c9fc6ec0",
+              "completed_points_before": 1,
+              "kv_seed_regime": "not_applicable",
+              "warmup_records_before": 6
+            },
+            "expected_internal_samples": 1,
+            "raw_fpms": [
+              {
+                "version": 1,
+                "worker_id": "",
+                "dp_rank": 0,
+                "counter_id": 2,
+                "wall_time": 0.011782359797507524,
+                "scheduled_requests": {
+                  "num_prefill_requests": 2,
+                  "sum_prefill_tokens": 256,
+                  "var_prefill_length": 0.0,
+                  "sum_prefill_kv_tokens": 0,
+                  "num_decode_requests": 0,
+                  "sum_decode_kv_tokens": 0,
+                  "var_decode_kv_tokens": 0.0
+                },
+                "queued_requests": {
+                  "num_prefill_requests": 0,
+                  "sum_prefill_tokens": 0,
+                  "var_prefill_length": 0.0,
+                  "num_decode_requests": 0,
+                  "sum_decode_kv_tokens": 0,
+                  "var_decode_kv_tokens": 0.0
+                },
+                "iteration_id": null,
+                "benchmark_sample": {
+                  "sample_index": 0,
+                  "forward_index": 11,
+                  "timing": {
+                    "basis": "schedule_to_output",
+                    "start_monotonic": 3233838.01926427,
+                    "end_monotonic": 3233838.03104663
+                  },
+                  "cudagraph": {
+                    "status": "observed",
+                    "runtime_mode": "NONE",
+                    "num_unpadded_tokens": 256,
+                    "num_padded_tokens": 256,
+                    "num_paddings": 0
+                  },
+                  "scheduler_skip_drafts": false,
+                  "gpu_timing": {
+                    "iteration_index": 11,
+                    "elapsed_ms": 11.455391883850098
+                  }
+                },
+                "gpu_time": 0.011455391883850098
+              }
+            ],
+            "estimate": {
+              "method": "single_step",
+              "raw_sample_indices": [
+                0
+              ]
+            }
+          }
+        }
+      ],
+      "kv_seed_regime": "not_applicable"
+    },
+    {
+      "point": {
+        "point_type": "prefill",
+        "benchmark_id": 3,
+        "total_prefill_tokens": 64,
+        "total_kv_read_tokens": 192,
+        "batch_size": 1,
+        "expected_cudagraph_mode": "NONE",
+        "expected_capture_size": null,
+        "padding_tokens": null,
+        "sample_reasons": [
+          "explicit",
+          "eager_tail",
+          "geometric_tail",
+          "prefill_real_seed"
+        ],
+        "partition": null,
+        "rows": null,
+        "dp_rank": 0
+      },
+      "fpms": [
+        {
+          "version": 1,
+          "worker_id": "",
+          "dp_rank": 0,
+          "counter_id": 3,
+          "wall_time": 0.012031289748847485,
+          "scheduled_requests": {
+            "num_prefill_requests": 1,
+            "sum_prefill_tokens": 64,
+            "var_prefill_length": 0.0,
+            "sum_prefill_kv_tokens": 192,
+            "num_decode_requests": 0,
+            "sum_decode_kv_tokens": 0,
+            "var_decode_kv_tokens": 0.0
+          },
+          "queued_requests": {
+            "num_prefill_requests": 0,
+            "sum_prefill_tokens": 0,
+            "var_prefill_length": 0.0,
+            "num_decode_requests": 0,
+            "sum_decode_kv_tokens": 0,
+            "var_decode_kv_tokens": 0.0
+          },
+          "iteration_id": null,
+          "gpu_time": 0.011715583801269532,
+          "benchmark_measurement": {
+            "schema_version": 1,
+            "point_key": "f1a17d3df8630ded570a141edc59d90091df9736e2cfbbb2e653715e8fb264e4",
+            "dp_rank": 0,
+            "prompts": {
+              "status": "recorded",
+              "requests": [
+                {
+                  "slot": 0,
+                  "num_tokens": 256,
+                  "sha256": "bf98e2da36bfad6bb2004ab73059c73c9fe755f7e4ac97e8a67cdc2fd1348f05"
+                }
+              ],
+              "sha256": "addf82eef602d75e8ca1c8ed90c5aa6da54b6c4c59a7807299c12a018cfe67bb"
+            },
+            "preparation": {
+              "grid_digest": "52fde0df967a0503571db6917216eeec0c849086c8e0793e64ca1996c9fc6ec0",
+              "completed_points_before": 2,
+              "kv_seed_regime": "real_prefix",
+              "warmup_records_before": 7
+            },
+            "expected_internal_samples": 1,
+            "raw_fpms": [
+              {
+                "version": 1,
+                "worker_id": "",
+                "dp_rank": 0,
+                "counter_id": 3,
+                "wall_time": 0.012031289748847485,
+                "scheduled_requests": {
+                  "num_prefill_requests": 1,
+                  "sum_prefill_tokens": 64,
+                  "var_prefill_length": 0.0,
+                  "sum_prefill_kv_tokens": 192,
+                  "num_decode_requests": 0,
+                  "sum_decode_kv_tokens": 0,
+                  "var_decode_kv_tokens": 0.0
+                },
+                "queued_requests": {
+                  "num_prefill_requests": 0,
+                  "sum_prefill_tokens": 0,
+                  "var_prefill_length": 0.0,
+                  "num_decode_requests": 0,
+                  "sum_decode_kv_tokens": 0,
+                  "var_decode_kv_tokens": 0.0
+                },
+                "iteration_id": null,
+                "benchmark_sample": {
+                  "sample_index": 0,
+                  "forward_index": 13,
+                  "timing": {
+                    "basis": "schedule_to_output",
+                    "start_monotonic": 3233838.04817439,
+                    "end_monotonic": 3233838.06020568
+                  },
+                  "cudagraph": {
+                    "status": "observed",
+                    "runtime_mode": "NONE",
+                    "num_unpadded_tokens": 64,
+                    "num_padded_tokens": 64,
+                    "num_paddings": 0
+                  },
+                  "scheduler_skip_drafts": false,
+                  "gpu_timing": {
+                    "iteration_index": 13,
+                    "elapsed_ms": 11.715583801269531
+                  }
+                },
+                "gpu_time": 0.011715583801269532
+              }
+            ],
+            "estimate": {
+              "method": "single_step",
+              "raw_sample_indices": [
+                0
+              ]
+            }
+          }
+        }
+      ],
+      "kv_seed_regime": "real_prefix"
+    }
+  ],
+  "iteration_groups": [
+    {
+      "benchmark_id": 1,
+      "point": {
+        "point_type": "prefill",
+        "benchmark_id": 1,
+        "total_prefill_tokens": 128,
+        "total_kv_read_tokens": 0,
+        "batch_size": 1,
+        "expected_cudagraph_mode": "NONE",
+        "expected_capture_size": null,
+        "padding_tokens": null,
+        "sample_reasons": [
+          "explicit",
+          "eager_tail",
+          "geometric_tail"
+        ],
+        "partition": null,
+        "rows": null
+      },
+      "expected_dp_ranks": [
+        0
+      ],
+      "complete": true,
+      "wall_time": 0.011891638860106468,
+      "rank_results": [
+        {
+          "dp_rank": 0,
+          "fpms": [
+            {
+              "version": 1,
+              "worker_id": "",
+              "dp_rank": 0,
+              "counter_id": 1,
+              "wall_time": 0.011891638860106468,
+              "scheduled_requests": {
+                "num_prefill_requests": 1,
+                "sum_prefill_tokens": 128,
+                "var_prefill_length": 0.0,
+                "sum_prefill_kv_tokens": 0,
+                "num_decode_requests": 0,
+                "sum_decode_kv_tokens": 0,
+                "var_decode_kv_tokens": 0.0
+              },
+              "queued_requests": {
+                "num_prefill_requests": 0,
+                "sum_prefill_tokens": 0,
+                "var_prefill_length": 0.0,
+                "num_decode_requests": 0,
+                "sum_decode_kv_tokens": 0,
+                "var_decode_kv_tokens": 0.0
+              },
+              "iteration_id": null,
+              "gpu_time": 0.011571231842041016,
+              "benchmark_measurement": {
+                "schema_version": 1,
+                "point_key": "9f17c9840a4237f2858b74088a59b9ffe4122b7ba8af6434b89b32b355b0c5ff",
+                "dp_rank": 0,
+                "prompts": {
+                  "status": "recorded",
+                  "requests": [
+                    {
+                      "slot": 0,
+                      "num_tokens": 128,
+                      "sha256": "d5586cfbf2bd9c8d16fdad9bfb4ba3ef8826fa87a66cc59361d83423f9bdcd7c"
+                    }
+                  ],
+                  "sha256": "edf04236a1ee31a80b7024fc0ace68c29864f38de52b7f6d6fb8c41b709d0b14"
+                },
+                "preparation": {
+                  "grid_digest": "52fde0df967a0503571db6917216eeec0c849086c8e0793e64ca1996c9fc6ec0",
+                  "completed_points_before": 0,
+                  "kv_seed_regime": "not_applicable",
+                  "warmup_records_before": 6
+                },
+                "expected_internal_samples": 1,
+                "raw_fpms": [
+                  {
+                    "version": 1,
+                    "worker_id": "",
+                    "dp_rank": 0,
+                    "counter_id": 1,
+                    "wall_time": 0.011891638860106468,
+                    "scheduled_requests": {
+                      "num_prefill_requests": 1,
+                      "sum_prefill_tokens": 128,
+                      "var_prefill_length": 0.0,
+                      "sum_prefill_kv_tokens": 0,
+                      "num_decode_requests": 0,
+                      "sum_decode_kv_tokens": 0,
+                      "var_decode_kv_tokens": 0.0
+                    },
+                    "queued_requests": {
+                      "num_prefill_requests": 0,
+                      "sum_prefill_tokens": 0,
+                      "var_prefill_length": 0.0,
+                      "num_decode_requests": 0,
+                      "sum_decode_kv_tokens": 0,
+                      "var_decode_kv_tokens": 0.0
+                    },
+                    "iteration_id": null,
+                    "benchmark_sample": {
+                      "sample_index": 0,
+                      "forward_index": 10,
+                      "timing": {
+                        "basis": "schedule_to_output",
+                        "start_monotonic": 3233838.005307345,
+                        "end_monotonic": 3233838.017198984
+                      },
+                      "cudagraph": {
+                        "status": "observed",
+                        "runtime_mode": "NONE",
+                        "num_unpadded_tokens": 128,
+                        "num_padded_tokens": 128,
+                        "num_paddings": 0
+                      },
+                      "scheduler_skip_drafts": false,
+                      "gpu_timing": {
+                        "iteration_index": 10,
+                        "elapsed_ms": 11.571231842041016
+                      }
+                    },
+                    "gpu_time": 0.011571231842041016
+                  }
+                ],
+                "estimate": {
+                  "method": "single_step",
+                  "raw_sample_indices": [
+                    0
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "gpu_time": 0.011571231842041016
+    },
+    {
+      "benchmark_id": 2,
+      "point": {
+        "point_type": "prefill",
+        "benchmark_id": 2,
+        "total_prefill_tokens": 256,
+        "total_kv_read_tokens": 0,
+        "batch_size": 2,
+        "expected_cudagraph_mode": "NONE",
+        "expected_capture_size": null,
+        "padding_tokens": null,
+        "sample_reasons": [
+          "explicit",
+          "eager_tail",
+          "engine_limit"
+        ],
+        "partition": null,
+        "rows": null
+      },
+      "expected_dp_ranks": [
+        0
+      ],
+      "complete": true,
+      "wall_time": 0.011782359797507524,
+      "rank_results": [
+        {
+          "dp_rank": 0,
+          "fpms": [
+            {
+              "version": 1,
+              "worker_id": "",
+              "dp_rank": 0,
+              "counter_id": 2,
+              "wall_time": 0.011782359797507524,
+              "scheduled_requests": {
+                "num_prefill_requests": 2,
+                "sum_prefill_tokens": 256,
+                "var_prefill_length": 0.0,
+                "sum_prefill_kv_tokens": 0,
+                "num_decode_requests": 0,
+                "sum_decode_kv_tokens": 0,
+                "var_decode_kv_tokens": 0.0
+              },
+              "queued_requests": {
+                "num_prefill_requests": 0,
+                "sum_prefill_tokens": 0,
+                "var_prefill_length": 0.0,
+                "num_decode_requests": 0,
+                "sum_decode_kv_tokens": 0,
+                "var_decode_kv_tokens": 0.0
+              },
+              "iteration_id": null,
+              "gpu_time": 0.011455391883850098,
+              "benchmark_measurement": {
+                "schema_version": 1,
+                "point_key": "36fe54340ab2d1a7e9b396d76b4de3213d63a53ed3758b77c2f6e711deb8895a",
+                "dp_rank": 0,
+                "prompts": {
+                  "status": "recorded",
+                  "requests": [
+                    {
+                      "slot": 0,
+                      "num_tokens": 128,
+                      "sha256": "75d5bae9473c83b172adb217c8bdf64981135e1dbcb390983f871335d9bb1f74"
+                    },
+                    {
+                      "slot": 1,
+                      "num_tokens": 128,
+                      "sha256": "8459832e662dd64609a2ce8c1b36a62d22f22a2b7b34472c18cc042d067ece72"
+                    }
+                  ],
+                  "sha256": "9dacdea513cef3c7717d53b939d7b0285226ea2ec6d4cd0669b60153f0577338"
+                },
+                "preparation": {
+                  "grid_digest": "52fde0df967a0503571db6917216eeec0c849086c8e0793e64ca1996c9fc6ec0",
+                  "completed_points_before": 1,
+                  "kv_seed_regime": "not_applicable",
+                  "warmup_records_before": 6
+                },
+                "expected_internal_samples": 1,
+                "raw_fpms": [
+                  {
+                    "version": 1,
+                    "worker_id": "",
+                    "dp_rank": 0,
+                    "counter_id": 2,
+                    "wall_time": 0.011782359797507524,
+                    "scheduled_requests": {
+                      "num_prefill_requests": 2,
+                      "sum_prefill_tokens": 256,
+                      "var_prefill_length": 0.0,
+                      "sum_prefill_kv_tokens": 0,
+                      "num_decode_requests": 0,
+                      "sum_decode_kv_tokens": 0,
+                      "var_decode_kv_tokens": 0.0
+                    },
+                    "queued_requests": {
+                      "num_prefill_requests": 0,
+                      "sum_prefill_tokens": 0,
+                      "var_prefill_length": 0.0,
+                      "num_decode_requests": 0,
+                      "sum_decode_kv_tokens": 0,
+                      "var_decode_kv_tokens": 0.0
+                    },
+                    "iteration_id": null,
+                    "benchmark_sample": {
+                      "sample_index": 0,
+                      "forward_index": 11,
+                      "timing": {
+                        "basis": "schedule_to_output",
+                        "start_monotonic": 3233838.01926427,
+                        "end_monotonic": 3233838.03104663
+                      },
+                      "cudagraph": {
+                        "status": "observed",
+                        "runtime_mode": "NONE",
+                        "num_unpadded_tokens": 256,
+                        "num_padded_tokens": 256,
+                        "num_paddings": 0
+                      },
+                      "scheduler_skip_drafts": false,
+                      "gpu_timing": {
+                        "iteration_index": 11,
+                        "elapsed_ms": 11.455391883850098
+                      }
+                    },
+                    "gpu_time": 0.011455391883850098
+                  }
+                ],
+                "estimate": {
+                  "method": "single_step",
+                  "raw_sample_indices": [
+                    0
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "gpu_time": 0.011455391883850098
+    },
+    {
+      "benchmark_id": 3,
+      "point": {
+        "point_type": "prefill",
+        "benchmark_id": 3,
+        "total_prefill_tokens": 64,
+        "total_kv_read_tokens": 192,
+        "batch_size": 1,
+        "expected_cudagraph_mode": "NONE",
+        "expected_capture_size": null,
+        "padding_tokens": null,
+        "sample_reasons": [
+          "explicit",
+          "eager_tail",
+          "geometric_tail",
+          "prefill_real_seed"
+        ],
+        "partition": null,
+        "rows": null
+      },
+      "expected_dp_ranks": [
+        0
+      ],
+      "complete": true,
+      "wall_time": 0.012031289748847485,
+      "rank_results": [
+        {
+          "dp_rank": 0,
+          "fpms": [
+            {
+              "version": 1,
+              "worker_id": "",
+              "dp_rank": 0,
+              "counter_id": 3,
+              "wall_time": 0.012031289748847485,
+              "scheduled_requests": {
+                "num_prefill_requests": 1,
+                "sum_prefill_tokens": 64,
+                "var_prefill_length": 0.0,
+                "sum_prefill_kv_tokens": 192,
+                "num_decode_requests": 0,
+                "sum_decode_kv_tokens": 0,
+                "var_decode_kv_tokens": 0.0
+              },
+              "queued_requests": {
+                "num_prefill_requests": 0,
+                "sum_prefill_tokens": 0,
+                "var_prefill_length": 0.0,
+                "num_decode_requests": 0,
+                "sum_decode_kv_tokens": 0,
+                "var_decode_kv_tokens": 0.0
+              },
+              "iteration_id": null,
+              "gpu_time": 0.011715583801269532,
+              "benchmark_measurement": {
+                "schema_version": 1,
+                "point_key": "f1a17d3df8630ded570a141edc59d90091df9736e2cfbbb2e653715e8fb264e4",
+                "dp_rank": 0,
+                "prompts": {
+                  "status": "recorded",
+                  "requests": [
+                    {
+                      "slot": 0,
+                      "num_tokens": 256,
+                      "sha256": "bf98e2da36bfad6bb2004ab73059c73c9fe755f7e4ac97e8a67cdc2fd1348f05"
+                    }
+                  ],
+                  "sha256": "addf82eef602d75e8ca1c8ed90c5aa6da54b6c4c59a7807299c12a018cfe67bb"
+                },
+                "preparation": {
+                  "grid_digest": "52fde0df967a0503571db6917216eeec0c849086c8e0793e64ca1996c9fc6ec0",
+                  "completed_points_before": 2,
+                  "kv_seed_regime": "real_prefix",
+                  "warmup_records_before": 7
+                },
+                "expected_internal_samples": 1,
+                "raw_fpms": [
+                  {
+                    "version": 1,
+                    "worker_id": "",
+                    "dp_rank": 0,
+                    "counter_id": 3,
+                    "wall_time": 0.012031289748847485,
+                    "scheduled_requests": {
+                      "num_prefill_requests": 1,
+                      "sum_prefill_tokens": 64,
+                      "var_prefill_length": 0.0,
+                      "sum_prefill_kv_tokens": 192,
+                      "num_decode_requests": 0,
+                      "sum_decode_kv_tokens": 0,
+                      "var_decode_kv_tokens": 0.0
+                    },
+                    "queued_requests": {
+                      "num_prefill_requests": 0,
+                      "sum_prefill_tokens": 0,
+                      "var_prefill_length": 0.0,
+                      "num_decode_requests": 0,
+                      "sum_decode_kv_tokens": 0,
+                      "var_decode_kv_tokens": 0.0
+                    },
+                    "iteration_id": null,
+                    "benchmark_sample": {
+                      "sample_index": 0,
+                      "forward_index": 13,
+                      "timing": {
+                        "basis": "schedule_to_output",
+                        "start_monotonic": 3233838.04817439,
+                        "end_monotonic": 3233838.06020568
+                      },
+                      "cudagraph": {
+                        "status": "observed",
+                        "runtime_mode": "NONE",
+                        "num_unpadded_tokens": 64,
+                        "num_padded_tokens": 64,
+                        "num_paddings": 0
+                      },
+                      "scheduler_skip_drafts": false,
+                      "gpu_timing": {
+                        "iteration_index": 13,
+                        "elapsed_ms": 11.715583801269531
+                      }
+                    },
+                    "gpu_time": 0.011715583801269532
+                  }
+                ],
+                "estimate": {
+                  "method": "single_step",
+                  "raw_sample_indices": [
+                    0
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "gpu_time": 0.011715583801269532
+    }
+  ],
+  "skipped_points": [],
+  "missing_phases": [],
+  "error": null,
+  "rank_files": [
+    "/results/benchmark.json"
+  ],
+  "merged_output_path": "/results/benchmark_merged.json",
+  "worker_probe_path": "/results/benchmark_merged_worker_probe.json",
+  "rank_warmup_evidence": {
+    "0": {
+      "status": "recorded",
+      "records": [
+        {
+          "kind": "global",
+          "requested_shape": {
+            "prompt_lengths": [
+              256
+            ],
+            "max_tokens": 5
+          },
+          "forward_index_start": 0,
+          "completed_points_before": 0,
+          "status": "completed",
+          "validation": {
+            "status": "not_performed",
+            "reason": null
+          },
+          "forward_index_end": 5,
+          "observed_forward_count": 5,
+          "first_scheduled_requests": {
+            "num_prefill_requests": 1,
+            "sum_prefill_tokens": 256,
+            "var_prefill_length": 0.0,
+            "sum_prefill_kv_tokens": 0,
+            "num_decode_requests": 0,
+            "sum_decode_kv_tokens": 0,
+            "var_decode_kv_tokens": 0.0
+          },
+          "last_scheduled_requests": {
+            "num_prefill_requests": 0,
+            "sum_prefill_tokens": 0,
+            "var_prefill_length": 0.0,
+            "sum_prefill_kv_tokens": 0,
+            "num_decode_requests": 1,
+            "sum_decode_kv_tokens": 259,
+            "var_decode_kv_tokens": 0.0
+          }
+        },
+        {
+          "kind": "eager_shape",
+          "requested_shape": {
+            "point_type": "prefill",
+            "benchmark_id": 4,
+            "total_prefill_tokens": 128,
+            "total_kv_read_tokens": 0,
+            "batch_size": 1,
+            "expected_cudagraph_mode": "NONE",
+            "expected_capture_size": null,
+            "padding_tokens": null,
+            "sample_reasons": [
+              "eager_warmup"
+            ],
+            "partition": null,
+            "rows": null
+          },
+          "forward_index_start": 5,
+          "completed_points_before": 0,
+          "status": "completed",
+          "validation": {
+            "status": "passed",
+            "reason": null,
+            "scope": "attention_dp_group",
+            "failed_dp_rank": null
+          },
+          "forward_index_end": 6,
+          "observed_forward_count": 1,
+          "first_scheduled_requests": {
+            "num_prefill_requests": 1,
+            "sum_prefill_tokens": 128,
+            "var_prefill_length": 0.0,
+            "sum_prefill_kv_tokens": 0,
+            "num_decode_requests": 0,
+            "sum_decode_kv_tokens": 0,
+            "var_decode_kv_tokens": 0.0
+          },
+          "last_scheduled_requests": {
+            "num_prefill_requests": 1,
+            "sum_prefill_tokens": 128,
+            "var_prefill_length": 0.0,
+            "sum_prefill_kv_tokens": 0,
+            "num_decode_requests": 0,
+            "sum_decode_kv_tokens": 0,
+            "var_decode_kv_tokens": 0.0
+          }
+        },
+        {
+          "kind": "eager_shape",
+          "requested_shape": {
+            "point_type": "prefill",
+            "benchmark_id": 5,
+            "total_prefill_tokens": 256,
+            "total_kv_read_tokens": 0,
+            "batch_size": 2,
+            "expected_cudagraph_mode": "NONE",
+            "expected_capture_size": null,
+            "padding_tokens": null,
+            "sample_reasons": [
+              "eager_warmup"
+            ],
+            "partition": null,
+            "rows": null
+          },
+          "forward_index_start": 6,
+          "completed_points_before": 0,
+          "status": "completed",
+          "validation": {
+            "status": "passed",
+            "reason": null,
+            "scope": "attention_dp_group",
+            "failed_dp_rank": null
+          },
+          "forward_index_end": 7,
+          "observed_forward_count": 1,
+          "first_scheduled_requests": {
+            "num_prefill_requests": 2,
+            "sum_prefill_tokens": 256,
+            "var_prefill_length": 0.0,
+            "sum_prefill_kv_tokens": 0,
+            "num_decode_requests": 0,
+            "sum_decode_kv_tokens": 0,
+            "var_decode_kv_tokens": 0.0
+          },
+          "last_scheduled_requests": {
+            "num_prefill_requests": 2,
+            "sum_prefill_tokens": 256,
+            "var_prefill_length": 0.0,
+            "sum_prefill_kv_tokens": 0,
+            "num_decode_requests": 0,
+            "sum_decode_kv_tokens": 0,
+            "var_decode_kv_tokens": 0.0
+          }
+        },
+        {
+          "kind": "eager_shape",
+          "requested_shape": {
+            "point_type": "prefill",
+            "benchmark_id": 6,
+            "total_prefill_tokens": 64,
+            "total_kv_read_tokens": 192,
+            "batch_size": 1,
+            "expected_cudagraph_mode": "NONE",
+            "expected_capture_size": null,
+            "padding_tokens": null,
+            "sample_reasons": [
+              "eager_warmup"
+            ],
+            "partition": null,
+            "rows": null
+          },
+          "forward_index_start": 7,
+          "completed_points_before": 0,
+          "status": "completed",
+          "validation": {
+            "status": "passed",
+            "reason": null,
+            "scope": "attention_dp_group",
+            "failed_dp_rank": null
+          },
+          "forward_index_end": 10,
+          "observed_forward_count": 3,
+          "first_scheduled_requests": {
+            "num_prefill_requests": 1,
+            "sum_prefill_tokens": 192,
+            "var_prefill_length": 0.0,
+            "sum_prefill_kv_tokens": 0,
+            "num_decode_requests": 0,
+            "sum_decode_kv_tokens": 0,
+            "var_decode_kv_tokens": 0.0
+          },
+          "last_scheduled_requests": {
+            "num_prefill_requests": 1,
+            "sum_prefill_tokens": 64,
+            "var_prefill_length": 0.0,
+            "sum_prefill_kv_tokens": 192,
+            "num_decode_requests": 0,
+            "sum_decode_kv_tokens": 0,
+            "var_decode_kv_tokens": 0.0
+          }
+        },
+        {
+          "kind": "real_prefix_seed",
+          "requested_shape": {
+            "point": {
+              "point_type": "prefill",
+              "benchmark_id": 6,
+              "total_prefill_tokens": 64,
+              "total_kv_read_tokens": 192,
+              "batch_size": 1,
+              "expected_cudagraph_mode": "NONE",
+              "expected_capture_size": null,
+              "padding_tokens": null,
+              "sample_reasons": [
+                "eager_warmup",
+                "prefill_real_seed"
+              ],
+              "partition": null,
+              "rows": null
+            },
+            "prompt_lengths": [
+              192
+            ]
+          },
+          "forward_index_start": 7,
+          "completed_points_before": 0,
+          "status": "completed",
+          "validation": {
+            "status": "not_performed",
+            "reason": null
+          },
+          "forward_index_end": 8,
+          "observed_forward_count": 1,
+          "first_scheduled_requests": {
+            "num_prefill_requests": 1,
+            "sum_prefill_tokens": 192,
+            "var_prefill_length": 0.0,
+            "sum_prefill_kv_tokens": 0,
+            "num_decode_requests": 0,
+            "sum_decode_kv_tokens": 0,
+            "var_decode_kv_tokens": 0.0
+          },
+          "last_scheduled_requests": {
+            "num_prefill_requests": 1,
+            "sum_prefill_tokens": 192,
+            "var_prefill_length": 0.0,
+            "sum_prefill_kv_tokens": 0,
+            "num_decode_requests": 0,
+            "sum_decode_kv_tokens": 0,
+            "var_decode_kv_tokens": 0.0
+          }
+        },
+        {
+          "kind": "real_prefix_shape",
+          "requested_shape": {
+            "point": {
+              "point_type": "prefill",
+              "benchmark_id": 6,
+              "total_prefill_tokens": 64,
+              "total_kv_read_tokens": 192,
+              "batch_size": 1,
+              "expected_cudagraph_mode": "NONE",
+              "expected_capture_size": null,
+              "padding_tokens": null,
+              "sample_reasons": [
+                "eager_warmup",
+                "prefill_real_seed"
+              ],
+              "partition": null,
+              "rows": null
+            },
+            "prompt_lengths": [
+              256
+            ]
+          },
+          "forward_index_start": 8,
+          "completed_points_before": 0,
+          "status": "completed",
+          "validation": {
+            "status": "not_performed",
+            "reason": null
+          },
+          "forward_index_end": 9,
+          "observed_forward_count": 1,
+          "first_scheduled_requests": {
+            "num_prefill_requests": 1,
+            "sum_prefill_tokens": 64,
+            "var_prefill_length": 0.0,
+            "sum_prefill_kv_tokens": 192,
+            "num_decode_requests": 0,
+            "sum_decode_kv_tokens": 0,
+            "var_decode_kv_tokens": 0.0
+          },
+          "last_scheduled_requests": {
+            "num_prefill_requests": 1,
+            "sum_prefill_tokens": 64,
+            "var_prefill_length": 0.0,
+            "sum_prefill_kv_tokens": 192,
+            "num_decode_requests": 0,
+            "sum_decode_kv_tokens": 0,
+            "var_decode_kv_tokens": 0.0
+          }
+        },
+        {
+          "kind": "real_prefix_shape",
+          "requested_shape": {
+            "point": {
+              "point_type": "prefill",
+              "benchmark_id": 3,
+              "total_prefill_tokens": 64,
+              "total_kv_read_tokens": 192,
+              "batch_size": 1,
+              "expected_cudagraph_mode": "NONE",
+              "expected_capture_size": null,
+              "padding_tokens": null,
+              "sample_reasons": [
+                "explicit",
+                "eager_tail",
+                "geometric_tail",
+                "prefill_real_seed"
+              ],
+              "partition": null,
+              "rows": null
+            },
+            "prompt_lengths": [
+              256
+            ]
+          },
+          "forward_index_start": 12,
+          "completed_points_before": 2,
+          "status": "completed",
+          "validation": {
+            "status": "not_performed",
+            "reason": null
+          },
+          "forward_index_end": 13,
+          "observed_forward_count": 1,
+          "first_scheduled_requests": {
+            "num_prefill_requests": 1,
+            "sum_prefill_tokens": 64,
+            "var_prefill_length": 0.0,
+            "sum_prefill_kv_tokens": 192,
+            "num_decode_requests": 0,
+            "sum_decode_kv_tokens": 0,
+            "var_decode_kv_tokens": 0.0
+          },
+          "last_scheduled_requests": {
+            "num_prefill_requests": 1,
+            "sum_prefill_tokens": 64,
+            "var_prefill_length": 0.0,
+            "sum_prefill_kv_tokens": 192,
+            "num_decode_requests": 0,
+            "sum_decode_kv_tokens": 0,
+            "var_decode_kv_tokens": 0.0
+          }
+        }
+      ]
+    }
+  },
+  "rank_gpu_timing_diagnostics": {
+    "0": {
+      "counters": {
+        "issued_steps": 14,
+        "completed_steps": 14,
+        "paired_steps": 14,
+        "pending_steps": 0,
+        "records_seen": 14,
+        "dummy_records": 0,
+        "duplicate_records": 14,
+        "max_delivery_lag_steps": 1
+      },
+      "delivery_lag_steps": {
+        "0": 10,
+        "1": 4
+      },
+      "flush": {
+        "request": "one_token_prefill",
+        "points": 0,
+        "steps": 0,
+        "steps_per_point": {},
+        "seconds": 0.0
+      }
+    }
+  },
+  "launcher": {
+    "vllm_version": "0.35.0",
+    "tested_versions": [
+      "0.34.0",
+      "0.35.0"
+    ],
+    "vllm_version_tested": true,
+    "engine": {
+      "scheduler_cls": "vllmbench_scheduler.VllmBenchScheduler",
+      "worker_cls": "auto",
+      "worker_extension_cls": "vllmbench_worker.FpmBenchmarkWorkerExtension",
+      "cudagraph_metrics_auto_enabled": true,
+      "iteration_details": true,
+      "distributed_executor_backend": "mp",
+      "distributed_executor_backend_defaulted": false
+    },
+    "timing": {
+      "requested": "cuda-event",
+      "enabled": true,
+      "reason": null
+    },
+    "points_file": {
+      "name": "benchmark-points.json",
+      "sha256": "d1592eaf73d85fb55f73adc71af1cea4607b0b8de3d57fb79642c3a6b582a3ca"
+    }
+  }
+}

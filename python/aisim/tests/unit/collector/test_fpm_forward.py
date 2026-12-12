@@ -44,7 +44,7 @@ from collector.fpm_forward.types import ParallelTopology
 
 from aisim_core.sdk.utils import HuggingFaceDownloadError
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 _REQUIRED_INSTALLED_FPM_PAYLOAD = {
     "collector/fpm_forward/planner.py": b"planner-content",

@@ -94,12 +94,27 @@ and
 [executor](../../../docs/perf-model/fpm-self-service/implementation.md#choose-the-collection-executor)
 prerequisites against the user's environment, and record each item:
 
-- a runtime image pinned for the host's CPU architecture, at a framework release the collector
-  has audited: for vLLM, a Dynamo image with `dynamo.vllm.instrumented_scheduler`, at a release
-  that
+- a runtime image pinned for the host's CPU architecture. For vLLM the default producer is AISim's
+  own launcher, which the collector stages into a stock vLLM image: no Dynamo and no etcd. The
+  launcher starts on vLLM 0.33.0 or later; check the release of the image against the
+  [Image row of the collector's producer table](../../../python/aisim/collector/README.md#vllm-producers),
+  which names the releases the launcher was run on and what it does on any other. A cell that
+  needs what only Dynamo's vLLM worker provides takes the Dynamo producer instead
+  (`aisim onboard init --vllm-producer dynamo`), which needs a Dynamo vLLM runtime image whose
+  worker has `--benchmark-mode`. The main case is a profile whose memory is still pending,
+  because
   [finalize runtime memory](../../../docs/perf-model/fpm-self-service/implementation.md#finalize-runtime-memory)
-  accepts (the lists are in `python/aisim/collector/fpm_forward/runtime/fpm_memory_observer.py`);
-- the checkpoint at its pinned revision, on storage the allocation mounts;
+  reads the observations of Dynamo's worker; the image is then at a release that finalization
+  accepts (the lists are in `python/aisim/collector/fpm_forward/runtime/fpm_memory_observer.py`).
+  [vLLM producers](../../../docs/perf-model/fpm-self-service/implementation.md#vllm-producers)
+  lists what each producer measures and what planning refuses for the default one;
+- the checkpoint at its pinned revision, on storage the allocation mounts. When the model is a
+  Hub ID and the engine runs with `HF_HUB_OFFLINE=1`, pin `--model-revision` to the 40-character
+  commit of the cached snapshot: the engine then records the snapshot directory as its model, and
+  only that pin lets the collector accept it as the launched model. Without it the decode points
+  of a dense model stay `fake_fallback` and
+  [readiness](../../../docs/perf-model/fpm-self-service/implementation.md#check-timing-readiness-before-full-collection)
+  blocks the full collection;
 - an install of this checkout that runs on the allocation host.
 
 A missing item blocks the cell's FPM route: record what is missing and what would unblock it.

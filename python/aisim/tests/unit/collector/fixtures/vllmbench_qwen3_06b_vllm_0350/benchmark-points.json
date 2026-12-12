@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "prefill": [
+    {"batch_size": 1, "total_prefill_tokens": 128, "total_kv_read_tokens": 0},
+    {"batch_size": 2, "total_prefill_tokens": 256, "total_kv_read_tokens": 0},
+    {"batch_size": 1, "total_prefill_tokens": 64, "total_kv_read_tokens": 192}
+  ],
+  "decode": [
+    {"batch_size": 1, "total_kv_read_tokens": 64},
+    {"batch_size": 2, "total_kv_read_tokens": 512},
+    {"batch_size": 8, "total_kv_read_tokens": 2048}
+  ]
+}

@@ -1,0 +1,286 @@
+{
+  "schema": "dynamo.fpm.benchmark_worker_probe",
+  "schema_version": 1,
+  "run_id": "0d5de734c6e643f6a250ed0241cdb863",
+  "merged_output_path": "/results/benchmark_merged.json",
+  "rank_files": [
+    "/results/benchmark.json"
+  ],
+  "merged": {
+    "resolved": {
+      "tp_rank": 0,
+      "pp_rank": 0,
+      "pcp_rank": 0,
+      "worker_rank": 0,
+      "dp_rank": 0,
+      "attention_backends": {
+        "model.layers.0.self_attn.attn": "FLASH_ATTN",
+        "model.layers.1.self_attn.attn": "FLASH_ATTN",
+        "model.layers.2.self_attn.attn": "FLASH_ATTN",
+        "model.layers.3.self_attn.attn": "FLASH_ATTN",
+        "model.layers.4.self_attn.attn": "FLASH_ATTN",
+        "model.layers.5.self_attn.attn": "FLASH_ATTN",
+        "model.layers.6.self_attn.attn": "FLASH_ATTN",
+        "model.layers.7.self_attn.attn": "FLASH_ATTN",
+        "model.layers.8.self_attn.attn": "FLASH_ATTN",
+        "model.layers.9.self_attn.attn": "FLASH_ATTN",
+        "model.layers.10.self_attn.attn": "FLASH_ATTN",
+        "model.layers.11.self_attn.attn": "FLASH_ATTN",
+        "model.layers.12.self_attn.attn": "FLASH_ATTN",
+        "model.layers.13.self_attn.attn": "FLASH_ATTN",
+        "model.layers.14.self_attn.attn": "FLASH_ATTN",
+        "model.layers.15.self_attn.attn": "FLASH_ATTN",
+        "model.layers.16.self_attn.attn": "FLASH_ATTN",
+        "model.layers.17.self_attn.attn": "FLASH_ATTN",
+        "model.layers.18.self_attn.attn": "FLASH_ATTN",
+        "model.layers.19.self_attn.attn": "FLASH_ATTN",
+        "model.layers.20.self_attn.attn": "FLASH_ATTN",
+        "model.layers.21.self_attn.attn": "FLASH_ATTN",
+        "model.layers.22.self_attn.attn": "FLASH_ATTN",
+        "model.layers.23.self_attn.attn": "FLASH_ATTN",
+        "model.layers.24.self_attn.attn": "FLASH_ATTN",
+        "model.layers.25.self_attn.attn": "FLASH_ATTN",
+        "model.layers.26.self_attn.attn": "FLASH_ATTN",
+        "model.layers.27.self_attn.attn": "FLASH_ATTN"
+      },
+      "mla_prefill_backend": null,
+      "cudagraph_mode_resolved": "FULL_AND_PIECEWISE",
+      "cudagraph_capture_sizes_resolved": [
+        1,
+        2,
+        4,
+        8,
+        16,
+        24,
+        32
+      ],
+      "capture_errors": {}
+    },
+    "resolved_scope": "representative_worker",
+    "resolution": "worker_probe",
+    "worker_probe": {
+      "schema_version": 1,
+      "scope": "post_collection_collective_rpc",
+      "responses": [
+        {
+          "rpc_index": 0,
+          "response": {
+            "tp_rank": 0,
+            "pp_rank": 0,
+            "pcp_rank": 0,
+            "worker_rank": 0,
+            "dp_rank": 0,
+            "attention_backends": {
+              "model.layers.0.self_attn.attn": "FLASH_ATTN",
+              "model.layers.1.self_attn.attn": "FLASH_ATTN",
+              "model.layers.2.self_attn.attn": "FLASH_ATTN",
+              "model.layers.3.self_attn.attn": "FLASH_ATTN",
+              "model.layers.4.self_attn.attn": "FLASH_ATTN",
+              "model.layers.5.self_attn.attn": "FLASH_ATTN",
+              "model.layers.6.self_attn.attn": "FLASH_ATTN",
+              "model.layers.7.self_attn.attn": "FLASH_ATTN",
+              "model.layers.8.self_attn.attn": "FLASH_ATTN",
+              "model.layers.9.self_attn.attn": "FLASH_ATTN",
+              "model.layers.10.self_attn.attn": "FLASH_ATTN",
+              "model.layers.11.self_attn.attn": "FLASH_ATTN",
+              "model.layers.12.self_attn.attn": "FLASH_ATTN",
+              "model.layers.13.self_attn.attn": "FLASH_ATTN",
+              "model.layers.14.self_attn.attn": "FLASH_ATTN",
+              "model.layers.15.self_attn.attn": "FLASH_ATTN",
+              "model.layers.16.self_attn.attn": "FLASH_ATTN",
+              "model.layers.17.self_attn.attn": "FLASH_ATTN",
+              "model.layers.18.self_attn.attn": "FLASH_ATTN",
+              "model.layers.19.self_attn.attn": "FLASH_ATTN",
+              "model.layers.20.self_attn.attn": "FLASH_ATTN",
+              "model.layers.21.self_attn.attn": "FLASH_ATTN",
+              "model.layers.22.self_attn.attn": "FLASH_ATTN",
+              "model.layers.23.self_attn.attn": "FLASH_ATTN",
+              "model.layers.24.self_attn.attn": "FLASH_ATTN",
+              "model.layers.25.self_attn.attn": "FLASH_ATTN",
+              "model.layers.26.self_attn.attn": "FLASH_ATTN",
+              "model.layers.27.self_attn.attn": "FLASH_ATTN"
+            },
+            "mla_prefill_backend": null,
+            "cudagraph_mode_resolved": "FULL_AND_PIECEWISE",
+            "cudagraph_capture_sizes_resolved": [
+              1,
+              2,
+              4,
+              8,
+              16,
+              24,
+              32
+            ],
+            "capture_errors": {}
+          },
+          "issues": []
+        }
+      ],
+      "coverage": {
+        "scope": "artifact_workers",
+        "expected_dp_ranks": [
+          0
+        ],
+        "expected_workers_per_dp": 1,
+        "observed_workers": [
+          {
+            "dp_rank": 0,
+            "worker_rank": 0,
+            "tp_rank": 0,
+            "pp_rank": 0,
+            "pcp_rank": 0
+          }
+        ],
+        "missing_dp_ranks": [],
+        "complete": true
+      },
+      "disagreements": [],
+      "error": null
+    },
+    "attention": {
+      "backend_resolved": "FLASH_ATTN",
+      "mla_prefill_backend_resolved": null,
+      "resolution": "worker_probe"
+    }
+  },
+  "ranks": {
+    "0": {
+      "rank_file": "/results/benchmark.json",
+      "resolved": {
+        "tp_rank": 0,
+        "pp_rank": 0,
+        "pcp_rank": 0,
+        "worker_rank": 0,
+        "dp_rank": 0,
+        "attention_backends": {
+          "model.layers.0.self_attn.attn": "FLASH_ATTN",
+          "model.layers.1.self_attn.attn": "FLASH_ATTN",
+          "model.layers.2.self_attn.attn": "FLASH_ATTN",
+          "model.layers.3.self_attn.attn": "FLASH_ATTN",
+          "model.layers.4.self_attn.attn": "FLASH_ATTN",
+          "model.layers.5.self_attn.attn": "FLASH_ATTN",
+          "model.layers.6.self_attn.attn": "FLASH_ATTN",
+          "model.layers.7.self_attn.attn": "FLASH_ATTN",
+          "model.layers.8.self_attn.attn": "FLASH_ATTN",
+          "model.layers.9.self_attn.attn": "FLASH_ATTN",
+          "model.layers.10.self_attn.attn": "FLASH_ATTN",
+          "model.layers.11.self_attn.attn": "FLASH_ATTN",
+          "model.layers.12.self_attn.attn": "FLASH_ATTN",
+          "model.layers.13.self_attn.attn": "FLASH_ATTN",
+          "model.layers.14.self_attn.attn": "FLASH_ATTN",
+          "model.layers.15.self_attn.attn": "FLASH_ATTN",
+          "model.layers.16.self_attn.attn": "FLASH_ATTN",
+          "model.layers.17.self_attn.attn": "FLASH_ATTN",
+          "model.layers.18.self_attn.attn": "FLASH_ATTN",
+          "model.layers.19.self_attn.attn": "FLASH_ATTN",
+          "model.layers.20.self_attn.attn": "FLASH_ATTN",
+          "model.layers.21.self_attn.attn": "FLASH_ATTN",
+          "model.layers.22.self_attn.attn": "FLASH_ATTN",
+          "model.layers.23.self_attn.attn": "FLASH_ATTN",
+          "model.layers.24.self_attn.attn": "FLASH_ATTN",
+          "model.layers.25.self_attn.attn": "FLASH_ATTN",
+          "model.layers.26.self_attn.attn": "FLASH_ATTN",
+          "model.layers.27.self_attn.attn": "FLASH_ATTN"
+        },
+        "mla_prefill_backend": null,
+        "cudagraph_mode_resolved": "FULL_AND_PIECEWISE",
+        "cudagraph_capture_sizes_resolved": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          24,
+          32
+        ],
+        "capture_errors": {}
+      },
+      "resolved_scope": "representative_worker",
+      "resolution": "worker_probe",
+      "worker_probe": {
+        "schema_version": 1,
+        "scope": "post_collection_collective_rpc",
+        "responses": [
+          {
+            "rpc_index": 0,
+            "response": {
+              "tp_rank": 0,
+              "pp_rank": 0,
+              "pcp_rank": 0,
+              "worker_rank": 0,
+              "dp_rank": 0,
+              "attention_backends": {
+                "model.layers.0.self_attn.attn": "FLASH_ATTN",
+                "model.layers.1.self_attn.attn": "FLASH_ATTN",
+                "model.layers.2.self_attn.attn": "FLASH_ATTN",
+                "model.layers.3.self_attn.attn": "FLASH_ATTN",
+                "model.layers.4.self_attn.attn": "FLASH_ATTN",
+                "model.layers.5.self_attn.attn": "FLASH_ATTN",
+                "model.layers.6.self_attn.attn": "FLASH_ATTN",
+                "model.layers.7.self_attn.attn": "FLASH_ATTN",
+                "model.layers.8.self_attn.attn": "FLASH_ATTN",
+                "model.layers.9.self_attn.attn": "FLASH_ATTN",
+                "model.layers.10.self_attn.attn": "FLASH_ATTN",
+                "model.layers.11.self_attn.attn": "FLASH_ATTN",
+                "model.layers.12.self_attn.attn": "FLASH_ATTN",
+                "model.layers.13.self_attn.attn": "FLASH_ATTN",
+                "model.layers.14.self_attn.attn": "FLASH_ATTN",
+                "model.layers.15.self_attn.attn": "FLASH_ATTN",
+                "model.layers.16.self_attn.attn": "FLASH_ATTN",
+                "model.layers.17.self_attn.attn": "FLASH_ATTN",
+                "model.layers.18.self_attn.attn": "FLASH_ATTN",
+                "model.layers.19.self_attn.attn": "FLASH_ATTN",
+                "model.layers.20.self_attn.attn": "FLASH_ATTN",
+                "model.layers.21.self_attn.attn": "FLASH_ATTN",
+                "model.layers.22.self_attn.attn": "FLASH_ATTN",
+                "model.layers.23.self_attn.attn": "FLASH_ATTN",
+                "model.layers.24.self_attn.attn": "FLASH_ATTN",
+                "model.layers.25.self_attn.attn": "FLASH_ATTN",
+                "model.layers.26.self_attn.attn": "FLASH_ATTN",
+                "model.layers.27.self_attn.attn": "FLASH_ATTN"
+              },
+              "mla_prefill_backend": null,
+              "cudagraph_mode_resolved": "FULL_AND_PIECEWISE",
+              "cudagraph_capture_sizes_resolved": [
+                1,
+                2,
+                4,
+                8,
+                16,
+                24,
+                32
+              ],
+              "capture_errors": {}
+            },
+            "issues": []
+          }
+        ],
+        "coverage": {
+          "scope": "artifact_workers",
+          "expected_dp_ranks": [
+            0
+          ],
+          "expected_workers_per_dp": 1,
+          "observed_workers": [
+            {
+              "dp_rank": 0,
+              "worker_rank": 0,
+              "tp_rank": 0,
+              "pp_rank": 0,
+              "pcp_rank": 0
+            }
+          ],
+          "missing_dp_ranks": [],
+          "complete": true
+        },
+        "disagreements": [],
+        "error": null
+      },
+      "attention": {
+        "backend_resolved": "FLASH_ATTN",
+        "mla_prefill_backend_resolved": null,
+        "resolution": "worker_probe"
+      }
+    }
+  }
+}

@@ -463,6 +463,14 @@ so retrieve results before deleting the workload or configure a persistent mount
 The complete resource, overlay, multinode and completion contracts belong to
 [FPM self-service](../perf-model/fpm-self-service/implementation.md).
 
+The FPM target renders the cell of Dynamo's vLLM worker: the Dynamo scheduler
+class and the `python3 -m dynamo.vllm` command below are its output. The
+collector's default vLLM producer is AISim's own launcher in a stock vLLM
+image, without Dynamo. For such a cell, and for an SGLang cell, the collector
+takes this render and replaces the engine command of `run.sh` with the command
+of its staged launcher; the reserved resources and mounts stay as rendered. See
+[vLLM producers](../perf-model/fpm-self-service/implementation.md#vllm-producers).
+
 ### FPM generator input
 
 A generator input can add tokenized vLLM arguments, concrete environment

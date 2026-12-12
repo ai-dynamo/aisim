@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build an immutable cell matrix for Dynamo-native FPM self-benchmarks."""
+"""Build an immutable cell matrix for FPM self-benchmarks.
+
+A vLLM cell is produced by AISim's own launcher in a stock vLLM image (``vllm_producer`` ``aisim``) or by Dynamo's
+vLLM worker (``dynamo``); an SGLang cell by AISim's SGLang launcher. The producer is part of the identity of a
+cell and of the plan.
+"""
 
 from __future__ import annotations
 
@@ -23,6 +28,7 @@ from typing import Any, NamedTuple
 from aisim.fpm_cache_layout import cache_layout_markers
 from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDENTITY, execution_identity
 from aisim_core.sdk.fpm_profile import FpmDeploymentProfile, FpmModelProfile, load_fpm_profile
+from aisim_core.sdk.perf_database import load_system_spec
 
 from .capabilities import (
     GENERIC_RUNTIME_TEMPLATE_ID,
@@ -31,10 +37,21 @@ from .capabilities import (
     resolve_model_capability,
 )
 from .config import (
+    DYNAMO_PRODUCER_NEEDS,
     FPM_MAX_PREFILL_ISL,
     PARALLEL_AXES,
+    POINT_SOURCE_AISIM_VLLM,
+    POINT_SOURCE_DYNAMO,
+    POINT_SOURCES,
+    TIMING_SOURCE_CUDA_EVENT,
+    TIMING_SOURCE_HOST,
+    TIMING_SOURCE_OPTION,
+    USE_DYNAMO_PRODUCER,
     VLLM_AUTO_FIT_MAX_MODEL_LEN,
+    VLLM_PRODUCER_AISIM,
+    VLLM_PRODUCER_OPTION,
     FPMCollectionOptions,
+    derived_timing_source,
     semantic_generator_overrides,
     with_kv_warmup_defaults,
 )
@@ -47,13 +64,72 @@ from .glm53flash_points import (
 )
 from .memory_admission import TopologyMemoryDecision, filter_memory_infeasible_topologies
 from .model_capability import kimi_k31_native_attention_backend, validate_kimi_k31_checkpoint_compute
-from .runtime import sglbench_grid
+from .runtime import sglbench_grid, vllmbench_timing
 from .runtime.fpm_memory_observer import MEMORY_SUPPORTED_VERSIONS, audited_release
 from .runtime.sglbench_compat import TESTED_VERSIONS as SGLANG_TESTED_VERSIONS
 from .topology import enumerate_fpm_topologies, topology_strategy
 from .types import ParallelTopology
 
 logger = logging.getLogger(__name__)
+
+# Who generates, admits and times the points of a cell, by producer. The plan records the owner; a cell and the
+# plan hash carry the point source (config.py POINT_SOURCES).
+DYNAMO_POINT_OWNER = "dynamo.vllm.instrumented_scheduler.InstrumentedScheduler"
+SGLANG_POINT_OWNER = "collector.fpm_forward.runtime.sglbench_launcher"
+AISIM_VLLM_POINT_OWNER = "collector.fpm_forward.runtime.vllmbench_scheduler.VllmBenchScheduler"
+# The oldest vLLM release AISim's vLLM launcher starts on (runtime/vllmbench_launcher.py MIN_SUPPORTED_VERSION; a
+# test compares the two). The launcher refuses an older release in the pod, after the pod was scheduled; a plan
+# that names the observed version of its image is refused for it when the plan is made.
+AISIM_VLLM_MIN_VERSION = (0, 33, 0)
+
+
+def aisim_vllm_plan(plan) -> bool:
+    """Whether the cells of a plan are produced by AISim's vLLM launcher.
+
+    A plan that was built or loaded in full names its producer in its options. The identity that finalization
+    reads from a saved plan keeps a few options only, so its cells answer: every cell of a plan has one point source.
+    """
+    producer = getattr(getattr(plan, "options", None), "vllm_producer", None)
+    if producer is not None:
+        aisim = producer == VLLM_PRODUCER_AISIM
+    else:
+        aisim = any(
+            getattr(cell, "point_source", POINT_SOURCE_DYNAMO) == POINT_SOURCE_AISIM_VLLM
+            for cell in getattr(plan, "cells", ())
+        )
+    # The backend is asked last: a plan that names no AISim producer is never asked for it here.
+    return aisim and getattr(plan, "backend", "vllm") == "vllm"
+
+
+def other_producer_cell_id(plan, cell: FPMCell) -> str | None:
+    """The id that the configuration of a vLLM cell has under the other vLLM producer.
+
+    A cell id names its producer, so the cell that AISim's launcher collects and the cell that Dynamo's worker
+    collects for one configuration have two ids. None for a cell of another backend, which has one producer, and
+    for a cell whose own id is not the id of its configuration (a stand-in), for which no twin can be named.
+    """
+    if getattr(plan, "backend", None) != "vllm":
+        return None
+
+    def cell_id(point_source: str) -> str:
+        return _cell_id(
+            backend=plan.backend,
+            model_path=plan.model_path,
+            system=plan.system,
+            phase=cell.workload_kind,
+            topology=cell.topology,
+            weight_quantization=cell.weight_quantization,
+            kv_cache_dtype=cell.kv_cache_dtype,
+            policy=cell.backend_policy,
+            execution=cell.execution_identity,
+            input_text_sha256=cell.input_text_sha256,
+            point_source=point_source,
+        )
+
+    if cell_id(cell.point_source) != cell.cell_id:
+        return None
+    (other,) = (source for source in POINT_SOURCES if source != cell.point_source)
+    return cell_id(other)
 
 
 def _runtime_memory_policy(
@@ -544,6 +620,13 @@ class FPMCell:
     execution_identity: tuple[str, ...] = LEGACY_EXECUTION_IDENTITY
     input_text_sha256: str = ""
     glm_producer_digests: GlmProducerDigests | None = None
+    # One of config.POINT_SOURCES: who produces the points of the cell. The default is the one of every cell that
+    # was saved before AISim's vLLM producer existed.
+    point_source: str = POINT_SOURCE_DYNAMO
+
+    def __post_init__(self) -> None:
+        if self.point_source not in POINT_SOURCES:
+            raise ValueError(f"FPM cell point_source must be one of {', '.join(POINT_SOURCES)}")
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -552,7 +635,7 @@ class FPMCell:
             "execution_identity": dict(zip(EXECUTION_COLUMNS, self.execution_identity, strict=True)),
             "input_text_sha256": self.input_text_sha256,
             "workload_kind": self.workload_kind,
-            "point_source": "dynamo_native_self_benchmark",
+            "point_source": self.point_source,
             "topology": self.topology.to_dict(),
             "parallel_strategy": self.parallel_strategy,
             "weight_quantization": self.weight_quantization,
@@ -646,6 +729,7 @@ class FPMCollectionPlan(CollectionEvidence):
         explicit_points = (
             json.loads(self.options.benchmark_points_json) if self.options.benchmark_points_json is not None else None
         )
+        aisim_vllm = aisim_vllm_plan(self)
         payload = {
             "schema_name": "aic_fpm_collection_plan",
             "schema_version": 11,
@@ -659,9 +743,11 @@ class FPMCollectionPlan(CollectionEvidence):
             "dtype_profile": self.dtype_profile.to_dict(),
             "point_generation": {
                 "owner": (
-                    "collector.fpm_forward.runtime.sglbench_launcher"
+                    SGLANG_POINT_OWNER
                     if self.backend == "sglang"
-                    else "dynamo.vllm.instrumented_scheduler.InstrumentedScheduler"
+                    else AISIM_VLLM_POINT_OWNER
+                    if aisim_vllm
+                    else DYNAMO_POINT_OWNER
                 ),
                 "method": "native_self_benchmark",
                 "source": (
@@ -679,9 +765,15 @@ class FPMCollectionPlan(CollectionEvidence):
                 ],
                 "partition_policy": "balanced_v1",
                 # An SGLang cell has no Dynamo scheduler: the launcher's grid admits a point by its feasibility
-                # rules over the limits the engine reports (runtime/sglbench_grid.py).
+                # rules over the limits the engine reports (runtime/sglbench_grid.py). A cell of AISim's vLLM
+                # producer is admitted by its own scheduler class in the running engine, as Dynamo's scheduler
+                # admits the points of a Dynamo cell.
                 "point_admission": (
-                    "sglbench_feasibility_rules" if self.backend == "sglang" else "dynamo_live_scheduler"
+                    "sglbench_feasibility_rules"
+                    if self.backend == "sglang"
+                    else "vllmbench_live_scheduler"
+                    if aisim_vllm
+                    else "dynamo_live_scheduler"
                 ),
                 "precondition": "sglang_engine_initialized" if self.backend == "sglang" else "vllm_engine_initialized",
                 "prefill_sampling": prefill_sampling,
@@ -750,6 +842,7 @@ def _cell_id(
     policy: BackendPolicy,
     execution: tuple[str, ...] = LEGACY_EXECUTION_IDENTITY,
     input_text_sha256: str = "",
+    point_source: str = POINT_SOURCE_DYNAMO,
 ) -> str:
     payload = {
         "backend": backend,
@@ -762,7 +855,7 @@ def _cell_id(
         **backend_identity_columns(policy),
         **dict(zip(EXECUTION_COLUMNS, execution, strict=True)),
         "input_text_sha256": input_text_sha256,
-        "point_source": "dynamo_native_self_benchmark",
+        "point_source": point_source,
     }
     return f"fpm-{_canonical_hash(payload)[:16]}"
 
@@ -1151,6 +1244,14 @@ def _require_sglang_launcher_inputs(
     only Dynamo's vLLM worker implements is refused here by its option, not later in the pod.
     """
     tested = ", ".join(SGLANG_TESTED_VERSIONS)
+    # The producer and the clock are options of a vLLM plan. The command line refuses them for this backend
+    # (config.py, FPMCollectionOptions.from_args); this covers options that were built another way.
+    for flag, given in (
+        (f"{VLLM_PRODUCER_OPTION} {VLLM_PRODUCER_AISIM}", options.aisim_vllm_producer),
+        (TIMING_SOURCE_OPTION, options.timing_source is not None),
+    ):
+        if given:
+            raise ValueError(f"{flag} is an option of the vLLM backend and is not supported with --backend sglang")
     # Deviation note (two SGLang releases, neither of them the operator pin).
     # What differs: the collector pins one release per backend and op (framework_manifest.yaml; 0.5.21 for the
     # SGLang operators). The launcher accepts the two releases of sglbench_compat.TESTED_VERSIONS, and the
@@ -1207,10 +1308,10 @@ def _require_sglang_launcher_inputs(
         if given:
             raise ValueError(f"{flag} is a vLLM engine setting and is not supported with --backend sglang")
     # Deviation note (no power window).
-    # What differs: a vLLM plan measures the GPU power of each point by default (--fpm-measure-power, Dynamo's
-    # --benchmark-power-window-s). The launcher has no power window, so an SGLang plan measures none: the
-    # option is off by default for this backend (config.py, FPMCollectionOptions.from_args) and refused here
-    # when it is given.
+    # What differs: a Dynamo-producer vLLM plan measures the GPU power of each point by default
+    # (--fpm-measure-power, Dynamo's --benchmark-power-window-s). The launcher has no power window, so an SGLang
+    # plan measures none: the option is off by default for this backend (config.py,
+    # FPMCollectionOptions.from_args) and refused here when it is given.
     # Direction of the error: none in a table. The rows of an SGLang table carry no power, as those of a vLLM
     # campaign that was collected with --no-fpm-measure-power.
     # Why refused and not ignored: a plan that held measure_power would say its rows carry power when they
@@ -1320,6 +1421,195 @@ def _require_sglang_launcher_cells(
             )
 
 
+def _aisim_vllm_refusal(what: str, why: str) -> ValueError:
+    """A refusal of AISim's vLLM producer that names the producer which serves the request, and what it needs."""
+    return ValueError(
+        f"{what} is not supported with {VLLM_PRODUCER_OPTION} {VLLM_PRODUCER_AISIM}: {why}. {DYNAMO_PRODUCER_NEEDS}"
+    )
+
+
+def _require_aisim_vllm_inputs(
+    *,
+    options: FPMCollectionOptions,
+    runtime_instrumentation: object,
+    runtime_launch: object,
+    runtime_configuration: str,
+) -> None:
+    """Refuse the inputs of a vLLM plan that only Dynamo's worker can serve, before anything is resolved.
+
+    A cell of AISim's vLLM producer starts ``runtime/vllmbench_launcher.py`` in a stock vLLM image with no Dynamo
+    worker. Whatever only that worker implements is refused here by its option, not later in the pod, and every
+    refusal names the producer that serves it.
+    """
+    # Deviation note (no power window).
+    # What differs: a Dynamo-producer vLLM plan measures the GPU power of each point by default
+    # (--fpm-measure-power, Dynamo's --benchmark-power-window-s). AISim's vLLM launcher has no power window and
+    # refuses that flag (runtime/vllmbench_launcher.py), so a plan of this producer measures none: the option is
+    # off by default for it (config.py, FPMCollectionOptions.from_args) and refused here when it is given.
+    # Direction of the error: none in a table. Its rows carry no power, as those of a vLLM campaign that was
+    # collected with --no-fpm-measure-power, and a GPU-timed table is latency-only by its measurement policy.
+    # Why refused and not ignored: a plan that held measure_power would say its rows carry power when they
+    # carry none.
+    # How to retire it: give the launcher a power window that writes the power block the host validates
+    # (native_artifact.py, _validate_power), and drop this refusal.
+    if options.measure_power:
+        raise _aisim_vllm_refusal(
+            "--fpm-measure-power",
+            "AISim's vLLM launcher has no power window, so its plans measure no power and their rows carry no "
+            f"power_w; leave the option out, or collect power with {USE_DYNAMO_PRODUCER}",
+        )
+    for flag, given in (
+        ("--fpm-runtime-instrumentation", runtime_instrumentation is not None),
+        ("--fpm-runtime-launch", runtime_launch is not None),
+        ("--fpm-runtime-configuration", runtime_configuration != "collection"),
+    ):
+        if given:
+            # The worker observers subclass vLLM's own worker (runtime/fpm_memory_worker.py); only the scheduler
+            # observers subclass Dynamo's scheduler (runtime/fpm_memory_scheduler.py).
+            raise _aisim_vllm_refusal(
+                flag,
+                "the runtime observers of an instrumentation bundle take the place of vLLM's worker and scheduler "
+                "classes, which the launcher sets itself, and their scheduler class is a subclass of Dynamo's vLLM "
+                f"scheduler; collect with {USE_DYNAMO_PRODUCER}",
+            )
+
+
+def _require_aisim_vllm_model(capability: ModelCapabilityProfile, execution: tuple[str, ...]) -> None:
+    """Refuse the models whose collection runs a producer adapter or a policy that is bound to Dynamo's worker."""
+    adapters = {"DeepseekV41ForCausalLM": "DeepSeek-V4.1 real-KV", GLM_ARCHITECTURE: "GLM-5.3-Flash prefix-seed"}
+    adapter = adapters.get(capability.architecture)
+    if adapter is not None:
+        raise _aisim_vllm_refusal(
+            f"{capability.architecture} FPM collection",
+            f"the {adapter} producer adapter replaces Dynamo's vLLM scheduler at a pinned Dynamo revision and has "
+            f"not been ported to the launcher; collect with {USE_DYNAMO_PRODUCER}",
+        )
+    configs = (capability.model_config.payload, capability.model_config.effective_payload)
+    if capability.architecture == "KimiK31ForConditionalGeneration" or any(
+        "KimiK31ForConditionalGeneration" in (config.get("architectures") or []) for config in configs
+    ):
+        raise _aisim_vllm_refusal(
+            "Kimi K3.1 FPM collection",
+            "its policy needs the audited K3.1 instrumentation bundle and the native-state checks of Dynamo's "
+            f"vLLM worker; collect with {USE_DYNAMO_PRODUCER}",
+        )
+    if execution != LEGACY_EXECUTION_IDENTITY:
+        # The rows of a GPU-timed cell are admitted for the full-text autoregressive identity only (the table
+        # loader's rule for vllm_selfbench_ar_model_step_cuda_v1), and the launcher's artifact carries no
+        # execution_mode, which validate_native_collection demands of a cell with an execution identity.
+        raise _aisim_vllm_refusal(
+            f"a model with an FPM execution identity ({dict(zip(EXECUTION_COLUMNS, execution, strict=True))})",
+            f"the launcher measures the full-text autoregressive identity only; collect with {USE_DYNAMO_PRODUCER}",
+        )
+
+
+def _require_aisim_vllm_policies(policies: tuple[BackendPolicy, ...]) -> None:
+    """Refuse an explicit backend identity, whose evidence is a file that only Dynamo's worker writes."""
+    markers = sorted({marker for policy in policies for marker in policy.expected_markers})
+    if markers:
+        # database.py (_validate_backend_markers) holds every pinned backend setting against the
+        # resolved-config dump of the pod (Dynamo's --dump-config-to). The launcher has no such flag, so the
+        # cell would run and then fail publication for want of the dump.
+        # The two other pins are planned for one model each (--fpm-attention-backend for Kimi K3.1,
+        # --fpm-enforce-eager for DeepSeek V4.1), and _require_aisim_vllm_model has refused both models before.
+        raise _aisim_vllm_refusal(
+            "an explicit backend identity (--fpm-moe-backend or --fpm-enable-eplb)",
+            "the collector verifies it against the resolved-config dump that Dynamo's vLLM worker writes "
+            f"({', '.join(markers)}), and the launcher writes none; collect with {USE_DYNAMO_PRODUCER}",
+        )
+
+
+def _require_aisim_vllm_runtime(
+    profile: FpmModelProfile | None,
+    deployments: tuple[FpmDeploymentProfile, ...],
+    runtime_backend_version: str | None,
+) -> None:
+    """Refuse a runtime the launcher does not start on, and the memory observation Dynamo's worker would run.
+
+    Both rules read the observed package version of the image. The data label of a plan is no vLLM version (a
+    table may be labelled otherwise than the release that ran), so a plan that names a label alone is not
+    refused here: its pods refuse an image the launcher does not start on (runtime/vllmbench_launcher.py and
+    runtime/vllmbench_preflight.py).
+    """
+    release = vllmbench_timing.parse_version(runtime_backend_version)
+    if release is not None and release < AISIM_VLLM_MIN_VERSION:
+        raise _aisim_vllm_refusal(
+            f"vLLM {runtime_backend_version}",
+            f"AISim's vLLM launcher starts on vLLM {'.'.join(map(str, AISIM_VLLM_MIN_VERSION))} or later; collect "
+            f"an older release with {USE_DYNAMO_PRODUCER}",
+        )
+    if (
+        profile is not None
+        and any(deployment.resources.memory_source == "pending" for deployment in deployments)
+        and audited_release(runtime_backend_version, MEMORY_SUPPORTED_VERSIONS) is not None
+    ):
+        # A Dynamo-producer plan of this profile stages the memory observers (runner.py,
+        # _observe_runtime_memory), and finalization resolves the pending memory from their records. The worker
+        # observers subclass vLLM's own worker; only the scheduler observers subclass Dynamo's scheduler.
+        raise _aisim_vllm_refusal(
+            f"runtime memory observation (the FPM profile has pending memory and vLLM {runtime_backend_version} "
+            "is an audited release)",
+            "the memory observers take the place of vLLM's worker and scheduler classes, which the launcher sets "
+            "itself, and their scheduler class is a subclass of Dynamo's vLLM scheduler; collect with "
+            f"{USE_DYNAMO_PRODUCER}, or supply a profile whose memory is resolved",
+        )
+
+
+def _require_aisim_vllm_clock(timing_source: str | None, runtime_backend_version: str | None) -> None:
+    """Refuse the GPU clock for an image whose observed vLLM version has no GPU iteration timing.
+
+    The launcher makes the same decision from the same version in the pod (``vllmbench_timing``), where it fails
+    every cell of the plan after its pod was scheduled. Only the observed version of the image refuses: a data
+    label is no vLLM version, and an image without a version of the release form is left to its pod.
+    """
+    if (
+        timing_source != TIMING_SOURCE_CUDA_EVENT
+        or vllmbench_timing.parse_version(runtime_backend_version) is None
+        or vllmbench_timing.supports_gpu_timing(runtime_backend_version)
+    ):
+        return
+    first = ".".join(map(str, vllmbench_timing.MIN_GPU_TIMING_VERSION))
+    raise ValueError(
+        f"{TIMING_SOURCE_OPTION} {TIMING_SOURCE_CUDA_EVENT} is not supported on vLLM {runtime_backend_version}: "
+        f"vLLM's GPU iteration timing starts with release {first}, so every cell of the plan would fail in its pod; "
+        f"leave {TIMING_SOURCE_OPTION} out, or give {TIMING_SOURCE_OPTION} {TIMING_SOURCE_HOST}"
+    )
+
+
+def _gpus_per_node(system: str) -> int | None:
+    """The GPUs one node of ``system`` holds, or None for a system whose file does not say.
+
+    The Generator renders the node count of a cell from this number (src/aisim/generator/naive.py
+    ``_get_system_config`` reads ``node.num_gpus_per_node`` of the system file, and builders/k8s_builder.py puts a
+    worker with more GPUs on several nodes). FPM deployment inputs cannot change it (entry.py admits the
+    ``K8sConfig`` section only).
+    """
+    node = load_system_spec(system).get("node")
+    value = node.get("num_gpus_per_node") if isinstance(node, dict) else None
+    return value if type(value) is int and value > 0 else None
+
+
+def _require_aisim_vllm_one_node(system: str, cells: tuple[FPMCell, ...]) -> None:
+    """Refuse a plan with a cell that the Generator spreads over several nodes.
+
+    The launcher builds one engine in its own process, and the gate's mode without etcd has no multinode form
+    (runtime/fpm_exec.sh). The cell builder refuses such a cell when it is rendered (vllm_fpm_builder.py
+    ``_require_one_node``), which is after the cells of one node before it in the plan were collected, so the plan
+    is refused here, when it is made. A system whose file names no node size is left to the builder.
+    """
+    per_node = _gpus_per_node(system)
+    if per_node is None:
+        return
+    counts = sorted({cell.topology.total_gpus for cell in cells if cell.topology.total_gpus > per_node})
+    if counts:
+        raise _aisim_vllm_refusal(
+            f"a cell of more than one node ({', '.join(map(str, counts))} GPUs on {system}, whose nodes hold "
+            f"{per_node})",
+            f"the launcher runs on one node; keep every cell on one node (--fpm-max-gpus {per_node}, or "
+            f"--fpm-gpu-counts), or collect a cell of several nodes with {USE_DYNAMO_PRODUCER}",
+        )
+
+
 def build_collection_plan(
     *,
     backend: str,
@@ -1345,6 +1635,14 @@ def build_collection_plan(
             options=options,
             collector_config=collector_config,
             fpm_profile=fpm_profile,
+            runtime_instrumentation=runtime_instrumentation,
+            runtime_launch=runtime_launch,
+            runtime_configuration=runtime_configuration,
+        )
+    aisim_vllm = backend == "vllm" and options.aisim_vllm_producer
+    if aisim_vllm:
+        _require_aisim_vllm_inputs(
+            options=options,
             runtime_instrumentation=runtime_instrumentation,
             runtime_launch=runtime_launch,
             runtime_configuration=runtime_configuration,
@@ -1407,6 +1705,9 @@ def build_collection_plan(
     )
     if capability.template_id == GENERIC_RUNTIME_TEMPLATE_ID:
         _require_real_prefix_seeding(capability, generator_overrides)
+    if aisim_vllm:
+        # Before the model's own rules speak: their messages describe the Dynamo-worker path of these models.
+        _require_aisim_vllm_model(capability, LEGACY_EXECUTION_IDENTITY)
     options = options.resolve_model_execution(capability.architecture)
     execution = execution_identity(
         capability.model_config.payload,
@@ -1417,6 +1718,8 @@ def build_collection_plan(
         engram_cpu_offload=False,
         input_modality="text",
     )
+    if aisim_vllm:
+        _require_aisim_vllm_model(capability, execution)
     # Eager timing and the shared text corpus belong to DeepSeek V4.1 alone. GLM-5.3-Flash also has an execution
     # identity, but its producer requires the runtime's CUDA graph policy and seeds its own tokens.
     eager_required = capability.architecture == "DeepseekV41ForCausalLM"
@@ -1476,6 +1779,9 @@ def build_collection_plan(
     ):
         raise ValueError("Kimi K3.1 FP8 FPM requires --fpm-attention-backend=flashmla or trtllm_mla")
     policies = _backend_policies(options, collector_config, backend=backend, architecture=policy_architecture)
+    if aisim_vllm:
+        _require_aisim_vllm_policies(policies)
+    deployments: tuple[FpmDeploymentProfile, ...] = ()
     if isinstance(runtime_instrumentation, (str, Path)):
         from .runtime_instrumentation import load_instrumentation
 
@@ -1547,6 +1853,16 @@ def build_collection_plan(
                     options.max_prefill_batch_size or options.max_num_seqs or resources.max_batch_size,
                 ),
             )
+    if aisim_vllm:
+        _require_aisim_vllm_runtime(profile, deployments, runtime_backend_version)
+        _require_aisim_vllm_clock(options.timing_source, runtime_backend_version)
+        if options.timing_source is None:
+            # The clock is derived from the plan's vLLM version: the observed package version of the image when
+            # the plan names it, else its data label. A plan that names neither has no version of its own; the
+            # newest curated data version that then stands in as its database version says nothing about the
+            # image.
+            vllm_version = runtime_backend_version if runtime_backend_version is not None else backend_version
+            options = replace(options, timing_source=derived_timing_source(vllm_version))
     if capability.architecture == GLM_ARCHITECTURE and options.benchmark_points_json is None:
         # The GLM-5.3-Flash producer measures an explicit point list only. Generate it from the resolved limits and
         # the accepted profile, and freeze it into the options, so the plan hash covers it.
@@ -1611,6 +1927,7 @@ def build_collection_plan(
             details,
         )
     glm_producer_digests = GlmProducerDigests.from_runtime() if capability.architecture == GLM_ARCHITECTURE else None
+    point_source = options.point_source if backend == "vllm" else POINT_SOURCE_DYNAMO
     cells = tuple(
         FPMCell(
             glm_producer_digests=glm_producer_digests,
@@ -1625,7 +1942,9 @@ def build_collection_plan(
                 policy=policy,
                 execution=execution,
                 input_text_sha256=input_text_sha256,
+                point_source=point_source,
             ),
+            point_source=point_source,
             execution_identity=execution,
             input_text_sha256=input_text_sha256,
             workload_kind=phase,
@@ -1646,6 +1965,9 @@ def build_collection_plan(
         if (topology, kv_cache_dtype) in runnable_dtype_pairs
         for policy in policies
     )
+    if aisim_vllm:
+        # Read for the cells that stay in the plan after memory admission, since only those launch.
+        _require_aisim_vllm_one_node(system, cells)
     if capability.architecture == GLM_ARCHITECTURE:
         # The producer refuses these limits, runtime versions and layouts when the engine starts. The limits and the
         # layouts are read for the topologies that keep cells after memory admission, and for their deployments, since
@@ -1675,7 +1997,10 @@ def build_collection_plan(
         "options": options.to_dict(),
         "capability": capability.to_dict(),
         "dtype_profile": capability.dtype.to_dict(),
-        "point_generation": "dynamo_native_self_benchmark",
+        # A constant of the hash payload for every producer, so that a saved plan of any producer verifies with
+        # the one rule of runtime_memory.saved_plan_sha256. The producer enters the hash through the options
+        # (point_source, vllm_producer, timing_source) and through every cell (cell_id, point_source).
+        "point_generation": POINT_SOURCE_DYNAMO,
         "topology_memory_admission": [_hash_stable_admission(decision) for decision in topology_memory_admission],
         "topologies": [topology.to_dict() for topology in topologies],
         "policies": [policy.to_dict() for policy in policies],

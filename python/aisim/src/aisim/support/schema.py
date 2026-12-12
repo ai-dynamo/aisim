@@ -22,6 +22,7 @@ from pydantic import (
 )
 
 from aisim.config.common import PositiveFiniteFloat, PositiveStrictInt, StrictModel, load_yaml
+from aisim.fpm_contract import FPM_DYNAMO_PRODUCER_IMAGE
 from aisim.fpm_profile import FpmModelProfile
 
 AGENTX_REFERENCE_CONTEXT = 256000
@@ -152,7 +153,7 @@ class SearchProfile(StrictModel):
 
 
 class CollectionSpec(StrictModel):
-    """AISim runtime and capture limits for Dynamo's native grid generation."""
+    """AISim runtime and capture limits for the native grid generation of the self-benchmark."""
 
     max_num_tokens: PositiveStrictInt | None = None
     max_batch_size: PositiveStrictInt | None = None
@@ -165,8 +166,17 @@ class CollectionSpec(StrictModel):
     cudagraph_capture_sizes: list[PositiveStrictInt] | None = None
     max_cudagraph_capture_size: PositiveStrictInt | None = None
     # Collector power window (--fpm-measure-power). False opts out, for a
-    # Dynamo image whose self-benchmark predates the window.
+    # Dynamo image whose self-benchmark predates the window. AISim's vLLM
+    # launcher has no power window, so a request of that producer holds False
+    # and its saved form leaves the key out.
     measure_power: bool = Field(default=True, strict=True)
+    # Producer of the vLLM cells (--fpm-vllm-producer): AISim's own launcher in a stock vLLM image, or Dynamo's
+    # vLLM worker in a Dynamo image. A request without the key was saved before the option existed and is collected
+    # by Dynamo's worker, as it was planned. Fresh onboarding writes the key at the CLI input boundary.
+    vllm_producer: Literal["aisim", "dynamo"] | None = None
+    # Clock of an AISim-producer collection (--fpm-timing-source). Without a value the collector derives it from
+    # the vLLM version of the plan.
+    timing_source: Literal["auto", "cuda-event", "host"] | None = None
     # Global warm-up iterations of the collector. Without a value the collector keeps its default. The GLM-5.3-Flash
     # producer runs its own warm-ups, so a collection of that model needs 0.
     warmup_iterations: int | None = Field(default=None, strict=True, ge=0)
@@ -178,12 +188,51 @@ class CollectionSpec(StrictModel):
         # explicitly reviewed policy is always serialized, including explicit.
         if "prefill_cudagraph_policy" not in self.model_fields_set:
             values.pop("prefill_cudagraph_policy", None)
-        if self.measure_power:
+        # False is all a request of AISim's launcher can hold, so the producer says it. Left out of the saved form,
+        # it does not stay behind as a choice when the request is edited to vllm_producer: dynamo, whose default
+        # is to measure power.
+        if self.measure_power or self.vllm_producer == "aisim":
             values.pop("measure_power", None)
-        for name in ("cudagraph_mode", "cudagraph_capture_sizes", "max_cudagraph_capture_size", "warmup_iterations"):
+        for name in (
+            "cudagraph_mode",
+            "cudagraph_capture_sizes",
+            "max_cudagraph_capture_size",
+            "warmup_iterations",
+            "vllm_producer",
+            "timing_source",
+        ):
             if getattr(self, name) is None:
                 values.pop(name, None)
         return values
+
+    @model_validator(mode="before")
+    @classmethod
+    def _producer_power_default(cls, values: Any) -> Any:
+        # AISim's vLLM launcher measures no power, so a request of that producer measures none unless it says
+        # otherwise, and saying otherwise is refused below.
+        if isinstance(values, Mapping) and values.get("vllm_producer") == "aisim" and "measure_power" not in values:
+            return {**values, "measure_power": False}
+        return values
+
+    @model_validator(mode="after")
+    def _producer_options(self) -> CollectionSpec:
+        if self.vllm_producer == "aisim" and self.measure_power:
+            raise ValueError(
+                "measure_power is not supported with vllm_producer: aisim (AISim's vLLM launcher has no power "
+                "window); leave it out, or collect power with vllm_producer: dynamo, which needs "
+                f"{FPM_DYNAMO_PRODUCER_IMAGE}"
+            )
+        if self.timing_source is not None and self.vllm_producer != "aisim":
+            raise ValueError(
+                "timing_source selects the clock of AISim's vLLM producer and requires vllm_producer: aisim; "
+                "Dynamo's vLLM worker times on the host clock"
+            )
+        return self
+
+    @property
+    def producer(self) -> str:
+        """The producer that collects this request: the one it names, else Dynamo's vLLM worker."""
+        return self.vllm_producer or "dynamo"
 
     @model_validator(mode="after")
     def _capture_policy(self) -> CollectionSpec:

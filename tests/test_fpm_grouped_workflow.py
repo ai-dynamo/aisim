@@ -2918,7 +2918,9 @@ def test_grouped_onboarding_profile_reaches_real_collector_preview_and_render(
                 "moe_expert_parallel": 1,
                 "context_length": 2048,
             },
-            "collection": {"max_num_tokens": 128, "max_batch_size": 4},
+            # vLLM 0.25.1 is collected by Dynamo's vLLM worker; the request names it, so the recorded collector
+            # command does too.
+            "collection": {"max_num_tokens": 128, "max_batch_size": 4, "vllm_producer": "dynamo"},
             "fpm_profile": profile,
         }
     )

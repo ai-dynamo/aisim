@@ -17,13 +17,21 @@ REPORT_FILENAME = "fpm-readiness.json"
 
 
 def _missing_cpu_records_are_optional(plan) -> bool:
-    """Allow missing rank records only for unaudited vLLM without instrumentation."""
+    """Allow missing rank records only where no observer can write them.
+
+    That is unaudited vLLM without instrumentation, and every cell of AISim's vLLM producer: the rank records come
+    from the observers, which take the place of vLLM's worker and scheduler classes (the scheduler observer is a
+    subclass of Dynamo's scheduler), and the launcher sets both classes itself.
+    """
+    from collector.fpm_forward.planner import aisim_vllm_plan
     from collector.fpm_forward.runtime.fpm_memory_observer import (
         EXECUTION_SUPPORTED_VERSIONS,
         MEMORY_SUPPORTED_VERSIONS,
         audited_release,
     )
 
+    if aisim_vllm_plan(plan):
+        return True
     return (
         plan.backend == "vllm"
         and plan.runtime_instrumentation is None
@@ -245,6 +253,9 @@ def _matches_request(request: SupportRequest, plan) -> bool:
         and plan.options.max_cudagraph_capture_size == request.collection.max_cudagraph_capture_size
         and (plan.options.gpu_memory_utilization or 0.9) == request.collection.memory_fraction
         and plan.options.measure_power == request.collection.measure_power
+        and plan.options.vllm_producer == request.collection.producer
+        # A request that names no clock leaves it to the collector, which freezes the derived one in the plan.
+        and request.collection.timing_source in (None, plan.options.timing_source)
         and plan.options.warmup_iterations == (FPM_WARMUP_ITERATIONS if warmup is None else warmup)
         and all(
             cell.topology.tp == parallel["tensor"]
@@ -418,6 +429,9 @@ def _bound_readiness(request: SupportRequest, bindings: list[dict[str, Any]]) ->
             plan = load_repeatability_source(campaign)
             if plan.options.measure_power != request.collection.measure_power:
                 blockers.append(f"{binding['phase']}: measure_power differs from the request")
+                continue
+            if plan.options.vllm_producer != request.collection.producer:
+                blockers.append(f"{binding['phase']}: vllm_producer differs from the request")
                 continue
             cell = next(cell for cell in plan.cells if cell.workload_kind == binding["phase"])
             checkpoint = json.loads(Path(binding["checkpoint"]["path"]).read_text())

@@ -3590,3 +3590,85 @@ https://github.com/ai-dynamo/aiconfigurator/blob/bff1492d4f668232b9dd411f9b28d84
 
 Modified for AISim's current layout and contracts; source links are
 preserved beside the adapted content.
+
+## Dynamo vLLM self-benchmark in the AISim vLLM self-benchmark producer
+
+The following files are modified copies of files of NVIDIA Dynamo's vLLM self-benchmark at the
+revision below. Runtime files, under `collector/fpm_forward/runtime/`:
+
+- `vllmbench_types.py`, `vllmbench_sync.py` and `vllmbench_scheduler.py` from
+  `components/src/dynamo/vllm/instrumented_scheduler.py`
+- `vllmbench_points.py` from `components/src/dynamo/vllm/benchmark_points.py`
+- `vllmbench_kv_groups.py` from `components/src/dynamo/vllm/kv_groups.py`
+- `vllmbench_worker.py` from `components/src/dynamo/vllm/benchmark_worker.py`,
+  `components/src/dynamo/vllm/benchmark_worker_extension.py` and
+  `components/src/dynamo/vllm/gc_policy.py`
+- `vllmbench_fpm.py` from `components/src/dynamo/common/forward_pass_metrics.py`
+
+Tests, under `tests/unit/collector/`:
+
+- `test_fpm_vllmbench_scheduler.py`, `test_fpm_vllmbench_scheduler_grid.py`,
+  `test_fpm_vllmbench_scheduler_kvwarm.py` and `test_fpm_vllmbench_scheduler_artifact.py` from
+  `components/src/dynamo/vllm/tests/test_vllm_instrumented_scheduler.py`
+- `test_fpm_vllmbench_points.py` from `components/src/dynamo/vllm/tests/test_benchmark_points.py`
+- `test_fpm_vllmbench_worker.py` from `components/src/dynamo/vllm/tests/test_vllm_benchmark_worker.py`,
+  `components/src/dynamo/vllm/tests/test_gc_policy.py` and, for the tests of the worker extension,
+  `components/src/dynamo/vllm/tests/test_vllm_worker_factory.py`
+
+Changes: the scheduler class `InstrumentedScheduler` is renamed `VllmBenchScheduler` and its source is
+split over three modules. Every Dynamo import is removed, and with it the Dynamo version in the engine
+record of the result file. The serving path of the scheduler is removed: the publisher of
+forward-pass metrics with its heartbeat, its port and its worker id; without a benchmark configuration
+the scheduler defers to vLLM's `AsyncScheduler`. The power window is removed: the NVML energy
+readings, the power block and version 3 of the result envelope, and the power rounds of the
+attention-DP synchronizer. The class paths that vLLM resolves by name are those of the flat runtime
+modules. The result file of a rank carries a `producer` block, the benchmark configuration takes a
+`timing_source`, the port warning covers the synchronizer port only, and the modules log under vLLM's
+logger. GPU iteration timing is added: the scheduler gives the steps it builds by hand iteration
+details, pairs vLLM's iteration records with its steps, runs one-token flush steps until the records of
+a point have arrived, and writes the GPU times beside the host-clock times; the attention-DP
+synchronizer carries the state of that timing in its capacity, result and cleanup rounds: a rank
+reports with its capacity whether it times on the GPU, and a group whose ranks differ in it runs on
+the host clock, or is refused when the run requires GPU timing. The scheduler overrides
+`finish_requests`: when the engine finishes every request while the benchmark is active, the
+benchmark aborts and writes a failed result file. The tests of the removed parts are dropped, and
+tests of these changes are added. Source lines are re-wrapped to AISim's line length.
+
+One function of `vllmbench_scheduler.py`, `_kvwarm_circular_table_manager`, also carries the class
+check and the docstring sentence that pull request 20187 of the same repository adds to
+`components/src/dynamo/vllm/instrumented_scheduler.py`, at the head of that pull request:
+https://github.com/ai-dynamo/dynamo/blob/3f68b98bb74964b7ba3bbb7e70ccc38532e916ff/components/src/dynamo/vllm/instrumented_scheduler.py.
+The lines are copied unchanged apart from line wrapping.
+
+Three further runtime files and three tests re-use parts of the same source at the revision below, as
+their file headers record: `vllmbench_artifact.py` (from `worker_factory.py`, `dp_topology.py` and
+`instrumented_scheduler.py` under `components/src/dynamo/vllm/`) with
+`tests/unit/collector/test_fpm_vllmbench_artifact.py` (from
+`components/src/dynamo/vllm/tests/test_vllm_worker_factory.py`), `vllmbench_launcher.py` (from
+`backend_args.py`, `args.py`, `main.py`, `worker_factory.py` and, for three refusals of the scheduler
+that the launcher repeats before the engine is built, `instrumented_scheduler.py`) with
+`tests/unit/collector/test_fpm_vllmbench_launcher.py` (its cases and expected values follow
+`components/src/dynamo/vllm/tests/test_vllm_backend_args.py` and `test_vllm_unit.py`),
+`vllmbench_preflight.py` (the vLLM names that `instrumented_scheduler.py`, `benchmark_worker.py`,
+`benchmark_worker_extension.py`, `kv_groups.py` and `tests/test_vllm_api_contract.py` import or pin),
+and `tests/e2e/collector/test_fpm_vllmbench_gpu.py` (its engine flags and its assertions on the result
+points follow `tests/vllm_self_benchmark/test_self_benchmark_gpu.py`).
+
+Source: https://github.com/ai-dynamo/dynamo/tree/77723136624bbcb3270725443f9026dcd6f45d27
+
+Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. Licensed under
+Apache-2.0; the license text is included in the repository and Python distribution. Upstream license:
+https://github.com/ai-dynamo/dynamo/blob/77723136624bbcb3270725443f9026dcd6f45d27/LICENSE. No upstream
+root NOTICE file exists.
+
+vLLM is not vendored and is not a dependency of AISim: the runtime files run inside a vLLM container,
+where vLLM is already installed, and the tests that need vLLM skip without it.
+`collector/fpm_forward/runtime/vllmbench_timing.py` and
+`tests/unit/collector/test_fpm_vllmbench_timing.py` follow, as their file headers record, the record
+fields, the delivery rules of the iteration records and the conditions of the timing gate of vLLM
+v0.35.0 at https://github.com/vllm-project/vllm/tree/4cc0dd4cb95e7cbe783e2532778520cfda95b914.
+`tests/unit/collector/test_fpm_vllmbench_scheduler.py` follows the engine loop and the delivery rules
+of the same revision in its fake engine and worker, as its file header records; no vLLM source is
+copied into it.
+Copyright contributors to the vLLM project. Licensed under the Apache License, Version 2.0:
+https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/LICENSE

@@ -1,7 +1,14 @@
 {
-  "manual_suites": {},
+  "manual_suites": {
+    "tests/e2e/collector/test_fpm_vllmbench_gpu.py": "opt-in GPU run of the vLLM self-benchmark launcher; needs vLLM, CUDA and a local model"
+  },
   "optional_collection_skips": {
     "tests/unit/collector/test_dsv4_megamoe_workload.py": "real torch required for tensor operations",
+    "tests/unit/collector/test_fpm_vllmbench_scheduler.py": "real vLLM required",
+    "tests/unit/collector/test_fpm_vllmbench_scheduler_artifact.py": "real vLLM required",
+    "tests/unit/collector/test_fpm_vllmbench_scheduler_grid.py": "real vLLM required",
+    "tests/unit/collector/test_fpm_vllmbench_scheduler_kvwarm.py": "real vLLM required",
+    "tests/unit/collector/test_fpm_vllmbench_worker.py": "real vLLM required",
     "tests/unit/collector/test_helper_moe_distribution.py": "real torch required for tensor operations",
     "tests/unit/collector/test_sglang_moe_ep_routing.py": "real torch required for tensor operations",
     "tests/unit/collector/test_vllm_attn_kv_cache_layout.py": "real torch required for tensor operations"

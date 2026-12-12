@@ -1520,6 +1520,165 @@ def test_v7_cuda_timing_requires_its_matching_execution_and_sample_contract(root
         assert check_fpm_entry(root, MANIFEST) == []
 
 
+SELFBENCH_CUDA_POLICY = "vllm_selfbench_ar_model_step_cuda_v1"
+NATIVE_AR_CUDA_POLICY = "vllm_native_ar_model_step_cuda_v1"
+_DECODE_AT_KV1 = {"scheduled_requests": {"num_decode_requests": 1, "sum_decode_kv_tokens": 1}}
+
+
+def _cuda_rows(table, policy, **columns):
+    """Give every row the model-step CUDA evidence of ``policy``; ``columns`` replace whole columns."""
+    evidence = dict(
+        measurement_policy=policy,
+        timing_scope="model_step_cuda",
+        measurement_reduction="single_sample",
+        source_sample_count=1,
+    )
+    for name, value in {**evidence, **columns}.items():
+        table = _with_column(table, name, [value] * len(table))
+    return table
+
+
+def _selfbench_seeds(table, seed):
+    """The KV seed column as the self-benchmark writes it for a full text cell: ``n/a`` on prefill rows."""
+    rows = table.to_pylist()
+    top_kv = max(row["total_kv_read_tokens"] for row in rows)
+    values = []
+    for row in rows:
+        if row["workload_kind"] == "prefill":
+            values.append("n/a")
+        elif seed == "fake_fallback" and row["total_kv_read_tokens"] != top_kv:
+            # Direct interpolation answers from measured rows only, so one real rung stays below the fabricated one.
+            values.append("real_kv")
+        else:
+            values.append(seed)
+    return _with_column(table, "kv_seed_regime", values)
+
+
+@pytest.mark.parametrize(
+    "seed",
+    [
+        None,
+        "legacy",
+        "skip:dense_model_content_insensitive",
+        "skip:moe_tp_balanced_by_construction",
+        "fake_fallback",
+        "real_kv",
+    ],
+)
+def test_v7_selfbench_cuda_policy_admits_kv_regimes_the_native_ar_policy_refuses(root, profile, tmp_path, seed):
+    make_entry(root, profile, resources={**RESOURCES, "runtime_memory": RUNTIME_MEMORY}, version=7)
+    table = pq.read_table(root / ENTRY / "fpm/fpm_forward_perf.parquet").drop(["kv_seed_regime"])
+    if seed is not None:
+        table = _selfbench_seeds(table, seed)
+    for policy, allowed in ((SELFBENCH_CUDA_POLICY, True), (NATIVE_AR_CUDA_POLICY, seed == "real_kv")):
+        _republish_library(root, _cuda_rows(table, policy), measurement_policy=policy, timing_scope="model_step_cuda")
+        assert [f.code for f in check_fpm_entry(root, MANIFEST)] == ([] if allowed else ["library-kv-seed"])
+        data = load(root, user_config(profile), tmp_path / policy)
+        try:
+            assert data._staged.metadata["measurement_policy"] == policy
+            if allowed:
+                model = RustForwardPassPerfModel.best_available(data.config)
+                try:
+                    # The fixture declares 3 ms at every decode coordinate.
+                    assert model.estimate_forward_pass_time_ms(_DECODE_AT_KV1) == pytest.approx(3.0)
+                finally:
+                    model.close()
+            else:
+                with pytest.raises((ValueError, RuntimeError), match="requires real_kv provenance"):
+                    RustForwardPassPerfModel.best_available(data.config)
+        finally:
+            data.close()
+
+
+@pytest.mark.parametrize("reduction,count", [("single_sample", 1), ("actual_upper_median", 3)])
+def test_v7_selfbench_cuda_policy_accepts_both_decode_reductions(root, profile, tmp_path, reduction, count):
+    make_entry(root, profile, resources={**RESOURCES, "runtime_memory": RUNTIME_MEMORY}, version=7)
+    table = _selfbench_seeds(
+        pq.read_table(root / ENTRY / "fpm/fpm_forward_perf.parquet"), "skip:dense_model_content_insensitive"
+    )
+    table = _cuda_rows(table, SELFBENCH_CUDA_POLICY, measurement_reduction=reduction, source_sample_count=count)
+    _republish_library(root, table, measurement_policy=SELFBENCH_CUDA_POLICY, timing_scope="model_step_cuda")
+    assert check_fpm_entry(root, MANIFEST) == []
+    data = load(root, user_config(profile), tmp_path)
+    try:
+        model = RustForwardPassPerfModel.best_available(data.config)
+        try:
+            # An upper median names one real step: its 3 ms is stored as recorded, never divided by the count.
+            assert model.estimate_forward_pass_time_ms(_DECODE_AT_KV1) == pytest.approx(3.0)
+        finally:
+            model.close()
+    finally:
+        data.close()
+
+
+def test_v7_selfbench_cuda_policy_rejects_other_rows_clocks_and_backends(root, profile, tmp_path):
+    from aisim_core.sdk.fpm_identity import speculative_execution_identity
+
+    make_entry(root, profile, resources={**RESOURCES, "runtime_memory": RUNTIME_MEMORY}, version=7)
+    parquet = root / ENTRY / "fpm/fpm_forward_perf.parquet"
+    sidecar = parquet.with_suffix(".metadata.json")
+    table = _cuda_rows(
+        _selfbench_seeds(pq.read_table(parquet), "skip:dense_model_content_insensitive"), SELFBENCH_CUDA_POLICY
+    )
+    declared = dict(measurement_policy=SELFBENCH_CUDA_POLICY, timing_scope="model_step_cuda")
+    _republish_library(root, table, **declared)
+    assert check_fpm_entry(root, MANIFEST) == []
+    selector = speculative_execution_identity(
+        profile["model_revision"],
+        {
+            "kind": "speculative_round",
+            "method": "mtp",
+            "num_draft_tokens": 2,
+            "draft_model": "test/draft",
+            "draft_revision": "b" * 40,
+            "timing_scope": "model_step_cuda",
+        },
+    )[1]
+
+    def native_error(name):
+        staged = load(root, user_config(profile), tmp_path / name)
+        try:
+            with pytest.raises((ValueError, RuntimeError)) as caught:
+                RustForwardPassPerfModel.best_available(staged.config)
+        finally:
+            staged.close()
+        return str(caught.value)
+
+    # Rows that the publication check and the native loader both refuse.
+    for name, columns, native in [
+        ("speculative", {"execution_profile": selector}, "requires full text autoregressive execution"),
+        ("config-bound", {"model_config_sha256": "e" * 64}, "requires full text autoregressive execution"),
+        ("modality", {"input_modality": "image"}, "requires full text autoregressive execution"),
+        ("row-clock", {"timing_scope": "scheduler_wall_time"}, "timing/reduction/count contract mismatch"),
+        ("row-policy", {"measurement_policy": NATIVE_AR_CUDA_POLICY}, "measurement_policy must match sidecar"),
+        ("median-of-one", {"measurement_reduction": "actual_upper_median"}, "timing/reduction/count contract mismatch"),
+        ("single-of-three", {"source_sample_count": 3}, "timing/reduction/count contract mismatch"),
+        ("mean", {"measurement_reduction": "mean"}, "timing/reduction/count contract mismatch"),
+    ]:
+        _republish_library(root, _cuda_rows(table, SELFBENCH_CUDA_POLICY, **columns), **declared)
+        assert [f.code for f in check_fpm_entry(root, MANIFEST)] == ["library-measurement-policy"], name
+        assert native in native_error(name), name
+    _republish_library(root, table.drop(["measurement_reduction"]), **declared)
+    assert [f.code for f in check_fpm_entry(root, MANIFEST)] == ["library-measurement-policy"]
+    assert 'parquet column "measurement_reduction" missing' in native_error("no-reduction")
+
+    # Sidecars that never reach the rows: another clock, no clock, another backend, and the power schema.
+    _republish_library(root, table, **declared)
+    valid = json.loads(sidecar.read_text())
+    for name, changed, message in [
+        ("sidecar-clock", {"timing_scope": "scheduler_wall_time"}, "timing_scope=model_step_cuda"),
+        ("no-sidecar-clock", {"timing_scope": None}, "timing_scope=model_step_cuda"),
+        ("backend", {"backend": "sglang"}, "requires vllm"),
+        ("schema-8", {"schema_version": 8}, "schema v8 is not supported yet"),
+    ]:
+        document = {key: value for key, value in {**valid, **changed}.items() if value is not None}
+        sidecar.write_text(json.dumps(document))
+        _republish_library(root)  # re-pin the sidecar digest, so that the entry check reads the sidecar
+        with pytest.raises(FpmContractError, match=message):
+            read_library_metadata(sidecar)
+        assert [f.code for f in check_fpm_entry(root, MANIFEST)] == ["invalid-sidecar"], name
+
+
 @pytest.mark.parametrize(
     "phase,kv,seed,bound,allowed",
     [
@@ -1870,6 +2029,7 @@ def test_fpm_schema_snapshots_are_registered_and_current():
     [
         ("vllm_native_ar_model_step_cuda_v1", "vllm", {"timing_scope": "model_step_cuda"}),
         ("vllm_native_fpm_model_step_cuda_v1", "vllm", {"timing_scope": "model_step_cuda"}),
+        ("vllm_selfbench_ar_model_step_cuda_v1", "vllm", {"timing_scope": "model_step_cuda"}),
         ("vllm_native_fpm_prefix_seed_median_v1", "vllm", {"warmup_repeats": 5, "measurement_repeats": 10}),
         ("sglang_native_fpm_radix_seed_median_v1", "sglang", {"warmup_repeats": 5, "measurement_repeats": 10}),
         ("dynamo_native_single_sample_v1", "vllm", {}),
