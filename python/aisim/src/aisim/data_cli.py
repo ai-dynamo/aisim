@@ -35,11 +35,11 @@ from aisim_core.data.default_systems import clear_default_systems_cache
 from aisim_core.data.fetch import (
     Cache,
     DataFetchError,
-    HfTransport,
     RevisionError,
     Selection,
     SelectionError,
     Transport,
+    default_transport,
     fetch,
     plan,
 )
@@ -63,7 +63,7 @@ class UnsupportedSelectionError(SelectionError):
 
 def make_transport() -> Transport:
     """Transport factory; tests patch this to inject a fake."""
-    return HfTransport()
+    return default_transport()
 
 
 def build_selection(args: argparse.Namespace) -> Selection:

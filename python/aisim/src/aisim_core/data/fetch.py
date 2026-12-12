@@ -19,9 +19,12 @@ This is the internal library behind ``aisim data fetch`` (DEP #435,
 * ``offline=True`` never touches the transport. Missing files are reported.
 
 Network access goes through the injectable :class:`Transport`; tests use fakes.
-:class:`HfTransport` is the real implementation and imports ``huggingface_hub``
-lazily. Credentials are taken from the caller (``token``) or the standard
-Hugging Face environment and are never stored or printed here.
+There are two real implementations, chosen by :func:`default_transport`:
+:class:`~aisim_core.data.git_transport.GitTransport` moves files in bulk with
+``git`` and ``git-lfs``, and :class:`HfTransport` asks the Hub for one file at a
+time and imports ``huggingface_hub`` lazily. Credentials are taken from the
+caller (``token``) or the standard Hugging Face environment and are never
+stored or printed here.
 """
 
 from __future__ import annotations
@@ -69,6 +72,9 @@ class _AliasTransport:
     def file_size(self, repo, sha, path):
         probe = getattr(self.transport, "file_size", None)
         return None if probe is None else probe(repo, sha, self.reference.path(path))
+
+    def prefetch(self, repo, sha, paths):
+        prefetch(self.transport, repo, sha, [self.reference.path(path) for path in paths])
 
 
 def _resolve_source(repo, revision, transport, category=None):
@@ -170,7 +176,18 @@ class Transport(Protocol):
         A transport that cannot stop an oversized transfer while receiving it (it finishes the whole download before
         yielding) may also offer ``file_size(repo, sha, path) -> int | None``: the planner asks it for the size of a
         file that declares none, before any transfer starts.
+
+        A transport that can move many files at once may offer ``prefetch(repo, sha, paths) -> None``. A caller
+        about to open several files names them through :func:`prefetch` first; ``open_file`` must work without it.
         """
+
+
+def prefetch(transport: Transport | None, repo: str, sha: str, paths: Iterable[str]) -> None:
+    """Name the files about to be opened to a transport that fetches in bulk; a no-op for any other transport."""
+    hook = getattr(transport, "prefetch", None)
+    wanted = list(paths)
+    if hook is not None and wanted:
+        hook(repo, sha, wanted)
 
 
 class HfTransport:
@@ -178,6 +195,8 @@ class HfTransport:
 
     ``token=None`` lets ``huggingface_hub`` pick up a saved login; ``token=False`` sends no credential.
     """
+
+    label = "the Hugging Face Hub client"
 
     def __init__(self, token: str | bool | None = None):
         self._token = token
@@ -215,6 +234,38 @@ class HfTransport:
             with open(local, "rb") as stream:
                 while chunk := stream.read(_CHUNK):
                     yield chunk
+
+
+#: ``auto`` (default), ``git`` or ``hub``; see :func:`default_transport`.
+TRANSPORT_ENV = "AISIM_DATA_TRANSPORT"
+
+
+def default_transport(token: str | bool | None = None) -> Transport:
+    """The transport a download uses when the caller supplies none; ``AISIM_DATA_TRANSPORT`` chooses it.
+
+    * ``auto`` (default): git when ``git`` and ``git-lfs`` are installed, with the Hub client as its fallback if git
+      fails; the Hub client alone otherwise.
+    * ``git``: git only. A missing command or a git failure is an error, never a silent switch to the Hub client.
+    * ``hub``: the Hub client only, one request per file.
+
+    The Hub limits requests, not bytes, and git needs far fewer of them; see :mod:`aisim_core.data.git_transport`.
+    """
+    choice = (os.environ.get(TRANSPORT_ENV) or "auto").strip().lower()
+    if choice not in ("auto", "git", "hub"):
+        raise ValueError(f"{TRANSPORT_ENV} must be auto, git or hub, got {choice!r}")
+
+    def hub() -> Transport:
+        return HfTransport() if token is None else HfTransport(token=token)
+
+    if choice == "hub":
+        return hub()
+    from aisim_core.data.git_transport import GitTransport, git_available
+
+    if git_available():
+        return GitTransport(token, fallback=None if choice == "git" else hub())
+    if choice == "git":
+        raise TransferError(f"{TRANSPORT_ENV}=git needs the git and git-lfs commands on PATH")
+    return hub()
 
 
 def resolve_revision(transport: Transport | None, repo: str, revision: str, *, offline: bool = False) -> str:
@@ -719,6 +770,7 @@ def fetch(
         raise BudgetExceededError(result_plan, max_bytes)
 
     downloaded = 0
+    prefetch(transport, repo, sha, [f.path for f in result_plan.files if not f.cached])
     for f in result_plan.files:
         if f.cached:
             continue
