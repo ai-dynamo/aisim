@@ -214,7 +214,7 @@ Hub, each needs the offline route in its row; none falls back to other data.
 
 | What | When it downloads | Offline route |
 |---|---|---|
-| Operation-latency tables (`ai-dynamo/aisim-data`, `data/op-latency/`) | The first default prediction, or `aisim init` / `aisim data fetch` | Prefetch, copy the cache, then set `AISIM_DATA_OFFLINE=1` (steps below, and [Default operation data](#default-operation-data)); or name a root with `--systems-paths` |
+| Operation-latency tables (`ai-dynamo/aisim-data`, `data/op-latency/`) | The first default prediction, or `aisim init` / `aisim data fetch` | Prefetch, copy the cache, then set `AISIM_DATA_OFFLINE=1` (steps below, and [Default operation data](#default-operation-data)); or name a complete root with `--systems-paths` and leave `AISIM_DATASET` and `AISIM_DATA_LOCAL` unset, since they apply even to a named root |
 | Model configs (`config.json` and companions) | A model the cache does not hold yet | `aisim data fetch --category model-config` or `aisim init --all` while connected ([Hugging Face model configs](#model-configs)) |
 | Published FPM profiles (`data/fpm/`) | Explicit materialization only | Materialize while connected, then `--local-files-only` with the same `--cache-dir` ([Reuse a published profile](../perf-model/fpm-self-service/README.md#reuse-a-published-profile)) |
 | Host-cost data (`data/host-cost/`) | Replay with [measured CPU overhead](../replay/engine/README.md#measured-cpu-overhead), an opt-in | Run it once while connected with the same `AISIM_DATA_CACHE`, then set `AISIM_DATA_OFFLINE=1` |
