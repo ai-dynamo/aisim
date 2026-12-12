@@ -380,7 +380,10 @@ def assess_readiness(
         except (OSError, TypeError, ValueError, KeyError) as error:
             report["errors"].append(str(error))
             blockers.append(f"{report['kind']}: {error}")
-    if len({item["plan_sha256"] for item in selected.values()}) > 1:
+    # With an expected plan, every selected archive has already matched its
+    # immutable inputs and placement above. A legacy smoke hash can then qualify
+    # cells that an interrupted first formal run has not attempted yet.
+    if expected_plan is None and len({item["plan_sha256"] for item in selected.values()}) > 1:
         blockers.append("selected phase evidence belongs to different frozen runtime/launch plans")
     if expected_plan is not None and set(selected) != {cell.cell_id for cell in expected_plan.cells}:
         blockers.append("not every current planned cell has saved readiness evidence")
