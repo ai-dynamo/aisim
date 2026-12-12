@@ -294,6 +294,15 @@ For preserved candidates, this check also runs after `extra_engine_args` has
 overridden the engine YAML. It uses the final KV geometry and deployed budget,
 including the direct CLI budget on `dynamo-python`, and rejects incompatible
 values before writing artifacts.
+TRT-LLM exports also preserve the evaluated KV-cache sizing mode: an
+`extra_engine_args.kv_cache_config` override cannot add a memory fraction to an
+evaluated token cap, or add a token cap to an evaluated memory fraction. The
+runtime uses the tighter constraint, so retaining the original value alone
+does not preserve capacity. Unrelated engine overrides remain valid.
+For SGLang candidates with an evaluated `num_gpu_blocks`, the final
+`kv_cache_max_tokens` must equal `num_gpu_blocks * tokens_per_block`, even when
+the attention backend is unset. After editing the page size in a request,
+update its token cap to match or export fails before writing artifacts.
 
 A trace workload has no fixed request length, so the bridge lowers it without
 ISL/OSL. It rejects lengths supplied for a trace, whether on the workload or

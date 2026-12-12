@@ -1966,6 +1966,40 @@ def test_final_sglang_mha_validation_rechecks_full_page_set(page, tmp_path):
         assert _cli_flag_value(artifacts["cli_args_agg"], "--page-size") == str(page)
 
 
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("version", ["0.5.10.post1", "0.5.11"])
+@pytest.mark.parametrize("selector", [None, "fa3"])
+def test_final_sglang_attention_selector_requires_a_template_that_emits_it(mode, version, selector, tmp_path):
+    # A serving-host-only checkpoint plus supplied facts exercises the gate
+    # without requiring the private model configurations restored by Full CI.
+    request = from_sweeper_candidate(
+        (_agg_candidate if mode == "agg" else _disagg_candidate)(
+            model_name=str(tmp_path / "checkpoint"), backend="sglang", backend_version=version, adapters={}
+        ),
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+        output_dir=str(tmp_path / "generated"),
+    )
+    edited_role = "agg" if mode == "agg" else "decode"
+    if selector is not None:
+        request.topology.roles[edited_role].extra["attention_backend"] = selector
+
+    if selector is not None and version == "0.5.10.post1":
+        with pytest.raises(
+            SweeperCandidateError, match="attention_backend deployment requires SGLang templates >= 0.5.11"
+        ):
+            generate_from_request(request)
+        assert not (tmp_path / "generated").exists()
+    else:
+        artifacts = generate_from_request(request)
+        cli = artifacts[f"cli_args_{edited_role}"]
+        if selector is None:
+            assert "--attention-backend" not in cli
+        else:
+            assert _cli_flag_value(cli, "--attention-backend") == selector
+
+
 @pytest.mark.parametrize("target", ["llm-d-helm", "llm-d-kustomize"])
 @pytest.mark.parametrize("image", [None, "vllm/vllm-openai:v0.20.1", "serving:custom"])
 def test_llmd_worker_requires_its_own_image_qualification(target, image, tmp_path):

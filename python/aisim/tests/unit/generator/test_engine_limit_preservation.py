@@ -490,11 +490,11 @@ def test_vllm_cache_dtype_preserves_explicit_selection(version, rule, dtype):
 
 @pytest.mark.parametrize("target", ["dynamo-j2", "dynamo-python"])
 @pytest.mark.parametrize("explicit_capacity", [False, True])
-@pytest.mark.parametrize("fraction", [0.5, 0.9])
+@pytest.mark.parametrize("fraction", [None, 0.1, 0.9])
 def test_trtllm_final_kv_memory_fraction_preserves_evaluated_capacity(target, explicit_capacity, fraction, tmp_path):
     params = _params(preserve=True, rule="benchmark")
     worker = params["params"]["prefill"]
-    cache_override = {"free_gpu_memory_fraction": fraction}
+    cache_override = {"free_gpu_memory_fraction": fraction} if fraction is not None else {}
     if explicit_capacity:
         worker["kv_cache_max_tokens"] = 4096
         cache_override["max_tokens"] = 4096
@@ -502,13 +502,48 @@ def test_trtllm_final_kv_memory_fraction_preserves_evaluated_capacity(target, ex
         worker["kv_cache_free_gpu_memory_fraction"] = 0.9
     worker["extra_engine_args"] = {"kv_cache_config": cache_override}
     output = tmp_path / "generated"
-    if fraction != 0.9 and not explicit_capacity:
+    if fraction is not None and (explicit_capacity or fraction != 0.9):
         with pytest.raises(ValueError, match="final TRT-LLM kv_cache_free_gpu_memory_fraction differs"):
-            generate_backend_artifacts(params, "trtllm", deployment_target=target, output_dir=str(output))
+            generate_backend_artifacts(
+                params, "trtllm", backend_version="1.3.0rc23", deployment_target=target, output_dir=str(output)
+            )
         assert not output.exists()
     else:
-        artifacts = generate_backend_artifacts(params, "trtllm", deployment_target=target, output_dir=str(output))
+        artifacts = generate_backend_artifacts(
+            params, "trtllm", backend_version="1.3.0rc23", deployment_target=target, output_dir=str(output)
+        )
         cache = yaml.safe_load(artifacts["extra_engine_args_prefill.yaml"])["kv_cache_config"]
-        assert cache["free_gpu_memory_fraction"] == fraction
         if explicit_capacity:
             assert cache["max_tokens"] == 4096
+            assert "free_gpu_memory_fraction" not in cache
+        else:
+            assert cache["free_gpu_memory_fraction"] == 0.9
+
+
+@pytest.mark.parametrize("target", ["dynamo-j2", "dynamo-python"])
+@pytest.mark.parametrize("token_limit", [None, 4096, 32768])
+def test_trtllm_final_kv_token_cap_cannot_constrain_evaluated_memory_fraction(target, token_limit, tmp_path):
+    params = _params(preserve=True, rule="benchmark")
+    worker = params["params"]["decode"]
+    worker["kv_cache_free_gpu_memory_fraction"] = 0.9
+    # An unrelated cache override remains valid when it adds no capacity limit.
+    cache_override = {"enable_block_reuse": True}
+    if token_limit is not None:
+        cache_override["max_tokens"] = token_limit
+    worker["extra_engine_args"] = {"kv_cache_config": cache_override}
+    output = tmp_path / "generated"
+
+    if token_limit is not None:
+        with pytest.raises(ValueError, match="final TRT-LLM kv_cache_max_tokens differs"):
+            generate_backend_artifacts(
+                params, "trtllm", backend_version="1.3.0rc23", deployment_target=target, output_dir=str(output)
+            )
+        assert not output.exists()
+    else:
+        artifacts = generate_backend_artifacts(
+            params, "trtllm", backend_version="1.3.0rc23", deployment_target=target, output_dir=str(output)
+        )
+        cache = yaml.safe_load(artifacts["extra_engine_args_decode.yaml"])["kv_cache_config"]
+        assert cache["free_gpu_memory_fraction"] == 0.9
+        assert cache["enable_block_reuse"] is True
+        assert "max_tokens" not in cache

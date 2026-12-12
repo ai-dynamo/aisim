@@ -294,8 +294,13 @@ def _validate_preserved_trtllm_token_budgets(
         }
     _align_token_budgets({"preserve_engine_limits": True, "params": roles}, "trtllm")
     for role, expected in (expected_limits or {}).items():
+        capacity_keys = {"kv_cache_max_tokens", "kv_cache_free_gpu_memory_fraction"}
+        preserve_capacity_mode = any(expected.get(key) is not None for key in capacity_keys)
         for key, value in expected.items():
-            if value is not None and roles.get(role, {}).get(key) != value:
+            # TRT-LLM uses the tighter capacity limit. Adding the other
+            # sizing mode can shrink the cache even if the original survives.
+            preserve_absence = preserve_capacity_mode and key in capacity_keys
+            if (value is not None or preserve_absence) and roles.get(role, {}).get(key) != value:
                 raise ValueError(f"{role}: final TRT-LLM {key} differs from evaluated value {value!r}")
 
 
@@ -833,8 +838,6 @@ def render_backend_templates(
                             "kv_cache_max_tokens",
                             "kv_cache_free_gpu_memory_fraction",
                         )
-                        if key != "kv_cache_free_gpu_memory_fraction"
-                        or (param_values.get("params", {}).get(role) or {}).get("kv_cache_max_tokens") is None
                     }
                     for role in worker_plan
                 },

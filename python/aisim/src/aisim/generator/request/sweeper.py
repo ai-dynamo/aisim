@@ -587,6 +587,16 @@ def _validate_sglang_architecture(
 ) -> None:
     if attention_backend == "fla":
         raise SweeperCandidateError(f"{role}: SGLang {backend_version} does not support attention_backend='fla'")
+    if (
+        attention_backend not in {None, "auto", "default", "unknown"}
+        and backend_version != "current"
+        and Version(backend_version) < Version("0.5.11")
+    ):
+        # Older templates omit this selector, so a request edit must pass
+        # the same release gate as the original candidate conversion.
+        raise SweeperCandidateError(
+            f"{role}: explicit attention_backend deployment requires SGLang templates >= 0.5.11"
+        )
     if dtype == "nvfp4":
         sm = _deployment_sm_version(hardware_sku, systems_paths, role=role, family="SGLang", dtype="NVFP4")
         if sm // 10 not in {10, 12}:
@@ -708,6 +718,15 @@ def _validate_sglang_page_geometry(
 ) -> None:
     attention_backend = sizing.extra.get("attention_backend")
     page = sizing.extra.get("tokens_per_block")
+    blocks = sizing.extra.get("num_gpu_blocks")
+    if blocks is not None:
+        blocks = _positive_int(blocks, path=f"{role}: SGLang num_gpu_blocks")
+        page = _positive_int(page, path=f"{role}: SGLang tokens_per_block")
+        if sizing.extra.get("kv_cache_max_tokens") != blocks * page:
+            raise SweeperCandidateError(
+                f"{role}: SGLang kv_cache_max_tokens must equal num_gpu_blocks * tokens_per_block "
+                f"({blocks} * {page} = {blocks * page}); update the token cap or re-evaluate the candidate"
+            )
     if attention_backend == "trtllm_mha":
         supported = {16, 32, 64}
         if Version(backend_version) >= Version("0.5.17"):
@@ -1368,12 +1387,6 @@ def from_sweeper_candidate(
         if kv_cache_dtype is not None:
             sizing.extra["kv_cache_dtype"] = kv_cache_dtype
         if backend == "sglang" and attention_backend not in {None, "auto", "default", "unknown"}:
-            # Earlier versioned templates omit this flag. Reject rather than
-            # silently deploy a different kernel from the evaluated candidate.
-            if runtime_version != "current" and Version(runtime_version) < Version("0.5.11"):
-                raise SweeperCandidateError(
-                    f"{role}: explicit attention_backend deployment requires SGLang templates >= 0.5.11"
-                )
             sizing.extra["attention_backend"] = attention_backend
         roles[role] = sizing
         workers[role] = count
