@@ -800,6 +800,273 @@ def test_run_prediction_replays_k3_natively_on_the_default_estimate(k3_without_s
     assert result.native["state_cache"]["aggregated"]["source"] == "default_estimate"
 
 
+@pytest.fixture
+def local_k3_prediction(tmp_path):
+    """Small fictional hybrid checkpoint; no private config or serving measurements."""
+    checkpoint = tmp_path / "hybrid"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["KimiK3ForConditionalGeneration"],
+                "text_config": {
+                    "num_hidden_layers": 2,
+                    "hidden_size": 64,
+                    "num_attention_heads": 8,
+                    "vocab_size": 256,
+                    "max_position_embeddings": 2048,
+                    "intermediate_size": 128,
+                    "dtype": "bfloat16",
+                    "q_lora_rank": 16,
+                    "kv_lora_rank": 8,
+                    "qk_nope_head_dim": 8,
+                    "qk_rope_head_dim": 8,
+                    "v_head_dim": 8,
+                    "num_experts": 8,
+                    "num_experts_per_token": 2,
+                    "moe_intermediate_size": 64,
+                    "routed_expert_hidden_size": 64,
+                    "first_k_dense_replace": 1,
+                    "linear_attn_config": {
+                        "kda_layers": [1],
+                        "full_attn_layers": [2],
+                        "num_heads": 8,
+                        "head_dim": 8,
+                    },
+                },
+            }
+        )
+    )
+    raw = _auto_payload(str(checkpoint), {"blocks": 64})
+    raw["engine"].update(hardware="gb300", backend_version="0.32.0", database_mode="SOL")
+    worker = raw["engine"]["workers"]["aggregated"]
+    worker["timing"] = {"type": "default"}
+    worker["parallelism"] = {"tensor": 8, "moe_tensor": 1, "moe_expert": 8}
+    worker["kv_cache"].pop("state_cache")
+    raw["traffic"]["source"].update(input_tokens=32, output_tokens=2)
+    raw["traffic"]["stop"]["requests"] = 2
+    return raw
+
+
+@pytest.mark.parametrize("tp", [4, 8])
+@pytest.mark.parametrize("pd", [False, True])
+def test_default_state_estimate_preserves_estimator_identity(local_k3_prediction, tp, pd):
+    raw = local_k3_prediction
+    if pd:
+        _to_pd(raw)
+    raw["engine"]["ais_perf_model"] = {"tp": tp, "database_mode": raw["engine"].pop("database_mode")}
+    config = CorePredictionConfig.model_validate(raw)
+    identity = copy.deepcopy(config.engine.ais_perf_model)
+    with pytest.warns(UserWarning, match="reserves an estimated"):
+        if tp == 4:
+            with pytest.raises(ValueError, match="entry for .* does not match.*tp: entry has 4"):
+                prediction_to_replay_spec(config, estimate_missing_state_cache=True)
+        else:
+            spec = prediction_to_replay_spec(config, estimate_missing_state_cache=True)
+            roles = ("prefill", "decode") if pd else ("aggregated",)
+            for role in roles:
+                assert spec.backend_deployment.performance_model_metadata[role]["config"]["tp"] == tp
+    assert config.engine.ais_perf_model == identity
+    for role in ("prefill", "decode") if pd else ("aggregated",):
+        assert getattr(config.engine.workers, role).kv_cache.state_cache is None
+
+
+@pytest.mark.parametrize("scope", ["engine", "worker"])
+def test_default_state_estimate_preserves_snapshot_cache_geometry(local_k3_prediction, tmp_path, scope, recwarn):
+    from aisim.predict import run_prediction
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    raw = local_k3_prediction
+    engine = raw["engine"]
+    engine.pop("database_mode")
+    engine["estimation_mode"] = "fpm_regression"
+    worker = engine["workers"]["aggregated"]
+    worker["kv_cache"] = {"prefix_caching": False}
+    engine["fpm_profile"] = {
+        "schema_version": 1,
+        "model": engine["model"],
+        "architecture": "KimiK3ForConditionalGeneration",
+        "model_revision": "synthetic-v1",
+        "provenance": "Fictional cache resources for snapshot restoration, not serving measurements.",
+        "context_length": 2048,
+        "num_experts": 8,
+        "deployments": [
+            {
+                "system": "gb300",
+                "backend": "vllm",
+                "backend_version": "0.32.0",
+                "tp": 8,
+                "dp": 1,
+                "moe_tp": 1,
+                "moe_ep": 8,
+                "gemm_quant_mode": "bfloat16",
+                "moe_quant_mode": "bfloat16",
+                "fmha_quant_mode": "bfloat16",
+                "comm_quant_mode": "half",
+                "kv_cache_dtype": "bfloat16",
+                "resources": {
+                    "weights_bytes": 100,
+                    "activations_bytes": 20,
+                    "runtime_overhead_bytes": 30,
+                    "comm_overhead_bytes": 50,
+                    "cache_layout": "grouped",
+                    "cache_groups": [
+                        {
+                            "name": "full",
+                            "kind": "attention",
+                            "num_layers": 1,
+                            "block_size_tokens": 64,
+                            "page_size_bytes": 64,
+                        },
+                        {
+                            "name": "state",
+                            "kind": "state",
+                            "num_layers": 1,
+                            "block_size_tokens": 64,
+                            "page_size_bytes": 64,
+                            "blocks_per_request": 1,
+                        },
+                    ],
+                    "max_num_tokens": 128,
+                    "max_batch_size": 8,
+                    "provenance": "Synthetic pages for snapshot restoration; no physical qualification.",
+                },
+            }
+        ],
+    }
+    worker["scheduler"] = {"max_batched_tokens": 128, "max_sequences": 8}
+    request = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw)).backend_deployment.agg_engine_args[
+        "timing_model"
+    ]["config"]
+    # Replay strips these capacity controls before constructing its timing model too.
+    for name in (
+        "gpu_memory_utilization",
+        "mem_fraction_static",
+        "free_gpu_memory_fraction",
+        "cuda_graph_reserved_bytes",
+    ):
+        request.pop(name, None)
+    model = RustForwardPassPerfModel.best_available(request)
+    try:
+        model.tune_with_fpms(
+            [
+                [
+                    {
+                        "version": 1,
+                        "wall_time": 0.001 + index * 0.000001,
+                        "scheduled_requests": {
+                            "num_prefill_requests": int(index % 3 != 0),
+                            "sum_prefill_tokens": 32 * (index + 1) if index % 3 != 0 else 0,
+                            "num_decode_requests": 1 + index % 8 if index % 3 != 1 else 0,
+                            "sum_decode_kv_tokens": 64 * (index + 1) if index % 3 != 1 else 0,
+                        },
+                    }
+                ]
+                for index in range(120)
+            ]
+        )
+        assert model.readiness_report()["ready"]
+        saved = model.save_state_snapshot(tmp_path / "snapshot")
+    finally:
+        model.close()
+    del engine["fpm_profile"]
+    if scope == "engine":
+        engine["estimator_config"] = saved["estimator_config"]
+    else:
+        # A role override must win over engine controls, just as it does for timing.
+        engine["estimator_config"] = {"correction": {"enabled": False}}
+        worker["timing"]["estimator_config"] = saved["estimator_config"]
+    config = CorePredictionConfig.model_validate(raw)
+    result = run_prediction(config, stack="engine", runner_factory=EngineReplayRunnerFactory())
+    assert (result.summary["completed_requests"], result.summary["total_output_tokens"]) == (2, 4)
+    args = result.replay_spec.backend_deployment.agg_engine_args
+    assert "state_cache" not in args
+    assert args["timing_model"]["config"]["estimator_config"] == saved["estimator_config"]
+    assert not [warning for warning in recwarn if "default estimate" in str(warning.message)]
+
+
+def test_default_state_warning_describes_a_valid_manual_override(local_k3_prediction):
+    raw = local_k3_prediction
+    deployment = _default_estimate(raw)
+    info = deployment.performance_model_metadata["aggregated"]["state_cache"]
+    cache = raw["engine"]["workers"]["aggregated"]["kv_cache"]
+    cache["state_cache"] = {"bytes_per_request": info["bytes_per_request"]}
+    with pytest.raises(ValueError, match="explicit .*block_size|numeric .*block_size"):
+        CorePredictionConfig.model_validate(raw)
+    for key, report_key in (("block_size", "block_size"), ("bytes_per_token", "kv_bytes_per_token")):
+        assert f"kv_cache.{key}" in info["warning"]
+        cache[key] = info[report_key]
+    manual = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw)).backend_deployment
+    assert manual.agg_engine_args == deployment.agg_engine_args
+
+
+def test_analytical_epd_preserves_default_state_provenance(local_k3_prediction, monkeypatch):
+    from aisim.predict import run_prediction
+    from aisim.sweeper.replay import EncoderPoolSpec
+    from aisim_core import _native
+    from aisim_core.sdk import engine as engine_module
+
+    raw = local_k3_prediction
+    raw["engine"].pop("database_mode")
+    raw["engine"]["workers"]["encoder"] = {"mode": "analytical"}
+    raw["traffic"]["source"]["images"] = {"height": 16, "width": 16, "count": 1}
+    pool = EncoderPoolSpec(
+        model=raw["engine"]["model"],
+        system="gb300",
+        backend="vllm",
+        backend_version="0.32.0",
+        tp=1,
+        batch_size=1,
+        workers=1,
+        latency_ms=2.0,
+        throughput_rps=100.0,
+        memory_gib=0.1,
+        rate_degradation=1.0,
+        visual_tokens=1,
+        image_height=16,
+        image_width=16,
+        image_count=1,
+    )
+    # Synthetic timing scopes avoid private checkpoints and hardware-specific operation data.
+    # Keep the compiled Kimi identity, state sizing, native scheduling and overlay active.
+    monkeypatch.setattr(compiler, "_prediction_encoder", lambda *_: pool)
+    compile_engine = engine_module.compile_engine
+
+    def synthetic_language_scopes(*args, **kwargs):
+        spec = json.loads(_native.engine_spec_json_from_bincode(compile_engine(*args, **kwargs)))
+        for phase in ("context", "generation"):
+            spec[f"{phase}_ops"] = [
+                {
+                    "MeasuredComposite": {
+                        "name": f"{phase}_synthetic_scope",
+                        "system": "gb300",
+                        "backend": "vllm",
+                        "version": "0.32.0",
+                        "is_context": phase == "context",
+                        "weight_bytes": 0.0,
+                        "scale_factor": 1.0,
+                        "cells": [{"shape": [1, tokens, 0], "latency_ms": 1.0} for tokens in range(1, 36)],
+                    }
+                }
+            ]
+        return bytes(_native.engine_spec_bincode_from_json(json.dumps(spec)))
+
+    monkeypatch.setattr(engine_module, "compile_engine", synthetic_language_scopes)
+    config = CorePredictionConfig.model_validate(raw)
+    with pytest.warns(UserWarning, match="reserves an estimated"):
+        result = run_prediction(
+            config,
+            stack="engine",
+            runner_factory=EngineReplayRunnerFactory(),
+        )
+    expected = result.replay_spec.backend_deployment.performance_model_metadata["aggregated"]["state_cache"]
+    assert result.summary["completed_requests"] == 2
+    assert result.summary["metric_semantics"] == "analytical_epd_overlay"
+    assert result.report.metadata["state_cache"]["aggregated"] == expected
+    assert result.native["state_cache"]["aggregated"] == expected
+    assert expected["source"] == "default_estimate" and expected["warning"]
+
+
 @pytest.mark.parametrize("role", ["aggregated", "prefill"])
 @pytest.mark.parametrize("window", [{"lookahead_tokens": 1}, {"retention_interval": 128, "lookahead_tokens": 1}])
 def test_resolved_state_config_keeps_its_sliding_window(window, role):

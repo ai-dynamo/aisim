@@ -198,6 +198,8 @@ def run_prediction(
                 f"analytical EPD report is missing required metadata field(s): {', '.join(missing)}"
             )
         native["summary"]["metric_semantics"] = report.metadata["metric_semantics"]
+        if "state_cache" in report.metadata:
+            native["state_cache"] = report.metadata["state_cache"]
     # The aggregated or the prefill worker hosts the measured frontend stages.
     for role in ("aggregated", "prefill"):
         vl = (spec.backend_deployment.performance_model_metadata.get(role) or {}).get("vl")

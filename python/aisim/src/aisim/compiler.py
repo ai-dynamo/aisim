@@ -585,9 +585,26 @@ def _with_default_state_cache(engine: EnginePredictionConfig) -> tuple[EnginePre
         return engine, frozenset()
     if architecture not in _DEFAULT_STATE_ESTIMATE_ARCHITECTURES:
         return engine, frozenset()
+    from .sweeper.state_snapshot import saved_snapshot_config
+
+    # A fitted snapshot can restore an FPM profile even when engine.fpm_profile is unset.
+    # Its resources own that role's cache geometry; do not replace them with an estimate.
+    roles = [
+        role
+        for role, worker in zip(roles, workers, strict=True)
+        if saved_snapshot_config(
+            worker.timing.estimator_config if worker.timing.estimator_config is not None else engine.estimator_config
+        ).get("fpm_profile")
+        is None
+    ]
+    if not roles:
+        return engine, frozenset()
     # Validate what an authored `state_cache: {}` would have to pass. Only authored fields are
     # reloaded, because the compiler reads `model_fields_set` to tell them from defaults.
     raw = engine.model_dump(mode="python", exclude_unset=True)
+    # This excluded field retains the normalized identities checked during compilation.
+    if engine.ais_perf_model is not None:
+        raw["ais_perf_model"] = engine.ais_perf_model
     for role in roles:
         raw.setdefault("workers", {}).setdefault(role, {}).setdefault("kv_cache", {})["state_cache"] = {}
     try:
@@ -616,7 +633,8 @@ def _resolve_state_cache(
             f"kv_cache.state_cache. This prediction reserves an estimated {size['bytes_per_request']} bytes "
             f"per request per rank ({size['state_blocks']} cache blocks). No measurement of this deployment "
             "confirms the estimate, so treat results that depend on cache capacity as unverified. To replace "
-            "it, set kv_cache.state_cache.bytes_per_request to the state the engine allocates."
+            "it, set kv_cache.state_cache.bytes_per_request to the state the engine allocates, together with "
+            "numeric kv_cache.block_size and kv_cache.bytes_per_token for that rank."
         )
         warnings.warn(warning, UserWarning, stacklevel=2)
         size = {**size, "source": "default_estimate", "warning": warning}

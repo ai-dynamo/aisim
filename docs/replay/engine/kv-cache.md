@@ -1127,9 +1127,11 @@ the profile.
 `fallback_policy` selects the timing estimator. It does not govern this memory
 estimate, which also applies under `fallback_policy: deny`.
 
-The default applies to the vLLM backend with the default timing model, on
-every replayed worker or on none. These cases keep the native check and need
-explicit geometry: Kimi K3.1, another backend, a custom timing model, a
+The default applies to the vLLM backend with the default timing model. A role
+whose effective `estimator_config.state_snapshot` restores an FPM profile keeps
+that profile's cache geometry; other eligible roles use the estimate. These
+cases keep the native check and need explicit geometry: Kimi K3.1, another
+backend, a custom timing model, a
 configuration with `engine.fpm_profile` (the profile's memory resources decide)
 and `aisim recommend`. A configuration that the estimate cannot size reports
 the rule it does not meet.
