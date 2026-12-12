@@ -44,10 +44,18 @@ SGLang, with backend-specific qualification boundaries. [TRT-LLM](native-trtllm-
 uses the same capture, training and evaluation steps, with TRT-LLM's iteration
 timer as the label. The capture checks and scores recorded for it come from one
 pinned Blackwell deployment.
-Replay with a TRT-LLM model has not been run. Use your own cluster tools
-or start from completed captures; no particular cluster service is required. Native
-FPM capture supplies these measurements; per-request data hooks are a future
-extension. The `onboard` collection, import and finalization commands operate on
+Replay with a TRT-LLM model has not been run. The chapter's recipes capture through
+Dynamo's workers (`DYN_FPM_*` on `dynamo.vllm`, `dynamo.sglang` or `dynamo.trtllm`)
+behind a Dynamo frontend with etcd and NATS, and its validation and preparation
+helpers read only the `dynamo.fpm.trace.v1` envelopes those workers write. A plain
+SGLang server can be captured without Dynamo by the
+[`aisim_core.fpm_hooks` recorder](../fpm_ml/design.md#recording-without-dynamo),
+whose stream the [learned-model trainer](../fpm_ml/learned-forward-pass-model.md#2-train)
+reads but those helpers do not. Use your own cluster tools, or start from completed
+captures; Kubernetes and Slurm are not required. Native FPM capture supplies these
+measurements, and `aisim_core.fpm_hooks` adds the
+[per-request fields](../fpm_ml/learned-forward-pass-model.md#per-request-fields)
+that the opt-in per-request presets need. The `onboard` collection, import and finalization commands operate on
 self-benchmark artifacts: they do not accept native JSONL or train a GBDT.
 
 If matching measurements already exist, reuse their verified data and provenance

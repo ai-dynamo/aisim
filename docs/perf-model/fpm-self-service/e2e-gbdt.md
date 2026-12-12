@@ -17,7 +17,9 @@ apply **online updates** using later measured feedback.
 **Native FPM capture** is the collection mechanism used for both the initial
 profiling run and later **online observations**, which supply measured feedback
 for online adaptation. This guide uses aggregate batch features, so per-request
-length lists are not required. Per-request data hooks are a future extension.
+length lists are not required; the opt-in per-request presets, and the
+`aisim_core.fpm_hooks` that supply their fields, are in the
+[learned-model guide](../fpm_ml/learned-forward-pass-model.md#per-request-fields).
 
 For initialization from online observations alone, or self-benchmark seeds with
 online feedback, follow
@@ -30,7 +32,13 @@ Follow [Collect](#1-collect) → [Check](#2-check-and-prepare-the-data) →
 ## Before you start
 
 You need a serving deployment with native FPM instrumentation, access to its
-worker traces, and a client that can run your workload. Use your own cluster and
+worker traces, and a client that can run your workload. This chapter
+uses Dynamo's: each engine runs as a Dynamo worker (`dynamo.vllm`, `dynamo.sglang` or
+`dynamo.trtllm`) behind a Dynamo frontend, and the `DYN_FPM_*` settings below make it
+write `dynamo.fpm.trace.v1` envelopes, the only input the helpers read. A plain SGLang
+server recorded with
+[`aisim_core.fpm_hooks record`](../fpm_ml/design.md#recording-without-dynamo) gives a
+stream the trainer reads, but not these helpers. Use your own cluster and
 deployment tools. An existing completed capture can start at step 2 after
 reviewing its identity and provenance through onboarding stages 1–3.
 
