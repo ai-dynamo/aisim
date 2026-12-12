@@ -897,13 +897,11 @@ def test_predict_afd_validates_primary_context_before_alias(mode, roles, window,
     "context_field", ["max_position_embeddings", "model_max_length", "max_sequence_length", "seq_length", "n_positions"]
 )
 def test_predict_afd_reuses_resolved_local_checkpoint_context(
-    mode, roles, window, home_relative, context_field, tmp_path, monkeypatch
+    mode, roles, window, home_relative, context_field, local_moe_checkpoint, monkeypatch
 ):
-    checkpoint = tmp_path / "checkpoint"
-    checkpoint.mkdir()
-    bundled = Path(__file__).parents[2] / "python/aisim/src/aisim_core/model_configs/Qwen--Qwen3-30B-A3B_config.json"
-    model_config = json.loads(bundled.read_text())
-    # Distinguish this checkpoint from the bundled model's 40960-token ceiling.
+    checkpoint = local_moe_checkpoint
+    model_config = json.loads((checkpoint / "config.json").read_text())
+    # Distinguish the resolved context from the fixture's 2048-token ceiling.
     model_config["max_position_embeddings"] = None
     model_config[context_field] = 64
     (checkpoint / "config.json").write_text(json.dumps(model_config))
@@ -1214,12 +1212,16 @@ def test_native_afd_pd_retraction_restores_at_fresh_input_limit(window):
 @pytest.mark.parametrize("decode_capacity", [15, 16, 17, 18])
 @pytest.mark.parametrize("reserved_decode_tokens", [0, 1, 2])
 @pytest.mark.parametrize("exact_empty_plan", [False, True])
-def test_native_afd_zero_output_pd_kv_boundary(decode_capacity, reserved_decode_tokens, exact_empty_plan):
+def test_native_afd_zero_output_pd_kv_boundary(
+    decode_capacity, reserved_decode_tokens, exact_empty_plan, local_moe_checkpoint
+):
     from aisim import _runtime
 
     raw = prediction()
     raw["engine"].pop("context_length")
-    raw["engine"].update(database_mode="SOL", systems_paths=[str(PACKAGED_SYSTEMS_DIR)])
+    raw["engine"].update(
+        model=str(local_moe_checkpoint), database_mode="SOL", systems_paths=[str(PACKAGED_SYSTEMS_DIR)]
+    )
     spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
     wire = _materialize_engine_execution_spec(spec, trace_block_size=1, record_per_request=True)
     decode = wire["spec"]["engine"]["decode"]["rank"]
@@ -1241,6 +1243,61 @@ def test_native_afd_zero_output_pd_kv_boundary(decode_capacity, reserved_decode_
     # There is no generation to truncate: only the prompt and the configured
     # destination reserve need to fit. Keep both native capacity checks active.
     fits = decode_capacity >= 16 + reserved_decode_tokens
+    assert report["completed_requests"] == int(fits)
+    assert report["total_output_tokens"] == 0
+    assert len(report["per_request"]) == 1
+    record = report["per_request"][0]
+    assert record["terminal_status"] == ("completed" if fits else "failed")
+    assert record["output_length"] == 0
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("input_tokens", [1151, 1152, 1153])
+@pytest.mark.parametrize("exact_empty_plan", [False, True])
+def test_native_afd_zero_output_handoff_must_fit_one_replica(input_tokens, exact_empty_plan, local_moe_checkpoint):
+    from aisim import _runtime
+
+    systems = local_moe_checkpoint / "systems"
+    systems.mkdir()
+    system = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml").read_text())
+    (systems / "h200_sxm.yaml").write_text(yaml.safe_dump(system))
+    # Synthetic VRAM edge for this tiny model, TP=8 and batch=1: KV costs
+    # 64 B/token. The native memory gate's 0.88*0.98 capacity fraction minus
+    # 5,029,302,860.8 B of non-KV memory leaves 1,152.5 tokens per A replica.
+    system["gpu"]["mem_capacity"] = 5831837455
+    (systems / "kv_edge.yaml").write_text(yaml.safe_dump(system))
+    raw = prediction()
+    raw["engine"].pop("context_length")
+    raw["engine"].update(model=str(local_moe_checkpoint), database_mode="SOL", systems_paths=[str(systems)])
+    raw["engine"]["workers"]["decode"]["afd"].update(
+        a_system="kv_edge", tp_a=8, n_a_nodes=2, a_batch_size=1, num_microbatches=1
+    )
+    raw["traffic"]["source"].update(input_tokens=1024, output_tokens=128)
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=1, record_per_request=True)
+    # Keep prefill large enough to reach decode admission for every prompt.
+    wire["spec"]["engine"]["prefill"]["rank"]["max_model_len"] = 2048
+    decode = wire["spec"]["engine"]["decode"]["rank"]
+    assert decode["max_model_len"] is None
+    assert "num_gpu_blocks" not in decode
+    decode.setdefault("sglang", {})["num_reserved_decode_tokens"] = 0
+    wire.pop("traffic")
+    request = {
+        "id": "zero-output-replica-boundary",
+        "arrival_time_ms": 0.0,
+        "input_tokens": input_tokens,
+        "output_tokens": 128 if exact_empty_plan else 0,
+    }
+    if exact_empty_plan:
+        request["output_token_ids"] = []
+    wire["spec"]["requests"] = [request]
+
+    report = json.loads(_runtime.run_replay_json(json.dumps(wire)))
+    memory = report["afd_memory"]["decode"]
+    assert int(memory["kv_budget_bytes_per_a_gpu"] / memory["kv_bytes_per_token_per_a_gpu"]) == 1152
+    # Automatic KV sizing gives each A replica 1024+128 tokens. The pooled
+    # 2304-token budget must not admit a prompt that cannot fit one replica.
+    fits = input_tokens <= 1152
     assert report["completed_requests"] == int(fits)
     assert report["total_output_tokens"] == 0
     assert len(report["per_request"]) == 1
