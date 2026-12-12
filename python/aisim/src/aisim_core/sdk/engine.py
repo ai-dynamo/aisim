@@ -170,6 +170,10 @@ from aisim_core.sdk.rust_engine_step import (
 # - 32 (KDA FPM state precision): observed recurrent dtype appended to KdaOp.
 #   Kimi fused all-reduce appends tag 51. Earlier v32 readers reject this tag on decode.
 #   Fused MoE appends tag 52 with the same compatibility rule.
+# - 33 (MSA architecture identity): `MsaModuleOp` gained the checkpoint's own
+#   `architecture` between `scale_factor` and `num_heads` (positional bincode),
+#   so Qwen QSA rows resolve on their own identity instead of the hardcoded M3
+#   architecture.
 # Single owner: the Rust crate constant. Python re-exports it for
 # diagnostics/tests instead of declaring a twin to keep in sync.
 # Schema 30 adds P2P fabric selectors and independent AFD F-node width.
