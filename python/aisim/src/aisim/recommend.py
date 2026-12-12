@@ -905,7 +905,12 @@ def _recommendation_workload(raw: dict[str, Any] | None) -> dict[str, Any]:
                 integer=False,
             )
             if load.get("agentic_lanes") is not None:
-                result["agentic_lanes"] = load["agentic_lanes"]
+                _configure_load_domain(
+                    result,
+                    load["agentic_lanes"],
+                    field="agentic_lanes",
+                    integer=True,
+                )
             if load.get("agentic_snapshot") is not None:
                 result["agentic_snapshot"] = deepcopy(load["agentic_snapshot"])
             if load.get("agentic_warmup"):
@@ -1302,6 +1307,7 @@ def _candidate_traffic(raw: dict[str, Any] | None, sample: dict[str, Any]) -> di
         "sessions_per_second",
         "fraction",
         "speedup",
+        "agentic_lanes",
     ):
         value = load.get(name)
         if isinstance(value, dict):
@@ -1310,6 +1316,7 @@ def _candidate_traffic(raw: dict[str, Any] | None, sample: dict[str, Any]) -> di
                 "requests_per_second": "request_rate",
                 "sessions_per_second": "request_rate",
                 "speedup": "arrival_speedup_ratio",
+                "agentic_lanes": "agentic_lanes",
             }.get(name)
             if internal is not None and sample.get(internal) is not None:
                 load[name] = sample[internal]

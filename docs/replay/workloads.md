@@ -72,7 +72,7 @@ the current SA convention.
 | `traffic.load.seed` | `42` | `x` | `-` | Nonnegative; `poisson` only. |
 | `traffic.load.fraction` | `null` | `-` | `-` | Positive finite number; `kv_capacity_fraction` only and may exceed `1`. |
 | `traffic.load.speedup` | `1` | `-` | `-` | Positive; trace timestamp load only. |
-| `traffic.load.agentic_lanes` | `null` | `x` | `-` | Positive integer; `weka`, `agentic_mooncake`, or agentic `dynamo` timestamp replay only. |
+| `traffic.load.agentic_lanes` | `null` | `-` | `-` | Positive integer; `weka`, `agentic_mooncake`, or agentic `dynamo` timestamp replay only. Explicit domains are allowed in `recommend`; see [searching the lane count](#agentic-lanes-search). |
 | `traffic.load.agentic_snapshot` | `null` (unset) | `x` | `-` | Optional object with required unsigned 64-bit `seed` (`0` through `2^64 - 1`). Requires `traffic.load.type: trace_timestamps` and positive `agentic_lanes`; supported formats are `weka`, `agentic_mooncake`, and agentic `dynamo`. Unset preserves turn-zero execution. See [snapshot](#agentic-snapshot). |
 | `traffic.load.agentic_snapshot.initial_selections` | unset | `x` | `-` | Exact initial `{source_play_id, t_star_ms}` selections in lane order, one per lane, in the loaded graph's clock (Weka: per-play relative milliseconds). Requires `corpus_cursor`. Unset retains the original seed-based sampler. |
 | `traffic.load.agentic_snapshot.corpus_cursor` | unset | `x` | `-` | Unsigned 64-bit next sequential corpus draw, including any skipped initial draws. Requires `initial_selections` and must be at least the lane count. Recycled plays start at turn zero. |
@@ -470,6 +470,40 @@ other controls:
 
 For example, a 100-play corpus with 4 lanes and a snapshot replays 4 plays,
 not 100.
+
+<a id="agentic-lanes-search"></a>
+
+`recommend` also accepts a search domain for `agentic_lanes`, so one
+recommendation compares deployments across lane counts:
+
+```yaml
+traffic:
+  source: {type: trace, format: weka, paths: [trace.jsonl]}
+  load:
+    type: trace_timestamps
+    agentic_lanes: {choices: [1, 4, 8, 16]}
+    agentic_snapshot: {seed: 42}
+    agentic_profile: {}
+```
+
+The domain is `choices` or an integer `range` with a `step` or
+`scale: log`, as for any [recommendation domain](../sweeper/search-space.md#recommendation-domains).
+Each candidate replays one lane count from the domain, and its recommended
+prediction YAML carries that count as a plain integer. With
+`optimization.target: pareto`, the front then traces throughput per GPU against
+per-user throughput over the lane counts as well as the deployment shapes.
+`predict` takes one integer only.
+
+Limits:
+
+- A recommendation searches one traffic load field. A domain for both
+  `agentic_lanes` and `speedup` is rejected.
+- `agentic_snapshot.initial_selections` lists one cut per lane, so it requires
+  one fixed lane count. A seeded snapshot works with a domain.
+- `optimization.target: min_gpus` requires a fixed lane count, because every
+  candidate must serve the same load.
+- The host-memory plan is sized for the largest lane count in the domain. Each
+  candidate is then admitted on its own lane count.
 
 A play's client work ends when all its requests complete, or, after a failure,
 when all dispatched requests are terminal. Server cleanup, such as P/D source
