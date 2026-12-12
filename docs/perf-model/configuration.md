@@ -1638,6 +1638,8 @@ artifact validation applies to learned companions of snapshots that record eithe
 a literal version or an alias.
 Roles that retain an alias in a fitted identity must still agree on its concrete
 deployment release; matching alias strings alone do not establish agreement.
+Once standalone learned artifacts are validated, one shared authored alias
+with no policy roots needs no further operation-data lookup for agreement or replay.
 Packed snapshot data does not define this policy: it covers only the saved
 system and cannot establish the fleet-wide `next` slot. Ordinary roles must
 resolve the original alias to the same version through their actual estimator
@@ -1647,13 +1649,18 @@ estimator. A hardware-only learned companion uses its hardware policy without
 requiring operation tables. Dataset pins use the pinned catalog's policy even
 when the pin names additional categories such as FPM. Preflight loads only the
 operation category; model construction still validates every pinned category.
+For explicit learned estimators with fallback denied, an operation
+pin supplies version policy without staging operation tables; other pinned
+categories are still validated.
 For a multi-category pin, preflight applies a configuration ID only when the
 operation index lists it. Other IDs are deferred to full construction, which
 checks their ownership across the pinned categories.
 Compilation and replay share one resolved dataset commit, including when replay
 runs in another process. Preflight and construction share one
 `AISIM_DATA_MAX_BYTES` download allowance per request;
-bytes already cached before the request do not count. AFD
+replay workers share the coordinator's allowance. If a worker is terminated
+during a transfer, its unreported reservation remains charged conservatively.
+Bytes already cached before the request do not count. AFD
 companions check both attention and FFN hardware under their worker's roots.
 An explicit composed-default root remains that root during both AFD validation
 and replay, even when `AICONFIGURATOR_SYSTEMS_PATH` names another directory.

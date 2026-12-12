@@ -46,9 +46,10 @@ import os
 import re
 import shlex
 import shutil
+import sqlite3
 import tempfile
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -100,6 +101,8 @@ _ensuring: contextvars.ContextVar[bool] = contextvars.ContextVar("aisim_ensuring
 class _RequestData:
     downloaded_bytes: dict[tuple, int] = field(default_factory=dict)
     revisions: dict[tuple[str, str], str] = field(default_factory=dict)
+    shared_path: str | None = None
+    directory: tempfile.TemporaryDirectory | None = None
 
 
 _download_budgets: contextvars.ContextVar[_RequestData | None] = contextvars.ContextVar(
@@ -108,7 +111,7 @@ _download_budgets: contextvars.ContextVar[_RequestData | None] = contextvars.Con
 
 
 @contextmanager
-def data_download_budget(*, revisions: tuple[tuple[str, str, str], ...] | None = None):
+def data_download_budget(*, revisions: tuple[tuple[str, str, str], ...] | None = None, shared_path: str | None = None):
     """Share each pin's revision and allowance across preflight and construction.
 
     Nested compilation reuses the request's accounting; an independent request
@@ -117,17 +120,66 @@ def data_download_budget(*, revisions: tuple[tuple[str, str, str], ...] | None =
     request = _download_budgets.get()
     pinned = {(repo, revision): sha for repo, revision, sha in revisions or ()}
     if request is not None:
+        if shared_path is not None and shared_path != request.shared_path:
+            raise DataConflictError("conflicting request download ledgers")
         for key, sha in pinned.items():
             if key in request.revisions and request.revisions[key] != sha:
                 raise DataConflictError(f"conflicting resolved dataset revisions for {key[0]}@{key[1]}")
         request.revisions.update(pinned)
         yield
         return
-    token = _download_budgets.set(_RequestData(revisions=pinned))
+    request = _RequestData(revisions=pinned, shared_path=shared_path)
+    token = _download_budgets.set(request)
     try:
         yield
     finally:
         _download_budgets.reset(token)
+        if request.directory is not None:
+            request.directory.cleanup()
+
+
+def shared_data_download_budget() -> str:
+    """Promote the active allowance for process workers; the request owns its lifetime."""
+    request = _download_budgets.get()
+    if request is None:
+        raise RuntimeError("sharing a download allowance requires an active request")
+    if request.shared_path is None:
+        request.directory = tempfile.TemporaryDirectory(prefix="aisim-download-budget-")
+        request.shared_path = str(Path(request.directory.name) / "spent.json")
+        Path(request.shared_path).write_text(
+            json.dumps({_budget_key(key): value for key, value in request.downloaded_bytes.items()})
+        )
+    return request.shared_path
+
+
+def _budget_key(key) -> str:
+    return json.dumps([None if value is None else str(value) for value in key])
+
+
+@contextmanager
+def _shared_pin_budget(path: str, key: tuple, cap: int):
+    # SQLite supplies a process-safe OS lock on every supported host and drops
+    # it even when a timed-out worker is killed. The spend file is deliberately
+    # outside the transaction: reserve the remaining allowance before transfer,
+    # so abrupt termination cannot roll back bytes already received.
+    with closing(sqlite3.connect(path + ".lock", timeout=3600)) as lock:
+        try:
+            lock.execute("BEGIN EXCLUSIVE")
+            ledger = Path(path)
+            spent = json.loads(ledger.read_text())
+            name = _budget_key(key)
+            previous = spent.get(name, 0)
+
+            def save(value):
+                spent[name] = value
+                temporary = ledger.with_suffix(".tmp")
+                temporary.write_text(json.dumps(spent))
+                os.replace(temporary, ledger)
+
+            save(max(previous, cap))
+            yield previous, save
+        finally:
+            lock.rollback()
 
 
 def resolved_data_revisions() -> tuple[tuple[str, str, str], ...] | None:
@@ -142,15 +194,22 @@ def resolved_data_revisions() -> tuple[tuple[str, str, str], ...] | None:
 def _pin_download_budget(out, pin):
     budgets = _download_budgets.get()
     key = (pin.repo, pin.revision, pin.local_root, pin.cache_dir)
-    previous = 0 if budgets is None else budgets.downloaded_bytes.get(key, 0)
-    out.downloaded_bytes = previous
-    try:
-        yield
-    finally:
-        if budgets is not None:
-            budgets.downloaded_bytes[key] = out.downloaded_bytes
-        # Provenance still reports only what this ensure call downloaded.
-        out.downloaded_bytes -= previous
+    shared = (
+        _shared_pin_budget(budgets.shared_path, key, pin.max_bytes)
+        if budgets is not None and budgets.shared_path is not None
+        else nullcontext((0 if budgets is None else budgets.downloaded_bytes.get(key, 0), None))
+    )
+    with shared as (previous, save):
+        out.downloaded_bytes = previous
+        try:
+            yield
+        finally:
+            if save is not None:
+                save(out.downloaded_bytes)
+            elif budgets is not None:
+                budgets.downloaded_bytes[key] = out.downloaded_bytes
+            # Provenance still reports only what this ensure call downloaded.
+            out.downloaded_bytes -= previous
 
 
 # --------------------------------------------------------------------------- errors
@@ -384,9 +443,14 @@ def ensure_data(
     if pin is None or (op_latency_only and "op-latency" not in pin.categories):
         return out
     pin, transport = _resolved_pin(pin, transport)
+    hardware_only = (
+        out.config.get("estimation_mode") == "fpm_learned" and out.config.get("fallback_policy", "deny") == "deny"
+    )
     with _pin_download_budget(out, pin), _guard():
+        policy_start = out.downloaded_bytes
         if "op-latency" in pin.categories:
-            _resolve_backend_version(out, pin, transport)
+            _resolve_backend_version(out, pin, transport, snapshot_backed=hardware_only)
+        policy_bytes = out.downloaded_bytes - policy_start
         if op_latency_only:
             # Do not consult an FPM index before topology is known, including
             # for ID ownership. A non-operation ID may belong to FPM or be
@@ -403,6 +467,28 @@ def ensure_data(
         # Operation data first: an FPM library staged after it must take operation tables from the pinned root alone.
         categories = ("op-latency",) if op_latency_only else pin.categories
         for category in sorted(categories, key=lambda name: name != "op-latency"):
+            if category == "op-latency" and hardware_only:
+                # These explicit estimators read no operation tables. The
+                # pinned policy above still governs their deployment release.
+                catalog_start = out.downloaded_bytes
+                if pin.local_root is not None:
+                    try:
+                        _op_latency_index(Path(pin.local_root))
+                    except (LoaderError, ValueError) as exc:
+                        raise MissingDataError(f"the op-latency catalog is unusable: {exc}") from exc
+                else:
+                    _remote_category_index(pin, transport, category, out)
+                downloaded = policy_bytes + out.downloaded_bytes - catalog_start
+                out.datasets[category] = {
+                    "repo": pin.repo,
+                    "revision": f"local:{Path(pin.local_root).absolute()}"
+                    if pin.local_root is not None
+                    else pin.revision,
+                    "source": "local" if pin.local_root is not None else "hf-download" if downloaded else "hf-cache",
+                    "usage": "version-policy",
+                    "downloaded_bytes": downloaded,
+                }
+                continue
             # A configuration ID names one entry of one category: it constrains only that category.
             category_pin = pin if owner in (None, category) else replace(pin, configuration_id=None)
             _ensure_category(out, category, category_pin, transport)

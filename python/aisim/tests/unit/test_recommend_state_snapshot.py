@@ -2395,6 +2395,66 @@ def test_original_alias_is_checked_on_every_snapshot_and_companion(tmp_path, com
         assert result.counts.feasible == 0
         assert any("backend versions" in record.reason for record in result.candidates)
 
+    # The same fitted identities remain compatible under the original current
+    # release; rejecting next must not reject their shared current control.
+    raw["engine"]["backend_version"] = "current"
+    _compile_alias_request(raw, command)
+
+
+def test_two_standalone_learned_roles_need_no_default_operation_dataset(tmp_path, monkeypatch):
+    from aisim.compiler import _pin_estimator_version_aliases
+
+    model = _synthetic_alias_model(tmp_path)
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend="sglang", backend_version="current")
+    for role, worker in raw["engine"]["workers"].items():
+        artifact = _frozen_forest(tmp_path / f"{role}.json", role)
+        worker.update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={
+                "estimation_mode": "fpm_learned",
+                "estimator_config": {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}},
+            },
+            kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+        )
+
+    def no_default():
+        pytest.fail("standalone frozen artifacts must not load the default operation dataset")
+
+    # Hardware preflight has already run when the compiler compares the
+    # validated artifacts. The agreement step must not expand default roots.
+    prediction = _alias_prediction(raw)
+    spec = prediction_to_replay_spec(prediction)
+    deployment = spec.backend_deployment
+    updates, metadata = {}, deepcopy(deployment.performance_model_metadata)
+    for role in ("prefill", "decode"):
+        field = f"{role}_engine_args"
+        args = deepcopy(getattr(deployment, field))
+        config = args["timing_model"]["config"]
+        config["systems_paths"] = []
+        perf = RustForwardPassPerfModel.best_available(config)
+        try:
+            diagnostics = perf.diagnostics()
+        finally:
+            perf.close()
+        assert diagnostics["readiness"] == "ready"
+        assert diagnostics["provenance"]["config"]["systems_paths"] == []
+        updates[field] = args
+        metadata[role] = {**metadata[role], "config": config, "selection": diagnostics}
+    spec = replace(spec, backend_deployment=replace(deployment, **updates, performance_model_metadata=metadata))
+    monkeypatch.setattr("aisim_core.sdk.rust_engine_step._default_systems_root", no_default)
+    monkeypatch.setattr("aisim_core.data.default_systems.default_systems_path", no_default)
+    monkeypatch.setattr("aisim_core.sdk.perf_database._SYSTEMS_PATHS", None)
+    spec = replace(spec, backend_deployment=_pin_estimator_version_aliases(spec.backend_deployment, prediction.engine))
+    assert spec.backend_deployment.backend_version == "current"
+    for args in (spec.backend_deployment.prefill_engine_args, spec.backend_deployment.decode_engine_args):
+        assert args["timing_model"]["config"]["backend_version"] == "current"
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
+
 
 @pytest.mark.parametrize("decode_version", ["previous", "unknown"])
 def test_recommendation_replays_the_agreed_release_with_saved_role_spellings(tmp_path, decode_version):

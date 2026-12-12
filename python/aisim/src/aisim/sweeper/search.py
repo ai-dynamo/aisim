@@ -1260,19 +1260,22 @@ def _init_worker(
     runner_factory: RunnerFactory,
     *,
     output_requirements: ReplayOutputRequirements | None = None,
+    data_budget: str | None = None,
 ) -> None:
     identity = getattr(mp.current_process(), "_identity", ())
     worker_id = int(identity[0]) if identity else 0
-    runner = runner_factory.create(worker_id)
+    with data_download_budget(shared_path=data_budget):
+        runner = runner_factory.create(worker_id)
     # multiprocessing runs Finalize callbacks during a normal child-process
     # shutdown.  Unlike a plain atexit handler, this matches the ProcessPool
     # worker lifecycle and lets a runtime release worker-local resources.
     Finalize(None, runner.close, exitpriority=0)
-    _WORKER_CTX.update(runner=runner, output_requirements=output_requirements)
+    _WORKER_CTX.update(runner=runner, output_requirements=output_requirements, data_budget=data_budget)
 
 
 def _worker_eval(spec: ReplaySpec) -> _ReplayEvaluation:
-    return _run_replay_detailed(spec, _WORKER_CTX["runner"], _WORKER_CTX.get("output_requirements"))
+    with data_download_budget(revisions=spec.data_revisions, shared_path=_WORKER_CTX.get("data_budget")):
+        return _run_replay_detailed(spec, _WORKER_CTX["runner"], _WORKER_CTX.get("output_requirements"))
 
 
 def _in_suggestion_order(
@@ -1393,8 +1396,6 @@ class Sweeper:
                 output_requirements = replace(
                     output_requirements or ReplayOutputRequirements(), defer_encoder_overlay=True
                 )
-        worker_initializer = partial(_init_worker, output_requirements=output_requirements)
-
         # Preserve the legacy preflight order: reject an impossible backend/topology
         # search before adapters perform any potentially expensive preparation.
         branches = enumerate_branches(
@@ -1478,6 +1479,13 @@ class Sweeper:
             resource_aware
             or (sweep.parallel_evals > 1 and per_round > 1)
             or (sweep.max_trials is not None and sweep.max_eval_seconds is not None)
+        )
+        from aisim_core.data.ensure import shared_data_download_budget
+
+        worker_initializer = partial(
+            _init_worker,
+            output_requirements=output_requirements,
+            data_budget=shared_data_download_budget() if use_pool else None,
         )
         max_eval_seconds = sweep.max_eval_seconds
         worker_count = min(sweep.parallel_evals, per_round)

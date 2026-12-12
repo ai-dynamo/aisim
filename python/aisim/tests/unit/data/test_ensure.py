@@ -375,6 +375,121 @@ def test_symbolic_revision_is_pinned_across_nested_request_stages(tmp_path, file
     assert transport.resolves == 2
 
 
+@pytest.mark.parametrize("enough", [False, True])
+@pytest.mark.parametrize("stage", ["init", "replay"])
+def test_replay_processes_share_preparation_download_allowance(tmp_path, files, enough, stage):
+    import pickle
+    import subprocess
+    import sys
+
+    from aisim_core.data.ensure import data_download_budget, shared_data_download_budget
+
+    measured = pin(tmp_path / "measure")
+    first = ensure_data(CONFIG, measured, transport=FakeTransport(files)).downloaded_bytes
+    extra = ensure_data({**CONFIG, "model": "m2"}, measured, transport=FakeTransport(files)).downloaded_bytes
+    assert first > 0 and extra > 0
+    limited = pin(tmp_path / "limited", max_bytes=first + extra - int(not enough))
+    payload = tmp_path / "worker.pkl"
+    # The child exercises the actual Sweeper worker entry point. Its runner
+    # deliberately discovers another model's artifact after preparation.
+    script = """
+import json, pickle, sys
+from types import SimpleNamespace
+from aisim.sweeper.search import _init_worker, _worker_eval
+from aisim_core.data.ensure import EnsuredData, _fetch_pinned, _pin_download_budget
+from aisim_core.data.fetch import Selection
+from tests.unit.data.test_fetch import FakeTransport
+
+pin, files, ledger = pickle.loads(open(sys.argv[1], 'rb').read())
+transport = FakeTransport(files)
+class Runner:
+    def close(self): pass
+    def prepare(self):
+        out = EnsuredData(config={})
+        with _pin_download_budget(out, pin):
+            selection = Selection(category='fpm', model='m2', hardware='h200',
+                                  framework='vllm', framework_version='0.1')
+            _fetch_pinned(selection, pin, transport, out)
+    def run(self, spec):
+        if sys.argv[2] == 'replay': self.prepare()
+        raise RuntimeError('artifact prepared')
+class Factory:
+    def create(self, worker_id):
+        runner = Runner()
+        if sys.argv[2] == 'init': runner.prepare()
+        return runner
+try:
+    _init_worker(Factory(), data_budget=ledger)
+    reason = _worker_eval(SimpleNamespace(data_revisions=None)).reason
+except Exception as exc:
+    reason = str(exc)
+print(json.dumps({'reason': reason, 'bytes': sum(len(files[p]) for p in transport.opened),
+                  'artifacts': [p for p in transport.opened if p.endswith('data.parquet')]}))
+"""
+    with data_download_budget():
+        ensure_data(CONFIG, limited, transport=FakeTransport(files))
+        ledger = shared_data_download_budget()
+        payload.write_bytes(pickle.dumps((limited, files, ledger)))
+        workers = [
+            subprocess.Popen(
+                [sys.executable, "-c", script, str(payload), stage],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for _ in range(2)
+        ]
+        results = []
+        for worker in workers:
+            stdout, stderr = worker.communicate(timeout=60)
+            assert worker.returncode == 0, stderr
+            results.append(json.loads(stdout))
+        assert first + sum(result["bytes"] for result in results) <= limited.max_bytes
+        if enough:
+            assert all(result["reason"].endswith("RuntimeError: artifact prepared") for result in results), results
+            assert sum(result["bytes"] for result in results) == extra
+        else:
+            assert all("AISIM_DATA_MAX_BYTES" in result["reason"] for result in results), results
+            assert all(result["artifacts"] == [] for result in results)
+    assert not Path(ledger).exists()
+
+
+def test_killed_download_worker_keeps_its_reservation_and_releases_lock(tmp_path, files):
+    import subprocess
+    import sys
+
+    from aisim_core.data.ensure import data_download_budget, shared_data_download_budget
+
+    with data_download_budget():
+        ledger = shared_data_download_budget()
+        limited = pin(tmp_path, max_bytes=100)
+        # Abrupt exit skips Python finally blocks, as a replay timeout does.
+        child = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """
+import os, sys
+from pathlib import Path
+from aisim_core.data.ensure import DataPin, EnsuredData, _pin_download_budget, data_download_budget
+with data_download_budget(shared_path=sys.argv[1]):
+    pin = DataPin(repo=sys.argv[2], revision=sys.argv[3], cache_dir=Path(sys.argv[4]),
+                  categories=('fpm',), max_bytes=100)
+    with _pin_download_budget(EnsuredData(config={}), pin):
+        os._exit(17)
+""",
+                ledger,
+                limited.repo,
+                limited.revision,
+                str(limited.cache_dir),
+            ],
+            timeout=60,
+        )
+        assert child.returncode == 17
+        with pytest.raises(DataTooLargeError, match="100 bytes of this pin were already charged"):
+            ensure_data(CONFIG, limited, transport=FakeTransport(files))
+
+
 def test_ensure_guard_blocks_recursion(tmp_path, files):
     seen = []
     real = FpmLoader.load

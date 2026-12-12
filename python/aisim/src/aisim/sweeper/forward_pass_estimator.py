@@ -231,6 +231,18 @@ def require_agreed_estimator_versions(
     if len(configs) < 2:
         # Standalone fitted estimators need no additional data or policy.
         return next((config["backend_version"] for config in known.values()), None)
+    from aisim_core.sdk.rust_engine_step import _carries_state_snapshot, _names_systems_paths
+
+    if len({config["backend_version"] for config in known.values()}) == 1 and all(
+        config.get("estimation_mode") == "fpm_learned"
+        and not config.get("systems_paths")
+        and not _names_systems_paths(config)
+        and not _carries_state_snapshot(config.get("estimator_config"))
+        for config in configs.values()
+    ):
+        # Standalone artifacts already validated this shared authored identity.
+        # No operation dataset is needed just to compare identical spellings.
+        return next(iter(known.values()))["backend_version"]
     versions = {}
     for role, config in known.items():
         config = dict(config)

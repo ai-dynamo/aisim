@@ -874,6 +874,28 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
         if "rank" in raw:
             raise InvalidRunnerError(f"AFD {role} requires flat role arguments, not a nested rank descriptor")
         return _materialize_afd_engine_role(deployment, spec, role)
+    from aisim_core.sdk.rust_engine_step import _names_systems_paths
+
+    identities = []
+    for args in (deployment.agg_engine_args, deployment.prefill_engine_args, deployment.decode_engine_args):
+        rank = (args or {}).get("rank") or args or {}
+        timing = rank.get("timing_model") if isinstance(rank, Mapping) else None
+        if isinstance(timing, Mapping) and timing.get("provider") == "aic":
+            identity = timing.get("config")
+            if isinstance(identity, Mapping):
+                identities.append(identity)
+    authored_version = (
+        bool(identities)
+        and not deployment.afd_roles
+        and all(
+            identity.get("estimation_mode") == "fpm_learned"
+            and not identity.get("systems_paths")
+            and not _names_systems_paths(identity)
+            and not identity.get("estimator_config", {}).get("state_snapshot")
+            and identity.get("backend_version") == deployment.backend_version
+            for identity in identities
+        )
+    )
     return _materialize_engine_role(
         deployment.backend,
         deployment.backend_version,
@@ -882,6 +904,7 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
         role,
         memory_diagnostics=memory_diagnostics,
         resolved_backend_versions=resolved_backend_versions,
+        authored_version=authored_version,
     )
 
 
@@ -1459,6 +1482,7 @@ def _materialize_engine_role(
     *,
     memory_diagnostics: dict[str, Any] | None = None,
     resolved_backend_versions: dict[str, str] | None = None,
+    authored_version: bool = False,
 ) -> dict[str, JSONValue]:
     """Materialize one single-rank or attention-DP generalized engine."""
 
@@ -1779,6 +1803,8 @@ def _materialize_engine_role(
 
         def resolved_version(value):
             if value not in {"current", "previous", "next"}:
+                return value
+            if authored_version and value == deployment_backend_version:
                 return value
             if value in resolved_versions:
                 return resolved_versions[value]

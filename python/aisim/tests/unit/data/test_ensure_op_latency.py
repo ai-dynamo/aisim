@@ -1550,3 +1550,108 @@ def test_snapshot_pin_policy_needs_no_operation_tables_for_its_hardware(native_d
     assert pinned_backend_version("b200_sxm", "vllm", "current") == "1.0"
     with pytest.raises(MissingDataError, match="no vllm operation data for b200_sxm"):
         ensure_data({**CONFIG, "system": "b200_sxm", "backend_version": "current"}, _pin(published, tmp_path))
+
+
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+def test_hardware_only_learned_companion_uses_pin_policy_without_operation_rows(
+    native_dataset, tmp_path, monkeypatch, command
+):
+    from tests.unit.test_recommend_state_snapshot import (
+        _compile_alias_request,
+        _frozen_forest,
+        _planner_request,
+        _synthetic_alias_snapshot,
+    )
+
+    published, _, config = native_dataset
+    snapshot = _synthetic_alias_snapshot(tmp_path, config.model, "decode", "1.0", backend="vllm")
+    raw = _planner_request(snapshot)
+    raw["engine"].update(model=config.model, backend="vllm", backend_version="current")
+    prefill = raw["engine"]["workers"]["prefill"]
+    prefill.update(
+        hardware="b200_sxm",
+        timing={
+            "estimation_mode": "fpm_learned",
+            "estimator_config": {
+                "fpm_learned": {
+                    "artifact_path": str(_frozen_forest(tmp_path / "prefill.json", "prefill")),
+                    "adaptation": "frozen",
+                }
+            },
+        },
+    )
+    for worker in raw["engine"]["workers"].values():
+        worker["parallelism"].update(tensor=1, attention_data=1)
+        worker["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 1024}
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cache"))
+    compiled = _compile_alias_request(raw, command)
+    assert compiled.backend_version == "1.0"
+    if command == "predict":
+        from tests.unit.test_recommend_state_snapshot import _alias_prediction, _replay
+
+        assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
+    with pytest.raises(MissingDataError, match="no vllm operation data for b200_sxm"):
+        ensure_data({**CONFIG, "system": "b200_sxm", "backend_version": "current"}, _pin(published, tmp_path))
+
+
+@pytest.mark.parametrize("roots", ["configured", "sdk", "pin"])
+@pytest.mark.parametrize("matching", [False, True])
+def test_packed_snapshot_records_concrete_release_and_checks_request_policy(
+    native_dataset, tmp_path, monkeypatch, roots, matching
+):
+    from dataclasses import replace
+
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.runner import EngineReplayRunnerFactory
+    from aisim_core.sdk import RustForwardPassPerfModel
+    from tests.unit.test_recommend_state_snapshot import _alias_prediction, _request, _synthetic_alias_snapshot
+
+    _, systems, config = native_dataset
+    snapshot = tmp_path / "packed"
+    perf = RustForwardPassPerfModel.best_available(replace(config, backend_version="next", kv_block_size=16))
+    try:
+        perf.save_state_snapshot(snapshot, include_perf_db=True)
+    finally:
+        perf.close()
+    assert json.loads((snapshot / "config.json").read_text())["backend_version"] == "1.0"
+    # The packed root holds only h200 at 1.0. A separate fleet root advances
+    # next to 2.0 using another hardware SKU, without changing saved timings.
+    fleet = tmp_path / "fleet"
+    shutil.copytree(systems, fleet)
+    (fleet / "other.yaml").write_text("data_dir: data/other\n")
+    newer = fleet / f"data/other/gemm/vllm/{'1.0' if matching else '2.0'}"
+    newer.mkdir(parents=True)
+    shutil.copyfile(fleet / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet", newer / "gemm_perf.parquet")
+    decode = _synthetic_alias_snapshot(tmp_path, config.model, "decode", "1.0", backend="vllm")
+    raw = _request(snapshot, mode="disaggregated", role="prefill")
+    raw["engine"].update(model=config.model, backend="vllm", backend_version="next")
+    raw["engine"]["workers"]["decode"]["timing"] = {"estimator_config": {"state_snapshot": {"path": str(decode)}}}
+    for worker in raw["engine"]["workers"].values():
+        worker["parallelism"] = {"preset": False, "replicas": 1, "tensor": 1, "attention_data": 1}
+        worker["kv_cache"] = {"block_size": 16, "capacity": {"type": "fixed", "blocks": 1024}}
+    monkeypatch.setattr("aisim_core.sdk.perf_database._SYSTEMS_PATHS", None)
+    if roots == "configured":
+        raw["engine"]["systems_paths"] = [str(fleet)]
+    elif roots == "sdk":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(fleet))
+    else:
+        published = tmp_path / "fleet-dataset"
+        _build(fleet, published)
+        monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
+        monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cache"))
+    if not matching:
+        with pytest.raises(ValueError, match="next.*2.0.*prefill snapshot records '1.0'"):
+            prediction_to_replay_spec(_alias_prediction(raw))
+        return
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    deployment = spec.backend_deployment
+    assert deployment.backend_version == "1.0"
+    timing = deployment.prefill_engine_args["timing_model"]["config"]
+    assert timing["backend_version"] == "1.0"
+    assert Path(timing["systems_paths"][0]).is_relative_to(snapshot)
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(spec).metrics["completed_requests"] == 8
+    finally:
+        runner.close()
