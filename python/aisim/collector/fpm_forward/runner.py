@@ -2301,6 +2301,34 @@ def _runtime_collection_summary(
     return summary
 
 
+def resume_legacy_profile_plan(
+    plan: FPMCollectionPlan, checkpoint_path: Path, artifact_root: str | Path, *, smoke: bool
+) -> FPMCollectionPlan:
+    """Reuse a verified historical plan when only the additive hardware freeze differs."""
+    if checkpoint_path.is_file():
+        previous = json.loads(checkpoint_path.read_text())
+        digest = previous.get("plan_sha256")
+        if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) and digest != plan.sha256:
+            # Only the additive hardware freeze may differ. Load and verify the
+            # original plan, keeping its hash, completed cells and artifact root.
+            archived = Path(artifact_root).expanduser().resolve() / digest[:16]
+            if smoke:
+                archived /= "smoke"
+            source = archived / "collection-plan.json"
+            if source.is_file() and plan.fpm_profile is not None:
+                from .repeatability import load_repeatability_source
+
+                saved = json.loads(source.read_text())
+                if "system_spec" not in saved and saved.get("sha256") == digest:
+                    historical = load_repeatability_source(archived, saved_plan=saved)
+                    candidate = plan.to_dict()
+                    candidate.pop("system_spec", None)
+                    candidate["sha256"] = digest
+                    if candidate == saved:
+                        return historical
+    return plan
+
+
 def _load_checkpoint(path: Path, plan: FPMCollectionPlan, resume: bool) -> dict[str, Any]:
     if resume and path.exists():
         payload = json.loads(path.read_text())
@@ -2739,6 +2767,11 @@ def _run_collection_impl(
         root /= "smoke"
     checkpoint_name = "fpm_forward_smoke.json" if smoke else "fpm_forward.json"
     checkpoint_path = Path(checkpoint_dir).expanduser().resolve() / checkpoint_name
+    if resume:
+        plan = resume_legacy_profile_plan(plan, checkpoint_path, artifact_root, smoke=smoke)
+        root = Path(artifact_root).expanduser().resolve() / plan.sha256[:16]
+        if smoke:
+            root /= "smoke"
     checkpoint = _load_checkpoint(checkpoint_path, plan, resume)
     root.mkdir(parents=True, exist_ok=True)
     _atomic_json(root / "collection-plan.json", plan.to_dict())

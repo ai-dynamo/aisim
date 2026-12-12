@@ -242,6 +242,13 @@ Rendering a frozen plan does not resolve hardware roots again. A selected
 hardware file must declare a positive integer `gpu.mem_capacity` in bytes;
 incomplete or corrupt overrides fail instead of using generic memory defaults.
 
+On `--resume`, a schema-v11 profile campaign written before the hardware freeze
+keeps its original plan hash, artifact directory and completed cells when the
+retained plan verifies and every other serialized input still matches. This
+includes the collector source revision and admission results; changed settings
+or source revisions still fail the checkpoint check. Keep the original archived
+`collection-plan.json` beside its cell artifacts for this compatibility path.
+
 The low-level entry point also accepts `--fpm-backend-version LABEL` for dataset
 identity and `--fpm-runtime-backend-version VERSION` for an independently observed
 package-version pin. Guided onboarding supplies that pin after its image

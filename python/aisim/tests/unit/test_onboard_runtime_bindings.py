@@ -1294,3 +1294,32 @@ def test_runtime_index_path_resolution_preserves_binding_checks(split_collection
 
     with pytest.raises(ValueError, match=expected):
         runtime.verify_collection_runtime_bindings(request, bindings)
+
+
+@pytest.mark.parametrize("live_manifest", ["missing", "replaced"])
+def test_legacy_binding_uses_attempt_snapshot_placement(split_collection, live_manifest):
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    request, bindings = split_collection
+    for binding in bindings:
+        path = Path(binding["plan"]["path"])
+        saved = json.loads(path.read_text())
+        saved.pop("system_spec")
+        saved["sha256"] = saved_plan_sha256(saved)
+        _write(path, saved)
+        binding["plan"]["sha256"] = saved["sha256"]
+        checkpoint = Path(binding["checkpoint"]["path"])
+        payload = json.loads(checkpoint.read_text())
+        payload["plan_sha256"] = saved["sha256"]
+        _write(checkpoint, payload)
+        binding["checkpoint"] = _ref(checkpoint)
+        plan = load_repeatability_source(path.parent)
+        cell = next(cell for cell in plan.cells if cell.workload_kind == binding["phase"])
+        live = path.parent / "cells" / cell.cell_id / "k8s_deploy.yaml"
+        if live_manifest == "missing":
+            live.unlink(missing_ok=True)
+        else:
+            live.parent.mkdir(parents=True, exist_ok=True)
+            live.write_text("not the bound attempt's manifest")
+    _review(request, bindings)
+    assert runtime.verify_collection_runtime_bindings(request, bindings)["status"] == "complete"

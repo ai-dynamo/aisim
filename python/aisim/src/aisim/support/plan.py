@@ -999,12 +999,60 @@ def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = Fal
 
     verify_finalized_data(saved, root)
     if saved.fpm_profile is not None and saved.system_spec is None:
+        campaign_hardware = root / "systems" / f"{saved.identity.gpu}.yaml"
+        if (
+            matched_planner <= _PlannerVersion.BEFORE_CAMPAIGN_HARDWARE
+            and saved.profile_deployment().resources.memory_ready
+        ):
+            # Capacity-only historical renderings cannot distinguish node layouts.
+            # Keep every matching source until verified probe placement settles it.
+            candidates = []
+            for planner, hardware in (
+                (_PlannerVersion.BEFORE_OFFLINE_HARDWARE, _legacy_hardware_path(saved)),
+                (_PlannerVersion.BEFORE_CAMPAIGN_HARDWARE, campaign_hardware),
+            ):
+                try:
+                    rendered, _ = _plan_documents(saved, root, planner=planner, recorded_reason=recorded_reason)
+                except ValueError as exc:
+                    if not _pool_refusal(exc):
+                        raise
+                    continue
+                if rendered == prior:
+                    candidates.append(hardware)
+            if len(candidates) == 2:
+                layouts = []
+                for path in candidates:
+                    per_node = yaml.safe_load(path.read_text()).get("node", {}).get("num_gpus_per_node", 8)
+                    if type(per_node) is not int or per_node < 1:
+                        raise ValueError("legacy plan requires positive node.num_gpus_per_node")
+                    nodes = (saved.worker_gpus + per_node - 1) // per_node
+                    if saved.worker_gpus % nodes:
+                        raise ValueError("legacy plan GPUs must divide evenly across nodes")
+                    layouts.append({"nodes": nodes, "gpus_per_node": saved.worker_gpus // nodes})
+                if layouts[0] != layouts[1]:
+                    from collector.fpm_forward.runtime_probe import probe_node_layout
+
+                    from .runtime import runtime_probe_manifest, verify_runtime_profile
+
+                    manifest = runtime_probe_manifest(saved)
+                    result = verify_runtime_profile(saved) if manifest is not None else None
+                    if result is None:
+                        raise ValueError(
+                            "legacy plan hardware node layout is ambiguous; accept a matching runtime probe "
+                            "or regenerate in a new output directory"
+                        )
+                    layout = probe_node_layout(
+                        result["provenance"], Path(manifest["observations_index"]).parent, saved.worker_gpus
+                    )
+                    if layout not in layouts:
+                        raise ValueError("legacy plan hardware node layout differs from the accepted runtime probe")
+                    return candidates[layouts.index(layout)]
         if (
             matched_planner <= _PlannerVersion.BEFORE_OFFLINE_HARDWARE
             and saved.profile_deployment().resources.memory_ready
         ):
             return _legacy_hardware_path(saved)
-        return root / "systems" / f"{saved.identity.gpu}.yaml"
+        return campaign_hardware
 
 
 def _check_interrupted_plan(request: SupportRequest, root: Path, documents: dict[Path, bytes]) -> None:

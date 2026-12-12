@@ -183,7 +183,6 @@ def _plan(request: SupportRequest, binding: dict[str, Any], source: dict[str, An
     from collector.fpm_forward.runtime_instrumentation import contained_file
     from collector.fpm_forward.runtime_probe import (
         LAUNCH_SCHEMA,
-        _rendered_node_layout,
         probe_node_layout,
         validate_collection_probe_launch,
     )
@@ -233,11 +232,24 @@ def _plan(request: SupportRequest, binding: dict[str, Any], source: dict[str, An
     placement = probe_node_layout(source["provenance"], source_root, total_gpus)
     spec = plan.system_spec
     if spec is None:
-        # A historical completed collection has no frozen hardware YAML. Its
-        # retained render, rather than today's roots, defines its placement.
-        from collector.fpm_forward.runner import FPM_MANIFEST_FILENAME
+        # The bound attempt snapshot survives live-cell deletion or a retry.
+        # Verify its index and observations before using its retained render.
+        from collector.fpm_forward.runtime_observations import validate_observation_phase
 
-        rendered = _rendered_node_layout(total_gpus, path.parent / "cells" / cells[0].cell_id / FPM_MANIFEST_FILENAME)
+        index, document, index_bytes = _read(binding["observations"])
+        if not index.resolve().is_relative_to(path.parent.resolve()):
+            raise ValueError("runtime observation index escapes the frozen collection directory")
+        result = validate_observation_phase(
+            index,
+            plan.runtime_configuration,
+            launch,
+            phase=phase,
+            attempt_id=binding["attempt_id"],
+            _index_snapshot=(document, index_bytes),
+            expected_cell_id=cells[0].cell_id,
+            expected_collector_attempt_id=binding["collector_attempt_id"],
+        )
+        rendered = probe_node_layout(result["provenance"], index.parent, total_gpus)
         spec = {"node": {"num_gpus_per_node": rendered["gpus_per_node"]}}
     validate_collection_probe_launch(
         launch,

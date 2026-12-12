@@ -4049,3 +4049,20 @@ def test_library_without_profile_builds_through_the_default_estimator_search(roo
         assert "fpm_parquet_path" not in explicit.config.get("estimator_config", {}).get("fpm_interpolation", {})
     interpolation = load(root, {**CONFIG, "estimation_mode": "fpm_interpolation"}, root.parent / "out-fpm")
     assert interpolation.config["estimator_config"]["fpm_interpolation"]["fpm_parquet_path"].endswith(".parquet")
+
+
+def test_programmatic_offline_pin_preflights_sidecar_resources_without_profile(root, profile, tmp_path, monkeypatch):
+    from aisim_core.data.ensure import DataPin, ensure_data
+    from aisim_core.sdk import perf_database
+
+    make_entry(root, profile, resources=RESOURCES)
+    _write_entry_catalog(root)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation dataset"))
+    config = {**CONFIG, "estimation_mode": "auto"}
+    result = ensure_data(
+        config, DataPin(local_root=root, categories=("fpm",), offline=True, cache_dir=tmp_path / "cold")
+    )
+    assert Path(result.config["systems_paths"][0]).is_dir()
+    assert "fpm_interpolation" in result.config["estimator_config"]

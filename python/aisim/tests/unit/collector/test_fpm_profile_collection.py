@@ -1441,3 +1441,139 @@ def test_declared_fp8_kv_metadata_does_not_override_vllm_027_selection(tmp_path,
         directory.mkdir()
         runner._render_cell(plan, cell, directory, {})
         assert f"--kv-cache-dtype {kv_dtype}" in (directory / "run.sh").read_text()
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_pre_hardware_profile_checkpoint_keeps_completed_cells(
+    tmp_path, monkeypatch, no_models_or_timing_data, changed
+):
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    profile = _profile()
+    current = _plan(profile)
+    saved = current.to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    artifacts = tmp_path / "artifacts"
+    campaign = artifacts / saved["sha256"][:16]
+    campaign.mkdir(parents=True)
+    (campaign / "collection-plan.json").write_text(json.dumps(saved))
+    checkpoint_dir = tmp_path / "checkpoints"
+    checkpoint_dir.mkdir()
+    checkpoint = checkpoint_dir / "fpm_forward.json"
+    completed = {cell.cell_id: {"status": "passed", "attempt_id": "historical"} for cell in current.cells}
+    checkpoint.write_text(
+        json.dumps({"schema": runner.CHECKPOINT_SCHEMA, "plan_sha256": saved["sha256"], "cells": completed})
+    )
+    monkeypatch.setattr(runner, "_cell_runner", lambda *a: pytest.fail("recollected completed cells"))
+    if changed:
+        profile["model_revision"] = "different-snapshot"
+        current = _plan(profile)
+        with pytest.raises(ValueError, match="checkpoint does not match"):
+            runner.run_collection(
+                current,
+                generator_overrides={},
+                checkpoint_dir=str(checkpoint_dir),
+                artifact_root=str(artifacts),
+                resume=True,
+                retry_failed=False,
+                publish_database=False,
+            )
+    else:
+        assert (
+            runner.run_collection(
+                current,
+                generator_overrides={},
+                checkpoint_dir=str(checkpoint_dir),
+                artifact_root=str(artifacts),
+                resume=True,
+                retry_failed=False,
+                publish_database=False,
+            )
+            == []
+        )
+        result = json.loads(checkpoint.read_text())
+        assert result["plan_sha256"] == saved["sha256"]
+        assert {key: value["attempt_id"] for key, value in result["cells"].items()} == dict.fromkeys(
+            completed, "historical"
+        )
+        assert json.loads((campaign / "collection-plan.json").read_text()) == saved
+
+
+@pytest.mark.parametrize("observed_nodes", [None, 1, 2])
+def test_legacy_equal_capacity_hardware_uses_verified_probe_placement(
+    tmp_path, monkeypatch, no_models_or_timing_data, observed_nodes
+):
+    from collector.fpm_forward import runtime_probe
+
+    from aisim.support import plan, runtime
+    from aisim.support.schema import SupportRequest
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    profile = _profile()
+    request = SupportRequest.model_validate(
+        {
+            "identity": {
+                "model": profile["model"],
+                "model_revision": profile["model_revision"],
+                "model_kind": "moe",
+                "framework_version": "0.25.1",
+                "gpu": "b200_sxm",
+                "interconnect": "NVLink",
+            },
+            "search": {
+                "tensor_parallel": 8,
+                "attention_data_parallel": 1,
+                "moe_tensor_parallel": 1,
+                "moe_expert_parallel": 8,
+                "context_length": 8192,
+            },
+            "collection": {"gpu_memory_utilization": 0.9},
+            "fpm_profile": profile,
+        }
+    )
+    override = tmp_path / "override"
+    override.mkdir()
+    spec = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml").read_text())
+    spec["node"]["num_gpus_per_node"] = 4
+    hardware = override / "b200_sxm.yaml"
+    hardware.write_text(yaml.safe_dump(spec))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(override)])
+    root = tmp_path / "campaign"
+    root.mkdir()
+    _, documents = plan._plan_documents(request, root, planner=plan._PlannerVersion.BEFORE_OFFLINE_HARDWARE)
+    for relative, contents in documents.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+    monkeypatch.setattr(
+        runtime,
+        "runtime_probe_manifest",
+        lambda _: None if observed_nodes is None else {"observations_index": str(tmp_path / "observations.json")},
+    )
+    monkeypatch.setattr(runtime, "verify_runtime_profile", lambda _: {"provenance": {"verified": True}})
+    # The independently tested profile verifier supplies proof at this boundary;
+    # this regression isolates ambiguous hardware selection from cache geometry.
+    monkeypatch.setattr(plan, "_probe_observed_resources", lambda _: None)
+    commands = plan._commands
+
+    def render_commands(*args, **kwargs):
+        # This unit test supplies probe proof only to the hardware selector;
+        # command provenance is covered by the instrumented collection suite.
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "runtime_probe_manifest", lambda _: None)
+            return commands(*args, **kwargs)
+
+    monkeypatch.setattr(plan, "_commands", render_commands)
+    monkeypatch.setattr(runtime, "runtime_collection_inputs", lambda request, deployment, **kwargs: ([], deployment))
+    monkeypatch.setattr(
+        runtime_probe,
+        "probe_node_layout",
+        lambda proof, path, total: {"nodes": observed_nodes, "gpus_per_node": 8 // observed_nodes},
+    )
+    if observed_nodes is None:
+        with pytest.raises(ValueError, match="node layout is ambiguous"):
+            plan.check_plan(request, root)
+    else:
+        assert plan.check_plan(request, root) == (hardware if observed_nodes == 2 else root / "systems/b200_sxm.yaml")

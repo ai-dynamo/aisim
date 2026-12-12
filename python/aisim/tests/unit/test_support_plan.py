@@ -1509,3 +1509,45 @@ def test_overwrite_requires_frozen_request_for_interrupted_plan(tmp_path, saved_
         create_plan(request, tmp_path, overwrite=True)
 
     assert _file_contents(tmp_path) == before_repair
+
+
+def test_execute_binds_hardware_returned_under_plan_lock(tmp_path, monkeypatch):
+    from aisim.support import fpm, plan
+
+    request = _request()
+    create_plan(request, tmp_path)
+    calls = []
+    _mock_collector_execution(monkeypatch, calls)
+    locked = False
+    real_lock = plan.plan_lock
+    real_check = plan.check_plan
+    real_args = fpm.fpm_cli_args
+    verified = tmp_path / "locked-hardware.yaml"
+    hardware = (tmp_path / "systems" / f"{request.identity.gpu}.yaml").read_text()
+    verified.write_text(hardware)
+    (tmp_path / "superseded.yaml").write_text(hardware)
+    constructions = []
+
+    @contextmanager
+    def observed_lock(root):
+        nonlocal locked
+        with real_lock(root):
+            locked = True
+            try:
+                yield
+            finally:
+                locked = False
+
+    def checked(*args, **kwargs):
+        real_check(*args, **kwargs)
+        return verified if locked else tmp_path / "superseded.yaml"
+
+    def command(*args, **kwargs):
+        constructions.append((locked, kwargs.get("hardware_path")))
+        return real_args(*args, **kwargs)
+
+    monkeypatch.setattr(plan, "plan_lock", observed_lock)
+    monkeypatch.setattr(plan, "check_plan", checked)
+    monkeypatch.setattr(fpm, "fpm_cli_args", command)
+    assert run_fpm(request, output_dir=tmp_path, execute=True, smoke=True, limit=1) == 1
+    assert constructions[-1] == (True, verified)

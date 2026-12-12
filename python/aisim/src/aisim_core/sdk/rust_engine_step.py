@@ -582,9 +582,15 @@ class RustForwardPassPerfModel:
 
         # Capacity is supplied in the budget; Rust needs profile geometry and
         # identity validation, not operation tables or their resolved roots.
+        payload = (
+            config.to_dict(resolve_systems_paths=False)
+            if isinstance(config, ForwardPassPerfModelConfig)
+            else dict(config)
+        )
+        payload["systems_paths"] = []
         return json.loads(
             aisim_core.RustForwardPassPerfModel.estimate_cache_budget(
-                _forward_pass_config_json(config, resolve_systems_paths=False), _json_dumps(dict(budget))
+                _forward_pass_config_json(payload, resolve_systems_paths=False), _json_dumps(dict(budget))
             )
         )
 

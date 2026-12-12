@@ -243,7 +243,18 @@ def resolve_run_inputs(args: argparse.Namespace, case_plan) -> ResolvedFPMInputs
         raise ValueError("fpm_forward --limit is allowed only with --smoke")
     if args.limit is not None and args.limit < 1:
         raise ValueError("fpm_forward --limit must be a positive cell count")
-    return resolve_inputs(args, case_plan)
+    plan, overrides = resolve_inputs(args, case_plan)
+    if args.resume:
+        from .runner import resume_legacy_profile_plan
+
+        filename = "fpm_forward_smoke.json" if args.smoke else "fpm_forward.json"
+        plan = resume_legacy_profile_plan(
+            plan,
+            Path(args.checkpoint_dir).expanduser().resolve() / filename,
+            args.fpm_artifact_root or "fpm_forward_artifacts",
+            smoke=args.smoke,
+        )
+    return plan, overrides
 
 
 def run_resolved(args: argparse.Namespace, resolved_inputs: ResolvedFPMInputs) -> list[dict[str, object]]:

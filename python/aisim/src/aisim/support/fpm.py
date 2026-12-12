@@ -357,7 +357,18 @@ def run_fpm(
 
     verify_runtime_acceptance(request)
     with plan_lock(root):
-        check_plan(request, root)
+        hardware_path = check_plan(request, root)
+        command = fpm_cli_args(
+            request,
+            output_dir=root,
+            plan_only=False,
+            smoke=smoke,
+            limit=limit,
+            resume=resume,
+            checkpoint_dir=checkpoint_dir,
+            deployment=deployment,
+            hardware_path=hardware_path,
+        )
         _check_campaign_outputs(root, smoke=smoke, resume=resume, checkpoint_dir=checkpoint_dir)
         from .collection_readiness import REPORT_FILENAME, assess_readiness, resume_without_workers
 

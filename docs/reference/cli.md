@@ -345,8 +345,12 @@ probes use their retained deployment manifests; missing evidence or a different
 node allocation requires a fresh probe before collection. Legacy plans that
 verify against their original SDK hardware keep that hardware source for
 collection admission.
+When historical capacity-only plans match both hardware sources but their node
+layouts differ, verified accepted probe placement selects the source. Without
+that evidence, use a newly planned campaign with an explicit hardware choice.
 The low-level collector's `--fpm-runtime-launch` accepts the saved runtime
-probe context. A historical plain launch file needs its adjacent immutable
+probe context bound to its completed active attempt and retained observations;
+a preview context cannot admit formal collection. A historical plain launch file needs its adjacent immutable
 `observations.json` and retained placement artifacts; launch settings alone
 cannot qualify the node layout.
 

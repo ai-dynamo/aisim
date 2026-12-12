@@ -725,13 +725,28 @@ def test_probe_preview_infers_the_checkpoint_quantization_once(tmp_path, monkeyp
     assert len(calls) == 1
 
 
-def _formal_cli_inputs(tmp_path):
-    from collector.fpm_forward import runtime_probe
-    from collector.fpm_forward.runtime_instrumentation import load_instrumentation
+def _completed_cli_probe(tmp_path, launch, manifest):
+    import tempfile
+    from unittest.mock import patch
 
+    from collector.fpm_forward import runner, runtime_probe
+
+    # Retain completed CPU rank evidence for the exact settings under test.
+    output = Path(tempfile.mkdtemp(prefix="accepted-probe-", dir=tmp_path))
+    with patch.object(runner, "_cell_runner", lambda p, c, m, d: _SyntheticExecutor(p, c, d, [])):
+        result = runtime_probe.probe_runtime({"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True)
+    assert result["status"] == "completed", result
+    index = json.loads((output / "observations.json").read_text())
+    phase = index["configurations"]["tp4"]["attempts"][0]["phases"]["prefill"]
+    return output / phase["launch_manifest"]["path"]
+
+
+def _formal_cli_inputs(tmp_path, *, version="0.28.0", pending=False):
     from .test_fpm_profile_collection import _profile
 
     launch, manifest, _marker = _inputs(tmp_path)
+    launch["identity"]["framework_version"] = version
+    manifest.write_text(manifest.read_text().replace("0.28.0", version))
     profile = _profile()
     profile.update(
         model=launch["identity"]["model"],
@@ -742,16 +757,15 @@ def _formal_cli_inputs(tmp_path):
     )
     profile["deployments"] = [profile["deployments"][0]]
     deployment = profile["deployments"][0]
-    deployment.update(system="gb200", backend_version="0.28.0", kv_cache_dtype="bfloat16", **launch["topology"])
+    deployment.update(system="gb200", backend_version=version, kv_cache_dtype="bfloat16", **launch["topology"])
     deployment.update({key: value for key, value in launch["precision"].items() if key != "kvcache_quant_mode"})
     deployment["resources"].update(max_num_tokens=1024, max_batch_size=64)
+    if pending:
+        for field in ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes"):
+            deployment["resources"].pop(field, None)
     profile_path = tmp_path / "profile.json"
     profile_path.write_text(json.dumps(profile))
-    launch_path = tmp_path / "launch.json"
-    probe = runtime_probe.build_runtime_probe_plan("tp4", launch, load_instrumentation(manifest))
-    launch_path.write_text(
-        json.dumps(runtime_probe.launch_context(probe, probe.cells[0], configuration="tp4", attempt_id="accepted"))
-    )
+    launch_path = _completed_cli_probe(tmp_path, launch, manifest)
     argv = [
         "--model-path",
         launch["identity"]["model"],
@@ -930,14 +944,15 @@ def test_collection_checks_archived_probe_placement(tmp_path, monkeypatch, legac
     with pytest.raises(ValueError, match="context with node layout evidence"):
         entry.resolve_inputs(args, cases)
     args.fpm_runtime_launch = str(context_path)
-    with pytest.raises(
-        ValueError, match="context with node layout evidence" if legacy else "hardware node layout differs"
-    ):
+    with pytest.raises(ValueError, match="completed runtime probe evidence"):
         entry.resolve_inputs(args, cases)
     if not legacy:
         selected = tmp_path / "historical-hardware.yaml"
         selected.write_text(yaml.safe_dump(historical))
         args.fpm_system_spec = str(selected)
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime_probe.RuntimeProbePlan, "system_spec", property(lambda self: historical))
+            args.fpm_runtime_launch = str(_completed_cli_probe(tmp_path, launch, manifest))
         collection, overrides = entry.resolve_inputs(args, cases)
         target = tmp_path / "formal"
         target.mkdir()
@@ -1167,22 +1182,9 @@ def test_probe_rechecks_sidecar_between_plan_and_stage(tmp_path, monkeypatch):
 @pytest.mark.parametrize("pending", [False, True])
 def test_instrumented_saved_plan_hash_round_trip(tmp_path, version, pending):
     from collector.fpm_forward import cli, entry, runtime_memory
-    from collector.fpm_forward.runtime_instrumentation import load_instrumentation
     from collector.model_cases import build_collection_case_plan
 
-    argv, extra, _launch = _formal_cli_inputs(tmp_path)
-    for filename in ("profile.json", "manifest.json", "launch.json"):
-        path = tmp_path / filename
-        payload = json.loads(path.read_text().replace("0.28.0", version))
-        if pending and filename == "profile.json":
-            resources = payload["deployments"][0]["resources"]
-            for field in ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes"):
-                resources.pop(field, None)
-        path.write_text(json.dumps(payload))
-    context_path = tmp_path / "launch.json"
-    context = json.loads(context_path.read_text())
-    context["bundle_sha256"] = load_instrumentation(tmp_path / "manifest.json").sha256
-    context_path.write_text(json.dumps(context))
+    argv, extra, _launch = _formal_cli_inputs(tmp_path, version=version, pending=pending)
     args = cli._parser().parse_args([*argv, *extra])
     case_plan = build_collection_case_plan(backend="vllm", model_path=args.model_path, gpu_type=args.gpu)
     plan, _overrides = entry.resolve_inputs(args, case_plan)
@@ -1928,10 +1930,8 @@ def test_formal_cell_retries_rejected_evidence_and_pre_staging_failures(tmp_path
         profile["deployments"][0]["moe_backend"] = "triton"
         profile_path.write_text(json.dumps(profile))
         argv.extend(["--fpm-moe-backend", "triton"])
-    context_path = Path(extra[extra.index("--fpm-runtime-launch") + 1])
-    context = json.loads(context_path.read_text())
-    context["launch"] = runtime_probe.normalize_probe_launch(launch)
-    context_path.write_text(json.dumps(context))
+    context_path = _completed_cli_probe(tmp_path, launch, Path(extra[1]))
+    extra[extra.index("--fpm-runtime-launch") + 1] = str(context_path)
     argv.extend(["--generator-set", "K8sConfig.extra_env=" + json.dumps(environment)])
     args = cli._parser().parse_args([*argv, *extra])
     cases = build_collection_case_plan(backend="vllm", model_path=args.model_path, gpu_type=args.gpu)
@@ -3670,3 +3670,142 @@ def test_slurm_rejects_deployment_environment_overriding_launcher(tmp_path, name
     overrides = {"K8sConfig": {"extra_env": [{"name": name, "value": "32"}]}}
     with pytest.raises(ValueError, match="owned by the Slurm launcher"):
         runner._cell_generator_overrides(plan, plan.cells[0], overrides)
+
+
+@pytest.mark.parametrize("mutation", ["preview", "layout", "launch", "bundle", "incomplete"])
+def test_formal_context_requires_matching_completed_evidence(tmp_path, mutation):
+    from collector.fpm_forward import runtime_probe
+
+    _, extra, launch = _formal_cli_inputs(tmp_path)
+    path = Path(extra[extra.index("--fpm-runtime-launch") + 1])
+    context = json.loads(path.read_text())
+    assert runtime_probe.load_collection_probe_context(path, "tp4") == context
+    if mutation == "preview":
+        output = tmp_path / "preview-only"
+        preview = runtime_probe.probe_runtime({"tp4": launch}, instrumentation=extra[1], output_dir=output)
+        path = output / preview["configurations"]["tp4"]["phases"]["prefill"]["launch_manifest"]["path"]
+    elif mutation == "incomplete":
+        index = next(
+            parent / "observations.json" for parent in path.parents if (parent / "observations.json").is_file()
+        )
+        saved = json.loads(index.read_text())
+        saved["configurations"]["tp4"]["attempts"][0]["status"] = "running"
+        index.write_text(json.dumps(saved))
+    else:
+        changed = copy.deepcopy(context)
+        if mutation == "layout":
+            changed["node_layout"] = {"nodes": 2, "gpus_per_node": 2}
+        elif mutation == "launch":
+            changed["launch"]["deployment"]["cpus_per_task"] += 1
+        else:
+            changed["bundle_sha256"] = "a" * 64
+        # Copy the document beside its original so all archived hashes remain
+        # valid: admission must bind the loaded bytes to that evidence too.
+        path = path.with_name("edited-context.json")
+        path.write_text(json.dumps(changed))
+    with pytest.raises(ValueError, match="completed runtime probe|evidence|SHA-256"):
+        runtime_probe.load_collection_probe_context(path, "tp4")
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_probe_resume_cleans_retained_layout_and_starts_fresh_on_drift(tmp_path, monkeypatch, legacy):
+    from collector.fpm_forward import runner, runtime_probe
+
+    launch, manifest, _ = _inputs(tmp_path)
+    from collector.fpm_forward.runtime_instrumentation import load_instrumentation
+
+    historical = copy.deepcopy(
+        runtime_probe.build_runtime_probe_plan("tp4", launch, load_instrumentation(manifest)).system_spec
+    )
+    historical["node"]["num_gpus_per_node"] = 2
+    executions = []
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: _SyntheticExecutor(p, c, d, executions))
+    output = tmp_path / "probe"
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime_probe.RuntimeProbePlan, "system_spec", property(lambda self: historical))
+        result = runtime_probe.probe_runtime({"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True)
+    assert result["status"] == "completed", result
+    index_path = output / "observations.json"
+    index = json.loads(index_path.read_text())
+    previous = index["configurations"]["tp4"]["attempts"][0]
+    # Retain only the completed prefill phase of an interrupted attempt.
+    previous["phases"].pop("decode")
+    previous["status"] = "interrupted"
+    if legacy:
+        phase = previous["phases"]["prefill"]
+        context_path = output / phase["launch_manifest"]["path"]
+        context = json.loads(context_path.read_text())
+        context.pop("node_layout")
+        context_path.write_text(json.dumps(context))
+        phase["launch_manifest"]["sha256"] = hashlib.sha256(context_path.read_bytes()).hexdigest()
+    index_path.write_text(json.dumps(index))
+    resumed = runtime_probe.probe_runtime(
+        {"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True, resume=True
+    )
+    assert resumed["status"] == "completed", resumed
+    attempts = json.loads(index_path.read_text())["configurations"]["tp4"]["attempts"]
+    assert len(attempts) == 2
+    assert attempts[0]["attempt_id"] != attempts[1]["attempt_id"]
+    assert set(attempts[0]["phases"]) == {"prefill"}
+    assert executions == [("tp4", "prefill"), ("tp4", "decode")] * 2
+
+
+def test_legacy_instrumented_plan_archives_observations_with_rendered_layout(tmp_path):
+    from collector.fpm_forward import cli, entry, repeatability, runner, runtime_probe
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+    from collector.model_cases import build_collection_case_plan
+
+    argv, extra, _ = _formal_cli_inputs(tmp_path)
+    args = cli._parser().parse_args([*argv, *extra])
+    cases = build_collection_case_plan(backend="vllm", model_path=args.model_path, gpu_type=args.gpu)
+    plan, overrides = entry.resolve_inputs(args, cases)
+    saved = plan.to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    root = tmp_path / "legacy-formal"
+    root.mkdir()
+    (root / "collection-plan.json").write_text(json.dumps(saved))
+    plan = repeatability.load_repeatability_source(root)
+    assert plan.system_spec is None
+    parent = "legacy-parent"
+    runtime_probe.prepare_collection_observations(plan, root, parent)
+    cell = plan.cells[0]
+    directory = root / "cells" / cell.cell_id
+    directory.mkdir(parents=True)
+    runner._render_cell(plan, cell, directory, overrides)
+    context = runtime_probe.launch_context(
+        plan,
+        cell,
+        configuration=plan.runtime_configuration,
+        attempt_id=parent,
+        resource_manifest=directory / runner.FPM_MANIFEST_FILENAME,
+    )
+    context.update(collector_attempt_id="cell-attempt", cell_id=cell.cell_id)
+    (directory / runtime_probe.CONTEXT_FILENAME).write_text(json.dumps(context))
+    index = runtime_probe.record_collection_observations(plan, root, parent, cell, "cell-attempt", directory, "passed")
+    phase = json.loads(index.read_text())["configurations"][plan.runtime_configuration]["attempts"][0]["phases"][
+        cell.workload_kind
+    ]
+    assert phase["status"] == "passed"
+    archived = json.loads((root / phase["launch_manifest"]["path"]).read_text())
+    assert archived["node_layout"] == context["node_layout"]
+
+
+def test_formal_context_recovers_pre_layout_completed_evidence(tmp_path):
+    from collector.fpm_forward import runtime_probe
+
+    _, extra, _ = _formal_cli_inputs(tmp_path)
+    path = Path(extra[extra.index("--fpm-runtime-launch") + 1])
+    index_path = next(
+        parent / "observations.json" for parent in path.parents if (parent / "observations.json").is_file()
+    )
+    index = json.loads(index_path.read_text())
+    for phase in index["configurations"]["tp4"]["attempts"][0]["phases"].values():
+        reference = phase["launch_manifest"]
+        context_path = index_path.parent / reference["path"]
+        context = json.loads(context_path.read_text())
+        context.pop("node_layout")
+        context_path.write_text(json.dumps(context))
+        reference["sha256"] = hashlib.sha256(context_path.read_bytes()).hexdigest()
+    index_path.write_text(json.dumps(index))
+    assert runtime_probe.load_collection_probe_context(path, "tp4")["node_layout"] == {"nodes": 1, "gpus_per_node": 4}
