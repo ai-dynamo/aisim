@@ -1575,8 +1575,16 @@ def test_minimax_m3_trtllm_candidate_renders_its_sparse_attention_keys(hardware_
     assert yaml.safe_load(artifacts[name]).get("sparse_attention_config") == expected
 
 
-@pytest.mark.parametrize("mode", ["agg", "disagg"])
-def test_sglang_attention_backend_set_on_request_roles_reaches_each_command(mode):
+@pytest.mark.parametrize(
+    "evaluated_attention_backend_by_role",
+    [
+        {"agg": "flashinfer"},
+        {"agg": "fa3"},
+        {"prefill": "flashinfer", "decode": "fa3"},
+        {"prefill": "fa3", "decode": "flashinfer"},
+    ],
+)
+def test_sglang_attention_backend_set_on_request_roles_reaches_each_command(evaluated_attention_backend_by_role):
     """The migration guide's recipe for a caller of the removed Task bridge.
 
     `from_sweeper_candidate` does not write a candidate's explicit SGLang attention backend to the launch
@@ -1586,21 +1594,33 @@ def test_sglang_attention_backend_set_on_request_roles_reaches_each_command(mode
         "backend": "sglang",
         "backend_version": "0.5.14",
         "hardware_sku": "h200_sxm",
-        "attention_backend": "flashinfer",
+        "attention_backend": evaluated_attention_backend_by_role.get("agg"),
+        "forward_pass_estimators": {
+            role: {"config": {"attention_backend": backend}}
+            for role, backend in evaluated_attention_backend_by_role.items()
+        },
     }
-    if mode == "agg":
+    if "agg" in evaluated_attention_backend_by_role:
         candidate = _agg_candidate(**selection)
     else:
         candidate = _disagg_candidate(**selection, model_name="Qwen/Qwen3-32B-FP8", adapters={})
-    request = from_sweeper_candidate(candidate, workload={"isl": 1024, "osl": 256}, deployment_target="dynamo-j2")
-    assert set(request.topology.roles) == ({"agg"} if mode == "agg" else {"prefill", "decode"})
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 1024, "osl": 256},
+        deployment_target="dynamo-j2",
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+    )
+    assert set(request.topology.roles) == set(evaluated_attention_backend_by_role)
 
+    resolved = candidate["config"]["forward_pass_estimators"]
     roles = {
-        name: replace(sizing, extra={**sizing.extra, "attention_backend": "flashinfer"})
+        name: replace(
+            sizing, extra={**sizing.extra, "attention_backend": resolved[name]["config"]["attention_backend"]}
+        )
         for name, sizing in request.topology.roles.items()
     }
     artifacts = generate_from_request(replace(request, topology=replace(request.topology, roles=roles)))
 
     for name in roles:
         args = shlex.split(artifacts[f"cli_args_{name}"])
-        assert args[args.index("--attention-backend") + 1] == "flashinfer"
+        assert args[args.index("--attention-backend") + 1] == evaluated_attention_backend_by_role[name]
