@@ -883,6 +883,32 @@ def test_the_sglang_provenance_program_records_the_installed_sglang(tmp_path, mo
     assert not (tmp_path / "collector-provenance.json").exists()
 
 
+def test_the_sglang_provenance_program_reads_a_source_tree_without_distribution_metadata(tmp_path, monkeypatch):
+    """An image can run SGLang from a source tree on PYTHONPATH: no dist-info, only ``sglang.__version__``.
+
+    The launcher and the recorder of such a pod read that attribute and pass; the provenance must as well.
+    """
+    try:
+        importlib.metadata.version("sglang")
+        pytest.skip("an installed sglang distribution would answer first")
+    except importlib.metadata.PackageNotFoundError:
+        pass
+    package = tmp_path / "src" / "sglang"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text('__version__ = "0.5.23"\n')
+    results = tmp_path / "results"
+    results.mkdir()
+    monkeypatch.setattr(runner, "FPM_RESULTS_DIR", str(results))
+    command = runner._attempt_provenance_command(**ATTEMPT, backend="sglang", runtime_backend_version="0.5.23")
+
+    subprocess.run(
+        [sys.executable, *command[1:]], env={"PYTHONPATH": str(tmp_path / "src")}, check=True, capture_output=True
+    )
+
+    written = json.loads((results / "collector-provenance.json").read_text())
+    assert written["runtime"] == {"backend": "sglang", "backend_version": "0.5.23"}
+
+
 @pytest.mark.parametrize("backend", ["trtllm", "sglang'); import os; ('", ""])
 def test_the_provenance_program_takes_its_backend_from_a_closed_table(backend):
     with pytest.raises(ValueError, match="knows no runtime distribution for backend"):
