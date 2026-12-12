@@ -2092,6 +2092,17 @@ def _public_startup_overrides(plan, cell, cell_dir, *, expected_environment, dec
     return {"K8sConfig": {"extra_env": exports}}
 
 
+def _profile_free_system_spec(system: str) -> dict:
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk.perf_database import explicit_systems_paths, load_system_spec
+
+    # Historical profile-free renders used SDK roots, ignoring the environment
+    # hardware override. With no SDK override, the packaged definition gives the
+    # same placement without composing or fetching operation timing data.
+    roots = explicit_systems_paths()
+    return load_system_spec(system, systems_paths=roots if roots is not None else [str(PACKAGED_SYSTEMS_DIR)])
+
+
 def _render_cell(
     plan: FPMCollectionPlan,
     cell: FPMCell,
@@ -2173,12 +2184,7 @@ def _render_cell(
     overrides.pop("generator_dynamo_version", None)
     system_spec = getattr(plan, "system_spec", None)
     if system_spec is None and getattr(plan, "fpm_profile", None) is None:
-        from aisim_core.sdk.perf_database import load_system_spec
-
-        # Profile-free campaigns predate hardware-only roots. Preserve their
-        # operation-data lookup so an environment hardware override cannot move
-        # pending cells under an unchanged historical plan hash.
-        system_spec = load_system_spec(plan.system)
+        system_spec = _profile_free_system_spec(plan.system)
     # The Generator owns deployment rendering, but its naive serving defaults
     # intentionally synthesize max batch/token/sequence limits from an SLA.
     # Native self-benchmarking must instead observe the limits resolved by the

@@ -358,10 +358,12 @@ class FpmLoader(Loader):
         if systems_paths is not None:
             from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
-            # Staging skips unavailable overlay roots. Resource normalization
-            # must use the same available inputs rather than reject an optional,
-            # unmounted timing-data fallback before staging can begin.
-            base["systems_paths"] = [p for p in user_paths or () if Path(p).is_dir()] or [str(PACKAGED_SYSTEMS_DIR)]
+            # Keep explicitly configured roots for canonical validation before
+            # installation. Only additional, optional staging fallbacks may be
+            # absent (for example an unmounted timing-data root).
+            base["systems_paths"] = list(
+                dict.fromkeys([*(base.get("systems_paths") or ()), *(p for p in user_paths or () if Path(p).is_dir())])
+            ) or [str(PACKAGED_SYSTEMS_DIR)]
         with_estimator_path(base, library_file)
         # Validate model coverage even for temporary staging and before replacing a previous output_dir.
         from aisim_core.data.fpm_library import check_library_model

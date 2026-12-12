@@ -217,8 +217,8 @@ def _runtime_config(plan, cell):
     config = observer.execution_config(_vllm_config(tp=cell.topology.tp, dp=cell.topology.dp))
     config["model_config"].update(
         model=plan.model_path,
-        revision=plan.fpm_profile.model_revision,
-        max_model_len=plan.options.vllm_max_model_len,
+        revision=plan.fpm_profile.model_revision if plan.fpm_profile is not None else None,
+        max_model_len=plan.options.vllm_max_model_len if plan.options.vllm_max_model_len > 0 else 8192,
         enforce_eager=plan.options.enforce_eager,
     )
     if cell.gemm_quant_mode in {"fp8", "fp8_static", "fp8_block"}:
@@ -238,10 +238,10 @@ def _runtime_config(plan, cell):
         enable_prefix_caching=cell.workload_kind == "decode"
         and runner._decode_prefix_caching_mode(plan, cell) == "enabled",
     )
-    resources = plan.deployment_profile(cell).resources
+    resources = plan.deployment_profile(cell).resources if plan.fpm_profile is not None else None
     config["scheduler_config"].update(
-        max_num_batched_tokens=plan.options.max_num_batched_tokens or resources.max_num_tokens,
-        max_num_seqs=plan.options.max_num_seqs or resources.max_batch_size,
+        max_num_batched_tokens=plan.options.max_num_batched_tokens or (resources.max_num_tokens if resources else 8192),
+        max_num_seqs=plan.options.max_num_seqs or (resources.max_batch_size if resources else 1024),
     )
     if cell.workload_kind == "prefill":
         config["scheduler_config"]["max_num_batched_tokens"] = plan.options.prefill_sampling.max_total_prefill_tokens
@@ -3101,15 +3101,39 @@ def test_archived_environment_resolves_for_replay_and_detects_drift(campaign, tm
 
 
 @pytest.mark.parametrize("ambient_gpus_per_node", [4, 8])
+@pytest.mark.parametrize("profile_free", [False, True])
 def test_legacy_repeatability_checks_source_placement_before_launch(
-    campaign, tmp_path, monkeypatch, ambient_gpus_per_node
+    campaign, tmp_path, monkeypatch, ambient_gpus_per_node, profile_free
 ):
     import yaml
     from collector.fpm_forward.runtime_memory import saved_plan_sha256
 
     plan, source, checkpoint = campaign
-    saved = plan.to_dict()
-    saved.pop("system_spec")
+    if profile_free:
+        # Build through the current planner: profile-free collection records
+        # unavailable memory estimates rather than requiring a profile.
+        def unavailable(*_args, **_kwargs):
+            raise RuntimeError("test has no initialized model")
+
+        monkeypatch.setattr("collector.fpm_forward.memory_admission.KVCacheEstimator.from_request", unavailable)
+        current = _plan(
+            _profile(),
+            fpm_profile=None,
+            collector_config={"aic_database_version": "0.28.0", "runtime_backend_version": "0.28.0"},
+        )
+        current = replace(
+            current,
+            options=replace(current.options, prefill_cudagraph_policy="runtime", max_prefill_cudagraph_size=None),
+        )
+        current = repeatability._subset_plan(
+            current,
+            {"cell_id": current.cells[0].cell_id, "benchmark_points": json.loads(plan.options.benchmark_points_json)},
+        )
+        saved = current.to_dict()
+        assert "system_spec" not in saved
+    else:
+        saved = plan.to_dict()
+        saved.pop("system_spec")
     saved["sha256"] = saved_plan_sha256(saved)
     legacy = repeatability.load_repeatability_source(source, saved_plan=saved)
     assert legacy.system_spec is None
@@ -3124,7 +3148,7 @@ def test_legacy_repeatability_checks_source_placement_before_launch(
     monkeypatch.setattr(repeatability.planner, "_git_revision", lambda: legacy.aic_revision)
     calls = _fake_collector(monkeypatch)
     kwargs = {**_args((legacy, source, checkpoint), tmp_path), "samples": 2}
-    if ambient_gpus_per_node == 4:
+    if ambient_gpus_per_node == 4 and not profile_free:
         with pytest.raises(ValueError, match="sample node layout differs from the retained source"):
             repeatability.run_repeatability(**kwargs)
         assert calls == []
@@ -3132,7 +3156,12 @@ def test_legacy_repeatability_checks_source_placement_before_launch(
     else:
         report = repeatability.run_repeatability(**kwargs)
         assert len(calls) == 2
-        assert report["source_qualification"]["status"] == "qualified"
+        # Profile-free sources lack a pinned model revision; placement alone
+        # permits repetition but must not qualify their serving accuracy.
+        assert report["source_qualification"]["status"] == ("unestablished" if profile_free else "qualified")
+        for executed, _ in calls:
+            assert executed.system_spec["node"]["num_gpus_per_node"] == 8
+            assert "system_spec" not in executed.to_dict()
 
 
 @pytest.fixture

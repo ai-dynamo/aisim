@@ -255,6 +255,27 @@ def test_a_backend_other_than_vllm_and_sglang_is_still_refused(tmp_path):
 # ---------------------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("backend", ["vllm", "sglang"])
+def test_profile_free_collection_renders_without_operation_data(tmp_path, monkeypatch, backend):
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty-operation-cache"))
+    plan = build_collection_plan(**_plan_inputs(tmp_path, backend=backend))
+    assert plan.fpm_profile is None and plan.system_spec is None
+    before = plan.to_dict()
+    for cell in plan.cells:
+        directory = tmp_path / cell.cell_id
+        directory.mkdir()
+        runner._render_cell(plan, cell, directory, {"K8sConfig": {"k8s_image": "example.invalid/collection:test"}})
+        assert runner._expected_nodes(directory / "k8s_deploy.yaml") == 1
+        assert "export FPM_NODE_COUNT=1" in (directory / "fpm_env.sh").read_text()
+    assert plan.to_dict() == before
+
+
 def test_a_dense_tp_plan_builds_and_its_saved_form_is_accepted(tmp_path):
     plan = build_collection_plan(**_plan_inputs(tmp_path))
 

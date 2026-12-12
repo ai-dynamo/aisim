@@ -4092,3 +4092,45 @@ def test_programmatic_offline_pin_preflights_sidecar_resources_without_profile(
     )
     assert Path(result.config["systems_paths"][0]).is_dir()
     assert "fpm_interpolation" in result.config["estimator_config"]
+
+
+@pytest.mark.parametrize("invalid_root", ["missing", "file"])
+@pytest.mark.parametrize("caller", ["loader", "sdk"])
+def test_invalid_explicit_roots_reject_before_staging(root, profile, tmp_path, monkeypatch, invalid_root, caller):
+    from aisim_core.data.ensure import DataPin, MissingDataError
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    make_entry(root, profile, resources=RESOURCES)
+    _write_entry_catalog(root)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation dataset"))
+    invalid = tmp_path / invalid_root
+    if invalid_root == "file":
+        invalid.write_text("not a directory")
+    config = {**CONFIG, "systems_paths": [str(invalid)]}
+    if caller == "loader":
+        # A rejected replacement must leave both the previous links and the
+        # staging marker untouched, even when the new library would be valid.
+        first = load(root, CONFIG, tmp_path, systems_paths=(str(PACKAGED_SYSTEMS_DIR),), isolate_systems_roots=True)
+        parquet = first._staged.parquet_path
+        previous_target = parquet.resolve()
+        marker = first.systems_root / ".staged.json"
+        previous_marker = (marker.read_bytes(), marker.stat().st_ino)
+        replacement = root / ENTRY / "fpm/replacement.parquet"
+        shutil.copyfile(root / ENTRY / "fpm/fpm_forward_perf.parquet", replacement)
+        document = json.loads((root / MANIFEST).read_text())
+        document["artifacts"][0]["path"] = str(replacement.relative_to(root))
+        document["artifacts"][0].update(sha256=_sha(replacement.read_bytes()), bytes=replacement.stat().st_size)
+        (root / MANIFEST).write_text(json.dumps(document))
+        with pytest.raises(ValueError, match="systems path is not a directory"):
+            load(root, config, tmp_path, systems_paths=(str(invalid), str(PACKAGED_SYSTEMS_DIR)))
+        assert parquet.resolve() == previous_target
+        assert (marker.read_bytes(), marker.stat().st_ino) == previous_marker
+    else:
+        cache = tmp_path / "cache"
+        pin = DataPin(local_root=root, categories=("fpm",), offline=True, cache_dir=cache)
+        with pytest.raises(MissingDataError, match="systems path is not a directory"):
+            RustForwardPassPerfModel.best_available(config, dataset=pin)
+        assert not list(cache.rglob(".staged.json"))

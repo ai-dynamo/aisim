@@ -57,6 +57,7 @@ from .runner import (
     _cell_runner,
     _file_manifest,
     _file_metadata,
+    _profile_free_system_spec,
     _recover_completed_attempt,
     _render_cell,
     _sweep_slurm_delivery,
@@ -1556,7 +1557,12 @@ def run_repeatability(
 
                     # Bind the exact preview hardware to execution without changing
                     # the legacy serialized plan or its measurement identity.
-                    plan = replace(plan, _execution_system_spec_json=json.dumps(load_hardware_spec(plan.system)))
+                    hardware = (
+                        _profile_free_system_spec(plan.system)
+                        if plan.fpm_profile is None
+                        else load_hardware_spec(plan.system)
+                    )
+                    plan = replace(plan, _execution_system_spec_json=json.dumps(hardware))
                 with tempfile.TemporaryDirectory(prefix="aisim-repeatability-placement-") as preview:
                     preview_dir = Path(preview)
                     _render_cell(plan, plan.cells[0], preview_dir, generator_overrides, resolve_environment=False)

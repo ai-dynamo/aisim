@@ -6337,7 +6337,8 @@ def test_render_cell_rejects_an_empty_private_value_that_run_script_defaults(tmp
 
 
 @pytest.mark.parametrize("override_gpus", [8, 4])
-def test_profile_free_render_keeps_operation_hardware_lookup(tmp_path, monkeypatch, override_gpus):
+@pytest.mark.parametrize("sdk_override", [False, True])
+def test_profile_free_render_keeps_operation_hardware_lookup(tmp_path, monkeypatch, override_gpus, sdk_override):
     import yaml
 
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
@@ -6346,17 +6347,20 @@ def test_profile_free_render_keeps_operation_hardware_lookup(tmp_path, monkeypat
     cell = _cell(dp=8)
     plan = _plan(cell)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
-    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: str(PACKAGED_SYSTEMS_DIR))
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation dataset"))
     hardware = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml").read_text())
     hardware["node"]["num_gpus_per_node"] = override_gpus
     override = tmp_path / "hardware"
     override.mkdir()
     (override / "b200_sxm.yaml").write_text(yaml.safe_dump(hardware))
+    if sdk_override:
+        perf_database.set_systems_paths([str(override)])
     before = plan.to_dict()
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
     rendered = tmp_path / "rendered"
     rendered.mkdir()
     _render_cell(plan, cell, rendered, {})
-    assert fpm_runner._expected_nodes(rendered / "k8s_deploy.yaml") == 1
-    assert "export FPM_NODE_COUNT=1" in (rendered / "fpm_env.sh").read_text()
+    nodes = 8 // override_gpus if sdk_override else 1
+    assert fpm_runner._expected_nodes(rendered / "k8s_deploy.yaml") == nodes
+    assert f"export FPM_NODE_COUNT={nodes}" in (rendered / "fpm_env.sh").read_text()
     assert plan.to_dict() == before
