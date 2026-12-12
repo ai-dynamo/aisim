@@ -138,7 +138,9 @@ def resolve_backend_version_for_dynamo(
     return str(backend_version)
 
 
-def msa_sparse_implementation(backend_name: str, model_path: str, system_name: str) -> str | None:
+def msa_sparse_implementation(
+    backend_name: str, model_path: str, system_name: str, *, system_spec: dict[str, Any] | None = None
+) -> str | None:
     """MiniMax-M3 x TRT-LLM on the SM100 family: prescribe the msa
     (fmha_sm100) sparse-attention implementation.
 
@@ -169,7 +171,7 @@ def msa_sparse_implementation(backend_name: str, model_path: str, system_name: s
     # text-backbone architecture, the NVFP4 bundle the raw hub VL wrapper.
     if architecture not in ("MiniMaxM3ForCausalLM", "MiniMaxM3SparseForConditionalGeneration"):
         return None
-    spec = load_system_spec(system_name)
+    spec = load_system_spec(system_name) if system_spec is None else system_spec
     if int(spec.get("gpu", {}).get("sm_version", -1)) in (100, 103):
         return "msa"
     return None

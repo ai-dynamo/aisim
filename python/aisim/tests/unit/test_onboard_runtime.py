@@ -2342,6 +2342,7 @@ def _completed_runtime_collection(
     from collector.fpm_forward.entry import _load_generator_overrides
     from collector.fpm_forward.planner import build_collection_plan
     from collector.fpm_forward.runner import CHECKPOINT_SCHEMA
+    from collector.fpm_forward.runtime_probe import load_collection_probe_context
 
     from aisim.support.runtime import runtime_probe_manifest
 
@@ -2395,6 +2396,7 @@ def _completed_runtime_collection(
         generator_overrides=_load_generator_overrides(args),
         runtime_instrumentation=args.fpm_runtime_instrumentation,
         runtime_launch=launch,
+        runtime_probe_context=load_collection_probe_context(Path(args.fpm_runtime_launch), "tp2"),
         runtime_configuration="tp2",
     )
     artifact_root = root / "fpm-artifacts" / plan.sha256[:16]

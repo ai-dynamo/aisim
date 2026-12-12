@@ -6417,6 +6417,19 @@ def _onboarding_plan(
     return stderr, files
 
 
+def test_grouped_onboarding_plan_with_cold_offline_cache(grouped_case, tmp_path, monkeypatch, capsys):
+    from aisim_core.sdk import perf_database
+
+    profile, _ = grouped_case
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty-cache"))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    _onboarding_plan(profile, tmp_path, capsys, "0.25.1")
+    assert not (tmp_path / "empty-cache").exists()
+
+
 def _not_modeled(version):
     return (
         f"Grouped prefix caching is not modeled for vLLM {version}, so the plan of this profile runs without prefix "

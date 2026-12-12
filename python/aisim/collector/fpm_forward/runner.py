@@ -3199,7 +3199,11 @@ def _run_collection_impl(
                 from .runtime_probe import launch_context, stage_runtime_instrumentation
 
                 context = launch_context(
-                    plan, cell, configuration=plan.runtime_configuration, attempt_id=observation_attempt_id
+                    plan,
+                    cell,
+                    configuration=plan.runtime_configuration,
+                    attempt_id=observation_attempt_id,
+                    resource_manifest=manifest,
                 )
                 context["collector_attempt_id"] = attempt_id
                 context["cell_id"] = cell.cell_id

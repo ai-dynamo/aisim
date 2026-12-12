@@ -726,6 +726,9 @@ def test_probe_preview_infers_the_checkpoint_quantization_once(tmp_path, monkeyp
 
 
 def _formal_cli_inputs(tmp_path):
+    from collector.fpm_forward import runtime_probe
+    from collector.fpm_forward.runtime_instrumentation import load_instrumentation
+
     from .test_fpm_profile_collection import _profile
 
     launch, manifest, _marker = _inputs(tmp_path)
@@ -745,7 +748,10 @@ def _formal_cli_inputs(tmp_path):
     profile_path = tmp_path / "profile.json"
     profile_path.write_text(json.dumps(profile))
     launch_path = tmp_path / "launch.json"
-    launch_path.write_text(json.dumps(launch))
+    probe = runtime_probe.build_runtime_probe_plan("tp4", launch, load_instrumentation(manifest))
+    launch_path.write_text(
+        json.dumps(runtime_probe.launch_context(probe, probe.cells[0], configuration="tp4", attempt_id="accepted"))
+    )
     argv = [
         "--model-path",
         launch["identity"]["model"],
@@ -855,6 +861,127 @@ def test_guided_probe_and_collection_render_the_same_hardware(tmp_path, monkeypa
     mismatch = cli._parser().parse_args([*argv, *extra, "--fpm-system-spec", str(override / "gb200.yaml")])
     with pytest.raises(ValueError, match="hardware node layout differs"):
         entry.resolve_inputs(mismatch, cases)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_collection_checks_archived_probe_placement(tmp_path, monkeypatch, legacy):
+    from types import SimpleNamespace
+
+    from collector.fpm_forward import cli, entry, runner, runtime_probe
+    from collector.fpm_forward.runtime_instrumentation import load_instrumentation
+    from collector.model_cases import build_collection_case_plan
+
+    from aisim.support import runtime
+
+    argv, extra, launch = _formal_cli_inputs(tmp_path)
+    manifest = Path(extra[1])
+    plan = runtime_probe.build_runtime_probe_plan("tp4", launch, load_instrumentation(manifest))
+    packaged = plan.system_spec
+    historical = copy.deepcopy(packaged)
+    historical["node"]["num_gpus_per_node"] = 2
+    phase = tmp_path / "prefill"
+    phase.mkdir()
+    # The pre-PR renderer read the SDK override. Reproduce that legitimate
+    # two-node allocation, retaining the actual rendered bytes as evidence.
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime_probe.RuntimeProbePlan, "system_spec", property(lambda self: historical))
+        runner._render_cell(plan, plan.cells[0], phase, {})
+        context = runtime_probe.launch_context(
+            plan,
+            plan.cells[0],
+            configuration="tp4",
+            attempt_id="old",
+            resource_manifest=phase / runner.FPM_MANIFEST_FILENAME,
+        )
+    resource = phase / runner.FPM_MANIFEST_FILENAME
+    assert runner._expected_nodes(resource) == 2
+    assert context["node_layout"] == {"nodes": 2, "gpus_per_node": 2}
+    if legacy:
+        context.pop("node_layout")
+    context_path = phase / runtime_probe.CONTEXT_FILENAME
+    context_path.write_text(json.dumps(context))
+
+    def reference(path):
+        return {"path": str(path.relative_to(tmp_path)), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+    provenance = {
+        "launch": plan.launch,
+        "instrumentation": {"manifest": str(manifest.relative_to(tmp_path))},
+        "launch_artifacts": [reference(context_path)],
+        "runtime_artifacts": [reference(resource)],
+    }
+    monkeypatch.setattr(
+        runtime,
+        "runtime_probe_manifest",
+        lambda _: {"configuration": "tp4", "observations_index": str(tmp_path / "index")},
+    )
+    monkeypatch.setattr(runtime, "verify_runtime_profile", lambda _: {"provenance": provenance})
+    request = SimpleNamespace(worker_gpus=4)
+    assert runtime.runtime_collection_inputs(request, None, system_spec=historical)[0]
+    with pytest.raises(ValueError, match="hardware node layout differs"):
+        runtime.runtime_collection_inputs(request, None, system_spec=packaged)
+    # The low-level CLI must carry the same proof, even without onboarding's
+    # request verifier. A launch settings file alone cannot prove placement.
+    plain = tmp_path / "unbound-launch.json"
+    plain.write_text(json.dumps(launch))
+    args = cli._parser().parse_args([*argv, *extra])
+    cases = build_collection_case_plan(backend="vllm", model_path=args.model_path, gpu_type=args.gpu)
+    args.fpm_runtime_launch = str(plain)
+    with pytest.raises(ValueError, match="context with node layout evidence"):
+        entry.resolve_inputs(args, cases)
+    args.fpm_runtime_launch = str(context_path)
+    with pytest.raises(
+        ValueError, match="context with node layout evidence" if legacy else "hardware node layout differs"
+    ):
+        entry.resolve_inputs(args, cases)
+    if not legacy:
+        selected = tmp_path / "historical-hardware.yaml"
+        selected.write_text(yaml.safe_dump(historical))
+        args.fpm_system_spec = str(selected)
+        collection, overrides = entry.resolve_inputs(args, cases)
+        target = tmp_path / "formal"
+        target.mkdir()
+        runner._render_cell(collection, collection.cells[0], target, overrides)
+        assert runner._expected_nodes(target / runner.FPM_MANIFEST_FILENAME) == 2
+    resource.write_text(resource.read_text() + "\n# changed archived placement\n")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        runtime.runtime_collection_inputs(request, None, system_spec=historical)
+    provenance["runtime_artifacts"] = []
+    if legacy:
+        with pytest.raises(ValueError, match="no retained node layout; run a fresh probe"):
+            runtime.runtime_collection_inputs(request, None, system_spec=historical)
+
+
+@pytest.mark.parametrize("layout", [{"nodes": True, "gpus_per_node": 4}, {"nodes": 1, "gpus_per_node": "4"}, {}])
+def test_formal_collection_rejects_invalid_placement_context(tmp_path, layout):
+    from collector.fpm_forward import cli, entry
+    from collector.model_cases import build_collection_case_plan
+
+    argv, extra, _ = _formal_cli_inputs(tmp_path)
+    path = Path(extra[extra.index("--fpm-runtime-launch") + 1])
+    context = json.loads(path.read_text())
+    context["node_layout"] = layout
+    path.write_text(json.dumps(context))
+    args = cli._parser().parse_args([*argv, *extra])
+    cases = build_collection_case_plan(backend="vllm", model_path=args.model_path, gpu_type=args.gpu)
+    with pytest.raises(ValueError, match="invalid node layout evidence"):
+        entry.resolve_inputs(args, cases)
+
+
+@pytest.mark.parametrize("launch", [None, [], "invalid"])
+def test_formal_collection_rejects_malformed_context_launch(tmp_path, launch):
+    from collector.fpm_forward import cli, entry
+    from collector.model_cases import build_collection_case_plan
+
+    argv, extra, _ = _formal_cli_inputs(tmp_path)
+    path = Path(extra[extra.index("--fpm-runtime-launch") + 1])
+    context = json.loads(path.read_text())
+    context["launch"] = launch
+    path.write_text(json.dumps(context))
+    args = cli._parser().parse_args([*argv, *extra])
+    cases = build_collection_case_plan(backend="vllm", model_path=args.model_path, gpu_type=args.gpu)
+    with pytest.raises(ValueError, match="context requires launch facts"):
+        entry.resolve_inputs(args, cases)
 
 
 def test_formal_collector_cli_requires_all_instrumentation_inputs(tmp_path, capsys, monkeypatch):
@@ -1040,6 +1167,7 @@ def test_probe_rechecks_sidecar_between_plan_and_stage(tmp_path, monkeypatch):
 @pytest.mark.parametrize("pending", [False, True])
 def test_instrumented_saved_plan_hash_round_trip(tmp_path, version, pending):
     from collector.fpm_forward import cli, entry, runtime_memory
+    from collector.fpm_forward.runtime_instrumentation import load_instrumentation
     from collector.model_cases import build_collection_case_plan
 
     argv, extra, _launch = _formal_cli_inputs(tmp_path)
@@ -1051,6 +1179,10 @@ def test_instrumented_saved_plan_hash_round_trip(tmp_path, version, pending):
             for field in ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes"):
                 resources.pop(field, None)
         path.write_text(json.dumps(payload))
+    context_path = tmp_path / "launch.json"
+    context = json.loads(context_path.read_text())
+    context["bundle_sha256"] = load_instrumentation(tmp_path / "manifest.json").sha256
+    context_path.write_text(json.dumps(context))
     args = cli._parser().parse_args([*argv, *extra])
     case_plan = build_collection_case_plan(backend="vllm", model_path=args.model_path, gpu_type=args.gpu)
     plan, _overrides = entry.resolve_inputs(args, case_plan)
@@ -1796,7 +1928,10 @@ def test_formal_cell_retries_rejected_evidence_and_pre_staging_failures(tmp_path
         profile["deployments"][0]["moe_backend"] = "triton"
         profile_path.write_text(json.dumps(profile))
         argv.extend(["--fpm-moe-backend", "triton"])
-    Path(extra[extra.index("--fpm-runtime-launch") + 1]).write_text(json.dumps(launch))
+    context_path = Path(extra[extra.index("--fpm-runtime-launch") + 1])
+    context = json.loads(context_path.read_text())
+    context["launch"] = runtime_probe.normalize_probe_launch(launch)
+    context_path.write_text(json.dumps(context))
     argv.extend(["--generator-set", "K8sConfig.extra_env=" + json.dumps(environment)])
     args = cli._parser().parse_args([*argv, *extra])
     cases = build_collection_case_plan(backend="vllm", model_path=args.model_path, gpu_type=args.gpu)

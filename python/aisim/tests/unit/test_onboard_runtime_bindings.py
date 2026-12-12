@@ -480,6 +480,14 @@ def test_probe_declared_content_control_must_match(split_collection, collection_
         profile=plan.fpm_profile,
         generator_overrides=compared,
         phases=("prefill",),
+        system_spec=plan.system_spec,
+        probe_context={
+            "schema_version": "aisimulate-runtime-probe-launch/v1",
+            "launch": launch,
+            "bundle_sha256": plan.runtime_instrumentation.sha256,
+            # The synthetic split campaign allocates two GPUs on one GB300 node.
+            "node_layout": {"nodes": 1, "gpus_per_node": 2},
+        },
     )
     if collection_value == "sharegpt":
         validate_collection_probe_launch(launch, plan.runtime_instrumentation, **arguments)

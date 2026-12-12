@@ -52,3 +52,11 @@ memory. At 90%, packaged B200 leaves a negative KV budget
 200 GB SDK capacity leaves 4,999,999,800 bytes, or 39,062,498 whole 128-byte
 KV tokens. It verifies the estimator's early capacity refusal can still reach
 historical verification. It is synthetic declared evidence, not a measurement.
+
+`hardware-override-grouped-no-budget-plan.json` was generated and verified with
+the same pre-PR plan and command writers and 200 GB SDK override. It replaces
+the linear cache with one full-attention group: one layer, 16 tokens per block,
+and 2,048 bytes per page. The 175,000,000,000 declared weight bytes and 200
+other non-KV bytes leave the same negative packaged budget and positive legacy
+budget above. This exercises the native grouped-budget refusal before the
+compatibility retry. These are synthetic declarations, not measured resources.

@@ -199,11 +199,11 @@ def resolve_inputs(args: argparse.Namespace, case_plan) -> ResolvedFPMInputs:
                 "--fpm-runtime-instrumentation, --fpm-runtime-launch and "
                 "--fpm-runtime-configuration are required together"
             )
-        from .runtime_instrumentation import read_json
+        from .runtime_probe import load_collection_probe_context
 
         runtime_inputs = {
             "runtime_instrumentation": runtime_paths[0],
-            "runtime_launch": read_json(Path(runtime_paths[1]).expanduser()),
+            "runtime_launch": load_collection_probe_context(Path(runtime_paths[1]).expanduser(), runtime_paths[2]),
             "runtime_configuration": runtime_paths[2],
         }
     system_spec = None

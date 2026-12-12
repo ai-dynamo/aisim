@@ -27,6 +27,7 @@ def fpm_cli_args(
     checkpoint_dir: str | Path | None = None,
     deployment: FPMDeployment | None = None,
     bind_hardware: bool = True,
+    hardware_path: Path | None = None,
 ) -> list[str]:
     if limit is not None and (not smoke or type(limit) is not int or limit < 1):
         raise ValueError("limit must be a positive cell count and requires smoke=True")
@@ -49,7 +50,14 @@ def fpm_cli_args(
     profile = request.profile_deployment()
     from .runtime import runtime_collection_inputs
 
-    runtime_arguments, deployment = runtime_collection_inputs(request, deployment)
+    if hardware_path is None:
+        runtime_arguments, deployment = runtime_collection_inputs(request, deployment)
+    else:
+        import yaml
+
+        runtime_arguments, deployment = runtime_collection_inputs(
+            request, deployment, system_spec=yaml.safe_load(hardware_path.read_text())
+        )
     scheduler = request.scheduler_limits()
     max_prefill_tokens = scheduler["max_batched_tokens"]
     max_prefill_batch = scheduler["max_sequences"]
@@ -90,7 +98,7 @@ def fpm_cli_args(
     ]
     command.extend(runtime_arguments)
     if bind_hardware and request.fpm_profile is not None and request.system_spec is None:
-        command.extend(("--fpm-system-spec", str(root / "systems" / f"{request.identity.gpu}.yaml")))
+        command.extend(("--fpm-system-spec", str(hardware_path or root / "systems" / f"{request.identity.gpu}.yaml")))
     if request.identity.framework_version is not None:
         command.extend(("--fpm-backend-version", request.identity.framework_version))
     if request.identity.runtime_framework_version is not None:
@@ -304,6 +312,9 @@ def run_fpm(
         report = assess_readiness(request, root, selected_checkpoint)
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0 if report["ready_for_full_collection"] else 1
+    hardware_path = None
+    if execute or resume or (root.exists() and any(root.iterdir())):
+        hardware_path = check_plan(request, root)
     command = fpm_cli_args(
         request,
         output_dir=root,
@@ -313,6 +324,7 @@ def run_fpm(
         resume=resume,
         checkpoint_dir=checkpoint_dir,
         deployment=deployment,
+        hardware_path=hardware_path,
     )
     advisory = (
         prefill_graph_advisory(
@@ -326,8 +338,6 @@ def run_fpm(
     if not execute:
         if request.system_spec is not None:
             print(EXTERNAL_SYSTEM_COLLECTION, file=sys.stderr)
-        if resume or (root.exists() and any(root.iterdir())):
-            check_plan(request, root)
         if request.fpm_profile is not None and request.system_spec is None:
             # A prediction profile can be valid for historical timings while
             # its precision is incompatible with a new native campaign.
@@ -343,7 +353,6 @@ def run_fpm(
                 )
         print(shlex.join(preview))
         return 0
-    check_plan(request, root)
     from .runtime import runtime_probe_manifest, verify_collection_runtime, verify_runtime_acceptance
 
     verify_runtime_acceptance(request)

@@ -181,7 +181,12 @@ def _collection_controls(cells, deployment, probe_environment=()):
 def _plan(request: SupportRequest, binding: dict[str, Any], source: dict[str, Any]):
     from collector.fpm_forward.repeatability import load_repeatability_deployment, load_repeatability_source
     from collector.fpm_forward.runtime_instrumentation import contained_file
-    from collector.fpm_forward.runtime_probe import validate_collection_probe_launch
+    from collector.fpm_forward.runtime_probe import (
+        LAUNCH_SCHEMA,
+        _rendered_node_layout,
+        probe_node_layout,
+        validate_collection_probe_launch,
+    )
 
     path, saved, plan_bytes = _read(binding["plan"], plan=True)
     if path.name != "collection-plan.json":
@@ -220,6 +225,20 @@ def _plan(request: SupportRequest, binding: dict[str, Any], source: dict[str, An
     compared_cells, compared_deployment, controls = _collection_controls(
         plan.cells, deployment, launch["deployment"].get("extra_env") or ()
     )
+    # Source identity was checked above; deployment/control differences are
+    # reported below. Recover placement from the verified accepted evidence,
+    # including for archived plans that predate the context field.
+    total_gpus = cells[0].topology.total_gpus
+    source_root = Path(source["provenance"]["observations_index"]["path"]).parent
+    placement = probe_node_layout(source["provenance"], source_root, total_gpus)
+    spec = plan.system_spec
+    if spec is None:
+        # A historical completed collection has no frozen hardware YAML. Its
+        # retained render, rather than today's roots, defines its placement.
+        from collector.fpm_forward.runner import FPM_MANIFEST_FILENAME
+
+        rendered = _rendered_node_layout(total_gpus, path.parent / "cells" / cells[0].cell_id / FPM_MANIFEST_FILENAME)
+        spec = {"node": {"num_gpus_per_node": rendered["gpus_per_node"]}}
     validate_collection_probe_launch(
         launch,
         bundle,
@@ -232,6 +251,13 @@ def _plan(request: SupportRequest, binding: dict[str, Any], source: dict[str, An
         profile=plan.fpm_profile,
         generator_overrides=compared_deployment,
         phases=tuple(cell.workload_kind for cell in plan.cells),
+        system_spec=spec,
+        probe_context={
+            "schema_version": LAUNCH_SCHEMA,
+            "launch": launch,
+            "bundle_sha256": bundle.sha256,
+            "node_layout": placement,
+        },
     )
     reviewed = {
         "accepted_bundle_sha256": source["provenance"]["bundle_sha256"],

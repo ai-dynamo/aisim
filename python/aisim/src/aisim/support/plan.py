@@ -66,7 +66,25 @@ def _pool_refusal(exc: ValueError) -> bool:
     # The linear memory estimator refuses a non-positive budget before the
     # planner can compare its token capacity. Other validation errors must not
     # trigger compatibility retries.
-    return isinstance(exc, _PoolRefusal) or str(exc).startswith("no KV budget:")
+    return (
+        isinstance(exc, _PoolRefusal)
+        or str(exc).startswith("no KV budget:")
+        or str(exc) == "invalid engine config: no KV budget after non-KV resources and CUDA graphs"
+    )
+
+
+def _legacy_hardware_path(request: SupportRequest) -> Path:
+    """Locate the hardware used by the pre-offline planner, without composing op data."""
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk.perf_database import explicit_systems_paths
+
+    roots = explicit_systems_paths()
+    roots = [str(PACKAGED_SYSTEMS_DIR)] if roots is None else roots
+    for directory in roots:
+        path = Path(directory) / f"{request.identity.gpu}.yaml"
+        if path.is_file():
+            return path.resolve()
+    raise ValueError(f"legacy plan hardware specification for {request.identity.gpu!r} is missing")
 
 
 def audited_memory_release(version: str | None) -> str | None:
@@ -563,16 +581,10 @@ def _plan_documents(
         capacity = None
         if deployment.resources.memory_ready:
             if request.system_spec is None and planner <= _PlannerVersion.BEFORE_OFFLINE_HARDWARE:
-                from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
-                from aisim_core.sdk.perf_database import explicit_systems_paths, load_system_spec
-
                 # Older v2 plans used SDK overrides or the composed default,
                 # whose hardware was packaged. The environment hardware root
                 # was not consulted. Reproduce that without composing op data.
-                roots = explicit_systems_paths()
-                spec = load_system_spec(
-                    request.identity.gpu, systems_paths=[str(PACKAGED_SYSTEMS_DIR)] if roots is None else roots
-                )
+                spec = yaml.safe_load(_legacy_hardware_path(request).read_text())
             else:
                 spec = yaml.safe_load(
                     request.system_spec if request.system_spec is not None else source_spec.read_text()
@@ -891,8 +903,8 @@ def _check_paths(root: Path) -> None:
             pending.extend(path.iterdir())
 
 
-def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = False) -> None:
-    """Verify saved identity before collecting or reusing any local output.
+def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = False) -> Path | None:
+    """Verify saved identity and return the hardware source matched for collection.
 
     A saved support-plan.json must equal one of four renderings of the saved request, and each generated file must hold
     the bytes of that rendering, or may be absent with allow_missing: the plan of this planner, the same plan under the
@@ -905,6 +917,7 @@ def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = Fal
     """
 
     _check_paths(root)
+    matched_planner = _PlannerVersion.CURRENT
     if allow_missing and not (root / "support-plan.json").exists():
         _, documents = _plan_documents(request, root)
         _check_interrupted_plan(request, root, documents)
@@ -961,6 +974,7 @@ def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = Fal
                 continue
             completed = True
             if prior == expected:
+                matched_planner = planner
                 break
         else:
             # The pool refusal stands only when every rendering refused the pool.
@@ -984,6 +998,13 @@ def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = Fal
     from .finalization import verify_finalized_data
 
     verify_finalized_data(saved, root)
+    if saved.fpm_profile is not None and saved.system_spec is None:
+        if (
+            matched_planner <= _PlannerVersion.BEFORE_OFFLINE_HARDWARE
+            and saved.profile_deployment().resources.memory_ready
+        ):
+            return _legacy_hardware_path(saved)
+        return root / "systems" / f"{saved.identity.gpu}.yaml"
 
 
 def _check_interrupted_plan(request: SupportRequest, root: Path, documents: dict[Path, bytes]) -> None:

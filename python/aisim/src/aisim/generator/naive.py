@@ -484,11 +484,8 @@ def build_naive_generator_params(
         identical parallelization.
     """
     # Get system config (GPUs per node and VRAM)
-    system_config = (
-        _get_system_config(system_name)
-        if system_spec is None
-        else _get_system_config(system_name, system_spec=system_spec)
-    )
+    hardware_spec = perf_database.load_hardware_spec(system_name) if system_spec is None else system_spec
+    system_config = _get_system_config(system_name, system_spec=hardware_spec or None)
     gpus_per_node = system_config["gpus_per_node"]
     vram_per_gpu = system_config["vram_per_gpu"]
 
@@ -609,7 +606,7 @@ def build_naive_generator_params(
     # sparse-attention implementation as the optimized path — otherwise a
     # naive deployment runs the TRT-LLM default the perf rows do not
     # represent (PR #1507 review 4969690316).
-    _msa_impl = msa_sparse_implementation(backend_name, model_name, system_name)
+    _msa_impl = msa_sparse_implementation(backend_name, model_name, system_name, system_spec=hardware_spec)
     if _msa_impl is not None:
         model_config["msa_sparse_implementation"] = _msa_impl
     # TRT-LLM >= rc29 requires sparse_attention_config.algorithm for M3 (every SM)

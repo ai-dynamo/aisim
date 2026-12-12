@@ -1343,9 +1343,17 @@ def build_collection_plan(
     generator_overrides: dict[str, Any] | None = None,
     runtime_instrumentation=None,
     runtime_launch: dict[str, Any] | None = None,
+    runtime_probe_context: dict[str, Any] | None = None,
     runtime_configuration: str = "collection",
     system_spec: dict[str, Any] | None = None,
 ) -> FPMCollectionPlan:
+    if runtime_launch is not None and runtime_launch.get("schema_version") == "aisimulate-runtime-probe-launch/v1":
+        if runtime_probe_context is not None:
+            raise ValueError("provide only one accepted runtime probe context")
+        if not isinstance(runtime_launch.get("launch"), dict):
+            raise ValueError("accepted runtime probe context requires launch facts")
+        runtime_probe_context = runtime_launch
+        runtime_launch = runtime_probe_context["launch"]
     if backend not in ("vllm", "sglang"):
         raise ValueError(f"FPM collection supports only backend=vllm and backend=sglang, got {backend!r}")
     collector_config = dict(collector_config or {})
@@ -1759,12 +1767,14 @@ def build_collection_plan(
             profile=profile,
             generator_overrides=generator_overrides or {},
             system_spec=system_spec,
+            probe_context=runtime_probe_context,
         )
         canonical["runtime_observation"] = {
             "manifest": str(bundle.manifest_path),
             "bundle_sha256": bundle.sha256,
             "launch": launch,
             "configuration": runtime_configuration,
+            "probe_context": runtime_probe_context,
         }
         runtime_observation_json = json.dumps(canonical["runtime_observation"], sort_keys=True)
     elif runtime_launch is not None:

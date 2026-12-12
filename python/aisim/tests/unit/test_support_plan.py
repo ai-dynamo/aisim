@@ -69,9 +69,15 @@ def _pre_rename_plan(root: Path, case: str) -> SupportRequest:
         ("hardware-override-plan.json", None),
         ("hardware-override-required-plan.json", "insufficient rank-local KV capacity"),
         ("hardware-override-no-budget-plan.json", "no KV budget"),
+        ("hardware-override-grouped-no-budget-plan.json", "no KV budget after"),
     ],
 )
-def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch, name, refusal):
+def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch, capsys, name, refusal):
+    from collector.fpm_forward import cli as collector_cli
+    from collector.fpm_forward import entry
+
+    from aisim import main as cli
+    from aisim.support import fpm
     from aisim_core.sdk import perf_database
 
     fixture = Path(__file__).parents[1] / "fixtures/legacy_onboarding" / name
@@ -87,6 +93,25 @@ def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch, name
     monkeypatch.setattr(perf_database, "_default_systems_path", forbidden)
     root = tmp_path / "campaign"
     root.mkdir()
+    # Grouped native sizing also validates checkpoint architecture. Keep that
+    # independent metadata local for the fictional archived model identity.
+    metadata = tmp_path / "model"
+    metadata.mkdir()
+    (metadata / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["SyntheticDecoder"],
+                "torch_dtype": "bfloat16",
+                "num_hidden_layers": 1,
+                "num_attention_heads": 1,
+                "num_key_value_heads": 1,
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "vocab_size": 128,
+            }
+        )
+    )
+    monkeypatch.setattr("aisim_core.sdk.utils._resolved_model_source", lambda _: str(metadata))
     for relative, content in frozen["documents"].items():
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -106,10 +131,32 @@ def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch, name
     if refusal is not None:
         # A fresh plan must still refuse the packaged capacity. Only an exact
         # match to a historical rendering may preserve the older SDK budget.
-        assert plan["resources"]["total_kv_size_tokens"] > request.search.context_length
+        if request.profile_deployment().resources.cache_layout == "linear":
+            assert plan["resources"]["total_kv_size_tokens"] > request.search.context_length
         with pytest.raises(ValueError, match=refusal):
             create_plan(request, tmp_path / "new-campaign")
     check_plan(request, root)
+    assert before == {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    # The historical fixture has a fictional checkpoint. Supply its metadata
+    # locally, while exercising the actual collector's profile admission.
+    config = metadata / "config.json"
+
+    def resolve(command):
+        args = collector_cli._parser().parse_args(command[3:])
+        args.fpm_model_config = str(config)
+        cases = SimpleNamespace(
+            model_path=request.identity.model,
+            selected_ops={"fpm_forward"},
+            model_architecture="SyntheticDecoder",
+            model_cases_paths=(),
+        )
+        resolved = entry.resolve_run_inputs(args, cases)
+        assert resolved[0].system_spec["gpu"]["mem_capacity"] == frozen["sdk_capacity_bytes"]
+        return args, resolved
+
+    monkeypatch.setattr(fpm, "_resolve_execution", resolve)
+    assert cli.main(["onboard", "collect-fpm", "-c", str(root / "request.yaml"), "--output-dir", str(root)]) == 0
+    assert str(override / "b200_sxm.yaml") in capsys.readouterr().out
     assert before == {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
     # The compatibility rendering must still reject edited saved evidence.
     plan["resources"]["total_gpu_capacity_bytes"] += 1
