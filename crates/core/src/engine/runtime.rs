@@ -227,14 +227,16 @@ mod tests {
     }
 
     #[test]
-    fn afd_derived_scheduler_window_includes_role_specific_reserved_positions() {
+    fn afd_derived_scheduler_window_preserves_workload_and_reserved_positions() {
         let timing = EngineConfig::default().built_in_timing_model().unwrap();
         for (osl, worker_type, expected) in [
             (4, crate::engine::WorkerType::Aggregated, 23),
             (4, crate::engine::WorkerType::Prefill, 23),
+            (7, crate::engine::WorkerType::Prefill, 23),
+            (8, crate::engine::WorkerType::Prefill, 24),
             (4, crate::engine::WorkerType::Decode, 22),
             (128, crate::engine::WorkerType::Aggregated, 146),
-            (128, crate::engine::WorkerType::Prefill, 23),
+            (128, crate::engine::WorkerType::Prefill, 144),
             (128, crate::engine::WorkerType::Decode, 146),
         ] {
             let mut declaration = afd_declaration(None);

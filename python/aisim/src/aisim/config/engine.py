@@ -1282,7 +1282,7 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
         payload = super()._preserve_omitted_eplb(handler)
         # A fixed AFD workload distinguishes omission from an explicit "max".
         # Serializing the default must not turn it into a full-window reservation.
-        if "context_length" not in self.model_fields_set:
+        if has_afd(self.workers) and "context_length" not in self.model_fields_set:
             payload.pop("context_length", None)
         return payload
 
