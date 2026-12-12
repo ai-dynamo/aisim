@@ -438,6 +438,9 @@ class Qwen4ExpConfig:
     vision_config: VisionEncoderConfig | None = None
     image_token_id: int = 0
     video_token_id: int = 0
+    # Explicit PLE table placement ("resident" or "pinned") from config
+    # offload settings; None defers to each backend's default.
+    ple_placement: str | None = field(default=None, kw_only=True)
 
     @property
     def qsa_block_topk(self) -> int:
