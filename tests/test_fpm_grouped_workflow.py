@@ -6369,8 +6369,13 @@ def _onboarding_plan(
     *,
     worker_type=None,
     max_num_tokens=128,
+    earlier_commands=False,
 ):
-    """Run `aisim onboard plan` for one grouped profile and return its stderr and its files, with tmp_path removed."""
+    """Run `aisim onboard plan` for one grouped profile and return its stderr and its files, with tmp_path removed.
+
+    With ``earlier_commands`` the plan carries the commands of a planner before `--fpm-system-spec`, for a test that
+    edits it into the plan that an earlier planner saved. The plan check itself then runs unpatched.
+    """
     request = SupportRequest.model_validate(
         {
             **({} if worker_type is None else {"worker_type": worker_type}),
@@ -6399,7 +6404,10 @@ def _onboarding_plan(
     path.write_text(yaml.safe_dump(request.model_dump(mode="json", exclude_none=True), sort_keys=False))
     plan = tmp_path / "collection"
     capsys.readouterr()
-    assert cli.main(["onboard", "plan", "--config", str(path), "--output-dir", str(plan)]) == 0
+    with pytest.MonkeyPatch.context() as patch:
+        if earlier_commands:
+            _commands_like_an_earlier_planner(patch)
+        assert cli.main(["onboard", "plan", "--config", str(path), "--output-dir", str(plan)]) == 0
     stderr = capsys.readouterr().err
     files = {
         str(item.relative_to(plan)): item.read_bytes().replace(str(tmp_path).encode(), b"<tmp>")
@@ -6882,7 +6890,8 @@ def test_convolution_plan_rejects_earlier_peak_with_a_warm_pilot(grouped_case, t
     for deployment in profile["deployments"]:
         groups = deployment["resources"]["cache_groups"]
         groups[:] = [groups[0], dict(_CONVOLUTION_GROUP)]
-    _onboarding_plan(profile, tmp_path, capsys, "0.31.0")
+    # Both plans carry the commands of the earlier planner, so that only the pilot and its peak decide the check.
+    _onboarding_plan(profile, tmp_path, capsys, "0.31.0", earlier_commands=True)
     plan = tmp_path / "collection"
     request = SupportRequest.from_yaml(plan / "request.yaml")
     assert _prefix_caching_of(plan) == [True, True]
@@ -6895,7 +6904,7 @@ def test_convolution_plan_rejects_earlier_peak_with_a_warm_pilot(grouped_case, t
         patch.setattr(plan_module, "grouped_prefix_caching_requirements", _refuse_prefix_caching)
         parent = tmp_path / "historical"
         parent.mkdir()
-        _onboarding_plan(profile, parent, capsys, "0.31.0")
+        _onboarding_plan(profile, parent, capsys, "0.31.0", earlier_commands=True)
     old = parent / "collection"
     assert _prefix_caching_of(old) == [False, False]
     _set_saved_peak(old, 1280)
@@ -6936,7 +6945,8 @@ def test_the_earlier_peak_of_a_saved_plan_counts_each_group_by_its_own_rule(
                 group["page_size_bytes"] = 128
             if variant == "state_blocks_2" and group["kind"] == "state":
                 group["blocks_per_request"] = 2
-    _onboarding_plan(profile, tmp_path, capsys, "0.33.0", context_length=600 if variant == "context_600" else 1024)
+    context_length = 600 if variant == "context_600" else 1024
+    _onboarding_plan(profile, tmp_path, capsys, "0.33.0", context_length=context_length, earlier_commands=True)
     plan = tmp_path / "collection"
     assert json.loads((plan / "support-plan.json").read_text())["resources"]["request_peak_cache_bytes"] == startup
     _set_saved_peak(plan, earlier)
@@ -6955,7 +6965,7 @@ def test_a_declared_window_plan_saved_with_the_earlier_peak_still_verifies(group
     # one chunk: window min(64, cdiv(511 + 128 + 15, 16)) = 41 pages = 656, convolution min(256, cdiv(3 + 128 + 3, 4))
     # = 34 pages = 272, so 1,952.
     profile, _root = grouped_case
-    _onboarding_plan(profile, tmp_path, capsys, "0.25.1")
+    _onboarding_plan(profile, tmp_path, capsys, "0.25.1", earlier_commands=True)
     plan = tmp_path / "collection"
     assert json.loads((plan / "support-plan.json").read_text())["resources"]["request_peak_cache_bytes"] == 2_336
     _set_saved_peak(plan, 1_952)
@@ -7011,12 +7021,13 @@ def test_a_version_without_rules_plans_the_files_of_the_earlier_planner_and_reco
     grouped_case, tmp_path, capsys, monkeypatch, version
 ):
     # A version without grouped rules plans cold, as the earlier planner did for every grouped profile. The two plans
-    # differ only in the reason that the planner records, and the plan of the earlier planner still verifies.
+    # differ only in the reason that the planner records, and the plan of the earlier planner still verifies. Both
+    # carry the commands of the earlier planner, which did not name the hardware definition.
     from aisim.support import plan as plan_module
 
     profile, _root = grouped_case
     profile = _with_prefix_evidence(_with_state_group(profile), version=version)
-    stderr, files = _onboarding_plan(profile, tmp_path, capsys, version)
+    stderr, files = _onboarding_plan(profile, tmp_path, capsys, version, earlier_commands=True)
     assert stderr.strip() == _plan_reason(files) == _not_modeled(version)
     (tmp_path / "collection").rename(tmp_path / "planner")
     calls = []
@@ -7028,7 +7039,7 @@ def test_a_version_without_rules_plans_the_files_of_the_earlier_planner_and_reco
         return "an earlier planner"
 
     monkeypatch.setattr(plan_module, "_grouped_cold_reason", earlier_planner)
-    _onboarding_plan(profile, tmp_path, capsys, version)
+    _onboarding_plan(profile, tmp_path, capsys, version, earlier_commands=True)
     monkeypatch.undo()
     assert calls
     plan = tmp_path / "collection"
@@ -7133,7 +7144,7 @@ def test_grouped_plan_saved_before_the_reason_field_still_verifies(grouped_case,
     profile = _with_prefix_evidence(_with_state_group(profile), version="0.31.0")
     for deployment in profile["deployments"]:
         deployment["resources"]["runtime_memory"]["mamba_cache_mode"] = "none"
-    _onboarding_plan(profile, tmp_path, capsys, "0.31.0")
+    _onboarding_plan(profile, tmp_path, capsys, "0.31.0", earlier_commands=True)
     plan, config = tmp_path / "collection", tmp_path / "request.yaml"
     _drop_cold_reason(plan)
     before = (plan / "support-plan.json").read_bytes()
@@ -7279,7 +7290,9 @@ def test_grouped_plan_saved_cold_with_its_reason_verifies_when_a_later_release_p
     for deployment in profile["deployments"]:
         if worker_type is not None:
             deployment["worker_type"] = worker_type
-    stderr, files = _onboarding_plan(profile, tmp_path, capsys, "0.30.0", worker_type=worker_type)
+    stderr, files = _onboarding_plan(
+        profile, tmp_path, capsys, "0.30.0", worker_type=worker_type, earlier_commands=True
+    )
     assert stderr.strip() == _plan_reason(files) == _not_modeled("0.30.0")
     plan = tmp_path / "collection"
     request = SupportRequest.from_yaml(plan / "request.yaml")
@@ -7329,7 +7342,8 @@ def test_a_plan_of_a_warm_profile_whose_pilots_were_saved_cold_verifies_with_or_
     from aisim.support.plan import _plan_documents, _PlannerVersion, check_plan
 
     profile, _root = grouped_case
-    _onboarding_plan(_with_prefix_evidence(_with_state_group(profile), version="0.31.0"), tmp_path, capsys, "0.31.0")
+    profile = _with_prefix_evidence(_with_state_group(profile), version="0.31.0")
+    _onboarding_plan(profile, tmp_path, capsys, "0.31.0", earlier_commands=True)
     plan = tmp_path / "collection"
     request = SupportRequest.from_yaml(plan / "request.yaml")
     path = plan / "support-plan.json"
@@ -7715,7 +7729,7 @@ def test_saved_single_role_warm_plan_keeps_its_original_cache_bound(
         if checkpoint_blocks is None:
             for group in deployment["resources"]["cache_groups"]:
                 group.pop("prefill_checkpoint_blocks", None)
-    _onboarding_plan(profile, tmp_path, capsys, version, worker_type=role)
+    _onboarding_plan(profile, tmp_path, capsys, version, worker_type=role, earlier_commands=True)
     root = tmp_path / "collection"
     request = SupportRequest.from_yaml(root / "request.yaml")
     manifest = root / "support-plan.json"
@@ -7763,7 +7777,7 @@ def test_saved_warm_convolution_pilots_verify_with_their_original_geometry(group
         ]
     with monkeypatch.context() as patch:
         patch.setattr(_runtime, "validate_grouped_prefix_geometry", lambda *args: None)
-        _onboarding_plan(profile, tmp_path, capsys, "0.32.0")
+        _onboarding_plan(profile, tmp_path, capsys, "0.32.0", earlier_commands=True)
     saved = tmp_path / "collection"
     assert _prefix_caching_of(saved) == [True, True]
     plan_module.check_plan(SupportRequest.from_yaml(saved / "request.yaml"), saved)

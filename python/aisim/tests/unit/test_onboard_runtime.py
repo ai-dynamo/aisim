@@ -2070,6 +2070,7 @@ def test_archived_warm_grouped_plan_and_pilot_integrity(tmp_path, monkeypatch):
 
 
 def test_glm_plan_saved_with_the_earlier_peak_bound_still_verifies(tmp_path, capsys):
+    from aisim.support import plan as support_plan
     from aisim.support.plan import check_plan
 
     # The planner before the bound counted vLLM's startup blocks stored, for a request at the 1,048,576-token context,
@@ -2077,7 +2078,15 @@ def test_glm_plan_saved_with_the_earlier_peak_bound_still_verifies(tmp_path, cap
     # ring (not one per 4 tokens of the context) and 1 block of each of the four KDA groups: 487 blocks.
     _, _, _, files = _imported(tmp_path, capsys, tp=4, layout="glm_tp4")
     root = tmp_path / "collection"
-    assert cli.main(["onboard", "plan", "--config", files["request"], "--output-dir", str(root)]) == 0
+    commands = support_plan._commands
+
+    def earlier_commands(*args, **kwargs):
+        # That planner also wrote its commands without --fpm-system-spec.
+        return commands(*args, **{**kwargs, "bind_hardware": False})
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(support_plan, "_commands", earlier_commands)
+        assert cli.main(["onboard", "plan", "--config", files["request"], "--output-dir", str(root)]) == 0
     path = root / "support-plan.json"
     saved = json.loads(path.read_text())
     saved["resources"]["request_peak_cache_bytes"] = 487 * 13_516_800
@@ -2548,13 +2557,15 @@ def test_a_session_planned_cold_before_vllm_0330_rules_still_finalizes(tmp_path,
         return worker["kv_cache"]["prefix_caching"]
 
     _, request, files, root = _completed_runtime_collection(tmp_path, capsys, layout="mamba_hybrid")
-    # The earlier planner used another cache peak and wrote cold pilots. Its collection inputs were identical.
+    # The earlier planner used another cache peak, wrote cold pilots and did not name the hardware definition in its
+    # commands. Its other collection inputs were identical.
     earlier = support_plan._PlannerVersion.BEFORE_GROUPED_PREFIX_CACHING
     _, cold = support_plan._plan_documents(request, root, planner=earlier)
     _, warm = support_plan._plan_documents(request, root)
     assert cold.keys() == warm.keys()
     changed = sorted(path for path in cold if cold[path] != warm[path])
     assert [str(path) for path in changed] == [
+        "commands.json",
         "predict/pilot.yaml",
         "recommend/pilot.yaml",
         "support-plan.json",
