@@ -1073,6 +1073,45 @@ def test_native_afd_omitted_window_checks_physical_kv_headroom(tmp_path, extra_b
         )
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("decode_capacity", [15, 16, 17, 18])
+@pytest.mark.parametrize("reserved_decode_tokens", [0, 1, 2])
+@pytest.mark.parametrize("exact_empty_plan", [False, True])
+def test_native_afd_zero_output_pd_kv_boundary(decode_capacity, reserved_decode_tokens, exact_empty_plan):
+    from aisim import _runtime
+
+    raw = prediction()
+    raw["engine"].pop("context_length")
+    raw["engine"].update(database_mode="SOL", systems_paths=[str(PACKAGED_SYSTEMS_DIR)])
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=1, record_per_request=True)
+    decode = wire["spec"]["engine"]["decode"]["rank"]
+    assert decode["max_model_len"] is None
+    decode.update(block_size=1, num_gpu_blocks=decode_capacity)
+    decode.setdefault("sglang", {})["num_reserved_decode_tokens"] = reserved_decode_tokens
+    wire.pop("traffic")
+    request = {
+        "id": "zero-output",
+        "arrival_time_ms": 0.0,
+        "input_tokens": 16,
+        "output_tokens": 4 if exact_empty_plan else 0,
+    }
+    if exact_empty_plan:
+        request["output_token_ids"] = []
+    wire["spec"]["requests"] = [request]
+
+    report = json.loads(_runtime.run_replay_json(json.dumps(wire)))
+    # There is no generation to truncate: only the prompt and the configured
+    # destination reserve need to fit. Keep both native capacity checks active.
+    fits = decode_capacity >= 16 + reserved_decode_tokens
+    assert report["completed_requests"] == int(fits)
+    assert report["total_output_tokens"] == 0
+    assert len(report["per_request"]) == 1
+    record = report["per_request"][0]
+    assert record["terminal_status"] == ("completed" if fits else "failed")
+    assert record["output_length"] == 0
+
+
 def test_native_afd_backend_is_validated_before_model_loading():
     import json
 

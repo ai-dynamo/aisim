@@ -163,6 +163,8 @@ request. An omitted-window deployment whose pool fits the reservation but lacks
 scheduler headroom rejects the request before submission rather than reporting
 completion with fewer output tokens. Native traffic may differ from the timing
 provider's reference lengths; those references alone do not require a larger pool.
+Decode requests with zero effective output tokens need no generation headroom;
+SGLang still checks that the prompt and configured decode reserve fit the pool.
 Native prefill specs also retain `isl + osl` as a scheduler-limit floor, so
 traffic whose lengths differ from the provider's reference workload keeps its
 existing admission range.
