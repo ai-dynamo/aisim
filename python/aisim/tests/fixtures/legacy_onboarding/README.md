@@ -33,6 +33,14 @@ their file hashes only, verifies the unchanged saved plan without operation
 data, and rejects edited capacity evidence. These are synthetic declarations,
 not measured hardware or serving results.
 
+`hardware-override-collection.json` was emitted by that same pre-PR commit's
+collector planner and renderer for `hardware-override-plan.json`, with local
+synthetic model metadata and the 200 GB SDK override. It freezes the original
+hardware-unbound collection plan and both phase placement manifests. Tests
+relocate the root and rebind the collection hash, then verify overwrite, missing
+generated-file repair and bounded smoke resume against the real archive loader.
+The local metadata is included; no model or runtime is downloaded or launched.
+
 `hardware-override-required-plan.json` uses the same pre-PR plan and command
 writers and SDK override, with 173,945,500,000 declared weight bytes, 200 bytes
 of other non-KV memory, and 128 KV bytes per token. At the request's 90% memory

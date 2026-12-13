@@ -2313,9 +2313,24 @@ def test_legacy_campaign_selects_retained_collector_hardware(
     retained = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
     if change is None:
         refresh = request.model_copy(update={"search": request.search.model_copy(update={"seed": 42})})
-        with pytest.raises(ValueError, match="overwrite would change.*binding"):
-            plan.create_plan(refresh, root, overwrite=True)
+        assert refresh == request
+        # The generated packaged YAML and the retained SDK hardware may differ
+        # in a valid historical campaign. An unchanged overwrite must verify
+        # both bindings and preserve the original writer's complete output.
+        original = json.loads((root / "support-plan.json").read_text())
+        assert plan.create_plan(refresh, root, overwrite=True) == original
         assert retained == {p: p.read_bytes() for p in retained}
+        if published and memory_ready and not spec_bound:
+            # Formal publication can reclaim every placement manifest. Repair
+            # still preserves the exact saved inputs; launching workers must
+            # disambiguate the equal-capacity, different-layout candidates.
+            manifest = rendered / runner.FPM_MANIFEST_FILENAME
+            manifest.unlink()
+            with pytest.raises(ValueError, match="hardware node layout is ambiguous"):
+                plan.check_plan(request, root, for_collection=True, checkpoint_dir=checkpoints)
+            assert plan.create_plan(refresh, root, overwrite=True) == original
+            manifest.write_bytes(retained[manifest])
+            assert retained == {p: p.read_bytes() for p in retained}
     if change == "capacity":
         spec["gpu"]["mem_capacity"] += 1
     elif change == "placement":
