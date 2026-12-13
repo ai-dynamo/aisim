@@ -47,7 +47,10 @@ from collector.fpm_forward.types import ParallelTopology
 
 from aisim.fpm_contract import FPM_CELL_LABEL
 
+from . import test_fpm_profile_collection
+
 pytestmark = pytest.mark.unit
+hardware_profile = test_fpm_profile_collection.hardware_profile
 
 
 def _runner(tmp_path) -> KubernetesCellRunner:
@@ -171,11 +174,11 @@ def _cell(*, phase: str = "prefill", dp: int = 1, strategy: str = "dep") -> FPMC
     )
 
 
-def _plan(cell: FPMCell):
+def _plan(cell: FPMCell, *, model_path="nvidia/GLM-5.2-NVFP4"):
     prefill_sampling = PrefillSamplingProfile.build(max_isl=8192, max_batch_size=None)
     return SimpleNamespace(
         sha256="plan-sha",
-        model_path="nvidia/GLM-5.2-NVFP4",
+        model_path=model_path,
         system="b200_sxm",
         backend="vllm",
         cells=(cell,),
@@ -186,7 +189,7 @@ def _plan(cell: FPMCell):
         ),
         capability=SimpleNamespace(
             architecture="GlmMoeDsaForCausalLM",
-            model_config=load_model_config("nvidia/GLM-5.2-NVFP4"),
+            model_config=load_model_config(model_path),
             support_level="native",
             template_id=None,
             template_version=None,
@@ -6338,14 +6341,16 @@ def test_render_cell_rejects_an_empty_private_value_that_run_script_defaults(tmp
 
 @pytest.mark.parametrize("override_gpus", [8, 4])
 @pytest.mark.parametrize("sdk_override", [False, True])
-def test_profile_free_render_keeps_operation_hardware_lookup(tmp_path, monkeypatch, override_gpus, sdk_override):
+def test_profile_free_render_keeps_operation_hardware_lookup(
+    tmp_path, monkeypatch, override_gpus, sdk_override, hardware_profile
+):
     import yaml
 
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
     from aisim_core.sdk import perf_database
 
     cell = _cell(dp=8)
-    plan = _plan(cell)
+    plan = _plan(cell, model_path=hardware_profile["model"])
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
     monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation dataset"))
     hardware = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml").read_text())
@@ -6422,11 +6427,11 @@ def test_profile_free_render_missing_hardware_uses_packaged_or_historical_defaul
     assert "export FPM_NODE_COUNT=1" in (rendered / "fpm_env.sh").read_text()
 
 
-def test_profile_free_render_reads_edited_hardware_afresh(tmp_path, monkeypatch):
+def test_profile_free_render_reads_edited_hardware_afresh(tmp_path, monkeypatch, hardware_profile):
     from aisim_core.sdk import perf_database
 
     cell = _cell(dp=8)
-    plan = _plan(cell)
+    plan = _plan(cell, model_path=hardware_profile["model"])
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)])
     hardware = tmp_path / "b200_sxm.yaml"
     for gpus_per_node, nodes in ((8, 1), (4, 2)):
@@ -6447,9 +6452,16 @@ def test_profile_free_render_reads_edited_hardware_afresh(tmp_path, monkeypatch)
         ("null", "invalid hardware specification"),
         ("gpu: {mem_capacity: 0}", "gpu.mem_capacity"),
         ("gpu: {mem_capacity: 1000}\nnode: {num_gpus_per_node: 0}", "num_gpus_per_node"),
+        ("gpu: {mem_capacity: 1000, mem_capacity: 2000}", "duplicate YAML key.*mem_capacity"),
+        (
+            "gpu: {mem_capacity: 1000}\nnode: {num_gpus_per_node: 8, num_gpus_per_node: 4}",
+            "duplicate YAML key.*num_gpus_per_node",
+        ),
     ],
 )
-def test_profile_free_render_rejects_selected_invalid_hardware(tmp_path, monkeypatch, contents, error):
+def test_profile_free_render_rejects_selected_invalid_hardware(
+    tmp_path, monkeypatch, contents, error, hardware_profile
+):
     from aisim_core.sdk import perf_database
 
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)])
@@ -6457,5 +6469,5 @@ def test_profile_free_render_rejects_selected_invalid_hardware(tmp_path, monkeyp
     rendered = tmp_path / "rendered"
     rendered.mkdir()
     with pytest.raises(ValueError, match=error):
-        _render_cell(_plan(_cell()), _cell(), rendered, {})
+        _render_cell(_plan(_cell(), model_path=hardware_profile["model"]), _cell(), rendered, {})
     assert not (rendered / "k8s_deploy.yaml").exists()

@@ -439,6 +439,28 @@ def _commands(
     return commands
 
 
+def _planner_configs(request: SupportRequest, root: Path, planner: _PlannerVersion):
+    """Render replay inputs independently of historical collection admission."""
+    grouped_cold = planner <= _PlannerVersion.BEFORE_GROUPED_PREFIX_CACHING
+    if not grouped_cold and planner < _PlannerVersion.CURRENT and request.fpm_profile is not None:
+        deployment = request.profile_deployment()
+        # These were the releases supported by the original grouped planner.
+        release = _evidence_version(request, deployment)
+        grouped_cold = release not in ("0.31.0", "0.32.0", "0.33.0") or (
+            planner <= _PlannerVersion.BEFORE_CONVOLUTION_PREFIX_CACHING
+            and any(group.kind == "convolution" for group in deployment.resources.cache_groups)
+        )
+    return (
+        _configs(
+            request,
+            root,
+            grouped_cold=grouped_cold,
+            restore_unchecked_geometry=planner <= _PlannerVersion.BEFORE_NATIVE_GEOMETRY_CHECK,
+        ),
+        grouped_cold,
+    )
+
+
 def _plan_documents(
     request: SupportRequest,
     root: Path,
@@ -446,6 +468,7 @@ def _plan_documents(
     planner: _PlannerVersion = _PlannerVersion.CURRENT,
     recorded_reason: str | None = None,
     memory_system_spec: dict[str, Any] | None = None,
+    refresh_validation: bool = False,
 ) -> tuple[dict[str, Any], dict[Path, bytes]]:
     spec_name = f"{request.identity.gpu}.yaml"
     if request.system_spec is None:
@@ -462,20 +485,15 @@ def _plan_documents(
     legacy_cli = planner == _PlannerVersion.BEFORE_CLI_RENAME
     if request.identity.framework_version is None:
         return _pending_version_documents(request, root, legacy_cli=legacy_cli)
-    grouped_cold = planner <= _PlannerVersion.BEFORE_GROUPED_PREFIX_CACHING
-    if not grouped_cold and planner < _PlannerVersion.CURRENT and request.fpm_profile is not None:
-        deployment = request.profile_deployment()
-        # These were the releases supported by the original grouped planner.
-        release = _evidence_version(request, deployment)
-        grouped_cold = release not in ("0.31.0", "0.32.0", "0.33.0") or (
-            planner <= _PlannerVersion.BEFORE_CONVOLUTION_PREFIX_CACHING
-            and any(group.kind == "convolution" for group in deployment.resources.cache_groups)
-        )
-    prediction, recommendations, presets, reason = _configs(
-        request,
-        root,
-        grouped_cold=grouped_cold,
-        restore_unchecked_geometry=planner <= _PlannerVersion.BEFORE_NATIVE_GEOMETRY_CHECK,
+    replay_planner = _PlannerVersion.CURRENT if refresh_validation else planner
+    configs, grouped_cold = _planner_configs(request, root, replay_planner)
+    prediction, recommendations, presets, reason = configs
+    validation_changed = (
+        refresh_validation
+        and planner != _PlannerVersion.CURRENT
+        and request.fpm_profile is not None
+        and request.profile_deployment().resources.cache_layout == "grouped"
+        and configs != _planner_configs(request, root, planner)[0]
     )
     commands = _commands(
         request,
@@ -562,7 +580,11 @@ def _plan_documents(
             "systems_root": str(root / "systems"),
         },
     }
-    if reason is not None and (planner == _PlannerVersion.CURRENT or recorded_reason is not None):
+    if validation_changed:
+        # Distinguish an explicit replay refresh from an edited historical plan
+        # combining a warm pilot with a collection bound that only existed cold.
+        plan["validation_planner"] = "current"
+    if reason is not None and (replay_planner == _PlannerVersion.CURRENT or recorded_reason is not None):
         # check_plan passes the reason text of a saved plan, which this rendering keeps only when it records a reason.
         plan["fpm"]["prefix_caching_reason"] = reason if recorded_reason is None else recorded_reason
     elif (
@@ -1058,10 +1080,17 @@ def _verified_plan_documents(
         # pool is too small for the plan of this checkout, it keeps its value,
         # because the planner refuses to write it again. Only the pool refusal of
         # a rendering is caught; every other error of a rendering is raised.
-        # Only combinations that one planner could have produced are valid.
+        # Match either the historical writer or its supported overwrite: current
+        # replay pilots with the same historical collection inputs and admission.
         for planner in reversed(tuple(_PlannerVersion)[:-1]):
             try:
-                expected, documents = _plan_documents(saved, root, planner=planner, recorded_reason=recorded_reason)
+                expected, documents = _plan_documents(
+                    saved,
+                    root,
+                    planner=planner,
+                    recorded_reason=recorded_reason,
+                    refresh_validation=prior.get("validation_planner") == "current",
+                )
             except ValueError as exc:
                 if not _pool_refusal(exc):
                     raise
@@ -1187,6 +1216,7 @@ def _verified_collection_hardware(
                         planner=matched_planner,
                         recorded_reason=recorded_reason,
                         memory_system_spec=spec,
+                        refresh_validation=prior.get("validation_planner") == "current",
                     )
                 except ValueError as exc:
                     if not _pool_refusal(exc):
@@ -1287,7 +1317,6 @@ def create_plan(request: SupportRequest, output_dir: str | Path, *, overwrite: b
         nonempty = any(path.name != _LOCK_NAME for path in root.iterdir())
         checkpoint_dirs = set()
         planner = _PlannerVersion.CURRENT
-        recorded_reason = None
         if nonempty:
             if not overwrite:
                 raise ValueError(f"output directory {root} is nonempty; use overwrite only for the same collection")
@@ -1302,16 +1331,11 @@ def create_plan(request: SupportRequest, output_dir: str | Path, *, overwrite: b
                 if checkpoint.is_file()
             }
             if checkpoint_dirs:
-                # Retained collection keeps the exact verified historical writer,
-                # including its cache bound and collector command encoding.
+                # Retain collection admission and command encoding, while replay
+                # pilots use the current validation rules on every overwrite.
                 planner = matched_planner
-                recorded_reason = prior.get("fpm", {}).get("prefix_caching_reason")
-                if not isinstance(recorded_reason, str):
-                    recorded_reason = None
         plan, documents = (
-            fresh
-            if fresh is not None and planner == _PlannerVersion.CURRENT and recorded_reason is None
-            else _plan_documents(request, root, planner=planner, recorded_reason=recorded_reason)
+            fresh if fresh is not None else _plan_documents(request, root, planner=planner, refresh_validation=True)
         )
         if checkpoint_dirs:
             hardware = Path("systems") / f"{request.identity.gpu}.yaml"

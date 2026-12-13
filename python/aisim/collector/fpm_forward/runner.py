@@ -2114,6 +2114,7 @@ def _profile_free_system_spec(system: str) -> dict:
     from aisim.generator.naive import _DEFAULT_GPUS_PER_NODE, _DEFAULT_VRAM_BYTES
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
     from aisim_core.sdk.perf_database import explicit_systems_paths
+    from aisim_core.sdk.system_spec import parse_system_spec_yaml
 
     # Historical profile-free renders used SDK roots, ignoring the environment
     # hardware override. Fall back to packaged hardware for operation-only roots,
@@ -2121,10 +2122,10 @@ def _profile_free_system_spec(system: str) -> dict:
     for root in [*(explicit_systems_paths() or []), PACKAGED_SYSTEMS_DIR]:
         path = Path(root) / f"{system}.yaml"
         if path.is_file():
-            spec = yaml.safe_load(path.read_text())
-            if not isinstance(spec, dict):
-                raise ValueError(f"invalid hardware specification for system {system!r}")
-            return spec  # Selected files, including {}, still require strict validation.
+            spec = parse_system_spec_yaml(path.read_bytes())
+            if not isinstance(spec, dict) or not spec:
+                raise ValueError(f"invalid hardware specification for system {system!r}: gpu.mem_capacity is required")
+            return spec
     # Only a genuinely absent file retains the Generator's historical defaults.
     return {"gpu": {"mem_capacity": _DEFAULT_VRAM_BYTES}, "node": {"num_gpus_per_node": _DEFAULT_GPUS_PER_NODE}}
 

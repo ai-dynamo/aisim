@@ -28,6 +28,7 @@ def fpm_cli_args(
     deployment: FPMDeployment | None = None,
     bind_hardware: bool = True,
     hardware_path: Path | None = None,
+    _finalized_source: bool = False,
 ) -> list[str]:
     if limit is not None and (not smoke or type(limit) is not int or limit < 1):
         raise ValueError("limit must be a positive cell count and requires smoke=True")
@@ -51,12 +52,17 @@ def fpm_cli_args(
     from .runtime import runtime_collection_inputs
 
     if hardware_path is None:
-        runtime_arguments, deployment = runtime_collection_inputs(request, deployment)
+        runtime_arguments, deployment = runtime_collection_inputs(
+            request, deployment, _finalized_source=_finalized_source
+        )
     else:
         from .plan import _collection_hardware_spec
 
         runtime_arguments, deployment = runtime_collection_inputs(
-            request, deployment, system_spec=_collection_hardware_spec(hardware_path, request.identity.gpu)
+            request,
+            deployment,
+            system_spec=_collection_hardware_spec(hardware_path, request.identity.gpu),
+            _finalized_source=_finalized_source,
         )
     scheduler = request.scheduler_limits()
     max_prefill_tokens = scheduler["max_batched_tokens"]

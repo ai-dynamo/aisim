@@ -313,15 +313,14 @@ def test_custom_hardware_probe_import_can_be_accepted_without_explicit_defaults(
     assert report(state, checkpoint)["configurations"]["tp2"]["profile_accepted"]
 
 
-@pytest.mark.parametrize("edit", [None, "capacity", "layout", "deployment", "source", "unaccepted"])
-def test_accepted_legacy_probe_keeps_only_unchanged_hardware(tmp_path, capsys, monkeypatch, edit):
+def _accepted_legacy_probe(tmp_path, capsys, monkeypatch, **kwargs):
     import yaml
 
     from aisim.support import runtime
     from aisim.support.checkpoint import Acceptance, _atomic_save, _context
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
-    checkpoint, index, _ = _campaign(tmp_path, capacity_multiplier=10)
+    checkpoint, index, _ = _campaign(tmp_path, **kwargs)
     state = _load(checkpoint)
     hardware = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "gb300.yaml").read_text())
     state.configurations["tp2"].draft_request["system_spec"] = yaml.safe_dump(hardware)
@@ -338,11 +337,25 @@ def test_accepted_legacy_probe_keeps_only_unchanged_hardware(tmp_path, capsys, m
     with monkeypatch.context() as patch:
         patch.setattr(runtime, "checkpoint_launch", historical_launch)
         assert _import(checkpoint, index, tmp_path / "drafts", configurations=["tp2"]) == 0
-    capsys.readouterr()
+    files = json.loads(capsys.readouterr().out)["configurations"]["tp2"]
     state = _load(checkpoint)
     config = state.configurations["tp2"]
     config.acceptance = Acceptance(sha256=_context(state, config, "acceptance"), revision=state.revision)
     _atomic_save(state, checkpoint)
+    return checkpoint, index, SupportRequest.model_validate(config.draft_request), files
+
+
+@pytest.mark.parametrize("edit", [None, "capacity", "layout", "deployment", "source", "unaccepted"])
+def test_accepted_legacy_probe_keeps_only_unchanged_hardware(tmp_path, capsys, monkeypatch, edit):
+    import yaml
+
+    from aisim.support import runtime
+    from aisim.support.checkpoint import _atomic_save, _context
+
+    checkpoint, _, request, _ = _accepted_legacy_probe(tmp_path, capsys, monkeypatch, capacity_multiplier=10)
+    state = _load(checkpoint)
+    config = state.configurations["tp2"]
+    hardware = yaml.safe_load(request.system_spec)
     before = checkpoint.read_bytes()
     request = SupportRequest.model_validate(config.draft_request)
     assert runtime.verify_runtime_profile(request) is not None
@@ -351,7 +364,7 @@ def test_accepted_legacy_probe_keeps_only_unchanged_hardware(tmp_path, capsys, m
     assert json.loads(capsys.readouterr().out)["configurations"]["tp2"]["profile_accepted"]
     assert checkpoint.read_bytes() == before
     # Even accepted legacy sessions qualify their next probe with hardware.
-    assert "system_spec" in checkpoint_launch(state, "tp2", checkpoint)[1]
+    assert "system_spec" in runtime.checkpoint_launch(state, "tp2", checkpoint)[1]
     if edit is None:
         return
     if edit in {"capacity", "layout"}:
@@ -379,6 +392,34 @@ def test_accepted_legacy_probe_keeps_only_unchanged_hardware(tmp_path, capsys, m
     changed = SupportRequest.model_validate(config.draft_request)
     with pytest.raises(ValueError, match="compatible fresh probe"):
         runtime.verify_runtime_profile(changed)
+
+
+@pytest.mark.parametrize("edit", ["seed", "objective", "workload"])
+def test_accepted_legacy_probe_allows_standalone_validation_edits(tmp_path, capsys, monkeypatch, edit):
+    import yaml
+
+    from aisim.support.plan import request_id, validation_id
+    from aisim.support.runtime import verify_runtime_profile
+
+    checkpoint, _, original, _ = _accepted_legacy_probe(tmp_path, capsys, monkeypatch, capacity_multiplier=10)
+    request = original.model_copy(deep=True)
+    if edit == "seed":
+        request.search.seed += 1
+    elif edit == "objective":
+        request.search.objective = "goodput" if request.search.objective != "goodput" else "throughput"
+    else:
+        request.workload.request_count += 1
+    assert request_id(request) == request_id(original)
+    assert validation_id(request) != validation_id(original)
+    before = checkpoint.read_bytes()
+    assert verify_runtime_profile(request) is not None
+    config = tmp_path / "validation-edit.yaml"
+    config.write_text(yaml.safe_dump(request.model_dump(mode="json", exclude_none=True)))
+    root = tmp_path / "validation-plan"
+    assert cli.main(["onboard", "plan", "--config", str(config), "--output-dir", str(root)]) == 0
+    capsys.readouterr()
+    assert SupportRequest.from_yaml(root / "request.yaml") == request
+    assert checkpoint.read_bytes() == before
 
 
 def test_unbound_probe_cannot_qualify_new_hardware(tmp_path, capsys):
@@ -2607,6 +2648,8 @@ def _completed_runtime_collection(
     glm_point_list=False,
     capacity_multiplier=10,
     write_cell=None,
+    legacy_probe=False,
+    monkeypatch=None,
 ):
     """A formal collection of the imported probe, ready for finalization. write_cell(plan, cell, directory, attempt_id)
     writes the rank artifact of a cell in place of the default native artifact."""
@@ -2622,9 +2665,11 @@ def _completed_runtime_collection(
 
     from .test_onboard_finalization import _native
 
-    checkpoint, _, request, files = _imported(
+    imported = _accepted_legacy_probe if legacy_probe else _imported
+    checkpoint, _, request, files = imported(
         tmp_path,
         capsys,
+        **({"monkeypatch": monkeypatch} if legacy_probe else {}),
         capacity_multiplier=capacity_multiplier,
         tp=tp,
         worker_type=worker_type,
@@ -2727,6 +2772,55 @@ def _completed_runtime_collection(
         },
     )
     return checkpoint, request, files, root
+
+
+@pytest.mark.parametrize("tamper", [None, "acceptance", "hardware", "source"])
+def test_finalized_legacy_probe_verifies_after_registration(tmp_path, capsys, monkeypatch, tamper):
+    from aisim.support.checkpoint import _atomic_save
+    from aisim.support.finalization import finalize
+    from aisim.support.runtime import verify_runtime_profile
+
+    checkpoint, original, _, root = _completed_runtime_collection(
+        tmp_path, capsys, legacy_probe=True, monkeypatch=monkeypatch
+    )
+    target = tmp_path / "finalized"
+    finalize(original, root, target)
+    resolved = SupportRequest.from_yaml(target / "request.yaml")
+    verify_runtime_profile(resolved)
+    state = _load(checkpoint)
+    artifacts = {key: {"archived": True} for key in state.configurations["tp2"].artifacts}
+    artifacts["resolved-request"] = {"path": str(target / "request.yaml"), "kind": "request"}
+    state, _ = save_checkpoint(
+        checkpoint,
+        patch={
+            "configurations": {
+                "tp2": {"draft_request": resolved.model_dump(mode="json", exclude_none=True), "artifacts": artifacts}
+            }
+        },
+        expected_revision=state.revision,
+        accept=[],
+    )
+    config = state.configurations["tp2"]
+    assert config.acceptance is None
+    # Retained acceptance is provenance, not permission to collect the old draft.
+    with pytest.raises(ValueError, match="compatible fresh probe"):
+        verify_runtime_profile(original)
+    if tamper is not None:
+        accepted = next(item for item in config.history if item.get("acceptance"))
+        if tamper == "acceptance":
+            accepted["acceptance"]["sha256"] = "0" * 64
+        elif tamper == "hardware":
+            accepted["draft_request"]["system_spec"] += "changed: true\n"
+        else:
+            source = next(ref for ref in accepted["artifacts"].values() if not ref["archived"])
+            (checkpoint.parent / source["path"]).write_text("changed")
+        _atomic_save(state, checkpoint)
+        with pytest.raises(ValueError, match="compatible fresh probe|artifact changed"):
+            verify_runtime_profile(resolved)
+        return
+    verify_runtime_profile(resolved)
+    state, _ = save_checkpoint(checkpoint, patch={}, expected_revision=state.revision, accept=["tp2"])
+    assert report(state, checkpoint)["configurations"]["tp2"]["profile_accepted"]
 
 
 def test_finalize_refuses_a_linear_profile_whose_collection_groups_have_no_linear_layout(tmp_path, capsys, monkeypatch):
@@ -2862,6 +2956,68 @@ def test_a_session_planned_cold_before_vllm_0330_rules_still_finalizes(tmp_path,
     for name in ("predict/pilot.yaml", "recommend/pilot.yaml"):
         assert prefix_caching(target, name) is True
     support_plan.check_plan(SupportRequest.from_yaml(target / "request.yaml"), target)
+
+
+def test_legacy_collection_overwrite_upgrades_validation_and_keeps_collection(tmp_path, capsys):
+    import yaml
+    from collector.fpm_forward.repeatability import load_repeatability_source
+    from collector.fpm_forward.runner import _render_cell
+
+    from aisim.support import plan as support_plan
+
+    _, request, _, root = _completed_runtime_collection(tmp_path, capsys, layout="mamba_hybrid")
+    saved_checkpoint = json.loads((root / "fpm-checkpoint/fpm_forward.json").read_text())
+    archive = root / "fpm-artifacts" / saved_checkpoint["plan_sha256"][:16]
+    collection = load_repeatability_source(archive)
+    for cell in collection.cells:
+        _render_cell(collection, cell, archive / "cells" / cell.cell_id, {})
+    _, cold = support_plan._plan_documents(
+        request, root, planner=support_plan._PlannerVersion.BEFORE_GROUPED_PREFIX_CACHING
+    )
+    for path, content in cold.items():
+        (root / path).write_bytes(content)
+    retained = {
+        path: path.read_bytes()
+        for base in (root / "fpm-checkpoint", root / "fpm-artifacts", root / "systems")
+        for path in base.rglob("*")
+        if path.is_file()
+    }
+    commands = (root / "commands.json").read_bytes()
+    prior = json.loads((root / "support-plan.json").read_text())
+    for name in ("predict/pilot.yaml", "recommend/pilot.yaml"):
+        assert (
+            yaml.safe_load((root / name).read_text())["engine"]["workers"]["aggregated"]["kv_cache"]["prefix_caching"]
+            is False
+        )
+    for _ in range(2):
+        assert (
+            cli.main(
+                ["onboard", "plan", "--config", str(root / "request.yaml"), "--output-dir", str(root), "--overwrite"]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        for name in ("predict/pilot.yaml", "recommend/pilot.yaml"):
+            assert (
+                yaml.safe_load((root / name).read_text())["engine"]["workers"]["aggregated"]["kv_cache"][
+                    "prefix_caching"
+                ]
+                is True
+            )
+        assert (root / "commands.json").read_bytes() == commands
+        assert retained == {path: path.read_bytes() for path in retained}
+        updated = json.loads((root / "support-plan.json").read_text())
+        assert updated["request_id"] == prior["request_id"]
+        assert updated["validation_planner"] == "current"
+        assert updated["fpm"] == prior["fpm"]
+        support_plan.check_plan(request, root, for_collection=True)
+    manifest = root / "support-plan.json"
+    saved = manifest.read_bytes()
+    updated.pop("validation_planner")
+    manifest.write_text(json.dumps(updated))
+    with pytest.raises(ValueError, match="support-plan.json.*modified"):
+        support_plan.check_plan(request, root)
+    manifest.write_bytes(saved)
 
 
 @pytest.mark.parametrize("label", ["0.31.0", "0.32.0", "custom-vllm"])
