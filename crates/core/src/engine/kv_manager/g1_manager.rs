@@ -32,7 +32,9 @@ use super::vllm_backend::{
 pub(crate) use super::vllm_backend::{
     NativeAllocation, SourceReleaseOrder, SourceReuseDependency, StateHandoff,
 };
-use super::{AllocationRequirement, DestinationReservationMode, G1Acquire, GroupedKvPool};
+use super::{
+    AllocationRequirement, DestinationReservationMode, G1Acquire, GroupedKvPool, PrefillBudget,
+};
 
 fn into_g1_acquire<T>(outcome: VllmAcquire<T>) -> G1Acquire<T> {
     match outcome {
@@ -270,6 +272,17 @@ impl G1Manager {
         self.inner.can_compute(lease, computed_tokens, slot_tokens)
     }
 
+    pub(crate) fn can_continue_prefill(
+        &self,
+        lease: &BlockRequestLease,
+        sequence: &RequestSequence,
+        computed_tokens: usize,
+        budget: PrefillBudget,
+    ) -> bool {
+        self.inner
+            .can_continue_prefill(lease, sequence, computed_tokens, budget)
+    }
+
     pub(crate) fn decode_requirement(
         &self,
         lease: &BlockRequestLease,
@@ -283,12 +296,18 @@ impl G1Manager {
     pub(crate) fn admission_requirement(
         &self,
         lease: &BlockRequestLease,
-        known_tokens: usize,
+        sequence: &RequestSequence,
         cost: &PrefillCost,
         reserved_blocks: usize,
+        prefill_token_budget: PrefillBudget,
     ) -> AllocationRequirement {
-        self.inner
-            .admission_requirement(lease, known_tokens, cost, reserved_blocks)
+        self.inner.admission_requirement(
+            lease,
+            sequence,
+            cost,
+            reserved_blocks,
+            prefill_token_budget,
+        )
     }
 
     pub(crate) fn resolve_prefill_cost(

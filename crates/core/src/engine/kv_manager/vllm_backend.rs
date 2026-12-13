@@ -22,7 +22,6 @@
 use rustc_hash::FxHashMap;
 use uuid::Uuid;
 
-use super::AllocationRequirement;
 use super::grouped::{GroupedBlockPool, GroupedKvPool, GroupedLease};
 use super::grouped_prefix::{
     AdmissionLimits, GroupedHit, GroupedPrefixCoordinator, GroupedPrefixRules, StoredGroupedHit,
@@ -30,6 +29,7 @@ use super::grouped_prefix::{
 };
 use super::grouped_transfer::GroupedTransferRules;
 use super::state_cache_manager::{StateAlignRules, StateCacheManager, StateRequest, StateRestore};
+use super::{AllocationRequirement, PrefillBudget};
 use crate::engine::belady::BeladyOracle;
 use crate::engine::cache::vllm_block_pool::{
     BlockCopyId, BlockReservation, CacheKey, ReserveOutcome, VllmBlockPool,
@@ -110,6 +110,51 @@ pub(crate) fn apply_prefix_recompute(
     }
 
     apply_mtp_prefix_recompute(policy, block_size, mtp_enabled, prefill_cost)
+}
+
+/// Shared align-mode chunk and internal-checkpoint plan for scheduling and admission.
+/// Modified simulation of vLLM v0.29.0, Copyright contributors to the vLLM project.
+/// Source: https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/v1/core/sched/scheduler.py
+/// Internal checkpoints follow vLLM 43b4aaea3e40e20ef53ce2bfecfa1b72060bf2b5.
+/// See THIRD_PARTY_NOTICES.md; Apache-2.0.
+pub(crate) struct StatePrefillConfig {
+    pub(crate) block_size: usize,
+    pub(crate) unit: usize,
+    pub(crate) token_budget: usize,
+    pub(crate) prefill_checkpoint: bool,
+    pub(crate) speculative_drop: bool,
+}
+
+impl StatePrefillConfig {
+    pub(crate) fn plan(
+        &self,
+        start: usize,
+        prompt: usize,
+        known: usize,
+        desired: usize,
+        junction: Option<usize>,
+    ) -> (usize, Option<usize>) {
+        self.rules()
+            .split(start, prompt, known, desired, junction, self.token_budget)
+    }
+
+    fn rules(&self) -> StateAlignRules {
+        StateAlignRules::state_cache(
+            self.block_size,
+            self.unit,
+            self.prefill_checkpoint,
+            self.speculative_drop,
+        )
+    }
+
+    fn stops(
+        &self,
+        start: usize,
+        prompt: usize,
+        junction: Option<usize>,
+    ) -> ([Option<usize>; 4], Option<usize>) {
+        self.rules().stops(start, prompt, prompt, junction)
+    }
 }
 
 struct PendingStore {
@@ -226,6 +271,17 @@ impl PrefixHashMemo {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum PrefixHashes {
+    BlockIdentities {
+        block_size: usize,
+    },
+    Units {
+        unit: usize,
+        hashes: Vec<SequenceHash>,
+    },
+}
+
 /// The last scheduled step of a request on a grouped pool or a state cache,
 /// for the processed token count of its next allocation. Only a grouped pool
 /// reads that count: its allocation frees held blocks on it, and the
@@ -251,7 +307,7 @@ pub(crate) struct BlockRequestLease {
     allocated_tokens: usize,
     /// Anonymous request-owned slots, retained across draft rejection.
     opaque_copies: Vec<BlockCopyId>,
-    prefix_hashes: Option<(usize, Vec<SequenceHash>)>,
+    prefix_hashes: Option<PrefixHashes>,
     /// The tokens after the last hash boundary, fewer than the hash unit, on
     /// a rank with a grouped prefix cache. Each output token joins them, and
     /// a full unit becomes the next prefix hash, as vLLM extends the block
@@ -335,7 +391,17 @@ impl BlockRequestLease {
     pub(crate) fn configure_prefix_hashes(&mut self, tokens: &[u32], unit: usize) {
         let mut hashes = Vec::with_capacity(tokens.len() / unit);
         extend_prefix_hashes(&mut hashes, tokens, unit);
-        self.set_prefix_hashes(tokens.len(), unit, hashes);
+        self.set_prefix_hashes(tokens.len(), PrefixHashes::Units { unit, hashes });
+    }
+
+    /// Reuse the prompt's existing full-block identities without another hash
+    /// pass or vector. Generated blocks must stay outside the lookup domain.
+    pub(crate) fn configure_block_prefix_hashes(
+        &mut self,
+        prompt_tokens: usize,
+        block_size: usize,
+    ) {
+        self.set_prefix_hashes(prompt_tokens, PrefixHashes::BlockIdentities { block_size });
     }
 
     /// [`Self::configure_prefix_hashes`] at the unit of `memo`, for a lease
@@ -371,12 +437,12 @@ impl BlockRequestLease {
                 memo.record(key, &hashes[start..start + PREFIX_MEMO_SPAN_UNITS]);
             }
         }
-        self.set_prefix_hashes(tokens.len(), unit, hashes);
+        self.set_prefix_hashes(tokens.len(), PrefixHashes::Units { unit, hashes });
     }
 
-    fn set_prefix_hashes(&mut self, prompt_tokens: usize, unit: usize, hashes: Vec<SequenceHash>) {
+    fn set_prefix_hashes(&mut self, prompt_tokens: usize, hashes: PrefixHashes) {
         self.prompt_tokens = prompt_tokens;
-        self.prefix_hashes = Some((unit, hashes));
+        self.prefix_hashes = Some(hashes);
         // The hashes are an input of the grouped search.
         if let Some(stored) = &mut self.grouped_hit {
             stored.drop_stamp();
@@ -387,10 +453,9 @@ impl BlockRequestLease {
     /// `tokens` is the prompt of `configure_prefix_hashes`: its tokens after
     /// the last hash boundary start the next hash unit.
     pub(crate) fn hash_output_tokens(&mut self, tokens: &[u32]) {
-        let (unit, _) = self
-            .prefix_hashes
-            .as_ref()
-            .expect("the prefix hashes are configured first");
+        let Some(PrefixHashes::Units { unit, .. }) = self.prefix_hashes.as_ref() else {
+            unreachable!("grouped prefix hashes are configured first");
+        };
         self.hash_tail = Some(tokens[tokens.len() - tokens.len() % unit..].to_vec());
     }
 
@@ -398,7 +463,8 @@ impl BlockRequestLease {
     /// hash that `configure_prefix_hashes` gives a prompt with the same
     /// tokens.
     pub(crate) fn push_output_token(&mut self, token: u32) {
-        let (Some(tail), Some((unit, hashes))) = (&mut self.hash_tail, &mut self.prefix_hashes)
+        let (Some(tail), Some(PrefixHashes::Units { unit, hashes })) =
+            (&mut self.hash_tail, &mut self.prefix_hashes)
         else {
             return;
         };
@@ -428,15 +494,20 @@ impl BlockRequestLease {
     /// of the prefix hash unit. `None` otherwise, past the hashed tokens, and
     /// without configured prefix hashes.
     pub(crate) fn prefix_hash_at(&self, tokens: usize) -> Option<SequenceHash> {
-        let (unit, hashes) = self.prefix_hashes.as_ref()?;
-        if !tokens.is_multiple_of(*unit) {
+        let hashes = self.prefix_hashes.as_ref()?;
+        let unit = match hashes {
+            PrefixHashes::BlockIdentities { block_size } => *block_size,
+            PrefixHashes::Units { unit, .. } => *unit,
+        };
+        if (self.hash_tail.is_none() && tokens > self.prompt_tokens) || !tokens.is_multiple_of(unit)
+        {
             return None;
         }
-        tokens
-            .checked_div(*unit)?
-            .checked_sub(1)
-            .and_then(|i| hashes.get(i))
-            .copied()
+        let index = tokens.checked_div(unit)?.checked_sub(1)?;
+        match hashes {
+            PrefixHashes::BlockIdentities { .. } => self.entries.get(index)?.identity.sequence_hash,
+            PrefixHashes::Units { hashes, .. } => hashes.get(index).copied(),
+        }
     }
 
     pub(crate) fn owner(&self) -> Uuid {
@@ -1064,33 +1135,389 @@ impl VllmKvManager {
     pub(crate) fn admission_requirement(
         &self,
         lease: &BlockRequestLease,
-        known_tokens: usize,
+        sequence: &RequestSequence,
         cost: &PrefillCost,
         reserved_blocks: usize,
+        budget: PrefillBudget,
     ) -> AllocationRequirement {
+        let known_tokens = sequence.len();
+        let prompt_tokens = sequence.num_input_tokens();
         let token_blocks = known_tokens.div_ceil(self.block_size);
-        let token_growth = token_blocks
-            .saturating_sub((cost.active_cached_tokens / self.block_size).max(reserved_blocks));
-        let Some(manager) = &self.state_cache else {
-            return AllocationRequirement::Blocks(token_growth);
-        };
-        let prefix = lease.state_hash(cost.cached_tokens, self.block_size);
-        if prefix.is_some_and(|hash| manager.defers_same_step_hit(hash)) {
-            // vLLM cannot allocate a hit on a state cached in this step: it
-            // asks for num_gpu_blocks + 1, so the request waits.
+        if let Some(manager) = &self.state_cache
+            && cost.cached_tokens > 0
+            && lease
+                .state_hash(cost.cached_tokens, self.block_size)
+                .is_some_and(|hash| manager.defers_same_step_hit(hash))
+        {
+            // vLLM cannot allocate a hit on a state cached in this step.
             return AllocationRequirement::Blocks(self.pool.capacity() + 1);
         }
-        let Some(additional) = manager.admission_blocks(
-            &self.pool,
-            lease.state.as_deref(),
+        let junction = lease
+            .junction()
+            .filter(|&junction| cost.cached_tokens < junction && junction < known_tokens);
+        let checkpoint_end = self.admission_checkpoint_end(
             cost.cached_tokens,
+            prompt_tokens,
             known_tokens,
-            self.block_size,
-            || prefix.map(|hash| self.state_restore(lease, cost.cached_tokens, hash)),
-        ) else {
-            return AllocationRequirement::Impossible;
+            junction,
+            budget,
+        );
+        if self.state_cache.is_some() {
+            let peak = |budget, checkpoint_end| {
+                self.state_prefill_peak(
+                    sequence,
+                    cost.cached_tokens,
+                    junction,
+                    budget,
+                    checkpoint_end,
+                )
+                // The partial source page is held only by the first pass,
+                // not while later chunks allocate the rest of the prompt.
+                .max(if !cost.cached_tokens.is_multiple_of(self.block_size) {
+                    let state = self.state_cache.as_ref().unwrap();
+                    let (end, checkpoint) = self.state_prefill_first_plan(
+                        sequence,
+                        cost.cached_tokens,
+                        junction,
+                        budget,
+                    );
+                    end.div_ceil(self.block_size)
+                        .saturating_add(1)
+                        .saturating_add(
+                            state
+                                .blocks_per_state
+                                .saturating_mul(2 + usize::from(checkpoint.is_some())),
+                        )
+                        .saturating_add(state.speculative_blocks)
+                } else {
+                    0
+                })
+            };
+            // Try the available plan first: a smaller first chunk can avoid
+            // a checkpoint that the otherwise-empty-step split would export.
+            let required_blocks = peak(budget, checkpoint_end);
+            if known_tokens == 0 || required_blocks > self.pool.capacity() {
+                let full_required_blocks = if budget.remaining == budget.total {
+                    required_blocks
+                } else {
+                    let full_budget = budget.total.into();
+                    let full_checkpoint_end = self.admission_checkpoint_end(
+                        cost.cached_tokens,
+                        prompt_tokens,
+                        known_tokens,
+                        junction,
+                        full_budget,
+                    );
+                    peak(full_budget, full_checkpoint_end)
+                };
+                if known_tokens > 0 && full_required_blocks <= self.pool.capacity() {
+                    // Only the shared-budget split is infeasible. Preserve
+                    // FIFO waiting until an otherwise empty step can run it.
+                    return AllocationRequirement::Blocks(self.pool.capacity() + 1);
+                }
+                tracing::warn!(
+                    required_blocks = full_required_blocks,
+                    available_blocks = self.pool.capacity(),
+                    "state_cache admission peak exceeds KV pool capacity"
+                );
+                return AllocationRequirement::Impossible;
+            }
+        }
+        let token_peak = checkpoint_end.map_or(token_blocks, |end| {
+            token_blocks.max(
+                end.div_ceil(self.block_size).saturating_add(
+                    self.state_cache
+                        .as_ref()
+                        .expect("checkpoint requires state cache")
+                        .blocks_per_state,
+                ),
+            )
+        });
+        let discount = (cost.active_cached_tokens / self.block_size)
+            .max(reserved_blocks)
+            .min(token_blocks);
+        if let Some(manager) = &self.state_cache
+            && manager.align_block_size.is_some()
+            && cost.cached_tokens > 0
+        {
+            let (first_end, checkpoint) =
+                self.state_prefill_first_plan(sequence, cost.cached_tokens, junction, budget);
+            let prefix = lease.state_hash(cost.cached_tokens, self.block_size);
+            let restore = manager.admission_overhead(
+                &self.pool,
+                lease.state.as_deref(),
+                cost.cached_tokens,
+                known_tokens,
+                || prefix.map(|hash| self.state_restore(lease, cost.cached_tokens, hash)),
+            );
+            let first = first_end
+                .div_ceil(self.block_size)
+                .saturating_add(usize::from(checkpoint.is_some()) * manager.blocks_per_state)
+                .saturating_sub(discount)
+                .saturating_add(restore);
+            let later = if first_end < known_tokens {
+                // The source copies have gone. Later rotation holds the
+                // request's own working state alongside its next destination.
+                // A first-pass checkpoint is also gone before rotation;
+                // it cannot coexist with the later token footprint.
+                let later_tokens = if checkpoint.is_some() {
+                    token_blocks
+                } else {
+                    token_peak
+                };
+                later_tokens
+                    .saturating_sub(discount)
+                    .saturating_add(manager.blocks_per_state)
+                    .saturating_add(manager.admission_overhead(
+                        &self.pool,
+                        lease.state.as_deref(),
+                        cost.cached_tokens,
+                        known_tokens,
+                        || None,
+                    ))
+            } else {
+                0
+            };
+            return AllocationRequirement::Blocks(first.max(later));
+        }
+        AllocationRequirement::Blocks(
+            token_peak
+                .saturating_sub(
+                    (cost.active_cached_tokens / self.block_size)
+                        .max(reserved_blocks)
+                        .min(token_blocks),
+                )
+                .saturating_add(self.state_cache.as_ref().map_or(0, |manager| {
+                    let prefix = lease.state_hash(cost.cached_tokens, self.block_size);
+                    manager.admission_overhead(
+                        &self.pool,
+                        lease.state.as_deref(),
+                        cost.cached_tokens,
+                        known_tokens,
+                        || prefix.map(|hash| self.state_restore(lease, cost.cached_tokens, hash)),
+                    )
+                })),
+        )
+    }
+
+    /// The first scheduled stop, without projecting any later chunks.
+    fn state_prefill_first_plan(
+        &self,
+        sequence: &RequestSequence,
+        start: usize,
+        junction: Option<usize>,
+        budget: PrefillBudget,
+    ) -> (usize, Option<usize>) {
+        let state = self.state_cache.as_ref().expect("state prefill plan");
+        let block = state.align_block_size.expect("aligned state prefill");
+        let (tokens, checkpoint) = StatePrefillConfig {
+            block_size: block,
+            unit: self.prefix_match_unit.unwrap_or(block),
+            token_budget: budget.total,
+            prefill_checkpoint: state.prefill_checkpoint,
+            speculative_drop: state.speculative_drop(),
+        }
+        .plan(
+            start,
+            sequence.num_input_tokens(),
+            sequence.len(),
+            sequence.len().saturating_sub(start).min(budget.remaining),
+            junction,
+        );
+        (start + tokens, checkpoint)
+    }
+
+    /// Peak of the scheduled prefill phases, including later full-budget
+    /// chunks. Admission and running-prefill decisions share this bound.
+    fn state_prefill_peak(
+        &self,
+        sequence: &RequestSequence,
+        prefill_start: usize,
+        junction: Option<usize>,
+        budget: PrefillBudget,
+        checkpoint_end: Option<usize>,
+    ) -> usize {
+        let state = self.state_cache.as_ref().expect("state prefill peak");
+        let known_tokens = sequence.len();
+        let prompt_tokens = sequence.num_input_tokens();
+        let token_blocks = known_tokens.div_ceil(self.block_size);
+        // Only scheduled stops can force a second working state. In
+        // particular, a non-final chunk uses its block-floored end.
+        let (split_rotates, first_checkpoint) =
+            state.align_block_size.map_or((false, false), |block| {
+                let (first_end, checkpoint) =
+                    self.state_prefill_first_plan(sequence, prefill_start, junction, budget);
+                let rotates = first_end < known_tokens
+                    && first_end.saturating_sub(1) / block < known_tokens.saturating_sub(1) / block;
+                (rotates, checkpoint.is_some())
+            });
+        // A retained sub-block state also needs copy-on-write even
+        // when both chunks target the same physical state slot.
+        let retains_state = state.align_block_size.is_some_and(|block| {
+            StateAlignRules::state_cache(
+                block,
+                self.prefix_match_unit.unwrap_or(block),
+                state.prefill_checkpoint,
+                state.speculative_drop(),
+            )
+            .stops(0, prompt_tokens, known_tokens, None)
+            .0
+            .into_iter()
+            .flatten()
+            .any(|stop| 0 < stop && stop < known_tokens)
+        });
+        let copies =
+            if prefill_start > 0 || split_rotates || (retains_state && checkpoint_end.is_none()) {
+                2
+            } else {
+                1
+            };
+        let working_peak =
+            token_blocks.saturating_add(state.blocks_per_state.saturating_mul(copies));
+        // A cold first pass has no previous working state. Its
+        // checkpoint is released before a later pass rotates the
+        // working state, so price those complete footprints apart.
+        // Warm restores and later checkpoint passes still hold their
+        // source state through the checkpoint's forward pass.
+        let checkpoint_peak = checkpoint_end.map_or(0, |end| {
+            let working_copies = if first_checkpoint && prefill_start == 0 {
+                1
+            } else {
+                copies
+            };
+            end.div_ceil(self.block_size)
+                .saturating_add(state.blocks_per_state.saturating_mul(working_copies + 1))
+        });
+        working_peak
+            .max(checkpoint_peak)
+            .saturating_add(state.speculative_blocks)
+    }
+
+    /// A smaller step budget must not strand a running prefill in a plan
+    /// whose later checkpoint cannot fit even after every peer has finished.
+    pub(crate) fn can_continue_prefill(
+        &self,
+        lease: &BlockRequestLease,
+        sequence: &RequestSequence,
+        computed_tokens: usize,
+        budget: PrefillBudget,
+    ) -> bool {
+        let Some(state) = &self.state_cache else {
+            return true;
         };
-        AllocationRequirement::Blocks(token_growth.saturating_add(additional))
+        if state.align_block_size.is_none()
+            || !state.prefill_checkpoint
+            || budget.remaining == budget.total
+            || computed_tokens
+                >= sequence
+                    .num_input_tokens()
+                    .max(sequence.len().saturating_sub(1))
+        {
+            return true;
+        }
+        // Most pools fit even the worst checkpoint split: all known token
+        // pages, two working states and one checkpoint. Project chunk ends
+        // only near the capacity edge where their exact positions matter.
+        if sequence
+            .len()
+            .div_ceil(self.block_size)
+            .saturating_add(state.blocks_per_state.saturating_mul(3))
+            .saturating_add(state.speculative_blocks)
+            <= self.pool.capacity()
+        {
+            return true;
+        }
+        let junction = lease.junction();
+        let checkpoint_end = self.admission_checkpoint_end(
+            computed_tokens,
+            sequence.num_input_tokens(),
+            sequence.len(),
+            junction,
+            budget,
+        );
+        // Changing a chunk without exporting a checkpoint preserves the
+        // two-working-state bound already established at admission.
+        checkpoint_end.is_none()
+            || self.state_prefill_peak(sequence, computed_tokens, junction, budget, checkpoint_end)
+                <= self.pool.capacity()
+    }
+
+    /// Check the actual first chunk, then jump to the final full-budget chunk.
+    /// This is constant-time even for a long prompt with a tiny token budget.
+    fn admission_checkpoint_end(
+        &self,
+        prefill_start: usize,
+        prompt_tokens: usize,
+        known_tokens: usize,
+        junction: Option<usize>,
+        budget: PrefillBudget,
+    ) -> Option<usize> {
+        let Some(manager) = &self.state_cache else {
+            return None;
+        };
+        let Some(block_size) = manager
+            .align_block_size
+            .filter(|_| manager.prefill_checkpoint)
+        else {
+            return None;
+        };
+        // Checkpoint mode is validated to use unit == block_size.
+        let plan = StatePrefillConfig {
+            block_size,
+            unit: block_size,
+            token_budget: budget.total,
+            prefill_checkpoint: true,
+            speculative_drop: manager.speculative_drop(),
+        };
+        let (first_tokens, first_checkpoint) = plan.plan(
+            prefill_start,
+            prompt_tokens,
+            known_tokens,
+            known_tokens
+                .saturating_sub(prefill_start)
+                .min(budget.remaining),
+            junction,
+        );
+        if first_checkpoint.is_some() {
+            return Some(prefill_start + first_tokens);
+        }
+        let mut start = prefill_start + first_tokens;
+        let prefill_end = prompt_tokens.max(known_tokens.saturating_sub(1));
+        let chunk_tokens = budget.total / block_size * block_size;
+        if start >= prefill_end || chunk_tokens == 0 {
+            return None;
+        }
+        // A resumed request can still stop at its original prompt's retention
+        // boundaries before reaching known-1. Jump only within each segment,
+        // never over a scheduled boundary. There are at most five fixed stops;
+        // sorting this stack array adds no work proportional to prompt length.
+        let (stops, junction_stop) = plan.stops(start, prompt_tokens, junction);
+        let [next, resend, last, tail] = stops;
+        let mut targets = [next, resend, last, tail, junction_stop, Some(prefill_end)]
+            .map(|stop| stop.unwrap_or(prefill_end).min(prefill_end));
+        targets.sort_unstable();
+        for target in targets {
+            if target <= start {
+                continue;
+            }
+            let chunks_before_target = target
+                .saturating_sub(start)
+                .saturating_sub(budget.total)
+                .div_ceil(chunk_tokens);
+            let query_start = start + chunks_before_target * chunk_tokens;
+            let (tokens, checkpoint) = plan.plan(
+                query_start,
+                prompt_tokens,
+                known_tokens,
+                known_tokens.saturating_sub(query_start).min(budget.total),
+                junction,
+            );
+            if checkpoint.is_some() {
+                return Some(query_start + tokens);
+            }
+            start = query_start + tokens;
+        }
+        None
     }
 
     /// Check the operation's peak, including any required preservation copy.
@@ -4364,6 +4791,48 @@ mod tests {
         manager.finish_lease(owner, lease);
         assert_eq!(manager.num_active_blocks(), 0);
         assert_eq!(manager.num_inactive_blocks(), 1);
+    }
+
+    #[test]
+    fn block_prefix_hashes_reuse_identities_only_inside_the_original_prompt() {
+        for prompt in [0, 1, 15, 16, 17, 32, 33, 8195] {
+            let tokens: Vec<u32> = (0..prompt as u32).collect();
+            let (_, identities) = RequestSequence::new(
+                Uuid::nil(),
+                tokens.clone(),
+                0,
+                0,
+                16,
+                true,
+                false,
+                false,
+                None,
+            );
+            let mut lease = BlockRequestLease::new(Uuid::nil(), identities);
+            let mut reference = BlockRequestLease::new(Uuid::nil(), Vec::new());
+            reference.configure_prefix_hashes(&tokens, 16);
+            lease.configure_block_prefix_hashes(prompt, 16);
+            assert!(matches!(
+                lease.prefix_hashes,
+                Some(PrefixHashes::BlockIdentities { .. })
+            ));
+            for end in 0..=prompt + 32 {
+                assert_eq!(
+                    lease.prefix_hash_at(end),
+                    reference.prefix_hash_at(end),
+                    "prompt={prompt} end={end}"
+                );
+            }
+            // Generated tokens can complete the prompt's partial page and
+            // add pages. Those identities must never extend prefix lookup.
+            if !prompt.is_multiple_of(16) {
+                lease.entries.last_mut().unwrap().identity.sequence_hash = Some(123);
+            }
+            lease.append_partial();
+            lease.entries.last_mut().unwrap().identity.sequence_hash = Some(456);
+            assert_eq!(lease.prefix_hash_at((prompt / 16 + 1) * 16), None);
+            assert_eq!(lease.prefix_hash_at((prompt / 16 + 2) * 16), None);
+        }
     }
 
     #[test]

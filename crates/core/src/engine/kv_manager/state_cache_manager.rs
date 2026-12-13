@@ -673,39 +673,18 @@ impl StateCacheManager {
         }
     }
 
-    /// Additional capacity for a whole-prompt state_cache admission, or
-    /// `None` if its token and state blocks cannot fit in the whole pool.
-    /// Test that peak before looking up the inactive restore sources.
-    pub(super) fn admission_blocks(
+    /// Initial working/scratch and inactive restore capacity. The caller
+    /// prices checkpoint phases and checks the whole-pool admission bound.
+    pub(super) fn admission_overhead(
         &self,
         pool: &VllmBlockPool,
         state: Option<&StateRequest>,
         cached: usize,
         known: usize,
-        token_block: usize,
         restore: impl FnOnce() -> Option<StateRestore>,
-    ) -> Option<usize> {
-        // vLLM's full-ISL gate runs to prefill_end. A live allocation plans
-        // only the checkpoint selected by the scheduler for its actual chunk.
-        let checkpoint = self
-            .align_block_size
-            .filter(|_| self.prefill_checkpoint)
-            .and_then(|block| {
-                StateAlignRules::state_cache_admission_checkpoint(
-                    block,
-                    cached,
-                    known,
-                    self.speculative_drop(),
-                )
-            });
-        let initial = self.plan(pool, None, known, checkpoint);
+    ) -> usize {
+        let initial = self.plan(pool, None, known, None);
         let fresh = self.fresh_blocks(&initial);
-        let total = fresh
-            .saturating_add(if cached > 0 { self.blocks_per_state } else { 0 })
-            .saturating_add(usize::from(!cached.is_multiple_of(token_block)));
-        if known == 0 || known.div_ceil(token_block).saturating_add(total) > pool.capacity() {
-            return None;
-        }
         // A window loaded from G2 resumes in its landed working state. Other
         // G2 loads already hold scratch, but admission still budgets a working state.
         if self.sliding_window.is_some()
@@ -713,7 +692,7 @@ impl StateCacheManager {
                 !state.blocks.working.is_empty() && state.computed_tokens == cached
             })
         {
-            return Some(usize::from(checkpoint.is_some()) * self.blocks_per_state);
+            return 0;
         }
         let inactive = restore().map_or(0, |hit| {
             self.restore_keys(pool, hit)
@@ -722,7 +701,7 @@ impl StateCacheManager {
                 .sum()
         });
         let held_scratch = state.map_or(0, |state| state.speculative.len());
-        Some(fresh.saturating_sub(held_scratch).saturating_add(inactive))
+        fresh.saturating_sub(held_scratch).saturating_add(inactive)
     }
 
     pub(super) fn write_blocks(

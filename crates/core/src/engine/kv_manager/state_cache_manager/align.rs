@@ -188,33 +188,19 @@ impl StateAlignRules {
             .checkpoint(cached, known, known, known)
     }
 
-    pub(crate) fn split(
+    /// Candidate retention stops for both scheduling and bounded admission
+    /// projection. The caller clips junctions to the proposed chunk end.
+    pub(crate) fn stops(
         self,
         start: usize,
         prompt: usize,
         known: usize,
-        desired: usize,
         junction: Option<usize>,
-        budget: usize,
-    ) -> (usize, Option<usize>) {
-        let prefill_end = prompt.max(known.saturating_sub(1));
-        if start >= prefill_end {
-            return (desired, None);
-        }
-        let (desired, stop_tokens) = match self.layout {
-            Layout::StateCache { .. } => (desired, prompt),
-            Layout::Grouped(_) => (desired.min(known.saturating_sub(start)), known),
+    ) -> ([Option<usize>; 4], Option<usize>) {
+        let stop_tokens = match self.layout {
+            Layout::StateCache { .. } => prompt,
+            Layout::Grouped(_) => known,
         };
-        let mut end = start + desired;
-        let exports = self
-            .checkpoint(start, end, prefill_end, prefill_end)
-            .is_some();
-        if end < prefill_end {
-            let aligned = end / self.block * self.block;
-            if aligned > start || self.block <= budget {
-                end = aligned;
-            }
-        }
         let last = self.last_cacheable_stop(stop_tokens);
         let tail = self.partial_tail(prompt);
         let resend = matches!(self.layout, Layout::StateCache { .. })
@@ -229,8 +215,39 @@ impl StateAlignRules {
                 .then_some(tail),
         ];
         let junction = junction
-            .filter(|&pos| start < pos && pos < end)
+            .filter(|&pos| start < pos)
             .map(|pos| start + (pos - start) / self.block * self.block);
+        (stops, junction)
+    }
+
+    pub(crate) fn split(
+        self,
+        start: usize,
+        prompt: usize,
+        known: usize,
+        desired: usize,
+        junction: Option<usize>,
+        budget: usize,
+    ) -> (usize, Option<usize>) {
+        let prefill_end = prompt.max(known.saturating_sub(1));
+        if start >= prefill_end {
+            return (desired, None);
+        }
+        let desired = match self.layout {
+            Layout::StateCache { .. } => desired,
+            Layout::Grouped(_) => desired.min(known.saturating_sub(start)),
+        };
+        let mut end = start + desired;
+        let exports = self
+            .checkpoint(start, end, prefill_end, prefill_end)
+            .is_some();
+        if end < prefill_end {
+            let aligned = end / self.block * self.block;
+            if aligned > start || self.block <= budget {
+                end = aligned;
+            }
+        }
+        let (stops, junction) = self.stops(start, prompt, known, junction.filter(|&pos| pos < end));
         for stop in stops
             .into_iter()
             .filter(|_| !exports)

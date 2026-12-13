@@ -17,6 +17,22 @@ pub(crate) enum AllocationRequirement {
     Impossible,
 }
 
+/// Whole-step feasibility and the budget left for this admission's first pass.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PrefillBudget {
+    pub(crate) total: usize,
+    pub(crate) remaining: usize,
+}
+
+impl From<usize> for PrefillBudget {
+    fn from(total: usize) -> Self {
+        Self {
+            total,
+            remaining: total,
+        }
+    }
+}
+
 /// Generic destination prompt-reservation behavior selected by scheduler
 /// policy before entering the backend-neutral G1 manager.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
