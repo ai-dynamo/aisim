@@ -215,7 +215,16 @@ def test_feasible_shape_tokens_preserves_pin_identity(monkeypatch, caplog, refus
     ids=["every-shape-refused", "refused-and-illegal-tp"],
 )
 def test_feasible_shape_tokens_raises_the_refusal_when_no_shape_can_be_estimated(monkeypatch, caplog, shapes):
-    monkeypatch.setattr(kv_estimate_mod, "estimate_kv_cache", _reject_data_parallel_and_tp16)
+    refusals = []
+
+    def estimate(*args, **kwargs):
+        try:
+            return _reject_data_parallel_and_tp16(*args, **kwargs)
+        except ModelBuildRefusal as exc:
+            refusals.append(exc)
+            raise
+
+    monkeypatch.setattr(kv_estimate_mod, "estimate_kv_cache", estimate)
     caplog.set_level("WARNING", logger="aisim.sweeper.kv_estimate")
 
     with pytest.raises(
@@ -224,6 +233,7 @@ def test_feasible_shape_tokens_raises_the_refusal_when_no_shape_can_be_estimated
     ) as excinfo:
         feasible_shape_tokens(shapes, max_seq_len=1024, **_COMMON)
 
+    assert excinfo.value is refusals[0]
     assert not isinstance(excinfo.value, IllegalParallelShape)
     assert isinstance(excinfo.value.__cause__, NotImplementedError)
     assert "Skipped" not in caplog.text

@@ -9,6 +9,8 @@ import pytest
 
 import aisim.sweeper as sweeper_api
 import aisim.sweeper.search_space as search_space_module
+from aisim.config import CoreRecommendationConfig
+from aisim.recommend import recommendation_to_sweeper
 from aisim.sweeper.config import SmartSearchConfig
 from aisim.sweeper.deploy import build_backend_deployment
 from aisim.sweeper.kv_estimate import NoPerfDatabase, resolve_backend_version
@@ -25,6 +27,8 @@ from aisim.sweeper.search_space import (
     branch_knob_choices,
     enumerate_branches,
 )
+from aisim_core.sdk.errors import ModelBuildRefusal
+from aisim_core.sdk.memory import KVCacheEstimator
 
 TRACE = str(Path(__file__).parent / "data" / "mooncake_tiny.jsonl")
 
@@ -813,6 +817,88 @@ def mixed_parallel_config(monkeypatch):
             "disagg": {f"decode_{name}": [1] for name in ("tp", "pp", "attention_dp", "moe_tp", "moe_ep", "replicas")}
         },
     )
+
+
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("heterogeneous", [False, True])
+@pytest.mark.parametrize("include_refused_pin", [True, False])
+def test_mixed_recommend_preserves_builder_refusals_for_role_presets(
+    monkeypatch, caplog, pinned_role, heterogeneous, include_refused_pin
+):
+    def model_hardware(model, hardware, *, backend, **kwargs):
+        return ModelHardware(
+            model_name=model,
+            hardware_sku=hardware,
+            backend=backend,
+            is_moe=True,
+            mla=True,
+            enable_wideep=False,
+            weight_bytes=1,
+            vram_per_gpu=80,
+            gpus_per_node=8,
+            max_context=4096,
+        )
+
+    monkeypatch.setattr("aisim.sweeper.model_hw.resolve_model_hardware", model_hardware)
+    cause = NotImplementedError("model requires attention_dp_size=1")
+
+    def build(cls, *args, attention_dp_size, **kwargs):
+        if attention_dp_size != 1:
+            raise cause
+        # Synthetic memory only; the test asserts the search domain, not prediction accuracy.
+        return cls(
+            {
+                "weights_bytes": 0,
+                "activations_bytes": 0,
+                "runtime_overhead_bytes": 0,
+                "comm_overhead_bytes": 0,
+                "non_kv_bytes": 0,
+                "kv_size_per_token_bytes": 1,
+                "gpu_memory_capacity_bytes": 100_000,
+            }
+        )
+
+    monkeypatch.setattr(KVCacheEstimator, "from_request", classmethod(build))
+    common = {"pipeline": 1, "moe_tensor": 1, "replicas": 1}
+    good = {**common, "tensor": 4, "attention_data": 1, "moe_expert": 4}
+    refused = {**common, "tensor": 1, "attention_data": 2, "moe_expert": 2}
+    automatic_role = "decode" if pinned_role == "prefill" else "prefill"
+    workers = {
+        pinned_role: {"parallelism": {"preset": [refused, good] if include_refused_pin else [good]}},
+        automatic_role: {"parallelism": {"preset": "default"}},
+    }
+    if heterogeneous:
+        workers["prefill"]["hardware"] = "gb300"
+        workers["decode"]["hardware"] = "b200_sxm"
+    config = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                "mode": "disaggregated",
+                "model": "model",
+                "hardware": "gb300",
+                "backend": "sglang",
+                "backend_version": "0.5.23",
+                "context_length": 4096,
+                "workers": workers,
+            },
+            "optimization": {"constraints": {"max_candidate_gpus": 8}},
+        }
+    )
+    lowered = recommendation_to_sweeper(config)
+    assert not lowered.search_space.parallel_configs
+    assert pinned_role in lowered.search_space.parallel_custom_configs_by_mode["disagg"]
+
+    if include_refused_pin:
+        with pytest.raises(ModelBuildRefusal, match="requires attention_dp_size=1") as error:
+            enumerate_branches(lowered)
+        assert error.value.__cause__ is cause
+    else:
+        (branch,) = enumerate_branches(lowered)
+        assert branch.parallel_configs
+        for candidate in branch.parallel_configs:
+            assert getattr(candidate, pinned_role).shape == ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4)
+            assert getattr(candidate, automatic_role).shape.dp == 1
+        assert "Skipped" in caplog.text
 
 
 def test_mixed_parallel_budget_probe_handles_large_replica_range(mixed_parallel_config):

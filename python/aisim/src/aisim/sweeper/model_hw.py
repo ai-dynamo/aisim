@@ -24,7 +24,7 @@ or infer another topology's resources from its GPU count.
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from functools import cache
 from typing import Any
@@ -156,6 +156,7 @@ def parallel_configs_for(
     decode_enable_prefix_caching: bool = False,
     nextn: int = 0,
     candidate_configs: list[ReplicaParallelConfig] | list[DisaggParallelConfig] | None = None,
+    pinned_shapes_by_role: dict[str, Collection[ParallelShape]] | None = None,
     fixed_capacity_resolver: FixedCapacityResolver | None = None,
 ) -> list[ReplicaParallelConfig] | list[DisaggParallelConfig]:
     """Resolve the model/hardware, then enumerate the parallel configs that fit
@@ -176,6 +177,11 @@ def parallel_configs_for(
     :class:`NoViableParallelConfig` when no shape can hold the sequence within the
     budget. Grouped P/D defaults to prefix caching on prefill and cold decode. A role that requests
     prefix caching requires captured warm geometry.
+
+    ``candidate_configs`` pins complete configurations. ``pinned_shapes_by_role``
+    additionally identifies authored shapes in a mixed preset/automatic search,
+    keyed by ``agg``, ``prefill`` or ``decode``. Builder refusals of those shapes
+    propagate even when other shapes can be estimated.
     """
 
     def runtime_for(role):
@@ -334,7 +340,7 @@ def parallel_configs_for(
             return {shape: fixed_tokens for shape in dict.fromkeys(shapes) if fixed_tokens > role_seq_len}
         linear_feasible = feasible_shape_tokens(
             shapes,
-            pinned_shapes=set(shapes) if candidate_configs is not None else (),
+            pinned_shapes=set(shapes) if candidate_configs is not None else (pinned_shapes_by_role or {}).get(role, ()),
             model_name=model_name,
             hardware_sku=hardware_sku,
             backend=backend,

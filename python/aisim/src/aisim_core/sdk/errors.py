@@ -13,10 +13,19 @@ class InvalidEngineConfigurationError(ValueError):
 
 
 class ModelBuildRefusal(ValueError):
-    """The native memory estimator wrapped an explicit builder validation or capability rejection.
+    """The native memory estimator classified a construction failure as a refusal.
 
-    Unexpected native failures and specialized configuration errors are not
-    refusals, even when their compatibility wrapper is also a ``ValueError``.
+    When ``estimate_kv_cache`` wraps a ``KVCacheEstimator.from_request`` failure,
+    it uses an exact-type heuristic: only a plain ``ValueError`` or
+    ``NotImplementedError`` receives this type. That call resolves the database
+    and computes non-KV memory as well as building the model/backend, so this
+    type does not prove that a model builder rejected the shape. Plain errors
+    from any of those steps share the classification; distinguishing them
+    requires typed errors at their source.
+
+    Specialized subclasses (including configuration errors) and other exception
+    types are not refusals, even when their compatibility wrapper is also a
+    ``ValueError``.
     """
 
 

@@ -546,6 +546,7 @@ def _heterogeneous_disagg_configs(
 
     per_role: dict[str, list[ReplicaParallelConfig]] = {}
     for role, hardware in role_hardware.items():
+        pinned_entries = search_space.parallel_custom_configs_by_mode.get("disagg", {}).get(role, ())
         try:
             configs = parallel_configs_for(
                 search_space.model_name,
@@ -559,6 +560,11 @@ def _heterogeneous_disagg_configs(
                 min_gpu_budget=None,
                 max_seq_len=max_seq_len,
                 role_runtime={"agg": _role_runtime(search_space, backend, role)},
+                **(
+                    {"pinned_shapes_by_role": {"agg": {_shape_from_dict(entry) for entry in pinned_entries}}}
+                    if pinned_entries
+                    else {}
+                ),
                 role_max_seq_len=(
                     {"agg": getattr(search_space, f"{role}_context_length") or max_seq_len}
                     if getattr(search_space, f"{role}_context_length") is not None or max_seq_len is not None
@@ -803,6 +809,7 @@ def _legal_parallel_configs(
             fixed_capacity_resolver=fixed_capacity_resolver,
         )
     role = "agg" if deployment_mode == "agg" else "prefill"
+    pinned_roles = search_space.parallel_custom_configs_by_mode.get(deployment_mode, {})
     return parallel_configs_for(
         search_space.model_name,
         search_space.hardware_sku_for(role),
@@ -813,6 +820,15 @@ def _legal_parallel_configs(
         min_gpu_budget=search_space.min_gpu_budget,
         max_seq_len=max_seq_len,
         role_runtime=_runtime_by_role(search_space, backend, deployment_mode),
+        **(
+            {
+                "pinned_shapes_by_role": {
+                    role: {_shape_from_dict(entry) for entry in entries} for role, entries in pinned_roles.items()
+                }
+            }
+            if pinned_roles
+            else {}
+        ),
         role_max_seq_len=_context_by_role(search_space, deployment_mode, max_seq_len),
         **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
         **_engine_memory_kwargs(search_space),
