@@ -327,18 +327,26 @@ def test_fpm_only_staging_keeps_available_operations_and_query_policy(
 @pytest.fixture
 def native_fpm_pin(native_dataset, tmp_path):  # noqa: F811
     """An FPM-only publication matching the small local Llama and its synthetic operation tables."""
+    return _native_fpm_pin(native_dataset[2], tmp_path)
+
+
+def _native_fpm_pin(config, tmp_path):
+    """Publish an FPM-only fixture for a synthetic local model and deployment."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
     from aisim_core.data import Identity, configuration_id
     from aisim_core.data.ensure import DataPin
     from tests.unit.data.test_fpm_library import MANIFEST, RESOURCES, _write_entry_catalog, make_entry
 
-    _, _, config = native_dataset
+    model_config = json.loads((Path(config.model) / "config.json").read_text())
     profile = {
         "schema_version": 1,
         "model": config.model,
         "model_revision": "a" * 40,
-        "architecture": "LlamaForCausalLM",
+        "architecture": model_config["architectures"][0],
         "context_length": 128,
-        "num_experts": 0,
+        "num_experts": model_config.get("num_experts", 0),
         "provenance": "Synthetic routing fixture; not silicon measurements.",
         "deployments": [
             {
@@ -365,9 +373,26 @@ def native_fpm_pin(native_dataset, tmp_path):  # noqa: F811
         sidecar_extra={"configuration_selector": {"tp": 1, "pp": 1, "dp": 1, "moe_tp": 1, "moe_ep": 1, "cp": 1}},
     )
     manifest = json.loads((root / MANIFEST).read_text())
+    if config.backend != "vllm":
+        # The profile helper accepts only vLLM; the published v6 library contract also accepts SGLang.
+        # Declare the synthetic library's actual backend in both rows and sidecar, and rehash its artifacts.
+        parquet = next(root.rglob("fpm_forward_perf.parquet"))
+        table = pq.read_table(parquet)
+        table = table.set_column(
+            table.schema.get_field_index("backend"), "backend", pa.array([config.backend] * len(table))
+        )
+        pq.write_table(table, parquet)
+        metadata = parquet.with_suffix(".metadata.json")
+        document = json.loads(metadata.read_text())
+        document.update(backend=config.backend, parquet_sha256=hashlib.sha256(parquet.read_bytes()).hexdigest())
+        metadata.write_text(json.dumps(document))
+        for artifact in manifest["artifacts"]:
+            if artifact["role"] in {"fpm-library", "fpm-library-metadata"}:
+                data = (root / artifact["path"]).read_bytes()
+                artifact.update(sha256=hashlib.sha256(data).hexdigest(), bytes=len(data))
     identity = Identity(
         hardware="h200_sxm",
-        framework="vllm",
+        framework=config.backend,
         framework_version="1.0",
         operation_family=None,
         model=config.model,
@@ -451,6 +476,101 @@ def test_operation_timing_fetches_operations_with_an_fpm_only_pin(
     opened = list(transport.opened)
     with closing(RustForwardPassPerfModel.best_available(payload, dataset=native_fpm_pin)) as warm:
         assert warm.predict_prefill_latency(1, 4) == cold_prediction
+    assert transport.opened == opened
+
+
+@pytest.mark.parametrize("offline", [False, True])
+@pytest.mark.parametrize("mode", ["auto", "op_level"])
+@pytest.mark.parametrize("role", ["a", "f"])
+def test_afd_operation_timing_with_an_fpm_only_pin(
+    native_dataset,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    offline,
+    mode,
+    role,
+):
+    from dataclasses import replace
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from aisim_core.sdk import RustForwardPassPerfModel, perf_database
+
+    _, systems, config = native_dataset
+    model_config = Path(config.model) / "config.json"
+    model_config.write_text(
+        json.dumps(
+            {
+                **json.loads(model_config.read_text()),
+                "architectures": ["Qwen3MoeForCausalLM"],
+                "model_type": "qwen3_moe",
+                "num_experts": 4,
+                "num_experts_per_tok": 2,
+                "moe_intermediate_size": 16,
+                "decoder_sparse_step": 1,
+                "mlp_only_layers": [],
+            }
+        )
+    )
+    for family in ("gemm", "attention"):
+        directory = systems / f"data/h200_sxm/{family}"
+        (directory / "vllm").rename(directory / "sglang")
+    moe = systems / "data/h200_sxm/moe/sglang/1.0"
+    moe.mkdir(parents=True)
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "moe_dtype": "bfloat16",
+                    "num_tokens": 4,
+                    "hidden_size": 8,
+                    "inter_size": 16,
+                    "topk": 2,
+                    "num_experts": 4,
+                    "moe_tp_size": 1,
+                    "moe_ep_size": 1,
+                    "distribution": "uniform",
+                    "latency": 5.0,
+                }
+            ]
+        ),
+        moe / "moe_perf.parquet",
+    )
+    (systems / "query_versions.yaml").write_text(
+        'schema_version: 1\ndefaults: {sglang: {current: "1.0", previous: null}}\noverrides: {}\n'
+    )
+    published = tmp_path / "afd-published"
+    _build(systems, published)
+    config = replace(config, backend="sglang", afd_pool_role=role, moe_quant_mode="bfloat16")
+    pin = _native_fpm_pin(config, tmp_path)
+    transport = DirTransport(published)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1" if offline else "0")
+    payload = {**config.to_dict(resolve_systems_paths=False), "estimation_mode": mode, "systems_paths": []}
+    if offline:
+        with pytest.raises(MissingDataError, match="not fully cached"):
+            RustForwardPassPerfModel.best_available(payload, dataset=pin)
+        assert transport.opened == []
+        return
+    with (
+        closing(RustForwardPassPerfModel.best_available(config)) as reference,
+        closing(RustForwardPassPerfModel.best_available(payload, dataset=pin)) as model,
+    ):
+        assert model.diagnostics()["provenance"]["selected_estimation_mode"] == "op_level"
+        prediction = model.predict_prefill_latency(1, 4)
+        assert prediction == reference.predict_prefill_latency(1, 4)
+        if role == "f":
+            # The F-pool is exactly one routed MoE layer at the declared 5 ms row; no communication at EP1.
+            assert prediction == pytest.approx(5.0)
+        else:
+            assert prediction >= 7.0  # The synthetic attention row alone is 7 ms.
+    assert transport.opened
+    opened = list(transport.opened)
+    with closing(RustForwardPassPerfModel.best_available(payload, dataset=pin)) as warm:
+        assert warm.predict_prefill_latency(1, 4) == prediction
     assert transport.opened == opened
 
 
@@ -581,6 +701,55 @@ def test_fpm_staging_explicit_default_stays_offline(
         ) == pytest.approx(2.0)
 
 
+@pytest.mark.parametrize("offline", [False, True])
+@pytest.mark.parametrize("default_first", [False, True])
+def test_fpm_staging_resolves_selected_dataset_in_request_order(
+    native_dataset,  # noqa: F811
+    native_fpm_pin,
+    tmp_path,
+    monkeypatch,
+    offline,
+    default_first,
+):
+    from aisim_core.data.ensure import ensure_data
+    from aisim_core.sdk import perf_database
+
+    published, systems, config = native_dataset
+    custom = tmp_path / "custom-hardware"
+    custom.mkdir()
+    definition = yaml.safe_load((systems / "h200_sxm.yaml").read_text())
+    definition["gpu"]["mem_capacity"] -= 1024**3
+    (custom / "h200_sxm.yaml").write_text(yaml.safe_dump(definition))
+    transport = DirTransport(published)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setenv(ds.DATASET_ENV, f"selected/operations@{SHA}")
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1" if offline else "0")
+    payload = {
+        **config.to_dict(resolve_systems_paths=False),
+        "estimation_mode": "fpm_interpolation",
+        "estimator_config": {"fpm_interpolation": {"method": "auto"}},
+        "systems_paths": ["default", str(custom)] if default_first else [str(custom), "default"],
+    }
+    if offline:
+        with pytest.raises(MissingDataError, match="not fully cached"):
+            ensure_data(payload, native_fpm_pin)
+        assert transport.opened == []
+        return
+    expected = systems if default_first else custom
+    staged = Path(ensure_data(payload, native_fpm_pin).config["systems_paths"][0])
+    assert yaml.safe_load((staged / "h200_sxm.yaml").read_text()) == yaml.safe_load(
+        (expected / "h200_sxm.yaml").read_text()
+    )
+    assert transport.opened
+    opened = list(transport.opened)
+    assert ensure_data(payload, native_fpm_pin).config["systems_paths"][0] == str(staged)
+    assert transport.opened == opened
+
+
+@pytest.mark.parametrize("offline", [False, True])
+@pytest.mark.parametrize("fallback_source", ["sdk", "environment-default"])
 @pytest.mark.parametrize("request_tables", [False, True])
 def test_fpm_staging_keeps_sdk_fallback_after_request_roots(
     native_dataset,  # noqa: F811
@@ -588,6 +757,8 @@ def test_fpm_staging_keeps_sdk_fallback_after_request_roots(
     tmp_path,
     monkeypatch,
     request_tables,
+    fallback_source,
+    offline,
 ):
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -595,7 +766,7 @@ def test_fpm_staging_keeps_sdk_fallback_after_request_roots(
     from aisim_core.data.ensure import ensure_data
     from aisim_core.sdk import RustForwardPassPerfModel, perf_database
 
-    _, systems, config = native_dataset
+    published, systems, config = native_dataset
     request_root = tmp_path / "request-hardware"
     request_root.mkdir()
     shutil.copyfile(systems / "h200_sxm.yaml", request_root / "h200_sxm.yaml")
@@ -608,14 +779,26 @@ def test_fpm_staging_keeps_sdk_fallback_after_request_roots(
             row["latency"] = 2.0  # Deliberately distinguish the request's table from the SDK's 1 ms rows.
         pq.write_table(pa.Table.from_pylist(rows), request_root / gemm)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
-    perf_database.set_systems_paths([str(systems)])
     monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
-    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
-    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: pytest.fail("attempted a download"))
+    if fallback_source == "sdk":
+        perf_database.set_systems_paths([str(systems)])
+    else:
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", "default")
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1" if offline else "0")
+    transport = DirTransport(published)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
     payload = {**config.to_dict(resolve_systems_paths=False), "systems_paths": [str(request_root)]}
+    if fallback_source == "environment-default" and offline:
+        with pytest.raises(MissingDataError, match="not fully cached"):
+            ensure_data(payload, native_fpm_pin)
+        assert transport.opened == []
+        return
     staged = Path(ensure_data(payload, native_fpm_pin).config["systems_paths"][0])
-    assert (staged / gemm).read_bytes() == ((request_root if request_tables else systems) / gemm).read_bytes()
-    assert (staged / attention).read_bytes() == (systems / attention).read_bytes()
+    assert bool(transport.opened) == (fallback_source == "environment-default")
+    # Publishing changes Parquet encoding; compare links against the actual selected source bytes.
+    fallback_root = Path(ds.default_systems_path()) if fallback_source == "environment-default" else systems
+    assert (staged / gemm).read_bytes() == ((request_root if request_tables else fallback_root) / gemm).read_bytes()
+    assert (staged / attention).read_bytes() == (fallback_root / attention).read_bytes()
     assert (staged / "query_versions.yaml").read_bytes() == (systems / "query_versions.yaml").read_bytes()
     # Native construction tries complete roots in order; staging instead overlays individual tables. Build the
     # expected first-root-wins input independently so the reference cannot discard the request's GEMM override.

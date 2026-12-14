@@ -958,6 +958,7 @@ def _load(
             config = _drop_generated_roots(_drop_generated_library_path(config))
             sources = list(config.get("systems_paths") or ())
             if not isolate_roots:
+                from aisim_core.data.default_systems import DATASET_ENV
                 from aisim_core.sdk.perf_database import hardware_systems_paths
                 from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
 
@@ -971,18 +972,27 @@ def _load(
                         (isinstance(speculation, Mapping) and speculation.get("kind", "none") != "none")
                         or config.get("nextn", 0) != 0
                         or config.get("encoder_parallel") is not None
+                        or config.get("afd_pool_role") is not None
                     )
                 )
                 if needs_operations:
                     sources = _resolve_forward_pass_systems_paths(tuple(sources), require_directories=False)
                 elif sources:
+                    # Resolve an explicitly selected dataset in place, even on the first cold-cache call.
                     sources = _resolve_forward_pass_systems_paths(
-                        tuple(sources), require_directories=False, cached_default_only=True
+                        tuple(sources),
+                        require_directories=False,
+                        cached_default_only=not bool(os.environ.get(DATASET_ENV)),
                     )
                 if config.get("systems_paths"):
                     # Do not reintroduce an omitted default token when the SDK later serializes the staged request.
                     config = {**config, "systems_paths": list(sources)}
                 # Request roots win, but configured SDK/environment roots still fill missing tables and policies.
+                if needs_operations and config.get("systems_paths"):
+                    # Resolve configured defaults normally; leave an unset implicit fallback to hardware lookup.
+                    sources.extend(
+                        _resolve_forward_pass_systems_paths((), require_directories=False, resolve_default=False)
+                    )
                 sources.extend(hardware_systems_paths(include_packaged=False))
             roots = tuple(
                 str(p) for p in _stageable_roots(sources, output_dir, include_active=False) if not _is_generated_root(p)
