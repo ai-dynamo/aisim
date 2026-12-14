@@ -272,14 +272,22 @@ def _fetch_all(
             if sum(f.bytes or 0 for f in todo.values()) > max_bytes:
                 raise BudgetExceededError(plans[0], max_bytes)
             list(pool.map(lambda f: _download(transport, cache, repo, sha, f), todo.values()))
+    absent: set[str] = set()
     for selection in selections:  # verifies every cached file again; offline, so no transfer can happen here
-        fetch(selection, repo=repo, revision=sha, transport=None, cache=cache, offline=True)
+        try:
+            fetch(selection, repo=repo, revision=sha, transport=None, cache=cache, offline=True)
+        except OfflineMissingError as exc:
+            # A missing earlier selection must not hide corrupt bytes in a later one.
+            absent.update(exc.missing)
     for path in _LOOKUP_FILES:
         if cache.valid(repo, sha, path, None):
             continue
         if offline or transport is None:
-            raise OfflineMissingError([path])
+            absent.add(path)
+            continue
         cache.store(
             repo, sha, path, transport.open_file(repo, sha, path), PlannedFile(path, None, None, "catalog", False)
         )
+    if absent:
+        raise OfflineMissingError(sorted(absent))
     return cache.commit_root(repo, sha), sha

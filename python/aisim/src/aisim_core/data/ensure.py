@@ -958,18 +958,15 @@ def _load(
             config = _drop_generated_roots(_drop_generated_library_path(config))
             sources = list(config.get("systems_paths") or ())
             if not isolate_roots:
-                from aisim_core.data.default_systems import DATASET_ENV, default_systems_path
-                from aisim_core.sdk.perf_database import explicit_systems_paths, hardware_systems_paths
+                from aisim_core.sdk.perf_database import hardware_systems_paths
+                from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
 
-                # An explicitly selected dataset retains normal online/offline resolution. Only the implicit
-                # release default may be omitted on a cold cache for FPM-only use.
-                if (
-                    os.environ.get(DATASET_ENV)
-                    and explicit_systems_paths() is None
-                    and os.environ.get("AICONFIGURATOR_SYSTEMS_PATH", "default").lower() == "default"
-                ):
-                    sources.append(default_systems_path())
-                sources.extend(hardware_systems_paths(include_packaged=False))
+                # An explicit op-level request needs operation tables even when only FPM data is pinned.
+                # Other modes may use hardware alone when the implicit default operation cache is cold.
+                if config.get("estimation_mode") == "op_level":
+                    sources.extend(_resolve_forward_pass_systems_paths((), require_directories=False))
+                else:
+                    sources.extend(hardware_systems_paths(include_packaged=False))
             roots = tuple(
                 str(p) for p in _stageable_roots(sources, output_dir, include_active=False) if not _is_generated_root(p)
             )

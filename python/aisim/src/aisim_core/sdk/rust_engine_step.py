@@ -1180,7 +1180,11 @@ def _is_default_systems_roots(roots: Iterable[str]) -> bool:
 
 
 def _resolve_forward_pass_systems_paths(
-    entries: tuple[str, ...], *, require_directories: bool = True, resolve_default: bool = True
+    entries: tuple[str, ...],
+    *,
+    require_directories: bool = True,
+    resolve_default: bool = True,
+    cached_default_only: bool = False,
 ) -> list[str]:
     env_root = os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
     if not entries:
@@ -1204,14 +1208,16 @@ def _resolve_forward_pass_systems_paths(
         if not isinstance(entry, str) or not entry.strip():
             raise ValueError("systems_paths entries must be nonempty strings")
         if entry.lower() == "default":
-            if resolve_default:
-                path = _default_systems_root()
-            else:
+            # Hardware-only lookup may omit an uncached implicit default. Schema normalization must retain
+            # explicit tokens and their order even when unset roots are left for dataset selection to fill.
+            if cached_default_only:
                 from aisim_core.data.default_systems import available_default_systems_path
 
                 path = available_default_systems_path()
                 if path is None:
                     continue
+            else:
+                path = _default_systems_root()
         else:
             path = os.path.abspath(os.path.expanduser(entry))
         if require_directories and not os.path.isdir(path):

@@ -9,6 +9,7 @@ import json
 import re
 import shutil
 import tomllib
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,7 @@ import yaml
 
 from aisim_core.data import default_systems as ds
 from aisim_core.data.ensure import MissingDataError
+from tests.unit.data.test_ensure_op_latency import native_dataset  # noqa: F401 (fixture reuse)
 
 pytestmark = pytest.mark.unit
 
@@ -171,6 +173,34 @@ def test_available_default_rejects_corrupt_cached_operations(published):
         ds.available_default_systems_path()
 
 
+@pytest.mark.parametrize("invalid", ["later-hardware", "lookup", None])
+def test_available_default_checks_every_selection_before_omitting_partial_data(tree, tmp_path, invalid):
+    from aisim_core.data.fetch import Cache
+
+    shutil.copytree(tree / "data/h200_sxm", tree / "data/b200_sxm")
+    published = tmp_path / "two-hardware"
+    _build(tree, published)
+    composed = Path(ds.default_systems_path(transport=DirTransport(published)))
+    shutil.rmtree(composed)
+    ds.clear_default_systems_cache()
+    cached = Cache().commit_root("o/n", SHA)
+    first = cached / "data/op-latency/b200_sxm/gemm/vllm/1.0/gemm_perf.parquet"
+    first.unlink()
+    if invalid is not None:
+        later = (
+            "data/op-latency/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet"
+            if invalid == "later-hardware"
+            else ds._LOOKUP_FILES[-1]
+        )
+        (cached / later).write_bytes(b"corrupt")
+        with pytest.raises(MissingDataError) as error:
+            ds.available_default_systems_path()
+        assert first.relative_to(cached).as_posix() in error.value.__cause__.missing
+        assert later in error.value.__cause__.missing
+    else:
+        assert ds.available_default_systems_path() is None
+
+
 @pytest.fixture
 def synthetic_fpm_pin(tmp_path, monkeypatch):
     from aisim_core.data.ensure import DataPin
@@ -262,6 +292,139 @@ def test_fpm_only_staging_keeps_available_operations_and_query_policy(
     else:
         assert not (staged / "query_versions.yaml").exists()
     _assert_synthetic_prefill(result.config)
+
+
+@pytest.fixture
+def native_fpm_pin(native_dataset, tmp_path):  # noqa: F811
+    """An FPM-only publication matching the small local Llama and its synthetic operation tables."""
+    from aisim_core.data import Identity, configuration_id
+    from aisim_core.data.ensure import DataPin
+    from tests.unit.data.test_fpm_library import MANIFEST, RESOURCES, _write_entry_catalog, make_entry
+
+    _, _, config = native_dataset
+    profile = {
+        "schema_version": 1,
+        "model": config.model,
+        "model_revision": "a" * 40,
+        "architecture": "LlamaForCausalLM",
+        "context_length": 128,
+        "num_experts": 0,
+        "provenance": "Synthetic routing fixture; not silicon measurements.",
+        "deployments": [
+            {
+                "system": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": "1.0",
+                "tp": 1,
+                "dp": 1,
+                "moe_tp": 1,
+                "moe_ep": 1,
+                "gemm_quant_mode": "bfloat16",
+                "moe_quant_mode": "bfloat16",
+                "fmha_quant_mode": "bfloat16",
+                "comm_quant_mode": "half",
+                "kv_cache_dtype": "bfloat16",
+            }
+        ],
+    }
+    root = tmp_path / "native-fpm"
+    make_entry(root, profile, resources=RESOURCES)
+    manifest = json.loads((root / MANIFEST).read_text())
+    identity = Identity(
+        hardware="h200_sxm",
+        framework="vllm",
+        framework_version="1.0",
+        operation_family=None,
+        model=config.model,
+        effective_settings={},
+        unresolved_identity=None,
+        parallelism={"aggregated": {"tp": 1, "moe_tp": 1}},
+        parallelism_complete=True,
+        precision={"kv_cache": "bfloat16", "weights": "bfloat16"},
+    )
+    manifest.update(
+        identity=identity.model_dump(), configuration_id=configuration_id("fpm", "execution-profile", identity)
+    )
+    (root / MANIFEST).write_text(json.dumps(manifest))
+    _write_entry_catalog(root)
+    return DataPin(local_root=root, categories=("fpm",), cache_dir=tmp_path / "fpm-cache")
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_explicit_op_level_fetches_operations_with_an_fpm_only_pin(
+    native_dataset,  # noqa: F811
+    native_fpm_pin,
+    monkeypatch,
+    offline,
+):
+    from aisim_core.sdk import RustForwardPassPerfModel, perf_database
+
+    published, _, config = native_dataset
+    transport = DirTransport(published)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    payload = config.to_dict(resolve_systems_paths=False)
+    payload.pop("systems_paths")
+    payload["fallback_policy"] = "deny"
+    if offline:
+        monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+        with pytest.raises(MissingDataError, match="not fully cached"):
+            RustForwardPassPerfModel.best_available(payload, dataset=native_fpm_pin)
+        assert transport.opened == []
+        return
+    with closing(RustForwardPassPerfModel.best_available(payload, dataset=native_fpm_pin)) as model:
+        provenance = model.diagnostics()["provenance"]
+        staged = Path(provenance["selected_systems_root"])
+        assert provenance["selected_estimation_mode"] == "op_level"
+        assert (staged / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").is_file()
+        # The synthetic layer has a declared 7 ms attention row, plus positive GEMM and other costs.
+        assert model.predict_prefill_latency(1, 4) >= 7.0
+    assert transport.opened
+
+
+@pytest.mark.parametrize("default_first", [False, True])
+def test_normalization_with_a_saved_pin_preserves_explicit_root_order(
+    native_dataset,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    default_first,
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from aisim.main import main
+    from aisim_core.sdk import RustForwardPassPerfModel, perf_database
+
+    published, systems, config = native_dataset
+    custom = tmp_path / "custom"
+    shutil.copytree(systems, custom)
+    # Make the competing root observably different: only its declared latency cells change, by 10x.
+    for path in (custom / "data").rglob("*.parquet"):
+        table = pq.read_table(path)
+        table = table.set_column(
+            table.schema.get_field_index("latency"), "latency", pa.array([v * 10 for v in table["latency"].to_pylist()])
+        )
+        pq.write_table(table, path)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: DirTransport(published))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    # A saved source makes normalize_config defer unset defaults, while named roots must retain their priority.
+    assert main(["init", "--on-demand", "--repo", "other/source", "--revision", "c" * 40]) == 0
+    payload = config.to_dict(resolve_systems_paths=False)
+    payload["systems_paths"] = ["default", str(custom)] if default_first else [str(custom), "default"]
+    normalized = RustForwardPassPerfModel.normalize_config(payload)
+    default = ds.default_systems_path()
+    assert normalized["systems_paths"] == ([default, str(custom)] if default_first else [str(custom), default])
+    # Check serialized normalization through the real native consumer, not just the helper's path list.
+    with (
+        closing(RustForwardPassPerfModel.best_available(payload)) as raw,
+        closing(RustForwardPassPerfModel.best_available(json.loads(json.dumps(normalized)))) as rebuilt,
+    ):
+        assert rebuilt.predict_prefill_latency(1, 4) == raw.predict_prefill_latency(1, 4)
+        assert Path(rebuilt.diagnostics()["provenance"]["selected_systems_root"]) == (
+            Path(default) if default_first else custom
+        )
 
 
 def test_explicit_systems_paths_skip_the_dataset(tmp_path):
@@ -375,7 +538,9 @@ def test_default_environment_hardware_lookup_is_offline(published, tmp_path, mon
         assert (staged / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").is_file() == (source != "cold")
 
 
-def test_local_dataset_hardware_reaches_collector_and_generator(published, monkeypatch):
+@pytest.mark.parametrize("source", ["local", "remote", "cached"])
+@pytest.mark.parametrize("environment_default", [False, True])
+def test_selected_dataset_hardware_reaches_collector_and_generator(published, monkeypatch, source, environment_default):
     from types import SimpleNamespace
 
     from collector.fpm_forward.memory_admission import _estimate_dtype
@@ -421,8 +586,20 @@ def test_local_dataset_hardware_reaches_collector_and_generator(published, monke
     dataset_path.write_text(json.dumps(dataset))
 
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
-    monkeypatch.setenv(ds.LOCAL_ENV, str(published))
+    if environment_default:
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", "default")
+    else:
+        monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    transport = DirTransport(published)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    if source == "local":
+        monkeypatch.setenv(ds.LOCAL_ENV, str(published))
+    else:
+        monkeypatch.setenv(ds.DATASET_ENV, f"o/n@{SHA}")
+        if source == "cached":
+            ds.default_systems_path()
+            ds.clear_default_systems_cache()
+            transport.opened.clear()
     profile, _, _ = _pure_tp_collection_profile()
     profile["deployments"][0]["resources"]["weights_bytes"] = 127_000_000_000  # + three 1 GB bounds = 130 GB
     capability = SimpleNamespace(dtype=SimpleNamespace(fmha_by_kv_dtype={"fp8": "fp8"}), aic_database_version="0.25.1")
@@ -448,6 +625,19 @@ def test_local_dataset_hardware_reaches_collector_and_generator(published, monke
     # The documented 1.5x weight budget is 135 GB: two 120 GB GPUs are required.
     assert params["params"]["agg"]["tensor_parallel_size"] == 2
     assert perf_database.explicit_systems_paths() is None  # hardware lookup leaves SDK state unresolved.
+    assert bool(transport.opened) == (source == "remote")
+
+
+@pytest.mark.parametrize("environment_default", [False, True])
+def test_explicit_operation_dataset_hardware_fails_when_offline_uncached(
+    cold_offline, monkeypatch, environment_default
+):
+    monkeypatch.setenv(ds.DATASET_ENV, f"o/n@{SHA}")
+    if environment_default:
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", "default")
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: pytest.fail("offline download"))
+    with pytest.raises(MissingDataError, match="not fully cached"):
+        cold_offline.hardware_systems_paths()
 
 
 def test_default_download_transport_is_a_base_dependency():

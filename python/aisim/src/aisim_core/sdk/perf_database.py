@@ -180,17 +180,25 @@ def get_systems_paths() -> list[str]:
 
 
 def hardware_systems_paths(*, include_packaged: bool = True) -> list[str]:
-    """Find active, local/cached default, then packaged hardware definitions without downloading.
+    """Find active, local/cached default, then packaged hardware definitions.
 
     ``include_packaged=False`` returns only the selected operation roots, so staging can use the packaged
-    hardware fallback without importing its version policy or operation tables.
+    hardware fallback without importing its version policy or operation tables. The implicit default never
+    downloads here; an explicitly selected operation dataset retains normal online/offline resolution.
     """
-    from aisim_core.data.default_systems import available_default_systems_path
+    from aisim_core.data.default_systems import DATASET_ENV, available_default_systems_path
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
     from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
 
-    active = _resolve_forward_pass_systems_paths((), require_directories=False, resolve_default=False)
-    if explicit_systems_paths() is None and "AICONFIGURATOR_SYSTEMS_PATH" not in os.environ:
+    selected_dataset = bool(os.environ.get(DATASET_ENV))
+    unset = explicit_systems_paths() is None and "AICONFIGURATOR_SYSTEMS_PATH" not in os.environ
+    active = _resolve_forward_pass_systems_paths(
+        ("default",) if selected_dataset and unset else (),
+        require_directories=False,
+        resolve_default=False,
+        cached_default_only=not selected_dataset,
+    )
+    if not selected_dataset and unset:
         available = available_default_systems_path()
         if available is not None:
             active.append(available)

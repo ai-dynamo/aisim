@@ -300,7 +300,14 @@ dataset revision pinned in `aisim_core/data/op_latency_pin.json` (a full commit 
 release): every `op-latency` entry is downloaded into the data cache, hash-verified, and written next to the
 packaged specs, profiles and version tables as one root that later processes reuse. The first use downloads about
 235 MB, under the 256 MiB auto-download threshold (files are fetched concurrently); a warm cache makes no
-network request. Missing, corrupt or offline-uncached data raises `missing-data`; there is no packaged fallback.
+network request. Missing, corrupt or offline-uncached operation data raises `missing-data`; there is no
+packaged fallback for operation tables.
+
+FPM-only hardware lookup can use packaged hardware definitions when the implicit default operation root is
+uncached. Local or cached operation roots still take precedence. An explicit `AISIM_OP_LATENCY_DATASET` selection
+retains normal online/offline resolution, and an explicit `op_level` request resolves operation tables even when
+the dataset pin loads only FPM data. Explicit `systems_paths` entries (including `default`) retain their order
+through configuration normalization.
 
 | Setting | Effect |
 |---|---|
