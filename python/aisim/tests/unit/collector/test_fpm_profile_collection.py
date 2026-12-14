@@ -334,6 +334,34 @@ def _onboard_collection_plan(tmp_path, document, overrides=None):
     )
 
 
+@pytest.mark.parametrize("root_source", ["environment", "sdk"])
+@pytest.mark.parametrize("target_override", [False, True])
+def test_onboarding_keeps_packaged_hardware_after_active_roots(
+    tmp_path, monkeypatch, no_models_or_timing_data, root_source, target_override
+):
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    active = tmp_path / "systems"
+    active.mkdir()
+    (active / "b200_sxm.yaml").write_bytes((PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml").read_bytes())
+    target = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml").read_text())
+    if target_override:
+        target["gpu"]["mem_capacity"] = 123_000_000_000
+        (active / "h200_sxm.yaml").write_text(yaml.safe_dump(target))
+    if root_source == "environment":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(active))
+    else:
+        monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(active)])
+
+    plan = _onboard_collection_plan(tmp_path, _multimodal_config())
+    assert len(plan.cells) == 2
+    capacities = {
+        estimate.gpu_capacity_bytes for decision in plan.topology_memory_admission for estimate in decision.estimates
+    }
+    assert capacities == {int(target["gpu"]["mem_capacity"])}
+
+
 @pytest.mark.parametrize("declare_text_architecture", [False, True])
 @pytest.mark.parametrize(
     "wrapper_fields",

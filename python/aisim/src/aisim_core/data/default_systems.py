@@ -114,6 +114,33 @@ def resolved_default_systems_path() -> str | None:
         return None
 
 
+def available_default_systems_path() -> str | None:
+    """Compose local or cached operation data without downloading; return ``None`` only for an uncached default.
+
+    Explicit local data and corrupt cached data still fail verification. FPM-only staging may omit unavailable
+    default operation data, but must retain its tables and lookup policies when they are already available.
+    """
+    repo, revision, local, _, cache_dir, max_bytes = _settings(os.environ)
+    settings = (repo, revision, local, True, cache_dir, max_bytes)
+    key = (*settings, None)
+    if key not in _resolved:
+        try:
+            _resolved[key] = str(_compose(*settings, transport=None))
+        except MissingDataError as exc:
+            if local is None:
+                cause = exc.__cause__
+                if isinstance(cause, RevisionError):
+                    return None
+                if isinstance(cause, OfflineMissingError):
+                    # The cache reports both absent and invalid files as misses. Existing invalid bytes must
+                    # remain an error, rather than silently changing the selected estimator or version policy.
+                    cached = Cache(cache_dir).commit_root(repo, revision)
+                    if not any((cached / path).exists() for path in cause.missing):
+                        return None
+            raise
+    return _resolved[key]
+
+
 def clear_default_systems_cache() -> None:
     """Forget composed roots held by this process (tests); the on-disk cache is untouched."""
     _resolved.clear()

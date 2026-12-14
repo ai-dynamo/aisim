@@ -129,6 +129,119 @@ def test_local_override_that_is_not_a_dataset_fails(tmp_path, monkeypatch):
         ds.default_systems_path()
 
 
+def test_available_default_does_not_download_on_a_cold_cache(monkeypatch):
+    from aisim_core.data.fetch import HfTransport
+
+    monkeypatch.setattr(HfTransport, "__init__", lambda *_a, **_k: pytest.fail("attempted a download"))
+    assert ds.available_default_systems_path() is None
+
+
+@pytest.mark.parametrize("source", ["local", "cached"])
+def test_available_default_preserves_operation_data(published, monkeypatch, source):
+    if source == "local":
+        monkeypatch.setenv(ds.LOCAL_ENV, str(published))
+    else:
+        ds.default_systems_path(transport=DirTransport(published))
+        ds.clear_default_systems_cache()  # cached on disk, as in a new process
+    root = Path(ds.available_default_systems_path())
+    assert (root / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").is_file()
+    assert (root / "query_versions.yaml").is_file()
+    monkeypatch.setattr(ds, "_compose", lambda *_a, **_k: pytest.fail("recomposed an unchanged root"))
+    assert ds.available_default_systems_path() == str(root)
+
+
+def test_available_default_rejects_an_invalid_local_override(tmp_path, monkeypatch):
+    monkeypatch.setenv(ds.LOCAL_ENV, str(tmp_path))
+    with pytest.raises(MissingDataError, match="dataset-layout"):
+        ds.available_default_systems_path()
+
+
+def test_available_default_rejects_corrupt_cached_operations(published):
+    from aisim_core.data.fetch import Cache
+
+    composed = Path(ds.default_systems_path(transport=DirTransport(published)))
+    shutil.rmtree(composed)
+    ds.clear_default_systems_cache()
+    cached = Cache().commit_root("o/n", SHA)
+    (cached / "data/op-latency/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").write_bytes(b"corrupt")
+    with pytest.raises(MissingDataError):
+        ds.available_default_systems_path()
+
+
+@pytest.mark.parametrize("source", ["local", "cached", "cold"])
+def test_fpm_only_staging_keeps_available_operations_and_query_policy(published, tmp_path, monkeypatch, source):
+    from aisim_core.data.ensure import DataPin, ensure_data
+    from aisim_core.sdk import RustForwardPassPerfModel, perf_database, utils
+    from tests.unit.data.test_fpm_library import RESOURCES, _write_entry_catalog, make_entry, user_config
+
+    # Original synthetic profile and rows exercise native construction without private checkpoint metadata.
+    profile = {
+        "schema_version": 1,
+        "model": "MiniMaxAI/MiniMax-M2.7",
+        "model_revision": "a" * 40,
+        "architecture": "SyntheticDecoderForCausalLM",
+        "context_length": 8192,
+        "num_experts": 64,
+        "provenance": "Synthetic routing fixture; not silicon measurements.",
+        "deployments": [
+            {
+                "system": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": "0.25.1",
+                "tp": 4,
+                "dp": 1,
+                "moe_tp": 4,
+                "moe_ep": 1,
+                "gemm_quant_mode": "fp8_block",
+                "moe_quant_mode": "fp8_block",
+                "fmha_quant_mode": "bfloat16",
+                "comm_quant_mode": "half",
+                "kv_cache_dtype": "fp8",
+            }
+        ],
+    }
+    root = tmp_path / "fpm"
+    make_entry(root, profile, resources=RESOURCES)
+    _write_entry_catalog(root)
+    if source == "local":
+        monkeypatch.setenv(ds.LOCAL_ENV, str(published))
+    elif source == "cached":
+        ds.default_systems_path(transport=DirTransport(published))
+        ds.clear_default_systems_cache()
+    if source != "cold":
+        policy = Path(ds.available_default_systems_path()) / "query_versions.yaml"
+        policy.write_text("schema_version: 1\ndefaults: {vllm: {current: '0.25.1'}}\n")
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AIC_ALLOW_UNLISTED_VERSIONS", raising=False)
+    if source == "cold":
+        # The packaged version policy is independent of the FPM-only hardware lookup under test.
+        monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
+    monkeypatch.setattr(
+        utils,
+        "_download_hf_json",
+        lambda _model, name, **_kwargs: {"architectures": [profile["architecture"]]} if name == "config.json" else None,
+    )
+    pin = DataPin(local_root=root, categories=("fpm",), cache_dir=tmp_path / "fpm-cache")
+    config = user_config(profile)
+    result = ensure_data(config, pin)
+    staged = Path(result.config["systems_paths"][0])
+    table = staged / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet"
+    assert table.is_file() == (source != "cold")
+    if source != "cold":
+        assert (staged / "query_versions.yaml").read_bytes() == policy.read_bytes()
+        # This FPM version is admitted by the local policy, independently of the packaged slots.
+        assert perf_database.get_version_slots("h200_sxm", "vllm", [str(staged)])["current"] == "0.25.1"
+    model = RustForwardPassPerfModel.best_available(result.config)
+    try:
+        # The independently declared synthetic prefill row is 2 ms.
+        assert model.estimate_forward_pass_time_ms(
+            [{"scheduled_requests": {"num_prefill_requests": 1, "sum_prefill_tokens": 1}}]
+        ) == pytest.approx(2.0)
+    finally:
+        model.close()
+
+
 def test_explicit_systems_paths_skip_the_dataset(tmp_path):
     from aisim_core.sdk import perf_database as pdb
 

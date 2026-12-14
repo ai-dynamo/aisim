@@ -951,8 +951,16 @@ def _load(
             config = _drop_generated_roots(_drop_generated_library_path(config))
             sources = list(config.get("systems_paths") or ())
             if not isolate_roots:
-                from aisim_core.sdk.perf_database import hardware_systems_paths
+                from aisim_core.data.default_systems import available_default_systems_path
+                from aisim_core.sdk.perf_database import explicit_systems_paths, hardware_systems_paths
 
+                # Hardware-only lookup must not replace available operation tables or their version policy.
+                # Explicit SDK/environment roots already select the operation source; otherwise retain the
+                # local or warm default without fetching a cold operation dataset just to stage an FPM pin.
+                if explicit_systems_paths() is None and "AICONFIGURATOR_SYSTEMS_PATH" not in os.environ:
+                    available = available_default_systems_path()
+                    if available is not None:
+                        sources.append(available)
                 sources.extend(hardware_systems_paths())
             roots = tuple(
                 str(p) for p in _stageable_roots(sources, output_dir, include_active=False) if not _is_generated_root(p)
