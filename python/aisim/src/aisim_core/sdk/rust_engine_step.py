@@ -560,9 +560,15 @@ class RustForwardPassPerfModel:
             )
         )
         roots = config.systems_paths if isinstance(config, ForwardPassPerfModelConfig) else config.get("systems_paths")
-        if roots and any(root.lower() == "default" for root in roots) and _is_generated_root(roots[0]):
+        if (
+            roots
+            and not _carries_state_snapshot(normalized.get("estimator_config"))
+            and any(root.lower() == "default" for root in roots)
+            and _is_generated_root(roots[0])
+        ):
             # Rust validates the current staged inputs, which omit default for hardware-only FPM construction.
             # The public result is reusable: restore authored defaults in order without fetching them now.
+            # Snapshots retain Rust's resolved roots, including relocated packed performance data.
             normalized["systems_paths"] = _resolve_forward_pass_systems_paths(
                 tuple(roots), require_directories=False, preserve_default_tokens=True
             )

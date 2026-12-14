@@ -334,6 +334,58 @@ def test_online_auto_with_an_fpm_only_pin_preserves_operation_priority(
     assert transport.opened == opened
 
 
+@pytest.mark.parametrize("explicit_default", [False, True])
+def test_online_fpm_miss_with_allow_preserves_operation_fallback(
+    native_dataset,  # noqa: F811
+    native_fpm_pin,
+    tmp_path,
+    monkeypatch,
+    explicit_default,
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from aisim_core.sdk import RustForwardPassPerfModel, perf_database
+
+    _, systems, config = native_dataset
+    attention = systems / "data/h200_sxm/attention/vllm/1.0/context_attention_perf.parquet"
+    rows = pq.read_table(attention).to_pylist()
+    pq.write_table(pa.Table.from_pylist([*rows, {**rows[0], "attn_dtype": "fp8"}]), attention)
+    published = tmp_path / "fp8-operations"
+    _build(systems, published)
+    transport = DirTransport(published)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    payload = {
+        **config.to_dict(resolve_systems_paths=False),
+        "estimation_mode": "fpm_interpolation",
+        "fallback_policy": "allow",
+        # The FPM library is BF16-only; operation data explicitly includes the FP8 request.
+        "fmha_quant_mode": "fp8",
+        "systems_paths": ["default"] if explicit_default else [],
+    }
+    with (
+        closing(
+            RustForwardPassPerfModel.best_available(
+                {**payload, "estimation_mode": "op_level", "fallback_policy": "deny", "systems_paths": [str(systems)]}
+            )
+        ) as reference,
+        closing(RustForwardPassPerfModel.best_available(payload, dataset=native_fpm_pin)) as cold,
+    ):
+        assert cold.diagnostics()["provenance"]["selected_estimation_mode"] == "op_level"
+        # The synthetic attention row contributes 7 ms; remaining operations add positive time.
+        prediction = reference.predict_prefill_latency(1, 4)
+        assert prediction >= 7.0
+        assert cold.predict_prefill_latency(1, 4) == prediction
+    assert transport.opened
+    opened = list(transport.opened)
+    with closing(RustForwardPassPerfModel.best_available(payload, dataset=native_fpm_pin)) as warm:
+        assert warm.diagnostics()["provenance"]["selected_estimation_mode"] == "op_level"
+        assert warm.predict_prefill_latency(1, 4) == prediction
+    assert transport.opened == opened
+
+
 @pytest.mark.parametrize("source", ["local", "cached", "cold"])
 def test_fpm_only_staging_keeps_available_operations_and_query_policy(
     published, monkeypatch, source, synthetic_fpm_pin
@@ -1073,6 +1125,59 @@ def test_cold_fpm_config_can_later_request_operation_timing(
         assert model.diagnostics()["provenance"]["selected_estimation_mode"] == "op_level"
         assert model.predict_prefill_latency(1, 4) >= 7.0  # The declared attention row alone is 7 ms.
     assert transport.opened
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_packed_fpm_snapshot_keeps_owned_roots_for_capacity(
+    native_dataset,  # noqa: F811
+    native_fpm_pin,
+    tmp_path,
+    monkeypatch,
+    typed,
+):
+    from aisim.capacity import materialize_aic_num_gpu_blocks
+    from aisim_core.data.ensure import ensure_data
+    from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, perf_database
+    from aisim_core.sdk.rust_engine_step import _snapshot_config
+
+    _, _, config = native_dataset
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: pytest.fail("attempted a download"))
+    staged = ensure_data(
+        {
+            **config.to_dict(resolve_systems_paths=False),
+            "estimation_mode": "fpm_interpolation",
+            "systems_paths": ["default"],
+        },
+        native_fpm_pin,
+    )
+    with closing(RustForwardPassPerfModel.best_available(staged.config)) as model:
+        model.save_state_snapshot(tmp_path / "packed", include_perf_db=True)
+    shutil.move(tmp_path / "packed", tmp_path / "relocated")
+    saved = _snapshot_config(tmp_path / "relocated")
+
+    def capacity(request):
+        return materialize_aic_num_gpu_blocks(
+            {"timing_model": {"type": "external", "provider": "aic", "config": request}}
+        )
+
+    expected = capacity(saved)["num_gpu_blocks"]
+    assert expected > 0
+    request = {**saved, "systems_paths": staged.config["systems_paths"]}
+    assert request["systems_paths"][-1] == "default"
+    shutil.rmtree(request["systems_paths"][0])
+    normalized = RustForwardPassPerfModel.normalize_config(ForwardPassPerfModelConfig(**request) if typed else request)
+    packed_root = str(tmp_path / "relocated" / "perf_db" / "systems")
+    assert normalized["systems_paths"] == [packed_root]
+    with closing(RustForwardPassPerfModel.best_available(request)) as restored:
+        assert restored.diagnostics()["provenance"]["config"]["systems_paths"] == [packed_root]
+        # The packed synthetic library still provides its declared 2 ms prefill row.
+        assert restored.predict_prefill_latency(1, 1) == pytest.approx(2.0)
+    lowered = capacity(request)
+    assert lowered["timing_model"]["config"]["systems_paths"] == [packed_root]
+    assert lowered["num_gpu_blocks"] == expected
 
 
 @pytest.mark.parametrize("invalid_root", ["missing", "file", "empty", "default-missing"])
