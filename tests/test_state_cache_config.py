@@ -1370,8 +1370,19 @@ def test_default_state_estimate_preserves_estimator_identity(local_k3_prediction
         assert getattr(config.engine.workers, role).kv_cache.state_cache is None
 
 
-@pytest.mark.parametrize("scope", ["engine", "worker"])
-@pytest.mark.parametrize("nested_architecture", [False, True])
+@pytest.mark.parametrize(
+    "scope,nested_architecture",
+    [
+        ("engine", False),
+        ("engine", True),
+        ("worker", False),
+        ("worker", True),
+        ("pd_prefill_shared", False),
+        ("pd_decode_shared", False),
+        ("pd_prefill_separate", False),
+        ("pd_decode_separate", False),
+    ],
+)
 def test_default_state_estimate_preserves_snapshot_cache_geometry(
     local_k3_prediction, tmp_path, scope, nested_architecture, recwarn
 ):
@@ -1443,9 +1454,17 @@ def test_default_state_estimate_preserves_snapshot_cache_geometry(
         ],
     }
     worker["scheduler"] = {"max_batched_tokens": 128, "max_sequences": 8}
-    request = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw)).backend_deployment.agg_engine_args[
-        "timing_model"
-    ]["config"]
+    snapshot_role = scope.split("_")[1] if scope.startswith("pd_") else "aggregated"
+    if snapshot_role != "aggregated":
+        # A fictional linear profile accepts fixed blocks, including a shared typed cache.
+        # It still excludes its role from default state insertion, just like a grouped profile.
+        resources = engine["fpm_profile"]["deployments"][0]["resources"]
+        resources.pop("cache_groups")
+        resources.update(cache_layout="linear", kv_bytes_per_token=32)
+        _to_pd(raw)
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw)).backend_deployment
+    args = getattr(deployment, "agg_engine_args" if snapshot_role == "aggregated" else f"{snapshot_role}_engine_args")
+    request = args["timing_model"]["config"]
     # Replay strips these capacity controls before constructing its timing model too.
     for name in (
         "gpu_memory_utilization",
@@ -1456,28 +1475,56 @@ def test_default_state_estimate_preserves_snapshot_cache_geometry(
         request.pop(name, None)
     model = RustForwardPassPerfModel.best_available(request)
     try:
-        model.tune_with_fpms(
-            [
+        iterations = []
+        for index in range(120):
+            prefill = snapshot_role != "decode" and (snapshot_role == "prefill" or index % 3 != 0)
+            decode = snapshot_role != "prefill" and (snapshot_role == "decode" or index % 3 != 1)
+            iterations.append(
                 [
                     {
                         "version": 1,
                         "wall_time": 0.001 + index * 0.000001,
                         "scheduled_requests": {
-                            "num_prefill_requests": int(index % 3 != 0),
-                            "sum_prefill_tokens": 32 * (index + 1) if index % 3 != 0 else 0,
-                            "num_decode_requests": 1 + index % 8 if index % 3 != 1 else 0,
-                            "sum_decode_kv_tokens": 64 * (index + 1) if index % 3 != 1 else 0,
+                            "num_prefill_requests": int(prefill),
+                            "sum_prefill_tokens": 32 * (index + 1) if prefill else 0,
+                            "num_decode_requests": 1 + index % 8 if decode else 0,
+                            "sum_decode_kv_tokens": 64 * (index + 1) if decode else 0,
                         },
                     }
                 ]
-                for index in range(120)
-            ]
-        )
+            )
+        model.tune_with_fpms(iterations)
         assert model.readiness_report()["ready"]
         saved = model.save_state_snapshot(tmp_path / "snapshot")
     finally:
         model.close()
     del engine["fpm_profile"]
+    if scope.startswith("pd_"):
+        _, snapshot_role, ownership = scope.split("_")
+        workers = engine["workers"]
+        for role in ("prefill", "decode"):
+            workers[role]["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 64}
+        workers[snapshot_role]["timing"]["estimator_config"] = saved["estimator_config"]
+        estimated_role = "decode" if snapshot_role == "prefill" else "prefill"
+        workers[estimated_role]["timing"].update(estimation_mode="op_level", database_mode="SOL")
+        if ownership == "shared":
+            cache = KvCachePredictionConfig.model_validate(worker["kv_cache"])
+            for role in ("prefill", "decode"):
+                workers[role]["kv_cache"] = cache
+        config = CorePredictionConfig.model_validate(raw)
+        assert (config.engine.workers.prefill.kv_cache is config.engine.workers.decode.kv_cache) == (
+            ownership == "shared"
+        )
+        before = config.model_copy(deep=True)
+        # A snapshot owns one role's cache; default sizing cannot bridge the mixed case,
+        # even when the caller supplied the same typed cache for both roles.
+        with pytest.raises(ValueError, match="default estimate.*both prefill and decode"):
+            run_prediction(config, stack="engine", runner_factory=EngineReplayRunnerFactory())
+        assert config == before
+        assert config.engine.workers.prefill.kv_cache.state_cache is None
+        assert config.engine.workers.decode.kv_cache.state_cache is None
+        assert not [warning for warning in recwarn if "estimates state at" in str(warning.message)]
+        return
     if scope == "engine":
         engine["estimator_config"] = saved["estimator_config"]
     else:

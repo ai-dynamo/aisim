@@ -630,9 +630,12 @@ def _with_default_state_cache(engine: EnginePredictionConfig) -> tuple[EnginePre
     estimated = engine.model_copy(deep=True)
     try:
         for role in roles:
-            cache = getattr(estimated.workers, role).kv_cache
+            worker = getattr(estimated.workers, role)
+            # Deep-copying the engine preserves aliases between roles. Isolate this cache so
+            # inserting state cannot change a peer excluded by its fitted FPM resources.
+            cache = worker.kv_cache.model_copy(deep=True)
             cache.state_cache = StateCachePredictionConfig()
-            type(cache).model_validate(cache)
+            worker.kv_cache = type(cache).model_validate(cache)
         return type(engine).model_validate(estimated), frozenset(roles)
     except ValueError as error:
         raise _default_state_cache_error(engine, error) from error
@@ -666,9 +669,11 @@ def _resolve_state_cache(
             f"kv_cache.state_cache. This prediction estimates state at {size['bytes_per_request']} bytes "
             f"per request per rank and reserves {size['state_blocks']} cache blocks "
             f"({size['allocated_bytes_per_request']} bytes per request per rank). No measurement of this deployment "
-            "confirms the estimate, so treat results that depend on cache capacity as unverified. To replace "
-            "it, set kv_cache.state_cache.bytes_per_request to the state the engine allocates, together with "
-            "a numeric logical kv_cache.block_size and numeric per-rank kv_cache.bytes_per_token."
+            "confirms the estimate, so treat results that depend on cache capacity or P/D transfer latency "
+            "as unverified. With KV transfer bandwidth configured, Replay adds the estimated prefill state "
+            "bytes to the handoff payload, which can affect time to first token even with ample cache capacity. "
+            "To replace it, set kv_cache.state_cache.bytes_per_request to the state the engine allocates, "
+            "together with a numeric logical kv_cache.block_size and numeric per-rank kv_cache.bytes_per_token."
         )
         warnings.warn(warning, UserWarning, stacklevel=2)
         size = {**size, "source": "default_estimate", "warning": warning}

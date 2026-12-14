@@ -1093,8 +1093,11 @@ measurement of the deployment. The published Example A timing-only FPM profile
 does not record the state an engine allocated. Other FPM profiles can record
 grouped state-cache geometry in their resources, which Replay uses instead of
 this estimate. Treat results that use the estimate and depend on cache capacity,
-such as the admitted concurrency of a full pool, as unverified. To replace the
-estimate, read the state allocation from the running
+such as the admitted concurrency of a full pool, or P/D transfer latency as
+unverified. When KV transfer bandwidth is configured, Replay adds the estimated
+prefill state bytes to the handoff payload. The estimate can therefore affect
+time to first token even with ample cache capacity. To replace the estimate,
+read the state allocation from the running
 engine and set `state_cache.bytes_per_request` with numeric `block_size` and
 `bytes_per_token`. Please contribute a measured allocation, with the deployment
 it came from, through an AISim issue or pull request
