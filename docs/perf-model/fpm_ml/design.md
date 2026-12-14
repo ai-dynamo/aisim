@@ -191,11 +191,12 @@ The SGLang hook also writes these optional fields into `scheduled_requests`. The
 not model features. They describe what a step contained under speculative decoding
 and where its time went, which the measured-SD-round and SD-approximation comparison
 in [whole-forward.md](../methods/whole-forward.md) needs. Records without the source
-data keep the defaults (zero or empty); the Dynamo vLLM hook leaves them at the
-defaults.
+data keep the SGLang defaults (zero or empty). The Dynamo vLLM hook also
+reports speculation when its scheduler exposes a fixed MTP configuration.
 
 | Field | Meaning |
 | --- | --- |
+| `spec_verify_width_is_limit` | The Dynamo vLLM hook sets this to `true`. A fixed MTP depth of *k* has a maximum verify width of *k* + 1. Each request's scheduled width is in `extend_lengths`. A disabled configuration records two zero counts. If the fixed depth is unavailable, vLLM omits both counts. |
 | `spec_num_steps`, `spec_num_draft_tokens` | Speculative configuration of the step; 0 when speculation is off. When the result carries its verify width (`result.speculative_num_draft_tokens`, SGLang 0.5.23+), both come from that forward (steps = width - 1 for the chain configurations the adaptive controller runs); otherwise from the live `_active_spec_config_snapshot`, which the adaptive controller may already have switched. |
 | `spec_accept_lengths[i]` | Tokens committed by request *i* in a speculative decode step, bonus token included (`result.accept_lens`, or the grammar-retained run). 0 for a row that finished or was retracted while the forward was in flight, which SGLang does not settle. Decode steps only (prefill results can carry placeholder lengths). Read only when already on the CPU, so the hook adds no device synchronization; empty otherwise. |
 | `device_time_s_by_category` | Seconds of device time per DeviceTimer category (`decode`, `extend`, `target_verify`, `eagle_draft`, `eagle_draft_extend`, ...). On SGLang 0.5.23+ the hook sums the intervals of the record's own batch result, so the categories add up to the intervals' device time; `wall_time` is the span of those intervals, so it also includes any gaps between them and can exceed the category sum. Before 0.5.23 it adds one DeviceTimer reporter and drains it at each record, covering the same intervals as `wall_time`. |

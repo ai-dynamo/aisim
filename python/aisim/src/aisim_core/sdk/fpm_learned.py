@@ -1038,7 +1038,7 @@ def _require_verify_widths(iterations: Sequence[Sequence[dict[str, Any]]], depth
     """Per-request decode widths must match the query replay sends at ``depth``.
 
     Replay queries each decode request at its verify width: ``depth + 1``, or 1 without speculation. Steps
-    that record the capture hook's depth fields (SGLang, ``full``) must list the full width. vLLM may schedule
+    that record an exact verify width (SGLang) must list the full width. vLLM may schedule
     a shorter width near token or context limits, so other MTP captures may list 1 to ``depth + 1`` but need at
     least one decode-only request wider than 1; the stock SGLang decode hook lists 1 for every request. A
     decode-only step's every listed width must be allowed. A mixed step's lists do not mark which requests
@@ -1048,8 +1048,6 @@ def _require_verify_widths(iterations: Sequence[Sequence[dict[str, Any]]], depth
     the lists carry, which only lowers the remainder.
     Aggregate-only captures carry no widths.
     """
-    low = depth + 1 if full else 1
-    expected = f"{depth + 1}" if low == depth + 1 else f"1 to {depth + 1}"
     widest = None
     for index, metrics_by_rank in enumerate(iterations):
         for fpm in metrics_by_rank:
@@ -1058,6 +1056,8 @@ def _require_verify_widths(iterations: Sequence[Sequence[dict[str, Any]]], depth
             pairs = _request_pairs(sched)
             if not decodes or pairs is None:
                 continue
+            low = depth + 1 if full and sched.get("spec_verify_width_is_limit") is not True else 1
+            expected = f"{depth + 1}" if low == depth + 1 else f"1 to {depth + 1}"
             widths = [extend for extend, _ in pairs]
             allowed = [width for width in widths if low <= width <= depth + 1]
             if int(sched.get("num_prefill_requests", 0)):

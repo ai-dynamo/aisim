@@ -72,7 +72,7 @@ worker role uses (see
 [Train](learned-forward-pass-model.md#2-train)). It checks each step's
 per-request extend lengths against that depth, since replay queries a decode
 request at its verify width: 1 without MTP; exactly `nextn + 1` for steps that
-record the hook's depth fields (SGLang); and 1 to `nextn + 1` for other MTP
+record the full verify width (SGLang); and 1 to `nextn + 1` for other MTP
 steps (vLLM), of which at least one decode-only request must be wider than 1.
 Every width of a decode-only step must be allowed. A mixed step's lists do not
 mark which requests decode (vLLM sorts them by KV length), so at least

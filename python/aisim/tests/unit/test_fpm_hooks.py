@@ -391,7 +391,8 @@ def test_sglang_hook_is_noop_when_native(fake_sglang):
     assert sglang.patch_sglang_metrics_reporter(reporter) is False
 
 
-def test_dynamo_vllm_hook_adds_sorted_lists(monkeypatch):
+@pytest.fixture
+def dynamo_scheduler(monkeypatch):
     fpm = _stock_fpm_module("dynamo.common.forward_pass_metrics")
     sched_mod = types.ModuleType("dynamo.vllm.instrumented_scheduler")
     sched_mod.ScheduledRequestMetrics = fpm.ScheduledRequestMetrics
@@ -402,7 +403,9 @@ def test_dynamo_vllm_hook_adds_sorted_lists(monkeypatch):
 
         def _extract_scheduled(self, output):
             return sched_mod.ScheduledRequestMetrics(
-                num_prefill_requests=2, sum_prefill_tokens=600, num_decode_requests=2
+                num_prefill_requests=len(output.scheduled_new_reqs),
+                num_decode_requests=len(output.scheduled_cached_reqs.req_ids),
+                sum_decode_kv_tokens=sum(output.scheduled_cached_reqs.num_computed_tokens),
             )
 
     sched_mod.InstrumentedScheduler = InstrumentedScheduler
@@ -411,6 +414,10 @@ def test_dynamo_vllm_hook_adds_sorted_lists(monkeypatch):
     monkeypatch.setitem(sys.modules, fpm.__name__, fpm)
     monkeypatch.setitem(sys.modules, sched_mod.__name__, sched_mod)
     assert dynamo_vllm.patch_dynamo_vllm_instrumented_scheduler(sched_mod) is True
+    return InstrumentedScheduler()
+
+
+def test_dynamo_vllm_hook_adds_sorted_lists(dynamo_scheduler):
     output = types.SimpleNamespace(
         scheduled_new_reqs=[
             types.SimpleNamespace(req_id="a", num_computed_tokens=0),
@@ -419,12 +426,63 @@ def test_dynamo_vllm_hook_adds_sorted_lists(monkeypatch):
         scheduled_cached_reqs=types.SimpleNamespace(req_ids=["c", "d"], num_computed_tokens=[9000, 100]),
         num_scheduled_tokens={"a": 500, "c": 100, "d": 1},
     )
-    m = InstrumentedScheduler()._extract_scheduled(output)
+    m = dynamo_scheduler._extract_scheduled(output)
     # sorted by past desc, then extend desc; bench decode request gets extend 1
     assert m.past_kv_lengths == [9000, 5000, 100, 0]
     assert m.extend_lengths == [100, 1, 1, 500]
     assert m.num_prefill_requests == 2
-    assert request_fields.has_request_fields(sched_mod.ScheduledRequestMetrics)
+    assert request_fields.has_request_fields(type(m))
+
+
+def _vllm_decode(scheduler, width, past=100):
+    output = types.SimpleNamespace(
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=types.SimpleNamespace(req_ids=["a"], num_computed_tokens=[past]),
+        num_scheduled_tokens={"a": width},
+    )
+    metrics = scheduler._extract_scheduled(output)
+    return {"wall_time": 0.01, "scheduled_requests": msgspec.msgpack.decode(msgspec.msgpack.encode(metrics))}
+
+
+def test_vllm_mtp_capture_trains_at_configured_depth(dynamo_scheduler):
+    pytest.importorskip("sklearn")
+    from aisim_core.sdk.fpm_learned import train, training_nextn
+
+    spec = types.SimpleNamespace(method="mtp", num_speculative_tokens=1)
+    dynamo_scheduler.vllm_config = types.SimpleNamespace(speculative_config=spec)
+    rows = [[_vllm_decode(dynamo_scheduler, 1 + (i % 2), past=100 + i)] for i in range(20)]
+    scheduled = rows[0][0]["scheduled_requests"]
+    assert (scheduled["spec_num_steps"], scheduled["spec_num_draft_tokens"]) == (1, 2)
+    assert train(rows, "aggregated", nextn=1, max_iter=2)["metadata"]["nextn"] == 1
+    with pytest.raises(ValueError, match="does not match"):
+        training_nextn(rows, nextn=0)
+    with pytest.raises(ValueError, match="contradict"):
+        training_nextn(rows + [[_vllm_decode(dynamo_scheduler, 3)]])
+
+
+def test_vllm_capture_distinguishes_missing_depth_from_disabled(dynamo_scheduler):
+    from aisim_core.sdk.fpm_learned import training_nextn
+
+    for config in (
+        None,
+        types.SimpleNamespace(speculative_config=types.SimpleNamespace(method="mtp")),
+        types.SimpleNamespace(
+            speculative_config=types.SimpleNamespace(
+                method="mtp", num_speculative_tokens=2, num_speculative_tokens_per_batch_size=[(1, 8, 1)]
+            )
+        ),
+    ):
+        dynamo_scheduler.vllm_config = config
+        row = _vllm_decode(dynamo_scheduler, 2)
+        assert "spec_num_steps" not in row["scheduled_requests"]
+        assert "spec_num_draft_tokens" not in row["scheduled_requests"]
+        assert training_nextn([[row]], nextn=1) == 1
+    dynamo_scheduler.vllm_config = types.SimpleNamespace(speculative_config=None)
+    row = _vllm_decode(dynamo_scheduler, 1)
+    assert row["scheduled_requests"]["spec_num_steps"] == row["scheduled_requests"]["spec_num_draft_tokens"] == 0
+    assert training_nextn([[row]]) == 0
+    with pytest.raises(ValueError, match="does not match"):
+        training_nextn([[row]], nextn=1)
 
 
 def test_post_import_patcher_runs_patch_after_module_exec(tmp_path, monkeypatch):
