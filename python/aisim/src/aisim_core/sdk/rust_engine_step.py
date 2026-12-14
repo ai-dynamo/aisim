@@ -1110,12 +1110,19 @@ def _names_systems_paths(config: ForwardPassPerfModelConfig | Mapping[str, Any])
 
 
 def _forward_pass_config_json(
-    config: ForwardPassPerfModelConfig | Mapping[str, Any], *, resolve_default_systems_paths: bool = True
+    config: ForwardPassPerfModelConfig | Mapping[str, Any],
+    *,
+    resolve_default_systems_paths: bool = True,
+    include_systems_paths: bool = True,
 ) -> str:
     payload = (
         config.to_dict(resolve_systems_paths=False) if isinstance(config, ForwardPassPerfModelConfig) else dict(config)
     )
-    if payload.get("estimation_mode") not in {"fpm_regression", "fpm_learned"} or payload.get("systems_paths"):
+    if not include_systems_paths:
+        # Identity-only preflight must keep SDK wire conversions without opening operation roots or expanding
+        # a literal default. The original request retains its ordered roots for subsequent data staging.
+        payload["systems_paths"] = []
+    elif payload.get("estimation_mode") not in {"fpm_regression", "fpm_learned"} or payload.get("systems_paths"):
         # A snapshot owns its packed performance data; Rust points those paths
         # into the snapshot before it reads them.
         payload["systems_paths"] = _resolve_forward_pass_systems_paths(

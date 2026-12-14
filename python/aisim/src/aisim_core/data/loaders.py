@@ -491,10 +491,13 @@ def _resolve_library_resources(
             metadata = None  # No requested deployment to match against the selector.
         else:
             from aisim_core import RustForwardPassPerfModel
+            from aisim_core.sdk.rust_engine_step import _forward_pass_config_json
 
             # Ask Rust for canonical defaults and aliases without Python's operation-root expansion.
             # Selector matching needs identity only, including during preflight before staging has attached a root.
-            normalized = json.loads(RustForwardPassPerfModel.normalize_config(json.dumps(out, allow_nan=False)))
+            normalized = json.loads(
+                RustForwardPassPerfModel.normalize_config(_forward_pass_config_json(out, include_systems_paths=False))
+            )
             deployment = {
                 **normalized,
                 "dp": normalized["attention_dp"],

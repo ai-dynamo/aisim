@@ -386,14 +386,27 @@ def native_fpm_pin(native_dataset, tmp_path):  # noqa: F811
 
 
 @pytest.mark.parametrize("offline", [False, True])
-@pytest.mark.parametrize("mode", ["op_level", "auto"])
+@pytest.mark.parametrize(
+    "request_settings",
+    [
+        {"estimation_mode": "op_level"},
+        {"forward_model": "op_level"},
+        {"estimation_mode": "auto", "speculation": {"kind": "ngram", "params": {"num_speculative_tokens": 2}}},
+        {
+            "estimation_mode": "fpm_interpolation",
+            "fallback_policy": "allow",
+            "speculation": {"kind": "ngram", "params": {"num_speculative_tokens": 2}},
+        },
+        {"estimation_mode": "auto", "nextn": 2},
+    ],
+)
 @pytest.mark.parametrize("explicit_root", [False, True])
 def test_operation_timing_fetches_operations_with_an_fpm_only_pin(
     native_dataset,  # noqa: F811
     native_fpm_pin,
     monkeypatch,
     offline,
-    mode,
+    request_settings,
     explicit_root,
 ):
     from aisim_core.sdk import RustForwardPassPerfModel, perf_database
@@ -405,12 +418,11 @@ def test_operation_timing_fetches_operations_with_an_fpm_only_pin(
     monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
     payload = config.to_dict(resolve_systems_paths=False)
     payload.pop("systems_paths")
-    payload["estimation_mode"] = mode
+    payload.pop("estimation_mode")
     payload["fallback_policy"] = "deny"
+    payload.update(request_settings)
     if explicit_root:
         payload["systems_paths"] = [str(systems)]
-    if mode == "auto":
-        payload["speculation"] = {"kind": "ngram", "params": {"num_speculative_tokens": 2}}
     if offline:
         monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     if offline and not explicit_root:
@@ -418,10 +430,11 @@ def test_operation_timing_fetches_operations_with_an_fpm_only_pin(
             RustForwardPassPerfModel.best_available(payload, dataset=native_fpm_pin)
         assert transport.opened == []
         return
+    reference_payload = {k: v for k, v in payload.items() if k != "forward_model"}
     with (
         closing(
             RustForwardPassPerfModel.best_available(
-                {**payload, "estimation_mode": "op_level", "systems_paths": [str(systems)]}
+                {**reference_payload, "estimation_mode": "op_level", "systems_paths": [str(systems)]}
             )
         ) as reference,
         closing(RustForwardPassPerfModel.best_available(payload, dataset=native_fpm_pin)) as model,
@@ -443,6 +456,7 @@ def test_operation_timing_fetches_operations_with_an_fpm_only_pin(
 
 @pytest.mark.parametrize("environment_default", [False, True])
 @pytest.mark.parametrize("pin_source", ["programmatic", "environment"])
+@pytest.mark.parametrize("transfer_policy", [None, "xshape"])
 def test_fpm_resource_selector_preflight_is_offline(
     native_dataset,  # noqa: F811
     native_fpm_pin,
@@ -450,6 +464,7 @@ def test_fpm_resource_selector_preflight_is_offline(
     capsys,
     environment_default,
     pin_source,
+    transfer_policy,
 ):
     from aisim.main import main
     from aisim_core.data.ensure import ensure_data
@@ -466,6 +481,8 @@ def test_fpm_resource_selector_preflight_is_offline(
     payload.pop("systems_paths")
     payload["estimation_mode"] = "fpm_interpolation"
     payload["estimator_config"] = {"fpm_interpolation": {"method": "auto"}}
+    if transfer_policy is not None:
+        payload["transfer_policy"] = transfer_policy
     assert not payload.get("fpm_profile")  # The sidecar must resolve resources by selector, without an inline profile.
     if pin_source == "programmatic":
         result = ensure_data(payload, native_fpm_pin)
@@ -477,6 +494,145 @@ def test_fpm_resource_selector_preflight_is_offline(
         monkeypatch.setenv("AISIM_DATA_CATEGORIES", "fpm")
         assert main(["perf-model", "check", json.dumps(payload), "--format", "json"]) == 0
         assert json.loads(capsys.readouterr().out)["ok"]
+
+
+@pytest.mark.parametrize("transfer_policy", [None, "xshape"])
+def test_fpm_loader_selector_accepts_sdk_wire_inputs(
+    native_dataset,  # noqa: F811
+    native_fpm_pin,
+    tmp_path,
+    monkeypatch,
+    transfer_policy,
+):
+    from aisim_core.data.loaders import FpmLoader
+    from aisim_core.sdk import perf_database
+    from tests.unit.data.test_fpm_library import MANIFEST
+
+    published, _, config = native_dataset
+    ds.default_systems_path(transport=DirTransport(published))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: pytest.fail("attempted a download"))
+    payload = {
+        **config.to_dict(resolve_systems_paths=False),
+        "estimation_mode": "fpm_interpolation",
+        "systems_paths": ["default"],
+        "transfer_policy": transfer_policy,
+    }
+    with closing(
+        FpmLoader().load(
+            native_fpm_pin.local_root, MANIFEST, output_dir=tmp_path / "loaded", config=payload, require_resources=True
+        )
+    ) as loaded:
+        assert loaded.resources.source == "metadata"
+        assert (loaded.systems_root / "h200_sxm.yaml").is_file()
+
+
+@pytest.mark.parametrize("source", ["cold", "cached"])
+@pytest.mark.parametrize("root_order", ["default", "default-custom", "custom-default"])
+def test_fpm_staging_explicit_default_stays_offline(
+    native_dataset,  # noqa: F811
+    native_fpm_pin,
+    tmp_path,
+    monkeypatch,
+    source,
+    root_order,
+):
+    from aisim_core.data.ensure import ensure_data
+    from aisim_core.sdk import RustForwardPassPerfModel, perf_database
+
+    published, systems, config = native_dataset
+    if source == "cached":
+        ds.default_systems_path(transport=DirTransport(published))
+        ds.clear_default_systems_cache()
+    custom = tmp_path / "custom-hardware"
+    custom.mkdir()
+    definition = yaml.safe_load((systems / "h200_sxm.yaml").read_text())
+    definition["gpu"]["mem_capacity"] -= 1024**3
+    (custom / "h200_sxm.yaml").write_text(yaml.safe_dump(definition))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: pytest.fail("attempted a download"))
+    roots = {
+        "default": ["default"],
+        "default-custom": ["default", str(custom)],
+        "custom-default": [str(custom), "default"],
+    }[root_order]
+    payload = {
+        **config.to_dict(resolve_systems_paths=False),
+        "estimation_mode": "fpm_interpolation",
+        "estimator_config": {"fpm_interpolation": {"method": "auto"}},
+        "systems_paths": roots,
+    }
+    result = ensure_data(payload, native_fpm_pin)
+    staged = Path(result.config["systems_paths"][0])
+    custom_wins = root_order == "custom-default" or (root_order == "default-custom" and source == "cold")
+    expected = custom if custom_wins else systems
+    assert yaml.safe_load((staged / "h200_sxm.yaml").read_text()) == yaml.safe_load(
+        (expected / "h200_sxm.yaml").read_text()
+    )
+    assert (staged / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").is_file() == (source == "cached")
+    with closing(RustForwardPassPerfModel.best_available(payload, dataset=native_fpm_pin)) as model:
+        assert model.readiness_report()["ready"]
+        # make_entry declares a synthetic prefill row of 2 ms at one request and one token.
+        assert model.estimate_forward_pass_time_ms(
+            [{"scheduled_requests": {"num_prefill_requests": 1, "sum_prefill_tokens": 1}}]
+        ) == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize("request_tables", [False, True])
+def test_fpm_staging_keeps_sdk_fallback_after_request_roots(
+    native_dataset,  # noqa: F811
+    native_fpm_pin,
+    tmp_path,
+    monkeypatch,
+    request_tables,
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from aisim_core.data.ensure import ensure_data
+    from aisim_core.sdk import RustForwardPassPerfModel, perf_database
+
+    _, systems, config = native_dataset
+    request_root = tmp_path / "request-hardware"
+    request_root.mkdir()
+    shutil.copyfile(systems / "h200_sxm.yaml", request_root / "h200_sxm.yaml")
+    gemm = Path("data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet")
+    attention = Path("data/h200_sxm/attention/vllm/1.0/context_attention_perf.parquet")
+    if request_tables:
+        (request_root / gemm).parent.mkdir(parents=True)
+        rows = pq.read_table(systems / gemm).to_pylist()
+        for row in rows:
+            row["latency"] = 2.0  # Deliberately distinguish the request's table from the SDK's 1 ms rows.
+        pq.write_table(pa.Table.from_pylist(rows), request_root / gemm)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    perf_database.set_systems_paths([str(systems)])
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: pytest.fail("attempted a download"))
+    payload = {**config.to_dict(resolve_systems_paths=False), "systems_paths": [str(request_root)]}
+    staged = Path(ensure_data(payload, native_fpm_pin).config["systems_paths"][0])
+    assert (staged / gemm).read_bytes() == ((request_root if request_tables else systems) / gemm).read_bytes()
+    assert (staged / attention).read_bytes() == (systems / attention).read_bytes()
+    assert (staged / "query_versions.yaml").read_bytes() == (systems / "query_versions.yaml").read_bytes()
+    # Native construction tries complete roots in order; staging instead overlays individual tables. Build the
+    # expected first-root-wins input independently so the reference cannot discard the request's GEMM override.
+    reference_root = tmp_path / "reference-systems"
+    shutil.copytree(systems, reference_root)
+    if request_tables:
+        shutil.copyfile(request_root / gemm, reference_root / gemm)
+    with (
+        closing(
+            RustForwardPassPerfModel.best_available({**payload, "systems_paths": [str(reference_root)]})
+        ) as reference,
+        closing(RustForwardPassPerfModel.best_available(payload, dataset=native_fpm_pin)) as model,
+    ):
+        assert model.diagnostics()["provenance"]["selected_estimation_mode"] == "op_level"
+        prediction = model.predict_prefill_latency(1, 4)
+        assert prediction >= 7.0  # The independent synthetic attention row is 7 ms.
+        assert prediction == reference.predict_prefill_latency(1, 4)
 
 
 @pytest.mark.parametrize("default_first", [False, True])

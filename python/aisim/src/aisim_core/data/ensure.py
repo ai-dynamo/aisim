@@ -963,19 +963,27 @@ def _load(
 
                 # Auto still needs operation inputs for features that whole-forward timing cannot price.
                 # This only resolves data; Rust retains estimator validation and selection.
-                mode = config.get("estimation_mode", "auto")
+                mode = config.get("estimation_mode", config.get("forward_model", "auto"))
                 speculation = config.get("speculation")
                 needs_operations = mode == "op_level" or (
-                    mode == "auto"
+                    (mode == "auto" or config.get("fallback_policy") == "allow")
                     and (
                         (isinstance(speculation, Mapping) and speculation.get("kind", "none") != "none")
+                        or config.get("nextn", 0) != 0
                         or config.get("encoder_parallel") is not None
                     )
                 )
                 if needs_operations:
                     sources = _resolve_forward_pass_systems_paths(tuple(sources), require_directories=False)
-                else:
-                    sources.extend(hardware_systems_paths(include_packaged=False))
+                elif sources:
+                    sources = _resolve_forward_pass_systems_paths(
+                        tuple(sources), require_directories=False, cached_default_only=True
+                    )
+                if config.get("systems_paths"):
+                    # Do not reintroduce an omitted default token when the SDK later serializes the staged request.
+                    config = {**config, "systems_paths": list(sources)}
+                # Request roots win, but configured SDK/environment roots still fill missing tables and policies.
+                sources.extend(hardware_systems_paths(include_packaged=False))
             roots = tuple(
                 str(p) for p in _stageable_roots(sources, output_dir, include_active=False) if not _is_generated_root(p)
             )
