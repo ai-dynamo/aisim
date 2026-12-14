@@ -3516,7 +3516,7 @@ def test_the_key_and_the_staging_read_the_same_active_roots(root, profile, tmp_p
     first, second = (_systems_root_with_tables(tmp_path, name, {f"gemm/vllm/0.25.1/{name}.txt": b"x"}) for name in "ab")
     reads = []
 
-    def changing_roots():  # the active roots change after the first read
+    def changing_roots(**_kwargs):  # the active roots change after the first read
         reads.append(1)
         return [str(first if len(reads) == 1 else second)]
 

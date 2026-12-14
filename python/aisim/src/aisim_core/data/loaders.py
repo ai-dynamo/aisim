@@ -292,19 +292,27 @@ class FpmLoader(Loader):
         require_resources: bool = False,
         systems_paths: tuple[str, ...] | None = None,
         isolate_systems_roots: bool = False,
+        system_definition: str | Path | None = None,
     ) -> FpmData:
         """Verify and stage an entry; ``output_dir`` receives the staged ``systems`` root (library kind).
 
         ``require_resources`` raises :class:`FpmResourcesPendingError` when neither the user's ``fpm_profile`` nor the
         sidecar supplies resources, naming the fields to supply. Without it, a library without resources still loads
         for timing queries. ``isolate_systems_roots`` stages from ``systems_paths`` alone, without the active systems
-        roots as fallbacks.
+        roots as fallbacks. ``system_definition`` supplies hardware only, without adding an operation-data root.
         """
         root = Path(root)
         peek = Manifest.model_validate_json(_file(root, manifest_path).read_bytes())
         if any(a.role == ROLE_LIBRARY for a in peek.artifacts):
             return self._load_library(
-                root, manifest_path, output_dir, config, require_resources, systems_paths, isolate_systems_roots
+                root,
+                manifest_path,
+                output_dir,
+                config,
+                require_resources,
+                systems_paths,
+                isolate_systems_roots,
+                system_definition,
             )
         manifest = self.read_manifest(root, manifest_path, config)
         profiles = [a for a in manifest.artifacts if a.role == "fpm-profile"]
@@ -325,6 +333,7 @@ class FpmLoader(Loader):
         require_resources: bool,
         systems_paths: tuple[str, ...] | None,
         isolate_systems_roots: bool = False,
+        system_definition: str | Path | None = None,
     ) -> FpmData:
         user_profile = (config or {}).get("fpm_profile")
         if user_profile is not None and not isinstance(user_profile, Mapping):
@@ -388,6 +397,7 @@ class FpmLoader(Loader):
                 metadata_sha256=sidecar.sha256,
                 artifact_id=library.artifact_id,
                 include_active_roots=not isolate_systems_roots,
+                system_definition=system_definition,
             )
         except FpmContractError as exc:
             raise LoaderError(str(exc)) from exc

@@ -76,7 +76,14 @@ from aisim_core.data.fetch import (
     fetch_support,
     resolve_revision,
 )
-from aisim_core.data.fpm_library import PREDICTION_ROLES, STAGED_MARKER, _stageable_roots, staged_inputs_digest
+from aisim_core.data.fpm_library import (
+    PREDICTION_ROLES,
+    STAGED_MARKER,
+    FpmContractError,
+    _stageable_roots,
+    _system_definition,
+    staged_inputs_digest,
+)
 from aisim_core.data.loaders import LOADERS, FpmData, LoaderError
 from aisim_core.data.op_schema import DATA_PREFIX, QUERY_VERSIONS_NAME
 from aisim_core.data.op_tree import (
@@ -951,20 +958,28 @@ def _load(
             config = _drop_generated_roots(_drop_generated_library_path(config))
             sources = list(config.get("systems_paths") or ())
             if not isolate_roots:
-                from aisim_core.data.default_systems import available_default_systems_path
+                from aisim_core.data.default_systems import DATASET_ENV, default_systems_path
                 from aisim_core.sdk.perf_database import explicit_systems_paths, hardware_systems_paths
 
-                # Hardware-only lookup must not replace available operation tables or their version policy.
-                # Explicit SDK/environment roots already select the operation source; otherwise retain the
-                # local or warm default without fetching a cold operation dataset just to stage an FPM pin.
-                if explicit_systems_paths() is None and "AICONFIGURATOR_SYSTEMS_PATH" not in os.environ:
-                    available = available_default_systems_path()
-                    if available is not None:
-                        sources.append(available)
-                sources.extend(hardware_systems_paths())
+                # An explicitly selected dataset retains normal online/offline resolution. Only the implicit
+                # release default may be omitted on a cold cache for FPM-only use.
+                if (
+                    os.environ.get(DATASET_ENV)
+                    and explicit_systems_paths() is None
+                    and os.environ.get("AICONFIGURATOR_SYSTEMS_PATH", "default").lower() == "default"
+                ):
+                    sources.append(default_systems_path())
+                sources.extend(hardware_systems_paths(include_packaged=False))
             roots = tuple(
                 str(p) for p in _stageable_roots(sources, output_dir, include_active=False) if not _is_generated_root(p)
             )
+            # The package supplies only a hardware definition, never policies or tables missing from selected roots.
+            try:
+                definition = _system_definition(
+                    entry.identity.hardware, [*roots, *([] if isolate_roots else [PACKAGED_SYSTEMS_DIR])]
+                )
+            except FpmContractError as exc:
+                raise LoaderError(str(exc)) from exc
             # The key covers the ordered roots and the copies and links the build would make, so a definition edited in
             # place, or a table that now resolves to another root, gets its own directory rather than replacing the
             # one an earlier configuration still points at. An unchanged plan reuses its directory.
@@ -974,7 +989,11 @@ def _load(
             inputs = {
                 "roots": roots,
                 "staged": staged_inputs_digest(
-                    entry.identity.hardware, entry.identity.framework, entry.identity.framework_version, roots
+                    entry.identity.hardware,
+                    entry.identity.framework,
+                    entry.identity.framework_version,
+                    roots,
+                    system_definition=definition,
                 ),
                 "pair": pair,
             }
@@ -989,6 +1008,7 @@ def _load(
                 config=config,
                 systems_paths=roots,
                 isolate_systems_roots=True,
+                system_definition=definition,
             )
         manifest = read_entry_manifest(root, entry, config, loader)  # then verifies every declared artifact
         # Keyed by content: a configuration ID names an identity, so a dataset republished in place with corrected

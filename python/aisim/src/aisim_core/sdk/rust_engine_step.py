@@ -1203,7 +1203,17 @@ def _resolve_forward_pass_systems_paths(
     for entry in entries:
         if not isinstance(entry, str) or not entry.strip():
             raise ValueError("systems_paths entries must be nonempty strings")
-        path = _default_systems_root() if entry.lower() == "default" else os.path.abspath(os.path.expanduser(entry))
+        if entry.lower() == "default":
+            if resolve_default:
+                path = _default_systems_root()
+            else:
+                from aisim_core.data.default_systems import available_default_systems_path
+
+                path = available_default_systems_path()
+                if path is None:
+                    continue
+        else:
+            path = os.path.abspath(os.path.expanduser(entry))
         if require_directories and not os.path.isdir(path):
             raise ValueError(f"forward-pass systems path is not a directory: {path}")
         if path not in resolved:

@@ -3,13 +3,16 @@
 
 """The default systems root is composed from the pinned dataset, never from packaged tables."""
 
+import hashlib
 import importlib.util
+import json
 import re
 import shutil
 import tomllib
 from pathlib import Path
 
 import pytest
+import yaml
 
 from aisim_core.data import default_systems as ds
 from aisim_core.data.ensure import MissingDataError
@@ -168,10 +171,10 @@ def test_available_default_rejects_corrupt_cached_operations(published):
         ds.available_default_systems_path()
 
 
-@pytest.mark.parametrize("source", ["local", "cached", "cold"])
-def test_fpm_only_staging_keeps_available_operations_and_query_policy(published, tmp_path, monkeypatch, source):
-    from aisim_core.data.ensure import DataPin, ensure_data
-    from aisim_core.sdk import RustForwardPassPerfModel, perf_database, utils
+@pytest.fixture
+def synthetic_fpm_pin(tmp_path, monkeypatch):
+    from aisim_core.data.ensure import DataPin
+    from aisim_core.sdk import perf_database, utils
     from tests.unit.data.test_fpm_library import RESOURCES, _write_entry_catalog, make_entry, user_config
 
     # Original synthetic profile and rows exercise native construction without private checkpoint metadata.
@@ -203,6 +206,40 @@ def test_fpm_only_staging_keeps_available_operations_and_query_policy(published,
     root = tmp_path / "fpm"
     make_entry(root, profile, resources=RESOURCES)
     _write_entry_catalog(root)
+    monkeypatch.setattr(
+        utils,
+        "_download_hf_json",
+        lambda _model, name, **_kwargs: {"architectures": [profile["architecture"]]} if name == "config.json" else None,
+    )
+    pin = DataPin(local_root=root, categories=("fpm",), cache_dir=tmp_path / "fpm-cache")
+    config = user_config(profile)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AIC_ALLOW_UNLISTED_VERSIONS", raising=False)
+    return config, pin
+
+
+def _assert_synthetic_prefill(config):
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    model = RustForwardPassPerfModel.best_available(config)
+    try:
+        # The independently declared synthetic prefill row is 2 ms.
+        assert model.estimate_forward_pass_time_ms(
+            [{"scheduled_requests": {"num_prefill_requests": 1, "sum_prefill_tokens": 1}}]
+        ) == pytest.approx(2.0)
+    finally:
+        model.close()
+
+
+@pytest.mark.parametrize("source", ["local", "cached", "cold"])
+def test_fpm_only_staging_keeps_available_operations_and_query_policy(
+    published, monkeypatch, source, synthetic_fpm_pin
+):
+    from aisim_core.data.ensure import ensure_data
+    from aisim_core.sdk import perf_database
+
+    config, pin = synthetic_fpm_pin
     if source == "local":
         monkeypatch.setenv(ds.LOCAL_ENV, str(published))
     elif source == "cached":
@@ -214,16 +251,6 @@ def test_fpm_only_staging_keeps_available_operations_and_query_policy(published,
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
     monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
     monkeypatch.delenv("AIC_ALLOW_UNLISTED_VERSIONS", raising=False)
-    if source == "cold":
-        # The packaged version policy is independent of the FPM-only hardware lookup under test.
-        monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
-    monkeypatch.setattr(
-        utils,
-        "_download_hf_json",
-        lambda _model, name, **_kwargs: {"architectures": [profile["architecture"]]} if name == "config.json" else None,
-    )
-    pin = DataPin(local_root=root, categories=("fpm",), cache_dir=tmp_path / "fpm-cache")
-    config = user_config(profile)
     result = ensure_data(config, pin)
     staged = Path(result.config["systems_paths"][0])
     table = staged / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet"
@@ -232,14 +259,9 @@ def test_fpm_only_staging_keeps_available_operations_and_query_policy(published,
         assert (staged / "query_versions.yaml").read_bytes() == policy.read_bytes()
         # This FPM version is admitted by the local policy, independently of the packaged slots.
         assert perf_database.get_version_slots("h200_sxm", "vllm", [str(staged)])["current"] == "0.25.1"
-    model = RustForwardPassPerfModel.best_available(result.config)
-    try:
-        # The independently declared synthetic prefill row is 2 ms.
-        assert model.estimate_forward_pass_time_ms(
-            [{"scheduled_requests": {"num_prefill_requests": 1, "sum_prefill_tokens": 1}}]
-        ) == pytest.approx(2.0)
-    finally:
-        model.close()
+    else:
+        assert not (staged / "query_versions.yaml").exists()
+    _assert_synthetic_prefill(result.config)
 
 
 def test_explicit_systems_paths_skip_the_dataset(tmp_path):
@@ -248,6 +270,184 @@ def test_explicit_systems_paths_skip_the_dataset(tmp_path):
     explicit = tmp_path / "mine"
     explicit.mkdir()
     assert pdb._normalize_systems_paths([str(explicit)]) == [str(explicit)]  # nothing fetched, no pin read
+
+
+@pytest.mark.parametrize("source", ["sdk", "environment", "config"])
+@pytest.mark.parametrize("has_target", [False, True])
+def test_fpm_staging_does_not_invent_missing_operation_policies(
+    tmp_path, monkeypatch, synthetic_fpm_pin, source, has_target
+):
+    from aisim_core.data.ensure import ensure_data
+    from aisim_core.data.fpm_library import ROOT_POLICY_FILES
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    config, pin = synthetic_fpm_pin
+    active = tmp_path / "explicit-systems"
+    active.mkdir()
+    system = "h200_sxm" if has_target else "b200_sxm"
+    shutil.copyfile(PACKAGED_SYSTEMS_DIR / f"{system}.yaml", active / f"{system}.yaml")
+    if source == "sdk":
+        perf_database.set_systems_paths([str(active)])
+    elif source == "environment":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(active))
+    else:
+        config["systems_paths"] = [str(active)]
+    result = ensure_data(config, pin)
+    staged = Path(result.config["systems_paths"][0])
+    assert (staged / "h200_sxm.yaml").is_file()
+    assert not any((staged / name).exists() for name in ROOT_POLICY_FILES)
+    # Deliberately absent query policy admits this explicit 0.25.1 library, as on the release base.
+    _assert_synthetic_prefill(result.config)
+
+
+@pytest.mark.parametrize("offline", [False, True])
+@pytest.mark.parametrize("default_token", [False, True])
+def test_fpm_staging_honors_an_explicit_operation_revision(
+    tree, tmp_path, monkeypatch, synthetic_fpm_pin, offline, default_token
+):
+    from aisim_core.data.ensure import ensure_data
+    from aisim_core.sdk import perf_database
+
+    config, pin = synthetic_fpm_pin
+    (tree / "query_versions.yaml").write_text(
+        "schema_version: 1\ndefaults: {vllm: {current: '0.25.1', previous: null}}\noverrides: {}\n"
+    )
+    published = tmp_path / "explicit-revision"
+    _build(tree, published)
+    transport = DirTransport(published)
+    monkeypatch.setenv(ds.DATASET_ENV, f"selected/operations@{SHA}")
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    if default_token:
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", "default")
+    if offline:
+        monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+        with pytest.raises(MissingDataError, match="not fully cached"):
+            ensure_data(config, pin)
+        assert transport.opened == []
+        return
+    result = ensure_data(config, pin)
+    staged = Path(result.config["systems_paths"][0])
+    assert transport.opened
+    assert (staged / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").is_file()
+    assert perf_database.get_version_slots("h200_sxm", "vllm", [str(staged)])["current"] == "0.25.1"
+    _assert_synthetic_prefill(result.config)
+    # Repeated resolution must reuse the prepared root without another transfer.
+    opened = list(transport.opened)
+    assert ensure_data(config, pin).config["systems_paths"] == result.config["systems_paths"]
+    assert transport.opened == opened
+
+
+@pytest.mark.parametrize("source", ["cold", "cached", "local", "invalid-local", "corrupt"])
+def test_default_environment_hardware_lookup_is_offline(published, tmp_path, monkeypatch, synthetic_fpm_pin, source):
+    from aisim_core.data.ensure import ensure_data
+    from aisim_core.data.fetch import Cache, HfTransport
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    config, pin = synthetic_fpm_pin
+    if source in {"cached", "corrupt"}:
+        composed = Path(ds.default_systems_path(transport=DirTransport(published)))
+        if source == "corrupt":
+            shutil.rmtree(composed)
+            cached = Cache().commit_root("o/n", SHA)
+            (cached / "data/op-latency/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").write_bytes(b"corrupt")
+        ds.clear_default_systems_cache()
+    elif source in {"local", "invalid-local"}:
+        monkeypatch.setenv(ds.LOCAL_ENV, str(published if source == "local" else tmp_path / "missing"))
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", "default")
+    monkeypatch.setattr(HfTransport, "__init__", lambda *_a, **_k: pytest.fail("attempted a download"))
+    if source in {"invalid-local", "corrupt"}:
+        with pytest.raises(MissingDataError):
+            perf_database.hardware_systems_paths()
+        with pytest.raises(MissingDataError):
+            ensure_data(config, pin)
+    else:
+        paths = perf_database.hardware_systems_paths()
+        assert paths[-1] == str(PACKAGED_SYSTEMS_DIR)
+        if source == "cold":
+            assert paths == [str(PACKAGED_SYSTEMS_DIR)]
+        else:
+            assert (Path(paths[0]) / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").is_file()
+        result = ensure_data(config, pin)
+        staged = Path(result.config["systems_paths"][0])
+        assert (staged / "h200_sxm.yaml").is_file()
+        assert (staged / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").is_file() == (source != "cold")
+
+
+def test_local_dataset_hardware_reaches_collector_and_generator(published, monkeypatch):
+    from types import SimpleNamespace
+
+    from collector.fpm_forward.memory_admission import _estimate_dtype
+    from collector.fpm_forward.types import ParallelTopology
+
+    from aisim.generator import naive
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.fpm_profile import load_fpm_profile
+    from aisim_core.sdk import perf_database
+    from tests.unit.collector.test_fpm_profile_collection import _pure_tp_collection_profile
+
+    # Add a manifest-declared hardware override to the synthetic dataset and rehash its catalog chain.
+    def write_document(reference, document):
+        content = json.dumps(document).encode()
+        (published / reference["path"]).write_bytes(content)
+        reference.update(sha256=hashlib.sha256(content).hexdigest(), bytes=len(content))
+
+    dataset_path = published / "catalog/dataset.json"
+    dataset = json.loads(dataset_path.read_bytes())
+    index_ref = dataset["categories"]["op-latency"]["index"]
+    index = json.loads((published / index_ref["path"]).read_bytes())
+    manifest_ref = index["entries"][0]["manifest"]
+    manifest = json.loads((published / manifest_ref["path"]).read_bytes())
+    spec = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml").read_bytes())
+    spec["gpu"]["mem_capacity"] = 120_000_000_000
+    content = yaml.safe_dump(spec).encode()
+    relative = str(Path(manifest_ref["path"]).parent / "h200_sxm.yaml")
+    (published / relative).write_bytes(content)
+    manifest["artifacts"].append(
+        {
+            "artifact_id": "synthetic-hardware",
+            "path": relative,
+            "role": "system-definition",
+            "format": "yaml",
+            "schema": "unversioned",
+            "runtime_path": "h200_sxm.yaml",
+            "sha256": hashlib.sha256(content).hexdigest(),
+            "bytes": len(content),
+        }
+    )
+    write_document(manifest_ref, manifest)
+    write_document(index_ref, index)
+    dataset_path.write_text(json.dumps(dataset))
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setenv(ds.LOCAL_ENV, str(published))
+    profile, _, _ = _pure_tp_collection_profile()
+    profile["deployments"][0]["resources"]["weights_bytes"] = 127_000_000_000  # + three 1 GB bounds = 130 GB
+    capability = SimpleNamespace(dtype=SimpleNamespace(fmha_by_kv_dtype={"fp8": "fp8"}), aic_database_version="0.25.1")
+    decision = _estimate_dtype(
+        backend="vllm",
+        model_path=profile["model"],
+        system="h200_sxm",
+        capability=capability,
+        topology=ParallelTopology(tp=4, pp=1, dp=1, moe_tp=4, moe_ep=1, cp=1),
+        kv_cache_dtype="fp8",
+        max_new_tokens=8192,
+        fpm_profile=load_fpm_profile(profile),
+    )
+    assert decision.estimated_non_kv_bytes == 130_000_000_000
+    assert decision.gpu_capacity_bytes == 120_000_000_000
+    assert decision.disposition == "rejected"  # 130 GB exceeds this dataset's 120 GB capacity.
+
+    monkeypatch.setattr(naive, "_estimate_model_weight_bytes", lambda *_a, **_k: 90_000_000_000)
+    monkeypatch.setattr(naive, "get_model_config_from_model_path", lambda *_a: {"architecture": "SyntheticDense"})
+    params = naive.build_naive_generator_params(
+        model_name="synthetic/dense", total_gpus=8, system_name="h200_sxm", backend_name="vllm"
+    )
+    # The documented 1.5x weight budget is 135 GB: two 120 GB GPUs are required.
+    assert params["params"]["agg"]["tensor_parallel_size"] == 2
+    assert perf_database.explicit_systems_paths() is None  # hardware lookup leaves SDK state unresolved.
 
 
 def test_default_download_transport_is_a_base_dependency():

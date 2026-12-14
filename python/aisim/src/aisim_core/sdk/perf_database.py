@@ -179,13 +179,24 @@ def get_systems_paths() -> list[str]:
     return list(_SYSTEMS_PATHS)
 
 
-def hardware_systems_paths() -> list[str]:
-    """Find active then packaged hardware definitions without initializing the operation dataset."""
+def hardware_systems_paths(*, include_packaged: bool = True) -> list[str]:
+    """Find active, local/cached default, then packaged hardware definitions without downloading.
+
+    ``include_packaged=False`` returns only the selected operation roots, so staging can use the packaged
+    hardware fallback without importing its version policy or operation tables.
+    """
+    from aisim_core.data.default_systems import available_default_systems_path
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
     from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
 
     active = _resolve_forward_pass_systems_paths((), require_directories=False, resolve_default=False)
-    return list(dict.fromkeys([*active, os.fspath(PACKAGED_SYSTEMS_DIR)]))
+    if explicit_systems_paths() is None and "AICONFIGURATOR_SYSTEMS_PATH" not in os.environ:
+        available = available_default_systems_path()
+        if available is not None:
+            active.append(available)
+    if include_packaged:
+        active.append(os.fspath(PACKAGED_SYSTEMS_DIR))
+    return list(dict.fromkeys(active))
 
 
 def _version_sort_tuple(version_str: str) -> tuple:
