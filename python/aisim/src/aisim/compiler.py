@@ -41,6 +41,7 @@ from .config.engine import (
     FrontendMeasurementConfig,
     FrontendPredictionConfig,
     HostWorkerPredictionConfig,
+    StateCachePredictionConfig,
     VisionPredictionConfig,
     WorkerPredictionConfig,
     fpm_profile_deployment,
@@ -383,9 +384,6 @@ def _deployment(
 ) -> BackendDeploymentSpec:
     if has_afd(engine.workers):
         return _roles_with_afd_deployment(engine, workload=workload)
-    estimated_roles: frozenset[str] = frozenset()
-    if estimate_missing_state_cache:
-        engine, estimated_roles = _with_default_state_cache(engine)
     mode = "agg" if engine.mode == "aggregated" else "disagg"
     # Check every replayed role before any role sizes its state or KV cache.
     for role in ("aggregated",) if mode == "agg" else ("prefill", "decode"):
@@ -397,6 +395,9 @@ def _deployment(
                 raise ValueError(
                     f"pipeline parallelism on {role} requires an AIC timing model, not {worker.timing.type!r} timing"
                 )
+    estimated_roles: frozenset[str] = frozenset()
+    if estimate_missing_state_cache:
+        engine, estimated_roles = _with_default_state_cache(engine)
     if mode == "disagg":
         from aisim_core.sdk.perf_database import load_system_spec
 
@@ -622,28 +623,17 @@ def _with_default_state_cache(engine: EnginePredictionConfig) -> tuple[EnginePre
                 raise ValueError("checkpoint architectures must contain a nonempty architecture list of strings")
     except ValueError as error:
         raise _default_state_cache_error(engine, error) from error
-    # Validate what an authored `state_cache: {}` would have to pass. Only authored fields are
-    # reloaded, because the compiler reads `model_fields_set` to tell them from defaults.
-    raw = engine.model_dump(mode="python", exclude_unset=True)
-    # This excluded field retains the normalized identities checked during compilation.
-    if engine.ais_perf_model is not None:
-        raw["ais_perf_model"] = engine.ais_perf_model
-    # op_level/fpm_interpolation reconstruct forward_model during validation and mark it as set.
-    # Restore the excluded legacy field only when estimation_mode cannot reconstruct its choice.
-    for role in ("aggregated", "prefill", "decode"):
-        worker = getattr(engine.workers, role)
-        if (
-            worker is not None
-            and "forward_model" in worker.timing.model_fields_set
-            and worker.timing.estimation_mode not in {"op_level", "fpm_interpolation"}
-        ):
-            raw.setdefault("workers", {}).setdefault(role, {}).setdefault("timing", {})["forward_model"] = (
-                worker.timing.forward_model
-            )
-    for role in roles:
-        raw.setdefault("workers", {}).setdefault(role, {}).setdefault("kv_cache", {})["state_cache"] = {}
+    # Keep validated values and field-presence metadata, including changes on default-created children
+    # whose parents are still unset. A dump/reload can lose those children or turn defaults into choices.
+    # Copy before insertion so validation cannot mutate the caller's config, then check the new cache
+    # and engine constraints just as an authored `state_cache: {}` must pass them.
+    estimated = engine.model_copy(deep=True)
     try:
-        return type(engine).model_validate(raw), frozenset(roles)
+        for role in roles:
+            cache = getattr(estimated.workers, role).kv_cache
+            cache.state_cache = StateCachePredictionConfig()
+            type(cache).model_validate(cache)
+        return type(engine).model_validate(estimated), frozenset(roles)
     except ValueError as error:
         raise _default_state_cache_error(engine, error) from error
 
@@ -678,7 +668,7 @@ def _resolve_state_cache(
             f"({size['allocated_bytes_per_request']} bytes per request per rank). No measurement of this deployment "
             "confirms the estimate, so treat results that depend on cache capacity as unverified. To replace "
             "it, set kv_cache.state_cache.bytes_per_request to the state the engine allocates, together with "
-            "numeric kv_cache.block_size and kv_cache.bytes_per_token for that rank."
+            "a numeric logical kv_cache.block_size and numeric per-rank kv_cache.bytes_per_token."
         )
         warnings.warn(warning, UserWarning, stacklevel=2)
         size = {**size, "source": "default_estimate", "warning": warning}

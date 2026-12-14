@@ -18,7 +18,12 @@ from pydantic import ValidationError
 from aisim import capacity, compiler, runner
 from aisim.compiler import prediction_to_replay_spec
 from aisim.config import CorePredictionConfig, CoreRecommendationConfig
-from aisim.config.engine import KvCachePredictionConfig, StateCacheConfig, WorkerPredictionConfig
+from aisim.config.engine import (
+    HostWorkerPredictionConfig,
+    KvCachePredictionConfig,
+    StateCacheConfig,
+    WorkerPredictionConfig,
+)
 from aisim.runner import EngineReplayRunnerFactory, _materialize_engine_role
 
 pytestmark = [pytest.mark.unit, pytest.mark.pre_merge, pytest.mark.gpu_0]
@@ -779,13 +784,24 @@ def test_default_state_estimate_leaves_other_configurations_unchanged(k3_without
     assert not [warning for warning in recwarn if "state_cache" in str(warning.message)]
 
 
-def test_default_state_estimate_names_the_rule_it_cannot_meet(k3_without_state):
-    # `state_cache: {}` needs a fixed pool, and so does the default that stands in for it.
-    k3_without_state["engine"]["workers"]["aggregated"]["kv_cache"]["capacity"] = {"type": "default"}
-    config = CorePredictionConfig.model_validate(k3_without_state)
-    with pytest.raises(
-        ValueError, match="default estimate.* does not apply to this configuration: state_cache requires fixed capacity"
-    ):
+@pytest.mark.parametrize(
+    "cache_update, error",
+    [
+        ({"capacity": {"type": "default"}}, "state_cache requires fixed capacity"),
+        (
+            {
+                "host_offload": {"num_host_blocks": 8},
+                "g3_offload": {"scope": "worker_local", "num_g3_blocks": 8},
+            },
+            "state_cache does not support g3_offload",
+        ),
+    ],
+)
+def test_default_state_estimate_names_the_rule_it_cannot_meet(local_k3_prediction, cache_update, error):
+    # The new state must pass cache-level and engine-level constraints, even on a typed copy.
+    local_k3_prediction["engine"]["workers"]["aggregated"]["kv_cache"].update(cache_update)
+    config = CorePredictionConfig.model_validate(local_k3_prediction)
+    with pytest.raises(ValueError, match=f"default estimate.* does not apply to this configuration: {error}"):
         prediction_to_replay_spec(config, estimate_missing_state_cache=True)
 
 
@@ -853,6 +869,98 @@ def local_k3_prediction(tmp_path):
     raw["traffic"]["source"].update(input_tokens=32, output_tokens=2)
     raw["traffic"]["stop"]["requests"] = 2
     return raw
+
+
+@pytest.mark.parametrize("pd", [False, True])
+@pytest.mark.parametrize("dcp", [1, 8])
+@pytest.mark.parametrize("nested_cache", [False, True])
+def test_default_state_estimate_preserves_typed_worker_controls(local_k3_prediction, pd, dcp, nested_cache):
+    from aisim.predict import PredictionExecutionError, run_prediction
+
+    raw = local_k3_prediction
+    if pd:
+        _to_pd(raw)
+    typed = copy.deepcopy(raw)
+    roles = ("prefill", "decode") if pd else ("aggregated",)
+    for role in roles:
+        rank_dcp = dcp if role != "prefill" else 1
+        worker_type = WorkerPredictionConfig if role == "decode" else HostWorkerPredictionConfig
+        worker = worker_type() if nested_cache else worker_type(kv_cache={"capacity": {"type": "fixed", "blocks": 64}})
+        # Mutating default-created children sets their fields, without setting their parent fields.
+        worker.parallelism.tensor = 8
+        worker.parallelism.moe_expert = 8
+        worker.parallelism.decode_context = rank_dcp
+        worker.timing.kvcache_quant_mode = "fp8"
+        worker.scheduler.max_batched_tokens = 512
+        worker.kv_cache.block_size = 16 * rank_dcp
+        worker.kv_cache.capacity.type = "fixed"
+        worker.kv_cache.capacity.blocks = 64
+        assert not {"parallelism", "timing"} & worker.model_fields_set
+        if nested_cache:
+            assert "kv_cache" not in worker.model_fields_set
+        typed["engine"]["workers"][role] = worker
+        raw["engine"]["workers"][role] = {
+            "parallelism": {"tensor": 8, "moe_expert": 8, "decode_context": rank_dcp},
+            "timing": {"kvcache_quant_mode": "fp8"},
+            "scheduler": {"max_batched_tokens": 512},
+            "kv_cache": {
+                "block_size": 16 * rank_dcp,
+                "capacity": {"type": "fixed", "blocks": 64},
+                "state_cache": {},
+            },
+        }
+    config = CorePredictionConfig.model_validate(typed)
+    before = copy.deepcopy(config)
+    authored = CorePredictionConfig.model_validate(raw)
+    expected = prediction_to_replay_spec(authored).backend_deployment
+    with pytest.warns(UserWarning, match="estimates state at"):
+        actual = prediction_to_replay_spec(config, estimate_missing_state_cache=True).backend_deployment
+    assert actual.parallel_config == expected.parallel_config
+    for role in roles:
+        field = "agg_engine_args" if role == "aggregated" else f"{role}_engine_args"
+        assert getattr(actual, field) == getattr(expected, field)
+        info = actual.performance_model_metadata[role]["state_cache"]
+        # One local KDA head needs 3*8*3*2 + 8*8*4 = 400 bytes, padded to two 256-byte pages.
+        assert info["bytes_per_request"] == 512
+        assert info["source"] == "default_estimate"
+    results = []
+    for prediction in (authored, config):
+        warning = pytest.warns(UserWarning, match="estimates state at") if prediction is config else nullcontext()
+        with warning:
+            if dcp > 1:
+                # Formula-only vLLM K3 DCP timing is unsupported. Preserve its refusal instead of
+                # silently running a different deployment with DCP disabled.
+                with pytest.raises(
+                    PredictionExecutionError, match="DCP timing requires measured vLLM FPM interpolation"
+                ):
+                    run_prediction(prediction, stack="engine", runner_factory=EngineReplayRunnerFactory())
+            else:
+                results.append(run_prediction(prediction, stack="engine", runner_factory=EngineReplayRunnerFactory()))
+    if results:
+        for result in results:
+            assert (result.summary["completed_requests"], result.summary["total_output_tokens"]) == (2, 4)
+        for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+            assert results[0].summary[metric] == pytest.approx(results[1].summary[metric])
+    assert config == before
+    for role in roles:
+        assert getattr(config.engine.workers, role).kv_cache.state_cache is None
+
+
+@pytest.mark.parametrize("role", ["aggregated", "prefill", "decode"])
+def test_default_state_estimate_checks_pipeline_before_checkpoint_discovery(local_k3_prediction, monkeypatch, role):
+    if role != "aggregated":
+        _to_pd(local_k3_prediction)
+    worker = local_k3_prediction["engine"]["workers"][role]
+    worker["parallelism"]["pipeline"] = 2
+    worker["kv_cache"]["capacity"] = {"type": "default"}
+    config = CorePredictionConfig.model_validate(local_k3_prediction)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unsupported pipeline topology must fail before checkpoint discovery")
+
+    monkeypatch.setattr(compiler, "_load_model_config_from_model_path", unexpected)
+    with pytest.raises(ValueError, match="pipeline parallelism"):
+        prediction_to_replay_spec(config, estimate_missing_state_cache=True)
 
 
 @pytest.mark.parametrize("pd", [False, True])
@@ -1557,8 +1665,10 @@ def test_default_state_estimate_preserves_legacy_auto_fpm_timing(local_k3_predic
         assert timing["estimator_config"]["fpm_interpolation"]["fpm_parquet_path"] == str(tmp_path / f"{role}.parquet")
 
 
-def test_default_state_warning_describes_a_valid_manual_override(local_k3_prediction):
+@pytest.mark.parametrize("dcp", [1, 8])
+def test_default_state_warning_describes_a_valid_manual_override(local_k3_prediction, dcp):
     raw = local_k3_prediction
+    raw["engine"]["workers"]["aggregated"]["parallelism"]["decode_context"] = dcp
     deployment = _default_estimate(raw)
     info = deployment.performance_model_metadata["aggregated"]["state_cache"]
     assert f"estimates state at {info['bytes_per_request']} bytes per request per rank" in info["warning"]
@@ -1566,6 +1676,8 @@ def test_default_state_warning_describes_a_valid_manual_override(local_k3_predic
         f"reserves {info['state_blocks']} cache blocks "
         f"({info['allocated_bytes_per_request']} bytes per request per rank)"
     ) in info["warning"]
+    assert "logical kv_cache.block_size" in info["warning"]
+    assert "per-rank kv_cache.bytes_per_token" in info["warning"]
     cache = raw["engine"]["workers"]["aggregated"]["kv_cache"]
     cache["state_cache"] = {"bytes_per_request": info["bytes_per_request"]}
     with pytest.raises(ValueError, match="explicit .*block_size|numeric .*block_size"):
