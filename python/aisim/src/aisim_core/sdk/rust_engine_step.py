@@ -552,13 +552,21 @@ class RustForwardPassPerfModel:
         for dataset selection to fill (expanding them would compose, and on a cold cache fetch, the default dataset).
         """
         import aisim_core
-        from aisim_core.data.ensure import pin_from_environment
+        from aisim_core.data.ensure import _is_generated_root, pin_from_environment
 
-        return json.loads(
+        normalized = json.loads(
             aisim_core.RustForwardPassPerfModel.normalize_config(
                 _forward_pass_config_json(config, resolve_default_systems_paths=pin_from_environment() is None)
             )
         )
+        roots = config.systems_paths if isinstance(config, ForwardPassPerfModelConfig) else config.get("systems_paths")
+        if roots and any(root.lower() == "default" for root in roots) and _is_generated_root(roots[0]):
+            # Rust validates the current staged inputs, which omit default for hardware-only FPM construction.
+            # The public result is reusable: restore authored defaults in order without fetching them now.
+            normalized["systems_paths"] = _resolve_forward_pass_systems_paths(
+                tuple(roots), require_directories=False, preserve_default_tokens=True
+            )
+        return normalized
 
     @staticmethod
     def learned_identity(config: ForwardPassPerfModelConfig | Mapping[str, Any]) -> dict[str, Any]:
@@ -1205,6 +1213,7 @@ def _resolve_forward_pass_systems_paths(
     require_directories: bool = True,
     resolve_default: bool = True,
     cached_default_only: bool = False,
+    preserve_default_tokens: bool = False,
 ) -> list[str]:
     env_root = os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
     if not entries:
@@ -1228,6 +1237,11 @@ def _resolve_forward_pass_systems_paths(
         if not isinstance(entry, str) or not entry.strip():
             raise ValueError("systems_paths entries must be nonempty strings")
         if entry.lower() == "default":
+            if preserve_default_tokens:
+                # Public normalization and local-root validation must retain authored defaults without fetching.
+                if entry not in resolved:
+                    resolved.append(entry)
+                continue
             # Hardware-only lookup may omit an uncached implicit default. Schema normalization must retain
             # explicit tokens and their order even when unset roots are left for dataset selection to fill.
             if cached_default_only:

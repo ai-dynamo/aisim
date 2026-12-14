@@ -305,9 +305,11 @@ packaged fallback for operation tables.
 
 FPM-only hardware lookup can use packaged hardware definitions when the implicit default operation root is
 uncached. Local or cached operation roots still take precedence. An explicit `AISIM_OP_LATENCY_DATASET` selection
-retains normal online/offline resolution. An explicit `op_level` request, or an `auto` request with speculation,
-a vision encoder, or operation-only MoE controls (`moe_kernel_source`, EPLB, slots, or a nondefault `moe_backend`),
-resolves operation tables even when the dataset pin loads only FPM data. During FPM-only staging, request
+retains normal online/offline resolution. Online `auto` requests resolve operation tables to preserve the
+`op_level`-first estimator search even when the dataset pin loads only FPM data. Offline `auto` may stage hardware
+alone unless operation timing is required by speculation, a vision encoder, SGLang DCP, AFD, or operation-only MoE
+controls (`moe_kernel_source`, EPLB, slots, or a nondefault `moe_backend`). Explicit `op_level` requests always
+resolve operation tables. During FPM-only staging, request
 `systems_paths` are overlays: their files take precedence, then SDK or environment roots supply fallback inputs.
 With neither override, the implicit default operation dataset is the fallback. Resolving that fallback can
 download data on a cold cache, even when the request roots already contain operation tables, and fails when

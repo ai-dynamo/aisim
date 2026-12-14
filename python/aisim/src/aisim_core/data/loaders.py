@@ -491,8 +491,20 @@ def _resolve_library_resources(
             metadata = None  # No requested deployment to match against the selector.
         else:
             from aisim_core import RustForwardPassPerfModel
-            from aisim_core.sdk.rust_engine_step import _forward_pass_config_json
+            from aisim_core.sdk.rust_engine_step import (
+                _carries_state_snapshot,
+                _forward_pass_config_json,
+                _resolve_forward_pass_systems_paths,
+            )
 
+            # Retain local-root validation before staging can replace an earlier output. Only expansion of
+            # default is deferred: selector matching needs identity, not the operation dataset.
+            if out.get("systems_paths"):
+                _resolve_forward_pass_systems_paths(
+                    tuple(out["systems_paths"]),
+                    require_directories=not _carries_state_snapshot(out.get("estimator_config")),
+                    preserve_default_tokens=True,
+                )
             # Ask Rust for canonical defaults and aliases without Python's operation-root expansion.
             # Selector matching needs identity only, including during preflight before staging has attached a root.
             normalized = json.loads(

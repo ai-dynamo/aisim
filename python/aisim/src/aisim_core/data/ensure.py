@@ -936,6 +936,10 @@ def _operation_inputs_required(config: Mapping[str, Any]) -> bool:
     """Whether staging must resolve operation data; Rust owns estimator validation and selection."""
     mode = config.get("estimation_mode", config.get("forward_model", "auto"))
     speculation = config.get("speculation")
+    # Online auto must expose the normal operation-first search regardless of cache warmth. Offline FPM
+    # staging can still use hardware alone when none of the requested features requires operation timing.
+    if mode == "auto" and os.environ.get("AISIM_DATA_OFFLINE", "").lower() not in {"1", "true", "yes"}:
+        return True
     return mode == "op_level" or (
         (mode == "auto" or config.get("fallback_policy") == "allow")
         and (

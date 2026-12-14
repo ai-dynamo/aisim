@@ -297,6 +297,43 @@ def test_auto_without_operation_only_features_stays_offline(
     _assert_synthetic_prefill(ensure_data(config, pin).config)
 
 
+@pytest.mark.parametrize("explicit_default", [False, True])
+def test_online_auto_with_an_fpm_only_pin_preserves_operation_priority(
+    native_dataset,  # noqa: F811
+    native_fpm_pin,
+    monkeypatch,
+    explicit_default,
+):
+    from aisim_core.sdk import RustForwardPassPerfModel, perf_database
+
+    published, systems, config = native_dataset
+    transport = DirTransport(published)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    payload = {
+        **config.to_dict(resolve_systems_paths=False),
+        "estimation_mode": "auto",
+        "systems_paths": ["default"] if explicit_default else [],
+    }
+    with (
+        closing(RustForwardPassPerfModel.best_available(config)) as reference,
+        closing(RustForwardPassPerfModel.best_available(payload, dataset=native_fpm_pin)) as cold,
+    ):
+        assert reference.diagnostics()["provenance"]["selected_estimation_mode"] == "op_level"
+        assert cold.diagnostics()["provenance"]["selected_estimation_mode"] == "op_level"
+        # One token is collected in the synthetic FPM library; four tokens require operation timing.
+        predictions = {tokens: reference.predict_prefill_latency(1, tokens) for tokens in (1, 4)}
+        assert {tokens: cold.predict_prefill_latency(1, tokens) for tokens in predictions} == predictions
+        assert Path(cold.diagnostics()["provenance"]["selected_systems_root"]) != systems
+    assert transport.opened
+    opened = list(transport.opened)
+    with closing(RustForwardPassPerfModel.best_available(payload, dataset=native_fpm_pin)) as warm:
+        assert warm.diagnostics()["provenance"]["selected_estimation_mode"] == "op_level"
+        assert {tokens: warm.predict_prefill_latency(1, tokens) for tokens in predictions} == predictions
+    assert transport.opened == opened
+
+
 @pytest.mark.parametrize("source", ["local", "cached", "cold"])
 def test_fpm_only_staging_keeps_available_operations_and_query_policy(
     published, monkeypatch, source, synthetic_fpm_pin
@@ -1002,10 +1039,12 @@ def test_fpm_staging_resolves_selected_dataset_in_request_order(
     assert transport.opened == opened
 
 
+@pytest.mark.parametrize("normalize", [False, True])
 def test_cold_fpm_config_can_later_request_operation_timing(
     native_dataset,  # noqa: F811
     native_fpm_pin,
     monkeypatch,
+    normalize,
 ):
     from aisim_core.data.ensure import ensure_data
     from aisim_core.sdk import RustForwardPassPerfModel, perf_database
@@ -1023,14 +1062,67 @@ def test_cold_fpm_config_can_later_request_operation_timing(
         },
         native_fpm_pin,
     )
-    with closing(RustForwardPassPerfModel.best_available(staged.config)) as model:
+    saved = RustForwardPassPerfModel.normalize_config(staged.config) if normalize else staged.config
+    saved = json.loads(json.dumps(saved))
+    assert saved["systems_paths"][-1] == "default"
+    with closing(RustForwardPassPerfModel.best_available(saved)) as model:
         assert model.readiness_report()["ready"]
     assert transport.opened == []
     # A new operation request must still resolve the retained token, even without another FPM pin.
-    with closing(RustForwardPassPerfModel.best_available({**staged.config, "estimation_mode": "op_level"})) as model:
+    with closing(RustForwardPassPerfModel.best_available({**saved, "estimation_mode": "op_level"})) as model:
         assert model.diagnostics()["provenance"]["selected_estimation_mode"] == "op_level"
         assert model.predict_prefill_latency(1, 4) >= 7.0  # The declared attention row alone is 7 ms.
     assert transport.opened
+
+
+@pytest.mark.parametrize("invalid_root", ["missing", "file", "empty", "default-missing"])
+def test_direct_fpm_loader_validates_local_roots_before_replacement(
+    native_dataset,  # noqa: F811
+    native_fpm_pin,
+    tmp_path,
+    monkeypatch,
+    invalid_root,
+):
+    from aisim_core.data.loaders import FpmLoader
+    from aisim_core.sdk import RustForwardPassPerfModel, perf_database
+    from tests.unit.data.test_fpm_library import MANIFEST
+
+    _, systems, config = native_dataset
+    monkeypatch.setattr(perf_database, "get_systems_paths", lambda: [])
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: pytest.fail("attempted a download"))
+    payload = {
+        **config.to_dict(resolve_systems_paths=False),
+        "estimation_mode": "fpm_interpolation",
+        "systems_paths": [str(systems)],
+    }
+    loader = FpmLoader()
+    destination = tmp_path / "staged"
+    first = loader.load(native_fpm_pin.local_root, MANIFEST, output_dir=destination, config=payload)
+    definition = first.systems_root / "h200_sxm.yaml"
+    before = definition.read_bytes()
+    overlay = tmp_path / "overlay"
+    overlay.mkdir()
+    (overlay / definition.name).write_bytes(before + b"\n# replacement hardware\n")
+    invalid = tmp_path / invalid_root
+    if invalid_root == "file":
+        invalid.touch()
+    with pytest.raises(ValueError, match="systems.*(directory|nonempty)"):
+        loader.load(
+            native_fpm_pin.local_root,
+            MANIFEST,
+            output_dir=destination,
+            config={
+                **payload,
+                "systems_paths": [
+                    str(overlay),
+                    *(["default"] if invalid_root == "default-missing" else []),
+                    "" if invalid_root == "empty" else str(invalid),
+                ],
+            },
+        )
+    assert definition.read_bytes() == before
+    with closing(RustForwardPassPerfModel.best_available(first.config)) as model:
+        assert model.readiness_report()["ready"]
 
 
 @pytest.mark.parametrize("default_first", [False, True])
