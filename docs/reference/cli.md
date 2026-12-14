@@ -305,14 +305,19 @@ packaged fallback for operation tables.
 
 FPM-only hardware lookup can use packaged hardware definitions when the implicit default operation root is
 uncached. Local or cached operation roots still take precedence. An explicit `AISIM_OP_LATENCY_DATASET` selection
-retains normal online/offline resolution. An explicit `op_level` request, or an `auto` request with speculation
-or a vision encoder that requires operation timing, resolves operation tables even when the dataset pin loads
-only FPM data. Explicit `systems_paths` entries (including `default`) retain their order through configuration
-normalization.
+retains normal online/offline resolution. An explicit `op_level` request, or an `auto` request with speculation,
+a vision encoder, or operation-only MoE controls (`moe_kernel_source`, EPLB, slots, or a nondefault `moe_backend`),
+resolves operation tables even when the dataset pin loads only FPM data. During FPM-only staging, request
+`systems_paths` are overlays: their files take precedence, then SDK or environment roots supply fallback inputs.
+With neither override, the implicit default operation dataset is the fallback. Resolving that fallback can
+download data on a cold cache, even when the request roots already contain operation tables, and fails when
+offline and uncached. Set the SDK or environment root to a local directory to keep operation lookup local.
+Explicit `systems_paths` entries (including `default`) retain their order through configuration normalization.
 
 | Setting | Effect |
 |---|---|
-| `systems_paths`, `AICONFIGURATOR_SYSTEMS_PATH` | Use that root directly; nothing is downloaded. |
+| `systems_paths` | Use the named roots in order. FPM-only staging also resolves fallback roots as described above; the fallback or a literal `default` can download operation data. |
+| `AICONFIGURATOR_SYSTEMS_PATH` | Use the named root as the SDK fallback. A local directory needs no download; a literal `default` resolves the operation dataset. |
 | `AISIM_OP_LATENCY_DATASET=<owner>/<name>@<full SHA>` | Read another revision instead of the pin. |
 | `AISIM_OP_LATENCY_LOCAL=<dir>` | Compose the root from a local dataset-layout directory (no network). |
 | `AISIM_DATA_OFFLINE=1`, `AISIM_DATA_CACHE`, `AISIM_DATA_MAX_BYTES` | Forbid downloads, move the cache, change the auto-download threshold (default 256 MiB). |

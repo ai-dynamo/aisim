@@ -932,6 +932,26 @@ def _drop_generated_roots(config: Mapping[str, Any]) -> Mapping[str, Any]:
     return config if len(kept) == len(paths) else {**config, "systems_paths": kept}
 
 
+def _operation_inputs_required(config: Mapping[str, Any]) -> bool:
+    """Whether staging must resolve operation data; Rust owns estimator validation and selection."""
+    mode = config.get("estimation_mode", config.get("forward_model", "auto"))
+    speculation = config.get("speculation")
+    return mode == "op_level" or (
+        (mode == "auto" or config.get("fallback_policy") == "allow")
+        and (
+            (isinstance(speculation, Mapping) and speculation.get("kind", "none") != "none")
+            or config.get("nextn", 0) != 0
+            or config.get("encoder_parallel") is not None
+            or config.get("afd_pool_role") is not None
+            or (config.get("backend") == "sglang" and config.get("dcp") not in (None, 1))
+            or config.get("moe_kernel_source") is not None
+            or config.get("enable_eplb", False)
+            or config.get("wideep_num_slots") is not None
+            or config.get("moe_backend") not in (None, "default")
+        )
+    )
+
+
 def _load(
     loader,
     category: str,
@@ -962,20 +982,7 @@ def _load(
                 from aisim_core.sdk.perf_database import hardware_systems_paths
                 from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
 
-                # Auto still needs operation inputs for features that whole-forward timing cannot price.
-                # This only resolves data; Rust retains estimator validation and selection.
-                mode = config.get("estimation_mode", config.get("forward_model", "auto"))
-                speculation = config.get("speculation")
-                needs_operations = mode == "op_level" or (
-                    (mode == "auto" or config.get("fallback_policy") == "allow")
-                    and (
-                        (isinstance(speculation, Mapping) and speculation.get("kind", "none") != "none")
-                        or config.get("nextn", 0) != 0
-                        or config.get("encoder_parallel") is not None
-                        or config.get("afd_pool_role") is not None
-                        or (config.get("backend") == "sglang" and config.get("dcp") not in (None, 1))
-                    )
-                )
+                needs_operations = _operation_inputs_required(config)
                 if needs_operations:
                     sources = _resolve_forward_pass_systems_paths(tuple(sources), require_directories=False)
                 elif sources:
@@ -985,9 +992,8 @@ def _load(
                         require_directories=False,
                         cached_default_only=not bool(os.environ.get(DATASET_ENV)),
                     )
-                if config.get("systems_paths"):
-                    # Do not reintroduce an omitted default token when the SDK later serializes the staged request.
-                    config = {**config, "systems_paths": list(sources)}
+                # Keep authored roots (especially the default token) in config for a later re-ensure. Only the
+                # staging inputs use resolved paths, so changing the selected revision cannot retain the old one.
                 # Request roots win, but configured or implicit fallback roots still fill missing tables and policies.
                 if needs_operations and config.get("systems_paths"):
                     # Request roots are overlays: the implicit default must also fill missing operation inputs.

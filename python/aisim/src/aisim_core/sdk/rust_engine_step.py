@@ -1123,10 +1123,23 @@ def _forward_pass_config_json(
         # a literal default. The original request retains its ordered roots for subsequent data staging.
         payload["systems_paths"] = []
     elif payload.get("estimation_mode") not in {"fpm_regression", "fpm_learned"} or payload.get("systems_paths"):
+        from aisim_core.data.ensure import _is_generated_root, _operation_inputs_required
+
+        entries = tuple(payload.get("systems_paths") or ())
+        if (
+            entries
+            and isinstance(entries[0], str)
+            and _is_generated_root(entries[0])
+            and not _operation_inputs_required(payload)
+        ):
+            # Staging already overlaid the selected default inputs. Retain the authored token in the Python
+            # config for re-ensure, but do not resolve it again for this native construction (or fetch a cold
+            # operation dataset after staging an FPM-only request).
+            entries = tuple(entry for entry in entries if not isinstance(entry, str) or entry.lower() != "default")
         # A snapshot owns its packed performance data; Rust points those paths
         # into the snapshot before it reads them.
         payload["systems_paths"] = _resolve_forward_pass_systems_paths(
-            tuple(payload.get("systems_paths") or ()),
+            entries,
             require_directories=not _carries_state_snapshot(payload.get("estimator_config")),
             resolve_default=resolve_default_systems_paths,
         )
