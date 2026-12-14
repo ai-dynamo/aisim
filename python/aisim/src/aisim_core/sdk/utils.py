@@ -1513,22 +1513,55 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
         if include_vision and vision_cfg is not None:
             if not isinstance(vision_cfg, dict) or not vision_cfg:
                 raise ValueError("Nemotron Shortcut vision_config must be a non-empty object")
+            model_type = vision_cfg.get("model_type")
+            if model_type is not None and model_type != "pixtral":
+                raise ValueError(f"Nemotron Shortcut vision_config requires pixtral encoder, got {model_type!r}")
             merge = 2 if top_level_spatial_merge_size is None else top_level_spatial_merge_size
             if type(merge) is not int or merge <= 0:
                 raise ValueError("Nemotron Shortcut spatial_merge_size must be a positive integer")
-            vh = vision_cfg["hidden_size"]
+            v_ints = {}
+            for field in (
+                "hidden_size",
+                "num_hidden_layers",
+                "num_attention_heads",
+                "intermediate_size",
+                "patch_size",
+                "image_size",
+            ):
+                val = vision_cfg.get(field)
+                if type(val) is not int or val <= 0:
+                    raise ValueError(f"Nemotron Shortcut vision_config.{field} must be a positive integer, got {val!r}")
+                v_ints[field] = val
+            in_channels = vision_cfg.get("num_channels", 3)
+            if type(in_channels) is not int or in_channels <= 0:
+                raise ValueError(
+                    f"Nemotron Shortcut vision_config.num_channels must be a positive integer, got {in_channels!r}"
+                )
+            vh = v_ints["hidden_size"]
+            v_heads = v_ints["num_attention_heads"]
+            if vh % v_heads != 0:
+                raise ValueError(
+                    f"Nemotron Shortcut vision_config.hidden_size ({vh}) must be divisible by "
+                    f"num_attention_heads ({v_heads})"
+                )
+            v_head_dim = vision_cfg.get("head_dim")
+            if v_head_dim is not None and (type(v_head_dim) is not int or v_head_dim != vh // v_heads):
+                raise ValueError(
+                    f"Nemotron Shortcut vision_config.head_dim must equal hidden_size // num_attention_heads "
+                    f"({vh // v_heads}), got {v_head_dim!r}"
+                )
             vision = VisionEncoderConfig(
-                depth=vision_cfg["num_hidden_layers"],
+                depth=v_ints["num_hidden_layers"],
                 hidden_size=vh,
-                num_heads=vision_cfg["num_attention_heads"],
-                intermediate_size=vision_cfg["intermediate_size"],
-                patch_size=vision_cfg["patch_size"],
+                num_heads=v_heads,
+                intermediate_size=v_ints["intermediate_size"],
+                patch_size=v_ints["patch_size"],
                 temporal_patch_size=1,
                 spatial_merge_size=merge,
                 out_hidden_size=hidden_size,
                 projector_dims=((vh * merge**2, vh), (vh, hidden_size), (hidden_size, hidden_size)),
-                image_size=vision_cfg["image_size"],
-                in_channels=vision_cfg.get("num_channels", 3),
+                image_size=v_ints["image_size"],
+                in_channels=in_channels,
                 resize_mode="pixtral",
                 encoder_type="pixtral",
                 projector_replicated=True,

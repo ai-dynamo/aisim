@@ -969,7 +969,14 @@ fn load_gdn_parquet(sources: &[PerfSource]) -> Result<GdnGrids, AicError> {
     })
 }
 
-/// Load the KDA table from an ordered, priority-sorted source list. Same
+fn invalid_data(err: AicError) -> AicError {
+    match err {
+        AicError::InvalidPerfData(msg) => AicError::InvalidPerfData(msg),
+        other => AicError::InvalidPerfData(other.to_string()),
+    }
+}
+
+/// Load the GDP table from an ordered, priority-sorted source list. Same
 /// first-wins-across-sources + missing-file-skip semantics as
 fn load_gdp_parquet(sources: &[PerfSource]) -> Result<GdpGrids, AicError> {
     let mut by_keys: BTreeMap<GdpKey, Node> = BTreeMap::new();
@@ -977,64 +984,72 @@ fn load_gdp_parquet(sources: &[PerfSource]) -> Result<GdpGrids, AicError> {
         if !source.path().exists() {
             continue;
         }
-        let reader = PerfReader::open(source.path())?;
-        let kernel_source = reader.col("kernel_source")?;
-        let phase = reader.col("phase")?;
-        let batch = reader.col("batch_size")?;
-        let seq = reader.col("seq_len")?;
+        let reader = PerfReader::open(source.path()).map_err(invalid_data)?;
+        let kernel_source = reader.col("kernel_source").map_err(invalid_data)?;
+        let phase = reader.col("phase").map_err(invalid_data)?;
+        let batch = reader.col("batch_size").map_err(invalid_data)?;
+        let seq = reader.col("seq_len").map_err(invalid_data)?;
         let width = reader.col_optional("verify_width");
         let intermediate = reader.col_optional("write_intermediate_state");
-        let d_model = reader.col("d_model")?;
-        let d_conv = reader.col("d_conv")?;
-        let heads = reader.col("num_heads")?;
-        let groups = reader.col("num_groups")?;
-        let v_dim = reader.col("head_v_dim")?;
-        let k_dim = reader.col("head_k_dim")?;
-        let householder = reader.col("num_householder")?;
-        let latency = reader.col("latency")?;
+        let d_model = reader.col("d_model").map_err(invalid_data)?;
+        let d_conv = reader.col("d_conv").map_err(invalid_data)?;
+        let heads = reader.col("num_heads").map_err(invalid_data)?;
+        let groups = reader.col("num_groups").map_err(invalid_data)?;
+        let v_dim = reader.col("head_v_dim").map_err(invalid_data)?;
+        let k_dim = reader.col("head_k_dim").map_err(invalid_data)?;
+        let householder = reader.col("num_householder").map_err(invalid_data)?;
+        let latency = reader.col("latency").map_err(invalid_data)?;
         let power = reader.col_optional("power");
-        for row in reader.rows()? {
-            let row = row?;
-            if !kernel_source_ok(source.kernel_sources(), Some(kernel_source), &row)? {
+        for row in reader.rows().map_err(invalid_data)? {
+            let row = row.map_err(invalid_data)?;
+            if !kernel_source_ok(source.kernel_sources(), Some(kernel_source), &row)
+                .map_err(invalid_data)?
+            {
                 continue;
             }
-            let phase = row.str_owned(phase)?;
+            let phase = row.str_owned(phase).map_err(invalid_data)?;
             let write_intermediate_state = match intermediate {
-                Some(col) => row.bool_strict(col)?,
+                Some(col) => row.bool_strict(col).map_err(invalid_data)?,
                 None if phase != "verify" => false,
                 None => {
-                    return Err(AicError::PerfDatabase(
+                    return Err(AicError::InvalidPerfData(
                         "GDP verify rows require write_intermediate_state".into(),
                     ));
                 }
             };
             let key = GdpKey {
-                kernel_source: row.str_owned(kernel_source)?,
+                kernel_source: row.str_owned(kernel_source).map_err(invalid_data)?,
                 phase: phase.clone(),
-                d_model: row.u32(d_model)?,
-                d_conv: row.u32(d_conv)?,
-                num_heads: row.u32(heads)?,
-                num_groups: row.u32(groups)?,
-                head_v_dim: row.u32(v_dim)?,
-                head_k_dim: row.u32(k_dim)?,
-                num_householder: row.u32(householder)?,
+                d_model: row.u32(d_model).map_err(invalid_data)?,
+                d_conv: row.u32(d_conv).map_err(invalid_data)?,
+                num_heads: row.u32(heads).map_err(invalid_data)?,
+                num_groups: row.u32(groups).map_err(invalid_data)?,
+                head_v_dim: row.u32(v_dim).map_err(invalid_data)?,
+                head_k_dim: row.u32(k_dim).map_err(invalid_data)?,
+                num_householder: row.u32(householder).map_err(invalid_data)?,
                 write_intermediate_state,
             };
-            let leaf =
-                LeafValue::with_power(row.f64(latency)?, row.f64_optional(power)?.unwrap_or(0.0));
+            let leaf = LeafValue::with_power(
+                row.f64(latency).map_err(invalid_data)?,
+                row.f64_optional(power)
+                    .map_err(invalid_data)?
+                    .unwrap_or(0.0),
+            );
             let node = by_keys.entry(key).or_insert_with(Node::branch);
-            let batch = row.u32(batch)?;
+            let batch = row.u32(batch).map_err(invalid_data)?;
             match phase.as_str() {
-                "context" => insert_first_wins(node, &[batch, row.u32(seq)?], leaf),
+                "context" => {
+                    insert_first_wins(node, &[batch, row.u32(seq).map_err(invalid_data)?], leaf)
+                }
                 "verify" => {
                     let col = width.ok_or_else(|| {
-                        AicError::PerfDatabase("GDP verify rows require verify_width".into())
+                        AicError::InvalidPerfData("GDP verify rows require verify_width".into())
                     })?;
-                    insert_first_wins(node, &[batch, row.u32(col)?], leaf)
+                    insert_first_wins(node, &[batch, row.u32(col).map_err(invalid_data)?], leaf)
                 }
                 "generation" => insert_first_wins(node, &[batch], leaf),
                 _ => {
-                    return Err(AicError::PerfDatabase(format!(
+                    return Err(AicError::InvalidPerfData(format!(
                         "invalid GDP phase {phase:?}"
                     )));
                 }
@@ -1127,7 +1142,10 @@ fn missing(table: &str, data_root: &Path, descriptor: String) -> AicError {
 }
 
 fn clone_err(err: &AicError) -> AicError {
-    AicError::PerfDatabase(err.to_string())
+    match err {
+        AicError::InvalidPerfData(msg) => AicError::InvalidPerfData(msg.clone()),
+        _ => AicError::PerfDatabase(err.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -1231,7 +1249,11 @@ mod tests {
         let table = StateSpaceTable::new(tmp.path().to_path_buf(), "trtllm", "1.0");
         assert!(matches!(
             table.gdp_has_kernel("gdp_decode", "verify", true),
-            Err(AicError::PerfDatabase(_))
+            Err(AicError::InvalidPerfData(_))
+        ));
+        assert!(matches!(
+            table.gdp_has_kernel("gdp_decode", "verify", true),
+            Err(AicError::InvalidPerfData(_))
         ));
     }
 

@@ -812,12 +812,12 @@ impl ForwardPassPerfModelConfig {
                 ));
             }
         }
-        if op.sparse_kv_offload.is_some() {
-            if self.speculation.is_some() {
-                return Err(invalid_config(
-                    "sparse_kv_offload does not support speculative decoding",
-                ));
-            }
+        if op.sparse_kv_offload.is_some()
+            && self.speculation.as_ref().is_some_and(|s| s.kind != "none")
+        {
+            return Err(invalid_config(
+                "sparse_kv_offload does not support speculative decoding",
+            ));
         }
         if !self
             .estimator_config
@@ -2494,6 +2494,17 @@ mod tests {
         let restored: ForwardPassPerfModelConfig =
             serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(restored, cfg);
+
+        config(serde_json::json!({
+            "backend": "trtllm",
+            "estimation_mode": "op_level",
+            "speculation": {"kind": "none"},
+            "estimator_config": {"op_level": {
+                "sparse_kv_offload": {"miss_rate": 0.25, "fetch_overlap": 0.5}
+            }}
+        }))
+        .validate()
+        .unwrap();
 
         for bad in [
             serde_json::json!({"backend": "vllm", "estimator_config": {"op_level": {"spec_state_mode": "state_replay"}}}),

@@ -42,6 +42,26 @@ impl NvsaModuleOp {
         0.0
     }
 
+    pub(crate) fn validate_offload_controls(&self) -> Result<(), AicError> {
+        if !self.sparse_kv_offload {
+            return Ok(());
+        }
+        if !self.sparse_kv_miss_rate.is_finite() || !(0.0..=1.0).contains(&self.sparse_kv_miss_rate)
+        {
+            return Err(AicError::InvalidEngineConfig(
+                "NVSA sparse_kv_miss_rate must be finite and within [0.0, 1.0]".into(),
+            ));
+        }
+        if !self.sparse_kv_fetch_overlap.is_finite()
+            || !(0.0..=1.0).contains(&self.sparse_kv_fetch_overlap)
+        {
+            return Err(AicError::InvalidEngineConfig(
+                "NVSA sparse_kv_fetch_overlap must be finite and within [0.0, 1.0]".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn kv_bytes(&self) -> f64 {
         2.0 * self.num_kv_heads as f64 * self.head_dim as f64 * self.kv_cache_dtype.mapping().memory
     }
@@ -64,23 +84,28 @@ impl NvsaModuleOp {
         let idx = self.index_kv_heads as f64 * self.index_head_dim as f64 * 2.0;
         let heads = self.num_heads as f64 * self.head_dim as f64;
         let idx_heads = self.index_n_heads as f64 * self.index_head_dim as f64;
-        let eff = total.min(self.index_topk as f64);
-        let causal = if context { prefix + seq * 0.5 } else { eff };
+        let topk = self.index_topk as f64;
+        let eff = total.min(topk);
         let bw = spec.gpu.mem_bw.max(1.0);
         let fmha_flops = quant_tc_flops(spec, self.fmha_quant_mode.mapping())?;
         let store = requests * q * (kv + idx);
         let attention_bytes = store + requests * eff * kv + requests * q * heads * 4.0;
-        let attention_math = 4.0
-            * requests
-            * q
-            * if total > self.index_topk as f64 {
-                eff
-            } else {
-                causal
-            }
-            * heads;
+        // Context query position u in [prefix, prefix + seq] attends to
+        // min(u, index_topk) causal keys; integrating piecewise avoids a step
+        // discontinuity at prefix + seq == index_topk.
+        let query_key_pairs = if context {
+            let p = prefix.max(0.0);
+            let s = seq.max(0.0);
+            let hi = (p + s).min(topk);
+            let uncapped = (hi - p).max(0.0);
+            let capped = s - uncapped;
+            uncapped * (p + hi) * 0.5 + capped * topk
+        } else {
+            q * eff
+        };
+        let attention_math = 4.0 * requests * query_key_pairs * heads;
         let mut ms = (attention_bytes / bw).max(attention_math / fmha_flops) * 1000.0;
-        if total > self.index_topk as f64 {
+        if total > topk {
             let score_bytes = requests * total * idx + requests * q * idx_heads * 2.0;
             let score_math =
                 2.0 * requests * q * if context { prefix + seq * 0.5 } else { total } * idx_heads;
@@ -101,6 +126,7 @@ impl NvsaModuleOp {
         if !self.sparse_kv_offload {
             return Ok(0.0);
         }
+        self.validate_offload_controls()?;
         let bw = spec
             .node
             .pcie_bw
@@ -121,10 +147,10 @@ impl NvsaModuleOp {
         };
         let h2d = requests
             * total.min(self.index_topk as f64)
-            * self.sparse_kv_miss_rate.clamp(0.0, 1.0)
+            * self.sparse_kv_miss_rate
             * self.kv_bytes();
         let d2h = requests * q * self.kv_bytes();
-        Ok((h2d + d2h) / bw * 1000.0 * (1.0 - self.sparse_kv_fetch_overlap.clamp(0.0, 1.0)))
+        Ok((h2d + d2h) / bw * 1000.0 * (1.0 - self.sparse_kv_fetch_overlap))
     }
 
     pub fn sol_latency_ms(
@@ -177,12 +203,15 @@ impl NvsaModuleOp {
                     .expect("validated NVSA SOL inputs")
                 };
                 let value = db.nvsa.query(self, context, requests, seq, prefix, &sol)?;
-                Ok(PerformanceResult::with_energy(
-                    value.latency + offload,
-                    value.energy,
-                    Source::Silicon,
+                let source = if offload > 0.0 {
+                    Source::Estimated
+                } else {
+                    Source::Silicon
+                };
+                Ok(
+                    PerformanceResult::with_energy(value.latency + offload, value.energy, source)
+                        .scaled(self.scale_factor),
                 )
-                .scaled(self.scale_factor))
             }
         }
     }
@@ -241,5 +270,41 @@ mod tests {
             op.offload_ms(&spec, false, 1.0, 2049.0, 0.0),
             Err(AicError::InvalidEngineConfig(_))
         ));
+    }
+
+    #[test]
+    fn context_sol_is_continuous_at_topk_boundary() {
+        let op = op();
+        let spec = energy_test_spec();
+        let at_topk = op.core_sol_ms(&spec, true, 1.0, 2048.0, 0.0).unwrap();
+        let past_topk = op.core_sol_ms(&spec, true, 1.0, 2049.0, 0.0).unwrap();
+        // Crossing seq = index_topk + 1 adds one capped query and index scoring
+        // rather than doubling all 2048 prior causal queries' attention FLOPs.
+        assert!(past_topk > at_topk);
+        assert!(
+            past_topk < at_topk * 1.15,
+            "at_topk={at_topk}, past_topk={past_topk}"
+        );
+    }
+
+    #[test]
+    fn offload_rejects_out_of_range_or_nonfinite_rates() {
+        let mut spec = energy_test_spec();
+        spec.node.pcie_bw = Some(1e9);
+        for (miss, overlap) in [
+            (-0.1, 0.0),
+            (1.1, 0.0),
+            (f64::NAN, 0.0),
+            (0.5, f64::INFINITY),
+        ] {
+            let mut op = op();
+            op.sparse_kv_offload = true;
+            op.sparse_kv_miss_rate = miss;
+            op.sparse_kv_fetch_overlap = overlap;
+            assert!(matches!(
+                op.offload_ms(&spec, false, 1.0, 2049.0, 0.0),
+                Err(AicError::InvalidEngineConfig(_))
+            ));
+        }
     }
 }

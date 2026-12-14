@@ -63,7 +63,9 @@ SKIPS: list[dict] = [
         "op": ["gdp", "nvsa_context_module", "nvsa_generation_module", "nemotron_shortcut_moe"],
         "sm_except": [100, 103],
     },
-    # Nemotron Shortcut's native implementations are specific to TRT-LLM.
+    # Nemotron Shortcut native op collectors (collector/trtllm/collect_{gdp,nvsa_module,
+    # nemotron_shortcut_moe}.py) are TRT-LLM-only; vLLM refuses op-level modeling
+    # (sdk/models/nemotron_shortcut.py OP_LEVEL_REFUSAL) and SGLang has no implementation.
     {
         "backend": ["vllm", "sglang"],
         "op": ["gdp", "nvsa_context_module", "nvsa_generation_module", "nemotron_shortcut_moe"],

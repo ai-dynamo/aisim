@@ -2635,6 +2635,7 @@ class BaseBackend:
                     min(max(mtp_scaled_tokens, 0), num_tokens) if mtp_scaled_tokens is not None else num_tokens
                 )
             activations += model.get_additional_activation_bytes(special_tokens)
+            activations += model.get_index_state_buffer_bytes(batch_size, model._context_length)
             activations += model.get_mtp_intermediate_scratch_bytes(batch_size)
 
         # Backend-level activation overhead (SGLang only by default).
@@ -2658,8 +2659,7 @@ class BaseBackend:
 
         one_gib = 1 << 30
         if encoder_memory:
-            if not is_trtllm_nemotron_shortcut:
-                weights += float(encoder_memory.get("weights", 0.0) or 0.0) * one_gib
+            weights += float(encoder_memory.get("weights", 0.0) or 0.0) * one_gib
             activations += float(encoder_memory.get("activations", 0.0) or 0.0) * one_gib
             kvcache += float(encoder_memory.get("kvcache", 0.0) or 0.0) * one_gib
             nccl_mem += float(encoder_memory.get("nccl", 0.0) or 0.0) * one_gib

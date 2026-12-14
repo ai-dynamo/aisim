@@ -16,7 +16,11 @@ from fnmatch import fnmatch
 import aisim_core.sdk.operations as ops
 from aisim_core.sdk import common
 from aisim_core.sdk.errors import InvalidEngineConfigurationError
-from aisim_core.sdk.memory.nemotron_shortcut import gdp_state_bytes_per_request, index_state_buffer_bytes
+from aisim_core.sdk.memory.nemotron_shortcut import (
+    gdp_state_bytes_per_request,
+    index_state_buffer_bytes,
+    validate_trtllm_nemotron_shortcut_config,
+)
 from aisim_core.sdk.models.base import BaseModel, register_model
 from aisim_core.sdk.models.blocks.vit import build_encoder_ops
 from aisim_core.sdk.models.helpers import (
@@ -24,6 +28,9 @@ from aisim_core.sdk.models.helpers import (
     _mixed_precision_algo_gemm_mode,
     merged_mixed_precision_targets,
     quant_exclude_patterns,
+)
+from aisim_core.sdk.nemotron_shortcut import (
+    ARCHITECTURE as NEMOTRON_SHORTCUT_NVSA_ARCH,
 )
 from aisim_core.sdk.nemotron_shortcut import (
     ATTENTION_LAYER_KINDS,
@@ -119,28 +126,19 @@ class NemotronShortcutModel(BaseModel):
         if self._backend_name != "trtllm":
             self._init_vllm(raw_config)
             return
-        if not set(cfg.layer_types) <= {"linear_attention", "mlp", "shortcut_moe_gdp", "shortcut_moe_attn"}:
-            raise InvalidEngineConfigurationError("unsupported Nemotron Shortcut layer types for TRT-LLM")
-        if not cfg.sparse_attention or cfg.index_topk is None:
-            raise InvalidEngineConfigurationError("Nemotron Shortcut TRT-LLM requires sparse attention")
         tp = self.config.tp_size
+        try:
+            validate_trtllm_nemotron_shortcut_config(cfg, nextn=self._nextn, tp_size=tp, num_heads=self._num_heads)
+        except ValueError as error:
+            raise InvalidEngineConfigurationError(str(error)) from error
         if (
             self.config.pp_size != 1
             or self.config.cp_size != 1
-            or cfg.gdp_num_heads % tp
-            or cfg.gdp_num_groups % tp
-            or self._num_heads % tp
             or tp * self.config.attention_dp_size != self.config.moe_tp_size * self.config.moe_ep_size
         ):
             raise InvalidEngineConfigurationError("unsupported Nemotron Shortcut parallelism")
         if cfg.num_experts % self.config.moe_ep_size or cfg.moe_inter_size % self.config.moe_tp_size:
             raise InvalidEngineConfigurationError("Nemotron Shortcut expert dimensions must divide MoE parallelism")
-        if not cfg.residual_in_fp32:
-            raise InvalidEngineConfigurationError("Nemotron Shortcut requires FP32 residual streams")
-        if self._nextn and (
-            cfg.num_nextn_predict_layers < 1 or not cfg.mtp_use_repeated_layer or not cfg.moe_shortcut_disable_mtp
-        ):
-            raise InvalidEngineConfigurationError("unsupported Nemotron Shortcut MTP configuration")
         self._allow_checkpoint_split = allow_checkpoint_split
         self._allow_moe_checkpoint_split = allow_moe_checkpoint_split
         self._targets, self._targets_only = merged_mixed_precision_targets(raw_config)
@@ -156,7 +154,7 @@ class NemotronShortcutModel(BaseModel):
         if cfg.vision_config is not None:
             self.encoder_config = cfg.vision_config
             if not self.config.language_only:
-                self.encoder_ops = build_encoder_ops(cfg.vision_config, 1)
+                self.encoder_ops = build_encoder_ops(cfg.vision_config, 1, projector_activation_indices=(1,))
 
     def _init_vllm(self, raw_config: dict) -> None:
         for name in REQUIRED_FLAGS:
@@ -309,21 +307,30 @@ class NemotronShortcutModel(BaseModel):
         h, tp, cfg = self._hidden_size, self.config.tp_size, self.extra_params
         q = self._num_heads // tp * self._head_size
         kv = self._num_kv_heads_per_gpu * self._head_size
-        layers = []
-        for name, marker, out in (
+        proj_specs = (
             ("q", "self_attn.q_proj", q),
             ("k", "self_attn.k_proj", kv),
             ("v", "self_attn.v_proj", kv),
             ("idx_q", "self_attn.indexer.q_proj", cfg.index_head_dim),
             ("idx_k", "self_attn.indexer.k_proj", cfg.index_head_dim),
-        ):
-            layers.append(ops.GEMM(f"{prefix}_{name}_proj", count, out, h, self._gemm_mode(marker, draft=draft)))
+        )
+        proj_modes = [self._gemm_mode(marker, draft=draft) for _, marker, _ in proj_specs]
+        if all(mode == common.GEMMQuantMode.bfloat16 for mode in proj_modes):
+            layers = [
+                ops.GEMM(f"{prefix}_qkv_proj", count, q + 2 * kv, h, common.GEMMQuantMode.bfloat16),
+                ops.GEMM(f"{prefix}_idx_qk_proj", count, 2 * cfg.index_head_dim, h, common.GEMMQuantMode.bfloat16),
+            ]
+        else:
+            layers = [
+                ops.GEMM(f"{prefix}_{name}_proj", count, out, h, mode)
+                for (name, _, out), mode in zip(proj_specs, proj_modes, strict=True)
+            ]
         module = ops.ContextNVSAModule if context else ops.GenerationNVSAModule
         layers.append(
             module(
                 f"{prefix}_nvsa",
                 count,
-                self.architecture,
+                NEMOTRON_SHORTCUT_NVSA_ARCH,
                 self._num_heads // tp,
                 self._num_kv_heads_per_gpu,
                 self._head_size,
@@ -530,7 +537,7 @@ class NemotronShortcutModel(BaseModel):
             )
             if tp > 1:
                 layers.append(self._ar(f"{phase}_mlp_ar", mlp, h, context, False))
-        layers.append(ops.GEMM(f"{phase}_lm_head", 1, self._vocab_size // tp, h, self._gemm_mode("lm_head")))
+        layers.append(ops.GEMM(f"{phase}_logits_gemm", 1, self._vocab_size // tp, h, self._gemm_mode("lm_head")))
         if tp > 1:
             layers.append(
                 ops.NCCL(f"{phase}_logits_ag", 1, "all_gather", self._vocab_size, tp, self.config.comm_quant_mode)
@@ -551,7 +558,7 @@ class NemotronShortcutModel(BaseModel):
             *self._moe_ops(prefix, count, context, True),
             self._unfused_ew(f"{prefix}_final_norm", count, 2 * h, 2 * h, 4),
             ops.GEMM(
-                f"{prefix}_lm_head", count, self._vocab_size // self.config.tp_size, h, self._gemm_mode("lm_head")
+                f"{prefix}_logits_gemm", count, self._vocab_size // self.config.tp_size, h, self._gemm_mode("lm_head")
             ),
         ]
         if self.config.tp_size > 1:
@@ -624,11 +631,7 @@ class NemotronShortcutModel(BaseModel):
     def get_additional_activation_bytes(self, num_tokens: int) -> float:
         if self._backend_name != "trtllm":
             return super().get_additional_activation_bytes(num_tokens)
-        rows = max(1, num_tokens // self.verify_width)
-        return (
-            num_tokens * self.extra_params.wide_residual_num_streams * self._hidden_size * 4
-            + self.get_index_state_buffer_bytes(rows, self._context_length)
-        )
+        return float(num_tokens * self.extra_params.wide_residual_num_streams * self._hidden_size * 4)
 
     def get_mtp_intermediate_scratch_bytes(self, max_batch_size: int) -> int:
         if self._backend_name != "trtllm":
@@ -647,16 +650,16 @@ class NemotronShortcutModel(BaseModel):
             op.get_weights()
             for op in self.context_ops
             if not op._name.startswith(_DRAFT_PREFIX)
-            and not (cfg.tie_word_embeddings and op._name == "context_lm_head")
+            and not (cfg.tie_word_embeddings and op._name == "context_logits_gemm")
         )
         weights += sum(
             op.get_weights()
             for op in self.context_ops
-            if op._name.startswith(_DRAFT_PREFIX) and not op._name.endswith("_lm_head")
+            if op._name.startswith(_DRAFT_PREFIX) and not op._name.endswith("_logits_gemm")
         )
         conv = cfg.gdp_conv_dim // self.config.tp_size
         gdp = cfg.layer_types.count("linear_attention") + cfg.layer_types.count("shortcut_moe_gdp")
-        return float(weights + gdp * conv * cfg.gdp_conv_kernel * 2 + sum(op.get_weights() for op in self.encoder_ops))
+        return float(weights + gdp * conv * cfg.gdp_conv_kernel * 2)
 
     def _vllm_resident_weights_bytes(self) -> float:
         """Language-model weights on one rank, as vLLM shards and stores them."""

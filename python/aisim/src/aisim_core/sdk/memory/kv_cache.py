@@ -4001,6 +4001,8 @@ def estimate_kv_cache(
     if fpm_profile is not None:
         if moe_kernel_source is not None:
             raise ValueError("FPM profiles do not support moe_kernel_source")
+        if sparse_kv_offload is not None or spec_state_mode is not None:
+            raise ValueError("FPM profiles do not support sparse_kv_offload or spec_state_mode")
         if colocated_encoder or reserved_bytes or encoder_parallel is not None:
             # The profile records the rank's memory as measured; it cannot be reshaped by
             # a reservation or an encoder layout the recording did not carry.

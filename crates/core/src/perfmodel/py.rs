@@ -2082,6 +2082,30 @@ pub(crate) fn compile_engine_to_engine(
             ));
         }
         request.fpm_options = controls.fpm_interpolation.clone();
+        if let Some(nested) = controls.op_level.sparse_kv_offload.clone() {
+            if let Some(existing) = &request.sparse_kv_offload {
+                if existing != &nested {
+                    return Err(AicError::InvalidEngineConfig(
+                        "conflicting top-level and estimator_config.op_level.sparse_kv_offload"
+                            .into(),
+                    ));
+                }
+            } else {
+                request.sparse_kv_offload = Some(nested);
+            }
+        }
+        if let Some(nested) = controls.op_level.spec_state_mode {
+            if let Some(existing) = request.spec_state_mode {
+                if existing != nested {
+                    return Err(AicError::InvalidEngineConfig(
+                        "conflicting top-level and estimator_config.op_level.spec_state_mode"
+                            .into(),
+                    ));
+                }
+            } else {
+                request.spec_state_mode = Some(nested);
+            }
+        }
         request.fpm_interpolation = match controls.fpm_interpolation.method {
             crate::FpmInterpolationMethod::Auto => None,
             method => Some(method.as_str().to_owned()),

@@ -56,8 +56,11 @@ features. A rank is prefill work only when it schedules fresh prefill tokens
 (`sum_prefill_tokens > 0`) and decode work when it schedules decode requests.
 For an op-level iteration with multiple ranks and any fresh prefill, MoE
 compute uses the sum of fresh prefill and packed decode tokens across ranks
-when attention DP exceeds one. Pure decode keeps its configured CUDA-graph
-padding and uniform-rank MoE sizing; single-rank queries keep their prior sizing.
+when attention DP exceeds one. Pure decode within the largest configured
+CUDA-graph batch size keeps its configured padding and uniform-rank MoE
+sizing; multi-rank pure decode above the largest captured graph size runs
+eagerly and prices MoE on the cross-rank token sum. Single-rank queries
+keep their prior sizing.
 
 `estimate_forward_pass_detailed(metrics_by_rank)` returns the same latency with
 its composition. Native estimators record one `ranks` entry per input rank, with

@@ -245,6 +245,81 @@ fn trtllm_hybrid_default_snapshots_chunk_at_junction_and_ignore_when_prefix_cach
 }
 
 #[test]
+fn trtllm_hybrid_rejects_empty_prompt_and_duplicate_deferred_free_uuid() {
+    let mut core = VllmCore::new(trtllm_hybrid_args(16, 4));
+    let empty = hybrid_submit(&mut core, 820_090, Vec::new(), 1);
+    let pass = hybrid_step(&mut core);
+    assert!(pass.admissions.is_empty());
+    assert!(!core.state.requests.contains_key(&empty));
+
+    // Async scheduling (`max_concurrent_batches = 2`) defers freeing a finished
+    // request until the next pass. Reusing its UUID while still in
+    // `finished_in_flight` must be rejected by `SubmitRequest`.
+    let mut async_args = trtllm_hybrid_args(16, 4);
+    async_args.max_concurrent_batches = 2;
+    let mut core = VllmCore::new(async_args);
+    let id = hybrid_submit(&mut core, 820_091, (0..8).collect(), 1);
+    let _ = core.try_execute_hidden_pass(0.0).unwrap();
+    let reused = core.apply_command(SchedulerCommand::Submit(DirectRequest {
+        uuid: Some(id),
+        tokens: (0..8).collect(),
+        max_output_tokens: 1,
+        ..Default::default()
+    }));
+    assert!(reused.is_err());
+}
+
+#[test]
+fn trtllm_hybrid_sparse_arena_does_not_evict_host_load_prefix() {
+    // Tight G1 pool (4 blocks) where 1 block stays in G1 prefix, 2 blocks are
+    // restored from G2, and 1 block is reserved for the sparse KV arena.
+    // Reserving the arena before `start_load` would evict the 1-block G1 prefix
+    // and panic `reserve_exact_prefix`.
+    let mut args = trtllm_hybrid_args(4, 4);
+    args.native_host_offload = Some(
+        crate::engine::NativeHostOffloadConfig::new(32)
+            .with_connector(crate::engine::G2Connector::TrtllmKvcmV2)
+            .with_bandwidths(0.0, 0.0),
+    );
+    args.trtllm_sparse_kv_offload = Some(crate::engine::SparseKvOffloadConfig {
+        host_history_blocks: 16,
+        arena_blocks_per_request: 1,
+    });
+    let mut core = VllmCore::new(args);
+    let mut now_ms = 0.0;
+    let mut step = |core: &mut VllmCore| {
+        let result = core.try_execute_hidden_pass(now_ms).unwrap();
+        now_ms = result.end_ms;
+        core.complete_engine_boundary(now_ms);
+        result
+    };
+    let seed = hybrid_submit(&mut core, 820_092, (0..12).collect(), 0);
+    for _ in 0..8 {
+        if !core.state.requests.contains_key(&seed) {
+            break;
+        }
+        step(&mut core);
+    }
+    // Evict blocks 1..3 of seed from G1 while keeping block 0 in G1.
+    let filler = hybrid_submit(&mut core, 820_093, (100..112).collect(), 0);
+    for _ in 0..8 {
+        if !core.state.requests.contains_key(&filler) {
+            break;
+        }
+        step(&mut core);
+    }
+    // Follow-up shares seed's prefix (block 0 in G1, blocks 1..2 in G2).
+    let follow = hybrid_submit(&mut core, 820_094, (0..12).collect(), 0);
+    for _ in 0..12 {
+        if !core.state.requests.contains_key(&follow) {
+            break;
+        }
+        step(&mut core);
+    }
+    assert!(!core.state.requests.contains_key(&follow));
+}
+
+#[test]
 fn trtllm_hybrid_host_restores_attention_and_snapshot_together() {
     let mut args = trtllm_hybrid_args(4, 4);
     args.native_host_offload = Some(

@@ -33,6 +33,24 @@ def gdp_state_bytes_per_request(cfg, tp_size: int) -> int:
     return gdp_layers * (heads * cfg.gdp_head_dim * cfg.gdp_key_head_dim * 4 + channels * (cfg.gdp_conv_kernel - 1) * 2)
 
 
+TRTLLM_LAYER_KINDS = frozenset({"linear_attention", "mlp", "shortcut_moe_gdp", "shortcut_moe_attn"})
+
+
+def validate_trtllm_nemotron_shortcut_config(cfg, *, nextn: int, tp_size: int, num_heads: int) -> None:
+    if not set(cfg.layer_types) <= TRTLLM_LAYER_KINDS:
+        raise ValueError("unsupported Nemotron Shortcut layer types for TRT-LLM")
+    if not cfg.sparse_attention or cfg.index_topk is None:
+        raise ValueError("Nemotron Shortcut TRT-LLM requires sparse attention with index_topk")
+    if cfg.gdp_num_heads % tp_size or cfg.gdp_num_groups % tp_size or num_heads % tp_size:
+        raise ValueError("Nemotron Shortcut GDP groups, GDP heads and attention heads must divide TP")
+    if not cfg.residual_in_fp32:
+        raise ValueError("Nemotron Shortcut requires FP32 residual streams")
+    if nextn and (
+        cfg.num_nextn_predict_layers < 1 or not cfg.mtp_use_repeated_layer or not cfg.moe_shortcut_disable_mtp
+    ):
+        raise ValueError("unsupported Nemotron Shortcut MTP configuration")
+
+
 def nemotron_shortcut_state_cache(
     info: dict,
     *,
@@ -47,10 +65,7 @@ def nemotron_shortcut_state_cache(
     from ..models.helpers import _infer_quant_modes_from_raw_config
 
     cfg = info["extra_params"]
-    if cfg.index_topk is None:
-        raise ValueError("Nemotron Shortcut automatic state sizing requires sparse attention with index_topk")
-    if cfg.gdp_num_heads % tp_size or cfg.gdp_num_groups % tp_size or info["n"] % tp_size:
-        raise ValueError("Nemotron Shortcut GDP groups, GDP heads and attention heads must divide TP")
+    validate_trtllm_nemotron_shortcut_config(cfg, nextn=nextn, tp_size=tp_size, num_heads=info["n"])
     if kvcache_quant_mode is None:
         quant = _infer_quant_modes_from_raw_config(info["raw_config"], info["architecture"]).get(
             "kvcache_quant_mode", common.KVCacheQuantMode.bfloat16

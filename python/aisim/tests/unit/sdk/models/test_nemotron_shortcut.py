@@ -902,7 +902,11 @@ def test_adp_latent_communications_and_override(checkpoint):
     override = _trtllm_model(
         checkpoint, gemm_quant_mode=common.GEMMQuantMode.bfloat16, moe_quant_mode=common.MoEQuantMode.bfloat16
     )
-    assert _op(override, "context_attn_q_proj")._quant_mode == common.GEMMQuantMode.bfloat16
+    assert _op(override, "context_attn_qkv_proj")._quant_mode == common.GEMMQuantMode.bfloat16
+    assert _op(override, "context_attn_qkv_proj")._n == 32 * 256 + 2 * 256
+    assert _op(override, "context_attn_idx_qk_proj")._quant_mode == common.GEMMQuantMode.bfloat16
+    assert _op(override, "context_attn_idx_qk_proj")._n == 2 * 128
+    assert not any(op._name == "context_attn_q_proj" for op in override.context_ops)
     assert _op(override, "context_moe_experts")._quant_mode == common.MoEQuantMode.bfloat16
     lane = _trtllm_model(checkpoint, nextn=2, moe_kernel_source="custom_nvfp4")
     assert _op(lane, "context_moe_experts")._moe_kernel_source == "custom_nvfp4"
@@ -946,12 +950,17 @@ def test_resident_cache_vision_and_scratch(checkpoint):
     assert trunk.get_kvcache_batch_capacity(2 * 59_187_200 + 6528 * 17, 2) == 17
     assert 239e9 < trunk.get_resident_weights_bytes() < 243e9
     assert 22e9 < mtp.get_resident_weights_bytes() - trunk.get_resident_weights_bytes() < 24e9
-    assert 3e9 < vision.get_resident_weights_bytes() - trunk.get_resident_weights_bytes() < 4e9
+    # Vision encoder weights live on encoder_ops so kv_cache/base_backend add them once.
+    assert vision.get_resident_weights_bytes() == trunk.get_resident_weights_bytes()
+    assert 3e9 < sum(op.get_weights() for op in vision.encoder_ops) < 4e9
     assert tp2.get_resident_weights_bytes() < mtp.get_resident_weights_bytes()
     assert mtp.get_mtp_intermediate_scratch_bytes(4) == 4 * 3 * 59_187_200
     assert mtp.get_index_state_buffer_bytes(4, 2048) == 48
     assert mtp.get_index_state_buffer_bytes(4, 2049) == 12 * (4 + 2048 * 4 + 2052 * 4)
     assert len([op for op in vision.encoder_ops if "encoder_projector_fc" in op._name and "gemm" in op._name]) == 3
+    assert [op._name for op in vision.encoder_ops if "encoder_projector_fc" in op._name and "act" in op._name] == [
+        "encoder_projector_fc1_act"
+    ]
     assert [
         (op._k, op._n) for op in vision.encoder_ops if "encoder_projector_fc" in op._name and "gemm" in op._name
     ] == [
@@ -1073,11 +1082,12 @@ def test_backend_memory_counts_vision_once_and_mtp_scratch(checkpoint):
         encoder_memory=encoder,
         mtp_activation_scaling=False,
     )
-    assert usage["weights"] == pytest.approx(model.get_resident_weights_bytes() / (1 << 30))
+    assert usage["weights"] == pytest.approx(model.get_resident_weights_bytes() / (1 << 30) + encoder["weights"])
     expected = (
         2 * 1024 * 8192 * 22
         + 1024 * 5632 * 512 * 10 / 128 * 4
         + model.get_additional_activation_bytes(1024)
+        + model.get_index_state_buffer_bytes(4, model._context_length)
         + model.get_mtp_intermediate_scratch_bytes(4)
         + encoder["activations"] * (1 << 30)
     )
@@ -1198,3 +1208,141 @@ def test_trtllm_tied_embeddings_exclude_lm_head_from_resident_weights(tmp_path):
     tied = get_model(str(tied_dir), cfg, "trtllm")
     expected_delta = (text["vocab_size"] // 2) * text["hidden_size"] * 2
     assert untied.get_resident_weights_bytes() - tied.get_resident_weights_bytes() == pytest.approx(expected_delta)
+
+
+def test_logits_gemm_naming_and_flat_causallm_nvsa_arch(checkpoint, tmp_path):
+    from aisim_core.sdk.nemotron_shortcut import ARCHITECTURE
+
+    config = json.loads((checkpoint / "config.json").read_text())
+    flat = dict(config["text_config"], architectures=["NemotronShortcutForCausalLM"])
+    (tmp_path / "config.json").write_text(json.dumps(flat))
+    model = _trtllm_model(tmp_path, nextn=1)
+    assert _op(model, "context_logits_gemm")._n == flat["vocab_size"]
+    assert _op(model, "draft_context_logits_gemm")._n == flat["vocab_size"]
+    assert _op(model, "context_attn_nvsa")._architecture == ARCHITECTURE
+    assert _op(model, "generation_attn_nvsa", True)._architecture == ARCHITECTURE
+
+
+def test_index_state_buffer_scales_with_batch_size_not_tokens(checkpoint):
+    from types import SimpleNamespace
+
+    from aisim_core.sdk.backends.factory import get_backend
+
+    model = _trtllm_model(checkpoint, nextn=2)
+    backend = get_backend("trtllm")
+    db = SimpleNamespace(system_spec={"misc": {"nccl_mem": {1: 0}, "other_mem": 0}})
+    small_bs = backend._get_memory_usage(
+        model, db, batch_size=4, beam_width=1, isl=4096, osl=1, num_tokens=1024, mtp_activation_scaling=False
+    )
+    big_bs = backend._get_memory_usage(
+        model, db, batch_size=8, beam_width=1, isl=4096, osl=1, num_tokens=1024, mtp_activation_scaling=False
+    )
+    delta_bytes = (big_bs["activations"] - small_bs["activations"]) * (1 << 30)
+    expected_delta = (
+        model.get_index_state_buffer_bytes(8, model._context_length)
+        - model.get_index_state_buffer_bytes(4, model._context_length)
+        + model.get_mtp_intermediate_scratch_bytes(8)
+        - model.get_mtp_intermediate_scratch_bytes(4)
+    )
+    assert delta_bytes == pytest.approx(expected_delta)
+
+
+def test_kv_cache_colocated_encoder_counts_vision_once_and_fpm_rejects_shortcut_knobs(checkpoint):
+    from aisim_core.sdk.memory import estimate_kv_cache
+
+    common_kwargs = {
+        "system": "gb300",
+        "backend": "trtllm",
+        "memory_fraction_kind": "of_free",
+        "memory_fraction_value": 0.9,
+        "max_num_tokens": 4096,
+        "max_batch_size": 4,
+        "tp_size": 2,
+        "moe_ep_size": 2,
+        "gpu_memory_capacity_bytes_override": 288 * (1 << 30),
+    }
+    base = estimate_kv_cache(str(checkpoint), colocated_encoder=False, **common_kwargs)
+    colocated = estimate_kv_cache(str(checkpoint), colocated_encoder=True, **common_kwargs)
+    vision = _trtllm_model(checkpoint, tp=2, ep=2, language_only=False)
+    expected_vision = sum(op.get_weights() for op in vision.encoder_ops)
+    assert colocated["memory_breakdown"]["weights_bytes"] - base["memory_breakdown"]["weights_bytes"] == pytest.approx(
+        expected_vision
+    )
+
+    for kwargs in (
+        {"sparse_kv_offload": {"miss_rate": 0.5, "fetch_overlap": 0.0}},
+        {"spec_state_mode": "state_replay"},
+    ):
+        with pytest.raises(ValueError, match="FPM profiles do not support"):
+            estimate_kv_cache(str(checkpoint), fpm_profile={}, **common_kwargs, **kwargs)
+
+
+def test_state_cache_validates_trtllm_layer_types_and_mtp(checkpoint, tmp_path):
+    import copy
+
+    from aisim_core.sdk.memory import estimate_state_cache
+
+    base = json.loads((checkpoint / "config.json").read_text())
+    bad_layers = tmp_path / "bad_layers"
+    bad_layers.mkdir()
+    cfg = copy.deepcopy(base)
+    cfg["text_config"]["layer_types"] = ["attn"]
+    cfg["text_config"]["num_hidden_layers"] = 1
+    (bad_layers / "config.json").write_text(json.dumps(cfg))
+    with pytest.raises(ValueError, match="layer types"):
+        estimate_state_cache(str(bad_layers), backend="trtllm")
+
+    bad_mtp = tmp_path / "bad_mtp"
+    bad_mtp.mkdir()
+    cfg = copy.deepcopy(base)
+    cfg["text_config"]["mtp_use_repeated_layer"] = False
+    (bad_mtp / "config.json").write_text(json.dumps(cfg))
+    with pytest.raises(ValueError, match="MTP"):
+        estimate_state_cache(str(bad_mtp), backend="trtllm", num_speculative_tokens=1)
+
+
+def test_strict_shortcut_config_vision_and_conflicting_config_groups(checkpoint, tmp_path):
+    import copy
+
+    from aisim_core.sdk.models import _get_model_info
+    from aisim_core.sdk.models.helpers import merged_mixed_precision_targets
+    from aisim_core.sdk.nemotron_shortcut import NemotronShortcutConfig
+
+    with pytest.raises(ValueError, match="conflicting algorithms"):
+        merged_mixed_precision_targets(
+            {
+                "quantization_config": {
+                    "config_groups": {
+                        "g0": {"targets": ["Linear"], "weights": {"num_bits": 8, "type": "float"}},
+                        "g1": {"targets": ["Linear"], "weights": {"num_bits": 4, "type": "float"}},
+                    }
+                }
+            }
+        )
+
+    base = json.loads((checkpoint / "config.json").read_text())
+    for bad, match in (
+        ({"index_topk": 6}, "multiple of 4"),
+        ({"residual_in_fp32": "false"}, "residual_in_fp32 must be a boolean"),
+        ({"mtp_use_repeated_layer": 1}, "mtp_use_repeated_layer must be a boolean"),
+        ({"num_nextn_predict_layers": -1}, "num_nextn_predict_layers"),
+        ({"num_nextn_predict_layers": True}, "num_nextn_predict_layers"),
+    ):
+        text = dict(base["text_config"], **bad)
+        with pytest.raises(ValueError, match=match):
+            NemotronShortcutConfig.from_text_config(text, require_vllm_flags=False)
+
+    for index, (bad_vision, match) in enumerate(
+        (
+            ({"model_type": "siglip"}, "pixtral"),
+            ({"head_dim": 64}, "head_dim"),
+            ({"patch_size": 0}, "patch_size"),
+        )
+    ):
+        case_dir = tmp_path / f"vision_{index}"
+        case_dir.mkdir()
+        cfg = copy.deepcopy(base)
+        cfg["vision_config"].update(bad_vision)
+        (case_dir / "config.json").write_text(json.dumps(cfg))
+        with pytest.raises(ValueError, match=match):
+            _get_model_info(str(case_dir))

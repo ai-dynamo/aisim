@@ -1666,10 +1666,16 @@ impl<'de> Deserialize<'de> for EngineConfig {
         D: Deserializer<'de>,
     {
         let wire = EngineConfigWire::deserialize(deserializer)?;
+        let fixed_trtllm_state_pool = wire.backend == Backend::Trtllm
+            && wire
+                .state_cache
+                .as_ref()
+                .is_some_and(|s| s.max_state_slots.is_some())
+            && wire.native_host_offload.is_none();
         if wire.state_cache.is_some()
             && (wire.num_gpu_blocks.is_none()
                 || wire.block_size.is_none()
-                || wire.kv_cache_bytes_per_token.is_none())
+                || (!fixed_trtllm_state_pool && wire.kv_cache_bytes_per_token.is_none()))
         {
             return Err(serde::de::Error::custom(
                 "state_cache requires explicit num_gpu_blocks, block_size and kv_cache_bytes_per_token",
@@ -3551,6 +3557,16 @@ mod tests {
             "trtllm_kvcm_v2"
         );
         serde_json::from_value::<EngineConfig>(encoded)
+            .unwrap()
+            .validate()
+            .unwrap();
+
+        let mut no_kv_bytes = config.clone();
+        no_kv_bytes.native_host_offload = None;
+        no_kv_bytes.kv_cache_bytes_per_token = None;
+        no_kv_bytes.validate().unwrap();
+        let encoded_no_kv = serde_json::to_value(&no_kv_bytes).unwrap();
+        serde_json::from_value::<EngineConfig>(encoded_no_kv)
             .unwrap()
             .validate()
             .unwrap();

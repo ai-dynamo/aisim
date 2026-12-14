@@ -4344,7 +4344,7 @@ mod tests {
         // before it launches the pass, so the sync covers only the first two:
         // the pass polls the connector no earlier than 2 ms. Its own transfer
         // is submitted after launch and must not delay that poll to 3 ms.
-        let mut submit = |adapter: &mut VllmHostOffloadAdapter, tokens: [u32; 4]| {
+        let submit = |adapter: &mut VllmHostOffloadAdapter, tokens: [u32; 4]| {
             let (_, _, host) = request(Uuid::nil(), tokens.to_vec());
             let StoreOutcome::Prepared { transfer_id, .. } =
                 adapter

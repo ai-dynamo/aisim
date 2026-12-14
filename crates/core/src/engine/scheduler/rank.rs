@@ -1277,7 +1277,7 @@ mod tests {
         )
         .unwrap();
         let mut now_ms = 0.0;
-        let mut submit = |rank: &mut SchedulerRank, id: u128, now_ms: f64| {
+        let submit = |rank: &mut SchedulerRank, id: u128, now_ms: f64| {
             let request: Request = serde_json::from_value(serde_json::json!({
                 "request_id": Uuid::from_u128(id),
                 "tokens": vec![id as u32; 4],

@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 import yaml
-
 from collector.case_generator import get_gemm_case_specs
 from collector.framework_manifest import require_collector_runtime, resolve_op_runtime
 from collector.op_plans import plan
@@ -123,6 +122,11 @@ def test_model_runtime_and_stock_runtime_are_isolated():
                 "kv_cache_dtype",
                 "fmha_quant_mode",
                 "num_heads",
+                "num_kv_heads",
+                "head_dim",
+                "index_n_heads",
+                "index_kv_heads",
+                "index_head_dim",
                 "verify_width",
                 "index_topk",
                 "batch_size",

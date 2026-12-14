@@ -176,6 +176,8 @@ from aisim_core.sdk.rust_engine_step import (
 #   architecture.
 #   Pinned-host embedding (`HostEmbeddingOp`) appends tag 53 under schema 33,
 #   preserving existing v33 encodings; pre-tag-53 readers reject tag 53 on decode.
+#   TRT-LLM Nemotron Shortcut appends `Gdp` (tag 54), `NvsaContext` (tag 55), and
+#   `NvsaGeneration` (tag 56) under schema 33 with the same compatibility rule.
 # Single owner: the Rust crate constant. Python re-exports it for
 # diagnostics/tests instead of declaring a twin to keep in sync.
 # Schema 30 adds P2P fabric selectors and independent AFD F-node width.

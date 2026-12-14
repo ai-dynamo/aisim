@@ -1845,10 +1845,7 @@ impl VllmCore {
                 ) {
                     anyhow::bail!("destination prompt must be shorter than max_model_len");
                 }
-                if !self
-                    .kv_manager
-                    .accepts_sequence_length(request.sequence.len())
-                {
+                if !self.accepts_sequence_length(request.sequence.len()) {
                     anyhow::bail!("state_cache destination prompt must not be empty");
                 }
                 if let Some(message) = policy::destination_capacity_error(
@@ -2205,24 +2202,45 @@ impl VllmCore {
             )
     }
 
-    fn reserve_kvcm(&mut self, id: Uuid, completion_blocks: usize, committed_blocks: usize) {
+    fn accepts_sequence_length(&self, tokens: usize) -> bool {
+        self.kv_manager.accepts_sequence_length(tokens)
+            && !(tokens == 0
+                && self
+                    .kvcm_v2
+                    .as_ref()
+                    .is_some_and(TrtllmKvcmV2::has_state_pool))
+    }
+
+    fn try_reserve_kvcm(
+        &mut self,
+        id: Uuid,
+        completion_blocks: usize,
+        committed_blocks: usize,
+    ) -> bool {
         let Some(kvcm) = &mut self.kvcm_v2 else {
-            return;
+            return true;
         };
-        assert_eq!(
-            kvcm.reserve(id, completion_blocks, committed_blocks),
-            KvcmAdmission::Admit
-        );
+        if kvcm.reserve(id, completion_blocks, committed_blocks) != KvcmAdmission::Admit {
+            return false;
+        }
         let arena = kvcm.missing_arena_blocks(id);
         if arena > 0 {
-            let reservation = match self.kv_manager.reserve_decode_blocks(arena) {
-                G1Acquire::Ready(reservation) => reservation,
+            match self.kv_manager.reserve_decode_blocks(arena) {
+                G1Acquire::Ready(reservation) => kvcm.attach_arena(id, reservation),
                 G1Acquire::CapacityExhausted => {
-                    panic!("KVCM arena reservation exceeded admitted capacity")
+                    let _ = kvcm.release(id);
+                    return false;
                 }
-            };
-            kvcm.attach_arena(id, reservation);
+            }
         }
+        true
+    }
+
+    fn reserve_kvcm(&mut self, id: Uuid, completion_blocks: usize, committed_blocks: usize) {
+        assert!(
+            self.try_reserve_kvcm(id, completion_blocks, committed_blocks),
+            "KVCM reservation exceeded admitted capacity"
+        );
     }
 
     fn release_kvcm(&mut self, id: Uuid) {
@@ -2259,6 +2277,10 @@ impl VllmCore {
             || self.pending_destinations.contains_request(uuid)
             || self.destination_holds.contains_request(uuid)
             || self.active_destination_handoffs.contains_request(uuid)
+            || self
+                .kvcm_v2
+                .as_ref()
+                .is_some_and(|kvcm| kvcm.has_lease(uuid))
         {
             anyhow::bail!("request {uuid} is already active");
         }
@@ -3978,9 +4000,7 @@ impl VllmCore {
                     policy::should_reject_for_model_len(
                         request.sequence.num_input_tokens(),
                         self.args.max_model_len,
-                    ) || !self
-                        .kv_manager
-                        .accepts_sequence_length(request.sequence.len()),
+                    ) || !self.accepts_sequence_length(request.sequence.len()),
                     match admission.stage_for(request.owns_destination_capacity()) {
                         AdmissionStage::Materialized if request.awaits_handoff_prefix_lookup() => {
                             AdmissionStage::FreshKv
@@ -4477,33 +4497,53 @@ impl VllmCore {
                 }
             }
             if let Some(hit) = host_hit {
-                let newly_reserved = self
-                    .kvcm_v2
-                    .as_ref()
-                    .is_some_and(|kvcm| !kvcm.has_lease(uuid));
-                self.reserve_kvcm(uuid, completion_blocks, committed_blocks);
-                let adapter = self
-                    .native_host_offload
-                    .as_mut()
-                    .expect("host hit lost its adapter");
-                let request = self
-                    .state
-                    .requests
-                    .get_mut(&uuid)
-                    .expect("host load owner disappeared");
-                let outcome = adapter.start_load(
-                    uuid,
-                    request
-                        .host_offload
-                        .as_deref_mut()
-                        .expect("host load owner lost request state"),
-                    &request.sequence.lease,
-                    hit,
-                    &mut self.kv_manager,
-                    now_ms,
-                );
-                if newly_reserved && !matches!(outcome, StartLoad::Queued) {
-                    self.release_kvcm(uuid);
+                // Pin the G1 prefix and destination blocks before reserving a
+                // sparse KV arena so arena allocation cannot evict the prefix
+                // that `start_load` is about to pin.
+                let outcome = {
+                    let adapter = self
+                        .native_host_offload
+                        .as_mut()
+                        .expect("host hit lost its adapter");
+                    let request = self
+                        .state
+                        .requests
+                        .get_mut(&uuid)
+                        .expect("host load owner disappeared");
+                    adapter.start_load(
+                        uuid,
+                        request
+                            .host_offload
+                            .as_deref_mut()
+                            .expect("host load owner lost request state"),
+                        &request.sequence.lease,
+                        hit,
+                        &mut self.kv_manager,
+                        now_ms,
+                    )
+                };
+                if matches!(outcome, StartLoad::Queued)
+                    && !self.try_reserve_kvcm(uuid, completion_blocks, committed_blocks)
+                {
+                    let adapter = self
+                        .native_host_offload
+                        .as_mut()
+                        .expect("host hit lost its adapter");
+                    let request = self
+                        .state
+                        .requests
+                        .get_mut(&uuid)
+                        .expect("host load owner disappeared");
+                    adapter.cancel_request(
+                        request
+                            .host_offload
+                            .as_deref_mut()
+                            .expect("host load owner lost request state"),
+                        &mut self.kv_manager,
+                        now_ms,
+                        now_ms,
+                    );
+                    break;
                 }
                 match outcome {
                     StartLoad::Queued => {

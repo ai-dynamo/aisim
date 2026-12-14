@@ -299,11 +299,19 @@ def merged_mixed_precision_targets(raw_config: dict) -> tuple[dict[str, str | No
     modelopt = modelopt_mixed_precision_targets(raw_config)
     targets: dict[str, str | None] = dict(modelopt) if modelopt is not None else {}
     quant_cfg = _get_language_quantization_config(raw_config) or {}
+    group_targets: dict[str, str | None] = {}
     for group in (quant_cfg.get("config_groups") or {}).values():
         if isinstance(group, dict):
             algo = _infer_mixed_precision_group_algo(group)
             for target in group.get("targets") or ():
-                targets.setdefault(str(target), algo)
+                key = str(target)
+                if key in group_targets and group_targets[key] != algo:
+                    raise ValueError(
+                        f"config_groups declare conflicting algorithms for {key!r}: {group_targets[key]!r} and {algo!r}"
+                    )
+                group_targets[key] = algo
+    for key, algo in group_targets.items():
+        targets.setdefault(key, algo)
     return targets, modelopt is not None
 
 

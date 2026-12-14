@@ -236,8 +236,14 @@ pub enum Op {
     /// Pinned-host embedding gather (zero GPU resident weight bytes, priced over host interconnect).
     /// Appended at tail (tag 53) to preserve existing v33 bincode indices.
     HostEmbedding(HostEmbeddingOp),
+    /// Gated Delta Product recurrence op (TRT-LLM Nemotron Shortcut).
+    /// Appended at tail (tag 54) to preserve existing v33 bincode indices.
     Gdp(GdpOp),
+    /// NVSA context-phase token-sparse attention module (TRT-LLM Nemotron Shortcut).
+    /// Appended at tail (tag 55) to preserve existing v33 bincode indices.
     NvsaContext(NvsaModuleOp),
+    /// NVSA generation-phase token-sparse attention module (TRT-LLM Nemotron Shortcut).
+    /// Appended at tail (tag 56) to preserve existing v33 bincode indices.
     NvsaGeneration(NvsaModuleOp),
 }
 
@@ -671,14 +677,18 @@ impl Op {
     /// they are classified by their explicit phase instead (see
     /// [`Self::is_glm53_attention`]).
     pub fn is_context_attention(&self) -> bool {
-        self.is_glm53_attention(true) || self.name() == "context_attention"
+        self.is_glm53_attention(true)
+            || matches!(self, Op::NvsaContext(_))
+            || self.name() == "context_attention"
     }
 
     /// True if this op's name matches Python's mix-step filter for the
     /// generation-attention bucket (`"generation_attention"`), or it is a
-    /// generation-phase GLM-5.3-Flash attention op.
+    /// generation-phase GLM-5.3-Flash or NVSA attention op.
     pub fn is_generation_attention(&self) -> bool {
-        self.is_glm53_attention(false) || self.name() == "generation_attention"
+        self.is_glm53_attention(false)
+            || matches!(self, Op::NvsaGeneration(_))
+            || self.name() == "generation_attention"
     }
 
     /// GLM-5.3-Flash per-layer attention of the given phase. Mixed steps must
