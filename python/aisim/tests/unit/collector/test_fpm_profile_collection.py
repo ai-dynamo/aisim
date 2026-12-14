@@ -719,6 +719,45 @@ def test_profile_admission_honors_explicit_total_memory_fraction(monkeypatch, no
     )
 
 
+def test_profile_admission_resolves_capacity_once_per_plan(monkeypatch, no_models_or_timing_data):
+    from types import SimpleNamespace
+
+    from collector.fpm_forward.types import ParallelTopology
+
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.fpm_profile import load_fpm_profile
+
+    lookups = []
+    profile = load_fpm_profile(_profile())
+    topologies = tuple(
+        ParallelTopology(tp=d.tp, pp=d.pp, dp=d.dp, moe_tp=d.moe_tp, moe_ep=d.moe_ep, cp=d.cp)
+        for d in profile.deployments
+    )
+    capability = SimpleNamespace(
+        aic_database_version="0.25.1",
+        dtype=SimpleNamespace(kv_cache_dtypes=("fp8",), fmha_by_kv_dtype={"fp8": "fp8"}),
+    )
+
+    def hardware_roots():
+        lookups.append(1)
+        return [str(PACKAGED_SYSTEMS_DIR)]
+
+    monkeypatch.setattr(memory_admission, "hardware_systems_paths", hardware_roots)
+    for expected_lookups in (1, 2):
+        admitted, decisions = memory_admission.filter_memory_infeasible_topologies(
+            backend="vllm",
+            model_path=profile.model,
+            system="b200_sxm",
+            capability=capability,
+            topologies=topologies,
+            max_new_tokens=8192,
+            fpm_profile=profile,
+        )
+        assert admitted == topologies and len(decisions) == 2
+        assert len(lookups) == expected_lookups  # A new plan rechecks the roots; its cells share the capacity.
+        assert all(decision.disposition == "admitted" for decision in decisions)
+
+
 @pytest.mark.parametrize("field,value", [("fmha_quant_mode", "bfloat16"), ("moe_backend", "flashinfer_cutlass")])
 def test_profile_cannot_override_resolved_precision_or_backend(field, value, no_models_or_timing_data):
     profile = _profile()

@@ -961,10 +961,19 @@ def _load(
                 from aisim_core.sdk.perf_database import hardware_systems_paths
                 from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
 
-                # An explicit op-level request needs operation tables even when only FPM data is pinned.
-                # Other modes may use hardware alone when the implicit default operation cache is cold.
-                if config.get("estimation_mode") == "op_level":
-                    sources.extend(_resolve_forward_pass_systems_paths((), require_directories=False))
+                # Auto still needs operation inputs for features that whole-forward timing cannot price.
+                # This only resolves data; Rust retains estimator validation and selection.
+                mode = config.get("estimation_mode", "auto")
+                speculation = config.get("speculation")
+                needs_operations = mode == "op_level" or (
+                    mode == "auto"
+                    and (
+                        (isinstance(speculation, Mapping) and speculation.get("kind", "none") != "none")
+                        or config.get("encoder_parallel") is not None
+                    )
+                )
+                if needs_operations:
+                    sources = _resolve_forward_pass_systems_paths(tuple(sources), require_directories=False)
                 else:
                     sources.extend(hardware_systems_paths(include_packaged=False))
             roots = tuple(

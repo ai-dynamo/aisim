@@ -135,7 +135,7 @@ def available_default_systems_path() -> str | None:
                     # The cache reports both absent and invalid files as misses. Existing invalid bytes must
                     # remain an error, rather than silently changing the selected estimator or version policy.
                     cached = Cache(cache_dir).commit_root(repo, revision)
-                    if not any((cached / path).exists() for path in cause.missing):
+                    if not any(os.path.lexists(cached / path) for path in cause.missing):
                         return None
             raise
     return _resolved[key]

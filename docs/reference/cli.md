@@ -305,9 +305,10 @@ packaged fallback for operation tables.
 
 FPM-only hardware lookup can use packaged hardware definitions when the implicit default operation root is
 uncached. Local or cached operation roots still take precedence. An explicit `AISIM_OP_LATENCY_DATASET` selection
-retains normal online/offline resolution, and an explicit `op_level` request resolves operation tables even when
-the dataset pin loads only FPM data. Explicit `systems_paths` entries (including `default`) retain their order
-through configuration normalization.
+retains normal online/offline resolution. An explicit `op_level` request, or an `auto` request with speculation
+or a vision encoder that requires operation timing, resolves operation tables even when the dataset pin loads
+only FPM data. Explicit `systems_paths` entries (including `default`) retain their order through configuration
+normalization.
 
 | Setting | Effect |
 |---|---|

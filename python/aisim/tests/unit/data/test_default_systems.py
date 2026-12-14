@@ -173,6 +173,24 @@ def test_available_default_rejects_corrupt_cached_operations(published):
         ds.available_default_systems_path()
 
 
+@pytest.mark.parametrize(
+    "relative",
+    ["catalog/dataset.json", "data/op-latency/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet", ds._LOOKUP_FILES[-1]],
+)
+def test_available_default_rejects_dangling_cached_symlinks(published, tmp_path, relative):
+    from aisim_core.data.fetch import Cache
+
+    composed = Path(ds.default_systems_path(transport=DirTransport(published)))
+    shutil.rmtree(composed)
+    ds.clear_default_systems_cache()
+    cached_file = Cache().commit_root("o/n", SHA) / relative
+    cached_file.unlink()
+    cached_file.symlink_to(tmp_path / "absent-target")
+    assert cached_file.is_symlink() and not cached_file.exists()
+    with pytest.raises(MissingDataError):
+        ds.available_default_systems_path()
+
+
 @pytest.mark.parametrize("invalid", ["later-hardware", "lookup", None])
 def test_available_default_checks_every_selection_before_omitting_partial_data(tree, tmp_path, invalid):
     from aisim_core.data.fetch import Cache
@@ -262,6 +280,18 @@ def _assert_synthetic_prefill(config):
         model.close()
 
 
+@pytest.mark.parametrize("speculation", [None, {"kind": "none"}])
+def test_auto_without_operation_only_features_stays_offline(monkeypatch, synthetic_fpm_pin, speculation):
+    from aisim_core.data.ensure import ensure_data
+
+    config, pin = synthetic_fpm_pin
+    config["estimation_mode"] = "auto"
+    config["speculation"] = speculation
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: pytest.fail("attempted a download"))
+    _assert_synthetic_prefill(ensure_data(config, pin).config)
+
+
 @pytest.mark.parametrize("source", ["local", "cached", "cold"])
 def test_fpm_only_staging_keeps_available_operations_and_query_policy(
     published, monkeypatch, source, synthetic_fpm_pin
@@ -328,7 +358,12 @@ def native_fpm_pin(native_dataset, tmp_path):  # noqa: F811
         ],
     }
     root = tmp_path / "native-fpm"
-    make_entry(root, profile, resources=RESOURCES)
+    make_entry(
+        root,
+        profile,
+        resources=RESOURCES,
+        sidecar_extra={"configuration_selector": {"tp": 1, "pp": 1, "dp": 1, "moe_tp": 1, "moe_ep": 1, "cp": 1}},
+    )
     manifest = json.loads((root / MANIFEST).read_text())
     identity = Identity(
         hardware="h200_sxm",
@@ -351,36 +386,97 @@ def native_fpm_pin(native_dataset, tmp_path):  # noqa: F811
 
 
 @pytest.mark.parametrize("offline", [False, True])
-def test_explicit_op_level_fetches_operations_with_an_fpm_only_pin(
+@pytest.mark.parametrize("mode", ["op_level", "auto"])
+@pytest.mark.parametrize("explicit_root", [False, True])
+def test_operation_timing_fetches_operations_with_an_fpm_only_pin(
     native_dataset,  # noqa: F811
     native_fpm_pin,
     monkeypatch,
     offline,
+    mode,
+    explicit_root,
 ):
     from aisim_core.sdk import RustForwardPassPerfModel, perf_database
 
-    published, _, config = native_dataset
+    published, systems, config = native_dataset
     transport = DirTransport(published)
     monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
     monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
     payload = config.to_dict(resolve_systems_paths=False)
     payload.pop("systems_paths")
+    payload["estimation_mode"] = mode
     payload["fallback_policy"] = "deny"
+    if explicit_root:
+        payload["systems_paths"] = [str(systems)]
+    if mode == "auto":
+        payload["speculation"] = {"kind": "ngram", "params": {"num_speculative_tokens": 2}}
     if offline:
         monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    if offline and not explicit_root:
         with pytest.raises(MissingDataError, match="not fully cached"):
             RustForwardPassPerfModel.best_available(payload, dataset=native_fpm_pin)
         assert transport.opened == []
         return
-    with closing(RustForwardPassPerfModel.best_available(payload, dataset=native_fpm_pin)) as model:
+    with (
+        closing(
+            RustForwardPassPerfModel.best_available(
+                {**payload, "estimation_mode": "op_level", "systems_paths": [str(systems)]}
+            )
+        ) as reference,
+        closing(RustForwardPassPerfModel.best_available(payload, dataset=native_fpm_pin)) as model,
+    ):
         provenance = model.diagnostics()["provenance"]
         staged = Path(provenance["selected_systems_root"])
         assert provenance["selected_estimation_mode"] == "op_level"
         assert (staged / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").is_file()
         # The synthetic layer has a declared 7 ms attention row, plus positive GEMM and other costs.
-        assert model.predict_prefill_latency(1, 4) >= 7.0
-    assert transport.opened
+        cold_prediction = model.predict_prefill_latency(1, 4)
+        assert cold_prediction >= 7.0
+        assert cold_prediction == reference.predict_prefill_latency(1, 4)
+    assert bool(transport.opened) == (not explicit_root)
+    opened = list(transport.opened)
+    with closing(RustForwardPassPerfModel.best_available(payload, dataset=native_fpm_pin)) as warm:
+        assert warm.predict_prefill_latency(1, 4) == cold_prediction
+    assert transport.opened == opened
+
+
+@pytest.mark.parametrize("environment_default", [False, True])
+@pytest.mark.parametrize("pin_source", ["programmatic", "environment"])
+def test_fpm_resource_selector_preflight_is_offline(
+    native_dataset,  # noqa: F811
+    native_fpm_pin,
+    monkeypatch,
+    capsys,
+    environment_default,
+    pin_source,
+):
+    from aisim.main import main
+    from aisim_core.data.ensure import ensure_data
+    from aisim_core.sdk import RustForwardPassPerfModel, perf_database
+
+    _, _, config = native_dataset
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    if environment_default:
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", "default")
+    else:
+        monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    payload = config.to_dict(resolve_systems_paths=False)
+    payload.pop("systems_paths")
+    payload["estimation_mode"] = "fpm_interpolation"
+    payload["estimator_config"] = {"fpm_interpolation": {"method": "auto"}}
+    assert not payload.get("fpm_profile")  # The sidecar must resolve resources by selector, without an inline profile.
+    if pin_source == "programmatic":
+        result = ensure_data(payload, native_fpm_pin)
+        assert (Path(result.config["systems_paths"][0]) / "h200_sxm.yaml").is_file()
+        with closing(RustForwardPassPerfModel.best_available(payload, dataset=native_fpm_pin)) as model:
+            assert model.readiness_report()["ready"]
+    else:
+        monkeypatch.setenv("AISIM_DATA_LOCAL", str(native_fpm_pin.local_root))
+        monkeypatch.setenv("AISIM_DATA_CATEGORIES", "fpm")
+        assert main(["perf-model", "check", json.dumps(payload), "--format", "json"]) == 0
+        assert json.loads(capsys.readouterr().out)["ok"]
 
 
 @pytest.mark.parametrize("default_first", [False, True])

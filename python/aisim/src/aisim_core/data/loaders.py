@@ -23,6 +23,7 @@ an inconsistent category/purpose/identity and invalid paths.
 
 from __future__ import annotations
 
+import json
 import shutil
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
@@ -489,10 +490,11 @@ def _resolve_library_resources(
         if not has_config:
             metadata = None  # No requested deployment to match against the selector.
         else:
-            from aisim_core.sdk import RustForwardPassPerfModel
+            from aisim_core import RustForwardPassPerfModel
 
-            # Canonical normalization owns defaults and aliases; do not assume omitted topology.
-            normalized = RustForwardPassPerfModel.normalize_config(out)
+            # Ask Rust for canonical defaults and aliases without Python's operation-root expansion.
+            # Selector matching needs identity only, including during preflight before staging has attached a root.
+            normalized = json.loads(RustForwardPassPerfModel.normalize_config(json.dumps(out, allow_nan=False)))
             deployment = {
                 **normalized,
                 "dp": normalized["attention_dp"],
