@@ -123,7 +123,9 @@ def available_default_systems_path() -> str | None:
     repo, revision, local, _, cache_dir, max_bytes = _settings(os.environ)
     settings = (repo, revision, local, True, cache_dir, max_bytes)
     key = (*settings, None)
-    if key not in _resolved:
+    for attempt in range(2):
+        if key in _resolved:
+            break
         try:
             _resolved[key] = str(_compose(*settings, transport=None))
         except MissingDataError as exc:
@@ -137,6 +139,10 @@ def available_default_systems_path() -> str | None:
                     cached = Cache(cache_dir).commit_root(repo, revision)
                     if not any(os.path.lexists(cached / path) for path in cause.missing):
                         return None
+                    # A concurrent fetch may have atomically installed a valid file after verification
+                    # reported the miss. Revalidate once before treating existing files as corrupt.
+                    if attempt == 0:
+                        continue
             raise
     return _resolved[key]
 

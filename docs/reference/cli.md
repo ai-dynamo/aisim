@@ -316,6 +316,13 @@ download data on a cold cache, even when the request roots already contain opera
 offline and uncached. Set the SDK or environment root to a local directory to keep operation lookup local.
 Explicit `systems_paths` entries (including `default`) retain their order through configuration normalization.
 
+On this release branch, offline FPM-only staging is reachable through aggregated prediction when
+`AICONFIGURATOR_SYSTEMS_PATH` is unset. Disaggregated prediction and aggregated prediction with
+`AICONFIGURATOR_SYSTEMS_PATH=default` can still resolve the operation root before FPM staging and fail if it is
+uncached. The hardware-only staging fallback does not remove those compiler preflight requirements; prefetch
+the operation data for those paths. `perf-model check` and the `onboard collect-fpm` preview also use the
+hardware-only lookup, but their success does not establish offline support for every `predict` path.
+
 | Setting | Effect |
 |---|---|
 | `systems_paths` | Use the named roots in order. FPM-only staging also resolves fallback roots as described above; the fallback or a literal `default` can download operation data. |

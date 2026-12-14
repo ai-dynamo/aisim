@@ -177,6 +177,95 @@ def test_available_default_rejects_corrupt_cached_operations(published):
     "relative",
     ["catalog/dataset.json", "data/op-latency/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet", ds._LOOKUP_FILES[-1]],
 )
+@pytest.mark.parametrize("partial", [False, True])
+def test_hardware_lookup_revalidates_concurrently_installed_files(published, monkeypatch, relative, partial):
+    from aisim_core.data.fetch import Cache, HfTransport
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    composed = Path(ds.default_systems_path(transport=DirTransport(published)))
+    shutil.rmtree(composed)
+    ds.clear_default_systems_cache()
+    cached = Cache().commit_root("o/n", SHA)
+    (cached / relative).unlink()
+    if partial:
+        (cached / ds._LOOKUP_FILES[0]).unlink()
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(HfTransport, "__init__", lambda *_a, **_k: pytest.fail("attempted a download"))
+    compose = ds._compose
+
+    def install_after_miss(*args, **kwargs):
+        try:
+            return compose(*args, **kwargs)
+        except MissingDataError:
+            # Simulate the atomic install by another process between verification and lexists.
+            shutil.copyfile(published / relative, cached / relative)
+            raise
+
+    monkeypatch.setattr(ds, "_compose", install_after_miss)
+    paths = perf_database.hardware_systems_paths()
+    assert paths[-1] == str(PACKAGED_SYSTEMS_DIR)
+    if partial:
+        assert paths == [str(PACKAGED_SYSTEMS_DIR)]
+    else:
+        assert len(paths) == 2
+        assert (Path(paths[0]) / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").is_file()
+
+
+@pytest.mark.parametrize("backend", ["vllm", "sglang", "trtllm"])
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_naive_generator_does_not_guess_capacity_after_cache_failure(published, monkeypatch, backend, mode, corrupt):
+    from aisim.generator.naive import build_naive_generator_params
+    from aisim_core.data.fetch import Cache, HfTransport
+    from aisim_core.sdk import perf_database, utils
+
+    if corrupt:
+        composed = Path(ds.default_systems_path(transport=DirTransport(published)))
+        shutil.rmtree(composed)
+        ds.clear_default_systems_cache()
+        cached = Cache().commit_root("o/n", SHA)
+        (cached / "data/op-latency/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").write_bytes(b"corrupt")
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(HfTransport, "__init__", lambda *_a, **_k: pytest.fail("attempted a download"))
+    # Synthetic dense BF16 weights: 2 * (32000 * 5120 + 48 *
+    # (4 * 5120**2 + 3 * 5120 * 13824 + 4 * 5120)) = 30,780,293,120 bytes.
+    # The weights alone exceed one 24 GiB L4; the 1.5x sizing budget fits two.
+    config = {
+        "architecture": "SyntheticDense",
+        "layers": 48,
+        "hidden_size": 5120,
+        "inter_size": 13824,
+        "vocab": 32000,
+        "num_experts": 0,
+        "moe_inter_size": 0,
+    }
+    # TRT-LLM's sparse-attention helpers inspect architecture independently of frozen-plan sizing.
+    monkeypatch.setattr(utils, "get_model_config_from_model_path", lambda *_a, **_k: config)
+    options = dict(
+        model_name="synthetic/dense",
+        total_gpus=8,
+        system_name="l4",
+        backend_name=backend,
+        mode=mode,
+        model_config=config,
+    )
+    if corrupt:
+        with pytest.raises(MissingDataError, match="not fully cached"):
+            build_naive_generator_params(**options)
+    else:
+        params = build_naive_generator_params(**options)
+        for role in ["agg"] if mode == "agg" else ["prefill", "decode"]:
+            assert params["params"][role]["tensor_parallel_size"] == 2
+        assert params["ModelConfig"]["fits_in_memory"]
+
+
+@pytest.mark.parametrize(
+    "relative",
+    ["catalog/dataset.json", "data/op-latency/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet", ds._LOOKUP_FILES[-1]],
+)
 def test_available_default_rejects_dangling_cached_symlinks(published, tmp_path, relative):
     from aisim_core.data.fetch import Cache
 
