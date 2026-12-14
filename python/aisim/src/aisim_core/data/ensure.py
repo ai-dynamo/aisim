@@ -973,6 +973,7 @@ def _load(
                         or config.get("nextn", 0) != 0
                         or config.get("encoder_parallel") is not None
                         or config.get("afd_pool_role") is not None
+                        or (config.get("backend") == "sglang" and config.get("dcp") not in (None, 1))
                     )
                 )
                 if needs_operations:
@@ -987,12 +988,10 @@ def _load(
                 if config.get("systems_paths"):
                     # Do not reintroduce an omitted default token when the SDK later serializes the staged request.
                     config = {**config, "systems_paths": list(sources)}
-                # Request roots win, but configured SDK/environment roots still fill missing tables and policies.
+                # Request roots win, but configured or implicit fallback roots still fill missing tables and policies.
                 if needs_operations and config.get("systems_paths"):
-                    # Resolve configured defaults normally; leave an unset implicit fallback to hardware lookup.
-                    sources.extend(
-                        _resolve_forward_pass_systems_paths((), require_directories=False, resolve_default=False)
-                    )
+                    # Request roots are overlays: the implicit default must also fill missing operation inputs.
+                    sources.extend(_resolve_forward_pass_systems_paths((), require_directories=False))
                 sources.extend(hardware_systems_paths(include_packaged=False))
             roots = tuple(
                 str(p) for p in _stageable_roots(sources, output_dir, include_active=False) if not _is_generated_root(p)
