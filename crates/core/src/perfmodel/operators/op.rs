@@ -679,15 +679,17 @@ impl Op {
     pub fn is_context_attention(&self) -> bool {
         self.is_glm53_attention(true)
             || matches!(self, Op::NvsaContext(_))
+            || matches!(self, Op::Gdp(o) if o.phase == "context")
             || self.name() == "context_attention"
     }
 
     /// True if this op's name matches Python's mix-step filter for the
     /// generation-attention bucket (`"generation_attention"`), or it is a
-    /// generation-phase GLM-5.3-Flash or NVSA attention op.
+    /// generation-phase GLM-5.3-Flash, NVSA, or GDP op.
     pub fn is_generation_attention(&self) -> bool {
         self.is_glm53_attention(false)
             || matches!(self, Op::NvsaGeneration(_))
+            || matches!(self, Op::Gdp(o) if o.phase != "context")
             || self.name() == "generation_attention"
     }
 

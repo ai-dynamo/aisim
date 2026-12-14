@@ -7089,6 +7089,114 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn gdp_ops_price_context_and_generation_separately_in_mixed_step() {
+        use crate::operators::GdpOp;
+
+        let make_gdp = |name: &str, kernel: &str, phase: &str, verify_width: u32| {
+            Op::Gdp(GdpOp {
+                name: name.into(),
+                scale_factor: 28.0,
+                kernel_source: kernel.into(),
+                phase: phase.into(),
+                d_model: 4096,
+                d_conv: 4,
+                num_heads: 32,
+                num_groups: 32,
+                head_v_dim: 128,
+                head_k_dim: 128,
+                num_householder: 2,
+                verify_width,
+                write_intermediate_state: verify_width > 1,
+            })
+        };
+        let ctx_ops = vec![
+            make_gdp("context_gdp_conv", "causal_conv1d_fwd", "context", 0),
+            make_gdp("context_gdp_recurrent", "gdp_recurrent", "context", 0),
+        ];
+        let gen_ops = vec![
+            make_gdp(
+                "generation_gdp_conv",
+                "causal_conv1d_update",
+                "generation",
+                1,
+            ),
+            make_gdp("generation_gdp_recurrent", "gdp_decode", "generation", 1),
+        ];
+        let verify_op = make_gdp("generation_gdp_recurrent", "gdp_decode", "verify", 3);
+        assert!(ctx_ops.iter().all(Op::is_context_attention));
+        assert!(!ctx_ops.iter().any(Op::is_generation_attention));
+        assert!(gen_ops.iter().all(Op::is_generation_attention));
+        assert!(!gen_ops.iter().any(Op::is_context_attention));
+        assert!(verify_op.is_generation_attention());
+        assert!(!verify_op.is_context_attention());
+
+        let mut cfg = fixture_engine_config(None);
+        cfg.backend = BackendKind::Trtllm;
+        cfg.database_mode = DatabaseMode::Sol;
+        let db = PerfDatabase::load_resolved(
+            &systems_root(),
+            "b200_sxm",
+            "trtllm",
+            "estimate",
+            false,
+            false,
+            true,
+        )
+        .unwrap()
+        .with_mode(DatabaseMode::Sol, TransferPolicy::default());
+        let engine = Engine::build(
+            EngineSpec::new(cfg, ctx_ops.clone(), gen_ops.clone()),
+            Arc::new(db),
+        )
+        .unwrap();
+
+        let rank = rank_fpm(1, 512, 0, 128, 128 * 2048);
+        let detailed = engine.forward_pass_estimate(&[rank], true, None).unwrap();
+        let expected_ctx: f64 = ctx_ops
+            .iter()
+            .map(|op| {
+                op.query(
+                    engine.database(),
+                    &RuntimeContext {
+                        batch_size: 1,
+                        s: 512,
+                        num_tokens: 512,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .latency_ms
+            })
+            .sum();
+        let expected_gen: f64 = gen_ops
+            .iter()
+            .map(|op| {
+                op.query(
+                    engine.database(),
+                    &RuntimeContext {
+                        batch_size: 128,
+                        s: 2048,
+                        num_tokens: 128,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .latency_ms
+            })
+            .sum();
+        let got = detailed.native_latency_ms.unwrap();
+        assert!((got - (expected_ctx + expected_gen)).abs() < 1e-12);
+        // Concatenating 1 prefill + 128 decodes as batch=1 loses 128 recurrent states.
+        assert!(got > expected_ctx * 2.0);
+        let parts = engine
+            .mixed_step_breakdown(512, 128, 512, 2, 0, 1.0, 1.0)
+            .unwrap();
+        assert_eq!(parts[1], 0.0);
+        assert!((parts[2] - expected_ctx).abs() < 1e-12);
+        assert!((parts[3] - expected_gen).abs() < 1e-12);
+    }
+
+    #[test]
     fn engine_build_validates_trtllm_state_replay_and_nvsa_offload_payloads() {
         use crate::common::enums::{FmhaQuantMode, KvCacheQuantMode};
         use crate::operators::{GdpOp, NvsaModuleOp};
