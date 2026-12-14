@@ -334,6 +334,7 @@ def parallel_configs_for(
             return {shape: fixed_tokens for shape in dict.fromkeys(shapes) if fixed_tokens > role_seq_len}
         linear_feasible = feasible_shape_tokens(
             shapes,
+            pinned_shapes=set(shapes) if candidate_configs is not None else (),
             model_name=model_name,
             hardware_sku=hardware_sku,
             backend=backend,

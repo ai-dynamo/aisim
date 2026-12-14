@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from typing import Any, ParamSpec
 
 from aisim_core.sdk.memory import estimate_kv_cache
@@ -252,6 +252,7 @@ def estimate_kv_tokens(
 def feasible_shape_tokens(
     shapes: Iterable[ParallelShape],
     *,
+    pinned_shapes: Collection[ParallelShape] = (),
     model_name: str,
     hardware_sku: str,
     backend: str,
@@ -276,9 +277,10 @@ def feasible_shape_tokens(
     A model builder can also refuse a shape outright, for example a model with no
     data-parallel attention contract. That is a property of the shape only when the
     model can be estimated in another shape of the same enumeration: the refused
-    shapes are then skipped and logged like the ones above. When no shape can be
-    estimated, the first refusal is raised unchanged, because it may equally be a
-    property of the request (an unsupported backend, option or pinned shape).
+    shapes are then skipped and logged like the ones above. Explicitly pinned
+    shapes in ``pinned_shapes`` always propagate their builder refusal. When no
+    shape can be estimated, the first refusal is raised unchanged, because it may
+    equally be a property of the request (an unsupported backend or option).
     """
     if backend_version is None:
         backend_version = resolve_backend_version(hardware_sku, backend, systems_paths=systems_paths)
@@ -309,7 +311,7 @@ def feasible_shape_tokens(
             continue
         except ValueError as exc:
             reason = _model_build_failure(exc)
-            if reason is None:
+            if reason is None or shape in pinned_shapes:
                 raise
             illegal[shape] = reason
             build_failures.append(exc)

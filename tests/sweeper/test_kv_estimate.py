@@ -181,6 +181,28 @@ def test_feasible_shape_tokens_counts_a_shape_without_kv_budget_as_estimated(mon
     assert feasible_shape_tokens(shapes, max_seq_len=1024, **_COMMON) == {}
 
 
+@pytest.mark.parametrize("refused_first", [True, False])
+@pytest.mark.parametrize("pin_refused", [True, False])
+def test_feasible_shape_tokens_preserves_pin_identity(monkeypatch, caplog, refused_first, pin_refused):
+    monkeypatch.setattr(kv_estimate_mod, "estimate_kv_cache", _reject_data_parallel_and_tp16)
+    refused = ParallelShape(tp=1, dp=2, moe_tp=1, moe_ep=2)
+    estimable = ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4)
+    shapes = [refused, estimable] if refused_first else [estimable, refused]
+    # A successful pin must not authorize skipping another refused pin. Conversely,
+    # a pin elsewhere in the enumeration must not prevent skipping an automatic shape.
+    pinned = {refused, estimable} if pin_refused else {estimable}
+    if pin_refused:
+        with pytest.raises(
+            ValueError,
+            match=r"^unsupported model/backend/GPU for KV-cache estimation: .*: model m requires attention_dp_size=1 $",
+        ) as excinfo:
+            feasible_shape_tokens(shapes, pinned_shapes=pinned, max_seq_len=1024, **_COMMON)
+        assert isinstance(excinfo.value.__cause__, NotImplementedError)
+        assert "Skipped" not in caplog.text
+    else:
+        assert feasible_shape_tokens(shapes, pinned_shapes=pinned, max_seq_len=1024, **_COMMON) == {estimable: 40000}
+
+
 @pytest.mark.parametrize(
     "shapes",
     [
