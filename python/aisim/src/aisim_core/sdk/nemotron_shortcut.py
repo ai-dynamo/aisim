@@ -66,15 +66,33 @@ class NemotronShortcutConfig:
     moe_latent_size: int
     moe_shared_expert_intermediate_size: int
     wide_residual_num_streams: int
-    tie_word_embeddings: bool
-    wide_residual_learned_retention: bool
-    moe_use_norm_before_up_proj: bool
-    moe_shortcut_post_norm: bool
-    sparse_attention: bool
+    tie_word_embeddings: bool | None = None
+    wide_residual_learned_retention: bool | None = None
+    moe_use_norm_before_up_proj: bool | None = None
+    moe_shortcut_post_norm: bool | None = None
+    sparse_attention: bool = True
     index_head_dim: int = INDEXER_HEAD_DIM
+    index_topk: int | None = None
+    topk: int = 0
+    num_experts: int = 0
+    moe_inter_size: int = 0
+    residual_in_fp32: bool = False
+    num_nextn_predict_layers: int = 0
+    mtp_use_repeated_layer: bool = False
+    moe_shortcut_disable_mtp: bool = False
+    vision_config: object | None = None
 
     @classmethod
-    def from_text_config(cls, config: dict) -> NemotronShortcutConfig:
+    def from_text_config(
+        cls,
+        config: dict,
+        *,
+        require_vllm_flags: bool = True,
+        topk: int = 0,
+        num_experts: int = 0,
+        moe_inter_size: int = 0,
+        vision_config: object | None = None,
+    ) -> NemotronShortcutConfig:
         layer_types = config.get("layer_types")
         if not isinstance(layer_types, list) or not layer_types:
             raise ValueError("Nemotron shortcut config needs a non-empty layer_types list")
@@ -105,7 +123,7 @@ class NemotronShortcutConfig:
             raise ValueError("Nemotron shortcut GDP needs gdp_num_groups equal to gdp_num_heads, as vLLM does")
         flags = {name: config.get(name) for name in REQUIRED_FLAGS}
         for name, flag in flags.items():
-            if not isinstance(flag, bool):
+            if (require_vllm_flags or name in config) and not isinstance(flag, bool):
                 raise ValueError(f"Nemotron shortcut text_config must declare {name} as true or false")
         index_topk = config.get("index_topk")
         if index_topk is not None and (type(index_topk) is not int or index_topk < 1):
@@ -126,6 +144,15 @@ class NemotronShortcutConfig:
             **flags,
             sparse_attention=sparse_attention,
             index_head_dim=index_head_dim,
+            index_topk=index_topk,
+            topk=topk,
+            num_experts=num_experts,
+            moe_inter_size=moe_inter_size,
+            residual_in_fp32=bool(config.get("residual_in_fp32", False)),
+            num_nextn_predict_layers=config.get("num_nextn_predict_layers", 0),
+            mtp_use_repeated_layer=bool(config.get("mtp_use_repeated_layer", False)),
+            moe_shortcut_disable_mtp=bool(config.get("moe_shortcut_disable_mtp", False)),
+            vision_config=vision_config,
         )
 
     def count(self, kinds: frozenset[str]) -> int:

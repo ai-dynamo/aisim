@@ -2581,6 +2581,7 @@ class BaseBackend:
 
         tp_clamped = min(model.config.tp_size, 8)
         family = model.model_family
+        is_trtllm_nemotron_shortcut = family == "NEMOTRONSHORTCUT" and getattr(model, "_backend_name", None) == "trtllm"
         coeffs_table = self.ACTIVATION_COEFFICIENTS
         coeffs = coeffs_table.get(family, coeffs_table.get("default", {1: 10, 2: 6, 4: 5, 8: 5}))
         activations = 2 * num_tokens * h * coeffs[tp_clamped]
@@ -2600,7 +2601,8 @@ class BaseBackend:
                 * 4
             )
 
-        activations += model.get_additional_activation_bytes(num_tokens)
+        if not is_trtllm_nemotron_shortcut:
+            activations += model.get_additional_activation_bytes(num_tokens)
         activations = max(activations, self.MIN_ACTIVATION_BYTES)
 
         # MTP correction: speculative decoding verifies nextn+1 tokens per decode step,
@@ -2626,6 +2628,15 @@ class BaseBackend:
                 # step is part of verification, so the full multiplier applies.
                 activations = activations * (effective_nextn + 1)
 
+        if is_trtllm_nemotron_shortcut:
+            special_tokens = num_tokens
+            if mtp_activation_scaling and effective_nextn > 0:
+                special_tokens += effective_nextn * (
+                    min(max(mtp_scaled_tokens, 0), num_tokens) if mtp_scaled_tokens is not None else num_tokens
+                )
+            activations += model.get_additional_activation_bytes(special_tokens)
+            activations += model.get_mtp_intermediate_scratch_bytes(batch_size)
+
         # Backend-level activation overhead (SGLang only by default).
         if self.ACTIVATION_OVERHEAD_FRAC > 0:
             activations *= 1.0 + self.ACTIVATION_OVERHEAD_FRAC
@@ -2647,7 +2658,8 @@ class BaseBackend:
 
         one_gib = 1 << 30
         if encoder_memory:
-            weights += float(encoder_memory.get("weights", 0.0) or 0.0) * one_gib
+            if not is_trtllm_nemotron_shortcut:
+                weights += float(encoder_memory.get("weights", 0.0) or 0.0) * one_gib
             activations += float(encoder_memory.get("activations", 0.0) or 0.0) * one_gib
             kvcache += float(encoder_memory.get("kvcache", 0.0) or 0.0) * one_gib
             nccl_mem += float(encoder_memory.get("nccl", 0.0) or 0.0) * one_gib

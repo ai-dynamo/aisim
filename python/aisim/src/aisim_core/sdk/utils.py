@@ -10,6 +10,8 @@
 # Mistral3 projector topology is adapted and modified for performance modeling
 # from vLLM (Apache-2.0), copyright contributors to the vLLM project:
 # https://github.com/vllm-project/vllm/blob/ee0da84ab9e04ac7610e28580af62c365e898389/vllm/model_executor/models/mistral3.py
+# Nemotron Shortcut projector geometry is adapted from NVIDIA TensorRT-LLM:
+# https://github.com/NVIDIA/TensorRT-LLM/blob/4b604a2ad76358492413c6e04c6cb436a5d03d79/tensorrt_llm/_torch/modeling_v2/models/nemotron_shortcut/vision.py
 
 import copy
 import importlib.resources as pkg_resources
@@ -1457,10 +1459,10 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
         )
 
     layers = config.get("num_hidden_layers")
-    if layers is None and architecture == "Nemotron4ForConditionalGeneration":
+    if layers is None and ARCHITECTURE_TO_MODEL_FAMILY[architecture] == "NEMOTRONSHORTCUT":
         layer_types = config.get("layer_types")
         layers = len(layer_types) if isinstance(layer_types, list) and layer_types else None
-    if layers is None:
+    elif layers is None:
         layer_blocks = config.get("layers_block_type")
         if isinstance(layer_blocks, list):
             layers = len(layer_blocks)
@@ -1506,7 +1508,42 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
 
     # Handle NemotronH-specific configuration (only fields unique to NemotronH)
     extra_params = None
-    if ARCHITECTURE_TO_MODEL_FAMILY[architecture] == "NEMOTRONH":
+    if ARCHITECTURE_TO_MODEL_FAMILY[architecture] == "NEMOTRONSHORTCUT":
+        vision = None
+        if include_vision and vision_cfg is not None:
+            if not isinstance(vision_cfg, dict) or not vision_cfg:
+                raise ValueError("Nemotron Shortcut vision_config must be a non-empty object")
+            merge = 2 if top_level_spatial_merge_size is None else top_level_spatial_merge_size
+            if type(merge) is not int or merge <= 0:
+                raise ValueError("Nemotron Shortcut spatial_merge_size must be a positive integer")
+            vh = vision_cfg["hidden_size"]
+            vision = VisionEncoderConfig(
+                depth=vision_cfg["num_hidden_layers"],
+                hidden_size=vh,
+                num_heads=vision_cfg["num_attention_heads"],
+                intermediate_size=vision_cfg["intermediate_size"],
+                patch_size=vision_cfg["patch_size"],
+                temporal_patch_size=1,
+                spatial_merge_size=merge,
+                out_hidden_size=hidden_size,
+                projector_dims=((vh * merge**2, vh), (vh, hidden_size), (hidden_size, hidden_size)),
+                image_size=vision_cfg["image_size"],
+                in_channels=vision_cfg.get("num_channels", 3),
+                resize_mode="pixtral",
+                encoder_type="pixtral",
+                projector_replicated=True,
+                partial_rotary_factor=1.0,
+                gated_mlp=True,
+            )
+        extra_params = common.NemotronShortcutConfig.from_text_config(
+            config,
+            require_vllm_flags=False,
+            topk=topk,
+            num_experts=num_experts,
+            moe_inter_size=moe_inter_size,
+            vision_config=vision,
+        )
+    elif ARCHITECTURE_TO_MODEL_FAMILY[architecture] == "NEMOTRONH":
         hybrid_override_pattern = _derive_nemotronh_hybrid_pattern(config)
         extra_params = common.NemotronHConfig(
             hybrid_override_pattern=hybrid_override_pattern,
@@ -1798,8 +1835,6 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
         d = extra_params.qk_nope_head_dim
     elif architecture == "DeepseekV41ForCausalLM":
         extra_params = common.DeepSeekV41Config.from_text_config(config)
-    elif architecture == "Nemotron4ForConditionalGeneration":
-        extra_params = common.NemotronShortcutConfig.from_text_config(config)
     elif architecture == "DeepseekV4ForCausalLM":
         compress_ratios = tuple(config["compress_ratios"])
         if len(compress_ratios) < layers:

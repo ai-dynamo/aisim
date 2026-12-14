@@ -675,10 +675,14 @@ enum RankObserver<'a> {
 /// ([`Engine::rank_latency_ms`]): the five counters and the prefill-length
 /// variance bits, with the detail the entry keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct RankKey([u32; 5], u64, RankDetail);
+struct RankKey([u32; 5], u64, RankDetail, Option<u32>);
 
 impl RankKey {
-    fn of(metrics: &ForwardPassMetrics, detail: RankDetail) -> Self {
+    fn of(
+        metrics: &ForwardPassMetrics,
+        detail: RankDetail,
+        global_num_tokens: Option<u32>,
+    ) -> Self {
         let sched = &metrics.scheduled_requests;
         Self(
             [
@@ -690,6 +694,7 @@ impl RankKey {
             ],
             sched.var_prefill_length.to_bits(),
             detail,
+            global_num_tokens,
         )
     }
 }
@@ -1372,6 +1377,16 @@ impl Engine {
         crate::operators::kimi_fused_allreduce::validate_spec(&spec, &db)?;
         crate::perfmodel::config::validate_cuda_graph_batch_sizes(
             &spec.engine.cuda_graph_batch_sizes,
+            &spec.engine.backend,
+            spec.engine
+                .speculative
+                .as_ref()
+                .and_then(|s| s.nextn)
+                .unwrap_or(0),
+        )?;
+        crate::perfmodel::config::validate_trtllm_op_controls(
+            spec.engine.sparse_kv_offload.as_ref(),
+            spec.engine.spec_state_mode,
             &spec.engine.backend,
             spec.engine
                 .speculative
@@ -2208,6 +2223,7 @@ impl Engine {
             runtime.prefix,
             runtime.seq_imbalance_correction_scale,
             ContextOpFilter::All,
+            None,
             |_, op, result| on_op(op, result.into_owned()),
         )
     }
@@ -2771,6 +2787,7 @@ impl Engine {
                 isl.saturating_add(osl / 2).saturating_add(1),
                 seq_imbalance_correction_scale,
                 gen_seq_imbalance_correction_scale,
+                None,
                 |pass, _, op, _, result| on_op(pass, op, result.clone()),
             );
         }
@@ -2932,6 +2949,7 @@ impl Engine {
         decode_kv: u32,
         context_scale: f64,
         generation_scale: f64,
+        global_num_tokens: Option<u32>,
         mut on_op: impl FnMut(MixedPass, usize, &Op, &RuntimeContext, &PerformanceResult),
     ) -> Result<[f64; 4], AicError> {
         let [generation, context, decode_attention] = self.stage_queries();
@@ -2952,8 +2970,10 @@ impl Engine {
                 // Generation can fuse or overlap children differently from
                 // prefill. Preserve that graph when no prefill is scheduled.
                 let mut memo = StageQueryMemo::new(generation, 1);
-                let runtime =
-                    generation_op_runtime(decode_batch, 1, decode_kv, generation_scale, 0, None);
+                let runtime = RuntimeContext {
+                    global_num_tokens,
+                    ..generation_op_runtime(decode_batch, 1, decode_kv, generation_scale, 0, None)
+                };
                 let mut index = 0;
                 for outer in &self.generation_ops {
                     let children: &[Op] = match outer {
@@ -3005,7 +3025,10 @@ impl Engine {
             // The stage's token-major children run at its fused token count;
             // its logits projection at one row per request. An explicit count
             // makes the op argument unused.
-            let fused = |x| context_op_runtime(outer, 1, tokens, 0, context_scale, Some(x));
+            let fused = |x| RuntimeContext {
+                global_num_tokens,
+                ..context_op_runtime(outer, 1, tokens, 0, context_scale, Some(x))
+            };
             let shared = fused(tokens);
             let logits = fused(prefill_requests.saturating_add(decode_batch));
             for child in children {
@@ -3015,8 +3038,10 @@ impl Engine {
                         if batch == 0 || s == 0 {
                             continue;
                         }
-                        let runtime =
-                            context_op_runtime(child, batch, s, prefix, context_scale, None);
+                        let runtime = RuntimeContext {
+                            global_num_tokens,
+                            ..context_op_runtime(child, batch, s, prefix, context_scale, None)
+                        };
                         let result =
                             memo.query(index, lane, &runtime, || child.query(&self.db, &runtime))?;
                         totals[2] += result.latency_ms;
@@ -3038,8 +3063,10 @@ impl Engine {
         }
         if decode_batch > 0 {
             let mut memo = StageQueryMemo::new(decode_attention, 1);
-            let runtime =
-                generation_op_runtime(decode_batch, 1, decode_kv, generation_scale, 0, None);
+            let runtime = RuntimeContext {
+                global_num_tokens,
+                ..generation_op_runtime(decode_batch, 1, decode_kv, generation_scale, 0, None)
+            };
             let attention = stage_children(&self.generation_ops)
                 .zip(generation_role)
                 .filter(|(_, role)| **role == ChildRole::Attention);
@@ -3497,6 +3524,7 @@ impl Engine {
                 runtime.prefix,
                 runtime.seq_imbalance_correction_scale,
                 ContextOpFilter::All,
+                None,
                 |index, op, r| on_op(true, self.context_plan.name_slot(index), op, r.into_owned()),
             )?;
         }
@@ -4029,15 +4057,15 @@ impl Engine {
     fn pad_cuda_graph_iteration<'a>(
         &self,
         metrics_by_rank: &'a [ForwardPassMetrics],
-    ) -> Result<Cow<'a, [ForwardPassMetrics]>, AicError> {
+    ) -> Result<(Cow<'a, [ForwardPassMetrics]>, bool), AicError> {
         if self.cuda_graph_batch_sizes.is_empty() || self.fpm_split().is_some() {
-            return Ok(Cow::Borrowed(metrics_by_rank));
+            return Ok((Cow::Borrowed(metrics_by_rank), false));
         }
         if metrics_by_rank
             .iter()
             .any(|m| m.scheduled_requests.sum_prefill_tokens > 0)
         {
-            return Ok(Cow::Borrowed(metrics_by_rank));
+            return Ok((Cow::Borrowed(metrics_by_rank), false));
         }
         let verify_width = self.nextn.saturating_add(1).max(1);
         let max_logical = metrics_by_rank
@@ -4050,7 +4078,7 @@ impl Engine {
             .max()
             .unwrap_or(0);
         let Some(padded_logical) = self.resolve_cuda_graph_logical_batch(max_logical) else {
-            return Ok(Cow::Borrowed(metrics_by_rank));
+            return Ok((Cow::Borrowed(metrics_by_rank), max_logical > 0));
         };
         let padded_packed = padded_logical.checked_mul(verify_width).ok_or_else(|| {
             AicError::InvalidEngineConfig("CUDA-graph padded decode batch overflows u32".into())
@@ -4060,7 +4088,7 @@ impl Engine {
             .iter()
             .all(|m| m.scheduled_requests.num_decode_requests == padded_packed)
         {
-            return Ok(Cow::Borrowed(metrics_by_rank));
+            return Ok((Cow::Borrowed(metrics_by_rank), false));
         }
         let (sum_kv, sum_req) = metrics_by_rank.iter().fold((0u64, 0u64), |(kv, req), m| {
             (
@@ -4094,7 +4122,7 @@ impl Engine {
             out.scheduled_requests.sum_decode_kv_tokens = padded_kv;
             padded.push(out);
         }
-        Ok(Cow::Owned(padded))
+        Ok((Cow::Owned(padded), false))
     }
 
     pub(crate) fn forward_pass_estimate(
@@ -4104,7 +4132,8 @@ impl Engine {
         mut coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<crate::ForwardPassEstimate, AicError> {
         self.check_iteration(metrics_by_rank)?;
-        let metrics_by_rank = self.pad_cuda_graph_iteration(metrics_by_rank)?;
+        let (metrics_by_rank, eager_decode) = self.pad_cuda_graph_iteration(metrics_by_rank)?;
+        let global_num_tokens = Self::ragged_global_tokens(&metrics_by_rank, eager_decode);
         let mut max_latency = 0.0_f64;
         let mut max_rank = None;
         let mut ranks = Vec::new();
@@ -4117,7 +4146,12 @@ impl Engine {
                 let rank_latency = if coverage.is_none() && self.fpm_split().is_none() {
                     // An operation graph reports only its operations, which
                     // the memo keeps.
-                    let priced = self.rank_pricing(metrics, Some(RankDetail::Diagnostics), None)?;
+                    let priced = self.rank_pricing(
+                        metrics,
+                        Some(RankDetail::Diagnostics),
+                        global_num_tokens,
+                        None,
+                    )?;
                     let diagnostics = priced.diagnostics.as_ref();
                     let operations = diagnostics.map(RankDiagnostics::static_operations);
                     evidence.operations = operations.unwrap_or_default();
@@ -4127,6 +4161,7 @@ impl Engine {
                     let rank_latency = self.rank_latency_ms(
                         metrics,
                         RankObserver::Diagnostics(&mut evidence, &mut diagnostics),
+                        global_num_tokens,
                         coverage.as_deref_mut(),
                     )?;
                     if let Some(diagnostics) = diagnostics {
@@ -4138,7 +4173,7 @@ impl Engine {
                 ranks.push(evidence);
                 rank_latency
             } else {
-                self.rank_pricing(metrics, None, coverage.as_deref_mut())?
+                self.rank_pricing(metrics, None, global_num_tokens, coverage.as_deref_mut())?
                     .latency_ms
             };
             if rank_latency > max_latency {
@@ -4171,15 +4206,26 @@ impl Engine {
         mut coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<NativeIteration, AicError> {
         self.check_iteration(metrics_by_rank)?;
-        let metrics_by_rank = self.pad_cuda_graph_iteration(metrics_by_rank)?;
+        let (metrics_by_rank, eager_decode) = self.pad_cuda_graph_iteration(metrics_by_rank)?;
+        let global_num_tokens = Self::ragged_global_tokens(&metrics_by_rank, eager_decode);
         let lone = metrics_by_rank.len() == 1;
         let mut latency_ms = 0.0_f64;
         let mut ranks = Vec::with_capacity(metrics_by_rank.len());
         for metrics in metrics_by_rank.iter() {
             let rank = if lone {
-                Arc::new(self.price_rank(metrics, Some(detail), coverage.as_deref_mut())?)
+                Arc::new(self.price_rank(
+                    metrics,
+                    Some(detail),
+                    global_num_tokens,
+                    coverage.as_deref_mut(),
+                )?)
             } else {
-                self.rank_pricing(metrics, Some(detail), coverage.as_deref_mut())?
+                self.rank_pricing(
+                    metrics,
+                    Some(detail),
+                    global_num_tokens,
+                    coverage.as_deref_mut(),
+                )?
             };
             if rank.latency_ms > latency_ms {
                 latency_ms = rank.latency_ms;
@@ -4187,6 +4233,23 @@ impl Engine {
             ranks.push(rank);
         }
         Ok(NativeIteration { latency_ms, ranks })
+    }
+
+    fn ragged_global_tokens(
+        metrics_by_rank: &[ForwardPassMetrics],
+        eager_decode: bool,
+    ) -> Option<u32> {
+        (metrics_by_rank.len() > 1
+            && (eager_decode
+                || metrics_by_rank
+                    .iter()
+                    .any(|m| m.scheduled_requests.sum_prefill_tokens > 0)))
+        .then(|| {
+            metrics_by_rank.iter().fold(0u32, |acc, m| {
+                acc.saturating_add(m.scheduled_requests.sum_prefill_tokens)
+                    .saturating_add(m.scheduled_requests.num_decode_requests)
+            })
+        })
     }
 
     fn check_iteration(&self, metrics_by_rank: &[ForwardPassMetrics]) -> Result<(), AicError> {
@@ -4219,19 +4282,27 @@ impl Engine {
         &self,
         metrics: &ForwardPassMetrics,
         detail: Option<RankDetail>,
+        global_num_tokens: Option<u32>,
         coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<Arc<RankPricing>, AicError> {
         if coverage.is_some()
             || (detail == Some(RankDetail::Diagnostics) && self.fpm_split().is_some())
         {
-            return self.price_rank(metrics, detail, coverage).map(Arc::new);
+            return self
+                .price_rank(metrics, detail, global_num_tokens, coverage)
+                .map(Arc::new);
         }
         let detail = detail.unwrap_or(RankDetail::Values);
         self.rank_memo
             .get_or_init(|| Memo::clock(RANK_MEMO_CAPACITY))
-            .get_or_price(&*self.db, RankKey::of(metrics, detail), || {
-                self.price_rank(metrics, Some(detail), None).map(Arc::new)
-            })
+            .get_or_price(
+                &*self.db,
+                RankKey::of(metrics, detail, global_num_tokens),
+                || {
+                    self.price_rank(metrics, Some(detail), global_num_tokens, None)
+                        .map(Arc::new)
+                },
+            )
     }
 
     /// One rank's dispatch with its operations in `detail`.
@@ -4239,6 +4310,7 @@ impl Engine {
         &self,
         metrics: &ForwardPassMetrics,
         detail: Option<RankDetail>,
+        global_num_tokens: Option<u32>,
         coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<RankPricing, AicError> {
         let whole_model = self.fpm_split().is_some();
@@ -4252,7 +4324,7 @@ impl Engine {
             Some(RankDetail::Values) if !whole_model => RankObserver::Values(&mut values),
             Some(_) => RankObserver::Diagnostics(&mut evidence, &mut diagnostics),
         };
-        let latency_ms = self.rank_latency_ms(metrics, observer, coverage)?;
+        let latency_ms = self.rank_latency_ms(metrics, observer, global_num_tokens, coverage)?;
         let fpm_terms = evidence.terms();
         Ok(RankPricing {
             latency_ms,
@@ -4343,6 +4415,7 @@ impl Engine {
         &self,
         metrics: &ForwardPassMetrics,
         observer: RankObserver<'_>,
+        global_num_tokens: Option<u32>,
         mut coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<f64, AicError> {
         let (mut evidence, diagnostics, values) = match observer {
@@ -4469,8 +4542,13 @@ impl Engine {
             (None, Some(_)) => OperationObserver::Values(RankValueFold::default()),
             (None, None) => OperationObserver::Latency,
         };
-        let latency_ms =
-            self.operation_rank_latency_ms(sched, has_prefill, has_decode, &mut operations)?;
+        let latency_ms = self.operation_rank_latency_ms(
+            sched,
+            has_prefill,
+            has_decode,
+            global_num_tokens,
+            &mut operations,
+        )?;
         match (operations, diagnostics, values) {
             (OperationObserver::Diagnostics(operations), Some(diagnostics), _) => {
                 *diagnostics = Some(self.rank_diagnostics(operations)?);
@@ -4491,6 +4569,7 @@ impl Engine {
         sched: &crate::ScheduledRequestMetrics,
         has_prefill: bool,
         has_decode: bool,
+        global_num_tokens: Option<u32>,
         operations: &mut OperationObserver,
     ) -> Result<f64, AicError> {
         let op_memo = self.op_memo();
@@ -4529,6 +4608,7 @@ impl Engine {
                     sched.sum_decode_kv_tokens / sched.num_decode_requests.max(1),
                     1.0,
                     1.0,
+                    global_num_tokens,
                     |pass, child, op, runtime, result| {
                         // A decode-only rank runs the generation graph.
                         let phase = if has_prefill && pass != MixedPass::DecodeAttention {
@@ -4583,6 +4663,7 @@ impl Engine {
                 sched.sum_prefill_kv_tokens,
                 kv_per_req,
                 n_decode,
+                global_num_tokens,
                 |context, index, op, runtime, result, divisor| {
                     let (phase, slot, query_slot) = if context {
                         let query_slot = self.context_plan.query_slot(index);
@@ -4605,7 +4686,7 @@ impl Engine {
             let new_tokens_per_req = sched.sum_prefill_tokens / n_prefill;
             let prefix_per_req = sched.sum_prefill_kv_tokens / n_prefill;
             total += match &mut *operations {
-                OperationObserver::Latency => run_context_ops(
+                OperationObserver::Latency if global_num_tokens.is_none() => run_context_ops(
                     &self.context_ops,
                     &self.db,
                     n_prefill,
@@ -4628,19 +4709,23 @@ impl Engine {
                         prefix_per_req,
                         1.0,
                         ContextOpFilter::All,
+                        global_num_tokens,
                         |index, op, result| {
                             let slot = Some(self.context_plan.name_slot(index));
                             let query_slot = self.context_plan.query_slot(index);
                             let query_slot = query_slot.map(|slot| (OpList::Context, slot));
                             operations.add("context", slot, query_slot, op, result, 1.0, || {
-                                context_op_runtime(
-                                    op,
-                                    n_prefill,
-                                    new_tokens_per_req,
-                                    prefix_per_req,
-                                    1.0,
-                                    None,
-                                )
+                                RuntimeContext {
+                                    global_num_tokens,
+                                    ..context_op_runtime(
+                                        op,
+                                        n_prefill,
+                                        new_tokens_per_req,
+                                        prefix_per_req,
+                                        1.0,
+                                        None,
+                                    )
+                                }
                             });
                         },
                     )?
@@ -4651,7 +4736,10 @@ impl Engine {
         if has_decode {
             let n_decode = sched.num_decode_requests.max(1);
             let kv_per_req = sched.sum_decode_kv_tokens / n_decode;
-            let runtime = generation_op_runtime(n_decode, 1, kv_per_req, 1.0, 0, None);
+            let runtime = RuntimeContext {
+                global_num_tokens,
+                ..generation_op_runtime(n_decode, 1, kv_per_req, 1.0, 0, None)
+            };
             operations.begin(Some(self.generation_plan.slot_names()));
             total += run_generation_ops_step_planned(
                 &self.generation_ops,
@@ -4957,6 +5045,8 @@ pub(crate) mod tests {
             database_mode: Default::default(),
             transfer_policy: None,
             cuda_graph_batch_sizes: Vec::new(),
+            sparse_kv_offload: None,
+            spec_state_mode: None,
             extra: BTreeMap::new(),
         }
     }
@@ -6586,6 +6676,176 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn ragged_attention_dp_prices_global_moe_tokens_without_memo_collisions() {
+        use crate::common::enums::MoeQuantMode;
+        use crate::operators::MoeOp;
+
+        let mut cfg = fixture_engine_config(None);
+        cfg.backend = BackendKind::Trtllm;
+        cfg.database_mode = DatabaseMode::Sol;
+        cfg.parallel.tp_size = 1;
+        cfg.parallel.attention_dp_size = Some(4);
+        cfg.parallel.moe_ep_size = Some(4);
+        cfg.cuda_graph_batch_sizes = vec![1, 4];
+        let mut moe = MoeOp::new(
+            "moe_experts",
+            64,
+            64,
+            2,
+            4,
+            1,
+            4,
+            MoeQuantMode::Bfloat16,
+            "uniform",
+        );
+        moe.attention_dp_size = 4;
+        let op = Op::Moe(moe.clone());
+        let db = PerfDatabase::load_resolved(
+            &systems_root(),
+            "b200_sxm",
+            "trtllm",
+            "estimate",
+            false,
+            false,
+            true,
+        )
+        .unwrap()
+        .with_mode(DatabaseMode::Sol, TransferPolicy::default());
+        let engine = Engine::build(
+            EngineSpec::new(cfg, vec![op.clone()], vec![op]),
+            Arc::new(db),
+        )
+        .unwrap();
+        // A one-rank MoE queried at the known gathered token count is the
+        // independent token-shape oracle; it has the same expert geometry.
+        let mut gathered = moe;
+        gathered.attention_dp_size = 1;
+        let expected = |tokens| {
+            gathered
+                .query(engine.database(), tokens)
+                .unwrap()
+                .latency_ms
+        };
+        let prefill = |tokens| rank_fpm(u32::from(tokens > 0), tokens, 0, 0, 0);
+        let decode = |tokens| rank_fpm(0, 0, 0, tokens, tokens * 1024);
+        let balanced = vec![prefill(1088); 4];
+        let ragged = vec![prefill(1088), prefill(0), prefill(0), prefill(0)];
+
+        // Same engine, same rank-0 local workload, different global shapes:
+        // neither the rank memo nor the op memo may reuse the balanced value.
+        let first = engine
+            .forward_pass_ranks(&balanced, RankDetail::Values, None)
+            .unwrap();
+        let second = engine
+            .forward_pass_ranks(&ragged, RankDetail::Values, None)
+            .unwrap();
+        assert_eq!(first.latency_ms, expected(4352));
+        assert_eq!(second.latency_ms, expected(1088));
+        assert!(second.latency_ms < first.latency_ms);
+        assert_eq!(
+            engine
+                .forward_pass_estimate(&ragged, true, None)
+                .unwrap()
+                .latency_ms,
+            Some(expected(1088))
+        );
+        assert_eq!(
+            engine
+                .forward_pass_estimate(&balanced, false, None)
+                .unwrap()
+                .latency_ms,
+            Some(expected(4352))
+        );
+
+        let decode_only = vec![decode(1), decode(0), decode(0), decode(0)];
+        assert_eq!(Engine::ragged_global_tokens(&decode_only, false), None);
+        let result = engine
+            .forward_pass_ranks(&decode_only, RankDetail::Values, None)
+            .unwrap();
+        assert_eq!(result.latency_ms, expected(4));
+        assert!(
+            result
+                .ranks
+                .iter()
+                .all(|rank| rank.latency_ms == expected(4))
+        );
+
+        let mixed = vec![prefill(8192), decode(4), decode(4), decode(4)];
+        assert_eq!(Engine::ragged_global_tokens(&mixed, false), Some(8204));
+        let result = engine
+            .forward_pass_ranks(&mixed, RankDetail::Values, None)
+            .unwrap();
+        assert!(
+            result
+                .ranks
+                .iter()
+                .all(|rank| rank.latency_ms == expected(8204))
+        );
+        let mixed_local = vec![
+            rank_fpm(1, 8188, 0, 4, 4096),
+            decode(4),
+            decode(4),
+            decode(4),
+        ];
+        let result = engine
+            .forward_pass_ranks(&mixed_local, RankDetail::Values, None)
+            .unwrap();
+        assert!(
+            result
+                .ranks
+                .iter()
+                .all(|rank| rank.latency_ms == expected(8204))
+        );
+
+        assert_eq!(Engine::ragged_global_tokens(&[prefill(1088)], false), None);
+        assert_eq!(
+            Engine::ragged_global_tokens(&[prefill(u32::MAX), prefill(1)], false),
+            Some(u32::MAX)
+        );
+        let eager_decode = vec![decode(5), decode(0), decode(0), decode(0)];
+        assert_eq!(
+            engine
+                .forward_pass_ranks(&eager_decode, RankDetail::Values, None)
+                .unwrap()
+                .latency_ms,
+            expected(5)
+        );
+        let padded_decode = vec![decode(4), decode(0), decode(0), decode(0)];
+        assert_eq!(
+            engine
+                .forward_pass_ranks(&padded_decode, RankDetail::Values, None)
+                .unwrap()
+                .latency_ms,
+            expected(16)
+        );
+
+        let wrapped = Op::TokenScale(crate::operators::op::TokenScaleOp {
+            op: Box::new(Op::Moe({
+                let mut op = gathered.clone();
+                op.attention_dp_size = 4;
+                op
+            })),
+            numerator: 1,
+            denominator: 2,
+        });
+        let memo = OpMemo::new(8, std::slice::from_ref(&wrapped), &[]);
+        for (global, expected_tokens) in [(20, 10), (40, 20), (20, 10)] {
+            let ctx = RuntimeContext {
+                batch_size: 2,
+                num_tokens: 8,
+                global_num_tokens: Some(global),
+                ..Default::default()
+            };
+            let result = memo
+                .query(engine.database(), OpList::Context, 0, &ctx, || {
+                    wrapped.query(engine.database(), &ctx)
+                })
+                .unwrap();
+            assert_eq!(result.latency_ms, expected(expected_tokens));
+        }
+    }
+
     /// Every rank's operations sum to its latency, and observing them does not
     /// change a value. Returns the detailed ranks.
     fn assert_rank_operations_sum(
@@ -6928,7 +7188,7 @@ pub(crate) mod tests {
         for (rank, metrics) in again.ranks.iter().zip(&ranks) {
             assert!(first.ranks.iter().any(|stored| Arc::ptr_eq(stored, rank)));
             let fresh = engine
-                .price_rank(metrics, Some(RankDetail::Values), None)
+                .price_rank(metrics, Some(RankDetail::Values), None, None)
                 .unwrap();
             assert_eq!(rank.latency_ms.to_bits(), fresh.latency_ms.to_bits());
             assert_eq!(rank.operations, fresh.operations);
@@ -6950,7 +7210,7 @@ pub(crate) mod tests {
         assert_eq!(memo_len(&engine), 6);
         for (rank, metrics) in detailed.ranks.iter().zip(&ranks) {
             let fresh = engine
-                .price_rank(metrics, Some(RankDetail::Diagnostics), None)
+                .price_rank(metrics, Some(RankDetail::Diagnostics), None, None)
                 .unwrap();
             assert_eq!(
                 rank.operations,
@@ -7146,10 +7406,10 @@ pub(crate) mod tests {
         // Reference: the tiers a dispatch fires on a fresh accumulator.
         engine.reset_provenance();
         engine
-            .price_rank(&ranks[0], Some(RankDetail::Values), None)
+            .price_rank(&ranks[0], Some(RankDetail::Values), None, None)
             .unwrap();
         engine
-            .price_rank(&ranks[1], Some(RankDetail::Values), None)
+            .price_rank(&ranks[1], Some(RankDetail::Values), None, None)
             .unwrap();
         let fired = engine.database().worst_provenance();
         for _ in 0..2 {
@@ -7171,7 +7431,7 @@ pub(crate) mod tests {
                 .rank_memo
                 .get()
                 .unwrap()
-                .peek(&RankKey::of(rank, RankDetail::Values))
+                .peek(&RankKey::of(rank, RankDetail::Values, Some(1028)))
                 .unwrap();
             assert!(stored <= fired);
         }
@@ -7190,6 +7450,7 @@ pub(crate) mod tests {
             s: 300,
             prefix: 100,
             num_tokens: 512,
+            global_num_tokens: None,
             seq_imbalance_correction_scale: 1.0,
             gen_seq_imbalance_correction_scale: 1.0,
             num_image_tokens: 0,
@@ -7202,6 +7463,7 @@ pub(crate) mod tests {
                 s: 9000,
                 prefix: 0,
                 num_tokens: 512,
+                global_num_tokens: None,
                 seq_imbalance_correction_scale: 1.25,
                 gen_seq_imbalance_correction_scale: 1.5,
                 num_image_tokens: 3,
@@ -7212,6 +7474,7 @@ pub(crate) mod tests {
                 s: 9000,
                 prefix: 0,
                 num_tokens: 4096,
+                global_num_tokens: None,
                 seq_imbalance_correction_scale: 1.25,
                 gen_seq_imbalance_correction_scale: 1.5,
                 num_image_tokens: 3,
@@ -7430,11 +7693,11 @@ pub(crate) mod tests {
             let mut entries = None;
             for metrics in [first, second] {
                 let warm = engine
-                    .price_rank(metrics, Some(RankDetail::Values), None)
+                    .price_rank(metrics, Some(RankDetail::Values), None, None)
                     .unwrap();
                 cold.op_memo = OnceLock::new();
                 let fresh = cold
-                    .price_rank(metrics, Some(RankDetail::Values), None)
+                    .price_rank(metrics, Some(RankDetail::Values), None, None)
                     .unwrap();
                 assert_eq!(warm.latency_ms.to_bits(), fresh.latency_ms.to_bits());
                 assert_eq!(warm.operations, fresh.operations);
@@ -7646,9 +7909,15 @@ pub(crate) mod tests {
         let walk = |prefills: &[(u32, u32, u32)]| {
             let mut seen = Vec::new();
             engine
-                .dsv41_mixed_workload(prefills, 3, 1024, 1.0, 1.0, |pass, index, _, runtime, _| {
-                    seen.push((pass, index, runtime.num_tokens))
-                })
+                .dsv41_mixed_workload(
+                    prefills,
+                    3,
+                    1024,
+                    1.0,
+                    1.0,
+                    None,
+                    |pass, index, _, runtime, _| seen.push((pass, index, runtime.num_tokens)),
+                )
                 .unwrap();
             seen
         };
@@ -10544,6 +10813,7 @@ pub(crate) mod tests {
                 requests * prefix,
                 kv,
                 generation,
+                None,
                 |_, _, _, _, _, _| {},
             )
             .unwrap();
