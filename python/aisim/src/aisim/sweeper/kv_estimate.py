@@ -33,6 +33,7 @@ import re
 from collections.abc import Callable, Collection, Iterable
 from typing import Any, ParamSpec
 
+from aisim_core.sdk.errors import ModelBuildRefusal
 from aisim_core.sdk.memory import estimate_kv_cache
 from aisim_core.sdk.perf_database import get_latest_database_version
 
@@ -53,10 +54,6 @@ logger = logging.getLogger(__name__)
 # of the model, so enumeration skips the shape instead of aborting.
 _TP_DIVISIBILITY = re.compile(r"divisible by (tp_size|tensor parallel size)")
 
-# The memory estimator reports a model builder's refusal under this prefix and
-# chains the builder's own error as ``__cause__``.
-_MODEL_BUILD_FAILURE = "unsupported model/backend/GPU for KV-cache estimation"
-
 
 class NoPerfDatabase(RuntimeError):
     """No perf database for this ``(hardware_sku, backend)`` — cannot estimate KV cache."""
@@ -76,8 +73,8 @@ def _shape_label(shape: ParallelShape) -> str:
 
 
 def _model_build_failure(exc: ValueError) -> str | None:
-    """The model builder's own reason when the estimator could not build the model, else ``None``."""
-    if exc.__cause__ is None or not str(exc).startswith(_MODEL_BUILD_FAILURE):
+    """The builder's explicit refusal, excluding other native construction failures."""
+    if not isinstance(exc, ModelBuildRefusal) or exc.__cause__ is None:
         return None
     return str(exc.__cause__).strip()
 

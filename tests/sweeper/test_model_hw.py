@@ -15,6 +15,7 @@ from aisim.sweeper.model_hw import (
     resolve_model_hardware,
 )
 from aisim.sweeper.parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
+from aisim_core.sdk.errors import ModelBuildRefusal
 
 DEEPSEEK = "deepseek-ai/DeepSeek-V3"
 QWEN = "Qwen/Qwen3-32B"
@@ -389,7 +390,7 @@ def test_refused_pin_raises_even_with_estimable_sibling(monkeypatch, refused_fir
         ),
     )
     cause = NotImplementedError("model requires attention_dp_size=1")
-    refusal = ValueError(f"unsupported model/backend/GPU for KV-cache estimation: {cause}")
+    refusal = ModelBuildRefusal(f"unsupported model/backend/GPU for KV-cache estimation: {cause}")
     estimated = []
 
     def estimate(model, hardware, backend, *, attention_dp_size, **kwargs):

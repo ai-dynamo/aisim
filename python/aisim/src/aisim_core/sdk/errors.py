@@ -12,6 +12,14 @@ class InvalidEngineConfigurationError(ValueError):
     """Invalid caller controls; estimator fallback must not hide these errors."""
 
 
+class ModelBuildRefusal(ValueError):
+    """The native memory estimator wrapped an explicit builder validation or capability rejection.
+
+    Unexpected native failures and specialized configuration errors are not
+    refusals, even when their compatibility wrapper is also a ``ValueError``.
+    """
+
+
 class UnsupportedVisionFamilyError(ValueError):
     """The model's image processor is not supported by native VL replay."""
 

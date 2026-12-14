@@ -15,6 +15,8 @@ from aisim.sweeper.kv_estimate import (
     resolve_backend_version,
 )
 from aisim.sweeper.parallel_enum import ParallelShape
+from aisim_core.sdk.errors import InvalidEngineConfigurationError, ModelBuildRefusal
+from aisim_core.sdk.memory import KVCacheEstimator
 
 _COMMON = {
     "model_name": "m",
@@ -143,7 +145,7 @@ def _reject_data_parallel_and_tp16(model_path, system, backend, *, tp_size, atte
         try:
             raise NotImplementedError("model m requires attention_dp_size=1 ")
         except NotImplementedError as cause:
-            raise ValueError(
+            raise ModelBuildRefusal(
                 "unsupported model/backend/GPU for KV-cache estimation: "
                 f"model={model_path}, backend={backend}, gpu_sku={system}: {cause}"
             ) from cause
@@ -239,6 +241,77 @@ def test_feasible_shape_tokens_propagates_other_errors_after_an_estimated_shape(
     with pytest.raises(ValueError, match="incompatible") as excinfo:
         feasible_shape_tokens(shapes, max_seq_len=1024, **_COMMON)
     assert not isinstance(excinfo.value, IllegalParallelShape)
+
+
+@pytest.mark.parametrize("failure_first", [True, False])
+@pytest.mark.parametrize(
+    "error_type",
+    [
+        KeyError,
+        TypeError,
+        RuntimeError,
+        AssertionError,
+        InvalidEngineConfigurationError,
+        ValueError,
+        NotImplementedError,
+    ],
+)
+def test_feasible_shape_tokens_classifies_native_build_errors(monkeypatch, caplog, failure_first, error_type):
+    # Exercise the real estimator's broad ValueError wrapper, not a hand-built
+    # approximation of it. Plain builder validation/capability rejections are
+    # distinct from unexpected faults and specialized caller-control errors.
+    cause = error_type("native build failed")
+    calls = []
+
+    def build(cls, *args, tp_size, **kwargs):
+        calls.append(tp_size)
+        if tp_size == 2:
+            raise cause
+        # Synthetic memory with ample capacity; no prediction value is asserted.
+        return cls(
+            {
+                "weights_bytes": 0,
+                "activations_bytes": 0,
+                "runtime_overhead_bytes": 0,
+                "comm_overhead_bytes": 0,
+                "non_kv_bytes": 0,
+                "kv_size_per_token_bytes": 1,
+                "gpu_memory_capacity_bytes": 100_000,
+            }
+        )
+
+    monkeypatch.setattr(KVCacheEstimator, "from_request", classmethod(build))
+    failed = ParallelShape(tp=2, dp=1, moe_tp=1, moe_ep=2)
+    estimable = ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4)
+    shapes = [failed, estimable] if failure_first else [estimable, failed]
+
+    if error_type in (ValueError, NotImplementedError):
+        assert set(feasible_shape_tokens(shapes, max_seq_len=1024, **_COMMON)) == {estimable}
+        assert "Skipped 1 parallel shape(s)" in caplog.text
+        assert calls == [shape.tp for shape in shapes]
+    else:
+        with pytest.raises(ValueError, match="^unsupported model/backend/GPU for KV-cache estimation:") as excinfo:
+            feasible_shape_tokens(shapes, max_seq_len=1024, **_COMMON)
+        assert excinfo.value.__cause__ is cause
+        assert calls == ([2] if failure_first else [4, 2])
+        assert "Skipped" not in caplog.text
+
+
+def test_feasible_shape_tokens_does_not_trust_a_refusal_prefix(monkeypatch):
+    cause = NotImplementedError("unsupported shape")
+    wrapper = ValueError(f"unsupported model/backend/GPU for KV-cache estimation: {cause}")
+
+    def estimate(*args, tp_size, **kwargs):
+        if tp_size == 2:
+            raise wrapper from cause
+        return {"total_kv_size_tokens": 10000}
+
+    monkeypatch.setattr(kv_estimate_mod, "estimate_kv_cache", estimate)
+    shapes = [ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4), ParallelShape(tp=2, dp=1, moe_tp=1, moe_ep=2)]
+    with pytest.raises(ValueError) as excinfo:
+        feasible_shape_tokens(shapes, max_seq_len=1024, **_COMMON)
+    assert excinfo.value is wrapper
+    assert excinfo.value.__cause__ is cause
 
 
 def test_feasible_shape_tokens_resolves_version_when_missing(monkeypatch):
