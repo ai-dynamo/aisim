@@ -554,6 +554,8 @@ def _materialize_afd_engine_role(
         "kv_transfer_bytes_per_token",
         "kv_transfer_bandwidth",
         "kv_transfer_timing_mode",
+        "kv_transfer_fixed_overhead_ms",
+        "kv_transfer_write_amplification",
     }
     unknown = set(raw) - allowed
     if unknown:
@@ -853,7 +855,13 @@ def _materialize_afd_engine_role(
         if type(seed) is not int or not 0 <= seed <= 0xFFFF_FFFF_FFFF_FFFF:
             raise ValueError("aic_mtp_seed must be an unsigned 64-bit integer")
         engine["aic_mtp_seed"] = seed
-    for key in ("kv_transfer_bytes_per_token", "kv_transfer_bandwidth", "kv_transfer_timing_mode"):
+    for key in (
+        "kv_transfer_bytes_per_token",
+        "kv_transfer_bandwidth",
+        "kv_transfer_timing_mode",
+        "kv_transfer_fixed_overhead_ms",
+        "kv_transfer_write_amplification",
+    ):
         if key in raw:
             engine[key] = raw[key]
     return {"rank": engine}

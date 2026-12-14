@@ -1120,6 +1120,8 @@ class KvTransferConfig(StrictModel):
     bytes_per_token: KvBytesPerToken = "auto"
     bandwidth_gb_per_second: PositiveFloat | None = None
     timing_mode: Literal["full_prompt", "destination_missing"] = "destination_missing"
+    fixed_overhead_ms: NonNegativeFloat = 0.0
+    write_amplification: PositiveFloat = 1.0
 
 
 class TokenizationConfig(StrictModel):

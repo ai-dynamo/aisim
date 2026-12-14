@@ -603,6 +603,14 @@ pub fn validate_transfer_timing(transfer_timing: HandoffTransferTiming) -> Resul
     if !fill_ms.is_finite() || fill_ms < 0.0 {
         bail!("invalid handoff pipeline fill {fill_ms}");
     }
+    let fixed_overhead_ms = transfer_timing.fixed_overhead_ms;
+    if !fixed_overhead_ms.is_finite() || fixed_overhead_ms < 0.0 {
+        bail!("invalid handoff transfer fixed_overhead_ms {fixed_overhead_ms}");
+    }
+    let write_amplification = transfer_timing.write_amplification;
+    if !write_amplification.is_finite() || write_amplification <= 0.0 {
+        bail!("invalid handoff transfer write_amplification {write_amplification}");
+    }
     validate_transfer_delay_ms(transfer_timing.full_prompt_delay_ms())
 }
 
@@ -696,6 +704,8 @@ mod tests {
             state_bytes: 0,
             bandwidth_gb_s: None,
             pipeline_fill_ms: 0.0,
+            fixed_overhead_ms: 0.0,
+            write_amplification: 1.0,
         };
         assert_eq!(start_transfer_delay(missing, 7.5, 3), 7.5);
 
@@ -747,7 +757,37 @@ mod tests {
             state_bytes: 0,
             bandwidth_gb_s: Some(-1.0),
             pipeline_fill_ms: 0.0,
+            fixed_overhead_ms: 0.0,
+            write_amplification: 1.0,
         };
         assert!(validate_transfer_timing(timing).is_err());
+    }
+
+    #[test]
+    fn invalid_fixed_overhead_or_write_amplification_is_rejected() {
+        let base = HandoffTransferTiming {
+            mode: TransferTimingMode::FullPrompt,
+            full_prompt_tokens: 10,
+            kv_bytes_per_token: Some(1024),
+            state_bytes: 0,
+            bandwidth_gb_s: Some(1.0),
+            pipeline_fill_ms: 0.0,
+            fixed_overhead_ms: 0.0,
+            write_amplification: 1.0,
+        };
+        for bad_overhead in [-1.0, f64::NAN, f64::INFINITY] {
+            let timing = HandoffTransferTiming {
+                fixed_overhead_ms: bad_overhead,
+                ..base
+            };
+            assert!(validate_transfer_timing(timing).is_err());
+        }
+        for bad_amp in [0.0, -2.0, f64::NAN, f64::INFINITY] {
+            let timing = HandoffTransferTiming {
+                write_amplification: bad_amp,
+                ..base
+            };
+            assert!(validate_transfer_timing(timing).is_err());
+        }
     }
 }

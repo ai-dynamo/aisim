@@ -988,6 +988,8 @@ fn core_args(config: &EngineConfig, timing: Arc<dyn TimingModel>) -> MockEngineA
             TransferTimingMode::FullPrompt => KvTransferTimingMode::FullPrompt,
             TransferTimingMode::DestinationMissing => KvTransferTimingMode::DestinationMissing,
         },
+        kv_transfer_fixed_overhead_ms: config.kv_transfer_fixed_overhead_ms,
+        kv_transfer_write_amplification: config.kv_transfer_write_amplification,
         preemption_mode: match config.preemption_mode {
             PreemptionMode::Lifo => CorePreemptionMode::Lifo,
             PreemptionMode::Fifo => CorePreemptionMode::Fifo,

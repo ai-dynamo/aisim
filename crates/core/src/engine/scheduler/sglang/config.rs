@@ -59,6 +59,8 @@ pub(super) struct SglangConfig {
     pub(super) kv_transfer_bytes_per_token: Option<usize>,
     pub(super) kv_transfer_bandwidth: Option<f64>,
     pub(super) kv_transfer_timing_mode: KvTransferTimingMode,
+    pub(super) kv_transfer_fixed_overhead_ms: f64,
+    pub(super) kv_transfer_write_amplification: f64,
     pub(super) speculative_max_tokens: Option<usize>,
     /// Vision embedding cache capacity in bytes.
     pub(super) vlm_cache_bytes: u64,
@@ -174,6 +176,8 @@ impl SglangConfig {
             kv_transfer_bytes_per_token: args.kv_transfer_bytes_per_token,
             kv_transfer_bandwidth: args.kv_transfer_bandwidth,
             kv_transfer_timing_mode: args.kv_transfer_timing_mode,
+            kv_transfer_fixed_overhead_ms: args.kv_transfer_fixed_overhead_ms,
+            kv_transfer_write_amplification: args.kv_transfer_write_amplification,
             speculative_max_tokens: args.aic_nextn.map(|nextn| nextn + 1),
             vlm_cache_bytes: sglang
                 .and_then(|s| s.vlm_cache_bytes)
