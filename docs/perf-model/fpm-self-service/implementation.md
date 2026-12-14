@@ -533,6 +533,24 @@ aisim onboard init \
 
 Replace the model, runtime and hardware inputs with your deployment's values. Framework support currently selects vLLM. Optional tokenizer, chat-template, and AISim revisions are recorded only when supplied.
 
+For a GPU whose system YAML is kept outside the AISim package, add
+`--system-spec /path/to/system.yaml` to the init command. Set `--gpu` to the
+system identifier in the existing FPM data and use its backend version label.
+These options are available in guided and scripted initialization, including
+when using `--model-config`.
+
+| Field or option | Meaning |
+| --- | --- |
+| `system_spec` / `--system-spec PATH` | Local AISim hardware YAML. The request embeds a normalized copy and the plan installs it as `systems/<gpu>.yaml`. Its data directory is `data/<gpu>`. `gpu.sm_version` supplies the request SM, and an explicit `--sm` must agree. |
+| `identity.system_device_name` / `--system-device-name NAME` | Optional CUDA device name recorded with the supplied spec for provenance. Setup and planning do not query the GPU. |
+
+The generated prediction and recommendation configurations search the plan's
+`systems/` directory. Install matching measured timings under
+`systems/data/<gpu>/` and supply the corresponding FPM model/resource profile
+when needed. Collect new measurements with a launcher qualified for that
+hardware. The built-in `onboard collect-fpm --execute` requires packaged
+hardware support.
+
 The backend identity and collection provenance have separate roles:
 
 | Field or option | Meaning |
@@ -1145,7 +1163,7 @@ For a model without an analytical class, create a JSON or YAML FPM profile and p
 | Profile fields | Required meaning |
 | --- | --- |
 | `schema_version` | Integer `1`. |
-| `model`, `model_revision`, `architecture` | Exact timing model identity, pinned checkpoint revision, and architecture identifier matching the checkpoint configuration. An analytical model class is optional for direct interpolation. |
+| `model`, `model_revision`, `architecture` | Exact timing model identity, pinned checkpoint revision used for both validation and analytical graph metadata, and architecture identifier matching the checkpoint configuration. An analytical model class is optional for direct interpolation. |
 | `context_length`, `num_experts`, `provenance` | Declared context limit, routed expert count (`0` for dense), and how the metadata was obtained. |
 | `deployments` | One or more exact deployment records, with one precision/resource identity per hardware/runtime/full parallel tuple. |
 | Deployment `system`, `backend`, `backend_version` | GPU system, `vllm`, and the exact backend identity label selected by onboarding. Custom strings are allowed; this label is distinct from the observed runtime package version. `backend_version: null` is allowed while collection identity awaits the target-image probe; publication and simulation require the resolved label. |
@@ -1162,13 +1180,17 @@ for standalone FPM timing queries; cache sizing and replay reject it.
 Onboarding neither infers nor plans with either layout. See
 [memory accounting](../memory.md#observed-mamba-align-pools).
 
-All resource bytes are **per rank**, and must bound every rank. Scheduler envelope limits are also per attention-DP rank; they are not the summed batch and token totals used by the worker's FPM timing query. Do not copy TP resource values into DEP/TEP merely because GPU counts match. Include all non-KV storage, including quantization overheads. Overhead fields exclude the separate `kv_cache.capacity.cuda_graph_reserved_bytes` reservation. Profiles carry explicit quantization identity; `text_only` and `unrecorded_quant_modes` overrides are rejected on this route. Requests above the declared scheduler envelope fail explicitly. Collection validates both prefill and explicit decode batch limits against that envelope before launching workers.
+All resource bytes are **per rank**, and must bound every rank. Scheduler envelope limits are also per attention-DP rank; they are not the summed batch and token totals used by the worker's FPM timing query. Do not copy TP resource values into DEP/TEP merely because GPU counts match. Include all non-KV storage, including quantization overheads. Overhead fields exclude the separate `kv_cache.capacity.cuda_graph_reserved_bytes` reservation. Profiles carry explicit quantization identity; `unrecorded_quant_modes` overrides are rejected on the `fpm_profile` route. `text_only` is accepted to permit language timing for a multimodal architecture, while retaining encoder weights; it supplies no vision execution timing. Requests above the declared scheduler envelope fail explicitly. Collection validates both prefill and explicit decode batch limits against that envelope before launching workers.
 
 For complete legacy declarations, automatic KV admission subtracts these non-KV bounds and CUDA graph reservation from the configured fraction of GPU memory. Linear cache divides the remainder by its declared bytes per token; grouped cache passes the shared byte budget and group pages to the native allocator. `context_length: max` uses the profile limit. Keep `bytes_per_token: auto` for profile resources; grouped profiles reject explicit scalar rates and block-count capacities. These operations need a hardware specification and profile, but no FPM timing files or model graph. The [canonical cache-budget API](../memory.md#fpm-profile-cache-groups-and-byte-budgets) returns grouped `total_kv_size_bytes` and `request_peak_cache_bytes`; scalar `total_kv_size_tokens` and `kv_size_per_token_bytes` are null. `estimate_num_gpu_blocks` rejects grouped profiles.
 
 The declared checkpoint revision is preserved for review and replay. Existing FPM tables may not pin a checkpoint revision; supplying one in a profile does not prove that the historical measurements came from that exact revision. Record that limitation in `provenance` when validating existing data.
 
 Ordinary FPM model construction reads `config.json` from the local checkpoint or the declared remote `model_revision` and verifies the profile's architecture against the checkpoint's text-model architecture before selecting interpolation. Missing or malformed architecture metadata and mismatched names fail explicitly. This verification loads no weights and constructs no analytical model graph. A verified architecture without a registered analytical class remains valid for direct interpolation. Schema-only parsing and onboarding request creation do not require this runtime metadata check.
+
+When analytical compilation is selected, remote model configuration, optional
+quantization sidecars and processor metadata use that same `model_revision`.
+Bundled or default-ref metadata cannot override the pinned graph configuration.
 
 ## Plan, preview, and explicitly execute
 
@@ -1221,6 +1243,8 @@ In addition to the preflight observation, the collector records the actual vLLM 
 ```bash
 python3 -c "import importlib.metadata; print(importlib.metadata.version('vllm'))"
 ```
+
+The pinned TRT-LLM 1.3.0rc29 observer writes `collector-provenance.json` beside its rank file and binds that file to its collection attempt. Besides `cell_id`, `plan_sha256` and `attempt_id`, it records `run_id` and `grid_digest` from the runner's attempt context, `runtime.image_digest` as `sha256:<hex>` of the pinned container, and `rank_artifacts`, which maps each published rank file name to the SHA-256 of its bytes. Aggregation rejects the attempt before it writes any row when a rank file's digest, `run_id` or `grid_digest` differs from that record, when the recorded grid differs from the plan's frozen benchmark points, or when the image digest is missing or differs from the plan's container pin. It also requires the plan's observer bundle to be a verified TRT-LLM 1.3.0rc29 manifest, not only a bundle with a matching digest.
 
 Retain the immutable image/build identity and actual runtime observations when reviewing custom builds. The label does not prove benchmark API support, native result-schema compatibility, memory-adapter support or model/topology/precision compatibility; those checks still apply. In particular, a custom label does not expand the audited memory observer's supported runtime builds.
 
@@ -1282,7 +1306,7 @@ Execution saves `fpm-readiness.json` in the onboarding output directory and retu
 | Native and formal seed-regime counts | Formal conversion applies the selected strategy's protocol, including approved `skip:moe_tp_balanced_by_construction` and the narrowly verified dense full-attention skip described below. Inspect native evidence and the publication's classification; do not decide usability from a raw stamp alone. |
 | Direct-eligible point counts | Formal `fake_fallback` rows are excluded. Zero eligible decode points blocks full collection and direct prediction. Mixed usable/fallback data covers only the reported samples and is not complete query coverage. |
 | Available execution-worker observations | Inspect observed attention groups, resolved cache settings and graph configuration. Contradictions in these checked observations are blockers. Missing optional observations remain unqualified without requiring completed memory sizing or serving validation before timing collection. Referenced `fpm-memory-*.json` files are unvalidated sources retained for separate runtime import/finalization checks; their presence does not qualify allocation or memory. |
-| CPU allocation and affinity | For new Slurm campaigns, inspect `execution.cpu_affinity` and the per-node launcher, per-rank worker and scheduler sidecars. The actual step must expose the requested CPU pool; local schedulers must have sufficient distinct CPUs available, and observed threads must stay within that pool. Missing evidence is incomplete; contradictions or insufficient capacity block full collection. A shared pool does not mean dedicated per-rank pinning. |
+| CPU allocation and affinity | For new Slurm campaigns, inspect `execution.cpu_affinity` and the per-node launcher, per-rank worker and scheduler sidecars. The actual step must expose the requested CPU pool; local schedulers must have sufficient distinct CPUs available, and observed threads must stay within that pool. Missing evidence is incomplete; contradictions or insufficient capacity block full collection. Only for a known vLLM runtime outside both observer audit lists, without runtime instrumentation, readiness lists missing worker and scheduler rank CPU records under the cell's `warnings` and does not block on their absence. Launcher CPU pool evidence remains required. Missing rank records still block for audited releases even when a cell installs no observer. A shared pool does not mean dedicated per-rank pinning. |
 | Imported runtime memory profile | For a request backed by accepted probe observations, readiness also verifies the smoke or source collection's raw memory evidence against that profile. Missing phase/rank evidence, changed settings or insufficient usable capacity blocks full collection. This uses the same verifier as explicit independent-phase bindings below. |
 
 Zero-KV prefill can retain a native `real_prefix` path stamp while its formal seed regime is `n/a`; the stamp alone does not establish that cached tokens were read. Keep the native provenance and use the validated phase/token counts and formal regime when interpreting readiness.
@@ -1316,6 +1340,10 @@ Set deployment options directly on `onboard collect-fpm`:
 | `--transport nvlink\|ib\|efa` | GPU networking transport. | GPU networking transport; it does not select the executor. |
 
 Prefer an immutable image digest or a pinned image file. With `--execute`, `onboard probe-runtime` detects the vLLM version in a container of the image for each configuration whose checkpoint holds no `runtime_framework_version`. Each phase that the probe starts then compares the vLLM version that its own container reports with the `runtime.version` of the instrumentation bundle. When they differ, the launch command of the phase stops with `FPM observed runtime changed: actual='<installed version>', expected='<bundle version>'. Resolve the collection runtime again in a new output directory.`, and the phase fails. So an image reference that gives another vLLM build at the launch than at the detection, for example a tag that moved, fails the probe after the detection passed. Give the probe an image reference with a digest, or an image file that does not change. Supply the same options when previewing, executing and resuming; deployment settings are part of the collector's frozen-plan identity, so changed settings require a new output directory. [Save these options in the session checkpoint](#preserve-collection-deployment-options). Arbitrary collector arguments and engine overrides are not accepted by this command.
+
+On Kubernetes, the runtime-version probe is a short CPU-only Pod (`ais-fpm-version-*`) that runs the image and reads its package metadata. It uses architecture and tolerations from the generator hardware facts, with a product node selector only when the facts identify that exact GPU product: a GB200 target selects `kubernetes.io/arch=arm64` and `nvidia.com/gpu.product=NVIDIA-GB200` and tolerates the GPU and arm64 taints. On a mixed-architecture cluster, an arm64-only image or a multi-arch index therefore runs on a node that can execute it, not on an amd64 CPU node. For an exact product match, the probe also pre-pulls the image on the worker nodes. Family aliases such as B300, GB300 and H100 PCIe retain the known CPU architecture and profile tolerations without selecting a sibling GPU product; the image can run on any node of that architecture. Every constrained probe also tolerates `nvidia.com/gpu:NoSchedule`, since it requests no GPU and cannot rely on GPU admission to add that toleration. A target without hardware facts keeps an unconstrained probe Pod. The probe waits 900 seconds by default, which covers a cold pull of a multi-GB vLLM runtime image; set `AISIM_RUNTIME_PROBE_TIMEOUT_SECONDS` to change it. When the wait ends, the error names the state that stopped the Pod: an image pull failure (`ErrImagePull`/`ImagePullBackOff`), an unschedulable Pod (no node matches the selector, tolerations and image architecture), or an image that was still pulling or starting.
+
+Hardware facts also set the worker's NCCL environment. Multi-node NVLink (`NCCL_MNNVL_ENABLE=1` on GB200) needs the IMEX channel of a ComputeDomain, which only a multi-node worker claims. A single-node worker therefore renders `NCCL_MNNVL_ENABLE=0` and uses NVLink P2P within the node; forcing MNNVL there fails NCCL initialization with `MNNVL ... is available but not working`. A literal generator `K8sConfig.extra_env` entry with the same name as a hardware-fact variable replaces it in the rendered deployment. `collect-fpm --extra-env` archives every value other than the recognized collection controls by digest and delivers it to the worker process environment before `run.sh` runs. If `run.sh` also sets that name, rendering fails with `extra_env cannot override <NAME>` instead of letting `run.sh` silently overwrite the value.
 
 For Slurm, run within an existing allocation obtained through your cluster's ordinary `salloc` or `sbatch` process. The collector uses `srun` with Pyxis/Enroot to launch its benchmark workers; it does not submit an allocation or choose job dependencies. The allocated node count must match the generated collector plan, with enough GPUs per node for the selected worker. Follow [campaign orchestration](#orchestrate-independent-collection-campaigns) when several configurations share capacity. These are collection-time requirements, not questions about the user's total GPU pool during model intake. Support for the executor does not qualify every model/runtime/topology combination.
 
@@ -1574,6 +1602,58 @@ Both probe preview/execution and `onboard import-observations` automatically upd
 
 An onboarding agent should investigate and author a campaign-local adapter when no compatible bundled adapter exists. Inspect the exact pinned source and relevant vendor patches, document the field mappings, and test them through the runtime's extension classes. Use the existing authorized campaign scope to preview and execute; ask only for missing access, unresolved user choices, or a resource/runtime constraint requiring a decision. An upstream adapter merge is not required to use a local bundle. The probe does not restrict the vLLM version of a local bundle, but `onboard import-observations` accepts the records of a bundle only when its `runtime.version` is vLLM 0.27.0, 0.28.0, 0.32.0 or 0.33.0, or a final patch release of vLLM 0.32 or 0.33 such as 0.33.1. For a bundle of another version, import reports the configuration as incomplete, and its diagnostic holds `runtime observation import requires audited vLLM; the bundle names vLLM <version>`. `onboard probe-runtime` does not make this check. So a probe of such a version can spend its GPU time, and its records give no profile. Compare the vLLM version of the image with this list before you run the probe with `--execute`. A runtime with unsupported cache semantics still needs an explicit limitation or a separately supported representation.
 
+### Kimi K3.1 first-prefill and decode probes
+
+The source-pinned K3.1 adapter accepts independent `prefill` and `decode`
+configurations. The pinned image lacks the power-window hook. Set
+`collection.measure_power: false` or pass `--no-fpm-measure-power` before
+planning either role, including smoke runs. Both use Mamba cache mode `none`, FP32 recurrent state,
+disabled prefix caching, and no speculation. Each role requires its own
+initialized-rank observations and native measurement evidence. Aggregated
+collection remains unsupported by this adapter.
+
+Import checks native KDA state dtypes against the resolved cache settings:
+`mamba_cache_dtype: auto` follows the model dtype for convolution, and
+`mamba_ssm_cache_dtype: auto` requires FP32 recurrence. Explicit BF16 recurrence
+is accepted only for standalone observations with matching spec and tensor
+evidence. Formal collection and imports bound to a Collector attempt require
+effective FP32 recurrence. CUDA FP8 indexer
+kernel views require the pinned backend's 64-token kernel blocks, including
+when a larger manager block is subdivided.
+
+For prefill, the supported scope is **historical KV = 0**: new requests whose
+entire scheduled prompt is computed in the measured forward pass. At pinned
+[Dynamo `17628144dc33c9d5916b08789f9d317924217dad`](https://github.com/ai-dynamo/dynamo/blob/17628144dc33c9d5916b08789f9d317924217dad/components/src/dynamo/vllm/instrumented_scheduler.py#L3892),
+`_bench_prefill_kv_read_points` returns only `[0]` when prefix caching is
+disabled. `_bench_generate_prefill_grid` retains native new-token and batch
+axes and native feasibility checks. The zero-KV branch of
+[`_bench_step_prefill`](https://github.com/ai-dynamo/dynamo/blob/17628144dc33c9d5916b08789f9d317924217dad/components/src/dynamo/vllm/instrumented_scheduler.py#L5488)
+enqueues ordinary new requests through `_bench_inject_prefill`, without
+prefix staging or synthetic cached blocks. Native timing, warm-up, scheduling
+and point-admission checks are unchanged. The measured token count, batch and
+historical KV must still match the requested coordinate.
+
+Use `worker_type: prefill` in an independent onboarding configuration, or
+`--fpm-worker-type prefill` for formal collection with its accepted runtime
+profile and launch. The renderer supplies `--mamba-cache-mode none`,
+`--mamba-ssm-cache-dtype float32` and `--no-enable-prefix-caching`.
+The ordinary `--fpm-max-prefill-isl` and `--fpm-max-prefill-batch-size`
+controls bound the native token/batch axes. Probe sampling retains the native
+two-endpoint limits; `--prefill-max-kv-read-token-samples=1` is invalid and is
+not how the KV axis is restricted. `DYN_BENCH_PREFILL_REAL_SEED=on` remains
+enabled; the zero-KV path does not enter that branch.
+
+An optional `--fpm-benchmark-points-file` uses the existing explicit-point
+interface, and every prefill entry must have `total_kv_read_tokens: 0`.
+Any nonzero prefill entry is rejected, including one in a file also containing
+decode points. No point is removed or relabeled. Native zero-KV prefill
+evidence is `not_applicable` for seeding and publishes as `n/a`; it does not
+establish cached or continued prefill support. These source conclusions permit
+a bounded probe, not a claim that the selected hardware has passed it.
+The frozen bundle's original notes describe its first decode-only candidate;
+this section records the subsequently audited zero-KV prefill extension without
+changing that bundle's bytes or source identity.
+
 ### Save the launch inputs in the existing checkpoint
 
 `--configuration` selects checkpoint keys; the name never implies topology. The command reads each configuration's `draft_request.identity/search/collection` and fills absent facts from shared or per-configuration `inputs`. Conflicting facts are rejected. An incomplete draft is allowed. For inputs without a profile, supply these fields:
@@ -1581,14 +1661,108 @@ An onboarding agent should investigate and author a campaign-local adapter when 
 | Checkpoint input | Required meaning |
 | --- | --- |
 | Identity fields | `model`, `model_revision`, `model_kind`, `framework`, selected `framework_version` label, packaged `gpu`, and `interconnect`; optional `sm`. |
+| `draft_request.system_spec` | Optional hardware YAML string, as saved by `init --system-spec`. The probe freezes this hardware in its launch identity and renders its node layout. Without it, guided probes use packaged hardware. |
 | Search fields | Explicit `tensor_parallel`, `attention_data_parallel`, `moe_tensor_parallel`, `moe_expert_parallel`, and `context_length`. This route currently represents PP1/CP1. |
 | `model_config` | Local `config.json` path, or `{ "path": "...", "sha256": "..." }`. Relative paths are based on the checkpoint directory. The runtime must load matching config bytes from its actual checkpoint path or local HF cache. A discovered adjacent `hf_quant_config.json` is pinned separately in `model_config.source_files`; its contents are not merged into or written over `config.json`. |
 | `precision` | `gemm_quant_mode`, `moe_quant_mode`, `fmha_quant_mode`, `kv_cache_dtype`, and `comm_quant_mode`; optional selected backends and `enable_wideep`/`enable_eplb`. A complete existing profile can supply this exact precision identity. For an `fp8` KV cache, `fmha_quant_mode` is the checkpoint-native mode that the collector resolves, and the probe preview and the import refuse another label. For example, the packaged GLM-5.3-Flash FP8 and NVFP4 configurations resolve to `fp8`, and the NVFP4 configuration with `kv_cache_quant_algo: none` resolves to `bfloat16`. For a `bfloat16` KV cache, `fmha_quant_mode` is `bfloat16`, and the probe preview and the import refuse another label. The import also requires the label to equal the observed model dtype, so it accepts no label for a `bfloat16` KV cache of a float16 model. The probe preview refuses a `bfloat16` KV cache for an unquantized float16 checkpoint, whose `gemm_quant_mode` is `half`, under every `fmha_quant_mode`. Its text is `precision.kvcache_quant_mode='<label>' cannot be imported for an unquantized float16 checkpoint: the observation import accepts no FMHA label for it (a bfloat16 KV cache takes the label bfloat16, and the label must equal the compute dtype half)`. The preview makes this refusal for no other `gemm_quant_mode`. For a `half` KV cache, `fmha_quant_mode` is the compute dtype, `bfloat16` or `half`. The import checks it against the observed model dtype, and the probe preview does not check it. |
 | Collection fields | `max_num_tokens`, `max_batch_size`, `gpu_memory_utilization`, `prefill_cudagraph_policy`, an explicit capture size only with `explicit` policy, and `warmup_iterations`. Missing scheduler/fraction values use the documented 8,192/256/0.90 defaults. A missing `warmup_iterations` keeps the collector default of 5. Fresh inputs use runtime capture policy; saved legacy drafts retain their policy. |
 | `collection_deployment` | Existing executor/image/model-cache/mount/transport options. `container_mount` is a list. Explicit deployment flags override and save the selected configurations' deployment choices. |
+| `collection_deployment.extra_env` | The `--extra-env` option takes a JSON list of uniquely named entries. For credentials use `{name, value_from_env, value_sha256}`, set `value_from_env` to the same name, and supply the original value in the caller’s environment when launching. The digest is the SHA-256 of its exact UTF-8 bytes. Use literal `{name, value}` entries only for non-secret settings. Archives retain references and digests for private inputs. Validated public collection controls can remain literal. Version detection and collection receive the same deployment values. `PYTHONHOME` is rejected to preserve the image’s Python prefix. |
 | `resource_overrides` | Per-configuration metadata assumptions, if required for the model. Cache geometry can remain absent at probe entry. |
 
 Save source research and outstanding questions after each meaningful finding with `onboard checkpoint`, using its current revision. Register the local bundle files and source notes as input artifacts; do not put independent configurations' byte bounds into shared inputs. Probe and import also register their results, but they do not observe or save the agent's investigation automatically.
+
+For a custom collection node layout, bind the same hardware explicitly before probing.
+The low-level `probe_runtime` API accepts a `system_spec` mapping in each launch;
+copy the selected SDK hardware mapping there when using an SDK or environment
+override. `aisim_core.sdk.perf_database.load_hardware_spec(gpu)` reads that
+mapping without initializing operation data. Formal collection still verifies that its selected hardware matches
+the accepted probe's rendered node layout. Ambient overrides do not change an
+unbound guided probe's packaged default.
+
+For an audited runtime assembled from mounted dependencies, `collection_deployment.extra_env`
+accepts unique literal `{name, value}` entries through the existing Generator environment
+interface. These entries remain part of the frozen launch and formal collection settings,
+and apply to package-version detection in the selected Kubernetes container.
+The campaign's `generator-overrides.json` and retained `generator-request.json` store each private entry as
+`{name, value_from_env: name, value_sha256}` rather than retaining its value.
+Replay resolves these references from the caller's environment and rejects missing
+or changed values before launch. Recovery from retained measurements does not resolve
+credentials unless another worker must launch. The public KV warm-up switches and
+the two timeout settings remain literal. `FPM_READINESS_TIMEOUT_SECONDS` defaults
+to 900 seconds and bounds worker rendezvous. Both it and
+`FPM_FINALIZATION_TIMEOUT_SECONDS` accept integer strings from 1 through 3,600
+without leading zeros, signs or whitespace.
+Probe plans, collection launch contexts, observation records/indexes and resource
+provenance also retain references and digests; the public `VLLM_SSM_CONV_STATE_LAYOUT`
+setting must be literal `SD` or `DS` for offline KDA validation; omission retains
+the runtime default `SD`. Reviewing a reference-bound plan does
+not require replay credentials. Historical literal hashes still require the
+original values when they must be reconstructed for verification.
+Plan hashes cover the references and digests; historical literal archives remain
+readable. Generated Pod manifests and startup scripts contain public controls.
+At launch the collector supplies the verified private values to the worker over
+standard input. Probe previews and retained evidence identify private inputs by
+name and digest. Private worker staging holds diagnostics for recovery.
+Private Slurm worker staging requires `AISIMULATE_PRIVATE_DELIVERY_ROOT` to explicitly select
+caller-owned mode-0700 shared storage outside the campaign tree. The caller must
+choose a path readable at the same location on the compute nodes; a campaign's
+parent directory may be local to the submit host, so there is no default. A receipt
+binds abandoned staging to its cell. Resume
+reclaims it only after verified teardown of the owned Slurm steps; failed teardown
+retains the private files for recovery. Retained worker diagnostics and raw config
+dumps redact private environment values before evidence archival.
+All configured entries, including `PYTHONUSERBASE`, `PYTHONPATH`, `PATH` and Hub settings,
+reach version detection and the Collector's startup checks before the engine starts. Record mounted source
+and binary hashes alongside the image identity; environment declarations do not qualify them.
+Kubernetes and Slurm apply the same configured environment to all three steps. `PYTHONHOME` is rejected at
+the deployment and Collector rendering boundaries so benchmark startup cannot
+select an interpreter different from preparation and version detection.
+The GPU-free Kubernetes version probe requires a model-cache PVC already bound
+for the collection workload. It supports `ReadWriteMany` and `ReadWriteOnce`.
+For `ReadWriteOnce`, it lists live claim consumers and constrains the probe to
+their node; unplaced or conflicting consumers are rejected before Pod creation.
+An unused claim retains normal scheduler placement. Other access modes,
+including `ReadWriteOncePod`, are rejected. For a Pending `WaitForFirstConsumer` claim, launch a
+separate cache-initialization Pod or Job before `collect-fpm --execute`: collection
+performs version detection before launching its GPU workload, so it cannot bind
+the claim itself. For example, save this as `cache-init.yaml`, substitute your
+namespace, claim and accepted image, and copy the intended GPU workload's node
+selectors, affinity and tolerations into `spec` before applying it:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fpm-cache-init
+  namespace: YOUR_NAMESPACE
+spec:
+  restartPolicy: Never
+  containers:
+    - name: init
+      image: YOUR_ACCEPTED_IMAGE
+      command: ["sh", "-c", "mkdir -p /models/hf"]
+      resources:
+        limits:
+          nvidia.com/gpu: 1
+      volumeMounts:
+        - name: model-cache
+          mountPath: /models
+  volumes:
+    - name: model-cache
+      persistentVolumeClaim:
+        claimName: YOUR_MODEL_PVC
+```
+
+```bash
+kubectl apply -f cache-init.yaml
+kubectl -n YOUR_NAMESPACE wait --for=jsonpath='{.status.phase}'=Bound pvc/YOUR_MODEL_PVC --timeout=300s
+kubectl -n YOUR_NAMESPACE wait --for=jsonpath='{.status.phase}'=Succeeded pod/fpm-cache-init --timeout=300s
+kubectl -n YOUR_NAMESPACE delete pod fpm-cache-init
+```
+
+Confirm the claim has a `spec.volumeName`, then run collection. The version probe
+refuses to become the claim's first consumer.
 
 ### Choose or author the instrumentation bundle
 
@@ -2248,6 +2422,8 @@ Grouped configurations also set `engine.workers.aggregated.kv_cache.prefix_cachi
 A plan that sets `prefix_caching: false` for a grouped profile records the reason in `fpm.prefix_caching_reason` of `support-plan.json`. The plan of one prefill or decode role records it too. The other plan files do not hold it, and a plan that sets `prefix_caching: true` or that has no grouped profile has no such key. The reason is one of three texts. When the runtime memory records `enable_prefix_caching: true` and the vLLM version of the evidence has no grouped rules, the text says that grouped prefix caching is not modeled for that version. When the runtime memory records `enable_prefix_caching: true` and that version has grouped rules but differs from the label, the text names the version and the label. In every other case the text is `The plan of this profile runs without prefix caching:` and then the text of the first requirement that failed. `aisim onboard plan` and `aisim onboard finalize` print the reason on stderr when the runtime memory of the profile records `enable_prefix_caching: true`. For another profile they print nothing, and the plan still records the reason. The requirement text `grouped FPM cache requires kv_cache.prefix_caching=false for cold replay` has three causes: the profile has no runtime memory, its runtime memory does not record `enable_prefix_caching: true`, or its runtime memory records no `hash_block_size_tokens`. The commands print it only in the third case.
 
 The commands that verify a saved plan compare the `prefix_caching` setting of its configurations and every other field of the plan with a new rendering. They do not compare the text of the recorded reason, so a plan that was saved with another wording of the reason still verifies, and the file keeps the text that it was saved with. `aisim onboard plan --overwrite` writes the current text. A recorded reason that is not a string is refused. A reason on a plan that records none is refused too: on a plan with `prefix_caching: true`, on the plan of a linear profile and on a plan without a profile. A cold plan that an earlier AISim saved holds no reason and verifies without the key. A plan that was saved cold, with or without its reason, also keeps verifying when a later AISim plans the same profile with prefix caching on, until `aisim onboard plan --overwrite` writes it again.
+
+With a retained collector checkpoint, overwrite keeps the verified historical hardware and collection admission inputs while refreshing the validation pilots. When this changes a grouped profile’s validation inputs, `support-plan.json` records `validation_planner` as `current` to distinguish this refresh from an edited historical plan. Collection checkpoints and timing bytes are preserved.
 
 Ordinary `predict` and `recommend` retain their existing defaults when no profile is supplied. Generated configs can be edited through the public schema. A recommendation with a profile enumerates only its declared deployment tuples that fit the GPU budget; it preserves the complete inline profile and interpolation choice in exported prediction configs. Default scheduler search ranges may exceed a profile's envelope, so pin or bound those domains explicitly. A successful simulation is not an accuracy result. Compare its output with an independent run of the same model, runtime, topology, and workload to assess accuracy.
 

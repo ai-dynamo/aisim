@@ -1225,6 +1225,7 @@ struct EngineBuildRequest {
         crate::perfmodel::execution_profile::ExecutionProfileSelection,
         crate::ForwardPassWorkerType,
     )>,
+    cuda_graph_batch_sizes: Vec<u32>,
     moe_tp_size: Option<u32>,
     moe_ep_size: Option<u32>,
     cp_size: Option<u32>,
@@ -1286,6 +1287,7 @@ impl AicEngineBuilder {
                 dcp_size: None,
                 fpm_options: crate::FpmInterpolationConfig::default(),
                 execution_profile: None,
+                cuda_graph_batch_sizes: Vec::new(),
                 moe_tp_size: None,
                 moe_ep_size: None,
                 cp_size: None,
@@ -1634,7 +1636,7 @@ mod builder_tests {
 
 /// Construct the public handle from the one canonical build request.
 fn build_engine_from_request(request: EngineBuildRequest) -> Result<AicEngine, AicError> {
-    let engine = compile_engine_from_request(request)?;
+    let engine = compile_engine_from_request(request, None)?;
     Ok(AicEngine::new(engine))
 }
 
@@ -1644,7 +1646,10 @@ fn build_engine_from_request(request: EngineBuildRequest) -> Result<AicEngine, A
 /// `Engine::build`).
 /// The public builder and [`compile_engine_to_engine`] both use this function,
 /// so Python argument names and defaults cannot drift.
-fn compile_engine_from_request(request: EngineBuildRequest) -> Result<Engine, AicError> {
+fn compile_engine_from_request(
+    request: EngineBuildRequest,
+    checkpoint_source: Option<&str>,
+) -> Result<Engine, AicError> {
     if request.cp_size == Some(0) {
         return Err(AicError::InvalidEngineConfig(
             "cp_size must be a positive integer, got 0".to_string(),
@@ -1739,9 +1744,15 @@ fn compile_engine_from_request(request: EngineBuildRequest) -> Result<Engine, Ai
         }
         kwargs.set_item("kv_block_size", request.kv_block_size)?;
         kwargs.set_item("systems_path", systems_root_str)?;
+        let compiler = if let Some(source) = checkpoint_source {
+            kwargs.set_item("checkpoint_source", source)?;
+            "_compile_engine_with_checkpoint"
+        } else {
+            "compile_engine"
+        };
         engine_mod
             .call_method(
-                "compile_engine",
+                compiler,
                 (
                     request.model_path.as_str(),
                     request.system.as_str(),
@@ -1783,11 +1794,19 @@ fn compile_engine_from_request(request: EngineBuildRequest) -> Result<Engine, Ai
         )));
     }
     if let Some((selection, worker_type)) = &request.execution_profile {
-        let spec = crate::perfmodel::engine::spec::EngineSpec::from_bincode(&spec_bytes)?;
+        let mut spec = crate::perfmodel::engine::spec::EngineSpec::from_bincode(&spec_bytes)?;
+        if !request.cuda_graph_batch_sizes.is_empty() {
+            spec.engine.cuda_graph_batch_sizes = request.cuda_graph_batch_sizes.clone();
+        }
         let (spec, snapshot) = selection.apply(spec, &systems_root, *worker_type)?;
         let mut engine = Engine::from_spec_bytes(&spec.to_bincode()?, snapshot.path())?;
         engine.profile_snapshot = Some(snapshot);
         return Ok(engine);
+    }
+    if !request.cuda_graph_batch_sizes.is_empty() {
+        let mut spec = crate::perfmodel::engine::spec::EngineSpec::from_bincode(&spec_bytes)?;
+        spec.engine.cuda_graph_batch_sizes = request.cuda_graph_batch_sizes.clone();
+        return Engine::from_spec_bytes(&spec.to_bincode()?, systems_root.as_path() as &Path);
     }
     Engine::from_spec_bytes(&spec_bytes, systems_root.as_path() as &Path)
 }
@@ -1858,8 +1877,12 @@ pub(crate) fn speculation_replay_depth(
 /// Profile schema/identity facts supplied by Python without choosing an estimator.
 #[derive(serde::Deserialize)]
 pub(crate) struct ForwardPassProfileFacts {
+    pub source: String,
     pub profile: serde_json::Map<String, serde_json::Value>,
     pub registered: bool,
+    pub supports_sol: bool,
+    pub supports_sol_state: bool,
+    pub unsupported_sol_reason: Option<String>,
     pub gemm_quant_mode: String,
     pub moe_quant_mode: String,
     pub fmha_quant_mode: String,
@@ -1870,12 +1893,13 @@ pub(crate) struct ForwardPassProfileFacts {
 
 pub(crate) fn validate_forward_pass_profile(
     config: &crate::ForwardPassPerfModelConfig,
+    checkpoint_source: Option<&str>,
 ) -> Result<ForwardPassProfileFacts, AicError> {
     let json = serde_json::to_string(config)
         .map_err(|error| AicError::InvalidEngineConfig(error.to_string()))?;
     let facts = Python::attach(|py| -> PyResult<String> {
         py.import("aisim_core.sdk.fpm_profile")?
-            .call_method1("_validate_forward_pass_profile", (json,))?
+            .call_method1("_validate_forward_pass_profile", (json, checkpoint_source))?
             .extract()
     })
     .map_err(|error| AicError::InvalidEngineConfig(format!("fpm_profile: {error}")))?;
@@ -1887,13 +1911,29 @@ pub(crate) fn validate_forward_pass_profile(
 pub(crate) fn compile_forward_pass_model_to_engine(
     config: &crate::ForwardPassPerfModelConfig,
     systems_path: &str,
+    checkpoint_source: Option<&str>,
 ) -> Result<Engine, AicError> {
     let forward_model = config.estimation_mode.native_name().ok_or_else(|| {
         AicError::InvalidEngineConfig(
             "a native estimator mode must be selected before compilation".into(),
         )
     })?;
-    compile_engine_from_request(EngineBuildRequest {
+    if forward_model == "fpm"
+        && config.fpm_profile.is_some()
+        && config.estimator_config.fpm_interpolation.method
+            == crate::perfmodel::fpm::FpmInterpolationMethod::Sol
+    {
+        let facts = validate_forward_pass_profile(config, checkpoint_source)?;
+        if let Some(reason) = facts.unsupported_sol_reason {
+            return Err(AicError::InvalidEngineConfig(reason));
+        }
+        config
+            .estimator_config
+            .fpm_interpolation
+            .method
+            .resolve(Some(facts.supports_sol))?;
+    }
+    let request = EngineBuildRequest {
         afd_pool_role: config.afd_pool_role,
         model_path: config.model.clone(),
         system: config.system.clone(),
@@ -1910,6 +1950,15 @@ pub(crate) fn compile_forward_pass_model_to_engine(
             .execution_profile
             .clone()
             .map(|selection| (selection, config.worker_type)),
+        cuda_graph_batch_sizes: if forward_model == "op_level" {
+            config
+                .estimator_config
+                .op_level
+                .cuda_graph_batch_sizes
+                .clone()
+        } else {
+            Vec::new()
+        },
         moe_tp_size: config.moe_tp_size,
         moe_ep_size: config.moe_ep_size,
         cp_size: config.cp_size,
@@ -1974,7 +2023,8 @@ pub(crate) fn compile_forward_pass_model_to_engine(
         encoder_parallel: config
             .encoder_parallel
             .map(|parallel| parallel.as_str().to_owned()),
-    })
+    };
+    compile_engine_from_request(request, checkpoint_source)
 }
 
 /// Build a compiled [`Engine`] from a modular [`EngineConfig`] (the
@@ -2031,7 +2081,7 @@ pub(crate) fn compile_engine_to_engine(
         request.fmha_quant_mode = modes.remove("fmha_quant_mode");
         request.comm_quant_mode = modes.remove("comm_quant_mode");
     }
-    compile_engine_from_request(request)
+    compile_engine_from_request(request, None)
 }
 
 /// Restore profile precision shared by the native timing and memory bridges.
@@ -2073,6 +2123,7 @@ fn engine_build_request(
         dcp_size: config.parallel.dcp_size,
         fpm_options: crate::FpmInterpolationConfig::default(),
         execution_profile: None,
+        cuda_graph_batch_sizes: config.cuda_graph_batch_sizes.clone(),
         moe_tp_size: config.parallel.moe_tp_size,
         moe_ep_size: config.parallel.moe_ep_size,
         cp_size: config.parallel.cp_size,
@@ -2275,6 +2326,14 @@ impl PyForwardPassPerfModel {
         serde_json::to_string(&estimate).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
+    /// Validate a recorded row selector with the same parser as native timing admission.
+    #[staticmethod]
+    fn _is_speculative_fpm_selector(selector: &str) -> PyResult<bool> {
+        crate::FpmExecutionBinding::parse_selector(selector)
+            .map(|binding| binding.is_some())
+            .map_err(aic_to_py)
+    }
+
     /// Normalize recorded execution identity without constructing a timing model.
     #[staticmethod]
     fn _normalize_fpm_execution_profile(
@@ -2401,6 +2460,7 @@ impl PyForwardPassPerfModel {
             backend: legacy.backend,
             worker_type,
             backend_version: request.backend_version,
+            fpm_checkpoint_source: None,
             fpm_profile: request
                 .fpm_profile
                 .as_deref()
@@ -2774,6 +2834,11 @@ impl PyForwardPassPerfModel {
             .map_err(|e| PyValueError::new_err(format!("diagnostics serialize: {e}")))
     }
 
+    /// GPU SM pinned by the selected native estimator, without rereading YAML.
+    fn gpu_sm_version(&self) -> Option<u32> {
+        self.inner.gpu_sm_version()
+    }
+
     /// Bounded direct-FPM native lookup evidence, or JSON null when disabled.
     fn fpm_query_coverage(&self) -> PyResult<String> {
         let coverage = self.inner.fpm_query_coverage().map_err(aic_to_py)?;
@@ -3037,6 +3102,7 @@ mod tests {
             tolerate_dirless_version: false,
             database_mode: Default::default(),
             transfer_policy: None,
+            cuda_graph_batch_sizes: Vec::new(),
             extra: BTreeMap::new(),
         }
     }

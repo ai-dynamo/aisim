@@ -95,10 +95,12 @@ def test_enumerate_real_backend_space_honors_runner_topologies():
     assert "agg_max_num_seqs" in branch.knob_choices
 
 
-@pytest.mark.model("Qwen/Qwen3-VL-30B-A3B-Instruct-FP8")
+# The bundled BF16 checkpoint also fits on one GPU. These topology tests do
+# not need an uncached FP8 checkpoint or a live Hugging Face request.
+@pytest.mark.model("Qwen/Qwen3-VL-30B-A3B-Instruct")
 def test_single_gpu_moe_branch_materializes_backend_deployment():
     config = _config(
-        model_name="Qwen/Qwen3-VL-30B-A3B-Instruct-FP8",
+        model_name="Qwen/Qwen3-VL-30B-A3B-Instruct",
         hardware_sku="gb200",
         backend=["vllm"],
         deployment_mode=["agg"],
@@ -138,7 +140,7 @@ def test_single_gpu_moe_branch_materializes_backend_deployment():
         "replicas": 1,
     }
     engine = deployment.agg_engine_args
-    assert engine["aic_model_path"] == "Qwen/Qwen3-VL-30B-A3B-Instruct-FP8"
+    assert engine["aic_model_path"] == "Qwen/Qwen3-VL-30B-A3B-Instruct"
     assert engine["aic_tp_size"] == 1
     assert engine["aic_attention_dp_size"] == 1
     # Engine defaults are one, so the payload omits redundant MoE dimensions;
@@ -147,10 +149,10 @@ def test_single_gpu_moe_branch_materializes_backend_deployment():
     assert "aic_moe_ep_size" not in engine
 
 
-@pytest.mark.model("Qwen/Qwen3-VL-30B-A3B-Instruct-FP8")
+@pytest.mark.model("Qwen/Qwen3-VL-30B-A3B-Instruct")
 def test_single_gpu_moe_disagg_branch_materializes_both_roles():
     config = _config(
-        model_name="Qwen/Qwen3-VL-30B-A3B-Instruct-FP8",
+        model_name="Qwen/Qwen3-VL-30B-A3B-Instruct",
         hardware_sku="gb200",
         backend=["vllm"],
         deployment_mode=["disagg"],
@@ -201,10 +203,10 @@ def test_single_gpu_moe_disagg_branch_materializes_both_roles():
     }
 
 
-@pytest.mark.model("Qwen/Qwen3-VL-30B-A3B-Instruct-FP8")
+@pytest.mark.model("Qwen/Qwen3-VL-30B-A3B-Instruct")
 def test_heterogeneous_disagg_branch_is_kv_feasible_on_each_role_hardware():
     config = _config(
-        model_name="Qwen/Qwen3-VL-30B-A3B-Instruct-FP8",
+        model_name="Qwen/Qwen3-VL-30B-A3B-Instruct",
         hardware_sku="h200_sxm",
         prefill_hardware_sku="h200_sxm",
         decode_hardware_sku="gb200",

@@ -490,7 +490,7 @@ class _FpmTimingDeploymentProfile(_ProfileModel):
     """One hardware, runtime, topology, precision and optional serving-role identity."""
 
     system: _Nonempty
-    backend: Literal["vllm"]
+    backend: Literal["vllm", "sglang"]
     # Registration may precede target-container version detection. Such a
     # profile is a draft; simulation still requires a literal selected version.
     backend_version: _Nonempty | None = None
@@ -566,6 +566,8 @@ class _FpmTimingDeploymentProfile(_ProfileModel):
 
     @model_validator(mode="after")
     def _deployment_identity(self) -> _FpmTimingDeploymentProfile:
+        if self.backend == "sglang" and (self.resources is not None or self.execution_profile is not None):
+            raise ValueError("SGLang FPM profiles support standalone forward-pass timing only")
         if self.execution_profile is not None and not (
             self.dp == 1 and self.pp == 1 and self.cp == 1 and self.moe_ep == 1 and self.moe_tp in (1, self.tp)
         ):
@@ -638,6 +640,7 @@ class _FpmTimingDeploymentProfile(_ProfileModel):
 class FpmDeploymentProfile(_FpmTimingDeploymentProfile):
     """A complete deployment for resource-dependent configuration consumers."""
 
+    backend: Literal["vllm"]
     resources: FpmResourceProfile
 
 

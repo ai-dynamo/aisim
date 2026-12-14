@@ -541,11 +541,6 @@ impl ReplayEngineConfig {
         }
         match topology {
             ReplayTopology::Aggregated { .. } => {
-                if self.rank.g3_offload.is_some() && self.dp_size != 1 {
-                    return Err(ReplayError::InvalidSpec(
-                        "g3_offload supports only dp_size=1".to_string(),
-                    ));
-                }
                 // vLLM returns a pass's outputs after launching the next one
                 // only with its uniprocess executor: one GPU per engine.
                 if self.rank.launch.is_some()
@@ -564,9 +559,9 @@ impl ReplayEngineConfig {
                 let [prefill_role, decode_role] =
                     [WorkerStage::Prefill, WorkerStage::Decode].map(|stage| self.role(stage));
                 let (prefill, decode) = (&prefill_role.rank, &decode_role.rank);
-                if prefill.g3_offload.is_some() || decode.g3_offload.is_some() {
+                if decode.g3_offload.is_some() {
                     return Err(ReplayError::InvalidSpec(
-                        "g3_offload supports only aggregated replay".to_string(),
+                        "g3_offload supports aggregated and prefill workers only".to_string(),
                     ));
                 }
                 // Decode resumes from the transferred state, so both roles model it.
@@ -685,6 +680,10 @@ impl ReplayRoleFactory {
 
     pub(crate) fn can_hold_outputs(&self) -> bool {
         self.factory.can_hold_outputs()
+    }
+
+    pub(crate) fn uses_sglang_host_loop(&self) -> bool {
+        self.factory.uses_sglang_host_loop()
     }
 
     pub(crate) fn reset_timing_evidence(&self) -> anyhow::Result<()> {
@@ -820,6 +819,10 @@ pub struct ReplayEngineFactory {
     decode_timing: Option<Arc<dyn TimingModel>>,
     /// Prices the encoder pool's forwards; resolved like a rank's model.
     encoder_timing: Option<Arc<dyn TimingModel>>,
+    /// Whether the run is paced by the wall clock, which a KV connector needs.
+    wall_clock: bool,
+    /// Replaces the backend's built-in scheduler on every rank of every role.
+    scheduler: Option<crate::engine::SchedulerBuilder>,
 }
 
 impl ReplayEngineFactory {
@@ -829,6 +832,8 @@ impl ReplayEngineFactory {
             prefill_timing: None,
             decode_timing: None,
             encoder_timing: None,
+            wall_clock: false,
+            scheduler: None,
         }
     }
 
@@ -838,6 +843,8 @@ impl ReplayEngineFactory {
             prefill_timing: None,
             decode_timing: None,
             encoder_timing: None,
+            wall_clock: false,
+            scheduler: None,
         }
     }
 
@@ -850,12 +857,34 @@ impl ReplayEngineFactory {
             prefill_timing: prefill,
             decode_timing: decode,
             encoder_timing: None,
+            wall_clock: false,
+            scheduler: None,
         }
+    }
+
+    /// Put the scheduler `build` returns behind every rank, in place of the
+    /// backend's own; see [`EngineFactory::with_scheduler`].
+    pub fn with_scheduler(
+        mut self,
+        build: impl Fn(
+            crate::engine::generalized::RankIdentity,
+            Arc<dyn TimingModel>,
+        ) -> anyhow::Result<Box<dyn crate::engine::Scheduler>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.scheduler = Some(Arc::new(build));
+        self
     }
 
     pub fn with_encoder_timing(mut self, timing: Arc<dyn TimingModel>) -> Self {
         self.encoder_timing = Some(timing);
         self
+    }
+
+    pub(crate) fn set_wall_clock(&mut self) {
+        self.wall_clock = true;
     }
 
     /// The model pricing the encoder pool; it never falls back to a rank's.
@@ -916,6 +945,24 @@ impl ReplayEngineFactory {
             0
         };
         role.rank.validate().map_err(engine_error)?;
+        // Automatic AFD sizing sums independent A replicas for scheduling, but
+        // an individual request must fit one replica. Explicit native capacity
+        // continues to describe the caller's logical pool.
+        let afd_request_kv_capacity = role
+            .rank
+            .afd
+            .as_ref()
+            .filter(|_| role.num_gpu_blocks_is_explicit == Some(false))
+            .map(|afd| -> ReplayResult<usize> {
+                let replicas = (afd.a_pool.n_a_nodes as usize)
+                    .checked_mul(afd.gpus_per_node as usize)
+                    .ok_or_else(|| {
+                        ReplayError::InvalidSpec("AFD A-pool GPU count exceeds usize range".into())
+                    })?
+                    / afd.a_pool.a_tp_size as usize;
+                Ok(role.rank.num_gpu_blocks / replicas)
+            })
+            .transpose()?;
         let shared_g2 = role
             .rank
             .native_host_offload
@@ -931,6 +978,19 @@ impl ReplayEngineFactory {
         });
         let g3_config = role.rank.g3_offload.take();
         let kvcr_config = role.rank.kvcr.take();
+        if role.rank.kv_connector.is_some() && !self.wall_clock {
+            // Loads and saves take real time, which only a wall-clock run spends.
+            return Err(ReplayError::InvalidSpec(
+                "kv_connector requires online execution".into(),
+            ));
+        }
+        if role.rank.kv_connector.is_some() && role.prefill_context_parallel_size > 1 {
+            // Whether vLLM runs the connector in the engine process is taken
+            // from the tensor and attention-DP sizes alone.
+            return Err(ReplayError::InvalidSpec(
+                "kv_connector does not support context parallelism".into(),
+            ));
+        }
         let pipeline_size = pipeline_parallel_size(&role.rank.timing_model)?;
         if kvcr_config.is_some() && pipeline_size > 1 {
             return Err(ReplayError::InvalidSpec(
@@ -971,11 +1031,6 @@ impl ReplayEngineFactory {
                 "kvcr does not support prefill context parallelism (pcp must be 1)".into(),
             ));
         }
-        if g3_config.is_some() && dp_size.get() != 1 {
-            return Err(ReplayError::InvalidSpec(
-                "g3_offload supports only dp_size=1".into(),
-            ));
-        }
         let g3_block_bytes = role
             .rank
             .block_size
@@ -985,7 +1040,15 @@ impl ReplayEngineFactory {
             Some(timing) => EngineFactory::with_timing_model(role.rank, Arc::clone(timing)),
             None => EngineFactory::new(role.rank),
         }
-        .map_err(engine_error)?;
+        .map_err(engine_error)?
+        .with_tensor_parallel_size(role.tensor_parallel_size);
+        let mut factory = match &self.scheduler {
+            Some(build) => factory.with_scheduler_builder(Arc::clone(build)),
+            None => factory,
+        };
+        if let Some(capacity) = afd_request_kv_capacity {
+            factory = factory.with_afd_request_kv_capacity(capacity);
+        }
         Ok(ReplayRoleFactory {
             factory,
             needs_belady_oracle: config.kv_eviction_policy == KvEvictionPolicy::Belady,
@@ -1901,6 +1964,30 @@ mod belady_tests {
 }
 
 #[cfg(test)]
+mod kv_connector_tests {
+    use super::*;
+
+    #[test]
+    fn offline_replay_rejects_a_kv_connector() {
+        let config = ReplayEngineConfig {
+            rank: EngineConfig {
+                kv_connector: Some(crate::engine::KvConnectorConfig {
+                    endpoint: "/run/kv.sock".into(),
+                    timeout_ms: 30_000,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let error = ReplayEngineFactory::new()
+            .role_factory(&config, WorkerStage::Aggregated, false)
+            .err()
+            .expect("offline replay has no driver for connector loads and saves");
+        assert!(error.to_string().contains("requires online execution"));
+    }
+}
+
+#[cfg(test)]
 mod kvcr_tests {
     use super::*;
     use crate::engine::kvcr::KvcrRegistry;
@@ -2348,6 +2435,65 @@ mod observation_tests {
 #[cfg(test)]
 mod afd_role_tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn afd_automatic_capacity_checks_one_replica_and_keeps_pooled_budget(
+        #[values(1, 2)] replicas: usize,
+        #[values(144, 146)] tokens_per_replica: usize,
+        #[values(false, true)] explicit: bool,
+        #[values(WorkerStage::Aggregated, WorkerStage::Prefill, WorkerStage::Decode)]
+        stage: WorkerStage,
+    ) {
+        use crate::engine::generalized::SchedulerCommand;
+        use crate::engine::{Command, Request};
+
+        let rank: EngineConfig = serde_json::from_value(serde_json::json!({
+            "backend": "sglang", "block_size": 1,
+            "num_gpu_blocks": replicas * tokens_per_replica,
+            "timing_model": {"type": "external", "provider": "afd", "config": {"isl": 16, "osl": 128}},
+            "afd": {
+                "a_pool": {"system": "h200_sxm", "a_tp_size": 8, "n_a_nodes": replicas, "batch_size_per_a_replica": 1},
+                "f_pool": {"system": "h200_sxm", "f_moe_ep_size": 8, "n_f_nodes": 1},
+                "gpus_per_node": 8, "num_microbatches": 1, "comm_overhead_factor": 1.0
+            }
+        })).unwrap();
+        let config = ReplayEngineConfig {
+            rank,
+            num_gpu_blocks_is_explicit: Some(explicit),
+            ..Default::default()
+        };
+        let timing = EngineConfig::default().built_in_timing_model().unwrap();
+        let factory = ReplayEngineFactory::with_timing_model(timing)
+            .role_factory(&config, stage, false)
+            .unwrap();
+        assert_eq!(factory.total_blocks, (replicas * tokens_per_replica) as u64);
+        let mut engine = factory.build(0).unwrap();
+        let request = Request {
+            request_id: uuid::Uuid::from_u128(1),
+            tokens: vec![1; 16],
+            max_output_tokens: 128,
+            output_token_ids: None,
+            session_id: None,
+            cache_salt: None,
+            images: Vec::new(),
+            kv_hint: None,
+        };
+        let result =
+            engine.apply_command_effects(SchedulerCommand::new(0, Command::Submit(request)), 0.0);
+        let capacity = if explicit {
+            replicas * tokens_per_replica
+        } else {
+            tokens_per_replica
+        };
+        assert_eq!(
+            result.is_ok(),
+            stage == WorkerStage::Prefill || capacity >= 146
+        );
+        if let Err(error) = result {
+            assert!(format!("{error:#}").contains("AFD KV capacity 144 tokens"));
+            assert!(engine.is_drained());
+        }
+    }
 
     #[test]
     fn afd_pool_cannot_be_duplicated_by_outer_dp() {

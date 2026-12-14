@@ -12,7 +12,7 @@ This process is not well verified, you need to debug sometimes.
 
 For a framework-version or GPU-platform upgrade, follow the
 [Collector Upgrade Playbook](../../../docs/perf-model/collector/upgrade.md).
-The repo-tracked [`aic-auto-collect`](../.claude/skills/aic-auto-collect/SKILL.md)
+The repo-tracked [`aisim-onboard-op-data-collect`](../../../.agents/skills/aisim-onboard-op-data-collect/SKILL.md)
 skill applies that workflow during long, resumable collection runs.
 SGLang 0.5.14 Hopper/Blackwell follow-up work must also consult the
 platform alignment ledger, a local campaign record kept outside the repo
@@ -227,6 +227,30 @@ does not select FPM templates or resolve the backend version. See the
 [onboarding version contract](../../../docs/perf-model/fpm-self-service/implementation.md#plan-preview-and-explicitly-execute)
 for guided setup, omitted-version detection inside the target image, and
 publication identity.
+
+Profile-based collection freezes the selected hardware YAML into the collection
+plan, binding both GPU memory admission and the rendered GPUs per node to its
+SHA-256. With `--fpm-model-profile`, `--fpm-system-spec PATH` selects that YAML explicitly; otherwise the
+ordered SDK/environment hardware roots and then packaged definitions apply.
+Guided onboarding passes `systems/<gpu>.yaml` from its saved campaign, so a
+later environment override cannot change collection capacity or node placement.
+Launch-only runtime probes use packaged hardware too, matching the campaign's
+formal collection node count even when SDK or environment overrides are set.
+Low-level collection with accepted probe facts still defaults to the active
+SDK/environment hardware roots, followed by packaged definitions. It rejects
+placement that differs from the accepted probe, including a conflicting active
+override. Pass `--fpm-system-spec PATH` with the saved campaign YAML explicitly
+to use its hardware binding.
+Rendering a frozen plan does not resolve hardware roots again. A selected
+hardware file must declare a positive integer `gpu.mem_capacity` in bytes;
+incomplete or corrupt overrides fail instead of using generic memory defaults.
+
+On `--resume`, a schema-v11 profile campaign written before the hardware freeze
+keeps its original plan hash, artifact directory and completed cells when the
+retained plan verifies and every other serialized input still matches. This
+includes the collector source revision and admission results; changed settings
+or source revisions still fail the checkpoint check. Keep the original archived
+`collection-plan.json` beside its cell artifacts for this compatibility path.
 
 The low-level entry point also accepts `--fpm-backend-version LABEL` for dataset
 identity and `--fpm-runtime-backend-version VERSION` for an independently observed
@@ -2320,7 +2344,7 @@ Large-EP MoE uses stock `moe_perf` for modeled local expert compute and
 `moe_a2a_perf` records latency in microseconds; `load_moe_a2a_data` converts
 leaves to milliseconds. Stock `moe_perf` retains its existing timing contract.
 
-Stock `moe_perf` also supports optional Boolean `default_eligible` selection metadata. The [Core API contract](../../../docs/perf-model/configuration.md#choosing-a-forward-pass-api) defines automatic and exact-source selection. Finalization validates non-null Boolean flags and the named source required by `false`, excludes the flag from measurement identity, and preserves existing annotations when merging a legacy collection that omits the column. Collectors do not infer eligibility from kernel labels or row order.
+Stock `moe_perf` also supports optional Boolean `default_eligible` selection metadata. The [Core API contract](../../../docs/perf-model/configuration.md#choosing-a-forward-pass-api) defines automatic and exact-source selection. Finalization validates non-null Boolean flags and the named source required by `false`, excludes the flag from measurement identity, and preserves existing annotations when merging a legacy collection that omits the column. For new keys without a flag, the two Kimi K3.1 native SiTU kernel names default to `false` and other sources default to `true`.
 
 **Legacy-overwrite caveats.** A new-schema row replaces a legacy-adapted
 leaf only at the *same* key, and the legacy adapters derive their node/EP
@@ -2368,9 +2392,6 @@ of the GPU system and kernel optimization.
 
 # Support Matrix
 
-Browse the [Legacy AIC Support Matrix](https://ai-dynamo.org/aisim/support-matrix/)
-for CLI compatibility coverage, or inspect the
-[per-system CSV files](../src/aisim_core/systems/support_matrix/).
 For strict-native estimator coverage, use the
 [FPE Support Matrix](https://ai-dynamo.org/aisim/fpe-support-matrix/).
 

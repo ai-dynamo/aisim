@@ -42,6 +42,8 @@ class ForwardPassEstimatorSpec:
     config: dict[str, JSONValue]
     options: dict[str, JSONValue] | None = None
     diagnostics: dict[str, JSONValue] = field(default_factory=dict)
+    # Rendering facts frozen when the estimator is resolved. Older ledgers omit them.
+    hardware_facts: dict[str, JSONValue] | None = field(default=None, metadata={OMIT_IF_NONE: True})
 
     @property
     def model_path(self) -> str:
@@ -466,6 +468,8 @@ class RunnerCapabilities:
     supported_engine_model_controls: tuple[str, ...] = ()
     supports_mtp_expected_acceptance: bool = False
     supports_state_cache: bool = False
+    # Accepting explicit geometry does not delegate ownership of missing geometry.
+    uses_compiler_state_cache_estimate: bool = field(default=False, kw_only=True)
     supports_agentic_profile: bool = False
     supports_grouped_kv_cache: bool = False
     supports_native_epd: bool = False
@@ -478,6 +482,7 @@ class RunnerCapabilities:
     supports_scheduler_launch: bool = False
     supports_deferred_encoder_overlay: bool = False
     supports_mtp_host_offload: bool = False
+    supports_kv_connector: bool = field(default=False, kw_only=True)
 
     supports_agentic_primers_only: bool = False
     supports_weka_chat_template: bool = False
@@ -684,6 +689,14 @@ class RunnerCapabilities:
                 raise ValueError("runner does not support explicit MTP expected acceptance; use --stack engine")
             if "afd" in rank and rank.get("enable_chunked_prefill") is not None:
                 raise ValueError("enable_chunked_prefill is unsupported for AFD")
+            if rank.get("kv_connector") is not None:
+                if not self.supports_kv_connector:
+                    raise ValueError(
+                        "runner does not support engine.kv_connector; select a stack that advertises this capability"
+                    )
+                # Loads and saves take real time, which only a wall-clock run spends.
+                if spec.execution_mode != "online":
+                    raise ValueError("engine.kv_connector requires online execution")
         if not self.supports_state_cache:
             for args in (deployment.agg_engine_args, deployment.prefill_engine_args, deployment.decode_engine_args):
                 if not args:
@@ -844,8 +857,6 @@ class RunnerCapabilities:
                 rank.get("native_host_offload") is not None for rank in ranks
             ):
                 raise ValueError("agentic replay requires HBM-only KV cache; host offload is unsupported")
-            if any(rank.get("g3_offload") is not None for rank in ranks):
-                raise ValueError("agentic replay does not support G3 offload")
             _require_agentic_g2_scope(spec, roles)
             for rank in ranks:
                 timing = rank.get("timing_model")

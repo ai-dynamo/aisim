@@ -145,8 +145,8 @@ python scripts/ci/check_documentation_links.py
 It checks inline/image links and reference definitions in the root README,
 development/contribution guides, `docs/`, the application README, and
 `python/aisim/docs/`. It also checks `REVIEW.md`, scoped `AGENTS.md` and
-`CLAUDE.md` files, and Markdown in the project and package skill directories
-and package Claude rules. It uses Markdown parsing to ignore code examples and HTML
+`CLAUDE.md` files, and Markdown in the project skill directories and package
+Claude rules. It uses Markdown parsing to ignore code examples and HTML
 comments. Diagnostics point to the containing Markdown block. Remote URLs,
 heading anchors, and HTML links require separate review. Run the actual
 documented commands when their behavior changes; link checks do not validate
@@ -167,6 +167,11 @@ python -m pytest -c python/aisim/pytest.ini \
 The [CI guide](docs/ci/README.md) explains the Fast/Full/Nightly workflows, code review,
 the complete application test inventory, and manual coverage exceptions. The
 local marker subset above does not reproduce all Full CI validation.
+
+AISim distributes no model configuration, so a checkout holds none. Tests that
+read one are skipped locally with a reason that names the file. Full CI restores
+the files from Actions secrets; see
+[Tests read a private copy from an Actions secret](docs/ci/release.md#tests-read-a-private-copy-from-an-actions-secret).
 
 On macOS, pass `-p no:timeout` if pytest-timeout's `SIGALRM` triggers a crash
 reporter dialog. Keep the timeout enabled when running CI.
@@ -200,8 +205,6 @@ Explore the automation helpers under `python/aisim/tools/automation/`.
   `python/aisim/docs/`
 - **Issues**: Open an issue on
   [GitHub](https://github.com/ai-dynamo/aisim/issues)
-- **Examples**: Explore `python/aisim/tools/simple_sdk_demo/` for SDK usage
-  examples
 
 ## License
 

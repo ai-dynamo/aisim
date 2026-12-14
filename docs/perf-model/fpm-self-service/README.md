@@ -40,7 +40,11 @@ either measurement source can train a **gradient-boosted decision tree
 | **End-to-end offline profiling → GBDT** | Native FPM capture records engine iterations while your own workload runs on your deployment. Train a GBDT from those observations. | Use the [collection and GBDT chapter](e2e-gbdt.md) with standalone validation/preparation helpers, the trainer and the performance-model SDK. |
 
 The GBDT route covers aggregated and separate prefill/decode capture for vLLM and
-SGLang, with backend-specific qualification boundaries. Use your own cluster tools
+SGLang, with backend-specific qualification boundaries. [TRT-LLM](native-trtllm-setup.md)
+uses the same capture, training and evaluation steps, with TRT-LLM's iteration
+timer as the label. The capture checks and scores recorded for it come from one
+pinned Blackwell deployment.
+Replay with a TRT-LLM model has not been run. Use your own cluster tools
 or start from completed captures; no particular cluster service is required. Native
 FPM capture supplies these measurements; per-request data hooks are a future
 extension. The `onboard` collection, import and finalization commands operate on

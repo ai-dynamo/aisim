@@ -14,6 +14,7 @@ use crate::common::enums::{
 use crate::config::PerfSource;
 use crate::operators::Op;
 use crate::operators::fpm_forward::{FpmForwardOp, FpmInterpolation, FpmPhase};
+use crate::operators::kimi_fused_allreduce::needs_component_fallback;
 use crate::perf_database::moe::MoeKernel;
 use crate::perf_database::{PerfDatabase, kernel_source_ok, parquet_loader::PerfReader};
 
@@ -214,7 +215,7 @@ fn glm53_tables(op: &Op, tables: &mut std::collections::BTreeSet<&'static str>) 
 }
 
 /// Engine-construction guard shared by every entry point (forward-pass model,
-/// `EngineHandle`, `InferenceSession`, CLI) in every database mode: applies
+/// `EngineHandle`, CLI) in every database mode: applies
 /// the SM90 GLM-5.3-Flash sparse-KV rule to every attention op, including
 /// ops nested in token-scale, overlap, fallback, FPM (`sol_ops`) and DSV4.1
 /// stage wrappers. No table is read.
@@ -246,7 +247,7 @@ pub(super) fn validate_glm53_kv<'a>(
 }
 
 /// Engine-construction guard shared by every entry point (forward-pass model,
-/// `InferenceSession`, CLI): a SILICON engine containing GLM-5.3-Flash ops
+/// `EngineHandle`, CLI): a SILICON engine containing GLM-5.3-Flash ops
 /// must not load any of their tables from a borrowed source. Other models
 /// and other modes are untouched.
 pub(super) fn validate_glm53_sources<'a>(
@@ -587,18 +588,11 @@ impl Availability<'_> {
                 } else {
                     self.op(&group.primary)
                 };
-                match primary {
-                    Ok(()) => return Ok(()),
-                    Err(error)
-                        if error.is_missing_perf_data() || matches!(error, AicError::Io { .. }) =>
-                    {
-                        for child in &group.fallback {
-                            self.op(child)?;
-                        }
-                        return Ok(());
-                    }
-                    Err(error) => return Err(error),
-                }
+                return match primary {
+                    Ok(()) if !needs_component_fallback(&group.primary) => Ok(()),
+                    Err(error) if !error.is_missing_perf_data() => Err(error),
+                    _ => group.fallback.iter().try_for_each(|child| self.op(child)),
+                };
             }
             TokenScale(scale) => return self.op(&scale.op),
             FpmForward(fpm) => return validate_fpm(self.db, fpm),
@@ -681,6 +675,8 @@ impl Availability<'_> {
                     Ok(())
                 }
             }
+            KimiK31FusedAllReduce(op) => op.validate_database(self.db),
+            KimiK31FusedMoe(op) => op.validate_readiness(self.db),
             MeasuredComposite(op) => {
                 op.validate()?;
                 op.validate_database(self.db)
@@ -806,7 +802,8 @@ impl Availability<'_> {
                 self.any(&["nccl_perf.parquet", "oneccl_perf.parquet"])
             }
             AfdTransfer(_) | AfdFAllGather(_) | AfdFReduceScatter(_) | AfdCombine(_) => Ok(()),
-            Overlap(_) | Fallback(_) | TokenScale(_) | FpmForward(_) | Dsv41Stage(_) => Ok(()),
+            Overlap(_) | Fallback(_) | TokenScale(_) | FpmForward(_) | Dsv41Stage(_)
+            | HostEmbedding(_) => Ok(()),
         }
     }
 }
@@ -1102,7 +1099,7 @@ mod tests {
 
     #[test]
     fn glm53_fp8_sparse_kv_is_rejected_by_every_engine_build_on_sm90() {
-        // Engine::build is shared by EngineHandle, InferenceSession and the
+        // Engine::build is shared by EngineHandle and the
         // forward-pass model, so the rule holds without readiness validation.
         let root = systems();
         for (sm, rejected) in [(Some(90), true), (Some(100), false), (None, false)] {
@@ -1406,7 +1403,7 @@ mod tests {
         let error = validate(&exact, [&op].into_iter()).unwrap_err();
         assert!(error.to_string().contains("for role pre"), "{error}");
         assert!(pre.query(&exact, &c).is_err());
-        // Every public entry point (forward-pass model, InferenceSession, CLI)
+        // Every public entry point (forward-pass model, EngineHandle, CLI)
         // builds its engine through Engine::build, which enforces the same
         // restriction before any query.
         let build = |db: PerfDatabase| {
@@ -1677,6 +1674,79 @@ mod tests {
                 mode == DatabaseMode::Sol
             );
         }
+    }
+
+    #[test]
+    fn kimi_curve_requires_ready_children_for_unmeasured_shapes() {
+        let root = tempfile::tempdir().unwrap();
+        let spec = crate::test_systems::path("gb300.yaml");
+        std::fs::copy(spec, root.path().join("gb300.yaml")).unwrap();
+        std::fs::create_dir_all(root.path().join("data/gb300/sglang/0.5.21")).unwrap();
+        let db = PerfDatabase::load(root.path(), "gb300", "sglang", "0.5.21").unwrap();
+        let curve: Op = serde_json::from_value(serde_json::json!({
+            "KimiK31FusedAllReduce": {"name": "fused_ar", "scale_factor": 1.0,
+                "cells": [{"batch": 1, "past": 512, "exposed_ms": 0.05}]}
+        }))
+        .unwrap();
+        let child = crate::operators::CustomAllReduceOp::new("ar", 1.0, 3584, 8);
+        let norm = crate::operators::ElementwiseOp::new("norm", 8192.0);
+        let mut group = FallbackOp::new(
+            "fallback",
+            curve,
+            vec![Op::CustomAllReduce(child), Op::Elementwise(norm)],
+        );
+        let fallback = Op::Fallback(group.clone());
+        let error = validate(&db, [&fallback].into_iter()).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("custom_allreduce_perf.parquet"),
+            "{message}"
+        );
+        // Both diagnostics use the TP8 ring bound and the norm's memory traffic,
+        // even at a measured coordinate and with no silicon component table.
+        let ctx = crate::operators::RuntimeContext {
+            s: 513,
+            ..Default::default()
+        };
+        let ring_ms =
+            2.0 * (7.0 / 8.0) * (3584.0 * 2.0) / db.system_spec.get_p2p_bandwidth(8) * 1000.0;
+        let expected_ms = ring_ms + 8192.0 / db.system_spec.gpu.mem_bw * 1000.0;
+        let diagnostic = db.sol_full_view();
+        let result = fallback.query(&diagnostic, &ctx).unwrap();
+        assert_eq!(
+            (result.source, result.latency_ms),
+            (crate::operators::Source::Sol, expected_ms)
+        );
+        let roofline =
+            |op| crate::operators::fpm_sol::op_sol_latency_ms(op, &db, 1.0, 1.0, 512.0, 0.0);
+        assert!(
+            matches!(roofline(&group.primary), Err(AicError::PerfDatabase(s)) if s == "Kimi fused all-reduce and MoE calibrations use component SOL models")
+        );
+        assert_eq!(roofline(&fallback).unwrap(), expected_ms);
+
+        // A child that needs measured data even in SOL_FULL propagates its miss.
+        group.fallback.push(dsv4_op("Csa", true, 2));
+        assert!(matches!(Op::Fallback(group).query(&diagnostic, &ctx),
+            Err(AicError::PerfDatabase(s)) if s.contains("sparse tables")));
+
+        let mut moe = crate::perfmodel::engine::spec::tests::all_op_variants()
+            .into_iter()
+            .find(|op| matches!(op, Op::KimiK31FusedMoe(_)))
+            .unwrap();
+        assert!(matches!(
+            validate(&db, [&moe].into_iter()),
+            Err(AicError::InvalidEngineConfig(_))
+        ));
+        let Op::KimiK31FusedMoe(curve) = &mut moe else {
+            unreachable!()
+        };
+        curve.expert.scale_factor = 92.0;
+        curve.expert.moe_kernel_source = Some(crate::operators::kimi_fused_moe::KERNEL.into());
+        assert!(needs_component_fallback(&moe));
+        let wrapped = Op::Fallback(FallbackOp::new("moe", moe, vec![]));
+        assert!(
+            matches!(validate(&db, [&wrapped].into_iter()), Err(AicError::InvalidPerfData(s)) if s.contains("at 1 tokens"))
+        );
     }
 
     /// A GEMM table with `fp8_static` rows prices `fp8_static` directly, so
@@ -1990,6 +2060,7 @@ mod tests {
             num_v_heads: 32,
             head_v_dim: 128,
             draft_tokens: 0,
+            recurrent_state_dtype: None,
         })
     }
 

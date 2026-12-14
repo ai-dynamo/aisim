@@ -17,7 +17,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.e2e_accuracy.simulation_features import build as build_features
 from scripts.release.package_identity import runtime_module
 
-
 LEGACY_PROBE = object()
 
 
@@ -55,7 +54,7 @@ def predict(config_path, output):
     try:
         api = runtime_module("aisim")
         compiler = runtime_module("aisim.compiler")
-        database = runtime_module("aisim.sdk.perf_database")
+        database = runtime_module("aisim_core.sdk.perf_database")
         dashboard = runtime_module("aisim.replay.dashboard")
         requirements = api.ReplayOutputRequirements(
             include_raw_report=True, capture_per_request=True, capture_telemetry=True
@@ -127,21 +126,23 @@ def predict(config_path, output):
     (output / "compiled-replay.json").write_text(json.dumps(compiled, allow_nan=False))
     host_cost = None
     if host_cpu is not None:
-        # The lookup fills only what the config leaves unset, and returns the deployment unchanged when nothing was
-        # measured for this exact (backend, version, endpoint, system, CPU model, tokenizer). Without a tokenization
-        # stage in the replay (the config's or the lookup's) the point would score with no host cost at all.
+        # Without a configured or measured tokenization stage the point would score without required host costs.
         stage = compiled["backend_deployment"].get("tokenization")
         if stage is None:
             return {"outcome": "unsupported", "reason": "host_cost_unavailable", "prediction_backend_version": version}
+        extra = compiled["backend_deployment"].get("extra_cpu_overhead")
+        configured_extra = engine.get("extra_cpu_overhead")
+        from_lookup = ["tokenization"] if engine.get("tokenization") is None else []
+        if extra is not None and (
+            configured_extra is None
+            or (set(configured_extra) == {"jitter_ms"} and (extra["base_ms"] or extra["per_input_token_ms"]))
+        ):
+            from_lookup.append("extra_cpu_overhead")
         host_cost = {
             "serving_host_cpu": host_cpu,
-            "from_lookup": [
-                name
-                for name in ("tokenization", "extra_cpu_overhead")
-                if engine.get(name) is None and compiled["backend_deployment"].get(name) is not None
-            ],
+            "from_lookup": from_lookup,
             "tokenization": stage,
-            "extra_cpu_overhead": compiled["backend_deployment"].get("extra_cpu_overhead"),
+            "extra_cpu_overhead": extra,
         }
     context_path = output / "feature-context.json"
     context = json.loads(context_path.read_text()) if context_path.exists() else None

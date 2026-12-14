@@ -13,6 +13,21 @@ distributed with those packages.
 Unless otherwise stated, AISim file paths in this document are relative
 to `python/aisim/` in the repository source tree.
 
+AISim no longer distributes model-configuration files. Every file that earlier releases
+shipped under `src/aisim_core/model_configs/`, including the provenance notes next to
+them, was removed from the source tree and the wheel; AISim retrieves a model's
+configuration from that model's own Hugging Face repository instead. The two
+Qwen3.8-Flash-Next files were on the `main` branch only and in no release. Two notes,
+`GLM53FLASH_PROVENANCE.md` and `QWEN38_FLASH_NEXT_PROVENANCE.md`, moved to
+`src/aisim_core/sdk/models/`: the first holds the license text for the GLM-5.3-Flash
+analytical model, which is still distributed, and the second records what the
+Qwen3.8-Flash-Next model was built against. The notices for
+those files are retained conservatively for historical attribution. Where a notice
+refers to a file in that directory, it describes those earlier releases. A retained
+notice does not mean that a configuration is still packaged: the repository-root
+`scripts/ci/bundled_configs.json` inventory, which CI checks the source tree and the
+wheel against, lists none.
+
 ## NVIDIA Agent Skills CI request workflow
 
 The repository-root `.github/workflows/request-nvskills-ci.yml` is a modified
@@ -62,7 +77,7 @@ the timed decode boundary remains unchanged.
 The serving implementation is imported from the runtime, not vendored.
 
 The gated-module and physical KV-layout accounting in
-`src/aisimulate_core/sdk/models/kimi_k3.py`, repository-root
+`src/aisim_core/sdk/models/kimi_k3.py`, repository-root
 `crates/core/src/perfmodel/operators/dsa.rs`,
 `crates/core/src/perfmodel/perf_database/dsa.rs`,
 `docs/perf-model/configuration.md`, and `docs/perf-model/models/kimi-k31.md`
@@ -268,10 +283,74 @@ The adjacent `materialize_sglang_patch.py` and tests are original orchestration.
 The helper generates a modified full SGLang source file, preserves the upstream
 license and explicit modification marker, and copies the patch and provenance
 beside it. The expected generated SHA256 is
-`80ca324b60beb470b4ea6057fde7ee9553dd32e851e9741831459614e40bee63`.
+`f1d164ebc657edece79640c86ba72b51f58c0949798aea0ad768e2c98d176318`.
 `provenance.json` identifies the original, patch, fixture and license hashes.
 These notices also apply to generated source copies; materialization alone does
 not qualify a runtime or captured labels.
+
+## TensorRT-LLM DeepSeek-V4.1 transfer check and serving settings
+
+The paths in this entry are relative to the repository root. The loop over the
+decode ranks' transfer summaries in
+`scripts/fpm_self_service/trtllm_pilot/check_handoff.py` is adapted and
+modified from `_deepseek_v41_handoff` in
+`tests/integration/defs/disaggregated/test_disaggregated.py` of NVIDIA
+TensorRT-LLM at tag `v1.4.0rc2`, commit
+`b96ba434e8a05e2ab52d2082bd8d70b1d844739b`:
+https://github.com/NVIDIA/TensorRT-LLM/blob/b96ba434e8a05e2ab52d2082bd8d70b1d844739b/tests/integration/defs/disaggregated/test_disaggregated.py#L3066-L3123
+
+The engine settings in
+`docs/perf-model/fpm-self-service/native-trtllm-setup.md`,
+`benchmarks/evidence/fpm_trtllm_agentx_bc_20261126/engine/aggregated.yaml` and
+`benchmarks/evidence/fpm_trtllm_agentx_bc_20261126/engine/pd.yaml` are adapted
+and modified from `model_kwargs` in
+`tests/integration/defs/deepseek_v41_serving.py` at the same commit:
+https://github.com/NVIDIA/TensorRT-LLM/blob/b96ba434e8a05e2ab52d2082bd8d70b1d844739b/tests/integration/defs/deepseek_v41_serving.py#L42-L75
+
+Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Licensed under Apache-2.0; the full license is reproduced in `LICENSE`.
+Upstream license: https://github.com/NVIDIA/TensorRT-LLM/blob/b96ba434e8a05e2ab52d2082bd8d70b1d844739b/LICENSE
+The check keeps the upstream rank parsing and positive-size test. It adds the
+receipts of every request, file hashes and the link to the Dynamo request ID.
+The settings raise the context, batch and prefill limits, list more CUDA Graph
+batch sizes, turn prefix reuse on, set serial scheduling and per-iteration
+statistics, and leave out the fixture's MoE, sparse-attention and KV dtype
+settings. The two evidence files are kept byte for byte as the workers loaded
+them, so their source is recorded here and in the adjacent `README.md`.
+
+## TensorRT-LLM PyExecutor overlap scheduling, MTP draft budget, forced acceptance and attention-DP routing
+
+The paths in this entry are relative to the repository root. The TensorRT-LLM
+overlap-scheduler batch depth in `crates/core/src/engine/config.rs`, the
+one-model MTP first-token, draft-budget and whole-round rules in
+`crates/core/src/engine/scheduler/vllm/{policy.rs,core.rs}` and their tests in
+`crates/core/src/engine/scheduler/vllm/tests.rs`, the forced speculative
+acceptance (`nextn_acceptance_sampling: trtllm_forced`) in
+`crates/core/src/engine/common/speculative.rs`,
+`crates/core/src/engine/scheduler/vllm/{policy.rs,core.rs}` and
+`crates/core/src/engine/config.rs` and its tests in
+`crates/core/src/engine/runtime.rs`, the `trtllm_adp` placement in
+`crates/core/src/replay/core/round_robin.rs` and
+`crates/core/src/replay/replayer.rs`, and the descriptions in
+`docs/replay/engine/{workers.md,speculation.md}` and
+`docs/adapters/native-composition.md` are modified behavioral adaptations of
+NVIDIA TensorRT-LLM at commit `7a44720abe0f72f78f45a9db4cf95d1d443aec77`
+(`v1.4.0rc5-148-g7a44720abe`):
+https://github.com/NVIDIA/TensorRT-LLM/tree/7a44720abe0f72f78f45a9db4cf95d1d443aec77
+
+Original paths: `tensorrt_llm/_torch/pyexecutor/py_executor.py`
+(`_executor_loop_overlap`, `_prepare_and_schedule_batch`),
+`tensorrt_llm/_torch/pyexecutor/scheduler/{scheduler_v2.py,adp_router.py}`,
+`tensorrt_llm/_torch/pyexecutor/_util.py` (`should_enable_overlap_headroom`)
+and `tensorrt_llm/_torch/speculative/{mtp.py,interface.py,fused_accept.py}`
+(`_ensure_force_accept_rng_state`, `_apply_force_accepted_tokens`, the
+strict-accept kernel).
+Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Licensed under Apache-2.0; the full license is reproduced in `LICENSE`.
+Upstream license: https://github.com/NVIDIA/TensorRT-LLM/blob/7a44720abe0f72f78f45a9db4cf95d1d443aec77/LICENSE
+Modified for the shared replay scheduler core and per-arrival placement in
+virtual time; the forced-acceptance pool values come from SplitMix64, not
+`torch.rand`. No TensorRT-LLM code is vendored.
 
 ## AIPerf AgentX snapshot oracle
 
@@ -444,9 +523,9 @@ NOTICE exists.
 
 ## NVIDIA AIConfigurator speculative decoding
 
-The speculation SDK, compatibility exports, CLI/task integration, attention and whole-forward FPM operation changes, native bindings, and their tests are adapted and modified from AIConfigurator PR #1563, pinned at commit `6290c161a354da5250c391bd43372b2e9c6f4a51`. Original paths are under `aic-core/src/aiconfigurator_core/sdk/`, `src/aiconfigurator/`, `aic-core/rust/aiconfigurator-core/`, `aic-core/rust/tests/public-api/`, and `tests/`.
+The speculation SDK, compatibility exports, task integration, attention and whole-forward FPM operation changes, native bindings, and their tests are adapted and modified from AIConfigurator PR #1563, pinned at commit `6290c161a354da5250c391bd43372b2e9c6f4a51`. Original paths are under `aic-core/src/aiconfigurator_core/sdk/`, `src/aiconfigurator/`, `aic-core/rust/aiconfigurator-core/`, `aic-core/rust/tests/public-api/`, and `tests/`.
 
-Derived AISim paths are under `python/aisim/src/aisim_core/sdk/`, `python/aisim/src/aisim/sdk/speculation/`, `python/aisim/src/aisim_core/sdk/speculation/`, `python/aisim/src/aisim/legacy_cli/`, `python/aisim/src/aisim/sdk/{speculative,task_v2}.py`, and `python/aisim/tests/`; repository-root Rust paths are under `crates/core/src/perfmodel/`, `crates/core/parity_tests/perfmodel/`, and `crates/tests/public-api/`. The repository's [synchronization provenance](https://github.com/ai-dynamo/aisim/blob/main/docs/ci/aic-sync.md#source-provenance) records import boundaries and links the current path mapping. Changes preserve AISim's current native contracts and strengthen configuration validation and regression coverage.
+Derived AISim paths are under `python/aisim/src/aisim_core/sdk/`, `python/aisim/src/aisim_core/sdk/speculation/`, and `python/aisim/tests/`; repository-root Rust paths are under `crates/core/src/perfmodel/`, `crates/core/parity_tests/perfmodel/`, and `crates/tests/public-api/`. The repository's [synchronization provenance](https://github.com/ai-dynamo/aisim/blob/main/docs/ci/aic-sync.md#source-provenance) records import boundaries and links the current path mapping. Changes preserve AISim's current native contracts and strengthen configuration validation and regression coverage.
 
 Upstream source:
 https://github.com/ai-dynamo/aiconfigurator/tree/6290c161a354da5250c391bd43372b2e9c6f4a51
@@ -458,7 +537,7 @@ This records provenance for NVIDIA-authored predecessor code, without implying o
 
 ## NVIDIA AIConfigurator CI provenance
 
-Selected CI definitions and a recommendation test were adapted from NVIDIA's
+Selected CI definitions were adapted from NVIDIA's
 AIConfigurator repository at commit
 `77fd0773407b3683d8a671fe24a30a7110651b64` and modified for AISim's
 unified package layout and Fast CI / Full CI execution model:
@@ -469,7 +548,6 @@ unified package layout and Fast CI / Full CI execution model:
 - repository-root `.github/workflows/collector-check.yml`
 - repository-root `.github/workflows/prediction-regression-gate.yml`
 - repository-root `.github/workflows/validate-platform-wheels.yml`
-- `tests/e2e/cli/test_cli_recommend.py`
 
 Upstream source:
 https://github.com/ai-dynamo/AIConfigurator/tree/77fd0773407b3683d8a671fe24a30a7110651b64
@@ -590,6 +668,8 @@ The native expert models and config-only reader in `src/aisim_core/sdk/models/`,
 
 The scheduler-capacity bound in `src/aisim_core/sdk/memory/kv_cache.py` adapts and modifies the uniform-page grouping in vLLM’s `_get_kv_cache_groups_uniform_page_size`. AISim uses the physical row width and number of padded groups to bound independent cold requests, including one reserved row. The source functions are in [v0.14.0 `vllm/v1/core/kv_cache_utils.py`](https://github.com/vllm-project/vllm/blob/b17039bccc17b94a2ea107272ad7bc93508708df/vllm/v1/core/kv_cache_utils.py), [v0.31.0 `kv_cache_utils.py`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/kv_cache_utils.py), [v0.32.0 `kv_cache_utils.py`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/kv_cache_utils.py) and [v0.33.0 `vllm/v1/core/kv_cache_planning.py`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/kv_cache_planning.py). Copyright contributors to the vLLM project. Licensed under the [Apache License, Version 2.0](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/LICENSE).
 
+The repository-root file `crates/core/src/engine/scheduler/interface.rs` adapts and modifies, from vLLM [v0.34.0 `vllm/v1/core/sched/interface.py`](https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/v1/core/sched/interface.py), the names and call order of `add_request`, `finish_requests`, `has_requests`, `schedule`, `update_from_output` and `make_stats`, and from [`vllm/v1/engine/core.py`](https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/v1/engine/core.py) the prefill cadence that the engine passes to `schedule`. The signatures, arguments and results are AISim's own. Copyright contributors to the vLLM project. Licensed under the [Apache License, Version 2.0](https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/LICENSE).
+
 Selected synchronous MTP scheduling, uniform full-attention KV allocation,
 host-offload behaviors, and the async engine's CPU-tier load polling in the
 following repository-root paths are adapted and modified from vLLM `v0.32.0` at
@@ -688,6 +768,23 @@ Speculative scratch states and internal prefill checkpoints follow the later
 revisions named in the sections below.
 The identified upstream revision has no root NOTICE file. The repository's
 Apache-2.0 LICENSE supplies the license text; no upstream source file is vendored.
+
+The repository-root file `crates/core/src/engine/scheduler/vllm/core.rs` adapts
+the scheduler's use of a synchronous KV connector (when the connector is asked
+for external tokens, how they are allocated, budgeted and cached, and the
+attention-DP prefill cadence check after them) from vLLM v0.31.0, immutable
+commit `db9527a46873454610df6dbedf79a36d6bf1a7f6`:
+
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/sched/scheduler.py
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/kv_cache_manager.py
+
+Copyright contributors to the vLLM project. Licensed under Apache-2.0:
+https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/LICENSE
+
+This is a modified Rust simulation adaptation; the connector itself runs
+outside AISim. The identified upstream revision has no root NOTICE file. The
+repository's Apache-2.0 LICENSE supplies the license text; no upstream source
+file is vendored.
 
 The repository-root files
 `crates/core/src/engine/kv_manager/{state_cache_manager,vllm_backend}.rs`,
@@ -1719,6 +1816,14 @@ adaptations of, the named DeepSeek model repositories:
 | `src/aisim_core/model_configs/deepseek-ai--DeepSeek-V4.1-Flash_config.json` | `deepseek-ai/DeepSeek-V4.1-Flash@fb2764a5cf321eaa5070ca8f9e892818f477c16d` |
 | `src/aisim_core/model_configs/deepseek-ai--DeepSeek-V4-Pro_config.json` | `deepseek-ai/DeepSeek-V4-Pro@b5968e9190ef611bbf34a7229255be88a0e937c1` |
 
+The test fixture
+`python/aisim/tests/fixtures/support_matrix/RedHatAI--DeepSeek-V4-Flash-NVFP4-FP8/config.json`
+is an unmodified copy of `config.json` from the Red Hat AI quantization of
+DeepSeek-V4-Flash at revision `2fbcdd3edcf3eab328afdca42fa8a4ece34dfbb4`.
+Red Hat AI publishes the checkpoint under the MIT license. The base
+configuration carries the DeepSeek copyright and MIT terms below.
+Source: https://huggingface.co/RedHatAI/DeepSeek-V4-Flash-NVFP4-FP8/blob/2fbcdd3edcf3eab328afdca42fa8a4ece34dfbb4/config.json
+
 The V4.1 descriptor and performance formulas in `src/aisim_core/sdk/deepseek_v41.py`,
 `src/aisim_core/sdk/models/deepseek_v41.py`, and repository-root
 `crates/core/src/perfmodel/operators/dsv41.rs` are AISim performance-model
@@ -1862,6 +1967,43 @@ that AISim reads, moved to the top level, with these changes:
 - The `layer_types` entries of the MTP layers are dropped.
 - In the FP8 file, `quantization_config` keeps `quant_method`,
   `weight_block_size` and `activation_scheme`.
+
+## Qwen3.8-Flash-Next model configuration files
+
+The following model configuration files are copied byte-for-byte from the
+named Qwen model repositories at the immutable revisions shown:
+
+| Packaged file | Upstream revision |
+| --- | --- |
+| `src/aisim_core/model_configs/Qwen--Qwen3.8-Flash-Next_config.json` | `Qwen/Qwen3.8-Flash-Next@de4b8e4d43b917e7706784d8bb445c9af86a3540` |
+| `src/aisim_core/model_configs/Qwen--Qwen3.8-Flash-Next-FP8_config.json` | `Qwen/Qwen3.8-Flash-Next-FP8@236dfdf285828023ca3bcd3f37366c58a3469b13` |
+
+Upstream repositories:
+https://huggingface.co/Qwen/Qwen3.8-Flash-Next and
+https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8
+
+Copyright owner: Qwen. The copied files are unmodified. The FP8 repository is a
+quantized derivative of the BF16 repository. Both upstream revisions apply the
+same Qwen Community License 1.0, reproduced in full below:
+
+```text
+Qwen Community License 1.0
+
+Copyright (c) 2026 Qwen
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software, including the model weights, parameters, configuration files, inference code and associated documentation files (collectively, the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, sell, deploy, host, fine-tune, and create derivative works from (collectively, "Use" or "Using") copies of the Software; and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+1. The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software. If the Software (or any derivative works thereof) is Used for any of the licensee's commercial products or services that have more than 100,000,000 monthly active users or US$ 20,000,000 (or equivalent in other currencies) monthly revenue, respective model name must be prominently displayed on the user interface of such product or service; and,
+
+2. If the licensee or any of its affiliates conducts a Model as a Service or AI Work Assistant business, the licensee shall obtain a separate license from Qwen before Using the Software or its derivative works for any commercial purpose. The foregoing requirement shall not apply to the licensee's internal Use of the Software, provided that such Use does not make the Software, its outputs, or its underlying model capabilities available to any third party.
+
+"Model as a Service" means giving a third party access to language model inference or fine-tuning (e.g., via API or a hosted endpoint) in a manner that allows such third parties to exercise meaningful control over the inputs, parameters, or training data. This does not include the mere relaying of requests to models hosted by other third parties.
+“AI Work Assistant” means an independent AI-powered product primarily designed for AI-assisted coding or office productivity (e.g., Qoder and QwenWork). It does not include: (a) a single-purpose AI tool (such as an AI translation tool); (b) an AI assistant primarily designed for a domain other than coding or office productivity (such as Taobao AI Shopping Assistant or AMap AI Chat); or (c) an AI assistant that is a feature of a product whose primary purpose is not AI-assisted coding or office productivity.
+
+THE SOFTWARE AND ANY OUTPUT AND RESULTS THEREFROM ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL QWEN, ITS AFFILIATES OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. THE USE OF THE SOFTWARE MUST COMPLY WITH APPLICABLE LAWS AND REGULATIONS, AND MUST NOT INFRINGE THE INTELLECTUAL PROPERTY RIGHTS OF ANY THIRD PARTY.
+
+For any questions regarding this license, please contact model-business@notice.qwencloud.com.
+```
 
 ## Meta Llama 4
 
@@ -2415,7 +2557,7 @@ For any questions regarding this license, please contact glmlicense@z.ai.
 
 ## GLM-5.3-Flash configurations and analytical model
 
-Unmodified configurations are included at
+Earlier releases included unmodified configurations at
 `src/aisim_core/model_configs/zai-org--GLM-5.3-Flash_config.json`,
 `nvidia--GLM-5.3-Flash-NVFP4_config.json`, and
 `nvidia--GLM-5.3-Flash-NVFP4_hf_quant_config.json` in the same directory.
@@ -2424,7 +2566,7 @@ https://huggingface.co/zai-org/GLM-5.3-Flash/tree/eb9eb208eb0d988989d07a6a12d0fd
 and NVIDIA's `config.json` / `hf_quant_config.json` at
 https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4/tree/09b04e5e74bca08ca8549fc736d4cdd8624bfde3.
 Copyright (c) 2026 Z.AI Co., Ltd. MIT license; the full license is preserved
-in the adjacent distributed `GLM53FLASH_PROVENANCE.md`.
+in the distributed `src/aisim_core/sdk/models/GLM53FLASH_PROVENANCE.md`.
 
 The geometry in `src/aisim_core/sdk/glm53flash.py`,
 `src/aisim_core/sdk/models/glm53flash.py`, repository-root
@@ -2893,6 +3035,123 @@ https://github.com/LPhgh/aisimulate/blob/af56328c4ba7ffa1b8c42c8375244568c2e7bb8
   `benchmarks/evidence/aiperf-metrics/aiperf_expected.py`.
   No AIPerf runtime dependency or source files are bundled.
 
+## vLLM SM90 sparse MLA runtime test fixture
+
+`python/aisim/tests/unit/collector/test_runtime_adapter.py` contains a modified,
+synthetic CPU fixture informed by the backend identity, supported cache shape,
+block size and row-alignment contracts in these upstream files:
+
+- `vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm90.py`
+- `vllm/v1/attention/backends/mla/sparse_utils.py`
+
+Source repository: https://github.com/vllm-project/vllm
+Immutable revision: `4ba787ec9959e566d3b587a796dff07673324da5`.
+Source URL: https://github.com/vllm-project/vllm/tree/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/attention/backends/mla
+Copyright contributors to the vLLM project. Licensed under Apache-2.0, included
+in the repository root `LICENSE` and Python distribution. No upstream kernel
+implementation is copied. The fixture uses synthetic hardware capacity and
+does not constitute a measured H200 probe.
+
+## vLLM Kimi K3.1 FPM runtime evidence mapping
+
+Paths to AISim collector files in this entry are relative to `python/aisim/`.
+The Kimi K3.1 native backend, cache precision and MXFP4 evidence mappings in
+`collector/fpm_forward/{model_capability,planner,runner,runtime_probe,runtime_memory,runtime_observations}.py`,
+the configuration observations in `collector/fpm_forward/runtime/instrumentation/observer.py`,
+`collector/fpm_forward/runtime_k31.py`, the `collector/fpm_forward/runtime/instrumentation/{kimi_k31,vllm_kimi_k31}.py`
+adapters, `collector/fpm_forward/runtime/vllm-kimi-k31.example.json`, and associated collector tests
+are original AISimulate integrations informed by
+vLLM's runtime interfaces. The inspected upstream artifact is
+`vllm/vllm-openai:kimi-k31`, pinned to AMD64 image manifest
+`sha256:88175ddf4f59944ccbb24c6b60c1bc535a160be3c4f09a3b08702c5e301a599e`
+(package version `0.1.dev24216+g266e88c05`). A full upstream Git commit is not
+asserted from the abbreviated build version. Original paths:
+`vllm/model_executor/models/config.py`,
+`vllm/model_executor/layers/quantization/mxfp4.py`,
+`vllm/model_executor/layers/fused_moe/oracle/mxfp4.py`,
+`vllm/v1/attention/backends/registry.py`,
+`vllm/v1/attention/backends/mla/indexer.py`, and
+`vllm/models/kimi_k3/nvidia/kda_metadata.py`.
+
+Source repository: https://github.com/vllm-project/vllm
+Artifact: https://hub.docker.com/r/vllm/vllm-openai/tags?name=kimi-k31
+Copyright contributors to the vLLM project. The inspected files are licensed
+under Apache-2.0, available in the repository root `LICENSE` and Python
+distribution. No upstream implementation is copied; the integrations are
+modified for AISimulate's explicit policy and evidence validation contracts.
+
+The ARM64 image child is
+`sha256:52b793567651780dc529647a211a3d15cec11ebc872ac7492636d7d75340eab4`.
+Within the Python distribution, the current original path and SHA-256 inventory
+for the source-bound vLLM interfaces is in
+[`collector/fpm_forward/runtime/vllm-kimi-k31.example.json`](https://github.com/ai-dynamo/aisim/blob/2b2f521641f4bb0e736c2be099a46dd142b2bf23/python/aisim/collector/fpm_forward/runtime/vllm-kimi-k31.example.json).
+The inspected reference `vllm/v1/attention/backends/registry.py` listed above
+is outside that hash inventory. The adjacent
+[`collector/fpm_forward/runtime/instrumentation/vllm-kimi-k31.md`](https://github.com/ai-dynamo/aisim/blob/2b2f521641f4bb0e736c2be099a46dd142b2bf23/python/aisim/collector/fpm_forward/runtime/instrumentation/vllm-kimi-k31.md)
+records their observation contracts.
+The K3.1 importer and its tests adapt the block-outer footprint, state-group
+packing and allocation placement rules from `vllm/v1/core/kv_cache_planning.py`
+to validate observed group sizes, allocation order and offsets, resolved stride
+alignments and storage size. The associated source
+map and observer follow `vllm/v1/core/kv_cache_config_builder.py`,
+`vllm/platforms/__init__.py`, `vllm/platforms/interface.py` and
+`vllm/platforms/cuda.py` for CUDA builder selection. The installed files
+match the corresponding Apache-2.0 sources, Copyright contributors to the
+vLLM project, at
+[vLLM revision 266e88c051ca46607fd9de20216bd58426f80052](https://github.com/vllm-project/vllm/tree/266e88c051ca46607fd9de20216bd58426f80052).
+The initialized cache comparison also observes the representative-child projection
+in `vllm/v1/core/kv_cache_utils.py::generate_scheduler_kv_cache_config`, preserving
+the worker's full per-layer cache geometry and physical allocation evidence.
+The strided DSA indexer view additionally follows the initialized kernel-block
+mapping exposed through `vllm/v1/worker/gpu/attn_utils.py` and
+`vllm/v1/attention/backends/mla/compressor_utils.py`. The adapter observes this
+mapping and validates addresses; it does not change native cache views.
+The additional source pin for `vllm/v1/worker/block_table.py::get_block_table_width`
+is SHA-256 `4068aea7336627f809def92f45401659d7c7c592d4da5dace6a11c90e7850c4a`,
+computed from the unmodified upstream file at immutable vLLM commit
+`266e88c051ca46607fd9de20216bd58426f80052`:
+https://github.com/vllm-project/vllm/blob/266e88c051ca46607fd9de20216bd58426f80052/vllm/v1/worker/block_table.py
+(Apache-2.0; Copyright contributors to the vLLM project). The caller at this
+revision matches its existing installed-file pin. Observation requires the
+installed helper to match as well; this source inspection does not requalify
+image execution or refresh historical runtime evidence. No upstream code is
+redistributed by this addition.
+The inherited CUDA indexer rule is additionally pinned to the unmodified
+`vllm/v1/attention/backends/mla/indexer.py` at the same immutable commit:
+https://github.com/vllm-project/vllm/blob/266e88c051ca46607fd9de20216bd58426f80052/vllm/v1/attention/backends/mla/indexer.py
+(SHA-256 `b43f5404f67b02c7e5e205320f44ec3680e0a55541ae7718297944036b20dd60`).
+The MLA payload checks in `collector/fpm_forward/runtime_k31.py` and their synthetic collector tests
+also follow `vllm/models/kimi_k3/nvidia/mla.py`,
+`vllm/model_executor/layers/attention/mla_attention.py`,
+`vllm/v1/kv_cache_interface.py` and
+`vllm/v1/attention/backends/mla/flashmla_sparse.py` at that same revision:
+https://github.com/vllm-project/vllm/tree/266e88c051ca46607fd9de20216bd58426f80052
+These files are Apache-2.0, Copyright contributors to the vLLM project.
+The mappings, manifest, adjacent observation contract and tests are modified
+AISimulate integrations; no upstream implementation is redistributed.
+The source mapping also reads Dynamo's
+`components/src/dynamo/vllm/instrumented_scheduler.py` at immutable commit
+`17628144dc33c9d5916b08789f9d317924217dad`:
+https://github.com/ai-dynamo/dynamo/blob/17628144dc33c9d5916b08789f9d317924217dad/components/src/dynamo/vllm/instrumented_scheduler.py
+(Apache-2.0; Copyright NVIDIA Corporation & Affiliates). No upstream
+implementation is copied into these adapters; native scheduling and timing
+continue to execute the upstream runtime unchanged.
+
+The K3.1 launch and zero-history prefill integration in `collector/fpm_forward/runner.py`,
+`collector/fpm_forward/runtime_probe.py`, and the repository guide
+`docs/perf-model/fpm-self-service/implementation.md`
+also uses this pinned Dynamo scheduler interface. It does not copy or modify
+the native sampling or forward implementation.
+
+The current K3.1 source inventory also pins the unmodified upstream helper
+`vllm/v1/worker/ubatch_utils.py::get_num_ubatches` at vLLM commit
+`266e88c051ca46607fd9de20216bd58426f80052`, SHA-256
+`8aef5a51c45d603ac1408d1224301f0cd536d59698975d704f53af84410453dd`
+([source](https://github.com/vllm-project/vllm/blob/266e88c051ca46607fd9de20216bd58426f80052/vllm/v1/worker/ubatch_utils.py)).
+Copyright contributors to the vLLM project; Apache-2.0. No helper implementation
+is copied into AISimulate.
+
+
 ## DeepSeek V3 configuration license scope unresolved
 
 `src/aisim_core/model_configs/deepseek-ai--DeepSeek-V3_config.json`
@@ -3317,11 +3576,9 @@ preserved beside the adapted content.
 
 ## AIConfigurator PR #1612 migration
 
-The following repository-root paths contain modified adaptations of the
+The following repository-root path contains a modified adaptation of the
 AIConfigurator contribution at immutable commit `bff1492d4f668232b9dd411f9b28d849a2776000`:
 
-- `docs/aic-backward-compatibility/cli.md` from
-  https://github.com/ai-dynamo/aiconfigurator/blob/bff1492d4f668232b9dd411f9b28d849a2776000/docs/cli_user_guide.md
 - `docs/sweeper/optimization-goals.md` from
   https://github.com/ai-dynamo/aiconfigurator/blob/bff1492d4f668232b9dd411f9b28d849a2776000/docs/dynamo_deployment_guide.md
 
@@ -3333,3 +3590,19 @@ https://github.com/ai-dynamo/aiconfigurator/blob/bff1492d4f668232b9dd411f9b28d84
 
 Modified for AISim's current layout and contracts; source links are
 preserved beside the adapted content.
+
+## vLLM `nemotron_shortcut` model description
+
+`python/aisim/src/aisim_core/sdk/nemotron_shortcut.py` and
+`python/aisim/src/aisim_core/sdk/models/nemotron_shortcut.py` are modified adaptations of
+vLLM at immutable commit `418af607309d819bf091229bcc3d8ca8e5ce007f`:
+`vllm/models/nemotron_shortcut/nvidia/model.py`, `gdp.py` and `moe/layer.py`
+(layer kinds, GDP/attention/MoE parameter shapes and tensor-parallel sharding),
+and the module-exclusion rule in
+`vllm/model_executor/layers/quantization/modelopt.py`.
+Source: https://github.com/vllm-project/vllm/tree/418af607309d819bf091229bcc3d8ca8e5ce007f/vllm/models/nemotron_shortcut
+Copyright contributors to the vLLM project. Apache-2.0 (included in `LICENSE`).
+Upstream license: https://github.com/vllm-project/vllm/blob/418af607309d819bf091229bcc3d8ca8e5ce007f/LICENSE
+
+Modified by NVIDIA to describe the configuration and resident weights without
+building layers; no GPU implementation or measured timing is copied.

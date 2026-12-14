@@ -18,7 +18,8 @@ from aisim.sweeper.parallel_enum import ParallelShape, ReplicaParallelConfig
 
 DEEPSEEK = "deepseek-ai/DeepSeek-V3"
 QWEN = "Qwen/Qwen3-32B"
-QWEN3_VL_MOE = "Qwen/Qwen3-VL-30B-A3B-Instruct-FP8"
+# The bundled Qwen3-VL MoE config lets the KV sizing tests run offline.
+QWEN3_VL_MOE = "Qwen/Qwen3-VL-30B-A3B-Instruct"
 MAVERICK = "meta-llama/Llama-4-Maverick-17B-128E-Instruct"  # 40 attention heads
 DEEPSEEK_V41 = "deepseek-ai/DeepSeek-V4.1-Flash"  # no data-parallel attention contract
 GLM53_FLASH = "zai-org/GLM-5.3-Flash"  # attention TP 1/2/4/8 only, no data-parallel attention
