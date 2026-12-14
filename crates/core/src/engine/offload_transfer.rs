@@ -63,6 +63,9 @@ pub(crate) struct Job {
 /// Above this many links, progressive filling keeps a heap of shares.
 const SCAN_BUDGETS: usize = 32;
 
+/// Minimum class count before compacting retired classes out of `Classes`.
+const COMPACT_MIN_CLASSES: usize = 64;
+
 struct Budget {
     remaining: f64,
     /// Jobs not fixed yet.
@@ -150,7 +153,7 @@ impl Class {
 /// The class of each moving job.
 #[derive(Default)]
 struct Classes {
-    /// Number of each class seen since a job last started with none moving.
+    /// Number of each class seen since the last reset or compaction.
     numbers: FxHashMap<Class, usize>,
     /// Classes by number.
     numbered: Vec<Class>,
@@ -159,12 +162,46 @@ struct Classes {
 }
 
 impl Classes {
+    fn should_compact(&self, live: usize) -> bool {
+        self.numbered.len() > live.max(COMPACT_MIN_CLASSES).saturating_mul(2)
+    }
+
+    /// Drop classes no moving job belongs to and renumber the rest densely,
+    /// preserving the order of each class's first job.
+    fn compact(&mut self, remap: &mut Vec<usize>) {
+        remap.clear();
+        remap.resize(self.numbered.len(), usize::MAX);
+        let mut live = 0;
+        for class in &mut self.of_job {
+            let old = *class;
+            let new = &mut remap[old];
+            if *new == usize::MAX {
+                *new = live;
+                live += 1;
+            }
+            *class = *new;
+        }
+        self.numbers.clear();
+        for (old, &new) in remap.iter().enumerate() {
+            if new != usize::MAX {
+                self.numbers.insert(self.numbered[old], new);
+            }
+        }
+        debug_assert_eq!(self.numbers.len(), live);
+        self.numbered.truncate(live);
+        for (&class, &new) in &self.numbers {
+            self.numbered[new] = class;
+        }
+    }
+
     /// Record the class of a job that starts moving as the `index`th of them.
-    fn start(&mut self, index: usize, job: &Job) {
+    fn start(&mut self, index: usize, job: &Job, remap: &mut Vec<usize>) {
         if self.of_job.is_empty() {
             // No number is in use, so the classes seen so far can go.
             self.numbers.clear();
             self.numbered.clear();
+        } else if self.should_compact(self.of_job.len()) {
+            self.compact(remap);
         }
         let class = Class::of(job);
         let number = *self.numbers.entry(class).or_insert_with(|| {
@@ -197,7 +234,8 @@ struct RateScratch {
     index: FxHashMap<(usize, u64, Direction), usize>,
     budgets: Vec<Budget>,
     /// By class number; a refill sets the states of the `present` classes.
-    /// Never shrinks so `present` stays in bounds after `classes` resets.
+    /// Never shrinks so `present` stays in bounds after `classes` resets or
+    /// compacts.
     states: Vec<ClassState>,
     /// Classes with a moving job, in the order of their first jobs.
     present: Vec<usize>,
@@ -206,21 +244,23 @@ struct RateScratch {
     members: Vec<usize>,
     cursor: Vec<usize>,
     bottlenecks: BinaryHeap<Bottleneck>,
-    /// Budgets one round charged, each once, and whether a budget is among
-    /// them.
-    charged: Vec<usize>,
-    is_charged: Vec<bool>,
     /// Group of each positive rate, by its bits.
     group_of_rate: FxHashMap<u64, usize>,
+}
+
+impl RateScratch {
+    fn start_job(&mut self, index: usize, job: &Job) {
+        self.classes.start(index, job, &mut self.cursor);
+    }
 }
 
 /// Max-min fair rate of every job at `now`, in job order; waiters get zero.
 #[cfg(test)]
 fn fair_rates(jobs: &[Job], now: f64) -> Vec<f64> {
     let mut scratch = RateScratch::default();
-    let classes = &mut scratch.classes;
     for job in jobs.iter().filter(|job| job.ready <= now) {
-        classes.start(classes.of_job.len(), job);
+        let index = scratch.classes.of_job.len();
+        scratch.start_job(index, job);
     }
     fill_rates(&mut scratch);
     let mut moving = scratch.classes.of_job.iter();
@@ -253,8 +293,6 @@ fn fill_rates(scratch: &mut RateScratch) {
         members,
         cursor,
         bottlenecks,
-        charged,
-        is_charged,
         ..
     } = scratch;
     for class in present.drain(..) {
@@ -269,6 +307,19 @@ fn fill_rates(scratch: &mut RateScratch) {
             present.push(class);
         }
         state.jobs += 1;
+    }
+    if classes.should_compact(present.len()) {
+        for class in present.drain(..) {
+            states[class].jobs = 0;
+        }
+        classes.compact(cursor);
+        for &class in &classes.of_job {
+            let state = &mut states[class];
+            if state.jobs == 0 {
+                present.push(class);
+            }
+            state.jobs += 1;
+        }
     }
     index.clear();
     budgets.clear();
@@ -347,7 +398,7 @@ fn fill_rates(scratch: &mut RateScratch) {
                 members,
                 states,
                 budgets,
-                |_| {},
+                |_, _| {},
             );
         }
         return;
@@ -356,8 +407,6 @@ fn fill_rates(scratch: &mut RateScratch) {
     // share that no longer matches its budget is stale. Each round thus fixes
     // the jobs of the smallest current share, first-seen budget on ties, as
     // the scan does.
-    is_charged.clear();
-    is_charged.resize(budgets.len(), false);
     bottlenecks.clear();
     bottlenecks.extend(
         budgets
@@ -384,22 +433,13 @@ fn fill_rates(scratch: &mut RateScratch) {
             members,
             states,
             budgets,
-            |budget| {
-                if !std::mem::replace(&mut is_charged[budget], true) {
-                    charged.push(budget);
-                }
-            },
-        );
-        for budget in charged.drain(..) {
-            is_charged[budget] = false;
-            let state = &budgets[budget];
-            if state.active > 0 {
+            |budget, link| {
                 bottlenecks.push(Bottleneck {
-                    share: state.share(),
+                    share: link.share(),
                     budget,
                 });
-            }
-        }
+            },
+        );
     }
 }
 
@@ -412,7 +452,7 @@ fn fix_bottleneck(
     members: &[usize],
     states: &mut [ClassState],
     budgets: &mut [Budget],
-    mut charged: impl FnMut(usize),
+    mut charged: impl FnMut(usize, &Budget),
 ) {
     let end = member_starts
         .get(bottleneck + 1)
@@ -434,7 +474,7 @@ fn fix_bottleneck(
                 for _ in 0..class.jobs {
                     link.remaining -= share;
                 }
-                charged(budget);
+                charged(budget, link);
             }
         }
     }
@@ -535,8 +575,7 @@ impl FairTransfers {
             self.waiters.push(Waiter { order, job });
         } else {
             self.invalidate();
-            let classes = &mut self.scratch.get_mut().classes;
-            classes.start(self.jobs.len(), &job);
+            self.scratch.get_mut().start_job(self.jobs.len(), &job);
             self.jobs.push(job);
             self.order.push(order);
         }
@@ -579,7 +618,7 @@ impl FairTransfers {
             let Waiter { order, job } = self.waiters.pop().expect("a waiter is due");
             done |= job.bytes == 0.0;
             let index = self.order.partition_point(|&earlier| earlier < order);
-            self.scratch.get_mut().classes.start(index, &job);
+            self.scratch.get_mut().start_job(index, &job);
             self.order.insert(index, order);
             self.jobs.insert(index, job);
             self.invalidate();
@@ -618,16 +657,13 @@ impl FairTransfers {
         debug_assert_eq!(classes.of_job.len(), self.jobs.len());
         let rates = &mut *self.rates.borrow_mut();
         rates.clear();
-        rates.resize(self.jobs.len(), 0.0);
         let groups = &mut *self.groups.borrow_mut();
         groups.clear();
         group_of_rate.clear();
-        let jobs = self.jobs.iter().zip(&classes.of_job);
-        for ((job, &class), job_rate) in jobs.zip(rates.iter_mut()) {
+        rates.extend(self.jobs.iter().zip(&classes.of_job).map(|(job, &class)| {
             debug_assert!(classes.numbered[class] == Class::of(job));
             let state = &mut states[class];
             let rate = state.rate;
-            *job_rate = rate;
             // Bytes left order completions only at a positive rate; a job at
             // any other rate is a group of its own. A class's jobs share one
             // rate, so the first of them finds the group of the rest.
@@ -645,7 +681,8 @@ impl FairTransfers {
                     least: job.bytes,
                 }),
             }
-        }
+            rate
+        }));
     }
 
     /// Earliest first-byte or completion event under the current job set.
@@ -1071,7 +1108,7 @@ mod tests {
     /// Progressive filling with a full scan per round, the definition the
     /// heap must reproduce exactly.
     fn reference_rates(jobs: &[Job]) -> Vec<f64> {
-        let mut keys = Vec::<(usize, u64)>::new();
+        let mut keys = Vec::<(usize, u64, Direction)>::new();
         let mut remaining = Vec::<f64>::new();
         let mut active = Vec::<usize>::new();
         let own = jobs
@@ -1079,7 +1116,7 @@ mod tests {
             .map(|job| {
                 std::array::from_fn::<_, 2, _>(|slot| {
                     let link = job.links[slot];
-                    let key = (slot, link.id);
+                    let key = (slot, link.id, job.direction);
                     let budget = keys.iter().position(|k| *k == key).unwrap_or_else(|| {
                         keys.push(key);
                         remaining.push(link.rate);
@@ -1265,6 +1302,89 @@ mod tests {
             assert_eq!(transfers.scratch.borrow().classes.numbered.len(), 1);
             assert_eq!(*transfers.rates.borrow(), [MB / 3.0; 3]);
         }
+    }
+
+    #[test]
+    fn classes_stay_bounded_under_overlapping_client_churn() {
+        let limit = COMPACT_MIN_CLASSES * 2 + 1;
+
+        // Overlapping client joins and retirements while a background transfer
+        // keeps `jobs` non-empty, including non-ascending class numbers across
+        // compaction (class 1 ahead of re-submitted class 0).
+        let mut transfers = FairTransfers::default();
+        let mut background = job(0, 0, Direction::Write, 0.0, (2.0, 4.0));
+        background.bytes = 10_000.0 * MB;
+        transfers.submit(background);
+        let mut background_two = job(1, 1, Direction::Write, 0.0, (2.0, 4.0));
+        background_two.bytes = 10_000.0 * MB;
+        transfers.submit(background_two);
+        assert!(transfers.cancel(0));
+        let mut background_rejoined = job(2, 0, Direction::Write, 0.0, (2.0, 4.0));
+        background_rejoined.bytes = 10_000.0 * MB;
+        transfers.submit(background_rejoined);
+        let mut next_id = 3_u64;
+        for client in 2..=1_000_u64 {
+            let now = transfers.now();
+            let write_id = next_id;
+            let read_id = next_id + 1;
+            next_id += 2;
+            transfers.submit(job(write_id, client, Direction::Write, now, (2.0, 4.0)));
+            transfers.submit(job(read_id, client, Direction::Read, now, (2.0, 4.0)));
+            assert_reference_rates(&transfers);
+            let done = transfers.advance(now + 2.0);
+            assert!(done.iter().any(|&(id, _)| id == write_id));
+            assert!(done.iter().any(|&(id, _)| id == read_id));
+            assert_eq!(
+                transfers.jobs.len(),
+                2,
+                "both background jobs must stay active"
+            );
+            let scratch = transfers.scratch.borrow();
+            assert!(scratch.classes.numbered.len() <= limit);
+            assert!(scratch.classes.numbers.len() <= limit);
+            assert!(scratch.states.len() <= limit);
+        }
+        assert_eq!(transfers.advance(f64::MAX).len(), 2);
+
+        // Repeated submit+cancel churn without an intermediate refresh still
+        // bounds `Classes` and leaves `present`/`states` consistent.
+        let mut transfers = FairTransfers::default();
+        transfers.submit(job(0, 0, Direction::Write, 0.0, (2.0, 4.0)));
+        assert_reference_rates(&transfers);
+        for client in 1..=500_u64 {
+            transfers.submit(job(client, client, Direction::Write, 0.0, (2.0, 4.0)));
+            assert!(transfers.cancel(client));
+            let classes = &transfers.scratch.borrow().classes;
+            assert!(classes.numbered.len() <= limit);
+            assert!(classes.numbers.len() <= limit);
+        }
+        assert_reference_rates(&transfers);
+
+        // Many jobs in one class alongside churning clients trigger compaction
+        // from `fill_rates` based on live class count rather than job count.
+        let mut transfers = FairTransfers::default();
+        for id in 0..200_u64 {
+            let mut long = job(id, 0, Direction::Write, 0.0, (2.0, 4.0));
+            long.bytes = 10_000.0 * MB;
+            transfers.submit(long);
+        }
+        for client in 1..=300_u64 {
+            let now = transfers.now();
+            let id = 200 + client;
+            let mut short = job(id, client, Direction::Read, now, (2.0, 4.0));
+            short.bytes = MB;
+            transfers.submit(short);
+            assert_reference_rates(&transfers);
+            let done = transfers.advance(now + 1.0);
+            assert_eq!(done.len(), 1);
+            assert_eq!(done[0].0, id);
+            let scratch = transfers.scratch.borrow();
+            assert!(scratch.classes.numbered.len() <= limit);
+            assert!(scratch.classes.numbers.len() <= limit);
+            assert!(scratch.states.len() <= limit);
+        }
+        assert_eq!(transfers.jobs.len(), 200);
+        assert_reference_rates(&transfers);
     }
 
     #[test]
