@@ -2019,6 +2019,51 @@ mod wall_clock_tests {
         assert!(wall_ms >= last_ms, "{wall_ms} < {last_ms}");
     }
 
+    #[rstest::rstest]
+    #[case::aggregated(ReplayTopology::aggregated(1))]
+    #[case::disaggregated(ReplayTopology::Disaggregated {
+        prefill: WorkerPoolSpec { initial_workers: 1, startup_delay_ms: 0.0 },
+        decode: WorkerPoolSpec { initial_workers: 1, startup_delay_ms: 0.0 },
+        handoff_latency_ms: 1.0,
+    })]
+    fn a_wall_clock_run_with_tokenization_reports_the_virtual_times(
+        #[case] topology: ReplayTopology,
+    ) {
+        let run = |wall_clock: bool| {
+            let spec = spec(engine(None), topology.clone(), arrivals(&[0.0, 3.0, 120.0]));
+            let replayer = Replayer::new(spec, ReplayEngineFactory::new())
+                .unwrap()
+                .with_tokenization(1, 20.0, 1.0)
+                .unwrap()
+                .with_extra_cpu_overhead(2.0, 0.0)
+                .unwrap();
+            let report = if wall_clock {
+                replayer.with_wall_clock().run()
+            } else {
+                replayer.run()
+            }
+            .unwrap();
+            let mut records = report.per_request;
+            records.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+            records
+                .iter()
+                .map(|record| {
+                    (
+                        record.tokenized_ms,
+                        record.first_token_ms,
+                        record.terminal_time_ms,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let online = run(true);
+        assert_eq!(online, run(false));
+        // 28 ms on the one tokenizer server, which the second request waits
+        // for, then 2 ms that no request waits for.
+        let tokenized_ms = online.iter().map(|times| times.0).collect::<Vec<_>>();
+        assert_eq!(tokenized_ms, [Some(30.0), Some(58.0), Some(150.0)]);
+    }
+
     #[test]
     fn a_connector_step_adds_its_loads_and_saves_to_the_pass() {
         let directory = tempfile::tempdir().unwrap();
@@ -2211,6 +2256,42 @@ mod wall_clock_tests {
 
         run(spec, true).unwrap();
 
+        let [(_, first_end), (second_start, _)] =
+            served.map(|worker| worker.join().unwrap().first_load.unwrap());
+        assert!(second_start < first_end);
+    }
+
+    #[test]
+    fn a_tokenized_request_during_a_connector_step_does_not_wait_for_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let served = [0, 1].map(|worker| {
+            connector_worker(&directory.path().join(format!("kv-{worker}.sock")), None)
+        });
+        let mut spec = spec(
+            engine(Some(&directory.path().join("kv-{worker}.sock"))),
+            ReplayTopology::aggregated(2),
+            arrivals(&[0.0, 25.0]),
+        );
+        spec.adapters.placement.config = serde_json::json!({"session_affinity": true});
+        for (index, session) in ["a", "b"].into_iter().enumerate() {
+            spec.requests[index].session_id = Some(session.into());
+            spec.requests[index].turn_index = Some(0);
+        }
+
+        // The first request leaves its tokenizer at 20 ms and its worker
+        // loads until 120 ms. The second leaves the other worker's tokenizer
+        // at 45 ms, when that release is the only scheduled event.
+        let report = Replayer::new(spec, ReplayEngineFactory::new())
+            .unwrap()
+            .with_tokenization(1, 20.0, 0.0)
+            .unwrap()
+            .with_wall_clock()
+            .run()
+            .unwrap();
+
+        let mut records = report.per_request.iter().collect::<Vec<_>>();
+        records.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+        assert_eq!(records[1].tokenized_ms, Some(45.0));
         let [(_, first_end), (second_start, _)] =
             served.map(|worker| worker.join().unwrap().first_load.unwrap());
         assert!(second_start < first_end);

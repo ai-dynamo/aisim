@@ -722,16 +722,10 @@ class RunnerCapabilities:
                         "runner does not support the SGLang host loop "
                         "(vision, frontend, sglang.host_loop, sglang.vlm_cache_bytes); use --stack engine"
                     )
-        if deployment.tokenization is not None:
-            if not self.supports_tokenization:
-                raise ValueError("runner does not support engine.tokenization; use --stack engine")
-            if spec.execution_mode != "offline":
-                raise ValueError("engine.tokenization requires offline replay")
-        if deployment.extra_cpu_overhead is not None:
-            if not self.supports_tokenization:
-                raise ValueError("runner does not support engine.extra_cpu_overhead; use --stack engine")
-            if spec.execution_mode != "offline":
-                raise ValueError("engine.extra_cpu_overhead requires offline replay")
+        if deployment.tokenization is not None and not self.supports_tokenization:
+            raise ValueError("runner does not support engine.tokenization; use --stack engine")
+        if deployment.extra_cpu_overhead is not None and not self.supports_tokenization:
+            raise ValueError("runner does not support engine.extra_cpu_overhead; use --stack engine")
         if deployment.detokenization is not None:
             if is_afd:
                 raise ValueError("engine.detokenization is unsupported for AFD")
