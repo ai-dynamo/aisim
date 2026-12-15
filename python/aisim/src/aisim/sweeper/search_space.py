@@ -533,7 +533,12 @@ def _heterogeneous_disagg_configs(
     """Size each role's presets or automatic menu, then apply the shared budget."""
     role_hardware = {role: search_space.hardware_sku_for(role) for role in ("prefill", "decode")}
     backend_version = search_space.requested_backend_version(backend)
-    if backend_version is None:
+    # Shared roots resolve the version lazily in KV sizing, which fixed pools
+    # can bypass entirely. Distinct roots still require a common version.
+    if backend_version is None and (
+        role_hardware["prefill"] != role_hardware["decode"]
+        or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
+    ):
         role_versions = {
             role: resolve_backend_version(hardware, backend, **_estimator_root_kwargs(search_space, role, backend))
             for role, hardware in role_hardware.items()
@@ -549,7 +554,15 @@ def _heterogeneous_disagg_configs(
     pinned_roles = search_space.parallel_custom_configs_by_mode.get("disagg", {})
     complete_pins = search_space.parallel_configs_by_mode.get("disagg", search_space.parallel_configs)
     per_role: dict[str, list[ReplicaParallelConfig]] = {}
-    for role, hardware in role_hardware.items():
+    # Validate authored presets first so automatic sizing reserves a feasible
+    # peer, rather than one that topology or capacity checks will discard.
+    roles = (
+        sorted(role_hardware, key=lambda role: not pinned_roles.get(role))
+        if candidate_configs is None
+        else role_hardware
+    )
+    for role in roles:
+        hardware = role_hardware[role]
         pinned_entries = pinned_roles.get(role, ())
         role_candidates = (
             list(dict.fromkeys(getattr(config, role) for config in candidate_configs))
@@ -558,11 +571,21 @@ def _heterogeneous_disagg_configs(
             if pinned_entries
             else None
         )
+        role_budget = search_space.gpu_budget
+        if role_candidates is None:
+            # Never build an automatic worker that cannot share the budget
+            # with even the smallest peer preset (including its replicas).
+            peer = "decode" if role == "prefill" else "prefill"
+            if pinned_roles.get(peer):
+                role_budget -= min(config.total_gpus for config in per_role[peer])
+            if role_budget <= 0:
+                per_role[role] = []
+                continue
         try:
             configs = parallel_configs_for(
                 search_space.model_name,
                 hardware,
-                gpu_budget=search_space.gpu_budget,
+                gpu_budget=role_budget,
                 deployment_mode="agg",
                 worker_type=role,
                 **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),

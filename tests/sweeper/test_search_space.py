@@ -3,6 +3,8 @@
 
 """Backend branch enumeration and runner-capability filtering."""
 
+import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -19,6 +21,7 @@ from aisim.sweeper.parallel_enum import (
     DisaggParallelConfig,
     ParallelShape,
     ReplicaParallelConfig,
+    enumerate_disagg_configs,
 )
 from aisim.sweeper.replay import RunnerCapabilities
 from aisim.sweeper.sample import unroll_sample
@@ -27,6 +30,7 @@ from aisim.sweeper.search_space import (
     branch_knob_choices,
     enumerate_branches,
 )
+from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 from aisim_core.sdk.errors import ModelBuildRefusal
 from aisim_core.sdk.memory import KVCacheEstimator
 
@@ -819,6 +823,109 @@ def mixed_parallel_config(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("heterogeneous", [False, True])
+@pytest.mark.parametrize("replicas", [1, 2])
+def test_mixed_automatic_workers_fit_beside_role_presets(tmp_path, pinned_role, heterogeneous, replicas):
+    # Authored tiny Mixtral metadata, with the real builder's eight-expert limit.
+    # Capacity is ample; this checks topology reachability, not timing accuracy.
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["MixtralForCausalLM"],
+                "model_type": "mixtral",
+                "num_hidden_layers": 2,
+                "hidden_size": 256,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "intermediate_size": 256,
+                "num_local_experts": 8,
+                "num_experts_per_tok": 2,
+                "vocab_size": 128,
+                "max_position_embeddings": 8192,
+            }
+        )
+    )
+    preset = ReplicaParallelConfig(ParallelShape(tp=2, dp=1, moe_tp=1, moe_ep=2), replicas)
+    config = _config(
+        model_name=str(tmp_path),
+        hardware_sku="gb300",
+        decode_hardware_sku="b200_sxm" if heterogeneous else "gb300",
+        backend=["sglang"],
+        backend_version="0.5.23",
+        deployment_mode=["disagg"],
+        gpu_budget=16,
+        parallel_custom_configs_by_mode={"disagg": {pinned_role: [{"tp": 2, "moe_ep": 2, "replicas": replicas}]}},
+    )
+
+    (branch,) = enumerate_branches(config, max_seq_len=4096)
+
+    # The joint topology enumerator never reaches a 16-GPU worker beside the preset.
+    expected = {
+        candidate
+        for candidate in enumerate_disagg_configs(is_moe=True, backend="sglang", gpu_budget=16)
+        if getattr(candidate, pinned_role) == preset
+    }
+    assert expected
+    assert set(branch.parallel_configs) == expected
+
+
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("capacity_source", ["blocks", "resolver", "estimated"])
+def test_mixed_shared_fixed_capacity_needs_no_performance_catalog(tmp_path, pinned_role, capacity_source):
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "num_hidden_layers": 2,
+                "hidden_size": 32,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "intermediate_size": 64,
+                "vocab_size": 32,
+                "max_position_embeddings": 8192,
+            }
+        )
+    )
+    systems = tmp_path / "systems"
+    systems.mkdir()
+    shutil.copyfile(PACKAGED_SYSTEMS_DIR / "gb300.yaml", systems / "gb300.yaml")
+    with pytest.raises(NoPerfDatabase):
+        resolve_backend_version("gb300", "vllm", systems_paths=[str(systems)])
+    capacities = (
+        {
+            f"{role}_{key}": value
+            for role in ("prefill", "decode")
+            for key, value in (("num_gpu_blocks", 128), ("block_size", 64))
+        }
+        if capacity_source == "blocks"
+        else {}
+    )
+    config = _config(
+        model_name=str(model),
+        hardware_sku="gb300",
+        systems_paths=[str(systems)],
+        backend=["vllm"],
+        deployment_mode=["disagg"],
+        gpu_budget=2,
+        parallel_custom_configs_by_mode={"disagg": {pinned_role: [{"tp": 1}]}},
+        **capacities,
+    )
+    if capacity_source == "estimated":
+        with pytest.raises(NoViableParallelConfig):
+            enumerate_branches(config, max_seq_len=4096)
+        return
+
+    kwargs = {"fixed_capacity_resolver": lambda backend, role, shape: 8192} if capacity_source == "resolver" else {}
+    (branch,) = enumerate_branches(config, max_seq_len=4096, **kwargs)
+
+    assert branch.parallel_configs == (_DISAGG_DP1_CFG,)
+    assert branch.supported_backends[_DISAGG_DP1_CFG] == frozenset({"vllm"})
+
+
 @pytest.fixture
 def dp1_only_builder(monkeypatch):
     def model_hardware(model, hardware, *, backend, **kwargs):
@@ -910,7 +1017,9 @@ def test_mixed_recommend_preserves_builder_refusals_for_role_presets(
         for candidate in branch.parallel_configs:
             assert getattr(candidate, pinned_role).shape == ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4)
             assert getattr(candidate, automatic_role).shape.dp == 1
-        assert "Skipped" in caplog.text
+        # At five GPUs only a width-one automatic worker fits beside TP4,
+        # so there is no refused DP shape to build or warn about.
+        assert ("Skipped" in caplog.text) == (gpu_budget > 5)
 
 
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
@@ -999,7 +1108,7 @@ def test_mixed_role_presets_use_explicit_topology_rules(
     expected = ReplicaParallelConfig(ParallelShape(tp=tp, dp=dp, moe_tp=moe_tp, moe_ep=moe_ep), replicas=1)
     assert branch.parallel_configs
     assert {getattr(candidate, pinned_role) for candidate in branch.parallel_configs} == {expected}
-    assert sized_shapes[0 if pinned_role == "prefill" else 1] == (expected.shape,)
+    assert sized_shapes[0] == (expected.shape,)
     assert all(candidate.total_gpus <= gpu_budget for candidate in branch.parallel_configs)
     automatic_role = "decode" if pinned_role == "prefill" else "prefill"
     automatic_shapes = {getattr(candidate, automatic_role).shape for candidate in branch.parallel_configs}
