@@ -247,6 +247,11 @@ def _mixed_budget_candidates(search_space, backend: str, custom_by_role) -> list
     bounds = search_space.parallel_independent_log_ranges_by_mode.get("disagg", {})
     per_role = {}
     for role in ("prefill", "decode"):
+        if role in custom_by_role:
+            # Authored shapes may lie outside the automatic menu. The sizing
+            # probe applies the explicit topology rules before reporting a budget.
+            per_role[role] = custom_by_role[role]
+            continue
         mh = resolve_model_hardware(
             search_space.model_name,
             search_space.hardware_sku_for(role),
@@ -263,12 +268,9 @@ def _mixed_budget_candidates(search_space, backend: str, custom_by_role) -> list
                 enable_wideep=mh.enable_wideep,
             )
         ]
-        if role in custom_by_role:
-            per_role[role] = [candidate for candidate in custom_by_role[role] if candidate.shape in shapes]
-        else:
-            replica_key = f"{role}_replicas"
-            replicas = bounds[replica_key][0] if replica_key in bounds else min(choices.get(replica_key) or (1,))
-            per_role[role] = [ReplicaParallelConfig(shape, replicas) for shape in shapes]
+        replica_key = f"{role}_replicas"
+        replicas = bounds[replica_key][0] if replica_key in bounds else min(choices.get(replica_key) or (1,))
+        per_role[role] = [ReplicaParallelConfig(shape, replicas) for shape in shapes]
     candidates = [
         DisaggParallelConfig(prefill, decode) for prefill in per_role["prefill"] for decode in per_role["decode"]
     ]
@@ -528,7 +530,7 @@ def _heterogeneous_disagg_configs(
     candidate_configs: list[DisaggParallelConfig] | None = None,
     fixed_capacity_resolver: FixedCapacityResolver | None = None,
 ) -> list[DisaggParallelConfig]:
-    """Enumerate each P/D role against its own hardware, then apply the shared budget."""
+    """Size each role's presets or automatic menu, then apply the shared budget."""
     role_hardware = {role: search_space.hardware_sku_for(role) for role in ("prefill", "decode")}
     backend_version = search_space.requested_backend_version(backend)
     if backend_version is None:
@@ -549,6 +551,13 @@ def _heterogeneous_disagg_configs(
     per_role: dict[str, list[ReplicaParallelConfig]] = {}
     for role, hardware in role_hardware.items():
         pinned_entries = pinned_roles.get(role, ())
+        role_candidates = (
+            list(dict.fromkeys(getattr(config, role) for config in candidate_configs))
+            if candidate_configs is not None
+            else [_replica_from_dict(entry) for entry in pinned_entries]
+            if pinned_entries
+            else None
+        )
         try:
             configs = parallel_configs_for(
                 search_space.model_name,
@@ -583,11 +592,7 @@ def _heterogeneous_disagg_configs(
                     if search_space.fpm_profile is not None
                     else {}
                 ),
-                **(
-                    {"candidate_configs": list(dict.fromkeys(getattr(config, role) for config in candidate_configs))}
-                    if candidate_configs is not None
-                    else {}
-                ),
+                **({"candidate_configs": role_candidates} if role_candidates is not None else {}),
             )
         except (NoPerfDatabase, NoViableParallelConfig) as exc:
             raise type(exc)(f"{role} hardware_sku={hardware!r}: {exc}") from exc
@@ -799,9 +804,12 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len):
 def _legal_parallel_configs(
     search_space, deployment_mode, backend, max_seq_len, candidate_configs, fixed_capacity_resolver=None
 ):
+    pinned_roles = search_space.parallel_custom_configs_by_mode.get(deployment_mode, {})
+    complete_pins = search_space.parallel_configs_by_mode.get(deployment_mode, search_space.parallel_configs)
     if deployment_mode == "disagg" and (
         search_space.hardware_sku_for("prefill") != search_space.hardware_sku_for("decode")
         or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
+        or (pinned_roles and not complete_pins and search_space.fpm_profile is None)
     ):
         return _heterogeneous_disagg_configs(
             search_space,
@@ -811,8 +819,6 @@ def _legal_parallel_configs(
             fixed_capacity_resolver=fixed_capacity_resolver,
         )
     role = "agg" if deployment_mode == "agg" else "prefill"
-    pinned_roles = search_space.parallel_custom_configs_by_mode.get(deployment_mode, {})
-    complete_pins = search_space.parallel_configs_by_mode.get(deployment_mode, search_space.parallel_configs)
     return parallel_configs_for(
         search_space.model_name,
         search_space.hardware_sku_for(role),
@@ -1245,7 +1251,7 @@ def enumerate_branches(
 
         if not support:
             if custom_by_role and pinned is None and deployment_mode == "disagg" and ss.fpm_profile is None:
-                # Preserve the automatic menu used by mixed presets. A declared
+                # Preserve each mixed role's authored or automatic domain. A declared
                 # FPM profile has a separate topology domain and is not probed here.
                 over_budget = []
                 for backend in unique_backends:

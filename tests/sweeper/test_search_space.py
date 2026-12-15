@@ -861,14 +861,15 @@ def dp1_only_builder(monkeypatch):
 
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
 @pytest.mark.parametrize("heterogeneous", [False, True])
-@pytest.mark.parametrize("include_refused_pin", [True, False])
 @pytest.mark.parametrize("gpu_budget", [4, 5, 8])
+@pytest.mark.parametrize("include_refused_pin,refused_tp", [(True, 1), (True, 2), (False, 1)])
 def test_mixed_recommend_preserves_builder_refusals_for_role_presets(
-    dp1_only_builder, caplog, pinned_role, heterogeneous, include_refused_pin, gpu_budget
+    dp1_only_builder, caplog, pinned_role, heterogeneous, include_refused_pin, gpu_budget, refused_tp
 ):
     common = {"pipeline": 1, "moe_tensor": 1, "replicas": 1}
     good = {**common, "tensor": 4, "attention_data": 1, "moe_expert": 4}
-    refused = {**common, "tensor": 1, "attention_data": 2, "moe_expert": 2}
+    # TP2/DP2 is a legal hybrid outside the automatic pure-pattern menu.
+    refused = {**common, "tensor": refused_tp, "attention_data": 2, "moe_expert": 2 * refused_tp}
     automatic_role = "decode" if pinned_role == "prefill" else "prefill"
     workers = {
         pinned_role: {"parallelism": {"preset": [refused, good] if include_refused_pin else [good]}},
@@ -935,6 +936,76 @@ def test_complete_pins_preserve_refusals_alongside_role_presets(dp1_only_builder
     assert error.value.__cause__ is dp1_only_builder
 
 
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("heterogeneous", [False, True])
+@pytest.mark.parametrize(
+    "backend,tp,dp,moe_tp,moe_ep,capacity,gpu_budget,accepted",
+    [
+        ("sglang", 2, 2, 1, 4, True, 8, True),
+        ("vllm", 2, 2, 1, 4, True, 8, True),
+        ("trtllm", 2, 2, 1, 4, True, 8, False),
+        ("vllm", 2, 2, 2, 2, True, 8, False),
+        ("sglang", 2, 2, 1, 4, False, 8, False),
+        ("sglang", 32, 1, 1, 32, True, 40, True),
+        ("sglang", 32, 1, 1, 32, True, 32, False),
+        ("sglang", 2, 2, 1, 4, True, 4, False),
+    ],
+)
+def test_mixed_role_presets_use_explicit_topology_rules(
+    dp1_only_builder,
+    monkeypatch,
+    pinned_role,
+    heterogeneous,
+    backend,
+    tp,
+    dp,
+    moe_tp,
+    moe_ep,
+    capacity,
+    gpu_budget,
+    accepted,
+):
+    # Keep real topology and pairing checks; memory is synthetic and rank independent.
+    sized_shapes = []
+
+    def feasible(shapes, **kwargs):
+        sized_shapes.append(tuple(dict.fromkeys(shapes)))
+        return dict.fromkeys(shapes, 100_000) if capacity else {}
+
+    monkeypatch.setattr("aisim.sweeper.model_hw.feasible_shape_tokens", feasible)
+    pin = {"tp": tp, "attention_dp": dp, "moe_tp": moe_tp, "moe_ep": moe_ep, "replicas": 1}
+    config = _config(
+        model_name="model",
+        hardware_sku="gb300",
+        decode_hardware_sku="b200_sxm" if heterogeneous else "gb300",
+        backend=[backend],
+        backend_version="0.5.23",
+        deployment_mode=["disagg"],
+        gpu_budget=gpu_budget,
+        parallel_custom_configs_by_mode={"disagg": {pinned_role: [pin]}},
+    )
+
+    if not accepted:
+        match = (
+            f"used_gpus={gpu_budget + 1} exceeds gpu_budget={gpu_budget}"
+            if gpu_budget in (4, 32)
+            else "pinned parallel_configs"
+        )
+        with pytest.raises(NoViableParallelConfig, match=match):
+            enumerate_branches(config)
+        return
+
+    (branch,) = enumerate_branches(config)
+    expected = ReplicaParallelConfig(ParallelShape(tp=tp, dp=dp, moe_tp=moe_tp, moe_ep=moe_ep), replicas=1)
+    assert branch.parallel_configs
+    assert {getattr(candidate, pinned_role) for candidate in branch.parallel_configs} == {expected}
+    assert sized_shapes[0 if pinned_role == "prefill" else 1] == (expected.shape,)
+    assert all(candidate.total_gpus <= gpu_budget for candidate in branch.parallel_configs)
+    automatic_role = "decode" if pinned_role == "prefill" else "prefill"
+    automatic_shapes = {getattr(candidate, automatic_role).shape for candidate in branch.parallel_configs}
+    assert all(shape.gpus_per_worker <= 16 and (shape.tp == 1 or shape.dp == 1) for shape in automatic_shapes)
+
+
 def test_mixed_parallel_budget_probe_handles_large_replica_range(mixed_parallel_config):
     mixed_parallel_config.search_space.parallel_independent_log_ranges_by_mode = {
         "disagg": {"decode_replicas": [1_000_000, 2_000_000]}
@@ -956,11 +1027,12 @@ def test_mixed_parallel_budget_diagnostic_requires_kv_feasible_evidence(monkeypa
         enumerate_branches(mixed_parallel_config)
 
 
-@pytest.mark.parametrize("failure", ["illegal-shape", "outside-search-menu", "kv-capacity", "missing-perf-database"])
+@pytest.mark.parametrize("failure", ["illegal-shape", "kv-capacity", "missing-perf-database"])
 def test_mixed_parallel_nonbudget_failure_is_not_reported_as_budget(monkeypatch, mixed_parallel_config, failure):
-    if failure in {"illegal-shape", "outside-search-menu"}:
-        preset = {"tp": 1, "attention_dp": 2} if failure == "illegal-shape" else {"tp": 32}
-        mixed_parallel_config.search_space.parallel_custom_configs_by_mode = {"disagg": {"prefill": [preset]}}
+    if failure == "illegal-shape":
+        mixed_parallel_config.search_space.parallel_custom_configs_by_mode = {
+            "disagg": {"prefill": [{"tp": 1, "attention_dp": 2}]}
+        }
     elif failure == "kv-capacity":
         monkeypatch.setattr("aisim.sweeper.model_hw.feasible_shape_tokens", lambda shapes, **kwargs: {})
     elif failure == "missing-perf-database":
