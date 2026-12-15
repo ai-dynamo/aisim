@@ -336,8 +336,8 @@ editable install's `.pth`.
 | CLI plus cross-package suites (`python/aisim/tests/unit/cli`, `python/aisim/tests/cross_package`) at the merged head | 379 passed, 5 skipped, 0 failed |
 | Sweeper suite (`tests/sweeper`, repo-root `pytest.ini`) at the merged head | 2157 passed, 358 skipped, 0 failed |
 | `cargo test -p aisim-core --features embed-python --lib perfmodel::` before the merge | 1647 passed, 0 failed, 2 ignored |
-| `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1 cargo test -p aisim-core --features embed-python --test perfmodel_dense_gemma4_bridge` at the merged head | 6 passed, 0 failed, no skips |
-| The same bridge run with `AISIM_DATA_CACHE` populated by `aisim data fetch --category model-config --model nvidia/Gemma-4-31B-IT-NVFP4,nvidia/Gemma-4-26B-A4B-NVFP4` and no local `model_configs/` | 6 passed, 0 failed; the enforced run reads the fetched metadata, as the `rust-feature-modes` step does |
+| `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1 cargo test -p aisim-core --features embed-python --test perfmodel_dense_gemma4_bridge` at the merged head, with no repository-root `model_configs/` and an empty `AISIM_DATA_CACHE` (the fresh-checkout state) | 6 passed, 0 failed, no skips; the classifier reads the checkpoint copies tracked under `python/aisim/src/aisim_core/model_configs`, and `aisim data fetch` reports both Gemma 4 checkpoints as `bundled` and writes no cache entry |
+| `cargo test --workspace --features embed-python,replay-bench --no-run`, the `rust-feature-modes` compile command, at the merged head | every test target compiles |
 | `ruff check --config python/aisim/pyproject.toml python/aisim/src python/aisim/collector tests` | clean |
 | `ruff format --check --config python/aisim/pyproject.toml python/aisim/src python/aisim/collector tests` | clean |
 
