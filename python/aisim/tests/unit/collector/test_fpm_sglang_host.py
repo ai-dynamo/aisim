@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pyarrow.parquet as pq
 import pytest
 from collector.fpm_forward import cli, planner, runner, slurm
 from collector.fpm_forward.config import FPMCollectionOptions
@@ -1273,6 +1274,10 @@ def _fake_cluster(plan):
             }
             (payload,) = _rank_artifacts(phase, _points(phase), producer=producer)
             artifact.atomic_write_json(str(self.pod / "benchmark.json"), payload)
+            if plan.options.enforce_eager:
+                (self.pod / "resolved-config-sglang.json").write_text(
+                    json.dumps({"config": {"server_args": {"disable_cuda_graph": True}}})
+                )
 
         def collect(self, _pods, *, require_benchmark=True):
             pass
@@ -1280,10 +1285,13 @@ def _fake_cluster(plan):
     return FakeCluster, created
 
 
-def test_an_sglang_campaign_renders_with_the_real_builder_publishes_and_resumes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("eager", [False, True])
+def test_an_sglang_campaign_renders_with_the_real_builder_publishes_and_resumes(tmp_path, monkeypatch, eager):
     overrides = {"K8sConfig": {"k8s_image": "example/sglang:test"}}
     plan = build_collection_plan(
-        **_plan_inputs(tmp_path, options=_options(fpm_max_gpus=1), generator_overrides=overrides)
+        **_plan_inputs(
+            tmp_path, options=_options(fpm_max_gpus=1, fpm_enforce_eager=eager), generator_overrides=overrides
+        )
     )
     prefill, decode = plan.cells
     cluster, pods = _fake_cluster(plan)
@@ -1307,6 +1315,8 @@ def test_an_sglang_campaign_renders_with_the_real_builder_publishes_and_resumes(
         (line,) = [line for line in run_script.splitlines() if line.startswith("engine_command=(")]
         commands[pod.cell.cell_id] = shlex.split(line[len("engine_command=(") : -1])
         assert commands[pod.cell.cell_id][:2] == ["python3", "/tmp/fpm-bench/sglbench_launcher.py"]
+        assert ("--disable-cuda-graph" in commands[pod.cell.cell_id]) is eager
+        assert "--benchmark-measure-power" not in commands[pod.cell.cell_id]
         assert pod.staged == [*STAGED_FOR_EVERY_CELL, *SGLBENCH_FILES]
     # The files of both pods were validated as SGLang files and published under the data label of the plan.
     checkpoint_path = tmp_path / "checkpoints" / "fpm_forward.json"
@@ -1324,6 +1334,8 @@ def test_an_sglang_campaign_renders_with_the_real_builder_publishes_and_resumes(
     metadata = json.loads((table / "fpm_forward_perf.metadata.json").read_text())
     assert (metadata["backend"], metadata["backend_version"]) == ("sglang", "0.5.23")
     assert metadata["row_count"] == len(_points("prefill")) + len(_points("decode"))
+    assert metadata["schema_version"] == 7
+    assert "power_w" not in pq.read_schema(table / "fpm_forward_perf.parquet").names
 
     # A resume reads the files of both cells again, with no cluster work: it recovers the attempt whose record
     # says it was interrupted and refreshes the record of the passed one.

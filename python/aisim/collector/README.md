@@ -559,8 +559,8 @@ serving deployment, and the last two apply to DEP cells only
   (`0.5.21` in `framework_manifest.yaml`). The formal FPM path does not consult
   that pin for any backend.
 - Power (`planner.py`, `_require_sglang_launcher_inputs`). A vLLM plan
-  measures the GPU power of each point by default. An SGLang plan measures
-  none, and the option that asks for it is refused.
+  measures power by default. SGLang measures it only with
+  `--fpm-measure-power` on the supported 0.5.23 eager TP2/DP1 points.
 - KV cache of a `bfloat16` cell (`sglang_fpm_builder.py`). A cell whose
   KV-cache dtype is `bfloat16` passes `--kv-cache-dtype auto`, as the
   generated serving deployment does, where the vLLM render of the same cell

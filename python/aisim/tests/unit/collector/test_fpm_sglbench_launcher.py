@@ -1739,10 +1739,9 @@ def _process_state(monkeypatch, tmp_path):
             monkeypatch.delenv(name)
     monkeypatch.setattr(launcher.urllib.request, "urlopen", _refuse_the_network)
     monkeypatch.setattr(launcher, "DEFAULT_DATASET_CACHE_DIR", str(tmp_path / "FAKE-default-cache"))
-    # The launcher sets these variables for the life of its process: the first in every launch, the second
-    # in a launch with several attention-DP ranks. Setting and deleting them here makes pytest take the
-    # launcher's values out again after the test.
-    for name in (RECORDER_ENV, BLOCKER_ENV):
+    # The launcher sets these variables for the life of its process. Setting and deleting them here
+    # makes pytest restore the original environment even if the launcher creates a variable.
+    for name in (RECORDER_ENV, BLOCKER_ENV, recorder.ENV_POWER):
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
     saved = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
