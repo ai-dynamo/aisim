@@ -670,6 +670,7 @@ def _heterogeneous_disagg_configs(
             else None
         )
         role_budget = search_space.gpu_budget
+        peer_totals = None
         peer = "decode" if role == "prefill" else "prefill"
         role_choices = {
             name.removeprefix(f"{role}_"): values for name, values in choices.items() if name.startswith(f"{role}_")
@@ -692,10 +693,24 @@ def _heterogeneous_disagg_configs(
                 if not per_role[peer]:
                     per_role[role] = []
                     continue
-                role_budget -= min(config.total_gpus for config in per_role[peer])
+                peer_totals = sorted({config.total_gpus for config in per_role[peer]})
+                role_budget -= peer_totals[0]
             if role_budget <= 0:
                 per_role[role] = []
                 continue
+
+        def eligible_allocation(config):
+            if not matches_parallel_domains(config, role_choices, role_bounds):
+                return False
+            if peer_totals is None:
+                return True
+            # Only a pair with an already sized preset can reach the search.
+            # Exclude automatic allocations outside either bound before their
+            # estimates can conceal a refusal of every reachable shape.
+            lower = (search_space.min_gpu_budget or 0) - config.total_gpus
+            index = bisect_left(peer_totals, lower)
+            return index < len(peer_totals) and peer_totals[index] + config.total_gpus <= search_space.gpu_budget
+
         try:
             configs = parallel_configs_for(
                 search_space.model_name,
@@ -722,8 +737,8 @@ def _heterogeneous_disagg_configs(
                 **_engine_memory_kwargs(search_space),
                 **role_roots(role),
                 **(
-                    {"config_filter": lambda config: matches_parallel_domains(config, role_choices, role_bounds)}
-                    if role_choices or role_bounds
+                    {"config_filter": eligible_allocation}
+                    if role_choices or role_bounds or peer_totals is not None
                     else {}
                 ),
                 **(

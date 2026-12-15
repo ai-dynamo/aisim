@@ -899,6 +899,64 @@ def tiny_dense_model(tmp_path):
     return model
 
 
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("heterogeneous", [False, True])
+@pytest.mark.parametrize("preset_widths", [(1, 3), (3, 1)])
+def test_mixed_dense_presets_skip_unsupported_memory_width(
+    tiny_dense_model, caplog, pinned_role, heterogeneous, preset_widths
+):
+    # Authored Llama metadata: TP3 passes the real builder's divisibility checks
+    # but has no activation-memory coefficient. No timing prediction is made.
+    path = tiny_dense_model / "config.json"
+    metadata = json.loads(path.read_text())
+    metadata.update(hidden_size=192, num_attention_heads=12, num_key_value_heads=3, intermediate_size=384)
+    path.write_text(json.dumps(metadata))
+    workers = {
+        ("decode" if pinned_role == "prefill" else "prefill"): {"parallelism": {"preset": "default"}},
+        pinned_role: {
+            "parallelism": {
+                "preset": [
+                    {
+                        "tensor": tp,
+                        "pipeline": 1,
+                        "attention_data": 1,
+                        "moe_tensor": 1,
+                        "moe_expert": 1,
+                        "replicas": 1,
+                    }
+                    for tp in preset_widths
+                ]
+            }
+        },
+    }
+    if heterogeneous:
+        workers.setdefault("decode", {})["hardware"] = "b200_sxm"
+    public = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                "mode": "disaggregated",
+                "model": str(tiny_dense_model),
+                "hardware": "gb300",
+                "backend": "sglang",
+                "backend_version": "0.5.23",
+                "context_length": 4096,
+                "workers": workers,
+            },
+            "optimization": {"constraints": {"max_candidate_gpus": 4}},
+        }
+    )
+    (branch,) = enumerate_branches(recommendation_to_sweeper(public))
+    # The base's automatic dense menu admits four pairs beside the TP1 preset.
+    expected = {
+        pair
+        for pair in enumerate_disagg_configs(is_moe=False, backend="sglang", gpu_budget=4)
+        if getattr(pair, pinned_role) == _AGG_CFG
+    }
+    assert len(expected) == 4
+    assert set(branch.parallel_configs) == expected
+    assert "activation-memory estimate does not support tp_size=3" in caplog.text
+
+
 @pytest.fixture
 def tiny_moe_model(tmp_path):
     # Synthetic 16-expert Mixtral: EP32 is refused by the real builder.
@@ -1452,6 +1510,77 @@ def dp1_only_builder(monkeypatch):
 
     monkeypatch.setattr(KVCacheEstimator, "from_request", classmethod(build))
     return cause
+
+
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("heterogeneous", [False, True])
+@pytest.mark.parametrize("peer_replicas", [1, {"choices": [1, 3]}, {"range": {"min": 1, "max": 1, "scale": "log"}}])
+def test_mixed_automatic_shapes_require_a_sized_peer_within_both_gpu_bounds(
+    monkeypatch, dp1_only_builder, pinned_role, heterogeneous, peer_replicas
+):
+    peer = "decode" if pinned_role == "prefill" else "prefill"
+    cause = NotImplementedError("model requires tp_size<=8 and attention_dp_size=1")
+    seen = []
+
+    def build(cls, *args, tp_size, attention_dp_size, **kwargs):
+        seen.append((tp_size, attention_dp_size))
+        if tp_size > 8 or attention_dp_size > 1:
+            raise cause
+        return cls(
+            {
+                "weights_bytes": 0,
+                "activations_bytes": 0,
+                "runtime_overhead_bytes": 0,
+                "comm_overhead_bytes": 0,
+                "non_kv_bytes": 0,
+                "kv_size_per_token_bytes": 1,
+                "gpu_memory_capacity_bytes": 100_000,
+            }
+        )
+
+    monkeypatch.setattr(KVCacheEstimator, "from_request", classmethod(build))
+    public = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                "mode": "disaggregated",
+                "model": "model",
+                "hardware": "gb300",
+                "backend": "sglang",
+                "backend_version": "0.5.23",
+                "context_length": 4096,
+                "workers": {
+                    pinned_role: {
+                        **({"hardware": "b200_sxm"} if heterogeneous and pinned_role == "decode" else {}),
+                        "parallelism": {
+                            "preset": [
+                                {
+                                    "tensor": 2,
+                                    "pipeline": 1,
+                                    "attention_data": 1,
+                                    "moe_tensor": 1,
+                                    "moe_expert": 2,
+                                    "replicas": 1,
+                                }
+                            ]
+                        },
+                    },
+                    peer: {
+                        **({"hardware": "b200_sxm"} if heterogeneous and peer == "decode" else {}),
+                        "parallelism": {"preset": False, "replicas": peer_replicas},
+                    },
+                },
+            },
+            "optimization": {"constraints": {"min_candidate_gpus": 18, "max_candidate_gpus": 18}},
+        }
+    )
+    lowered = recommendation_to_sweeper(public)
+    with pytest.raises(ModelBuildRefusal, match="requires tp_size<=8") as error:
+        enumerate_branches(lowered)
+    assert error.value.__cause__ is cause
+    # The only successful estimate is the authored TP2 preset. With one or three
+    # peer replicas, no width below 16 can complete an exact 18-GPU pair.
+    assert seen[0] == (2, 1)
+    assert all(tp * dp == 16 for tp, dp in seen[1:])
 
 
 @pytest.mark.parametrize(

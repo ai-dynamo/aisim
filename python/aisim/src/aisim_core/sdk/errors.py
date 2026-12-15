@@ -12,6 +12,10 @@ class InvalidEngineConfigurationError(ValueError):
     """Invalid caller controls; estimator fallback must not hide these errors."""
 
 
+class UnsupportedTensorParallelMemoryError(ValueError):
+    """The backend has no activation-memory coefficient for this TP width."""
+
+
 class ModelBuildRefusal(ValueError):
     """The native memory estimator classified a construction failure as a refusal.
 

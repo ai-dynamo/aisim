@@ -33,7 +33,7 @@ import re
 from collections.abc import Callable, Collection, Iterable
 from typing import Any, ParamSpec
 
-from aisim_core.sdk.errors import ModelBuildRefusal
+from aisim_core.sdk.errors import ModelBuildRefusal, UnsupportedTensorParallelMemoryError
 from aisim_core.sdk.memory import estimate_kv_cache
 from aisim_core.sdk.perf_database import get_latest_database_version
 
@@ -64,7 +64,7 @@ class NoGroupedKVCapacity(ValueError):
 
 
 class IllegalParallelShape(ValueError):
-    """The model cannot be split into this parallel shape (e.g. heads % tp != 0)."""
+    """The model cannot be split or memory-sized at this parallel shape."""
 
 
 class QuantizedShardRejection(IllegalParallelShape):
@@ -209,8 +209,9 @@ def estimate_kv_tokens(
     """Per-rank KV-cache capacity (in tokens) for ``shape``, or ``None`` when the
     shape leaves no KV budget (weights + activations already fill VRAM -> OOM).
 
-    Raises :class:`IllegalParallelShape` when the model cannot be split into
-    ``shape``. Genuine estimation errors (bad inputs, unsupported model) propagate.
+    Raises :class:`IllegalParallelShape` when the model cannot be split or the
+    backend cannot size activation memory at ``shape``. Other estimation errors
+    (bad inputs, unsupported model) propagate.
     """
     try:
         est = estimate_kv_cache(
@@ -236,6 +237,8 @@ def estimate_kv_tokens(
         )
     except ValueError as exc:
         msg = str(exc)
+        if isinstance(exc.__cause__, UnsupportedTensorParallelMemoryError):
+            raise IllegalParallelShape(str(exc.__cause__)) from exc
         # Only a successful build with no remaining KV space counts as an
         # estimate. A rejected quantized shard never reached memory sizing.
         if "no KV budget" in msg:
@@ -287,6 +290,8 @@ def feasible_shape_tokens(
     refusals were skipped. The latter is a property of the backend and its
     release: another configured backend can serve the same pin. A sibling
     preset or another backend can still yield candidates.
+    Widths without a backend activation-memory coefficient are likewise skipped
+    and logged as :class:`IllegalParallelShape`, without inventing a coefficient.
     """
     if backend_version is None:
         backend_version = resolve_backend_version(hardware_sku, backend, systems_paths=systems_paths)
