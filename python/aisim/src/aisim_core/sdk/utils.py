@@ -1509,10 +1509,17 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
     # checkpoints have no routed block and correctly normalize the same way.
     # vLLM up to 0.31 selects the block with `enable_moe_block or
     # use_second_mlp_block`, so the alias has to reach the same guard; 0.32 keys
-    # on `num_experts` alone. Malformed values stay with the classifier's type
+    # on `num_experts` alone. Malformed counts stay with the classifier's type
     # and consistency diagnostics.
+    #
+    # Both runtimes read the flags by truthiness (vLLM's
+    # `enable_moe_block or use_second_mlp_block`, and this module's own
+    # `_check_gemma4_layer_attributes`), so a converted checkpoint carrying
+    # `1` or `"true"` selects the routed block there. An identity test read
+    # those as absent and priced the checkpoint as dense, so the guard uses the
+    # same truthiness as the runtimes it models.
     absent = [value is None or (type(value) is int and value == 0) for value in (num_experts, topk)]
-    routed_block = config.get("enable_moe_block") is True or config.get("use_second_mlp_block") is True
+    routed_block = bool(config.get("enable_moe_block") or config.get("use_second_mlp_block"))
     if ARCHITECTURE_TO_MODEL_FAMILY[architecture] == "GEMMA4MIX" and routed_block and any(absent):
         raise InvalidEngineConfigurationError(
             "Gemma 4 checkpoint enables the routed expert block "

@@ -1295,6 +1295,50 @@ class TestParseHFConfig:
         assert result["num_experts"] > 0
         assert result["topk"] > 0
 
+    @pytest.mark.parametrize("flag", ["enable_moe_block", "use_second_mlp_block"])
+    @pytest.mark.parametrize("value", [1, "true", True])
+    def test_gemma4_truthy_routed_block_flag_without_experts_raises(self, flag, value):
+        """A truthy routed-block flag must reach the guard even when it is not a Boolean.
+
+        vLLM selects the routed block with `enable_moe_block or
+        use_second_mlp_block`, so `1` or `"true"` enables it there. A Boolean
+        identity test read those as absent and normalized the checkpoint to a
+        dense graph, pricing it without the routed expert work.
+        """
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        text = hf_config["text_config"]
+        del text["num_experts"]
+        del text["top_k_experts"]
+        text[flag] = value
+        with pytest.raises(InvalidEngineConfigurationError, match="enables the routed expert block"):
+            _parse_hf_config_json(hf_config)
+
+    @pytest.mark.parametrize("flag", ["enable_moe_block", "use_second_mlp_block"])
+    @pytest.mark.parametrize("value", [0, False, None])
+    def test_gemma4_falsy_routed_block_flag_without_experts_is_dense(self, flag, value):
+        """A falsy flag is dense in the runtime too, so it stays a valid dense checkpoint."""
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        text = hf_config["text_config"]
+        del text["num_experts"]
+        del text["top_k_experts"]
+        text[flag] = value
+
+        result = _parse_hf_config_json(hf_config)
+
+        assert result["num_experts"] == 0
+        assert result["topk"] == 0
+
+    @pytest.mark.parametrize("value", [1, "true"])
+    def test_gemma4_truthy_routed_block_flag_with_experts_parses_as_routed(self, value):
+        """Truthiness keeps a declared routed checkpoint routed, matching the runtime."""
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        hf_config["text_config"]["enable_moe_block"] = value
+
+        result = _parse_hf_config_json(hf_config)
+
+        assert result["num_experts"] == 128
+        assert result["topk"] == 8
+
     def test_gemma4_layer_types_length_mismatch_raises(self):
         """layer_types length must equal num_hidden_layers."""
         hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
