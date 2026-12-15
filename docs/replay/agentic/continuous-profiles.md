@@ -24,9 +24,10 @@ traffic:
       cancel_drain_seconds: 10
       tree_idle_cap_seconds: 300
       global_idle_cap_seconds: 10
+      burst_phase_starts: false
 ```
 
-All five values have the defaults shown above, so `agentic_profile: {}` enables
+All values have the defaults shown above, so `agentic_profile: {}` enables
 that configuration. Duration and idle caps must be finite and positive. Response
 and cancellation grace periods may be zero. Values whose millisecond deadlines
 overflow are rejected. Do not combine the profile with
@@ -43,8 +44,9 @@ to canonical MTP with prefix caching (see the
 [combined scope](../engine/speculation.md#registered-schemes)), and to MTP on a
 [hybrid G2](../engine/kv-cache.md#hybrid-g2) with
 `engine.speculation.disable_eagle_block_drop`.
-Weka, Agentic Mooncake, and agentic Dynamo traces share this path. Online execution,
-other backends, and Dynamo-owned routing need their own qualified integration.
+Weka, Agentic Mooncake, and agentic Dynamo traces share this path. An online run on the
+engine stack is the same replay paced by the wall clock. Other backends and
+Dynamo-owned routing need their own qualified integration.
 
 ## Lanes and virtual time
 
@@ -131,9 +133,11 @@ functional qualification of profile control, not complete AgentX parity or
 hardware performance accuracy. Long profiles retain lifecycle evidence and can
 use more host memory than a finite corpus replay. Resource admission still checks
 the initial trace, but does not use its finite size as a peak-memory estimate for
-the full profile. The CLI and guarded recommendation/Sweeper paths admit one
-profiled candidate at a time under live host-memory supervision. Low-level
-runner/native callers remain responsible for resource supervision. A run can stop
+the full profile. For native Weka profiles, the CLI and guarded `Sweeper` can
+admit parallel candidates when each worker has enough memory for initial trace
+materialization and its baseline plus the array lower bound. Other continuous
+profiles run one candidate at a time. See [host memory admission](../../reference/local-resources.md).
+Low-level runner/native callers remain responsible for resource supervision. A run can stop
 with `resource_limited` if it exhausts the host budget; choosing a duration does
 not reserve enough memory to guarantee completion.
 

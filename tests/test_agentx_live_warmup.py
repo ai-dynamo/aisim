@@ -289,6 +289,19 @@ def test_supervisor_rejects_online_warmup_before_overwrite(tmp_path, monkeypatch
     assert prior.read_bytes() == b"previous valid results\n"
 
 
+@pytest.mark.parametrize("policy", ["live_trajectory_v1", "primers_only"])
+def test_prediction_api_rejects_online_warmup_as_the_cli_does(policy):
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.config import CorePredictionConfig
+
+    raw = {"engine": {"model": "example/model", "hardware": "h200_sxm", "workers": {"aggregated": {}}}}
+    raw["traffic"] = traffic()
+    raw["traffic"]["load"]["agentic_warmup_policy"] = policy
+    config = CorePredictionConfig.model_validate(raw)
+    with pytest.raises(ValueError, match=f"{policy} requires offline execution"):
+        prediction_to_replay_spec(config, execution_mode="online")
+
+
 @pytest.mark.parametrize(
     "probe,code,reason",
     [
@@ -694,21 +707,11 @@ def run_warmup_cli(tmp_path, monkeypatch, command, stack, policy):
 
 @pytest.mark.parametrize("policy", ["live_trajectory_v1", "primers_only"])
 @pytest.mark.parametrize("command", ["predict", "recommend"])
-def test_cli_runs_warmup_only_on_a_stack_that_advertises_it(tmp_path, monkeypatch, capsys, command, policy):
+def test_cli_runs_warmup_only_on_a_stack_that_advertises_it(
+    tmp_path, monkeypatch, capsys, supervised_child_budget, command, policy
+):
     # Call the CLI as the supervisor's child: agentic profiles have no static memory bound.
-    monkeypatch.setenv(
-        "_AISIM_SUPERVISED_BUDGET",
-        json.dumps(
-            {
-                "supervisor_pid": os.getpid(),
-                "memory_limit_bytes": 4_000_000_000,
-                "cpu_limit": 1,
-                "reserved_host_memory_bytes": 1_000_000_000,
-                "events_path": str(tmp_path / "events.jsonl"),
-                "ready_path": str(tmp_path / "ready"),
-            }
-        ),
-    )
+    monkeypatch.setenv("_AISIM_SUPERVISED_BUDGET", supervised_child_budget)
     status, log = run_warmup_cli(tmp_path, monkeypatch, command, "advertising", policy)
     assert status == 0
     assert set(log.read_text().split()) == {policy}

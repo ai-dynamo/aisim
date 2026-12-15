@@ -28,6 +28,9 @@ outcomes, not reasons to remove intended coverage before collection.
 
 ## Table layout and runtime pins
 
+This is the staging layout of the collector and of the published dataset (`data/op-latency/`); the repository
+does not carry the published tables. See [Default operation data](../../reference/cli.md#default-operation-data).
+
 ```text
 python/aisim/src/aisim_core/systems/data/
   <system>/<family>/<backend>/<version>/
@@ -92,6 +95,8 @@ For a schema-2 collection event assembled from a measured campaign:
 | Field | Meaning |
 |---|---|
 | `rows` | Rows from this event retained in the shipped table. |
+| `classified_failures` | Count of classified case failures in this event. Use a non-negative integer, or omit the field or use `null` if the count is unreported. |
+| `runtime` | Optional runtime override for this event. Supply a mapping with nonempty `framework` and `version` strings. Omitting it uses the top-level runtime. |
 | `source_campaign_rows` | Optional original campaign row count; must be at least `rows`. |
 | `source_campaign_status` | Optional original campaign status, `complete` or `partial`. |
 
@@ -107,8 +112,8 @@ remain valid observed outcomes. Never infer complete model coverage from a
 failure. Legacy provenance remains explicitly legacy, not newly measured.
 
 Context-attention timing scope follows retained row identity. TRT-LLM
-`1.3.0rc20` and `1.3.0rc29` rows labeled `torch_flow` include RoPE and both
-KV-cache writes; a collector measuring a different boundary must use a distinct
+`1.3.0rc20`, `1.3.0rc29` and `1.4.0rc2` rows labeled `torch_flow` include RoPE
+and both KV-cache writes; a collector measuring a different boundary must use a distinct
 kernel identity. Unknown identities retain legacy accounting. A prepared
 context slice cannot mix retained rows with incompatible timing boundaries.
 Ignored duplicate coordinates still follow first-wins source precedence.

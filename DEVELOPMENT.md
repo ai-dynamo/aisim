@@ -25,9 +25,7 @@ their compatibility tests; for that work, install Git LFS and run
 
 ### 2. Install Development Dependencies
 
-Install Python 3.11–3.13, `uv`, Rust/Cargo, and a C/C++ compiler plus platform
-linker first. Maturin builds the native extension during sync; see the
-[platform and source-build requirements](docs/getting-started/installation.md#use-current-source).
+Install Python 3.11–3.14, `uv`, Rust/Cargo, and a C/C++ compiler plus platform linker first. Maturin builds the native extension during sync; see the [platform and source-build requirements](docs/getting-started/installation.md#use-current-source).
 
 ```bash
 uv sync --project python/aisim --extra dev
@@ -46,6 +44,20 @@ To activate the environment:
 ```bash
 source python/aisim/.venv/bin/activate
 ```
+
+### Operation data for Rust tests
+
+Operation tables are not in the repository. Python tests fetch the pinned Hugging Face dataset on first use. Rust
+tests read a systems directory instead; compose it once and export it before `cargo test`
+(about 180 MB downloaded to the data cache on the first run):
+
+```bash
+export AICONFIGURATOR_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"
+cargo test --workspace
+```
+
+Rust tests locate data through `crate::test_systems::path`; spec YAML files always come from the in-tree packaged
+directory.
 
 ### 3. Install Pre-Commit Hooks
 
@@ -75,6 +87,14 @@ mirrored.
 If you are using VS Code or one of its forks (e.g. Cursor), you can install the [Ruff extension](https://marketplace.visualstudio.com/items?itemName=charliermarsh.ruff) which will highlight linting issues in your editor. You can also configure your editor to auto-apply formatting when saving files using the instructions [here](https://marketplace.visualstudio.com/items?itemName=charliermarsh.ruff#:~:text=Taken%20together%2C%20you%20can%20configure%20Ruff%20to%20format%2C%20fix%2C%20and%20organize%20imports%20on%2Dsave%20via%20the%20following%20settings.json%3A).
 
 ## Development Workflow
+
+### Coding agent instructions
+
+The root [AGENTS.md](AGENTS.md) holds repository guidance. The
+[scheduler](crates/core/src/engine/scheduler/vllm/AGENTS.md) and
+[replay](crates/core/src/replay/AGENTS.md) add rules for those directories.
+Each `CLAUDE.md` imports the `AGENTS.md` beside it for Claude Code.
+Edit the shared instructions in `AGENTS.md`.
 
 ### Code Style and Linting
 
@@ -124,7 +144,9 @@ python scripts/ci/check_documentation_links.py
 
 It checks inline/image links and reference definitions in the root README,
 development/contribution guides, `docs/`, the application README, and
-`python/aisim/docs/`. It uses Markdown parsing to ignore code examples and HTML
+`python/aisim/docs/`. It also checks `REVIEW.md`, scoped `AGENTS.md` and
+`CLAUDE.md` files, and Markdown in the project skill directories and package
+Claude rules. It uses Markdown parsing to ignore code examples and HTML
 comments. Diagnostics point to the containing Markdown block. Remote URLs,
 heading anchors, and HTML links require separate review. Run the actual
 documented commands when their behavior changes; link checks do not validate
@@ -145,6 +167,14 @@ python -m pytest -c python/aisim/pytest.ini \
 The [CI guide](docs/ci/README.md) explains the Fast/Full/Nightly workflows, code review,
 the complete application test inventory, and manual coverage exceptions. The
 local marker subset above does not reproduce all Full CI validation.
+
+AISim distributes no model configuration, so a checkout holds none. Tests that
+read one are skipped locally with a reason that names the file. Full CI restores
+the files from Actions secrets; see
+[Tests read a private copy from an Actions secret](docs/ci/release.md#tests-read-a-private-copy-from-an-actions-secret).
+
+On macOS, pass `-p no:timeout` if pytest-timeout's `SIGALRM` triggers a crash
+reporter dialog. Keep the timeout enabled when running CI.
 
 ## Data Collection (Advanced)
 
@@ -175,8 +205,6 @@ Explore the automation helpers under `python/aisim/tools/automation/`.
   `python/aisim/docs/`
 - **Issues**: Open an issue on
   [GitHub](https://github.com/ai-dynamo/aisim/issues)
-- **Examples**: Explore `python/aisim/tools/simple_sdk_demo/` for SDK usage
-  examples
 
 ## License
 

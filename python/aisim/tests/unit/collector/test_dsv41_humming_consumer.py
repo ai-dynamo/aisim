@@ -9,6 +9,7 @@ import pyarrow.parquet as pq
 import pytest
 from collector.sglang.dsv41_contract import build_manifest, write_parquet
 
+from aisim_core.data.default_systems import default_systems_path
 from aisim_core.sdk import common, rust_engine_step
 from aisim_core.sdk.config import ModelConfig
 from aisim_core.sdk.models import get_model
@@ -18,9 +19,9 @@ pytestmark = pytest.mark.unit
 
 
 @pytest.mark.parametrize("system", ["h100_sxm", "h200_sxm"])
-def test_native_humming_fixture_reaches_v41_prediction(tmp_path, system, monkeypatch):
+def test_native_humming_fixture_reaches_v41_prediction(tmp_path, system):
     # Synthetic selection witnesses only; no GPU measurements or accuracy claim.
-    source = Path(__file__).resolve().parents[3] / "src/aisim_core/systems"
+    source = Path(default_systems_path())
     shutil.copy(source / f"{system}.yaml", tmp_path / f"{system}.yaml")
     version = "dev1aa0e962"
     data = tmp_path / f"data/{system}/sglang/{version}"
@@ -99,20 +100,6 @@ def test_native_humming_fixture_reaches_v41_prediction(tmp_path, system, monkeyp
         system, "sglang", version, str(tmp_path), database_mode="SILICON", shared_layer=False, strict_provenance=False
     )
     assert "w4a16_mxfp4_humming" in db.supported_quant_mode["moe"]
-    from aisim.sdk.task_v2 import Task
-
-    monkeypatch.setattr(Task, "_try_load_role_database", lambda self, role: db)
-    task = Task(
-        model_path="deepseek-ai/DeepSeek-V4.1-Flash",
-        system_name=system,
-        backend_name="sglang",
-        backend_version=version,
-        total_gpus=4,
-        database_mode="SILICON",
-        moe_quant_mode=common.MoEQuantMode.w4a16_mxfp4_humming,
-    )
-    task._validate_database_quant_modes()
-    assert task.moe_quant_mode is common.MoEQuantMode.w4a16_mxfp4_humming
     latencies = []
     for mode in (common.MoEQuantMode.w4a16_mxfp4_humming, common.MoEQuantMode.w4a16_mxfp4_cutlass):
         model = get_model(

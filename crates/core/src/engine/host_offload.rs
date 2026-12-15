@@ -18,11 +18,11 @@ pub(crate) use observation::{
 };
 pub(crate) use registry::HostTierHandle;
 pub use registry::SharedG2Pool;
-pub(crate) use registry::{G2Binding, G2Registry, HostClient};
+pub(crate) use registry::{G2Binding, G2Registry, HostClient, Pool};
 #[cfg(test)]
 pub(crate) use tier::tests::{C, per_rank};
 pub(crate) use tier::{
-    CompletedTransfer, ExternalPlan, HostBlockKey, HostBlockMeta, HostEviction, HostLink,
-    HostPolicy, HostTier, HostTierConfig, LoadOutcome, Lookup, ReversedTouch, StoreOutcome,
-    TransferId,
+    CompletedTransfer, EvictionCursor, ExternalPlan, HostBlockKey, HostBlockMeta, HostEviction,
+    HostLink, HostPolicy, HostTier, HostTierConfig, KvcrOrigin, LoadOutcome, Lookup, ReversedTouch,
+    StoreOutcome, TransferId,
 };

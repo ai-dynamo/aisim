@@ -70,6 +70,24 @@ AgentX backends/topologies/lanes/snapshots/warmup/profiles, offload/speculation,
 analytical EPD and its deferred overlay, cached-prefix tokens, state/grouped
 cache and model controls.
 Generic flag defaults are not qualification evidence for an optional stack.
+
+`supports_state_cache` declares support for explicitly configured state geometry.
+It does not delegate cache sizing to the compiler. A runner can separately set
+`uses_compiler_state_cache_estimate=True` (default `False`), together with
+`supports_state_cache=True`, to opt into `run_prediction`'s
+[default Kimi K3 estimate](../replay/engine/kv-cache.md#default-estimate-for-kimi-k3).
+The built-in engine opts in. Other runners keep ownership of missing geometry
+unless they opt in; explicit state still passes through capability validation.
+Saved prediction results retain the compiler's geometry and estimate warning,
+including when an opted-in runner reports only metrics.
+When a runner supplies `ReplayReport.metadata["native_report"]["state_cache"]`,
+prediction output preserves its additional top-level and per-role fields if
+the native report is retained through raw-report or detail capture. With both
+disabled, runner-only native fields are omitted; compiler geometry and estimate
+warnings are still retained. Analytical EPD takes its top-level state diagnostics
+from `ReplayReport.metadata["state_cache"]` instead. Compiler-resolved fields take
+precedence within each role; the runner's original report is left unchanged.
+
 `supported_worker_types` defaults to `("monolithic",)`; a runner must explicitly
 include `"afd"` to accept AFD roles. The built-in engine advertises both types.
 Deployment modes are `agg|disagg`, independent of role implementation. Ordinary
@@ -91,15 +109,32 @@ schemes' draft costs. A stack must explicitly declare generic speculation
 support and retain those costs through its timing provider.
 
 `supports_mtp_host_offload` defaults to `False` and declares the combined
-MTP + G2 contract at any attention DP: aggregated workers with a rank-local
-pool, and prefill and decode workers with a local or a shared pool. The built-in engine advertises it; existing external runners,
+MTP + G2 contract at any attention DP: aggregated, prefill and decode workers
+with a local or a shared pool. The built-in engine advertises it; existing external runners,
 including Dynamo, must opt in only after their runtime and dependency pins
 support the same composition. Generic speculation or G2 support alone does
 not enable it.
 
+`supports_kvcr_g3` defaults to `False`; the built-in engine factory advertises
+it. A runner must opt in before accepting a role with `kvcr.g3`, including
+support for serialized `Disk` residency events.
+
+`supports_kv_connector` defaults to `False`; the built-in engine factory sets
+it. A runner must opt in before accepting a role with
+`engine.kv_connector`: its pass driver has to call each rank connector's
+`start_load` before a pass's forward and, when that call returned `true`,
+`wait_for_save` after it, in online execution.
+
+`supports_telemetry` defaults to `False`; the built-in engine factory sets it
+to `True`. `run_prediction` calls `require_output_support(output_requirements)`
+before runner creation, so a stack without the flag refuses `capture_telemetry`
+before the replay starts.
+
 `require_compatible(spec)` checks versions and coarse combinations before
-execution. AgentX G2 additionally requires offline vLLM and static workers. G3
-cannot be combined with AgentX G2. Speculation with G2 is limited to canonical
+execution. AgentX G2 additionally requires offline vLLM and static workers.
+`g3_offload` cannot be combined with AgentX G2; `kvcr.local_g2` and `kvcr.g3`
+are accepted but are not qualified for AgentX.
+Speculation with G2 is limited to canonical
 MTP with prefix caching and synchronous scheduling, and to MTP on a
 [hybrid G2](../replay/engine/kv-cache.md#hybrid-g2) with
 `disable_eagle_block_drop`. The [feature matrix](../replay/features.md) records the built-in

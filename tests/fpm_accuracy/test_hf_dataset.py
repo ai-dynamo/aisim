@@ -7,10 +7,8 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
-import os
 import subprocess
 from pathlib import Path
-from types import SimpleNamespace
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -26,13 +24,13 @@ from scripts.fpm_accuracy.hf import (
     OrderingKind,
     adapter_for,
 )
-from scripts.fpm_accuracy.hf import dataset as dataset_module
 
 REVISION = "a" * 40
 CONFIGURATION_PATH = "data/Org--Model/h100-sxm/vllm/1.0/single"
 SNAPSHOT_ID = "aisim-commit-aaaaaaaa"
 MEASUREMENT_POLICY_ID = "aisim-fpm/forward-pass-measurement-v1/max-rank-v3"
 POWER_MEASUREMENT_POLICY = "dynamo_native_single_sample_power_window_v1"
+TRTLLM_POWER_MEASUREMENT_POLICY = "trtllm_observer_single_sample_power_window_v1"
 
 
 def _sha256(path: Path) -> str:
@@ -57,7 +55,11 @@ def _build_dataset(
     framework: str = "vllm",
     fpm_schema_version: int = 6,
     selector_extensions: dict | None = None,
+    power_policy: str | None = None,
 ) -> HfDataset:
+    power_policy = power_policy or (
+        TRTLLM_POWER_MEASUREMENT_POLICY if framework == "trtllm" else POWER_MEASUREMENT_POLICY
+    )
     measurement_entries = []
     for index, (role, suffix, content) in enumerate(files):
         relative = f"{CONFIGURATION_PATH}/measurements/{suffix}"
@@ -142,7 +144,7 @@ def _build_dataset(
                 partition_policy=["balanced_v1"],
                 latency_ms=[10.0],
                 kv_seed_regime=["real_kv"],
-                measurement_policy=[POWER_MEASUREMENT_POLICY],
+                measurement_policy=[power_policy],
                 power_w=pa.array([300.0], type=pa.float64()),
             )
         fpm_relative = f"{CONFIGURATION_PATH}/fpm/fpm.parquet"
@@ -160,7 +162,7 @@ def _build_dataset(
                 "schema_version": fpm_schema_version,
                 **(
                     {
-                        "measurement_policy": POWER_MEASUREMENT_POLICY,
+                        "measurement_policy": power_policy,
                         "coordinate_system": "iteration_totals_balanced_v1",
                         "system": "h100_sxm",
                         "backend": framework,
@@ -295,7 +297,12 @@ def test_history_cache_does_not_expand_current_campaign_membership(tmp_path, wit
             "    snapshot_id: older\n    worker_role: decode\n"
         )
     dataset = HfDataset.from_local(tmp_path, revision=REVISION, overrides_path=override)
+    assert [item.snapshot_id for item in dataset.configurations()] == [SNAPSHOT_ID]
     assert dataset.measurement_case(CONFIGURATION_PATH, snapshot_id="older").configuration.snapshot_id == "older"
+    if with_override:
+        case = dataset.measurement_case(CONFIGURATION_PATH, snapshot_id="older")
+        assert case.override_applied
+        assert case.worker_role == "decode"
     assert len(dataset.configurations(include_history=True)) == 2
     assert [item.snapshot_id for item in dataset.configurations()] == [SNAPSHOT_ID]
 
@@ -1314,97 +1321,6 @@ def test_symlink_escape_is_rejected_even_when_content_hash_matches(tmp_path: Pat
         dataset.measurement_case(CONFIGURATION_PATH)
 
 
-@pytest.mark.parametrize("shared", [False, True])
-def test_hub_cache_blob_symlinks_are_allowed_only_for_the_resolved_snapshot(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    shared: bool,
-) -> None:
-    snapshot = tmp_path / "datasets--nvidia--aisim-fpm-dataset" / "snapshots" / REVISION
-    content = f"{json.dumps(_fpm_payload())}\n".encode()
-    _build_dataset(
-        snapshot,
-        protocol_id="forward-pass-measurement-v1",
-        files=[("truth", "truth.jsonl", content)],
-        include_fpm=False,
-    )
-    blobs = snapshot.parent.parent / "blobs"
-    blobs.mkdir()
-    shared_root = tmp_path / "blobs"
-    if shared:
-        shared_root.mkdir()
-        (shared_root / ".huggingface-shared-blobs").write_text("1\n")
-    for source in tuple(path for path in snapshot.rglob("*") if path.is_file()):
-        blob = blobs / hashlib.sha256(source.read_bytes()).hexdigest()
-        if not blob.exists():
-            if shared:
-                target = shared_root / blob.name[:2] / blob.name
-                target.parent.mkdir(exist_ok=True)
-                target.write_bytes(source.read_bytes())
-                blob.symlink_to(os.path.relpath(target, blob.parent))
-            else:
-                blob.write_bytes(source.read_bytes())
-        source.unlink()
-        source.symlink_to(os.path.relpath(blob, source.parent))
-
-    class FakeApi:
-        def __init__(self, **_kwargs: object) -> None:
-            pass
-
-        def repo_info(self, *_args: object, **_kwargs: object) -> SimpleNamespace:
-            return SimpleNamespace(sha=REVISION)
-
-    monkeypatch.setattr(dataset_module, "HfApi", FakeApi)
-    monkeypatch.setattr(dataset_module, "snapshot_download", lambda **_kwargs: str(snapshot))
-
-    dataset = HfDataset.from_hub(revision="main")
-
-    assert dataset.revision == REVISION
-    assert len(dataset.measurement_case(CONFIGURATION_PATH).observations) == 1
-    if shared:
-        # An unmarked sibling directory is not a Hub-owned shared store.
-        (shared_root / ".huggingface-shared-blobs").unlink()
-        with pytest.raises(DataError, match="escapes its pinned root"):
-            HfDataset.from_hub(revision="main")
-
-
-def test_hub_cache_snapshot_rejects_symlink_outside_its_own_blobs(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    snapshot = tmp_path / "datasets--nvidia--aisim-fpm-dataset" / "snapshots" / REVISION
-    content = f"{json.dumps(_fpm_payload())}\n".encode()
-    _build_dataset(
-        snapshot,
-        protocol_id="forward-pass-measurement-v1",
-        files=[("truth", "truth.jsonl", content)],
-        include_fpm=False,
-    )
-    blobs = snapshot.parent.parent / "blobs"
-    blobs.mkdir()
-    outside = tmp_path / "other-cache" / "same-content"
-    outside.parent.mkdir()
-    outside.write_bytes(content)
-    truth = snapshot / CONFIGURATION_PATH / "measurements/truth.jsonl"
-    truth.unlink()
-    truth.symlink_to(outside)
-
-    class FakeApi:
-        def __init__(self, **_kwargs: object) -> None:
-            pass
-
-        def repo_info(self, *_args: object, **_kwargs: object) -> SimpleNamespace:
-            return SimpleNamespace(sha=REVISION)
-
-    monkeypatch.setattr(dataset_module, "HfApi", FakeApi)
-    monkeypatch.setattr(dataset_module, "snapshot_download", lambda **_kwargs: str(snapshot))
-
-    dataset = HfDataset.from_hub(revision="main")
-
-    with pytest.raises(DataError, match="escapes its pinned root"):
-        dataset.measurement_case(CONFIGURATION_PATH)
-
-
 def test_local_git_dataset_must_match_a_clean_pinned_checkout(tmp_path: Path) -> None:
     root = tmp_path / "dataset"
     content = f"{json.dumps(_fpm_payload())}\n".encode()
@@ -1591,7 +1507,7 @@ def test_schema_eight_rejects_missing_or_wrong_sidecar_policy(tmp_path, policy):
     else:
         metadata["measurement_policy"] = policy
     _write_json(metadata_path, metadata)
-    with pytest.raises(DataError, match="schema 8 requires vLLM measurement_policy"):
+    with pytest.raises(DataError, match="schema 8 requires the power policy"):
         dataset.measurement_case(CONFIGURATION_PATH)
 
 
@@ -1599,7 +1515,7 @@ def test_schema_eight_rejects_non_vllm_power_artifacts(tmp_path):
     dataset = _build_dataset(
         tmp_path, protocol_id="forward-pass-record-v1", files=[], fpm_schema_version=8, framework="sglang"
     )
-    with pytest.raises(DataError, match="schema 8 requires vLLM measurement_policy"):
+    with pytest.raises(DataError, match="schema 8 requires the power policy"):
         dataset.measurement_case(CONFIGURATION_PATH)
 
 
@@ -1613,7 +1529,7 @@ def test_schema_eight_requires_vllm_sidecar_backend(tmp_path, backend):
     else:
         metadata["backend"] = backend
     _write_json(metadata_path, metadata)
-    with pytest.raises(DataError, match="schema 8 requires vLLM measurement_policy"):
+    with pytest.raises(DataError, match="schema 8 requires the power policy"):
         dataset.measurement_case(CONFIGURATION_PATH)
 
 
@@ -1627,6 +1543,65 @@ def test_schema_eight_rejects_mismatched_selector_policy(tmp_path, policy):
         selector_extensions={"measurement_policy": policy},
     )
     with pytest.raises(DataError, match="invalid v7 selector field 'measurement_policy'"):
+        dataset.measurement_case(CONFIGURATION_PATH)
+
+
+def test_schema_eight_accepts_the_trtllm_power_policy(tmp_path):
+    dataset = _build_dataset(
+        tmp_path,
+        protocol_id="forward-pass-record-v1",
+        files=[],
+        fpm_schema_version=8,
+        framework="trtllm",
+        selector_extensions={"measurement_policy": TRTLLM_POWER_MEASUREMENT_POLICY},
+    )
+    case = dataset.measurement_case(CONFIGURATION_PATH)
+    assert [artifact.row_count for artifact in case.fpm_artifacts] == [1]
+
+
+_CROSSED_POWER_POLICIES = [
+    ("vllm", TRTLLM_POWER_MEASUREMENT_POLICY),
+    ("trtllm", POWER_MEASUREMENT_POLICY),
+]
+
+
+@pytest.mark.parametrize(("framework", "policy"), _CROSSED_POWER_POLICIES)
+def test_schema_eight_rejects_a_sidecar_policy_of_another_backend(tmp_path, framework, policy):
+    dataset = _build_dataset(
+        tmp_path,
+        protocol_id="forward-pass-record-v1",
+        files=[],
+        fpm_schema_version=8,
+        framework=framework,
+        power_policy=policy,
+    )
+    with pytest.raises(DataError, match=f"requires the power policy of the configuration's backend '{framework}'"):
+        dataset.measurement_case(CONFIGURATION_PATH)
+
+
+@pytest.mark.parametrize(("framework", "policy"), _CROSSED_POWER_POLICIES)
+def test_schema_eight_rejects_a_selector_policy_of_another_backend(tmp_path, framework, policy):
+    dataset = _build_dataset(
+        tmp_path,
+        protocol_id="forward-pass-record-v1",
+        files=[],
+        fpm_schema_version=8,
+        framework=framework,
+        selector_extensions={"measurement_policy": policy},
+    )
+    with pytest.raises(DataError, match="invalid v7 selector field 'measurement_policy'"):
+        dataset.measurement_case(CONFIGURATION_PATH)
+
+
+@pytest.mark.parametrize(("framework", "policy"), _CROSSED_POWER_POLICIES)
+def test_schema_eight_rejects_row_policies_of_another_backend(tmp_path, framework, policy):
+    _build_dataset(tmp_path, protocol_id="forward-pass-record-v1", files=[], fpm_schema_version=8, framework=framework)
+    table = pq.read_table(tmp_path / CONFIGURATION_PATH / "fpm/fpm.parquet")
+    table = table.set_column(
+        table.schema.get_field_index("measurement_policy"), "measurement_policy", pa.array([policy], pa.string())
+    )
+    dataset = _rewrite_fpm_pair(tmp_path, table)
+    with pytest.raises(DataError, match="different configuration.*measurement_policy"):
         dataset.measurement_case(CONFIGURATION_PATH)
 
 

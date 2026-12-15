@@ -9,8 +9,16 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from collector.helper import PhaseClock, render_phase_totals, run_measurement_subprocess
+from collector.helper import (
+    MODEL_CONFIG_FETCH_HINT,
+    PhaseClock,
+    model_config_path,
+    render_phase_totals,
+    run_measurement_subprocess,
+)
 from collector.op_plans import plan
+
+from tests.private_configs import require_model_config
 
 
 @pytest.fixture(autouse=True)
@@ -21,7 +29,9 @@ def _mock_helper_imports(monkeypatch):
     fake_helper.get_sm_version = lambda: 90  # default Hopper
     fake_helper.log_perf = lambda **kw: None
     fake_helper.benchmark_with_power = lambda **kw: None
+    fake_helper.MODEL_CONFIG_FETCH_HINT = MODEL_CONFIG_FETCH_HINT
     fake_helper.PhaseClock = PhaseClock
+    fake_helper.model_config_path = model_config_path
     fake_helper.render_phase_totals = render_phase_totals
     fake_helper.run_measurement_subprocess = run_measurement_subprocess
     monkeypatch.setitem(__import__("sys").modules, "helper", fake_helper)
@@ -94,6 +104,22 @@ class TestGetPrecisionCombos:
             ctx = mod._get_precision_combos("context")
             gen = mod._get_precision_combos("generation")
         assert ctx == gen
+
+
+class TestAttentionTypeDispatch:
+    def test_unscoped_run_never_dispatches_msa_or_qsa_through_the_mla_builder(self):
+        """The spec table also names the dedicated module collectors' rows.
+
+        An unscoped run must enumerate MLA and DSA only: a QSA (Qwen3.8-Flash-Next)
+        or MSA (MiniMax-M3) row has no MLA/DSA builder here.
+        """
+        from collector.case_generator import get_mla_module_model_specs
+
+        mod = _import_module()
+        declared = {spec.attention_type for spec in get_mla_module_model_specs(apply_model_filter=False)}
+        assert {"msa", "qsa"} <= declared
+        assert mod._MLA_COLLECTOR_ATTENTION_TYPES == ("mla", "dsa")
+        assert {kind for kind in declared if kind in mod._MLA_COLLECTOR_ATTENTION_TYPES} == {"mla", "dsa"}
 
 
 class TestGetBackends:
@@ -301,7 +327,37 @@ class TestDsaSkipIndexer:
 
 @pytest.mark.unit
 class TestBuildModuleTestCases:
+    def test_refreshed_config_removes_the_previous_revisions_sidecar(self, monkeypatch, tmp_path):
+        from aisim_core.sdk.hf_model_files import ModelFileCache
+
+        mod = _import_module()
+        monkeypatch.setattr(mod, "_MODEL_CONFIG_DIR", str(tmp_path / "empty-checkout"))
+        monkeypatch.setattr(mod.tempfile, "gettempdir", lambda: str(tmp_path))
+        monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cache"))
+        model = "example/Refreshed-MLA"
+        cache = ModelFileCache()
+        sha_a, sha_b = "a" * 40, "b" * 40
+        first_config = {"architectures": ["DeepseekV3ForCausalLM"], "hidden_size": 128}
+        sidecar = {"quantization": {"quant_algo": "NVFP4"}}
+        cache.write(model, sha_a, "config.json", json.dumps(first_config).encode())
+        cache.write(model, sha_a, "hf_quant_config.json", json.dumps(sidecar).encode())
+        cache.pin(model, "main", sha_a)
+
+        local_path = Path(mod._resolve_local_model_path(model))
+        assert json.loads((local_path / "hf_quant_config.json").read_text()) == sidecar
+
+        second_config = {**first_config, "hidden_size": 256}
+        cache.write(model, sha_b, "config.json", json.dumps(second_config).encode())
+        cache.mark_absent(model, sha_b, "hf_quant_config.json")
+        cache.pin(model, "main", sha_b, replace=True)
+        assert Path(mod._resolve_local_model_path(model)) == local_path
+        assert json.loads((local_path / "config.json").read_text()) == second_config
+        assert not (local_path / "hf_quant_config.json").exists()
+        # Repeated loads with confirmed absence remain valid.
+        assert Path(mod._resolve_local_model_path(model)) == local_path
+
     def test_glm52_local_config_uses_transformers_v5_layer_type(self):
+        require_model_config("nvidia/GLM-5.2-NVFP4")  # the collector reads it
         mod = _import_module()
 
         local_path = Path(mod._resolve_local_model_path("nvidia/GLM-5.2-NVFP4"))
@@ -317,6 +373,7 @@ class TestBuildModuleTestCases:
         ["zai-org/GLM-5.3", "zai-org/GLM-5.3-BF16", "nvidia/GLM-5.3-NVFP4"],
     )
     def test_glm53_alias_configs_match_glm52_geometry(self, model_path):
+        require_model_config(model_path)
         mod = _import_module()
         geometry_keys = (
             "hidden_size",
@@ -451,6 +508,7 @@ class TestBuildModuleTestCases:
         assert plan("dsa_context_module", "sglang", 90).cases == []
 
     def test_targeted_nvfp4_wideep_mla_is_not_emitted_on_hopper(self, monkeypatch):
+        require_model_config("nvidia/DeepSeek-V3.1-NVFP4")  # the collector reads it
         mod = _import_module()
         monkeypatch.setenv("COLLECTOR_MODEL_PATH", "nvidia/DeepSeek-V3.1-NVFP4")
         with patch.object(mod, "get_sm_version", return_value=90):
@@ -592,6 +650,58 @@ class TestBuildWideepMlaTestCases:
 
 
 @pytest.mark.unit
+class TestNativeNvfp4Policy:
+    @pytest.mark.parametrize("sm", [100, 103, 110, 120, 121])
+    def test_blackwell_capability_majors_are_native(self, sm):
+        assert _import_module()._has_native_nvfp4(sm) is True
+
+    @pytest.mark.parametrize("sm", [80, 86, 89, 90])
+    def test_older_sms_are_not_native(self, sm):
+        assert _import_module()._has_native_nvfp4(sm) is False
+
+    @pytest.mark.parametrize("sm", [110, 121])
+    def test_loader_guard_admits_every_native_major(self, sm, monkeypatch):
+        mod = _import_module()
+        # An import of SGLang raises ImportError, so that error proves that the SM guard passed.
+        monkeypatch.setitem(sys.modules, "sglang", None)
+        with (
+            patch.object(mod, "get_sm_version", return_value=sm),
+            patch.object(mod, "_model_native_gemm_quant", return_value="nvfp4"),
+            pytest.raises(ImportError),
+        ):
+            mod.load_model_runner("example/NVFP4", 8, "bfloat16", "dsa")
+
+    def test_guard_message_names_the_marlin_path(self):
+        mod = _import_module()
+        with (
+            patch.object(mod, "get_sm_version", return_value=90),
+            patch.object(mod, "_model_native_gemm_quant", return_value="nvfp4"),
+            pytest.raises(ValueError) as excinfo,
+        ):
+            mod.load_model_runner("example/NVFP4", 8, "bfloat16", "dsa")
+        message = str(excinfo.value)
+        assert "SM90" in message and "Marlin" in message and "W4A16" in message
+        assert "INT4-WO" not in message
+
+    def test_wideep_drop_is_logged(self, monkeypatch, capsys):
+        require_model_config("nvidia/DeepSeek-V3.1-NVFP4")  # the collector reads it
+        mod = _import_module()
+        monkeypatch.setenv("COLLECTOR_MODEL_PATH", "nvidia/DeepSeek-V3.1-NVFP4")
+        with patch.object(mod, "get_sm_version", return_value=90):
+            assert mod._build_wideep_mla_test_cases("context") == []
+        out = capsys.readouterr().out
+        assert "[MLA] wideep context: left out 1 NVFP4 checkpoint(s) on SM90" in out
+        assert "nvidia/DeepSeek-V3.1-NVFP4" in out
+
+    def test_wideep_logs_nothing_when_no_checkpoint_is_left_out(self, monkeypatch, capsys):
+        mod = _import_module()
+        monkeypatch.setenv("COLLECTOR_MODEL_PATH", "nvidia/DeepSeek-V3.1-NVFP4")
+        with patch.object(mod, "get_sm_version", return_value=100):
+            mod._build_wideep_mla_test_cases("context")
+        assert "left out" not in capsys.readouterr().out
+
+
+@pytest.mark.unit
 class TestFailClosedOrchestration:
     def test_empty_case_list_raises_before_model_load(self, monkeypatch):
         mod = _import_module()
@@ -695,6 +805,7 @@ class TestFailClosedOrchestration:
         return run, timed
 
     def test_dsa_points_past_the_device_chunk_are_refused_with_their_reason(self, monkeypatch):
+        require_model_config("zai-org/GLM-5.2")  # the collector reads it
         run, timed = self._dsa_runner(monkeypatch)
         with pytest.raises(
             RuntimeError, match=r"^FIXME\(kernel-limit\): 1/2 point\(s\) refused: b=2 s=8192 prefix=0"
@@ -706,6 +817,7 @@ class TestFailClosedOrchestration:
         assert timed["load"]["max_total_tokens"] < 2 * 8192
 
     def test_dsa_points_past_the_kv_pool_are_refused_after_the_runner_is_built(self, monkeypatch):
+        require_model_config("zai-org/GLM-5.2")  # the collector reads it
         run, timed = self._dsa_runner(monkeypatch, kv_capacity=10_000)
         with pytest.raises(
             RuntimeError, match=r"^FIXME\(kernel-limit\): 1/2 point\(s\) refused: b=1 s=16 prefix=16384"
@@ -715,10 +827,19 @@ class TestFailClosedOrchestration:
         assert timed["cases"] == [(1, 16, True, 512)]
 
     def test_dsa_task_with_every_point_refused_builds_no_runner(self, monkeypatch):
+        require_model_config("zai-org/GLM-5.2")  # the collector reads it
         run, timed = self._dsa_runner(monkeypatch)
         with pytest.raises(RuntimeError, match=r"^FIXME\(kernel-limit\): 1/1 point\(s\) refused"):
             run([[2, 8192, 0]])
         assert "load" not in timed
+
+    def test_runner_request_slots_do_not_follow_the_pool_token_capacity(self, monkeypatch):
+        # SGLang would derive 4096 slots from this row's 33.6M-token pool, and for GLM-5.2's
+        # 1M-token context allocate a 16 GiB req_to_token table next to it.
+        run, timed = self._dsa_runner(monkeypatch)
+        run([[1024, 32768, 0], [32, 1048575, 0]], is_prefill=False)
+        assert timed["load"]["max_total_tokens"] > 33_554_432
+        assert timed["load"]["max_running_requests"] == 2048
 
     def test_dsa_run_takes_its_points_from_the_plan_row(self, monkeypatch):
         run, _timed = self._dsa_runner(monkeypatch)

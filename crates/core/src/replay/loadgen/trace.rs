@@ -429,19 +429,29 @@ pub(super) fn synthesize_validated_trace_tokens(
     trace_block_size: usize,
 ) -> Vec<u32> {
     let mut tokens = Vec::with_capacity(input_length);
+    extend_validated_trace_tokens(&mut tokens, input_length, hash_ids, trace_block_size);
+    tokens
+}
+
+/// Appends the prompt `synthesize_validated_trace_tokens` would build, so a
+/// caller that owns the destination needs no intermediate vector.
+pub(super) fn extend_validated_trace_tokens(
+    tokens: &mut Vec<u32>,
+    input_length: usize,
+    hash_ids: &[u32],
+    trace_block_size: usize,
+) {
+    let mut remaining = input_length;
     for &hash_id in hash_ids {
-        let remaining = input_length - tokens.len();
-        tokens.extend(std::iter::repeat_n(
-            hash_id,
-            remaining.min(trace_block_size),
-        ));
-        if tokens.len() == input_length {
+        let block = remaining.min(trace_block_size);
+        tokens.extend(std::iter::repeat_n(hash_id, block));
+        remaining -= block;
+        if remaining == 0 {
             break;
         }
     }
 
-    debug_assert_eq!(tokens.len(), input_length);
-    tokens
+    debug_assert_eq!(remaining, 0);
 }
 
 fn trace_to_replay_hashes(
@@ -569,19 +579,19 @@ impl MooncakeTraceBuilder {
         let strict_priority = raw.strict_priority.unwrap_or(0);
         let policy_class = raw.policy_class.clone();
 
-        let session_index = *self
-            .session_indices
-            .entry(session_id.clone())
-            .or_insert_with(|| {
-                let idx = self.sessions.len();
-                self.sessions.push(SessionTrace {
-                    session_id: session_id.clone(),
-                    first_arrival_timestamp_ms: timestamp_ms,
-                    turns: Vec::new(),
-                });
-                self.last_timestamps.push(timestamp_ms);
-                idx
+        let next_index = self.sessions.len();
+        let session_index = match raw_session_id.as_ref() {
+            Some(id) => *self.session_indices.entry(id.clone()).or_insert(next_index),
+            None => next_index,
+        };
+        if session_index == next_index {
+            self.sessions.push(SessionTrace {
+                session_id,
+                first_arrival_timestamp_ms: timestamp_ms,
+                turns: Vec::new(),
             });
+            self.last_timestamps.push(timestamp_ms);
+        }
 
         let session = self
             .sessions
@@ -659,7 +669,16 @@ impl MooncakeTraceBuilder {
         Ok(())
     }
 
-    fn finish(self) -> Trace {
+    fn finish(mut self) -> Trace {
+        // An authored session may appear after the anonymous row whose display name
+        // it matches. Keep authored names verbatim and generated labels unambiguous.
+        for session in &mut self.sessions {
+            if session.turns[0].synthetic_session_id {
+                while self.session_indices.contains_key(&session.session_id) {
+                    session.session_id.push('_');
+                }
+            }
+        }
         Trace {
             block_size: self.trace_block_size,
             sessions: self.sessions,

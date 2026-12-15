@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from collector.case_generator import MoeCommonTestCase
+from collector.helper import MODEL_CONFIG_FETCH_HINT, model_config_path
 
 pytestmark = pytest.mark.unit
 
@@ -54,16 +55,19 @@ def _install_trtllm_stubs(monkeypatch):
         cuda=types.SimpleNamespace(empty_cache=_noop, Stream=_noop),
         device=lambda value: value,
     )
-    _stub_module(monkeypatch, "tensorrt_llm", __version__="1.3.0rc20")
+    _stub_module(monkeypatch, "tensorrt_llm", __version__="1.4.0rc2")
     for package in (
         "tensorrt_llm._torch",
+        "tensorrt_llm._torch.custom_ops",
         "tensorrt_llm._torch.models",
-        "tensorrt_llm._torch.modules",
+        "tensorrt_llm._torch.moe",
         "tensorrt_llm.models",
     ):
         _stub_module(monkeypatch, package)
 
     _stub_module(monkeypatch, "tensorrt_llm._torch.autotuner", AutoTuner=_Dummy, autotune=_noop)
+    _stub_module(monkeypatch, "tensorrt_llm._torch.custom_ops.torch_custom_ops", MoERunner=_Dummy)
+    _stub_module(monkeypatch, "tensorrt_llm._torch.memory_buffer_utils", get_memory_buffers=_noop)
     _stub_module(monkeypatch, "tensorrt_llm._torch.model_config", ModelConfig=_Dummy)
     _stub_module(
         monkeypatch,
@@ -72,10 +76,21 @@ def _install_trtllm_stubs(monkeypatch):
     )
     _stub_module(
         monkeypatch,
-        "tensorrt_llm._torch.modules.fused_moe",
+        "tensorrt_llm._torch.moe.fused_moe",
+        DEFAULT_MOE_ACTIVATION=None,
+        ConfigurableMoE=_Dummy,
+        DeepSeekV3MoeRoutingMethod=_Dummy,
+        Llama4RenormalizeMoeRoutingMethod=_Dummy,
+        MiniMaxM2MoeRoutingMethod=_Dummy,
         RenormalizeMoeRoutingMethod=_Dummy,
+        SimpleActivation=_Dummy,
+        SiTuActivation=_Dummy,
+        SwigluActivation=_Dummy,
+        SwigluBiasActivation=_Dummy,
+        TritonFusedMoE=_Dummy,
         create_moe=_noop,
     )
+    _stub_module(monkeypatch, "tensorrt_llm._torch.utils", ActivationType=_Dummy)
     _stub_module(monkeypatch, "tensorrt_llm.mapping", Mapping=_Dummy)
     _stub_module(
         monkeypatch,
@@ -83,14 +98,19 @@ def _install_trtllm_stubs(monkeypatch):
         is_sm_100f=lambda sm_version=None: sm_version in (100, 103),
     )
     _stub_module(monkeypatch, "tensorrt_llm.models.modeling_utils", QuantAlgo=_Dummy(), QuantConfig=_Dummy)
+    _stub_module(monkeypatch, "tensorrt_llm._torch.pyexecutor")
+    _stub_module(monkeypatch, "tensorrt_llm._torch.pyexecutor.model_loader", initialize_dummy_weights=_noop)
     _stub_module(
         monkeypatch,
         "collector.helper",
         EXIT_CODE_RESTART=1,
+        FIRST_POINT_WARMUP_SECONDS=0.1,
+        MODEL_CONFIG_FETCH_HINT=MODEL_CONFIG_FETCH_HINT,
         balanced_logits=_noop,
         benchmark_with_power=_noop,
         get_sm_version=lambda: 100,
         log_perf=_noop,
+        model_config_path=model_config_path,
         power_law_logits_v3=_noop,
     )
 
@@ -135,11 +155,17 @@ def _install_vllm_stubs(monkeypatch):
     _stub_module(
         monkeypatch,
         "collector.helper",
+        FIRST_POINT_WARMUP_SECONDS=0.1,
+        MODEL_CONFIG_FETCH_HINT=MODEL_CONFIG_FETCH_HINT,
+        MOE_WEIGHT_MATRIX_SUFFIXES=("_weight",),
         balanced_logits=_noop,
         benchmark_with_power=_noop,
+        fill_dense_weight_=_noop,
         flashinfer_autotuned=_noop,
+        flashinfer_tuning_bucket=_noop,
         get_sm_version=lambda: 100,
         log_perf=_noop,
+        model_config_path=model_config_path,
         power_law_logits_v3=_noop,
     )
 
@@ -289,15 +315,20 @@ def test_vllm_sm90_repository_moe_getter_excludes_unconsumable_dsv4_cases(monkey
 
     # Every row plans its checkpoint's quant modes on every backend; vLLM
     # leaves out tp>1 with ep>1 (collector/skips.py). The count moves only
-    # with the model rows or the shared grid.
-    assert len(cases) == 2265
-    assert sum(len(case[1]) for case in cases) == 65685
+    # with the model rows or the shared grid. Qwen3.8-Flash-Next adds its two
+    # real MoE artifacts (bfloat16 base, fp8_block -FP8 alias) on the
+    # 2560/640, topk-10, 512-expert row: +84 cases / +2436 flat rows.
+    assert len(cases) == 2349
+    assert sum(len(case[1]) for case in cases) == 68121
     # MiniMax-M3's declared MoE geometry must be present as its own rows —
     # a generator defect could drop it while unrelated cases preserve the
     # aggregate counts above. (case[:8] = moe_type, num_tokens, hidden,
     # inter, topk, num_experts, tp, ep.)
     assert any(case[2] == 6144 and case[3] == 3072 and case[4] == 4 and case[5] == 128 for case in cases), (
         "MiniMax-M3 MoE row (6144/3072, topk4, 128 experts) missing from the vLLM SM90 getter"
+    )
+    assert any(case[2] == 2560 and case[3] == 640 and case[4] == 10 and case[5] == 512 for case in cases), (
+        "Qwen3.8-Flash-Next MoE row (2560/640, topk10, 512 experts) missing from the vLLM SM90 getter"
     )
     # Native artifacts stay excluded on SM90 (vLLM 0.24.0 serves them there
     # as Marlin W4A16, so the SM100-gated w4a8_mxfp4_mxfp8 label must not
@@ -426,7 +457,8 @@ def test_vllm_moe_resolves_dynamic_experts_inside_token_loop():
     token_loop = next(
         node
         for node in ast.walk(run_moe)
-        if isinstance(node, ast.For) and isinstance(node.target, ast.Name) and node.target.id == "num_tokens"
+        if isinstance(node, ast.For)
+        and any(isinstance(name, ast.Name) and name.id == "num_tokens" for name in ast.walk(node.target))
     )
 
     selected_leaf_calls = [

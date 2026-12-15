@@ -1,0 +1,1024 @@
+{
+  "dataset_revision": "03b404cad4ff213c7474aaa78838c178cf1bbe4a",
+  "baseline_head": "6cf5a25709a3b80b60e26be0d964caa79205dca8",
+  "source": "https://github.com/ai-dynamo/aisim/actions/runs/46729428290/job/142941706032",
+  "source_log_sha256": "a2b79335f1336e2c7c148f44bcbf81e8e30a75c54bf7a2c473a9d02689e2ead4",
+  "scope": "Exact backend fact slices reported by the hosted checker on the complete pinned dataset. No measurements or kernel mappings changed; new untraced labels remain unverified. Local Parquet download was denied by the broker; this is not a fresh local scan of the remote dataset.",
+  "changed_slices": 47,
+  "slices": [
+    {
+      "op_file": "gdn_perf",
+      "axes": [
+        "op_name",
+        "phase"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b200_sxm",
+      "op_name": "gdn",
+      "phase": "context",
+      "backends": [
+        "fla_triton",
+        "flashinfer",
+        "unverified"
+      ],
+      "kernel_sources": [
+        "causal_conv1d_fn",
+        "chunk_gated_delta_rule",
+        "flashinfer_chunk_gated_delta_rule"
+      ]
+    },
+    {
+      "op_file": "gdn_perf",
+      "axes": [
+        "op_name",
+        "phase"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b200_sxm",
+      "op_name": "gdn",
+      "phase": "generation",
+      "backends": [
+        "fla_triton",
+        "flashinfer",
+        "triton"
+      ],
+      "kernel_sources": [
+        "flashinfer_gated_delta_rule_decode",
+        "fused_qkvzba_causal_conv1d_update_contiguous",
+        "fused_recurrent_gated_delta_rule_packed_decode"
+      ]
+    },
+    {
+      "op_file": "gdn_perf",
+      "axes": [
+        "op_name",
+        "phase"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b300_sxm",
+      "op_name": "gdn",
+      "phase": "context",
+      "backends": [
+        "fla_triton",
+        "flashinfer",
+        "unverified"
+      ],
+      "kernel_sources": [
+        "causal_conv1d_fn",
+        "chunk_gated_delta_rule",
+        "flashinfer_chunk_gated_delta_rule"
+      ]
+    },
+    {
+      "op_file": "gdn_perf",
+      "axes": [
+        "op_name",
+        "phase"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b300_sxm",
+      "op_name": "gdn",
+      "phase": "generation",
+      "backends": [
+        "fla_triton",
+        "flashinfer",
+        "triton"
+      ],
+      "kernel_sources": [
+        "flashinfer_gated_delta_rule_decode",
+        "fused_qkvzba_causal_conv1d_update_contiguous",
+        "fused_recurrent_gated_delta_rule_packed_decode"
+      ]
+    },
+    {
+      "op_file": "gdn_perf",
+      "axes": [
+        "op_name",
+        "phase"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "gb300",
+      "op_name": "gdn",
+      "phase": "context",
+      "backends": [
+        "fla_triton",
+        "flashinfer",
+        "unverified"
+      ],
+      "kernel_sources": [
+        "causal_conv1d_fn",
+        "chunk_gated_delta_rule",
+        "flashinfer_chunk_gated_delta_rule"
+      ]
+    },
+    {
+      "op_file": "gdn_perf",
+      "axes": [
+        "op_name",
+        "phase"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "gb300",
+      "op_name": "gdn",
+      "phase": "generation",
+      "backends": [
+        "fla_triton",
+        "flashinfer",
+        "triton"
+      ],
+      "kernel_sources": [
+        "flashinfer_gated_delta_rule_decode",
+        "fused_qkvzba_causal_conv1d_update_contiguous",
+        "fused_recurrent_gated_delta_rule_packed_decode"
+      ]
+    },
+    {
+      "op_file": "gdn_perf",
+      "axes": [
+        "op_name",
+        "phase"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "h200_sxm",
+      "op_name": "gdn",
+      "phase": "generation",
+      "backends": [
+        "fla_triton",
+        "flashinfer",
+        "triton"
+      ],
+      "kernel_sources": [
+        "flashinfer_gated_delta_rule_decode",
+        "fused_qkvzba_causal_conv1d_update_contiguous",
+        "fused_recurrent_gated_delta_rule_packed_decode"
+      ]
+    },
+    {
+      "op_file": "mhc_module_perf",
+      "axes": [
+        "op_name",
+        "architecture"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b200_sxm",
+      "op_name": "combine",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang.gated_residual.hc_combine",
+        "sglang.gated_residual.hc_combine_apply",
+        "sglang.gated_residual.hc_combine_split"
+      ]
+    },
+    {
+      "op_file": "mhc_module_perf",
+      "axes": [
+        "op_name",
+        "architecture"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b200_sxm",
+      "op_name": "combine_and_normalize",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang.gated_residual.hc_combine+no_norm",
+        "sglang.gated_residual.hc_combine_apply_norm",
+        "sglang.gated_residual.hc_combine_split+no_norm"
+      ]
+    },
+    {
+      "op_file": "mhc_module_perf",
+      "axes": [
+        "op_name",
+        "architecture"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b200_sxm",
+      "op_name": "mix",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang.gated_residual.grouped_gemma_rmsnorm_jit+hc_mix_splitk",
+        "sglang.gated_residual.grouped_gemma_rmsnorm_jit+hc_mix_splitk+hc_combine_gate",
+        "sglang.gated_residual.grouped_gemma_rmsnorm_jit+torch_compile_mix"
+      ]
+    },
+    {
+      "op_file": "mhc_module_perf",
+      "axes": [
+        "op_name",
+        "architecture"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b200_sxm",
+      "op_name": "mix_prenormed",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang.gated_residual.hc_mix_splitk",
+        "sglang.gated_residual.hc_mix_splitk+hc_combine_gate",
+        "sglang.gated_residual.torch_compile_mix"
+      ]
+    },
+    {
+      "op_file": "mhc_module_perf",
+      "axes": [
+        "op_name",
+        "architecture"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b300_sxm",
+      "op_name": "combine",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang.gated_residual.hc_combine",
+        "sglang.gated_residual.hc_combine_apply",
+        "sglang.gated_residual.hc_combine_split"
+      ]
+    },
+    {
+      "op_file": "mhc_module_perf",
+      "axes": [
+        "op_name",
+        "architecture"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b300_sxm",
+      "op_name": "combine_and_normalize",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang.gated_residual.hc_combine+no_norm",
+        "sglang.gated_residual.hc_combine_apply_norm",
+        "sglang.gated_residual.hc_combine_split+no_norm"
+      ]
+    },
+    {
+      "op_file": "mhc_module_perf",
+      "axes": [
+        "op_name",
+        "architecture"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b300_sxm",
+      "op_name": "mix",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang.gated_residual.grouped_gemma_rmsnorm_jit+hc_mix_splitk",
+        "sglang.gated_residual.grouped_gemma_rmsnorm_jit+hc_mix_splitk+hc_combine_gate",
+        "sglang.gated_residual.grouped_gemma_rmsnorm_jit+torch_compile_mix"
+      ]
+    },
+    {
+      "op_file": "mhc_module_perf",
+      "axes": [
+        "op_name",
+        "architecture"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b300_sxm",
+      "op_name": "mix_prenormed",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang.gated_residual.hc_mix_splitk",
+        "sglang.gated_residual.hc_mix_splitk+hc_combine_gate",
+        "sglang.gated_residual.torch_compile_mix"
+      ]
+    },
+    {
+      "op_file": "mhc_module_perf",
+      "axes": [
+        "op_name",
+        "architecture"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "gb300",
+      "op_name": "combine",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang.gated_residual.hc_combine",
+        "sglang.gated_residual.hc_combine_apply",
+        "sglang.gated_residual.hc_combine_split"
+      ]
+    },
+    {
+      "op_file": "mhc_module_perf",
+      "axes": [
+        "op_name",
+        "architecture"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "gb300",
+      "op_name": "combine_and_normalize",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang.gated_residual.hc_combine+no_norm",
+        "sglang.gated_residual.hc_combine_apply_norm",
+        "sglang.gated_residual.hc_combine_split+no_norm"
+      ]
+    },
+    {
+      "op_file": "mhc_module_perf",
+      "axes": [
+        "op_name",
+        "architecture"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "gb300",
+      "op_name": "mix",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang.gated_residual.grouped_gemma_rmsnorm_jit+hc_mix_splitk",
+        "sglang.gated_residual.grouped_gemma_rmsnorm_jit+hc_mix_splitk+hc_combine_gate",
+        "sglang.gated_residual.grouped_gemma_rmsnorm_jit+torch_compile_mix"
+      ]
+    },
+    {
+      "op_file": "mhc_module_perf",
+      "axes": [
+        "op_name",
+        "architecture"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "gb300",
+      "op_name": "mix_prenormed",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang.gated_residual.hc_mix_splitk",
+        "sglang.gated_residual.hc_mix_splitk+hc_combine_gate",
+        "sglang.gated_residual.torch_compile_mix"
+      ]
+    },
+    {
+      "op_file": "mhc_module_perf",
+      "axes": [
+        "op_name",
+        "architecture"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "h200_sxm",
+      "op_name": "combine",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang.gated_residual.hc_combine",
+        "sglang.gated_residual.hc_combine_split"
+      ]
+    },
+    {
+      "op_file": "mhc_module_perf",
+      "axes": [
+        "op_name",
+        "architecture"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "h200_sxm",
+      "op_name": "combine_and_normalize",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang.gated_residual.hc_combine+no_norm",
+        "sglang.gated_residual.hc_combine_split+no_norm"
+      ]
+    },
+    {
+      "op_file": "mhc_module_perf",
+      "axes": [
+        "op_name",
+        "architecture"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "h200_sxm",
+      "op_name": "mix",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang.gated_residual.grouped_gemma_rmsnorm_jit+fused_hc_mix",
+        "sglang.gated_residual.grouped_gemma_rmsnorm_jit+torch_compile_mix"
+      ]
+    },
+    {
+      "op_file": "mhc_module_perf",
+      "axes": [
+        "op_name",
+        "architecture"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "h200_sxm",
+      "op_name": "mix_prenormed",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang.gated_residual.fused_hc_mix",
+        "sglang.gated_residual.torch_compile_mix"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b200_sxm",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "context",
+      "kv_cache_dtype": "bfloat16",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_qsa_context[triton_sparse_gqa]",
+        "sglang_qsa_context[triton_sparse_gqa_prefix]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b200_sxm",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "context",
+      "kv_cache_dtype": "fp8",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_qsa_context[triton_sparse_gqa]",
+        "sglang_qsa_context[triton_sparse_gqa_prefix]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b200_sxm",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "context",
+      "kv_cache_dtype": "none",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_ple_consume[general]",
+        "sglang_ple_gather[pinned_host_uva,float8_e4m3fn]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b200_sxm",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "generation",
+      "kv_cache_dtype": "bfloat16",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_qsa_decode[trtllm_sparse_fused_kv,indexer_overlap]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b200_sxm",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "generation",
+      "kv_cache_dtype": "fp8",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_qsa_decode[trtllm_sparse_fused_kv,indexer_overlap]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b200_sxm",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "generation",
+      "kv_cache_dtype": "none",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_ple_consume[decode_fast_path]",
+        "sglang_ple_gather[pinned_host_uva,float8_e4m3fn]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b300_sxm",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "context",
+      "kv_cache_dtype": "bfloat16",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_qsa_context[triton_sparse_gqa]",
+        "sglang_qsa_context[triton_sparse_gqa_prefix]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b300_sxm",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "context",
+      "kv_cache_dtype": "fp8",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_qsa_context[triton_sparse_gqa]",
+        "sglang_qsa_context[triton_sparse_gqa_prefix]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b300_sxm",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "context",
+      "kv_cache_dtype": "none",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_ple_consume[general]",
+        "sglang_ple_gather[pinned_host_uva,float8_e4m3fn]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b300_sxm",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "generation",
+      "kv_cache_dtype": "bfloat16",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_qsa_decode[trtllm_sparse_fused_kv,indexer_overlap]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b300_sxm",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "generation",
+      "kv_cache_dtype": "fp8",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_qsa_decode[trtllm_sparse_fused_kv,indexer_overlap]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "b300_sxm",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "generation",
+      "kv_cache_dtype": "none",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_ple_consume[decode_fast_path]",
+        "sglang_ple_gather[pinned_host_uva,float8_e4m3fn]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "gb300",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "context",
+      "kv_cache_dtype": "bfloat16",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_qsa_context[triton_sparse_gqa]",
+        "sglang_qsa_context[triton_sparse_gqa_prefix]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "gb300",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "context",
+      "kv_cache_dtype": "fp8",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_qsa_context[triton_sparse_gqa]",
+        "sglang_qsa_context[triton_sparse_gqa_prefix]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "gb300",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "context",
+      "kv_cache_dtype": "none",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_ple_consume[general]",
+        "sglang_ple_gather[pinned_host_uva,float8_e4m3fn]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "gb300",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "generation",
+      "kv_cache_dtype": "bfloat16",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_qsa_decode[trtllm_sparse_fused_kv,indexer_overlap]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "gb300",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "generation",
+      "kv_cache_dtype": "fp8",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_qsa_decode[trtllm_sparse_fused_kv,indexer_overlap]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "gb300",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "generation",
+      "kv_cache_dtype": "none",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_ple_consume[decode_fast_path]",
+        "sglang_ple_gather[pinned_host_uva,float8_e4m3fn]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "h200_sxm",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "context",
+      "kv_cache_dtype": "bfloat16",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_qsa_context[triton_sparse_gqa]",
+        "sglang_qsa_context[triton_sparse_gqa_prefix]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "h200_sxm",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "context",
+      "kv_cache_dtype": "fp8",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_qsa_context[triton_sparse_gqa]",
+        "sglang_qsa_context[triton_sparse_gqa_prefix]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "h200_sxm",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "context",
+      "kv_cache_dtype": "none",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_ple_consume[general]",
+        "sglang_ple_gather[pinned_host_uva,float8_e4m3fn]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "h200_sxm",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "generation",
+      "kv_cache_dtype": "bfloat16",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_qsa_decode[varlen[sglang.srt.layers.attention.qwen_sparse_attn_backend],indexer_overlap]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "h200_sxm",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "generation",
+      "kv_cache_dtype": "fp8",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_qsa_decode[varlen[sglang.srt.layers.attention.qwen_sparse_attn_backend],indexer_overlap]"
+      ]
+    },
+    {
+      "op_file": "qwen38_module_perf",
+      "axes": [
+        "op_name",
+        "architecture",
+        "phase",
+        "kv_cache_dtype"
+      ],
+      "framework": "sglang",
+      "version": "0.5.23",
+      "system": "h200_sxm",
+      "op_name": "qwen38_module",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "phase": "generation",
+      "kv_cache_dtype": "none",
+      "backends": [
+        "unverified"
+      ],
+      "kernel_sources": [
+        "sglang_ple_consume[decode_fast_path]",
+        "sglang_ple_gather[pinned_host_uva,float8_e4m3fn]"
+      ]
+    }
+  ]
+}

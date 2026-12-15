@@ -9,7 +9,9 @@
 mod core;
 mod g3_offload;
 mod host_offload;
+mod interface;
 mod kvcr;
+mod kvcr_g3;
 mod policy;
 mod request;
 

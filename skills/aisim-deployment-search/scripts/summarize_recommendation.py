@@ -9,7 +9,7 @@ feasible candidate of each deployment mode, and the candidates that were not
 selected, always saying how many rows were left out.
 
 Usage:
-  summarize_recommendation.py OUT_DIR [--top N] [--best-per-mode] [--json]
+  summarize_recommendation.py OUT_DIR [--top N] [--best-per-mode] [--require-all-requests N] [--json]
   summarize_recommendation.py OUT_DIR --export CANDIDATE_ID --to FILE.yaml
 
 This file is shipped identically in aisim-deployment-search and
@@ -26,6 +26,18 @@ import sys
 from pathlib import Path
 
 REJECTED_SHOWN = 10
+# Scalar objective directions in the skill's pinned AISim 0.14.0 release.
+PARETO_MAXIMIZE = {
+    "throughput": True,
+    "throughput_per_gpu": True,
+    "throughput_per_user": True,
+    "goodput": True,
+    "goodput_per_gpu": True,
+    "ttft": False,
+    "e2e_latency": False,
+    "min_gpus": False,
+}
+DEFAULT_PARETO_OBJECTIVES = ["throughput_per_gpu", "throughput_per_user"]
 
 
 def _num(value):
@@ -88,7 +100,7 @@ def fmt(v, p=1):
 
 
 def line(r: dict) -> str:
-    head = f"#{r['rank']}" if r["rank"] is not None else "(not in selected view)"
+    head = f"#{r['rank']}" if r["rank"] is not None else "(absent from original view)"
     where = r["config_file"] or f"candidate {r['candidate_id']}"
     return (
         f"{head} {where} | {r['backend']} | {r['shape']} | gpus={r['used_gpus']} | score={fmt(r['score'])}"
@@ -158,10 +170,68 @@ def validate_result(result) -> None:
         raise ValueError("top_n and pareto_front cannot both be populated")
 
 
+def rank_eligible(result: dict, candidates: list[dict]) -> list[dict]:
+    """Recompute the frontier from recorded vectors after request-count filtering."""
+    goal = result
+    for key in ("provenance", "config", "goal"):
+        goal = goal.get(key, {})
+        if not isinstance(goal, dict):
+            raise ValueError("Pareto goal metadata must be an object")
+    is_pareto = (
+        goal.get("target") == "pareto"
+        or bool(result["views"].get("pareto_front"))
+        or any(c.get("objectives") is not None for c in result["candidates"])
+    )
+    if not is_pareto:
+        return sorted(candidates, key=lambda c: c["score"], reverse=True)
+    if goal.get("target") != "pareto":
+        raise ValueError("Pareto filtering requires provenance.config.goal with target 'pareto'")
+    objectives = goal.get("pareto_objectives")
+    if objectives is None:
+        objectives = DEFAULT_PARETO_OBJECTIVES
+    if (
+        not isinstance(objectives, list)
+        or len(objectives) < 2
+        or any(not isinstance(name, str) or name not in PARETO_MAXIMIZE for name in objectives)
+        or len(set(objectives)) != len(objectives)
+    ):
+        raise ValueError("Pareto objectives must be distinct scalar targets supported by AISim 0.14.0")
+    points = []
+    for candidate in candidates:
+        values = candidate.get("objectives")
+        if not isinstance(values, dict) or any(_num(values.get(name)) is None for name in objectives):
+            raise ValueError(f"{candidate['candidate_id']}: Pareto filtering requires finite recorded objective values")
+        # Normalize only for dominance and tie-breaking, never recompute performance.
+        vector = tuple(values[name] if PARETO_MAXIMIZE[name] else -values[name] for name in objectives)
+        points.append((candidate, vector))
+    frontier = [
+        (candidate, vector)
+        for candidate, vector in points
+        if not any(other != vector and all(a >= b for a, b in zip(other, vector, strict=True)) for _, other in points)
+    ]
+    # The producer traces the last objective from low to high. Preserve its
+    # deterministic tie-breaks over the other objectives, GPU count and config.
+    frontier.sort(
+        key=lambda point: (
+            point[0]["objectives"][objectives[-1]],
+            tuple(-value for value in point[1][:-1]),
+            point[0]["used_gpus"],
+            json.dumps(point[0]["config"], sort_keys=True, separators=(",", ":")),
+        )
+    )
+    return [candidate for candidate, _ in frontier]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("output_dir")
     ap.add_argument("--top", type=int, default=5)
+    ap.add_argument(
+        "--require-all-requests",
+        type=int,
+        metavar="N",
+        help="rank only candidates that completed all N expected requests within the configured SLA",
+    )
     ap.add_argument(
         "--best-per-mode",
         action="store_true",
@@ -171,6 +241,8 @@ def main() -> int:
     ap.add_argument("--export", metavar="CANDIDATE_ID", help="write this candidate's concrete prediction config")
     ap.add_argument("--to", metavar="FILE", help="destination for --export")
     a = ap.parse_args()
+    if a.require_all_requests is not None and a.require_all_requests <= 0:
+        ap.error("--require-all-requests needs a positive request count")
 
     path = Path(a.output_dir) / "recommendation.json"
     if not path.is_file():
@@ -188,6 +260,16 @@ def main() -> int:
         return 2
     cands = d["candidates"]
     by_id = {c["candidate_id"]: c for c in cands}
+    feasible = [c for c in cands if c["status"] == "feasible"]
+    eligible = feasible
+    if a.require_all_requests is not None:
+        eligible = [
+            c
+            for c in feasible
+            if c.get("metrics", {}).get("goodput_completed_requests") == a.require_all_requests
+            and c["metrics"].get("completed_requests") == a.require_all_requests
+            and _num(c["metrics"].get("num_requests")) == a.require_all_requests
+        ]
 
     if a.export:
         if not a.to:
@@ -195,6 +277,12 @@ def main() -> int:
         c = by_id.get(a.export)
         if c is None or c.get("status") != "feasible" or not c.get("prediction_config"):
             print(f"error: {a.export} is not a feasible candidate with a prediction config", file=sys.stderr)
+            return 2
+        if a.require_all_requests is not None and c not in eligible:
+            print(
+                f"error: {a.export} does not have {a.require_all_requests} proven SLA-compliant requests",
+                file=sys.stderr,
+            )
             return 2
         import yaml  # provided by aisim's dependencies
 
@@ -205,36 +293,40 @@ def main() -> int:
     views = d.get("views") or {}
     view_name = "top_n" if views.get("top_n") else ("pareto_front" if views.get("pareto_front") else None)
     order = views.get(view_name) or []
-    selected = [row(by_id[cid], i, f"recommendations/{i:04d}.yaml") for i, cid in enumerate(order, 1)]
+    rank_of = {cid: i for i, cid in enumerate(order, 1)}
+
+    def result_row(candidate):
+        rank = rank_of.get(candidate["candidate_id"])
+        return row(candidate, rank, f"recommendations/{rank:04d}.yaml" if rank is not None else None)
+
+    if a.require_all_requests is None:
+        selected = [result_row(by_id[cid]) for cid in order]
+    else:
+        # The original top-N may omit the best candidate that meets the per-request SLA.
+        view_name = "all_requests_meet_sla"
+        try:
+            selected = [result_row(c) for c in rank_eligible(d, eligible)]
+        except ValueError as exc:
+            print(f"error: cannot rank eligible candidates: {exc}", file=sys.stderr)
+            return 2
     shown = selected[: a.top]
-    selected_ids = set(order)
-    feasible_unselected = [c for c in cands if c.get("status") == "feasible" and c["candidate_id"] not in selected_ids]
+    feasible_unselected = len(feasible) - len(selected)
     rejected = [c for c in cands if c.get("status") != "feasible"]
 
     best_per_mode = {}
     if a.best_per_mode:
-        rank_of = {cid: i for i, cid in enumerate(order, 1)}
-        for c in cands:
-            if c.get("status") != "feasible" or _num(c.get("score")) is None:
-                continue
+        for c in eligible:
             mode = (c.get("config") or {}).get("deployment_mode")
             if mode not in best_per_mode or c["score"] > best_per_mode[mode]["score"]:
                 best_per_mode[mode] = c
-        best_per_mode = {
-            mode: row(
-                c,
-                rank_of.get(c["candidate_id"]),
-                f"recommendations/{rank_of[c['candidate_id']]:04d}.yaml" if c["candidate_id"] in rank_of else None,
-            )
-            for mode, c in best_per_mode.items()
-        }
+        best_per_mode = {mode: result_row(c) for mode, c in best_per_mode.items()}
 
     summary = {
         "counts": d.get("counts", {}),
         "selected_view": view_name,
         "selected_total": len(selected),
         "selected_shown": len(shown),
-        "feasible_not_in_selected_view": len(feasible_unselected),
+        "feasible_not_in_selected_view": feasible_unselected,
         "not_feasible_total": len(rejected),
         "not_feasible_shown": min(len(rejected), REJECTED_SHOWN),
     }
@@ -247,6 +339,9 @@ def main() -> int:
         }
         for c in rejected[:REJECTED_SHOWN]
     ]
+    if a.require_all_requests is not None:
+        summary["required_sla_compliant_requests"] = a.require_all_requests
+        summary["feasible_without_required_counts"] = len(feasible) - len(eligible)
 
     if a.json:
         json.dump(
@@ -263,6 +358,11 @@ def main() -> int:
         return 0
 
     print("counts:", ", ".join(f"{k}={v}" for k, v in summary["counts"].items()))
+    if a.require_all_requests is not None:
+        print(
+            f"{len(eligible)} of {len(feasible)} feasible candidates completed "
+            f"all {a.require_all_requests} requests within SLA"
+        )
     print(f"selected view: {view_name or 'none'}; showing {len(shown)} of {len(selected)} selected")
     for r in shown:
         print(line(r))
@@ -272,8 +372,8 @@ def main() -> int:
             print(f"  {mode}: {line(r)}")
             if r["config_file"] is None:
                 print(f"    no YAML was written for it; export with --export {r['candidate_id']} --to best-{mode}.yaml")
-    if feasible_unselected:
-        print(f"{len(feasible_unselected)} feasible candidate(s) are not in the selected view")
+    if feasible_unselected and a.require_all_requests is None:
+        print(f"{feasible_unselected} feasible candidate(s) are not in the selected view")
     print(f"not feasible: {len(rejected)} (showing {min(len(rejected), REJECTED_SHOWN)})")
     for r in not_feasible:
         print(f"  {r['candidate_id']} {r['status']} {r['reason_category']}: {r['reason']}")

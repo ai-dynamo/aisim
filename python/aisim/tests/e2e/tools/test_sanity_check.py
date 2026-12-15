@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from aisim.sdk.perf_database import (
+from aisim_core.sdk.perf_database import (
     get_latest_database_version,
     get_supported_databases,
 )
@@ -163,7 +163,7 @@ def test_selector_system_yaml_expands_to_all_system_backends():
 def test_selector_ignores_unrelated_and_unknown_paths():
     combos = _combos_from_changed_paths(
         [
-            "python/aisim/src/aisim/legacy_cli/main.py",
+            "python/aisim/src/aisim/predict.py",
             "README.md",
             "python/aisim/src/aisim_core/systems/support_matrix/foo.yaml",
             "python/aisim/src/aisim_core/systems/data/unknown_system/gemm/trtllm/1.0/gemm_perf.parquet",
@@ -208,9 +208,9 @@ FULL_MATRIX_TRIGGER_PATHS = [
     "python/aisim/tests/e2e/tools/test_sanity_check.py",
 ]
 DIFF_SCOPED_PATHS = [
-    "python/aisim/src/aisim_core/systems/data/gb200/gemm/trtllm/1.3.0rc20/gemm_perf.parquet",
+    # Operation tables are no longer packaged, so a data file is not a repository path to select on.
     "python/aisim/src/aisim_core/systems/gb200.yaml",
-    "python/aisim/src/aisim/legacy_cli/main.py",
+    "python/aisim/src/aisim/predict.py",
 ]
 
 

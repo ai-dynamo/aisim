@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Iterable, Sequence
 from contextlib import ExitStack
@@ -36,6 +37,29 @@ from .package_identity import PROGRAM_ENVIRONMENT, program_name
 from .resources import ResourceLimitError, descendants_of, discover_host, resolve_budget
 
 _CONTEXT = "_AISIM_SUPERVISED_BUDGET"
+# An opt-in lifetime binding for callers that detach the CLI supervisor.
+PARENT_PROCESS_ENVIRONMENT = "_AISIM_PARENT_PROCESS"
+# An opt-in cancellation marker for detached callers, independent of inherited
+# signal dispositions. Consume it here rather than forwarding it to workers.
+CANCELLATION_FILE_ENVIRONMENT = "_AISIM_CANCELLATION_FILE"
+# Detached callers can retain worker ownership even if this supervisor dies
+# during launch. The worker registers itself before executing the workload.
+WORKER_REGISTRATION_FD_ENVIRONMENT = "_AISIM_WORKER_REGISTRATION_FD"
+_REGISTER_WORKER = """
+import json
+import os
+import sys
+import psutil
+
+fd = int(sys.argv[1])
+process = psutil.Process()
+record = json.dumps((process.pid, process.create_time())) + '\\n'
+os.write(fd, record.encode())
+os.close(fd)
+os.execvp(sys.argv[2], sys.argv[2:])
+"""
+# Mirrors aisim_core.data.default_systems.DOWNLOAD_MARKER_ENV without importing the data layer here.
+_DOWNLOAD_MARKER = "_AISIM_DOWNLOAD_MARKER"
 _THREAD_VARIABLES = (
     "OMP_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
@@ -50,6 +74,10 @@ _THREAD_VARIABLES = (
 )
 _POLL_SECONDS = 0.05
 _GRACE_SECONDS = 2.0
+# A candidate retains the complete calibrated estimator identity in several
+# public fields. Layer-wise routing profiles can exceed 1 MiB per candidate.
+_CHECKPOINT_RECORD_BYTES = 8 * 1024 * 1024
+_CHECKPOINT_TOTAL_BYTES = 64 * 1024 * 1024
 
 
 def in_supervised_process() -> bool:
@@ -67,7 +95,9 @@ def checkpoint(event: str, value: dict[str, Any]) -> None:
         return
     record = json.dumps({"event": event, "value": value}, allow_nan=False) + "\n"
     path = Path(budget["events_path"])
-    if len(record) > 1024 * 1024 or (path.exists() and path.stat().st_size + len(record) > 64 * 1024 * 1024):
+    if len(record) > _CHECKPOINT_RECORD_BYTES or (
+        path.exists() and path.stat().st_size + len(record) > _CHECKPOINT_TOTAL_BYTES
+    ):
         raise ResourceLimitError("execution evidence exceeds the bounded checkpoint budget")
     with path.open("a", encoding="utf-8") as target:
         target.write(record)
@@ -274,15 +304,32 @@ def _run_process(
         exc.plan = {"host": asdict(host) if host is not None else None, "budget": budget, **exc.plan}
         raise
     env = dict(os.environ)
+    # Consume the binding here: workers and nested supervisors must not inherit
+    # it. Creation time also binds a delayed launch after the parent's PID reuse.
+    parent_identity = env.pop(PARENT_PROCESS_ENVIRONMENT, None)
+    cancellation_file = env.pop(CANCELLATION_FILE_ENVIRONMENT, None)
+    registration_fd = env.pop(WORKER_REGISTRATION_FD_ENVIRONMENT, None)
+    cancellation_path = Path(cancellation_file) if cancellation_file is not None else None
+    parent = None
+    if parent_identity is not None:
+        parent_pid, parent_created = json.loads(parent_identity)
+        try:
+            candidate = psutil.Process(parent_pid)
+            if candidate.create_time() == parent_created:
+                parent = candidate
+        except psutil.NoSuchProcess:
+            pass
     env.update(dict.fromkeys(_THREAD_VARIABLES, "1"))
     env["TOKENIZERS_PARALLELISM"] = "false"
     # Preserve the invoked CLI in parser errors from the supervised worker.
     env[PROGRAM_ENVIRONMENT] = program_name()
     events_path = directory / "events.jsonl"
     ready_path = directory / "ready"
+    download_path = directory / "downloading"
     env[_CONTEXT] = json.dumps(
         {**budget, "supervisor_pid": os.getpid(), "events_path": str(events_path), "ready_path": str(ready_path)}
     )
+    env[_DOWNLOAD_MARKER] = str(download_path)
     pass_fds: tuple[int, ...] = ()
     env.pop(OUTPUT_LOCK_FD_ENVIRONMENT, None)
     if output_lock is not None:
@@ -290,15 +337,59 @@ def _run_process(
         # directory stays locked through its writes even if this process exits.
         env[OUTPUT_LOCK_FD_ENVIRONMENT] = str(output_lock)
         pass_fds = (output_lock,)
+    worker_command = list(command)
+    if registration_fd is not None:
+        registration_fd = int(registration_fd)
+        pass_fds += (registration_fd,)
+        worker_command = [sys.executable, "-c", _REGISTER_WORKER, str(registration_fd), *worker_command]
     started = time.monotonic()
-    process = subprocess.Popen(list(command), env=env, start_new_session=os.name == "posix", pass_fds=pass_fds)
-    tree = OwnedTree(process)
+    process = tree = None
     peak = 0
     reason = ""
     status = "completed"
     shutdown_started: float | None = None
+    init_started = started
+    launch_cancelled = False
+    previous_sigint = None
+
+    def cancel_launch(_signum, _frame):
+        nonlocal launch_cancelled
+        launch_cancelled = True
+
     try:
+        try:
+            # SIGINT must not unwind Popen before it returns the worker's PID,
+            # or OwnedTree before the cleanup below owns that detached worker.
+            # Preserve ignored/custom handlers and calls from non-main threads.
+            if (
+                threading.current_thread() is threading.main_thread()
+                and signal.getsignal(signal.SIGINT) == signal.default_int_handler
+            ):
+                previous_sigint = signal.signal(signal.SIGINT, cancel_launch)
+            try:
+                process = subprocess.Popen(
+                    worker_command, env=env, start_new_session=os.name == "posix", pass_fds=pass_fds
+                )
+            finally:
+                if registration_fd is not None:
+                    # Only the new worker keeps the writer. EOF tells the caller
+                    # every launch has registered or exited, even if we die here.
+                    os.close(registration_fd)
+            tree = OwnedTree(process)
+        finally:
+            if previous_sigint is not None:
+                signal.signal(signal.SIGINT, previous_sigint)
+        if launch_cancelled:
+            raise KeyboardInterrupt
         while True:
+            # Check after launch ownership is established too: a cancellation
+            # during Popen must close the new worker rather than orphan it.
+            if cancellation_path is not None and cancellation_path.exists():
+                reason, status = "execution cancelled", "cancelled"
+                break
+            if parent_identity is not None and (parent is None or not _live(parent)):
+                reason, status = "execution parent exited", "cancelled"
+                break
             current = discover_host()
             rss = current.process_memory_bytes + tree.sample()
             peak = max(peak, rss)
@@ -308,7 +399,10 @@ def _run_process(
             if current.available_memory_bytes < budget["reserved_host_memory_bytes"]:
                 reason, status = "available host memory fell below reserved headroom", "resource_limited"
                 break
-            if not ready_path.exists() and time.monotonic() - started > policy.initialization_timeout_seconds:
+            if download_path.exists():
+                # A first-use dataset download is a transfer, not a hung start: the deadline restarts when it ends.
+                init_started = time.monotonic()
+            if not ready_path.exists() and time.monotonic() - init_started > policy.initialization_timeout_seconds:
                 reason, status = "execution initialization timed out", "timed_out"
                 break
             if ready_path.exists() and ready_path.read_text() == "shutdown":
@@ -325,26 +419,33 @@ def _run_process(
                 break
             time.sleep(_POLL_SECONDS)
     except KeyboardInterrupt:
+        if tree is None:
+            raise
         reason, status = "execution cancelled", "cancelled"
     except (psutil.Error, OSError, ResourceLimitError) as exc:
+        if tree is None:
+            raise
         reason, status = f"cannot monitor execution resources: {exc}", "resource_limited"
     finally:
-        tree.close()
+        if tree is not None:
+            tree.close()
+    events_truncated = False
     if events_output is not None and events_path.exists():
         # Copy only complete records after workers have stopped. A final partial
         # write interrupted by termination must not masquerade as a finished event.
         target_path = Path(events_output)
         target_path.parent.mkdir(parents=True, exist_ok=True)
         with target_path.open("x", encoding="utf-8") as target, events_path.open(encoding="utf-8") as source:
-            while line := source.readline(1024 * 1024 + 1):
-                if not line.endswith("\n") or len(line) > 1024 * 1024:
+            while line := source.readline(_CHECKPOINT_RECORD_BYTES + 1):
+                if not line.endswith("\n") or len(line) > _CHECKPOINT_RECORD_BYTES:
+                    events_truncated = True
                     break
                 target.write(line)
     code = process.returncode
     if status == "completed" and code:
         status = "resource_limited" if code == 3 else "failed"
         reason = f"execution process exited with status {code}"
-    return {
+    report = {
         "schema_version": 1,
         "status": status,
         "reason": reason,
@@ -356,6 +457,9 @@ def _run_process(
         "thread_limit_per_runtime": 1,
         "termination_complete": True,
     }
+    if events_truncated:
+        report["partial_evidence_truncated"] = True
+    return report
 
 
 def _save_report(output: str, filename: str, report: dict[str, Any], *, overwrite: bool) -> None:
@@ -431,6 +535,16 @@ def _main(argv: Sequence[str] | None, cleanup: ExitStack) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     args = parser.parse_args(arguments)
+    if args.command in ("data", "fetch", "init"):
+        # Dataset commands download for minutes and need no execution supervision.
+        from .data_cli import run_data_command
+
+        if args.command != "data":
+            args.data_command = args.command
+        try:
+            return run_data_command(args)
+        except KeyboardInterrupt:
+            return 130
     if args.command == "onboard":
         from .support.cli import run_support_command
 
@@ -616,6 +730,21 @@ def _main(argv: Sequence[str] | None, cleanup: ExitStack) -> int:
         return 1 if code < 0 else code
 
 
+def _parent_transfer_budget(budget: dict[str, Any]) -> int:
+    """Bound serialized bytes with the existing 64x JSON expansion allowance."""
+    host = discover_host()
+    return (
+        max(
+            0,
+            min(
+                host.available_memory_bytes - budget["reserved_host_memory_bytes"],
+                budget["memory_limit_bytes"] - host.process_memory_bytes,
+            ),
+        )
+        // 64
+    )
+
+
 def supervised_recommendation(config, kwargs):
     from .sweeper.result import SweepResult
 
@@ -652,11 +781,24 @@ def supervised_recommendation(config, kwargs):
                 events = root / "events.jsonl"
                 report["partial_events"] = []
                 if events.exists():
-                    with events.open() as source:
+                    try:
+                        transfer_bytes = min(_CHECKPOINT_TOTAL_BYTES, _parent_transfer_budget(report["budget"]))
+                    except ResourceLimitError:
+                        report["partial_evidence_truncated"] = True
+                        raise ResourceLimitError(message, plan=report) from None
+                    with events.open(encoding="utf-8") as source:
                         retained_bytes = 0
-                        for line in source:
+                        # Read at most the remaining allowance plus one character
+                        # to distinguish EOF from an unsafe next record.
+                        while line := source.readline(
+                            min(_CHECKPOINT_RECORD_BYTES, transfer_bytes - retained_bytes) + 1
+                        ):
                             retained_bytes += len(line)
-                            if retained_bytes > 1024 * 1024:
+                            if (
+                                not line.endswith("\n")
+                                or len(line) > _CHECKPOINT_RECORD_BYTES
+                                or retained_bytes > transfer_bytes
+                            ):
                                 report["partial_evidence_truncated"] = True
                                 break
                             report["partial_events"].append(json.loads(line))
@@ -665,15 +807,7 @@ def supervised_recommendation(config, kwargs):
                 raise KeyboardInterrupt
             raise RuntimeError(message)
         # Bound parent-side JSON expansion before loading any result bytes.
-        host = discover_host()
-        safe_bytes = max(
-            0,
-            min(
-                host.available_memory_bytes - report["budget"]["reserved_host_memory_bytes"],
-                report["budget"]["memory_limit_bytes"] - host.process_memory_bytes,
-            ),
-        )
-        if result.stat().st_size * 64 > safe_bytes:
+        if result.stat().st_size > _parent_transfer_budget(report["budget"]):
             raise ResourceLimitError(
                 "recommendation result exceeds the bounded parent transfer budget",
                 plan={

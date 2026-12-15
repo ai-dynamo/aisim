@@ -37,10 +37,10 @@ Fixture style follows ``test_gdn_donor_fill_pins.py`` (direct ``get_database``
 
 import pytest
 
-from aisim.sdk.perf_database import get_database
 from aisim_core.sdk.operations.mamba import GDNKernel
+from aisim_core.sdk.perf_database import get_database
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("raw_data_coordinates")]
 
 # Arbitrary synthetic shape for the pure-SOL formula tests below (no data
 # lookup involved — see ``database_mode="SOL"``), same convention as

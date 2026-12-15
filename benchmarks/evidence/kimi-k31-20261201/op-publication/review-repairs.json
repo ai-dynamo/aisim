@@ -1,0 +1,26 @@
+{
+  "repairs": [
+    "Preserve local checkpoint quantization sidecar and path-aware KV sizing.",
+    "Require explicit state geometry for fitted NemotronH and Qwen3.5 recurrent families, including registered wrappers.",
+    "Pass attention backend into AFD prefill transfer geometry; normalize unknown snapshot sentinel.",
+    "Synchronize documented attention backend choices."
+  ],
+  "validation": {
+    "rust_fitted_replay_metadata": {
+      "passed": 2,
+      "command": "cargo test -p aisim-core --features embed-python --locked --lib fitted_replay_metadata"
+    },
+    "local_quantization_sidecar": {
+      "passed": 5,
+      "selection": "Sidecar-only and inline quantization across backends plus mutable local Llama4 config with malformed optional vision metadata."
+    },
+    "sweeper_deployment": {
+      "passed": 53,
+      "file": "tests/sweeper/test_deploy.py"
+    },
+    "rustfmt": "passed",
+    "ruff": "passed"
+  },
+  "test_fixture_updates": "Existing Sweeper fixtures now declare required context length/dtype and include the systems_paths coordinate already forwarded after main integration. No numerical expectation changed.",
+  "scope": "Author-reported CPU correctness checks; not Full CI, reviewer approval or serving accuracy."
+}

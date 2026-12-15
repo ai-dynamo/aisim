@@ -284,6 +284,7 @@ def main() -> int:
                 "num_requests": _finite(m.get("num_requests")),
                 "completed_requests": _finite(m.get("completed_requests")),
                 "sla_compliant_requests": _finite(m.get("goodput_completed_requests")),
+                "sla_compliant_output_tok_s": _finite(m.get("goodput_output_throughput_tok_s")),
                 "goodput_rps": good,
                 "goodput_share": share,
                 "mean_ttft_ms": _finite(m.get("mean_ttft_ms")),

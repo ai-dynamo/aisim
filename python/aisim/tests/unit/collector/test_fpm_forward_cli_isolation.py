@@ -12,7 +12,9 @@ from types import SimpleNamespace
 
 import pytest
 from collector.fpm_forward.config import add_fpm_generator_arguments, reject_fpm_arguments_without_fpm
-from collector.fpm_forward.entry import _load_generator_overrides, resolve_inputs, run_resolved
+from collector.fpm_forward.entry import _load_generator_overrides, resolve_inputs, resolve_run_inputs, run_resolved
+
+from tests.private_configs import require_model_config
 
 pytestmark = pytest.mark.unit
 
@@ -199,6 +201,7 @@ def test_abbreviated_ops_spelling_selects_fpm_without_traceback(tmp_path):
     """argparse resolves --op=fpm_forward to --ops via prefix abbreviation; the
     FPM deployment flags must be registered no matter how the op spelling
     reaches argv (the retired argv pre-scan missed this form and crashed)."""
+    require_model_config("nvidia/GLM-5.2-NVFP4")  # a child process loads it
 
     command = [
         sys.executable,
@@ -227,6 +230,7 @@ def test_abbreviated_ops_spelling_selects_fpm_without_traceback(tmp_path):
 
 
 def test_dedicated_fpm_entrypoint_prints_frozen_plan_without_shared_ops_cli():
+    require_model_config("nvidia/GLM-5.2-NVFP4")  # a child process loads it
     command = [
         sys.executable,
         "-m",
@@ -309,6 +313,19 @@ def test_generator_arguments_without_fpm_op_fail_closed(tmp_path):
     assert "require --ops fpm_forward" in completed.stderr
     assert "--namespace" in completed.stderr
     assert "Traceback" not in completed.stderr
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_run_inputs_refuse_a_cell_limit_below_one_before_a_plan_is_resolved(monkeypatch, limit):
+    resolved = []
+    inputs = (object(), {})
+    monkeypatch.setattr("collector.fpm_forward.entry.resolve_inputs", lambda *args: resolved.append(args) or inputs)
+    with pytest.raises(ValueError, match="^fpm_forward --limit must be a positive cell count$"):
+        resolve_run_inputs(SimpleNamespace(limit=limit, smoke=True), None)
+    assert resolved == []
+    # A limit of one cell is the smallest that resolves.
+    assert resolve_run_inputs(SimpleNamespace(limit=1, smoke=True, resume=False), None) == inputs
+    assert len(resolved) == 1
 
 
 def test_resolved_execution_preserves_runtime_failure(monkeypatch):

@@ -16,6 +16,7 @@ queries, Replay feature support, and measured accuracy are separate results.
 | `op_level` + `SOL` | Analytical operation and system specifications | Lower-bound modeling does not certify a serving runtime or kernel accuracy. |
 | `fpm_interpolation`, `method: direct` | Verified architecture metadata, resource profile, genuine phase measurements | Exact identity and measured brackets; no out-of-domain extrapolation or analytical graph. |
 | `fpm_interpolation`, `method: sol` | Registered analytical model and matching forward table/sidecar | Only the implemented SOL transfer domain; not every analytical operation is supported by the FPM SOL evaluator. |
+| Replay step power | Published active watts and a configured `wait_power_w` for each role with positive in-pass attention-DP wait | FPM and op-level engine Replay report estimated [step watts and wait time](power.md). Legacy aggregate reports active power. |
 | FPM Replay and legacy aggregate power | Supported non-speculative schema-v8 measurements and at least 90% active-time coverage | Mixed-step watts are **unqualified** pending measured validation. A mixed decode marginal requires measured power for the target and the selected KV-floor baseline. |
 | `fpm_regression` | Valid observed iterations for the selected workload store | Cold or unusable stores return no nonempty prediction. One ready store does not train another. |
 | `fpm_learned` | Explicit selection with `fallback_policy: deny` and exactly one inference artifact or checkpoint; online adaptation requires a training/runtime checkpoint, and the causal selector requires a training seed | Standalone canonical API with complete per-iteration `ForwardPassMetrics`; absent learned stores return `None`. Replay, engine CLI prediction/recommendation, and Sweeper timing price each pass with one iteration query and require the role's forest stores; latency-only. |
@@ -60,6 +61,23 @@ marks every row of this checkpoint `FAIL` with `ENCODER_UNSUPPORTED`,
 because the export declares a vision encoder that AISim does not
 model; the SDK tests cover the text path.
 
+Nemotron shortcut checkpoints that declare `Nemotron4ForConditionalGeneration`
+(vLLM `nemotron_shortcut`) build from the nested `text_config`. AISim reads
+the layer kinds — gated delta product (GDP) mixers, attention (sparse, with a
+128-dim indexer, when the config sets `index_topk`), dense MLP and shortcut
+latent MoE — and `tie_word_embeddings`, which `text_config` must declare. It
+computes attention KV per token and resident weights on one rank, with routed
+experts in BF16 or MXFP8 as the checkpoint declares them; the configured
+`moe_quant_mode` does not change resident weights. It has no operation graph:
+`op_level` estimation is refused, so time Nemotron shortcut with
+`fpm_regression` or `fpm_learned`. The GDP state per request and, with sparse
+attention, the indexer keys per token are not derived, so token capacity from
+a memory budget is refused. Supply an FPM profile with measured resources, or
+for replay set `kv_cache.capacity.blocks`, `kv_cache.bytes_per_token`
+(attention K/V plus any indexer keys) and the
+[state cache](../replay/engine/kv-cache.md#state-cache).
+Vision and the MTP layers are not modeled.
+
 The bundled `nvidia/Qwen3.5-397B-A17B-NVFP4-V2` export has the same text
 configuration as `nvidia/Qwen3.5-397B-A17B-NVFP4` and a different
 quantization recipe. Its routed experts are NVFP4. Its Gated DeltaNet (GDN)
@@ -80,6 +98,26 @@ keeps its multi-token prediction (MTP) layer in BF16. With `nextn` above zero,
 AISim scales the decode graph by `(nextn + L) / L` for `L` decoder
 layers, so it prices that layer with the decoder-layer lanes.
 
+## NVIDIA Vera Rubin NVL72
+
+Use `vr_nvl72` as the system identifier for NVIDIA Vera Rubin NVL72. The
+packaged hardware description uses NVIDIA's published GPU specifications and
+models four GPUs per compute tray and 72 GPUs in the rack's NVLink fabric.
+[NVIDIA product specifications](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/)
+· [NVIDIA reference architecture](https://docs.nvidia.com/reference-architectures/vera-rubin-nvl72-ai-factory/system-hardware)
+
+For `op_level` with `SILICON`, select a data revision that contains `vr_nvl72`
+operator tables for the model's SGLang or vLLM build. Use the dataset's `current`
+slot or the exact build listed in that revision. Coverage depends on the
+operators, shapes, and topology the dataset measured. Set a fixed KV-cache
+capacity for each worker because the public specification does not include
+measured runtime memory reservations. The FPM coverage index shows
+`missing` until the dataset contains evidence for a configuration.
+FPM timing profiles and end-to-end accuracy results require separate data.
+[KV-cache capacity configuration](../replay/engine/kv-cache.md)
+·
+[Operation data selection](../reference/cli.md#default-operation-data)
+
 ## Modeled power
 
 Power support is a separate result from latency support. A path can return
@@ -88,7 +126,7 @@ defines coverage and the 0.9 publication gate.
 
 | Path | Power support |
 | --- | --- |
-| `op_level` with operation tables that carry power | Operation energy in every consumer, including Replay. Replay, unified prediction and recommendation, and the legacy CLI publish watts only at 0.9 coverage; the SDK reports raw watts with their coverage. |
+| `op_level` with operation tables that carry power | Operation energy in every consumer, including Replay. Replay and unified prediction and recommendation publish watts only at 0.9 coverage; the SDK reports raw watts with their coverage. |
 | `fpm_interpolation`, SOL or direct method, schema-8 vLLM self-benchmark table: AIC-compatible static, aggregated and disaggregated paths without EPD | Numeric watts at coverage of at least 0.9. Checked by synthetic contract tests only; not yet qualified against measured power. |
 | Non-speculative schema-8 `fpm_interpolation` in Replay, unified `predict` and `recommend` | Numeric watts at coverage of at least 0.9, including attention DP. Mixed-step watts remain unqualified pending measured validation. |
 | `fpm_interpolation`, `estimate_forward_pass_time_ms()` iteration queries | Latency only. |

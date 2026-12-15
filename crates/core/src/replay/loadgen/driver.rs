@@ -22,11 +22,12 @@ use super::phase::{
     AgenticPhaseEvidence, AgenticPreparation, AgenticPreparationTransition, AgenticWarmupPolicy,
 };
 use super::profile::{
-    AgenticIdleShift, AgenticProfileOptions, AgenticProfileReport, AgenticProfileState,
+    AgenticIdleScan, AgenticIdleShift, AgenticProfileOptions, AgenticProfileReport,
+    AgenticProfileState,
 };
 use super::trace::{
-    synthesize_validated_trace_tokens, validate_synthesizable_prompt,
-    validate_synthesizable_prompt_len,
+    extend_validated_trace_tokens, synthesize_validated_trace_tokens,
+    validate_synthesizable_prompt, validate_synthesizable_prompt_len,
 };
 use super::types::{
     AgenticDependency, AgenticDependencyRelation, AgenticDependencyTrigger, AgenticGraphIdentity,
@@ -35,7 +36,7 @@ use super::types::{
 };
 use super::{
     AgenticPlaySnapshot, AgenticReplayContext, AgenticSnapshotEvidence, PreparedAgenticSnapshots,
-    SYNTHETIC_OUTPUT_SEED, planned_output_token_ids,
+    SYNTHETIC_OUTPUT_SEED, SyntheticOutputStream, planned_output_token_ids,
 };
 use crate::engine::ImageSpec;
 use crate::engine::belady::{SequenceHash, input_sequence_hashes};
@@ -168,6 +169,9 @@ struct AgenticState {
     // profile has replaced every finished lane play. While it is clear no
     // active profile play is client-finished, so lane scans can be skipped.
     finished_unscanned: bool,
+    // The same for live warmup, which replaces a finished play only on a lane
+    // with quota: while it is clear no lane with quota has a finished play.
+    warmup_finished_unscanned: bool,
     lanes: Vec<AgenticLaneState>,
     // Finite lane replay draws from one source-ordered queue whenever a slot
     // becomes free. Slot assignment must follow admission, not source modulo.
@@ -307,6 +311,9 @@ struct SessionRuntime {
     session_id: String,
     turns: Vec<TurnRuntime>,
     cumulative_tokens: Vec<u32>,
+    // Replay hashes of `cumulative_tokens`' complete blocks as of the last
+    // dispatch, so each turn hashes only the blocks it adds.
+    cumulative_hashes: ReplayRequestHashes,
     next_turn_index: usize,
     next_ready_at_ms: Option<f64>,
     in_flight: Option<Uuid>,
@@ -314,9 +321,9 @@ struct SessionRuntime {
 
 #[derive(Debug)]
 enum PromptTokens {
-    // Full-prompt traces stay in their compact on-disk representation until
-    // dispatch. Delta-cumulative traces remain eager because later turns append
-    // generated output to already-materialized session history.
+    // Trace prompts stay in their compact on-disk representation until
+    // dispatch. A delta-cumulative turn is then synthesized straight into its
+    // session history, the only place its tokens are read from.
     Deferred {
         input_length: usize,
         hash_ids: Vec<u32>,
@@ -328,7 +335,6 @@ enum PromptTokens {
         source_index: usize,
         slot: u64,
     },
-    Materialized(Vec<u32>),
 }
 
 impl PromptTokens {
@@ -345,7 +351,6 @@ impl PromptTokens {
             Self::Deferred { input_length, .. } | Self::Snapshot { input_length, .. } => {
                 *input_length
             }
-            Self::Materialized(tokens) => tokens.len(),
         }
     }
 
@@ -355,18 +360,9 @@ impl PromptTokens {
                 input_length,
                 hash_ids,
             } => (*input_length, std::mem::take(hash_ids)),
-            Self::Snapshot { .. } | Self::Materialized(_) => {
-                unreachable!("full-prompt turns must retain their deferred representation")
+            Self::Snapshot { .. } => {
+                unreachable!("trace turns must retain their deferred representation")
             }
-        }
-    }
-
-    fn materialized(&self) -> &[u32] {
-        match self {
-            Self::Deferred { .. } | Self::Snapshot { .. } => {
-                unreachable!("delta-cumulative prompts are materialized during driver setup")
-            }
-            Self::Materialized(tokens) => tokens,
         }
     }
 }
@@ -395,6 +391,9 @@ struct TurnRuntime {
     prompt_tokens: PromptTokens,
     max_output_tokens: usize,
     output_token_ids: Option<Vec<u32>>,
+    // A trace turn without authored ids records where its ids sit in the
+    // synthetic output stream and draws them at dispatch.
+    output_stream_offset: Option<u64>,
     delay_after_previous_ms: f64,
     priority: i32,
     strict_priority: u32,
@@ -406,11 +405,14 @@ struct TurnRuntime {
     deterministic_request_id: Option<Uuid>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct InFlightTurn {
     session_index: usize,
     turn_index: usize,
     emitted_output_tokens: usize,
+    // A delta turn's plan moves here at dispatch so each output token is
+    // checked from this entry alone. Full-prompt turns leave it empty.
+    planned_output_tokens: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -826,6 +828,7 @@ impl AgenticState {
     fn mark_client_finished(&mut self, play_index: usize) {
         self.plays[play_index].client_finished = true;
         self.finished_unscanned = true;
+        self.warmup_finished_unscanned = true;
     }
 
     fn finish_play_if_quiescent(&mut self, play_index: usize, now_ms: f64) {
@@ -948,6 +951,7 @@ pub struct WorkloadDriver {
     agentic_profile: Option<AgenticProfileState>,
     agentic_speedup: f64,
     sessions: Vec<SessionRuntime>,
+    output_stream: SyntheticOutputStream,
     in_flight: FxHashMap<Uuid, InFlightTurn>,
     agentic_settling: FxHashMap<Uuid, usize>,
     ready_sessions: BinaryHeap<ReadySession>,
@@ -991,6 +995,18 @@ impl WorkloadDriver {
         let cursor = context.initial_corpus_cursor();
         let play_count = state.plays.len();
         self.release_live_dependents_by_events()?;
+        if options.burst_phase_starts {
+            let live_warmup = self
+                .agentic_preparation
+                .as_mut()
+                .is_some_and(|preparation| {
+                    preparation.burst_primers();
+                    preparation.uses_live_policy()
+                });
+            if !live_warmup {
+                self.burst_initial_frontier();
+            }
+        }
         self.agentic_profile = Some(AgenticProfileState {
             options,
             start_ms: None,
@@ -1002,6 +1018,7 @@ impl WorkloadDriver {
             replacements_at_ms: (None, 0),
             tree_idle_since_ms: vec![None; play_count],
             global_idle_since_ms: None,
+            idle_scan: None,
             issued_requests: 0,
             successful_responses: 0,
             canceled_requests: 0,
@@ -1143,6 +1160,11 @@ impl WorkloadDriver {
                 profile.global_idle_since_ms,
             )
         };
+        // No tree is at its cap until the earliest idle stamp is, so the lanes
+        // are skipped until then.
+        let earliest_idle = self.agentic_idle_scan().earliest_idle_ms;
+        let tree_due = earliest_idle.is_some_and(|idle| now_ms >= idle + tree_cap);
+        let lanes = if tree_due { lanes } else { 0 };
         for lane in 0..lanes {
             let profile = self.agentic_profile.as_ref().unwrap();
             let play = profile.active_plays[lane];
@@ -1324,6 +1346,7 @@ impl WorkloadDriver {
         profile.replacements_at_ms = (Some(now_ms), replacements);
         profile.active_plays[lane] = play_index;
         profile.tree_idle_since_ms.push(Some(now_ms));
+        profile.idle_scan = None;
     }
 
     fn shift_agentic_timers(&mut self, only_play: Option<usize>, now_ms: f64) -> bool {
@@ -1432,13 +1455,28 @@ impl WorkloadDriver {
         })
     }
 
-    fn agentic_profile_next_control_ms(&self) -> Option<f64> {
+    fn agentic_profile_next_control_ms(&mut self) -> Option<f64> {
         let profile = self.agentic_profile.as_ref()?;
         if self.live_warmup_active() {
             let SchedulingPolicy::Agentic(state) = &self.policy else {
                 return None;
             };
             let preparation = self.agentic_preparation.as_ref()?;
+            // Every finished play on a lane with quota is replaced before the
+            // flag is cleared, and a lane never regains quota.
+            debug_assert!(
+                state.warmup_finished_unscanned
+                    || profile
+                        .active_plays
+                        .iter()
+                        .enumerate()
+                        .all(|(lane, &play)| {
+                            !preparation.lane_has_budget(lane) || !state.plays[play].client_finished
+                        })
+            );
+            if !state.warmup_finished_unscanned {
+                return None;
+            }
             return profile
                 .active_plays
                 .iter()
@@ -1478,37 +1516,64 @@ impl WorkloadDriver {
             return Some(finished_ms.max(profile.last_advanced_ms));
         }
         // A pending timer contributes only its play's tree-idle deadline and the
-        // global one, so each play is checked once, not request by request.
+        // global one. A deadline never decreases as its idle stamp grows, so
+        // the earliest stamp among the plays with a timer gives the earliest
+        // tree deadline.
+        let scan = self.agentic_idle_scan();
+        let profile = self.agentic_profile.as_ref().unwrap();
         let idle_deadline = |since: Option<f64>, cap_seconds: f64| {
             since.map(|idle| (idle + cap_seconds * 1000.0).max(profile.last_advanced_ms))
         };
-        let pending = |play: usize| {
-            let pending = state.ready_nodes[play] > 0;
-            debug_assert_eq!(
-                pending,
-                state.plays[play]
-                    .nodes
-                    .iter()
-                    .any(|&index| self.sessions[index].next_ready_at_ms.is_some()),
-                "ready-node count must match the play's scheduled timers"
-            );
-            pending
-        };
+        let tree = idle_deadline(
+            scan.earliest_pending_idle_ms,
+            profile.options.tree_idle_cap_seconds,
+        );
         let global = idle_deadline(
-            profile.global_idle_since_ms,
+            profile.global_idle_since_ms.filter(|_| scan.any_pending),
             profile.options.global_idle_cap_seconds,
         );
-        let mut next = cutoff;
-        for &play in &profile.active_plays {
-            let tree = idle_deadline(
-                profile.tree_idle_since_ms[play],
-                profile.options.tree_idle_cap_seconds,
-            );
-            if (tree.is_some() || global.is_some()) && pending(play) {
-                next = [tree, global].into_iter().flatten().fold(next, f64::min);
+        Some([tree, global].into_iter().flatten().fold(cutoff, f64::min))
+    }
+
+    // One pass over the active plays for both idle guards. Its inputs (the
+    // active plays, their idle stamps and their ready-node counts) change only
+    // on a dispatch, a terminal or a replacement, and each clears the cached
+    // scan. Nothing reads it before the profile opens or after the cutoff.
+    fn agentic_idle_scan(&mut self) -> AgenticIdleScan {
+        let SchedulingPolicy::Agentic(state) = &self.policy else {
+            unreachable!()
+        };
+        let sessions = &self.sessions;
+        let profile = self.agentic_profile.as_mut().unwrap();
+        let scan = || {
+            let earlier = |seen: Option<f64>, idle: Option<f64>| {
+                [seen, idle].into_iter().flatten().reduce(f64::min)
+            };
+            let mut scan = AgenticIdleScan::default();
+            for &play in &profile.active_plays {
+                let idle = profile.tree_idle_since_ms[play];
+                let pending = state.ready_nodes[play] > 0;
+                debug_assert_eq!(
+                    pending,
+                    state.plays[play]
+                        .nodes
+                        .iter()
+                        .any(|&index| sessions[index].next_ready_at_ms.is_some()),
+                    "ready-node count must match the play's scheduled timers"
+                );
+                scan.earliest_idle_ms = earlier(scan.earliest_idle_ms, idle);
+                if pending {
+                    scan.earliest_pending_idle_ms = earlier(scan.earliest_pending_idle_ms, idle);
+                    scan.any_pending = true;
+                }
             }
-        }
-        Some(next)
+            scan
+        };
+        debug_assert!(
+            profile.idle_scan.is_none_or(|cached| cached == scan()),
+            "cached idle scan must match the active plays"
+        );
+        *profile.idle_scan.get_or_insert_with(scan)
     }
 
     /// Warm full snapshot prefixes without advancing the saved request graph.
@@ -1608,7 +1673,14 @@ impl WorkloadDriver {
         if !now_ms.is_finite() || now_ms < profile.last_advanced_ms {
             bail!("live warmup clock must be finite and nondecreasing");
         }
-        let active = profile.active_plays.clone();
+        let SchedulingPolicy::Agentic(state) = &self.policy else {
+            unreachable!()
+        };
+        let active = if state.warmup_finished_unscanned {
+            profile.active_plays.clone()
+        } else {
+            Vec::new()
+        };
         let mut changed = false;
         for (lane, play) in active.into_iter().enumerate() {
             let SchedulingPolicy::Agentic(state) = &self.policy else {
@@ -1624,6 +1696,10 @@ impl WorkloadDriver {
                 changed = true;
             }
         }
+        let SchedulingPolicy::Agentic(state) = &mut self.policy else {
+            unreachable!()
+        };
+        state.warmup_finished_unscanned = false;
         self.agentic_profile.as_mut().unwrap().last_advanced_ms = now_ms;
         Ok(changed)
     }
@@ -1673,9 +1749,40 @@ impl WorkloadDriver {
         Ok(())
     }
 
+    // Shift each saved frontier by its first ready turn.
+    fn burst_initial_frontier(&mut self) {
+        let SchedulingPolicy::Agentic(state) = &mut self.policy else {
+            unreachable!()
+        };
+        let mut first_by_play = vec![f64::INFINITY; state.plays.len()];
+        for ready in &self.ready_sessions {
+            let first = &mut first_by_play[state.node_to_play[ready.session_index]];
+            *first = first.min(ready.ready_at_ms);
+        }
+        for (index, at) in state.ready_after_ms.iter_mut().enumerate() {
+            let first = first_by_play[state.node_to_play[index]];
+            if first.is_finite() {
+                *at = (*at - first).max(0.0);
+            }
+        }
+        self.ready_sessions = std::mem::take(&mut self.ready_sessions)
+            .into_iter()
+            .map(|mut ready| {
+                ready.ready_at_ms = state.ready_after_ms[ready.session_index];
+                self.sessions[ready.session_index].next_ready_at_ms = Some(ready.ready_at_ms);
+                ready
+            })
+            .collect();
+    }
+
     // Reconstruct source-clock offsets, not warmup wall time. This is computed
     // before reset_measurements so any error leaves the phase retryable.
-    fn live_handoff_times(&self, now_ms: f64, fresh_origin: bool) -> Result<Vec<(usize, f64)>> {
+    fn live_handoff_times(
+        &self,
+        now_ms: f64,
+        fresh_origin: bool,
+        burst: bool,
+    ) -> Result<Vec<(usize, f64)>> {
         let SchedulingPolicy::Agentic(state) = &self.policy else {
             unreachable!()
         };
@@ -1706,6 +1813,7 @@ impl WorkloadDriver {
             .collect::<Result<_>>()?;
         let mut offsets = Vec::new();
         let mut first = if fresh_origin { 0.0 } else { f64::INFINITY };
+        let mut first_by_play = burst.then(|| vec![f64::INFINITY; state.plays.len()]);
         for (index, node) in state.node_states.iter().enumerate() {
             if !matches!(node, AgenticNodeState::Ready | AgenticNodeState::Blocked) {
                 continue;
@@ -1737,15 +1845,22 @@ impl WorkloadDriver {
                 .max(0.0)
                 / self.agentic_speedup;
             if *node == AgenticNodeState::Ready {
-                first = first.min(offset);
+                if let Some(first_by_play) = &mut first_by_play {
+                    let first = &mut first_by_play[state.node_to_play[index]];
+                    *first = first.min(offset);
+                } else {
+                    first = first.min(offset);
+                }
             }
             offsets.push((index, offset));
         }
-        if !first.is_finite() {
-            first = 0.0;
-        }
-        for (_, at) in &mut offsets {
-            *at = now_ms + (*at - first).max(0.0);
+        for (index, at) in &mut offsets {
+            let first = first_by_play
+                .as_ref()
+                .map_or(first, |by_play| by_play[state.node_to_play[*index]]);
+            // Blocked work cannot anchor a phase.
+            let anchor = if first.is_finite() { first } else { 0.0 };
+            *at = now_ms + (*at - anchor).max(0.0);
             if !at.is_finite() {
                 bail!("live warmup handoff timer overflow");
             }
@@ -1865,14 +1980,18 @@ impl WorkloadDriver {
         let Some(transition) = preparation.ready_transition(now_ms)? else {
             return Ok(None);
         };
+        let burst = self
+            .agentic_profile
+            .as_ref()
+            .is_some_and(|profile| profile.options.burst_phase_starts);
         let mut handoff_times = (transition == AgenticPreparationTransition::OpenProfile
             && preparation.live_active())
-        .then(|| self.live_handoff_times(now_ms, !handoff_plays.is_empty()))
+        .then(|| self.live_handoff_times(now_ms, !handoff_plays.is_empty(), burst))
         .transpose()?;
         if let Some(times) = &mut handoff_times {
             let mut node_offset = self.sessions.len();
             for plan in &handoff_plays {
-                for (index, at) in plan.appended.live_handoff_times(now_ms, true)? {
+                for (index, at) in plan.appended.live_handoff_times(now_ms, true, burst)? {
                     times.push((
                         node_offset
                             .checked_add(index)
@@ -2135,15 +2254,17 @@ impl WorkloadDriver {
                         },
                         max_output_tokens: source.max_output_tokens,
                         output_token_ids: None,
+                        output_stream_offset: None,
                         delay_after_previous_ms: 0.0,
                         priority: source.priority,
                         strict_priority: source.strict_priority,
                         policy_class: source.policy_class.clone(),
-                        synthetic_session_id: false,
+                        synthetic_session_id: source.synthetic_session_id,
                         images: Vec::new(),
                         deterministic_request_id: Some(snapshot.request_uuid(source_index)?),
                     }],
                     cumulative_tokens: Vec::new(),
+                    cumulative_hashes: ReplayRequestHashes::default(),
                     next_turn_index: 0,
                     next_ready_at_ms: None,
                     in_flight: None,
@@ -2177,6 +2298,7 @@ impl WorkloadDriver {
             ready_nodes: vec![0; agentic_plays.len()],
             plays: agentic_plays,
             finished_unscanned: false,
+            warmup_finished_unscanned: false,
             lanes: Vec::new(),
             next_pending_play: 0,
             lifecycle: Vec::new(),
@@ -2215,6 +2337,7 @@ impl WorkloadDriver {
             agentic_profile: None,
             agentic_speedup: speedup,
             sessions,
+            output_stream: SyntheticOutputStream::new(),
             in_flight: FxHashMap::default(),
             agentic_settling: FxHashMap::default(),
             ready_sessions,
@@ -2463,6 +2586,7 @@ impl WorkloadDriver {
                     prompt_tokens,
                     max_output_tokens: node.max_output_tokens,
                     output_token_ids,
+                    output_stream_offset: None,
                     delay_after_previous_ms: 0.0,
                     priority: node.priority,
                     strict_priority: node.strict_priority,
@@ -2472,6 +2596,7 @@ impl WorkloadDriver {
                     deterministic_request_id: Some(deterministic_request_id),
                 }],
                 cumulative_tokens: Vec::new(),
+                cumulative_hashes: ReplayRequestHashes::default(),
                 next_turn_index: 0,
                 next_ready_at_ms: None,
                 in_flight: None,
@@ -2523,6 +2648,7 @@ impl WorkloadDriver {
             ready_nodes: vec![0; plays.len()],
             plays,
             finished_unscanned: false,
+            warmup_finished_unscanned: false,
             lanes,
             next_pending_play,
             lifecycle: Vec::new(),
@@ -2569,6 +2695,7 @@ impl WorkloadDriver {
             agentic_profile: None,
             agentic_speedup: 1.0,
             sessions,
+            output_stream: SyntheticOutputStream::new(),
             in_flight: FxHashMap::default(),
             agentic_settling: FxHashMap::default(),
             ready_sessions,
@@ -2589,7 +2716,7 @@ impl WorkloadDriver {
             u32::try_from(engine_block_size).context("engine_block_size does not fit in u32")?;
         let trace_block_size = trace.block_size;
         let is_concurrency = matches!(&policy, SchedulingPolicy::Concurrency(_));
-        let mut output_rng = StdRng::seed_from_u64(SYNTHETIC_OUTPUT_SEED);
+        let mut next_output_offset = 0_u64;
         let sessions: Vec<SessionRuntime> = trace
             .sessions
             .into_iter()
@@ -2599,41 +2726,36 @@ impl WorkloadDriver {
                 } else {
                     Some(session.first_arrival_timestamp_ms.unwrap_or(0.0))
                 };
-                let turns = session
+                // Collecting `Result`s has no length hint, so a one-turn session
+                // would start with room for four turns.
+                let mut turns = Vec::with_capacity(session.turns.len());
+                session
                     .turns
                     .into_iter()
                     .map(|mut turn| -> Result<TurnRuntime> {
-                        let prompt_tokens = match prompt_mode {
-                            PromptMode::Full => PromptTokens::deferred(
-                                turn.input_length,
-                                std::mem::take(&mut turn.hash_ids),
-                                trace_block_size,
-                            )?,
-                            PromptMode::DeltaCumulative => {
-                                // Image spans index the turn's own prompt, not the
-                                // session history the cumulative request carries.
-                                if !turn.images.is_empty() {
-                                    bail!(
-                                        "accumulating session deltas does not support image turns"
-                                    );
-                                }
-                                PromptTokens::Materialized(
-                                    turn.synthesize_tokens(trace_block_size)?,
-                                )
-                            }
-                        };
-                        let output_token_ids = Some(planned_output_token_ids(
-                            turn.output_token_ids,
-                            turn.max_output_tokens,
-                            &mut output_rng,
-                        ));
+                        // Image spans index the turn's own prompt, not the
+                        // session history the cumulative request carries.
+                        if prompt_mode == PromptMode::DeltaCumulative && !turn.images.is_empty() {
+                            bail!("accumulating session deltas does not support image turns");
+                        }
+                        let prompt_tokens = PromptTokens::deferred(
+                            turn.input_length,
+                            std::mem::take(&mut turn.hash_ids),
+                            trace_block_size,
+                        )?;
+                        let mut output_stream_offset = None;
+                        if turn.output_token_ids.is_none() {
+                            output_stream_offset = Some(next_output_offset);
+                            next_output_offset += turn.max_output_tokens as u64;
+                        }
                         Ok(TurnRuntime {
                             request_id: None,
                             play_id: None,
                             prompt_tokens,
                             replay_key: turn.replay_key,
                             max_output_tokens: turn.max_output_tokens,
-                            output_token_ids,
+                            output_token_ids: turn.output_token_ids,
+                            output_stream_offset,
                             delay_after_previous_ms: turn.delay_after_previous_ms,
                             priority: turn.priority,
                             strict_priority: turn.strict_priority,
@@ -2643,7 +2765,10 @@ impl WorkloadDriver {
                             deterministic_request_id: None,
                         })
                     })
-                    .collect::<Result<Vec<_>>>()?;
+                    .try_for_each(|turn| -> Result<()> {
+                        turns.push(turn?);
+                        Ok(())
+                    })?;
                 let cumulative_capacity = if prompt_mode == PromptMode::DeltaCumulative {
                     turns
                         .iter()
@@ -2652,7 +2777,7 @@ impl WorkloadDriver {
                                 + turn
                                     .output_token_ids
                                     .as_ref()
-                                    .map_or(0, |output| output.len())
+                                    .map_or(turn.max_output_tokens, Vec::len)
                         })
                         .sum()
                 } else {
@@ -2662,6 +2787,7 @@ impl WorkloadDriver {
                     session_id: session.session_id,
                     turns,
                     cumulative_tokens: Vec::with_capacity(cumulative_capacity),
+                    cumulative_hashes: ReplayRequestHashes::default(),
                     next_turn_index: 0,
                     next_ready_at_ms,
                     in_flight: None,
@@ -2695,6 +2821,7 @@ impl WorkloadDriver {
             agentic_profile: None,
             agentic_speedup: 1.0,
             sessions,
+            output_stream: SyntheticOutputStream::new(),
             in_flight: FxHashMap::default(),
             agentic_settling: FxHashMap::default(),
             ready_sessions,
@@ -2870,7 +2997,6 @@ impl WorkloadDriver {
         }
 
         let mut emitted = Vec::new();
-        let mut quota_deferred = Vec::new();
         while emitted.len() < effective_limit {
             let Some(ready_session) = self.ready_sessions.pop() else {
                 break;
@@ -2894,7 +3020,9 @@ impl WorkloadDriver {
                     .unwrap()
                     .lane_has_budget(lane)
                 {
-                    quota_deferred.push(ready_session);
+                    // A lane's quota never returns during live warmup, and the
+                    // profile handoff rebuilds this heap from the node states,
+                    // so a quota-paused entry is dropped.
                     continue;
                 }
                 Some(lane)
@@ -2927,13 +3055,21 @@ impl WorkloadDriver {
             };
             let session = &mut self.sessions[session_index];
             let turn = &mut session.turns[turn_index];
+            if let Some(offset) = turn.output_stream_offset {
+                turn.output_token_ids =
+                    Some(self.output_stream.ids_at(offset, turn.max_output_tokens));
+            }
             let replay_context = turn
                 .request_id
                 .as_ref()
                 .zip(turn.play_id.as_ref())
                 .map(|(request_id, _play_id)| ReplayRequestContext {
                     authored_id: request_id.clone(),
-                    session_id: (!turn.synthetic_session_id).then(|| session.session_id.clone()),
+                    // Snapshot placement uses the generated conversation ID even
+                    // when the source supplied no session evidence for telemetry.
+                    session_id: (!turn.synthetic_session_id
+                        || matches!(turn.prompt_tokens, PromptTokens::Snapshot { .. }))
+                    .then(|| session.session_id.clone()),
                     turn_index: None,
                     metadata: if live_warmup {
                         serde_json::json!({"agentic_phase": "warmup"})
@@ -3011,12 +3147,18 @@ impl WorkloadDriver {
                     )
                 }
                 PromptMode::DeltaCumulative => {
-                    session
-                        .cumulative_tokens
-                        .extend_from_slice(turn.prompt_tokens.materialized());
+                    let (input_length, hash_ids) = turn.prompt_tokens.take_deferred();
+                    extend_validated_trace_tokens(
+                        &mut session.cumulative_tokens,
+                        input_length,
+                        &hash_ids,
+                        self.trace_block_size,
+                    );
                     let request_tokens = session.cumulative_tokens.clone();
                     let replay_hashes = self.include_replay_hashes.then(|| {
-                        ReplayRequestHashes::from_tokens(&request_tokens, self.engine_block_size)
+                        let hashes = &mut session.cumulative_hashes;
+                        hashes.extend_from_tokens(&request_tokens, self.engine_block_size);
+                        hashes.clone()
                     });
                     let request = ReplayRequestPayload::materialized(DirectRequest {
                         cache_salt: None,
@@ -3038,6 +3180,13 @@ impl WorkloadDriver {
                     (request, replay_hashes)
                 }
             };
+            let planned_output_tokens = match self.prompt_mode {
+                PromptMode::Full => Vec::new(),
+                PromptMode::DeltaCumulative => turn
+                    .output_token_ids
+                    .take()
+                    .expect("delta turns must have planned output tokens"),
+            };
             session.in_flight = Some(request_uuid);
             session.next_ready_at_ms = None;
             self.in_flight.insert(
@@ -3046,6 +3195,7 @@ impl WorkloadDriver {
                     session_index,
                     turn_index,
                     emitted_output_tokens: 0,
+                    planned_output_tokens,
                 },
             );
             let ready = CompactReadyTurn {
@@ -3088,6 +3238,7 @@ impl WorkloadDriver {
                     profile.first_request_ms.get_or_insert(now_ms);
                     profile.global_idle_since_ms = None;
                     profile.tree_idle_since_ms[state.node_to_play[session_index]] = None;
+                    profile.idle_scan = None;
                 }
                 state.release_dispatch_dependents(
                     &mut self.sessions,
@@ -3097,7 +3248,6 @@ impl WorkloadDriver {
                 );
             }
         }
-        self.ready_sessions.extend(quota_deferred);
         emitted
     }
 
@@ -3120,15 +3270,10 @@ impl WorkloadDriver {
         }
         let in_flight = self
             .in_flight
-            .get(&request_uuid)
-            .copied()
+            .get_mut(&request_uuid)
             .ok_or_else(|| anyhow!("unknown workload request output for {request_uuid}"))?;
 
-        let turn = &self.sessions[in_flight.session_index].turns[in_flight.turn_index];
-        let planned_output_tokens = turn
-            .output_token_ids
-            .as_ref()
-            .expect("delta turns must have planned output tokens");
+        let planned_output_tokens = &in_flight.planned_output_tokens;
         let expected_token = planned_output_tokens
             .get(in_flight.emitted_output_tokens)
             .ok_or_else(|| {
@@ -3145,10 +3290,6 @@ impl WorkloadDriver {
             );
         }
 
-        let in_flight = self
-            .in_flight
-            .get_mut(&request_uuid)
-            .expect("validated in-flight request must still exist");
         in_flight.emitted_output_tokens = in_flight
             .emitted_output_tokens
             .checked_add(1)
@@ -3432,8 +3573,8 @@ impl WorkloadDriver {
         &self,
         request_uuid: Uuid,
         outcome: TurnOutcome,
-    ) -> Result<Option<InFlightTurn>> {
-        let Some(in_flight) = self.in_flight.get(&request_uuid).copied() else {
+    ) -> Result<Option<&InFlightTurn>> {
+        let Some(in_flight) = self.in_flight.get(&request_uuid) else {
             return match outcome {
                 TurnOutcome::Completed | TurnOutcome::Rejected | TurnOutcome::Failed => Err(
                     anyhow!("unknown workload request completion for {request_uuid}"),
@@ -3494,16 +3635,6 @@ impl WorkloadDriver {
             return Ok(None);
         };
         let session = &self.sessions[in_flight.session_index];
-        let turn = &session.turns[in_flight.turn_index];
-        let completed_output_tokens = (outcome == TurnOutcome::Completed
-            && self.prompt_mode == PromptMode::DeltaCumulative)
-            .then(|| {
-                let planned_output_tokens = turn
-                    .output_token_ids
-                    .as_ref()
-                    .expect("delta turns must have planned output tokens");
-                planned_output_tokens[..in_flight.emitted_output_tokens].to_vec()
-            });
         let (next_turn_index, next_ready_at_ms, session_ended) = match outcome {
             TurnOutcome::Completed | TurnOutcome::Rejected => {
                 let next_turn_index = in_flight
@@ -3519,7 +3650,8 @@ impl WorkloadDriver {
             TurnOutcome::Cancelled | TurnOutcome::Failed => (session.turns.len(), None, true),
         };
 
-        self.in_flight
+        let in_flight = self
+            .in_flight
             .remove(&request_uuid)
             .expect("validated in-flight request must still exist");
         let session = &mut self.sessions[in_flight.session_index];
@@ -3528,11 +3660,15 @@ impl WorkloadDriver {
         session.next_ready_at_ms = next_ready_at_ms;
         if session_ended {
             session.cumulative_tokens = Vec::new();
+            session.cumulative_hashes = ReplayRequestHashes::default();
         }
         if next_ready_at_ms.is_some()
-            && let Some(output_tokens) = completed_output_tokens
+            && outcome == TurnOutcome::Completed
+            && self.prompt_mode == PromptMode::DeltaCumulative
         {
-            session.cumulative_tokens.extend(output_tokens);
+            session.cumulative_tokens.extend_from_slice(
+                &in_flight.planned_output_tokens[..in_flight.emitted_output_tokens],
+            );
         }
         if let Some(ready_at_ms) = next_ready_at_ms {
             self.ready_sessions.push(ReadySession {
@@ -3565,6 +3701,11 @@ impl WorkloadDriver {
                     now_ms,
                     resolution.outcome,
                 );
+                // A terminal changes ready-node counts here and the play's
+                // idle stamp in the caller.
+                if let Some(profile) = &mut self.agentic_profile {
+                    profile.idle_scan = None;
+                }
             }
         }
     }
@@ -3831,9 +3972,7 @@ mod tests {
             .iter()
             .map(|session| match &session.turns[0].prompt_tokens {
                 PromptTokens::Deferred { hash_ids, .. } => hash_ids.clone(),
-                PromptTokens::Snapshot { .. } | PromptTokens::Materialized(_) => {
-                    panic!("agentic prompts stay deferred")
-                }
+                PromptTokens::Snapshot { .. } => panic!("agentic prompts stay deferred"),
             })
             .collect();
         assert_eq!(
@@ -4082,6 +4221,7 @@ mod tests {
                 .iter()
                 .all(|turn| matches!(turn.prompt_tokens, PromptTokens::Deferred { .. }))
         }));
+        assert_eq!(driver.sessions[1].turns.capacity(), 1);
 
         let ready = driver.pop_ready(0.0, 1);
         assert_eq!(ready.len(), 1);
@@ -4109,19 +4249,6 @@ mod tests {
             assert!(request.materialized_tokens().is_none());
             assert_eq!(request.into_direct_request().tokens, vec![1, 2]);
         }
-    }
-
-    #[test]
-    fn delta_cumulative_prompts_remain_materialized_during_setup() {
-        let driver =
-            WorkloadDriver::new_concurrency_accumulating_deltas(two_session_trace(), 1, 1).unwrap();
-
-        assert!(driver.sessions.iter().all(|session| {
-            session
-                .turns
-                .iter()
-                .all(|turn| matches!(turn.prompt_tokens, PromptTokens::Materialized(_)))
-        }));
     }
 
     #[test]
@@ -4480,6 +4607,43 @@ mod tests {
     }
 
     #[test]
+    fn output_ids_drawn_at_dispatch_follow_trace_order() {
+        let trace = Trace {
+            block_size: 1,
+            sessions: [
+                (2.0, 70, None),
+                (3.0, 2, Some(vec![7, 8])),
+                (0.0, 5, None),
+                (1.0, 130, None),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(
+                |(index, (arrival, max_output_tokens, output_token_ids))| SessionTrace {
+                    session_id: format!("s{index}"),
+                    first_arrival_timestamp_ms: Some(arrival),
+                    turns: vec![TurnTrace {
+                        input_length: 1,
+                        max_output_tokens,
+                        output_token_ids,
+                        hash_ids: vec![index as u32],
+                        ..Default::default()
+                    }],
+                },
+            )
+            .collect(),
+        };
+        // The single-turn path draws every plan up front, in trace order.
+        let planned = trace.to_single_turn_requests().unwrap();
+
+        let mut driver = WorkloadDriver::new_trace(trace, 1).unwrap();
+        for (at_ms, index) in [(0.0, 2), (1.0, 3), (2.0, 0), (3.0, 1)] {
+            let request = driver.pop_ready(at_ms, usize::MAX).pop().unwrap().request;
+            assert_eq!(request.output_token_ids, planned[index].output_token_ids);
+        }
+    }
+
+    #[test]
     fn accumulating_delta_mode_rejects_image_turns() {
         let trace = Trace {
             block_size: 4,
@@ -4558,11 +4722,18 @@ mod tests {
         let first = driver.pop_ready(0.0, usize::MAX);
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].request.tokens, vec![10, 10, 10, 10, 11, 11]);
+        let rehashed = |t: &ReadyTurn| ReplayRequestHashes::from_tokens(&t.request.tokens, 4);
+        assert_eq!(first[0].replay_hashes, Some(rehashed(&first[0])));
         assert_eq!(first[0].request.output_token_ids, Some(vec![20, 21]));
         assert_eq!(first[0].request.priority, 3);
         assert_eq!(first[0].request.strict_priority, 4);
+        let request_uuid = first[0].request_uuid;
+        let error = driver.on_output_token(request_uuid, 21).unwrap_err();
+        assert!(error.to_string().contains("at position 0, expected 20"));
         driver.on_output_token(first[0].request_uuid, 20).unwrap();
         driver.on_output_token(first[0].request_uuid, 21).unwrap();
+        let error = driver.on_output_token(request_uuid, 22).unwrap_err();
+        assert!(error.to_string().contains("more than 2 planned"));
         driver.on_complete(first[0].request_uuid, 10.0).unwrap();
 
         let second = driver.pop_ready(15.0, usize::MAX);
@@ -4571,8 +4742,13 @@ mod tests {
             second[0].request.tokens,
             vec![10, 10, 10, 10, 11, 11, 20, 21, 12, 12, 12]
         );
+        // The second engine block spans turn 1's input and its emitted output.
+        assert_eq!(second[0].replay_hashes, Some(rehashed(&second[0])));
         assert_eq!(second[0].request.priority, -2);
         assert_eq!(second[0].request.strict_priority, 7);
+        // Dispatch leaves a turn's prompt only in the session history.
+        let (_, hash_ids) = driver.sessions[0].turns[0].prompt_tokens.take_deferred();
+        assert!(hash_ids.is_empty());
     }
 
     #[test]
@@ -4748,6 +4924,7 @@ mod tests {
                 .find(|s| s.session_id == "10")
                 .unwrap();
             assert_eq!(ended_session.cumulative_tokens.capacity(), 0);
+            assert!(ended_session.cumulative_hashes.sequence_hashes.is_empty());
             driver.on_complete(surviving.request_uuid, 2.0).unwrap();
             assert!(!driver.is_drained());
             assert_eq!(driver.next_ready_time_ms(), Some(7.0));

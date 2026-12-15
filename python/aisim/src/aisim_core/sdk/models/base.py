@@ -629,6 +629,10 @@ class BaseModel:
         """
         return self.get_kvcache_bytes_per_sequence(seq_len) / self._cp_kv_memory_divisor()
 
+    def get_kvcache_rank_bytes_per_token(self) -> float:
+        """Rank-local increment in cache bytes per token, excluding fixed request state."""
+        return self.get_kvcache_rank_bytes_per_sequence(1) - self.get_kvcache_rank_bytes_per_sequence(0)
+
     def get_kvcache_rank_batch_capacity(self, kv_budget_bytes: float, max_batch_size: int) -> int:
         """Token capacity of a RANK-LOCAL byte budget: the inverse of
         :meth:`get_kvcache_rank_bytes_per_sequence`. Under decode CP a budget of
@@ -661,8 +665,9 @@ class BaseModel:
             if nxt_bytes == hi_bytes:
                 # KV saturated (a fully window-capped cache): memory never binds, so
                 # the real limit is the model's context length. Fall back to the
-                # current step only when the context length is unknown.
-                return int(self._context_length) if self._context_length > 0 else nxt
+                # current step only when the context length is unknown: zero, or
+                # unset for a checkpoint that declares no supported context field.
+                return int(self._context_length) if (self._context_length or 0) > 0 else nxt
             hi, hi_bytes = nxt, nxt_bytes
 
         # bytes(hi // 2) <= budget < bytes(hi); binary search the boundary.

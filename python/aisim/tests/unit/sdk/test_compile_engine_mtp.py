@@ -10,11 +10,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from aisim.sdk import common, engine
+from aisim_core.sdk import common, engine
 
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.parametrize(
     ("system", "version", "explicit", "expected"),
     [

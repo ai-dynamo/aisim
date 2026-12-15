@@ -34,6 +34,7 @@ pub(crate) mod scaling;
 mod spec;
 pub(crate) mod state;
 mod telemetry;
+mod traffic;
 
 #[derive(Clone)]
 pub(crate) struct OfflineDisaggReplayConfig {
@@ -177,6 +178,7 @@ pub use report::{
     TraceRequestCounts, TraceThroughputStats, TraceTrajectoryStats,
 };
 pub use scaling::{NoScaling, ReplayScalingDecision, ReplayScalingPolicy, ReplayScalingSnapshot};
+pub use traffic::{BuiltTraffic, TrafficBuildOptions, TrafficSpec, build_traffic};
 #[cfg(test)]
 mod snapshot_tests;
 pub use spec::{
@@ -184,11 +186,13 @@ pub use spec::{
     ReplayRoutingMetadata, ReplaySpec, ReplayTopology, WorkerPoolSpec, WorkerStage,
 };
 pub use telemetry::{
-    ReplayPromptSourceCounters, ReplaySchedulerIntervalMetrics, ReplaySchedulerMetricsSnapshot,
-    ReplayTelemetryCapture, ReplayTelemetryHostCache, ReplayTelemetryLifecycle,
-    ReplayTelemetryObserver, ReplayTelemetryPhaseBoundary, ReplayTelemetryRequest,
-    ReplayTelemetrySample, ReplayTelemetrySampleKind, ReplayTelemetrySnapshot,
-    ReplayTelemetryUnits, ReplayTrafficMetricsSnapshot,
+    ReplayForwardBatchMetrics, ReplayForwardBatchStats, ReplayPromptSourceCounters,
+    ReplayRankOutputTokens, ReplayRankSchedulerInterval, ReplayRunningSessions,
+    ReplaySchedulerIntervalMetrics, ReplaySchedulerMetricsSnapshot, ReplayTelemetryCapture,
+    ReplayTelemetryHostCache, ReplayTelemetryLifecycle, ReplayTelemetryObserver,
+    ReplayTelemetryPhaseBoundary, ReplayTelemetryRequest, ReplayTelemetrySample,
+    ReplayTelemetrySampleKind, ReplayTelemetrySnapshot, ReplayTelemetryUnits,
+    ReplayTrafficMetricsSnapshot, ReplayWorkerRunningSessions,
 };
 
 // Typed power diagnostics are exported by the native Replay/PyO3 engine path.

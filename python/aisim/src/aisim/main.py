@@ -36,15 +36,14 @@ from .output import (
     OutputDirectoryOwnership,
     adopt_inherited_output_lock,
     discard_inherited_output_lock,
+    format_prediction_stdout,
     format_recommendation_stdout,
     prepare_output_directory,
     write_fpm_coverage,
     write_prediction_report,
-    write_prediction_stdout,
     write_recommendation_csv,
     write_recommendation_result,
     write_recommendations,
-    write_requests,
     write_telemetry,
 )
 from .output_adapter import (
@@ -222,15 +221,14 @@ def _predict(args: argparse.Namespace, raw: dict[str, Any], factory) -> int:
         if not isinstance(telemetry, dict):
             raise RuntimeError("selected stack did not provide replay telemetry")
         native = {**native, "telemetry": write_telemetry(root, telemetry, exclusive=True)}
-    report_path = write_prediction_report(root, native, exclusive=True)
-    write_afd_qualification_artifacts(root, spec, memory=native.get("afd_memory"))
     if args.capture_per_request:
         records = native.get("per_request")
         if not isinstance(records, list):
             raise RuntimeError("selected stack did not provide per-request prediction records")
         if any(not isinstance(record, dict) for record in records):
             raise RuntimeError("per-request records must be JSON mappings")
-        write_requests(root, records, exclusive=True)
+    report_path = write_prediction_report(root, native, exclusive=True, with_requests=args.capture_per_request)
+    write_afd_qualification_artifacts(root, spec, memory=native.get("afd_memory"))
     phases = result.report.metadata.get("agentic_phases")
     preparation_aborted = isinstance(phases, dict) and phases.get("phase") == "aborted"
     if preparation_aborted:
@@ -248,13 +246,14 @@ def _predict(args: argparse.Namespace, raw: dict[str, Any], factory) -> int:
             raise RuntimeError(f"HTML dashboard rendering failed; native outputs saved to {root}: {exc}") from exc
     if preparation_aborted:
         return 1
-    write_prediction_stdout(
-        sys.stdout,
-        summary,
-        args.format,
-        details=details,
-        power_diagnostics=power_diagnostics,
-        diagnostics_top_n=args.diagnostics_top_n,
+    sys.stdout.write(
+        format_prediction_stdout(
+            summary,
+            args.format,
+            details=details,
+            power_diagnostics=power_diagnostics,
+            diagnostics_top_n=args.diagnostics_top_n,
+        )
     )
     sys.stdout.write("\n")
     if args.format == "table":
@@ -413,6 +412,15 @@ def main(argv: Sequence[str] | None = None, *, _prepared_config: dict[str, Any] 
 def _main(argv: Sequence[str] | None = None, *, _prepared_config: dict[str, Any] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
+    if args.command in ("data", "fetch", "init"):
+        if args.command != "data":
+            args.data_command = args.command
+        from .data_cli import run_data_command
+
+        try:
+            return run_data_command(args)
+        except KeyboardInterrupt:
+            return 130
     if args.command == "onboard":
         try:
             return run_support_command(args)

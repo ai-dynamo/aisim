@@ -32,8 +32,12 @@ agg_prefill_decode cuda_graph_batch_sizes = ((range(1, max_batch_size + 1) | lis
 when ModelConfig.is_moe and (moe_tensor_parallel_size and moe_expert_parallel_size):
     agg_prefill_decode tensor_parallel_size = moe_tensor_parallel_size * moe_expert_parallel_size
 
-# GPUs per worker (fallback to 1 if any dimension missing)
-agg_prefill_decode gpus_per_worker = (tensor_parallel_size or 1) * (pipeline_parallel_size or 1) * (data_parallel_size or 1)
+# GPUs per worker (fallback to 1 if any dimension missing).
+# Guard: when the MoE fold above applied, tensor_parallel_size is already
+# moe_tp x moe_ep == the whole attention-group width (tp x dp). With
+# enable_attention_dp, TRT-LLM runs the attention-DP ranks inside --tp
+# (world size = tp x pp), so DP must not be counted again.
+agg_prefill_decode gpus_per_worker = (tensor_parallel_size or 1) * (pipeline_parallel_size or 1) * (1 if (ModelConfig.is_moe and (moe_tensor_parallel_size and moe_expert_parallel_size)) else (data_parallel_size or 1))
 
 agg_prefill_decode enable_attention_dp = ((data_parallel_size or 1) > 1) and ModelConfig.is_moe
 

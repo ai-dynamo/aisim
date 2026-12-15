@@ -52,6 +52,7 @@ from aisim_core.sdk.models.helpers import (
     resolve_sglang_mla_compute,
     resolve_vllm_moe_execution_mode,
 )
+from aisim_core.sdk.perf_database import PerfDatabase
 
 # Auto-import every other module in this package so ``@register_model``
 # decorators populate ``_MODEL_REGISTRY``. New model files become discoverable
@@ -114,6 +115,13 @@ def _apply_forward_model_fpm(model: BaseModel, backend_name: str = "vllm") -> Ba
             f"forward_model='fpm' does not support MTP speculative decoding "
             f"(nextn={model._nextn}). Use forward_model='op_level'."
         )
+    ple_layers = getattr(getattr(model, "extra_params", None), "ple_layer_ids", ())
+    if ple_layers and getattr(model, "_ple_placement", None) == "pinned":
+        raise NotImplementedError(
+            "forward_model='fpm' does not support pinned-host PLE placement "
+            "(FPM execution identity does not separate pinned from resident PLE curves). "
+            "Use forward_model='op_level' or resident PLE."
+        )
     # The ORIGINAL op-level lists stay alive inside the FPM ops as the
     # whole-model roofline (queried in DatabaseMode.SOL at interpolation
     # time) and as the weight-bytes inventory for memory estimation. For a
@@ -172,12 +180,17 @@ def get_model(
     model_path: str,
     model_config: config.ModelConfig,
     backend_name: str,
+    backend_version: str | None = None,
+    *,
+    database: PerfDatabase | None = None,
+    model_revision: str | None = None,
 ) -> BaseModel:
     """Build a model from a HuggingFace model path.
 
     Resolves the model family from the architecture, applies quantization
     defaults, then dispatches to the registered class's ``create()``
-    classmethod. Per-family construction details (MoE prefix args, WideEP
+    classmethod. A selected database supplies its release and runtime evidence.
+    Per-family construction details (MoE prefix args, WideEP
     dispatch, post-construction hooks) live inside each model's
     ``create()``.
 
@@ -208,8 +221,19 @@ def get_model(
     if getattr(model_config, "fpm_fmha_quant_mode", None) is not None and forward_model != "fpm":
         raise InvalidEngineConfigurationError("fpm_fmha_quant_mode requires forward_model='fpm'")
 
+    if database is not None:
+        if database.backend != backend_name:
+            raise ValueError(f"Model backend {backend_name} differs from database backend {database.backend}")
+        if backend_version is not None and backend_version != database.version:
+            raise ValueError(f"Model release {backend_version} differs from database release {database.version}")
+        backend_version = database.version
     # Shallow-copy so mutations below don't poison the @cache'd original.
-    model_info = dict(_get_model_info(model_path))
+    model_info = dict(
+        _get_model_info(model_path, model_revision=model_revision)
+        if model_revision is not None
+        else _get_model_info(model_path)
+    )
+    model_info.update(backend_version=backend_version, database=database)
     raw_config = model_info.get("raw_config", {})
     architecture = model_info["architecture"]
     model_family = _architecture_to_model_family(architecture)
@@ -218,9 +242,15 @@ def get_model(
     # Model-specific mixed-precision splitters use this provenance rather than
     # trying to infer explicitness by comparing enum values after mutation.
     gemm_explicit = getattr(model_config, "_gemm_quant_mode_is_explicit", None)
-    model_info["gemm_quant_mode_is_explicit"] = (
-        model_config.gemm_quant_mode is not None if gemm_explicit is None else gemm_explicit
-    )
+    if gemm_explicit is None:
+        gemm_explicit = model_config.gemm_quant_mode is not None
+        model_config._gemm_quant_mode_is_explicit = gemm_explicit
+    model_info["gemm_quant_mode_is_explicit"] = gemm_explicit
+    moe_explicit = getattr(model_config, "_moe_quant_mode_is_explicit", None)
+    if moe_explicit is None:
+        moe_explicit = model_config.moe_quant_mode is not None
+        model_config._moe_quant_mode_is_explicit = moe_explicit
+    model_info["moe_quant_mode_is_explicit"] = moe_explicit
     _apply_model_quant_defaults(model_config, raw_config, architecture, backend_name)
     # vLLM (nvfp4_ds_mla) and TRT-LLM store FP4 MLA caches in their own layouts, which nvfp4 doesn't model.
     language = raw_config.get(common.MULTIMODAL_TEXT_CONFIG_KEY.get(architecture)) or raw_config
@@ -290,6 +320,7 @@ def get_model(
     # attach it after, and gate unsupported (model, backend) combinations.
     from aisim_core.sdk.config_builders import resolve_speculation
     from aisim_core.sdk.speculation import build_spec_scheme
+    from aisim_core.sdk.speculation.draft_model import DraftModelScheme
     from aisim_core.sdk.speculation.materialize import materialize_spec_scheme
 
     # The materialized graph and its cache identity own the same snapshot.
@@ -311,7 +342,10 @@ def get_model(
     if getattr(model, "_backend_name", None) is None:
         model._backend_name = backend_name
     model.spec_scheme = build_spec_scheme(model_config, spec_config)
-    model.spec_scheme.validate(model, backend_name)
+    if isinstance(model.spec_scheme, DraftModelScheme):
+        model.spec_scheme.validate(model, backend_name, backend_version=backend_version, database=database)
+    else:
+        model.spec_scheme.validate(model, backend_name)
     materialize_spec_scheme(model)
     # Op-level decode CP: rewrite the decode attention (sharded KV stripe +
     # merge collectives) after speculation materialized the draft ops. The
@@ -347,6 +381,7 @@ from aisim_core.sdk.models.moe import MOEModel
 from aisim_core.sdk.models.nemotron_h import NemotronHModel
 from aisim_core.sdk.models.nemotron_nas import NemotronNas
 from aisim_core.sdk.models.qwen3vl import Qwen3VLModel, Qwen3VLMoEModel
+from aisim_core.sdk.models.qwen4_exp import Qwen4ExpModel
 from aisim_core.sdk.models.qwen35 import Qwen35Model
 
 __all__ = [
@@ -364,6 +399,7 @@ __all__ = [
     "NemotronNas",
     "Qwen3VLMoEModel",
     "Qwen3VLModel",
+    "Qwen4ExpModel",
     "Qwen35Model",
     "_apply_model_quant_defaults",
     "_architecture_to_model_family",

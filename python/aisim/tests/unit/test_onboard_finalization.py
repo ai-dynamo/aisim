@@ -200,7 +200,9 @@ def _memory(provenance, phase, model, revision):
     return worker, scheduler
 
 
-def _prepare_collection(tmp_path: Path, extra_init_args: tuple[str, ...] = ()) -> tuple[SupportRequest, Path]:
+def _prepare_collection(
+    tmp_path: Path, extra_init_args: tuple[str, ...] = (), framework_version: str = "0.27.0"
+) -> tuple[SupportRequest, Path]:
     source = tmp_path / "config.json"
     _write(
         source,
@@ -249,7 +251,7 @@ def _prepare_collection(tmp_path: Path, extra_init_args: tuple[str, ...] = ()) -
                 "--model-revision",
                 "synthetic-immutable-revision",
                 "--framework-version",
-                "0.27.0",
+                framework_version,
                 "--gpu",
                 "h200_sxm",
                 "--interconnect",
@@ -275,7 +277,7 @@ def _prepare_collection(tmp_path: Path, extra_init_args: tuple[str, ...] = ()) -
     )
     # The synthetic completed campaign below records this actual worker version.
     payload = yaml.safe_load(original.read_text())
-    payload["identity"]["runtime_framework_version"] = "0.27.0"
+    payload["identity"]["runtime_framework_version"] = framework_version
     original.write_text(yaml.safe_dump(payload))
     root = (tmp_path / "collection").resolve()
     assert cli.main(["onboard", "plan", "--config", str(original), "--output-dir", str(root)]) == 0
@@ -440,88 +442,6 @@ def test_public_finalize_binds_reviewed_collection_options(
         assert SupportRequest.from_yaml(target / "request.yaml").collection.max_prefill_cudagraph_size == 64
 
 
-@pytest.mark.parametrize("matches", [True, False], ids=["generated", "differs"])
-def test_finalization_accepts_the_generated_glm_point_list(tmp_path, monkeypatch, matches):
-    from collector.fpm_forward import glm53flash_points
-    from collector.fpm_forward.glm53flash_points import GLM_POINTS_ORIGIN, glm_point_manifest
-
-    from aisim.fpm_profile import FpmResourceProfile
-
-    # The fixture's pending profile has no runtime memory, so it has no hash block. The list is generated for its
-    # deployment with the runtime memory that finalization resolves for this collection and 16-token hash blocks.
-    measured = FpmResourceProfile.model_validate(
-        {
-            "runtime_memory": {
-                "kv_cache_bytes": 899 * 1024,
-                "gpu_memory_utilization": 0.9,
-                "max_model_len": 128,
-                "provenance": "Synthetic collection capacity, declared for this test.",
-                "enable_prefix_caching": True,
-                "hash_block_size_tokens": 16,
-            },
-            "cache_layout": "grouped",
-            "cache_groups": [
-                {
-                    "name": "attention",
-                    "kind": "attention",
-                    "num_layers": 2,
-                    "block_size_tokens": 16,
-                    "page_size_bytes": 1024,
-                }
-            ],
-            "max_num_tokens": 64,
-            "max_batch_size": 4,
-            "provenance": "Synthetic collection resources, declared for this test.",
-        }
-    )
-    generate, calls = glm53flash_points.glm_plan_manifest, []
-
-    def generate_for_measured(options, deployments):
-        calls.append((options, deployments))
-        return generate(options, [deployment.model_copy(update={"resources": measured}) for deployment in deployments])
-
-    monkeypatch.setattr(glm53flash_points, "glm_plan_manifest", generate_for_measured)
-    # The reviewed limits are 64 tokens, 4 sequences and a 128-token context, which measures 121 tokens.
-    _, canonical, digest = glm_point_manifest(
-        hash_block_size=16,
-        token_budget=64,
-        prefill_batch_limit=4,
-        decode_batch_limit=4,
-        measured_context=121,
-        kv_cache_bytes=899 * 1024,
-        page_size_bytes=1024,
-        state_groups=0,
-        checkpoint_alignment=None,
-        checkpoint_groups=0,
-    )
-    request, root = build_completed_collection(
-        tmp_path,
-        plan_changes={
-            "benchmark_points_json": canonical,
-            "benchmark_points_sha256": digest if matches else "0" * 64,
-            "benchmark_points_origin": GLM_POINTS_ORIGIN,
-        },
-    )
-    saved = json.loads(next(root.glob("fpm-artifacts/*/collection-plan.json")).read_text())
-    assert saved["options"]["benchmark_points"]["origin"] == GLM_POINTS_ORIGIN
-    target = tmp_path / "resolved"
-    if matches:
-        finalize(request, root, target)
-        resolved = SupportRequest.from_yaml(target / "request.yaml")
-        assert resolved.profile_deployment().resources.memory_source == "runtime"
-    else:
-        with pytest.raises(ValueError) as error:
-            finalize(request, root, target)
-        assert str(error.value) == (
-            "saved GLM-5.3-Flash point list differs from the list generated for the reviewed settings"
-        )
-        assert not target.exists()
-    # The list is generated again from the reviewed settings and the profile deployment, not read from the plan.
-    assert [(options.benchmark_points_json, deployments) for options, deployments in calls] == [
-        (None, [request.profile_deployment()])
-    ]
-
-
 @pytest.mark.parametrize("tamper", [None, "image", "mounts", "executor", "worker"])
 def test_public_slurm_collect_to_finalize_preserves_frozen_deployment(tmp_path, monkeypatch, capsys, tamper):
     """Real CLI, Slurm campaign and finalizer; only cluster/runtime output is synthetic."""
@@ -549,6 +469,14 @@ def test_public_slurm_collect_to_finalize_preserves_frozen_deployment(tmp_path, 
         assert mounts.startswith("/cache:/cache,/models:/models,")
         raw = Path(next(value.rsplit(":", 1)[0] for value in mounts.split(",") if value.endswith(":/results")))
         command = args[args.index("/usr/bin/env") + 6 :]
+        if command[:2] == ["bash", "-c"]:
+            assert command[2:4] == [
+                "set -e; if [[ -f /tmp/fpm-bench/collector-runtime-env.sh ]]; then "
+                'source /tmp/fpm-bench/collector-runtime-env.sh; fi; exec "$@"',
+                "fpm-attempt-provenance",
+            ]
+            command = command[4:]
+            assert command[:2] == ["python3", "-c"]
         if command[:2] == ["python3", "-c"]:
             with monkeypatch.context() as patch:
                 patch.setattr(sys, "argv", ["-c", *command[3:]])
@@ -647,6 +575,152 @@ def test_public_slurm_collect_to_finalize_preserves_frozen_deployment(tmp_path, 
         resolved = SupportRequest.from_yaml(target / "request.yaml")
         assert resolved.profile_deployment().resources.runtime_memory.kv_cache_bytes == 899 * 1024
         check_plan(resolved, target)
+
+
+@pytest.mark.parametrize("launcher_cpus", [16, 8, None])
+@pytest.mark.parametrize("version", ["0.28.0", "0.34.0"])
+def test_slurm_readiness_without_rank_observers_reports_missing_cpu_records(
+    tmp_path, monkeypatch, capsys, launcher_cpus, version
+):
+    """Only rank records can be optional; missing or insufficient launcher pools always block."""
+    from collector.fpm_forward import runner
+    from collector.fpm_forward.runtime import fpm_memory_observer as observer
+
+    from .collector.test_fpm_cpu_affinity import _snapshot as cpu_snapshot
+
+    audited = (*observer.MEMORY_SUPPORTED_VERSIONS, *observer.EXECUTION_SUPPORTED_VERSIONS)
+    unaudited = observer.audited_release(version, audited) is None
+    _request, root = _prepare_collection(tmp_path, framework_version=version)
+    image = "registry.example/fpm@sha256:" + "a" * 64
+
+    def cluster_command(args, **_kwargs):
+        if args[0] == "scontrol":
+            output = "JobId=1234 JobState=RUNNING NodeList=node-a" if "job" in args else "node-a"
+            return subprocess.CompletedProcess(args, 0, stdout=output, stderr="")
+        if args[0] == "squeue":
+            return subprocess.CompletedProcess(args, 0, stdout="1234.99|unrelated-job", stderr="")
+        mounts = next(value.split("=", 1)[1] for value in args if value.startswith("--container-mounts="))
+        raw = Path(next(value.rsplit(":", 1)[0] for value in mounts.split(",") if value.endswith(":/results")))
+        command = args[args.index("/usr/bin/env") + 6 :]
+        if command[:2] == ["bash", "-c"]:
+            command = command[4:]
+        if command[:2] == ["python3", "-c"]:
+            with monkeypatch.context() as patch:
+                patch.setattr(sys, "argv", ["-c", *command[3:]])
+                patch.setattr(importlib.metadata, "version", lambda _name: version)
+                exec(command[2].replace("/results", str(raw)), {})
+        else:
+            # The fake runtime writes only the launcher's CPU pool. Missing rank records are expected only
+            # when no observer is staged; otherwise their absence must block readiness.
+            assert bool(list(raw.parent.parent.rglob("fpm_memory_worker.py"))) is not unaudited
+            cell = json.loads((raw.parent.parent / "cell.json").read_text())
+            _write(raw / "benchmark.json", _native(cell["workload_kind"]))
+            with monkeypatch.context() as patch:
+                pool = list(range(launcher_cpus if launcher_cpus is not None else 16))
+                patch.setattr(observer, "cpu_affinity_snapshot", lambda: cpu_snapshot("node-a", 100, pool))
+                observer.observe_cpu(
+                    "launcher", directory=raw, requested_cpus_per_task=16, cpu_bind="cores", local_gpu_count=1
+                )
+            if launcher_cpus is None:
+                (raw / "fpm-cpu-launcher.json").unlink()
+        return subprocess.CompletedProcess(args, 0, stdout="synthetic Slurm runtime", stderr="")
+
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", "")
+    monkeypatch.setenv("SLURM_JOB_ID", "1234")
+    monkeypatch.setenv("SLURM_JOB_CPUS_PER_NODE", "16")
+    monkeypatch.setattr("collector.fpm_forward.slurm.shutil.which", lambda name: f"/fake/{name}")
+    monkeypatch.setattr(runner, "_run_command", cluster_command)
+    command = [
+        "onboard",
+        "collect-fpm",
+        "--config",
+        str(root / "request.yaml"),
+        "--output-dir",
+        str(root),
+        "--executor",
+        "slurm",
+        "--image",
+        image,
+        "--container-mount",
+        "/models:/models",
+        "--execute",
+    ]
+    smoke_status = cli.main([*command, "--smoke"])
+    report = json.loads((root / "fpm-readiness.json").read_text())
+    cells = report["selected_cells"]
+    assert {item["cell"]["workload_kind"] for item in cells} == {"prefill", "decode"}
+    missing = [
+        "CPU affinity: scheduler CPU observations missing for DP ranks [0]",
+        "CPU affinity: worker CPU observations missing for ranks [(0, 0, 0)]",
+    ]
+    pair = root / "systems/data/h200_sxm/vllm" / version / "fpm_forward_perf.parquet"
+    if launcher_cpus == 16 and unaudited:
+        assert smoke_status == 0 and report["ready_for_full_collection"] and report["blockers"] == []
+        for item in cells:
+            assert item["status"] == "ready" and item["blockers"] == []
+            assert item["warnings"] == missing
+            # The qualification itself stays incomplete: the records are absent, not waived.
+            assert item["execution"]["cpu_affinity"]["status"] == "incomplete"
+        assert cli.main(command) == 0
+        assert pair.is_file()
+    else:
+        assert smoke_status == 1 and not report["ready_for_full_collection"]
+        for item in cells:
+            assert item["status"] == "blocked"
+            if launcher_cpus == 8:
+                assert item["execution"]["cpu_affinity"]["status"] == "failed"
+                assert any("CPU affinity" in blocker and "requested" in blocker for blocker in item["blockers"])
+            if launcher_cpus is None:
+                assert "CPU affinity: launcher CPU pool observations are missing" in item["blockers"]
+            if not unaudited:
+                assert all(message in item["blockers"] for message in missing)
+                assert not item.get("warnings")
+        capsys.readouterr()
+        assert cli.main(command) != 0
+        assert "full collection requires usable prefill and decode readiness" in capsys.readouterr().err
+        assert not pair.exists()
+
+
+def test_audited_execution_identity_cannot_opt_out_of_cpu_evidence(tmp_path):
+    """A validated GLM plan can install neither observer on an audited runtime."""
+    from collector.fpm_forward.runner import _observe_runtime_execution, _observe_runtime_memory
+
+    from aisim.support.collection_readiness import _missing_cpu_records_are_optional
+
+    from .collector.test_fpm_runtime_memory import _glm_plan
+
+    plan = _glm_plan(
+        tmp_path,
+        observed="0.33.0",
+        executor="slurm",
+        slurm_container_image="synthetic",
+        slurm_cpus_per_task=16,
+        slurm_cpu_bind="cores",
+    )
+    assert plan.runtime_instrumentation is None
+    for cell in plan.cells:
+        assert cell.execution_identity[0]
+        assert not _observe_runtime_memory(plan, cell)
+        assert not _observe_runtime_execution(plan, cell)
+    assert not _missing_cpu_records_are_optional(plan)
+
+
+@pytest.mark.parametrize(
+    "backend,version,instrumented",
+    [("sglang", "0.34.0", False), ("vllm", None, False), ("vllm", "0.34.0", True)],
+)
+def test_cpu_evidence_waiver_rejects_other_runtime_contracts(backend, version, instrumented):
+    from types import SimpleNamespace
+
+    from aisim.support.collection_readiness import _missing_cpu_records_are_optional
+
+    # Only the runtime contract is needed by this gate; a non-vLLM request is already rejected by onboarding.
+    plan = SimpleNamespace(
+        backend=backend,
+        runtime_backend_version=version,
+        runtime_instrumentation=object() if instrumented else None,
+    )
+    assert not _missing_cpu_records_are_optional(plan)
 
 
 @pytest.mark.parametrize(

@@ -8,6 +8,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
+from ..config.engine import PREFILL_INTERVAL_FIELDS
 from .afd_parallel import AFDTopology
 from .config import ENGINE_MODEL_CONTROL_FIELDS, SearchSpace
 from .parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
@@ -29,6 +30,7 @@ _DEPLOYMENT_PINNED = (
 # engine knobs per branch: searched batching + pinned scalars.
 _AGG_SEARCHED = ("agg_max_num_batched_tokens", "agg_max_num_seqs")
 _AGG_PINNED = (
+    "agg_chunked_prefill_size",
     "agg_block_size",
     "agg_gpu_memory_utilization",
     "agg_enable_prefix_caching",
@@ -46,6 +48,7 @@ _AGG_PINNED = (
 )
 _PREFILL_SEARCHED = ("prefill_max_num_batched_tokens", "prefill_max_num_seqs")
 _PREFILL_PINNED = (
+    "prefill_chunked_prefill_size",
     "prefill_block_size",
     "prefill_gpu_memory_utilization",
     "prefill_enable_prefix_caching",
@@ -64,6 +67,7 @@ _PREFILL_PINNED = (
 )
 _DECODE_SEARCHED = ("decode_max_num_batched_tokens", "decode_max_num_seqs")
 _DECODE_PINNED = (
+    "decode_chunked_prefill_size",
     "decode_block_size",
     "decode_gpu_memory_utilization",
     "decode_enable_prefix_caching",
@@ -88,6 +92,16 @@ def _shape_fields(shape: ParallelShape) -> dict[str, Any]:
         "moe_ep": shape.moe_ep,
         "strategy": shape.strategy,
     }
+
+
+def sample_systems_paths(sample: dict[str, Any], role: str) -> list[str] | None:
+    """Return this role's system roots, including AFD timing settings saved on existing samples."""
+    settings = (sample.get("afd_worker_settings") or {}).get("aggregated" if role == "agg" else role) or {}
+    return (
+        (settings.get("timing") or {}).get("systems_paths")
+        or sample.get(f"{role}_systems_paths")
+        or sample.get("systems_paths")
+    )
 
 
 def _unroll_parallel(
@@ -129,6 +143,10 @@ def unroll_sample(
         sample[key] = getattr(search_space, key)
     if search_space.systems_paths is not None:
         sample["systems_paths"] = search_space.systems_paths
+    for role in ("agg",) if mode == "agg" else ("prefill", "decode"):
+        paths = search_space.systems_paths_for(role)
+        if paths is not None and paths != search_space.systems_paths:
+            sample[f"{role}_systems_paths"] = paths
     if search_space.fpm_profile is not None:
         sample["fpm_profile"] = search_space.fpm_profile
 
@@ -179,6 +197,10 @@ def unroll_sample(
             for k in ("gemm_quant_mode", "moe_quant_mode", "fmha_quant_mode", "kvcache_quant_mode", "comm_quant_mode")
             if getattr(search_space, k) is not None
         }
+    if mode == "agg" and sample.get("attention_dp", 1) > 1:
+        interval = PREFILL_INTERVAL_FIELDS.get(sample["backend"])
+        if interval in selection:
+            sample[interval] = selection[interval]
     for key in searched:
         sample[key] = selection[key]
     for key in pinned:
@@ -192,6 +214,10 @@ def unroll_sample(
             "kv_transfer_timing_mode",
         ):
             sample[key] = getattr(search_space, key)
-    if search_space.speculation is not None:
-        sample["speculation"] = search_space.speculation.model_dump(mode="json")
+    speculation = search_space.speculation
+    if speculation is not None and speculation.kind == "mtp":
+        sample["mtp_depth"] = int(selection["mtp_depth"])
+        speculation = speculation.at_depth(sample["mtp_depth"])
+    if speculation is not None:
+        sample["speculation"] = speculation.model_dump(mode="json", exclude_none=True)
     return sample

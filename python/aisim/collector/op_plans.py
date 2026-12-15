@@ -78,7 +78,12 @@ from collector.case_generator import (
     without_models,
 )
 from collector.coverage import includes_long_context, long_context_coverage, long_context_points
-from collector.helper import _AIC_MODEL_CONFIG_DIR
+from collector.helper import (
+    _AIC_MODEL_CONFIG_DIR,
+    MODEL_CONFIG_FETCH_HINT,
+    missing_model_configs,
+    model_config_path,
+)
 
 # Plan logs go to the collector log, never stdout: --plan-only prints JSON there.
 logger = logging.getLogger(__name__)
@@ -405,13 +410,35 @@ class MoeCase(NamedTuple):
 _MOE_SMS = (80, 86, 89, 90, 100, 103, 120)
 _FP4_EXPERT_MODES = frozenset({"w4a16_mxfp4", "w4a8_mxfp4_mxfp8"})
 
+# SGLang serves these architectures' MoE on triton_kernel at EP1 where the per-SM
+# pin is Triton (_sglang_moe_runner). Source: sglang v0.5.23. GPT-OSS's model
+# override turns an auto runner into triton_kernel when ep_size == 1, the
+# triton_kernels package is installed and no --quantization is passed
+# (srt/arg_groups/model_overrides/gpt_oss.py:102-120): sglang-kernel ships the
+# package (kernels/aot/CMakeLists.txt:548-553; is_triton_kernels_available,
+# srt/utils/common.py:4814-4815) and GPT-OSS checkpoints are served without the
+# flag. SM100/103 and SM120 take flashinfer_mxfp4 first (gpt_oss.py:64-75). At
+# EP>1 the runner stays auto, which Mxfp4MoEMethod resolves to Triton
+# (srt/layers/quantization/mxfp4.py:1443-1450): the per-SM pin
+# (cases/base_ops/moe.yaml moe_sglang.backends.w4a16_mxfp4, Triton on SM89/90).
+SGLANG_EP1_TRITON_KERNELS_ARCHITECTURES = frozenset({"GptOssForCausalLM"})
+# SGLang routes these architectures' experts with the model's own routing
+# function, not the row's routing fields; collector/sglang/collect_moe.py builds
+# that TopK (_gemma4_routing_function).
+SGLANG_GEMMA4_ROUTING_ARCHITECTURES = frozenset({"Gemma4ForConditionalGeneration"})
+_SGLANG_ARCHITECTURE_SPECIFIC_MOE = SGLANG_EP1_TRITON_KERNELS_ARCHITECTURES | SGLANG_GEMMA4_ROUTING_ARCHITECTURES
+
 
 def _is_fp4_experts(layer: MoeCommonTestCase, moe_type: str) -> bool:
     return layer.architecture == "DeepseekV4ForCausalLM" and moe_type in _FP4_EXPERT_MODES
 
 
 def _moe_layer_identity(layer: MoeCommonTestCase, moe_type: str) -> tuple:
-    """What a MoE case times besides its consumer key: routing and activation, runner pins, quant config."""
+    """What a MoE case times besides its consumer key: routing and activation, runner pins, quant config.
+
+    An architecture SGLang builds its own way (EP1 runner, routing function)
+    is part of what the case times.
+    """
     routing = tuple(
         (field.name, getattr(layer, field.name))
         for field in dataclasses.fields(layer)
@@ -427,7 +454,8 @@ def _moe_layer_identity(layer: MoeCommonTestCase, moe_type: str) -> tuple:
         json.dumps(get_moe_quantization_module_config(backend, moe_type, model_name=layer.model_name), sort_keys=True)
         for backend in ("sglang", "trtllm", "vllm")
     )
-    return routing, tuple(runners), module_configs, _is_fp4_experts(layer, moe_type)
+    sglang_architecture = layer.architecture if layer.architecture in _SGLANG_ARCHITECTURE_SPECIFIC_MOE else None
+    return routing, tuple(runners), module_configs, _is_fp4_experts(layer, moe_type), sglang_architecture
 
 
 def _expand_moe() -> list[MoeCase]:
@@ -488,9 +516,15 @@ def _sglang_moe_runner(case: MoeCase, sm_version: int | None) -> str:
     """The MoE runner SGLang serving picks for this case's checkpoint and quant mode on this SM.
 
     Pinned in cases/base_ops/moe.yaml moe_sglang.backends and a model row's
-    sglang_moe_backends.
+    sglang_moe_backends; an EP1 case of SGLANG_EP1_TRITON_KERNELS_ARCHITECTURES
+    runs triton_kernel where that pin is Triton, as serving's model override
+    decides by EP size.
     """
-    return get_sglang_moe_backend(_moe_layer_of(case), case.moe_type, sm_version)
+    layer = _moe_layer_of(case)
+    runner = get_sglang_moe_backend(layer, case.moe_type, sm_version)
+    if runner == "triton" and case.ep == 1 and layer.architecture in SGLANG_EP1_TRITON_KERNELS_ARCHITECTURES:
+        return "triton_kernel"
+    return runner
 
 
 def _sglang_moe_rows(case: MoeCase, sm_version: int | None, runner: str | None) -> list[list]:
@@ -658,15 +692,36 @@ class DeepepCase(NamedTuple):
     __str__ = __repr__ = _list_form
 
 
+_MODEL_MANIFEST = Path(__file__).resolve().parents[1] / "src" / "aisim_core" / "data" / "hf_model_manifest.json"
+
+
+@functools.cache
+def _manifest_models() -> frozenset[str]:
+    """The models whose configuration ``aisim data fetch --category model-config`` downloads: the SDK's manifest.
+
+    Read from this checkout's file, not through the SDK: a framework image may hold no AISim install, or one
+    built from another commit, and a plan depends on the checkout alone.
+    """
+    return frozenset(json.loads(_MODEL_MANIFEST.read_text(encoding="utf-8"))["models"])
+
+
 def _expand_deepep() -> list[DeepepCase]:
-    """Every distinct ``(hidden_size, num_experts, topk)`` among the packaged MoE model configs, in order.
+    """Every distinct ``(hidden_size, num_experts, topk)`` among the supported MoE model configs, in order.
+
+    AISim distributes no model configuration, so each one is a copy restored into the checkout or the download
+    of a model in the manifest. A plan that lacked one of the manifest's models would lose its shape without a
+    trace, so a missing one raises.
 
     Field names differ across DeepSeek, Qwen, Llama, MiniMax and gpt-oss
     configs; VL models nest the language config under ``text_config``.
     """
+    paths = set(Path(_AIC_MODEL_CONFIG_DIR).glob("*_config.json"))
+    listed = {model: Path(model_config_path(model, directory=_AIC_MODEL_CONFIG_DIR)) for model in _manifest_models()}
+    if missing := [model for model, path in listed.items() if not path.exists()]:
+        raise missing_model_configs(missing, _AIC_MODEL_CONFIG_DIR)
     shapes = set()
-    for path in Path(_AIC_MODEL_CONFIG_DIR).glob("*_config.json"):
-        # A packaged config that does not parse is a packaging error, not a shape to skip.
+    for path in sorted(paths | set(listed.values())):
+        # A config that does not parse is an error, not a shape to skip.
         config = json.loads(path.read_text())
         text = config.get("text_config") or {}
         num_experts = (
@@ -1169,22 +1224,44 @@ def _mla_module_plan(phase: str) -> OpPlan:
 def _packaged_config(model_path: str, kind: str = "config") -> dict:
     """A checkpoint's packaged config.json (kind "config") or hf_quant_config.json.
 
-    Every planned model ships its config.json; a missing one is a packaging
-    error and raises, since the plan would otherwise read every field as
-    absent and queue a different case set. hf_quant_config.json ships for
+    Every planned model has its config.json, packaged or, for a model AISim
+    does not distribute, restored or downloaded (:func:`model_config_path`).
+    A missing one raises, since the plan would otherwise read every field as
+    absent and queue a different case set. hf_quant_config.json exists for
     ModelOpt checkpoints only, so a missing one is {}.
     """
-    path = Path(_AIC_MODEL_CONFIG_DIR) / f"{model_path.replace('/', '--')}_{kind}.json"
+    path = Path(model_config_path(model_path, kind, directory=_AIC_MODEL_CONFIG_DIR))
     if path.exists():
         return json.loads(path.read_text())
     if kind == "config":
-        raise FileNotFoundError(f"{model_path} has no packaged config.json: expected {path}")
+        raise FileNotFoundError(f"{model_path} has no packaged config.json: expected {path}. {MODEL_CONFIG_FETCH_HINT}")
     return {}
 
 
 def _max_position(model_path: str) -> int | None:
-    value = _packaged_config(model_path).get("max_position_embeddings")
+    """The checkpoint's RoPE/context bound, from its decoder config when it has one.
+
+    A multimodal checkpoint (Qwen3.8-Flash-Next) keeps the decoder fields under
+    ``text_config``; the outer config carries only the multimodal envelope, so
+    reading the top level alone would leave the sweep unbounded (and queue
+    points past the rotary table, which serving cannot issue).
+    """
+    config = _packaged_config(model_path)
+    value = (config.get("text_config") or {}).get("max_position_embeddings") or config.get("max_position_embeddings")
     return int(value) if value else None
+
+
+def _compressed_block_width(model_path: str) -> int:
+    """Tokens compressed into one sparse block (QSA's ``indexer_compress_ratio``), or 1.
+
+    A compressed-attention route addresses a prefix only in whole groups: SGLang
+    asserts ``prefix % ratio == 0`` on the device, so every planned prefix of
+    such a checkpoint is raised to a group boundary before it reaches a
+    collector.
+    """
+    config = _packaged_config(model_path)
+    value = (config.get("text_config") or {}).get("indexer_compress_ratio") or config.get("indexer_compress_ratio")
+    return int(value) if value and int(value) > 1 else 1
 
 
 def _modelopt_quant(model_path: str) -> dict:
@@ -1276,8 +1353,7 @@ def _long_context_points(phase: str, sweep, max_position: int | None) -> list[tu
 
     Context follows serving's chunked prefill (the mla_module_plan comments): at most
     chunk_prefill_size new tokens and max_full_sequence_length KV tokens per forward,
-    prefix + seq_len within the model's context, and from long_prefix_min on only the
-    long-prefix sequence lengths. Generation is the decode grid plus the long KV lengths
+    and prefix + seq_len within the model's context. Generation is the decode grid plus the long KV lengths
     at small batch; a KV length leaves room for the decoded token.
     """
     if phase == "context":
@@ -1289,7 +1365,6 @@ def _long_context_points(phase: str, sweep, max_position: int | None) -> list[tu
             if batch * length <= sweep.context_chunk_prefill_size
             and batch * (length + prefix) <= sweep.context_max_full_sequence_length
             and (max_position is None or prefix + length <= max_position)
-            and (prefix < sweep.context_long_prefix_min or length in sweep.context_long_prefix_sequence_lengths)
         ]
     grid = {
         (batch, length)
@@ -1303,41 +1378,79 @@ def _long_context_points(phase: str, sweep, max_position: int | None) -> list[tu
     return [(batch, length, 0) for batch, length in sorted(grid) if max_position is None or length < max_position]
 
 
+def _compressed_prefix_points(points, width: int, max_position: int | None):
+    """Raise every prefix to the compressed-group width, deduped in the aligned space.
+
+    A compressed-attention route addresses a prefix only in whole groups: SGLang
+    asserts ``prefix % width == 0`` on the device and a violation poisons the
+    CUDA context for the rest of the sweep. Rounding up can also collide two
+    declared anchors on one addressable prefix (1 and 4 both become 4), and a
+    raised point must not cross the RoPE table, so ceiling points are dropped
+    instead of moved.
+    """
+    if width <= 1:
+        return points
+    aligned, seen = [], set()
+    for batch, length, prefix in points:
+        point = (batch, length, -(-prefix // width) * width)
+        if max_position is not None and point[2] + length > max_position:
+            continue
+        if point not in seen:
+            seen.add(point)
+            aligned.append(point)
+    return aligned
+
+
 def _sparse_module_expand(
-    attention_type: str, phase: str, *, shared_index_only: bool = False
+    attention_type: str | tuple[str, ...], phase: str, *, shared_index_only: bool = False
 ) -> Callable[[], list[ModuleCase]]:
+    attention_types = (attention_type,) if isinstance(attention_type, str) else tuple(attention_type)
+
     def expand() -> list[ModuleCase]:
         """Every (precision, heads, point) of each checkpoint, at the projection GEMMs it stands for."""
         sweep = get_mla_module_sweep_spec(_MODULE_SWEEP)
-        precisions = get_mla_module_precision_specs(_MODULE_SWEEP, phase=phase, attention_type=attention_type)
-        cases = []
-        for model, gemms in _sparse_module_models(attention_type):
-            if shared_index_only and not _shares_dsa_index(model.model_path):
-                continue
-            # A row that declares its tensor_parallel_sizes measures only the heads those shards run.
-            shards = model.tensor_parallel_sizes
-            shard_heads = {model.native_num_heads // tp for tp in shards} if shards else None
-            points = _long_context_points(phase, sweep, _max_position(model.model_path))
-            for precision in precisions:
-                if precision.gemm_type not in gemms:
+        cases: list[ModuleCase] = []
+        for kind in attention_types:
+            precisions = get_mla_module_precision_specs(_MODULE_SWEEP, phase=phase, attention_type=kind)
+            kind_cases: list[ModuleCase] = []
+            for model, gemms in _sparse_module_models(kind):
+                if shared_index_only and not _shares_dsa_index(model.model_path):
                     continue
-                for num_heads in sweep.inner_sweep_head_counts:
-                    if shard_heads is not None and num_heads not in shard_heads:
+                # A row that declares its tensor_parallel_sizes measures only the heads those
+                # shards run. The shared grid keeps its own order (main's plans pin it);
+                # a shard count it does not carry (Qwen3.8-Flash-Next's 6 and 3) is
+                # appended in descending order after the shared ones.
+                if model.tensor_parallel_sizes:
+                    shard_heads = {model.native_num_heads // tp for tp in model.tensor_parallel_sizes}
+                    head_counts = [heads for heads in sweep.inner_sweep_head_counts if heads in shard_heads]
+                    head_counts += sorted(shard_heads - set(sweep.inner_sweep_head_counts), reverse=True)
+                else:
+                    head_counts = list(sweep.inner_sweep_head_counts)
+                max_position = _max_position(model.model_path)
+                points = _long_context_points(phase, sweep, max_position)
+                if kind == "qsa":
+                    points = _compressed_prefix_points(points, _compressed_block_width(model.model_path), max_position)
+                for precision in precisions:
+                    if precision.gemm_type not in gemms:
                         continue
-                    cases += [
-                        ModuleCase(
-                            length,
-                            batch,
-                            num_heads,
-                            precision.kv_cache_dtype,
-                            precision.compute_dtype,
-                            precision.gemm_type,
-                            model.model_path,
-                            prefix,
-                        )
-                        for batch, length, prefix in points
-                    ]
-        return _with_history_module_cases(cases, attention_type, phase, sweep, shared_index_only=shared_index_only)
+                    for num_heads in head_counts:
+                        kind_cases += [
+                            ModuleCase(
+                                length,
+                                batch,
+                                num_heads,
+                                precision.kv_cache_dtype,
+                                precision.compute_dtype,
+                                precision.gemm_type,
+                                model.model_path,
+                                prefix,
+                            )
+                            for batch, length, prefix in points
+                        ]
+            cases.extend(
+                _with_history_module_cases(kind_cases, kind, phase, sweep, shared_index_only=shared_index_only)
+            )
+        return cases
 
     return expand
 
@@ -1557,6 +1670,63 @@ def _dsa_module_plan(phase: str, *, skip_indexer: bool = False) -> OpPlan:
     )
 
 
+def _kimi_k31_dsa_expand(phase: str) -> Callable[[], list[ModuleCase]]:
+    """Native Gated DSA shapes with the existing shared workload budgets.
+
+    Geometry and precision come from the model declaration, without loading
+    or redistributing its checkpoint configuration. Runtime validates that
+    declaration against the immutable upstream config before building a model.
+    """
+
+    def expand() -> list[ModuleCase]:
+        sweep = get_mla_module_sweep_spec(_MODULE_SWEEP)
+        cases = []
+        for model in _model_case_values("kimi_k31_dsa_module"):
+            heads = model["native_num_heads"]
+            # Local heads encode TP in the persisted case; reject a different
+            # global geometry before that conversion can hide the mismatch.
+            if type(heads) is not int or heads != 96:
+                raise ValueError(f"native Kimi K3.1 requires native_num_heads=96, got {heads!r}")
+            for field in ("tensor_parallel_sizes", "kv_cache_dtypes"):
+                if not model[field]:
+                    raise ValueError(f"native Kimi K3.1 requires non-empty {field}")
+            if model["compute_dtype"] != "bfloat16" or model["gemm_type"] != "bfloat16":
+                raise ValueError("native Kimi K3.1 requires BF16 compute and projections")
+            if any(kv != "fp8" for kv in model["kv_cache_dtypes"]):
+                raise ValueError("native Kimi K3.1 requires FP8 KV")
+            points = _long_context_points(phase, sweep, model["max_position_embeddings"])
+            for tp in model["tensor_parallel_sizes"]:
+                if type(tp) is not int or tp <= 0 or heads % tp or heads // tp not in (96, 48, 24, 12):
+                    raise ValueError(f"invalid native Kimi K3.1 TP geometry: {heads=}, {tp=}")
+                for kv in model["kv_cache_dtypes"]:
+                    for batch, length, prefix in points:
+                        cases.append(
+                            ModuleCase(
+                                length,
+                                batch,
+                                heads // tp,
+                                kv,
+                                model["compute_dtype"],
+                                model["gemm_type"],
+                                model["model_path"],
+                                prefix,
+                            )
+                        )
+        return cases
+
+    return expand
+
+
+def _kimi_k31_dsa_plan(phase: str) -> OpPlan:
+    return OpPlan(
+        ModuleCase,
+        _kimi_k31_dsa_expand(phase),
+        dtype_field=("kv_cache_dtype", "compute_dtype", "gemm_type"),
+        group_fields=_MODULE_GROUP,
+        dispatch={"sglang": lambda case, sm: "native_kimi_k31"},
+    )
+
+
 def _sglang_msa_rows(phase: str) -> Callable[[list, int | None], list[tuple[list, tuple]]]:
     def rows(cases: list[ModuleCase], sm_version: int | None) -> list[tuple[list, tuple]]:
         """One run_msa_module_worker task per ModelRunner: one context batch, or every decode batch.
@@ -1588,10 +1758,17 @@ def _sglang_msa_rows(phase: str) -> Callable[[list, int | None], list[tuple[list
 
 
 def _msa_module_plan(phase: str) -> OpPlan:
-    """An MSA module op. vLLM times one point per task (run_msa_module_worker takes the case)."""
+    """An MSA or QSA module op. vLLM times one point per task (run_msa_module_worker takes the case).
+
+    One op carries both sparse attention kinds because the perf consumer keys on
+    ``msa_context_module`` / ``msa_generation_module``: MiniMax-M3's MSA and
+    Qwen4-Exp's compressed QSA persist under the architecture each checkpoint
+    declares. A backend that serves only one kind leaves the other's cases out
+    through ``collector/skips.py``.
+    """
     return OpPlan(
         ModuleCase,
-        _sparse_module_expand("msa", phase),
+        _sparse_module_expand(("msa", "qsa"), phase),
         dtype_field=("kv_cache_dtype", "compute_dtype", "gemm_type"),
         group_fields=_MODULE_GROUP,
         batch_rows={"trtllm": _trtllm_module_rows(), "sglang": _sglang_msa_rows(phase)},
@@ -1942,6 +2119,16 @@ _DSV4_ARCHITECTURE = "DeepseekV4ForCausalLM"
 # The mHC call sites each architecture's serving forward runs. GLM-5.3-Flash also
 # fuses the previous sublayer's post into the next pre and expands/contracts the
 # residual stream once per forward (collector/vllm/collect_mhc_module.py).
+#
+# DeepSeek-V4 is collected as separate pre (no fused norm) and post on purpose,
+# although serving fuses post + next pre (+ norm) at every layer boundary but the
+# first and last, on all three frameworks. Measured on H20 (hc_mult 4, hidden 4096,
+# 1k/8k tokens, 2026-07): fused post+pre+norm is within 1-2% of pre + post, and the
+# fused norm adds 2-3% to pre; the SDK's DeepSeekV4 model prices pre + attn_norm +
+# post per layer. Collecting fused_post_pre for DeepSeek-V4 is a producer + consumer
+# contract change (SDK pricing, aiconfigurator#1580), not a pin-bump item: a pin
+# bump keeps these two sites and only notes framework-specific gaps at the
+# collectors. Reopen it with an end-to-end measurement that shows the gap.
 _MHC_SITES = {
     _DSV4_ARCHITECTURE: ("pre", "post"),
     "Glm5NextForConditionalGeneration": ("pre", "post", "fused_post_pre", "expand", "contract"),
@@ -2144,8 +2331,8 @@ def _attention_owners(phase: str, case: AttentionCase) -> tuple[AttentionOwner, 
 def _sglang_attention_dispatch(phase: str) -> Callable[[AttentionCase, int | None], tuple[str, ...]]:
     """The SGLang backends serving runs a case on: one per model that plans the shape.
 
-    A shape two models serve on different backends (Nemotron-H on flashinfer,
-    the generic grid on trtllm_mha) is measured on both.
+    A shape two models serve on different backends (on SM100, Qwen3.5 on
+    triton and Qwen3.8 on trtllm_mha) is measured on both.
     """
 
     def dispatch(case: AttentionCase, sm_version: int | None) -> tuple[str, ...]:
@@ -2247,21 +2434,36 @@ def _vllm_attention_rows(phase: str):
     is_context = phase == "context"
 
     # vLLM's attention collector takes one head_dim and no sinks: it times
-    # MiMo-V2-Flash's head_dim 192 rows with V=192 (serving's V head is 128)
-    # and GPT-OSS's rows without attention sinks.
+    # MiMo-V2-Flash's head_dim 192 rows with V=192 on the native FLASH_ATTN
+    # path, where serving runs V=128 on FLASH_ATTN_DIFFKV or TRITON_ATTN_DIFFKV
+    # (vllm model_executor/models/mimo_v2.py:300-321), and GPT-OSS's rows
+    # without attention sinks.
+    # A shape that model profiles plan names them as a last argument, one
+    # [architecture, model] pair per profile. vLLM applies a model's own
+    # attention decisions through a per-architecture config hook
+    # (model_executor/models/config.py MODELS_CONFIG_MAP, applied by
+    # VllmConfig.try_verify_and_update_config, config/vllm.py:2629-2658 at
+    # v0.32.0); for the owners that have one, the collector builds its
+    # VllmConfig from the model's config so the hook decides as in serving
+    # (vllm/collect_attn.py models_with_config_hook). A shape only the base
+    # grid plans names none and keeps the generic config, as do owners
+    # without a hook.
     def rows(case: AttentionCase, sm_version: int | None, runner: str | None) -> list[list]:
-        return [
-            [
-                case.batch_size,
-                case.input_len,
-                case.num_heads,
-                case.num_kv_heads,
-                case.head_dim,
-                case.kv_cache_dtype == "fp8",
-                is_context,
-                case.window_size,
-            ]
+        row = [
+            case.batch_size,
+            case.input_len,
+            case.num_heads,
+            case.num_kv_heads,
+            case.head_dim,
+            case.kv_cache_dtype == "fp8",
+            is_context,
+            case.window_size,
         ]
+        owners = [owner for owner in _attention_owners(phase, case) if owner.from_model]
+        if any(owner.model_path is None or owner.architecture is None for owner in owners):
+            raise ValueError(f"an attention profile that plans {case} names no architecture or no model_path")
+        named = [list(pair) for pair in dict.fromkeys((owner.architecture, owner.model_path) for owner in owners)]
+        return [[*row, named]] if named else [row]
 
     return rows
 
@@ -2339,6 +2541,8 @@ OP_PLANS: dict[str, OpPlan] = {
     "mla_generation_module": _mla_module_plan("generation"),
     "dsa_context_module": _dsa_module_plan("context"),
     "dsa_generation_module": _dsa_module_plan("generation"),
+    "kimi_k31_dsa_context_module": _kimi_k31_dsa_plan("context"),
+    "kimi_k31_dsa_generation_module": _kimi_k31_dsa_plan("generation"),
     "dsa_context_module_skip_indexer": _dsa_module_plan("context", skip_indexer=True),
     "dsa_generation_module_skip_indexer": _dsa_module_plan("generation", skip_indexer=True),
     "msa_context_module": _msa_module_plan("context"),

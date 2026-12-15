@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 import zipfile
@@ -29,7 +30,22 @@ PAYLOAD_SUFFIXES = {
     ".yaml",
 }
 LEGAL_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.md")
+OP_LATENCY_PIN = "aisim_core/data/op_latency_pin.json"
+OP_DATA_PREFIX = "aisim_core/systems/data/"
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+RETIRED_AIC_FILES = {
+    "aisim/generator/module_bridge.py",
+    "aisim/sdk/inference_session.py",
+    "aisim/sdk/moe_comm_resolver.py",
+    "aisim/sdk/pareto_analysis.py",
+    "aisim/sdk/picking.py",
+    "aisim/sdk/predict.py",
+    "aisim/sdk/predictor.py",
+    "aisim/sdk/speculative.py",
+    "aisim/sdk/sweep.py",
+    "aisim/sdk/task_v1_compat.py",
+    "aisim/sdk/task_v2.py",
+}
 
 
 def _wheel_files(wheel: Path) -> tuple[set[str], Message]:
@@ -91,6 +107,25 @@ def _one_wheel(dist_dir: Path, pattern: str) -> Path:
     return matches[0]
 
 
+def _verify_op_latency_contract(wheel: Path, names: set[str]) -> None:
+    """Operation tables come from the pinned dataset: the wheel carries the pin and none of the tables."""
+    packaged = sorted(name for name in names if name.startswith(OP_DATA_PREFIX) and not name.endswith("/"))
+    if packaged:
+        raise RuntimeError(
+            f"{wheel.name}: operation data must come from the pinned dataset, not the wheel: {packaged[:5]}"
+        )
+    if OP_LATENCY_PIN not in names:
+        raise RuntimeError(f"{wheel.name}: missing the op-latency dataset pin {OP_LATENCY_PIN}")
+    with zipfile.ZipFile(wheel) as archive:
+        try:
+            pin = json.loads(archive.read(OP_LATENCY_PIN))
+            repo, revision = pin["repo_id"], pin["revision"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise RuntimeError(f"{wheel.name}: {OP_LATENCY_PIN} must name repo_id and revision") from exc
+    if not isinstance(repo, str) or not repo or not re.fullmatch(r"[0-9a-f]{40}", str(revision)):
+        raise RuntimeError(f"{wheel.name}: {OP_LATENCY_PIN} must pin a repository and a full commit SHA")
+
+
 def _verify_legal_files(wheel: Path) -> None:
     with zipfile.ZipFile(wheel) as archive:
         names = archive.namelist()
@@ -115,7 +150,8 @@ def _source_payloads() -> set[str]:
     expected: set[str] = set()
     for package in ("aisim", "aisim_core", "aisimulate", "aisimulate_core"):
         _add_source_tree(expected, source_root / package, package)
-    expected.discard("aisim/sdk/config_adapter/README.md")
+    # A model configuration restored into the checkout for the tests is never part of the wheel.
+    expected = {name for name in expected if "/model_configs/" not in name}
     collector_root = Path(__file__).resolve().parents[1] / "collector"
     expected.update({"collector/__init__.py", "collector/model_cases.py", "collector/skips.py"})
     for pattern in ("cases/**/*.yaml", "fpm_forward/**/*.py", "fpm_forward/runtime/fpm_exec.sh"):
@@ -162,7 +198,16 @@ def _requirement_name(requirement: str) -> str:
 def _verify_wheel(wheel: Path, expected_payload: set[str]) -> set[str]:
     names, metadata = _wheel_files(wheel)
     payload = _payload_files(names)
-    legacy = sorted(name for name in names if name.startswith(("aiconfigurator/", "aiconfigurator_core/")))
+    # Checked before the alias package, so a retired AIC file is reported as one.
+    retired = sorted(
+        name for name in names if name in RETIRED_AIC_FILES or name.startswith("aisim/sdk/config_adapter/")
+    )
+    if retired:
+        raise RuntimeError(f"{wheel.name}: retired AIC payload is still present: {retired}")
+    # AISim 0.15.0 is the last release that ships ``aisim/sdk/``, the aliases of the core SDK.
+    legacy = sorted(
+        name for name in names if name.startswith(("aiconfigurator/", "aiconfigurator_core/", "aisim/sdk/"))
+    )
     if legacy:
         raise RuntimeError(f"{wheel.name}: removed legacy import packages are still present: {legacy}")
     removed = _spica_entries(names)
@@ -172,15 +217,17 @@ def _verify_wheel(wheel: Path, expected_payload: set[str]) -> set[str]:
     if infra:
         raise RuntimeError(f"{wheel.name}: infra-only payload must not be packaged: {infra}")
 
+    # AISim distributes no model configuration. A file restored into a checkout for the tests must never be packaged.
+    configs = sorted(name for name in names if "/model_configs/" in name)
+    if configs:
+        raise RuntimeError(f"{wheel.name}: model configuration files must not be packaged: {configs}")
+
     required = {
         "aisim/__init__.py",
         "aisim_core/__init__.py",
-        "aisim/legacy_cli/main.py",
         "aisim/generator/api.py",
-        "aisim/sdk/config_adapter/schemas/estimate-request-v1.schema.json",
         "aisim_core/_native.py",
         "aisim_core/_native.pyi",
-        "aisim_core/model_configs/meta-llama--Meta-Llama-3.1-8B_config.json",
         "aisim_core/sdk/engine.py",
         "aisim_core/systems/h100_sxm.yaml",
     }
@@ -196,15 +243,13 @@ def _verify_wheel(wheel: Path, expected_payload: set[str]) -> set[str]:
         "unified native extension": any(
             name.startswith("aisim/_runtime.") and name.endswith((".so", ".pyd")) for name in payload
         ),
-        "nested performance data": any(
-            name.startswith("aisim_core/systems/data/") and name.endswith(".parquet") for name in payload
-        ),
         "Rust SBOM": any(".dist-info/sboms/" in name and name.endswith(".json") for name in names),
     }
     failed = [label for label, passed in checks.items() if not passed]
     if failed:
         raise RuntimeError(f"{wheel.name}: missing {', '.join(failed)}")
 
+    _verify_op_latency_contract(wheel, names)
     _verify_legal_files(wheel)
 
     requirements = metadata.get_all("Requires-Dist", [])
@@ -226,7 +271,7 @@ def main() -> int:
     wheel = _one_wheel(args.dist_dir, "aisim-*.whl")
     payload = _verify_wheel(wheel, _source_payloads())
     _verify_rust_crate_package()
-    print(f"Verified unified {wheel.name}: {len(payload)} application, SDK, data, and native payload files")
+    print(f"Verified unified {wheel.name}: {len(payload)} application, SDK, dataset-pin, and native payload files")
     return 0
 
 

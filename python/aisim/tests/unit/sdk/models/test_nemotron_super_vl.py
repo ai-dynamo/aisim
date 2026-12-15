@@ -3,9 +3,9 @@
 
 """nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4, text path only.
 
-The packaged configuration files are unmodified copies of the upstream files at
-revision da5b2650a835292c678994a1fa3fb653250fb508
-(model_configs/NEMOTRON35_SUPER_VL_NVFP4_PROVENANCE.md). Vision inputs are out of
+The configuration files the tests read are unmodified copies of the upstream files
+at revision da5b2650a835292c678994a1fa3fb653250fb508. AISim does not distribute
+them: Full CI restores them (tests/private_configs.py). Vision inputs are out of
 scope: AISim models the text path of this vision-language model.
 """
 
@@ -14,12 +14,10 @@ import hashlib
 import json
 from collections import Counter
 from dataclasses import replace
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-import aisim_core
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, common, config
 from aisim_core.sdk import models as core_models
 from aisim_core.sdk.backends.factory import get_backend
@@ -28,12 +26,15 @@ from aisim_core.sdk.errors import InvalidEngineConfigurationError, PerfDataNotAv
 from aisim_core.sdk.models import get_model
 from aisim_core.sdk.models.helpers import _get_model_info
 from aisim_core.sdk.models.nemotron_h import NemotronHModel
-from aisim_core.sdk.utils import _load_model_config_from_model_path, get_model_config_from_model_path
+from aisim_core.sdk.utils import (
+    _get_model_config_path,
+    _load_model_config_from_model_path,
+    get_model_config_from_model_path,
+)
 
 pytestmark = pytest.mark.unit
 
 MODEL = "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4"
-_CONFIGS = Path(aisim_core.__file__).parent / "model_configs"
 # nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4@da5b2650a835292c678994a1fa3fb653250fb508, byte for byte.
 _PACKAGED_SHA256 = {
     "config": "35189a8038d1b1f934e58cba50eb7e97b42a4da569424e35b9fd1048058bc7ea",
@@ -43,13 +44,14 @@ _PACKAGED_SHA256 = {
 
 @pytest.mark.parametrize("suffix", list(_PACKAGED_SHA256))
 def test_bundle_is_the_pinned_upstream_bytes(suffix):
-    data = (_CONFIGS / f"nvidia--NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4_{suffix}.json").read_bytes()
+    name = f"nvidia--NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4_{suffix}.json"
+    data = (_get_model_config_path() / name).read_bytes()
     assert hashlib.sha256(data).hexdigest() == _PACKAGED_SHA256[suffix]
 
 
 @pytest.fixture(autouse=True)
 def _offline(monkeypatch):
-    import aisim.sdk.utils as sdk_utils
+    import aisim_core.sdk.utils as sdk_utils
 
     def _no_network(*args, **kwargs):
         raise AssertionError("network path reached")
@@ -200,6 +202,7 @@ def test_mamba2_kernels_ask_for_the_per_shard_shape(tp, nheads, n_groups):
     ("field", "value"),
     [("mamba_num_heads", 126), ("n_groups", 6)],
 )
+@pytest.mark.usefixtures("raw_data_coordinates")
 def test_mamba2_rejects_uneven_shards_before_building_pipelines(monkeypatch, field, value):
     import aisim_core.sdk.models as models
 
@@ -269,6 +272,7 @@ def _trtllm_hybrid_56b(tp):
 
 
 @pytest.mark.parametrize(("tp", "conv_source"), [(1, "silicon"), (8, "sol")])
+@pytest.mark.usefixtures("raw_data_coordinates")
 def test_trtllm_hybrid_prices_the_mamba2_conv_kernels_at_the_per_shard_shape(tp, conv_source):
     # The packaged TRT-LLM rc20 table holds the TP 1 geometry (256 heads, 8 groups) of the conv kernels only:
     # it has no scan or state-update rows, so the SSM kernels report sol at every TP and do not discriminate.
@@ -311,6 +315,7 @@ def _sources(model, *, prefill):
     return {op["name"]: op["source"] for op in ops}
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 def test_sglang_hybrid_reads_the_packaged_moe_and_attention_tables():
     model = RustForwardPassPerfModel.best_available(_explicit("sglang", "0.5.14", "HYBRID"))
     try:
@@ -332,6 +337,7 @@ def test_sglang_hybrid_reads_the_packaged_moe_and_attention_tables():
     assert {decode["generation_mamba_conv1d"], decode["generation_mamba_ssm"]} == {"sol"}
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 def test_sglang_silicon_reports_the_missing_mamba2_table():
     with pytest.raises(
         PerfDataNotAvailableError,
@@ -340,6 +346,7 @@ def test_sglang_silicon_reports_the_missing_mamba2_table():
         RustForwardPassPerfModel.best_available(_explicit("sglang", "0.5.14"))
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 def test_vllm_silicon_has_no_nvfp4_moe_rows_at_top_k_22():
     # The engine handle skips readiness, so the SILICON query reaches the MoE table despite the missing Mamba2 table.
     handle = EngineHandle(

@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-FileCopyrightText: Copyright 2023-2026 SGLang Team
 // SPDX-License-Identifier: Apache-2.0
+// Hybrid checkpoint contract adapted and modified from SGLang (Apache-2.0).
+// Copyright 2023-2024 SGLang Team and contributors.
+// Source: https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+// See THIRD_PARTY_NOTICES.md for the complete source list and modification scope.
 // Modified behavioral adaptation of SGLang v0.5.22 and v0.5.20; see THIRD_PARTY_NOTICES.md.
 // Sources: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d (admission)
 //          https://github.com/sgl-project/sglang/tree/94602c9c2b7cbdb8efd5c52802dac6a1c180089e (retraction)
@@ -127,6 +131,8 @@ struct UnpricedPass {
     selected_ms: f64,
     /// When the language-model forward starts: after the vision encoder.
     forward_start_ms: f64,
+    /// Already-scaled vision time, retained independently of absolute timestamps.
+    vision_ms: f64,
     prefill: Option<PrefillTotals>,
     decode: Option<DecodeShape>,
     /// When the pass ends regardless of its forward: under the host loop, when
@@ -280,6 +286,9 @@ impl SglangCore {
             enable_prefix_caching,
             args.emit_kv_token_ids,
         );
+        if let Some(mamba) = config.mamba_cache {
+            kv_manager.enable_mamba_cache(mamba);
+        }
         if let Some(hicache) = args.sglang.as_ref().and_then(|sglang| sglang.hicache) {
             let block_bytes = args.block_size
                 * args
@@ -391,6 +400,7 @@ impl SglangCore {
         allow_destination_admission: bool,
         now_ms: Option<f64>,
     ) -> anyhow::Result<SchedulerCommandEffects> {
+        command.ensure_handoff_role(self.config.worker_type)?;
         match command {
             SchedulerCommand::Submit(mut request) => {
                 let uuid = request.uuid.unwrap_or_else(Uuid::new_v4);
@@ -593,7 +603,7 @@ impl SglangCore {
                     .prompt_len()
                     .saturating_add(
                         request
-                            .max_output_tokens
+                            .budget_max_output_tokens
                             .min(self.config.clip_max_new_tokens),
                     )
                     .saturating_sub(retractable_tokens)
@@ -626,7 +636,7 @@ impl SglangCore {
                     .saturating_sub(prefix_tokens)
                     .saturating_add(
                         request
-                            .max_output_tokens
+                            .budget_max_output_tokens
                             .min(self.config.clip_max_new_tokens),
                     )
                     .saturating_sub(retractable_tokens),
@@ -772,24 +782,50 @@ impl SglangCore {
         self.kv_manager.set_host_offload_observer(observer);
     }
 
+    /// Context-only output cap, before physical KV constraints. Admission
+    /// guards must not use the pool itself to hide insufficient KV headroom.
+    pub(crate) fn context_output_limit(&self, prompt_len: usize) -> usize {
+        self.config.max_model_len.map_or(usize::MAX, |window| {
+            window
+                .saturating_sub(1)
+                .saturating_sub(prompt_len.saturating_add(1))
+        })
+    }
+
+    /// Context-only fresh-prompt limit, before physical KV constraints. A
+    /// prompt at or above it is rejected alone when the scheduler next runs.
+    pub(crate) fn context_input_limit(&self) -> usize {
+        self.config.max_model_len.map_or(usize::MAX, |window| {
+            window.saturating_sub(1).saturating_sub(5)
+        })
+    }
+
     fn build_request(&self, request: DirectRequest) -> SglangRequest {
         let prompt_len = request.tokens.len();
-        let max_output_tokens = request
-            .effective_max_output_tokens()
-            .min(self.config.max_request_len().saturating_sub(prompt_len + 1))
-            .min(self.config.total_kv_tokens.saturating_sub(
-                super::config::ceil_to_block(prompt_len, self.config.block_size)
-                    + self.config.block_size
-                    + 1,
-            ));
+        let limit =
+            self.context_output_limit(prompt_len)
+                .min(self.config.total_kv_tokens.saturating_sub(
+                    super::config::ceil_to_block(prompt_len, self.config.block_size)
+                        + self.config.block_size
+                        + 1,
+                ));
+        let max_output_tokens = request.effective_max_output_tokens().min(limit);
+        // With an exact output plan, `max_output_tokens` on the request is the requested maximum.
+        let budget_max_output_tokens = request.max_output_tokens.min(limit).max(max_output_tokens);
         let output_storage_hint = self.config.output_storage_hint(
             request.tokens.len(),
             max_output_tokens,
             request.output_token_ids.is_some(),
         );
-        let mut request = SglangRequest::new(request, self.config.block_size, output_storage_hint);
+        let mut request = SglangRequest::new_with_prefix_caching(
+            request,
+            self.config.block_size,
+            output_storage_hint,
+            self.config.enable_prefix_caching,
+        );
         // Admission, retraction and speculative decode all consume this budget.
         request.max_output_tokens = max_output_tokens;
+        request.budget_max_output_tokens = budget_max_output_tokens;
         request
     }
 
@@ -1096,6 +1132,10 @@ impl SglangCore {
         (used + pending + retracted, requests)
     }
 
+    pub(crate) fn running_request_ids(&self) -> impl Iterator<Item = &Uuid> {
+        self.running.iter().map(|request| &request.uuid)
+    }
+
     pub(crate) fn mocker_metrics(&self) -> MockerMetrics {
         self.mocker_metrics_with_cache(0, 0)
     }
@@ -1107,16 +1147,32 @@ impl SglangCore {
     ) -> MockerMetrics {
         let preactivation_destinations =
             self.pending_destinations.len() + self.destination_holds.len();
-        MockerMetrics::from_parts(
-            self.dp_rank,
-            self.active_kv_blocks(),
-            self.config.total_kv_tokens.div_ceil(self.config.block_size) as u64,
-            self.running.len() as u64,
-            (self.waiting.len() + self.prebuilt_ready.len() + preactivation_destinations) as u64,
-            0,
-            sglang_cache_hit_tokens,
-            sglang_cache_total_tokens,
-        )
+        MockerMetrics {
+            sglang_token_usage: self.token_usage(),
+            ..MockerMetrics::from_parts(
+                self.dp_rank,
+                self.active_kv_blocks(),
+                self.config.total_kv_tokens.div_ceil(self.config.block_size) as u64,
+                self.running.len() as u64,
+                (self.waiting.len() + self.prebuilt_ready.len() + preactivation_destinations)
+                    as u64,
+                0,
+                sglang_cache_hit_tokens,
+                sglang_cache_total_tokens,
+            )
+        }
+    }
+
+    /// Full-pool usage as SGLang's pool-stats observer computes it: evictable
+    /// radix-cache tokens count as free, in tokens rather than pages.
+    fn token_usage(&self) -> f64 {
+        let cache = self.kv_manager.cache();
+        let total = cache.total_tokens();
+        if total == 0 {
+            return 0.0;
+        }
+        let free = cache.available_tokens() + cache.evictable_size;
+        total.saturating_sub(free) as f64 / total as f64
     }
 
     #[cfg(test)]
@@ -1306,6 +1362,13 @@ impl SglangCore {
         // of forward telemetry and out of repeated pipeline stages.
         let scheduled_end_ms = forward_end_ms + scheduler_ms;
         let mut result = pass.result;
+        result.forward_time = forward_time;
+        // Vision runs before the language forward and belongs to the same
+        // active prefill evidence. Include its already-scaled time in rank
+        // wait accounting without adding it to the simulated timeline again.
+        if pass.vision_ms > 0.0 {
+            result.forward_time.prefill += modeled_duration(pass.vision_ms, 1.0)?;
+        }
         // When this pass's forward leaves stage 0, and its time per stage.
         let mut stage0 = Some((scheduled_end_ms, forward_ms));
         let host_launch = pass.launch.is_some();
@@ -1416,7 +1479,12 @@ impl SglangCore {
         {
             for _ in 0..self.waiting.len() {
                 let request = self.waiting.pop_front().expect("waiting request retained");
-                if request.prompt_len() < input_limit {
+                // Decode retractions restore an already admitted private row,
+                // without another prompt forward. Only fresh inputs (including
+                // aggregated re-prefills) must satisfy the input admission limit.
+                if (self.config.worker_type == WorkerType::Decode && request.retracted)
+                    || request.prompt_len() < input_limit
+                {
                     self.waiting.push_back(request);
                 } else {
                     rejected.push(request);
@@ -1543,7 +1611,16 @@ impl SglangCore {
         let mut chunk_commits = Vec::new();
         for mut req in admit.can_run {
             if req.materialized_tokens < req.current_sequence_len() {
-                cache_materialized_prefix(&mut req, &mut self.kv_manager, &self.config);
+                if self.config.mamba_cache.is_some() {
+                    super::decode::commit_materialized_prefix(
+                        &mut req,
+                        &mut self.kv_manager,
+                        &self.config,
+                        &mut chunk_commits,
+                    );
+                } else {
+                    cache_materialized_prefix(&mut req, &mut self.kv_manager, &self.config);
+                }
                 if self.host.is_some() && self.kv_manager.hicache_enabled() {
                     chunk_commits.push((req.uuid, req.materialized_tokens));
                 }
@@ -1593,11 +1670,15 @@ impl SglangCore {
         let scheduled_decode_lens: Vec<u64> = if prefill_pass || skip_decode {
             Vec::new()
         } else {
-            self.running
-                .iter()
-                .filter(|req| req.pending_terminal || req.remaining_output_tokens() > 0)
-                .map(|req| req.current_sequence_len() as u64)
-                .collect()
+            // A filtered iterator has no lower size hint, so reserve the batch up front.
+            let mut lens = Vec::with_capacity(self.running.len());
+            lens.extend(
+                self.running
+                    .iter()
+                    .filter(|req| req.pending_terminal || req.remaining_output_tokens() > 0)
+                    .map(|req| req.current_sequence_len() as u64),
+            );
+            lens
         };
 
         // The prefill forward is priced later. Its first tokens take no time,
@@ -1629,6 +1710,7 @@ impl SglangCore {
         decode.end_ms += after_reclaim_ms - selected_ms;
         let selected_ms = after_reclaim_ms;
         if !prefill_pass {
+            committed_requests.reserve(decode.output_signals.len());
             // The decode step can retract requests before executing the batch.
             for signal in &decode.output_signals {
                 // Speculative bursts emit consecutive tokens for the same request.
@@ -1636,8 +1718,6 @@ impl SglangCore {
                     committed_requests.push(signal.uuid);
                 }
             }
-            committed_requests.sort_unstable();
-            committed_requests.dedup();
         }
         if let Some(host) = &mut self.host {
             // `retract_decode` marks a request before the previous forward's result is
@@ -1726,8 +1806,17 @@ impl SglangCore {
                         if let Some(index) = self.waiting.iter().position(|r| r.uuid == request_id)
                         {
                             let mut request = self.waiting.remove(index).unwrap();
-                            self.kv_manager
-                                .backup_cached_prefix(&mut request.kv_lease, tokens);
+                            if self.config.mamba_cache.is_some() {
+                                cache_prefix_through(
+                                    &mut request,
+                                    &mut self.kv_manager,
+                                    &self.config,
+                                    tokens,
+                                );
+                            } else {
+                                self.kv_manager
+                                    .backup_cached_prefix(&mut request.kv_lease, tokens);
+                            }
                             self.waiting.insert(index, request);
                         }
                         continue;
@@ -1831,6 +1920,8 @@ impl SglangCore {
         } else {
             self.publish_kv_events_if_idle();
         }
+
+        self.kv_manager.validate_mamba_capacity()?;
 
         // Build FPM snapshot now that all state has settled.
         // Radix-cache reuse: admission matches over prompt tokens processed this pass. A chunked
@@ -1939,6 +2030,7 @@ impl SglangCore {
                 .host_deadline_ms()
                 .is_some_and(|deadline| deadline > now_ms);
         let result = EnginePassResult {
+            forward_time: ForwardTime::default(),
             committed_requests,
             // The forward's end is set when it is priced; `now_ms` holds its place.
             end_ms: now_ms,
@@ -1977,6 +2069,7 @@ impl SglangCore {
         self.unpriced = Some(UnpricedPass {
             selected_ms,
             forward_start_ms: decode.end_ms,
+            vision_ms,
             prefill,
             decode: decode_shape,
             end_ms,

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 
@@ -383,6 +384,55 @@ def test_weka_cached_profile_inspection_rechecks_live_headroom(tmp_path, weka_pa
     assert len(weka_parses) == 1
 
 
+@pytest.mark.parametrize("input_tokens", [64, 32_000_000], ids=["worker-baseline", "trace-materialization"])
+def test_profile_wave_admission_partitions_headroom(tmp_path, monkeypatch, input_tokens):
+    workload = _workload(
+        _write_trace(tmp_path, _play([_request(input_tokens)])), agentic_profile={"duration_seconds": 1200}
+    )
+    spec = SimpleNamespace(workload=workload, concurrency=None)
+    host = HostResources(16 * GB, 12 * GB, 4)
+    monkeypatch.setattr(resources, "discover_host", lambda: host)
+    monkeypatch.setattr(resources, "_child_memory_bytes", lambda: 0)
+    # Use the real budget calculation with a fixed host, independent of the test process.
+    resolve = resources.resolve_budget
+    budget = resolve(ResourceConfig(memory_limit_gb=4, cpu_limit=4), host)
+    monkeypatch.setattr(resources, "resolve_budget", lambda *args: budget.copy())
+    factory = resources.GuardedRunnerFactory(EngineReplayRunnerFactory(), "engine", ResourceConfig())
+    with pytest.raises(ResourceLimitError):
+        factory.admit_wave([spec, spec])
+    monkeypatch.setenv("_AISIM_SUPERVISED_BUDGET", "{}")
+    wave = factory.admit_wave([spec, spec])
+    estimate = wave["candidates"][0]["estimate"]
+    assert estimate["estimated_peak_bytes"] is None
+    initial = estimate["materialization_peak_bytes"]
+    baseline = 512 * MIB + estimate["lower_bound_bytes"]
+    assert (initial > baseline) == (input_tokens == 32_000_000)
+    floor = max(initial, baseline)
+    assert wave["candidates"][0]["profile_worker_min_bytes"] == floor
+    assert wave["reserved_bytes"] == [floor, floor]
+    assert wave["profile_worker_rss_limit_bytes"] == wave["available_bytes"] // 2
+    assert factory.observed_peak(spec) is None
+
+    budget["memory_limit_bytes"] = budget["coordinator_memory_bytes"] + 2 * floor - 1
+    with pytest.raises(ResourceLimitError) as caught:
+        factory.admit_wave([spec, spec])
+    assert caught.value.plan["profile_worker_rss_limit_bytes"] == floor - 1
+    single = factory.admit_wave([spec])
+    assert "profile_worker_rss_limit_bytes" not in single
+    assert single["reserved_bytes"] == [baseline]
+    custom = resources.GuardedRunnerFactory(object(), "engine", ResourceConfig())
+    with pytest.raises(resources._SerialAdmissionRequired):
+        custom.admit_wave([spec, spec])
+    if initial > baseline:
+        budget["memory_limit_bytes"] = budget["coordinator_memory_bytes"] + initial - 1
+        with pytest.raises(ResourceLimitError, match="candidate exceeds the host memory budget") as caught:
+            factory.admit_wave([spec])
+        assert (
+            caught.value.plan["estimate"]["reason"]
+            == "initial profile trace materialization estimate exceeds live headroom"
+        )
+
+
 def test_weka_budget_limited_scans_are_not_cached(tmp_path, weka_parses):
     workload = _workload(_write_trace(tmp_path, _play([_request(output_length=10**8)])))
     early = estimate_workload(workload, stack="engine", inspection_budget_bytes=1)
@@ -459,3 +509,19 @@ def test_weka_cache_is_bounded_and_directory_changes_invalidate_it(tmp_path, mon
     after = estimate_workload(_workload(tmp_path), stack="engine")
     assert after.input_token_bytes > before.input_token_bytes
     assert len(weka_parses) == 4 + 3 + 4
+
+
+@pytest.mark.parametrize("stack", ["engine", "dynamo"])
+def test_symlinked_trace_estimates_keep_their_original_admission(tmp_path, stack):
+    source = tmp_path / "source"
+    source.mkdir()
+    trace = _write_trace(source, _play())
+    link = tmp_path / "directory-link"
+    link.symlink_to(source, target_is_directory=True)
+    assert estimate_workload(_workload(link), stack=stack) == estimate_workload(_workload(source), stack=stack)
+
+    file_link = tmp_path / "file-link.jsonl"
+    file_link.symlink_to(trace)
+    estimate = estimate_workload(_workload(file_link), stack=stack)
+    assert estimate.estimated_peak_bytes is None
+    assert "symlink" in estimate.reason

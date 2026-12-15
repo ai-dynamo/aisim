@@ -147,7 +147,8 @@ def run_cli(root: Path, directory: Path, config: dict[str, Any]) -> dict[str, An
         check=True,
     )
     report = json.loads((directory / "result/prediction.json").read_text(encoding="utf-8"))
-    if evidence(json.loads(completed.stdout)) != evidence(report):
+    summary = json.loads(completed.stdout)
+    if any(summary.get(key) != value for key, value in evidence(report).items() if key != "per_request"):
         raise RuntimeError("CLI stdout and saved report disagree")
     records = [json.loads(line) for line in (directory / "result/requests.jsonl").read_text().splitlines()]
     if records != report["per_request"]:

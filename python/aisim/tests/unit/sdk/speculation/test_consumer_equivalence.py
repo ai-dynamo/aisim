@@ -391,9 +391,10 @@ def test_native_attention_preserves_positional_options_and_keyword_widths(round_
 def real_database():
     from aisim_core.sdk.perf_database import get_database_view
 
-    return get_database_view("h100_sxm", "vllm", "0.24.0")
+    return get_database_view("h100_sxm", "vllm", "0.24.0", allow_unlisted_version=True)
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.integration
 @pytest.mark.parametrize("draft_count", [1, 3, 7])
 @pytest.mark.parametrize("batch_size", [1, 512])
@@ -425,6 +426,7 @@ def test_every_standalone_draft_op_matches_independent_decode(real_database, dra
         assert actual[f"draft_{name}"] == pytest.approx(draft_count * latency, rel=1e-10), name
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.integration
 @pytest.mark.parametrize("tree_shape", [[1, 1], [2, 3], [4, 8]])
 @pytest.mark.parametrize("batch_size", [1, 512])
@@ -472,6 +474,7 @@ def test_every_tree_draft_op_queries_its_own_width(real_database, tree_shape, ba
         assert actual[2] == pytest.approx(expected.energy, rel=1e-10), actual[0]
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.integration
 @pytest.mark.parametrize("mutation", ["params", "draft_config"])
 def test_materialized_config_snapshot_keeps_cache_and_graph_consistent(real_database, mutation):
@@ -518,6 +521,7 @@ def test_materialized_config_snapshot_keeps_cache_and_graph_consistent(real_data
         _engine_handle_cache_clear()
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.integration
 @pytest.mark.parametrize("round_trip", ["copy", "deepcopy", "pickle"])
 def test_draft_query_width_survives_copy_and_standalone_consumer(real_database, round_trip):
@@ -571,6 +575,7 @@ def test_draft_width_does_not_silently_admit_unsupported_python_graphs():
         build_ops_json([op])
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.integration
 @pytest.mark.parametrize("draft_path", ["Qwen/Qwen3-30B-A3B", "Qwen/Qwen3.5-35B-A3B"])
 @pytest.mark.parametrize("draft_count", [1, 3])
@@ -619,6 +624,7 @@ def test_moe_draft_native_forward_repetition_preserves_context_and_metadata(real
             assert row[3:] == (source, metadata), name
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.integration
 @pytest.mark.parametrize("ctx_tokens,gen_requests,prefix", [(0, 7, 0), (128, 0, 64), (128, 7, 64), (8000, 7, 64)])
 def test_mixed_draft_native_phases_match_independent_queries(real_database, ctx_tokens, gen_requests, prefix):
@@ -685,12 +691,12 @@ def _assert_public_mixed_rows(estimate, native):
     assert sum(estimate.per_op_latency_ms.values()) == pytest.approx(estimate.latency_ms)
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.integration
 @pytest.mark.parametrize("gen_requests", [0, 7])
 @pytest.mark.parametrize("database_mode", ["SILICON", "SOL"])
 @pytest.mark.parametrize("draft", ["eagle3", "Qwen/Qwen3-0.6B", "Qwen/Qwen3-30B-A3B", "Qwen/Qwen3.5-35B-A3B"])
 def test_public_mixed_draft_names_values_and_sources_match_native(draft, database_mode, gen_requests):
-    from aisim.sdk.inference_session import InferenceSession
     from aisim_core.sdk.backends.factory import get_backend
     from aisim_core.sdk.models import get_model
     from aisim_core.sdk.perf_database import get_database_view
@@ -710,8 +716,8 @@ def test_public_mixed_draft_names_values_and_sources_match_native(draft, databas
     native, _ = _cached_engine_handle(model, database)._mixed_step_breakdown_per_op_with_metadata(
         128, gen_requests, 4000, 64, 64
     )
-    estimate = InferenceSession(model, database, get_backend("vllm")).run_mixed(
-        RuntimeConfig(isl=4000, osl=64, prefix=64), MixedStepInput(128, gen_requests)
+    estimate = get_backend("vllm").run_mixed(
+        model, database, RuntimeConfig(isl=4000, osl=64, prefix=64), MixedStepInput(128, gen_requests)
     )
     assert any(row[0].startswith("draft_") for row in native[1])
     assert any(row[0].startswith("draft_") for row in native[2]) == bool(gen_requests)
@@ -722,11 +728,11 @@ def test_public_mixed_draft_names_values_and_sources_match_native(draft, databas
     _assert_public_mixed_rows(estimate, native)
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.integration
 @pytest.mark.parametrize("gen_requests", [0, 7])
 @pytest.mark.parametrize("depth", [0, 2])
 def test_public_mixed_ar_and_mtp_keep_legacy_names_and_defaults(real_database, gen_requests, depth):
-    from aisim.sdk.inference_session import InferenceSession
     from aisim_core.sdk.backends.factory import get_backend
     from aisim_core.sdk.models import get_model
     from aisim_core.sdk.rust_engine_step import _cached_engine_handle
@@ -738,8 +744,8 @@ def test_public_mixed_ar_and_mtp_keep_legacy_names_and_defaults(real_database, g
     native, _ = _cached_engine_handle(model, real_database)._mixed_step_breakdown_per_op_with_metadata(
         128, gen_requests, 4000, 64, 0
     )
-    estimate = InferenceSession(model, real_database, get_backend("vllm")).run_mixed(
-        RuntimeConfig(isl=4000, osl=64), MixedStepInput(128, gen_requests)
+    estimate = get_backend("vllm").run_mixed(
+        model, real_database, RuntimeConfig(isl=4000, osl=64), MixedStepInput(128, gen_requests)
     )
     _assert_public_mixed_rows(estimate, native)
     assert estimate.num_decode_query_tokens == gen_requests * (depth + 1)
@@ -748,9 +754,9 @@ def test_public_mixed_ar_and_mtp_keep_legacy_names_and_defaults(real_database, g
         assert estimate.per_op_source["generation_attention"] == "silicon"
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.integration
 def test_public_mixed_duplicate_draft_names_merge_sources_and_metadata(real_database, monkeypatch):
-    from aisim.sdk.inference_session import InferenceSession
     from aisim_core.sdk import rust_engine_step
     from aisim_core.sdk.backends.factory import get_backend
     from aisim_core.sdk.models import get_model
@@ -778,8 +784,8 @@ def test_public_mixed_duplicate_draft_names_merge_sources_and_metadata(real_data
     )
     monkeypatch.setattr(rust_engine_step, "_cached_engine_handle", lambda *args: handle)
     model = get_model("Qwen/Qwen3-8B", _model_config(), "vllm")
-    estimate = InferenceSession(model, real_database, get_backend("vllm")).run_mixed(
-        RuntimeConfig(isl=4000, osl=64), MixedStepInput(128, 7)
+    estimate = get_backend("vllm").run_mixed(
+        model, real_database, RuntimeConfig(isl=4000, osl=64), MixedStepInput(128, 7)
     )
     _assert_public_mixed_rows(estimate, native)
     assert estimate.per_op_latency_ms["draft_eagle_fc"] == 27.0
@@ -787,12 +793,12 @@ def test_public_mixed_duplicate_draft_names_merge_sources_and_metadata(real_data
     assert estimate.moe_comm_fallbacks == (MoECommFallback(*context_fallback), MoECommFallback(*generation_fallback))
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.integration
 @pytest.mark.parametrize("gen_requests", [0, 1])
 def test_public_mixed_draft_reports_only_executed_native_fallbacks(gen_requests):
     import copy
 
-    from aisim.sdk.inference_session import InferenceSession
     from aisim_core.sdk.backends.factory import get_backend
     from aisim_core.sdk.models import get_model
     from aisim_core.sdk.operations import MoEAllToAll
@@ -830,8 +836,8 @@ def test_public_mixed_draft_reports_only_executed_native_fallbacks(gen_requests)
         native, _ = _cached_engine_handle(model, database)._mixed_step_breakdown_per_op_with_metadata(
             128, gen_requests, 1024, 32, 0
         )
-        estimate = InferenceSession(model, database, get_backend("sglang")).run_mixed(
-            RuntimeConfig(isl=1024, osl=32), MixedStepInput(128, gen_requests)
+        estimate = get_backend("sglang").run_mixed(
+            model, database, RuntimeConfig(isl=1024, osl=32), MixedStepInput(128, gen_requests)
         )
         _assert_public_mixed_rows(estimate, native)
         context_fallback = ("context", "deepep_ht", 32, 8, 8, 1)
@@ -848,6 +854,7 @@ def test_public_mixed_draft_reports_only_executed_native_fallbacks(gen_requests)
         _engine_handle_cache_clear()
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.integration
 @pytest.mark.parametrize("round_trip", ["copy", "deepcopy", "pickle"])
 def test_standalone_repeated_nested_composites_keep_native_costs_and_weights(real_database, round_trip):

@@ -21,10 +21,10 @@ import os
 import re
 from typing import Any
 
-import yaml
-
-from aisim.sdk import perf_database
-from aisim.sdk.utils import (
+from aisim_core.sdk import perf_database
+from aisim_core.sdk.system_spec import parse_system_spec_yaml
+from aisim_core.sdk.utils import (
+    _load_model_config_documents,
     _load_model_config_from_model_path,
     _parse_hf_config_json,
     get_model_config_from_model_path,
@@ -153,7 +153,7 @@ def _drop_empty_worker_roles(params: dict[str, Any]) -> None:
         params["params"] = {role: values for role, values in worker_params.items() if values}
 
 
-def _get_system_config(system_name: str) -> dict[str, Any]:
+def _get_system_config(system_name: str, *, system_spec: dict[str, Any] | None = None) -> dict[str, Any]:
     """
     Read system configuration from YAML config file.
 
@@ -168,23 +168,48 @@ def _get_system_config(system_name: str) -> dict[str, Any]:
         "vram_per_gpu": _DEFAULT_VRAM_BYTES,
     }
 
-    try:
-        for systems_root in perf_database.get_systems_paths():
+    if system_spec is None:
+        for systems_root in perf_database.hardware_systems_paths():
             system_yaml_path = os.path.join(systems_root, f"{system_name}.yaml")
             if not os.path.isfile(system_yaml_path):
                 continue
             with open(system_yaml_path) as f:
-                system_spec = yaml.safe_load(f)
-            result["gpus_per_node"] = int(system_spec.get("node", {}).get("num_gpus_per_node", _DEFAULT_GPUS_PER_NODE))
-            result["vram_per_gpu"] = int(system_spec.get("gpu", {}).get("mem_capacity", _DEFAULT_VRAM_BYTES))
+                system_spec = parse_system_spec_yaml(f.read())
+            # A selected file must be valid; only an absent file permits fallback.
+            if not isinstance(system_spec, dict):
+                raise ValueError(f"invalid hardware specification for system {system_name!r}")
             break
-    except Exception as e:
-        logger.warning(f"Could not read system config for {system_name}: {e}")
+    if system_spec is not None:
+        if not isinstance(system_spec, dict):
+            raise ValueError(f"invalid hardware specification for system {system_name!r}")
+        gpu = system_spec.get("gpu")
+        if not isinstance(gpu, dict) or type(gpu.get("mem_capacity")) is not int or gpu["mem_capacity"] <= 0:
+            raise ValueError(f"missing or invalid gpu.mem_capacity for system {system_name!r}")
+        node = system_spec.get("node", {})
+        count = node.get("num_gpus_per_node") if isinstance(node, dict) else None
+        if isinstance(node, dict) and "num_gpus_per_node" not in node:
+            from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+            # A capacity-only override still describes this SKU's physical nodes.
+            packaged = perf_database.load_system_spec(system_name, systems_paths=[str(PACKAGED_SYSTEMS_DIR)])
+            count = packaged.get("node", {}).get("num_gpus_per_node", _DEFAULT_GPUS_PER_NODE)
+        if type(count) is not int or count <= 0:
+            raise ValueError(f"invalid node.num_gpus_per_node for system {system_name!r}")
+        result.update(gpus_per_node=count, vram_per_gpu=gpu["mem_capacity"])
 
     return result
 
 
-def _estimate_model_weight_bytes(model_path: str, *, model_metadata: dict[str, Any] | None = None) -> int:
+def _estimate_model_weight_bytes(
+    model_path: str,
+    *,
+    backend: str = "vllm",
+    backend_version: str | None = None,
+    system: str | None = None,
+    systems_paths: str | list[str] | None = None,
+    system_spec: dict[str, Any] | None = None,
+    model_metadata: dict[str, Any] | None = None,
+) -> int:
     """
     Estimate model weight size in bytes based on model config.
 
@@ -198,6 +223,11 @@ def _estimate_model_weight_bytes(model_path: str, *, model_metadata: dict[str, A
 
     Args:
         model_path: HuggingFace model path or local path.
+        backend: Serving backend that selects the decoder.
+        backend_version: Serving backend release for config-only sizing.
+        system: Deployment target for checkpoint execution dtype.
+        systems_paths: Directories containing the target's system specification.
+        system_spec: Selected hardware, taking precedence over ambient system roots.
         model_metadata: Optional dictionary populated with the detected
             ``architecture`` and ``is_moe`` values from the same config used
             for sizing.
@@ -230,22 +260,34 @@ def _estimate_model_weight_bytes(model_path: str, *, model_metadata: dict[str, A
 
     except ValueError as e:
         # The normalized AIC parser rejects architectures that AIC cannot model,
-        # but those are exactly the models that use naive config generation.
-        # Reuse the architecture-agnostic raw-config estimator so sizing remains
-        # available without weakening the native AIC support boundary.
-        from aisim.sdk.memory import NaiveKVCacheEstimator
+        # and those models use naive config generation. The raw-config estimator
+        # serves them. For an architecture that AIC models it raises with the
+        # parser's message, so an invalid config of a known model gets no size.
+        from aisim_core.sdk.memory import NaiveKVCacheEstimator
 
         logger.info(
-            "Normalized model parsing failed for %s; using raw config for naive sizing.",
+            "Normalized model parsing failed for %s; trying the raw-config estimator.",
             model_path,
         )
         logger.debug("Normalized parser error for %s: %s", model_path, e)
         try:
-            estimator = NaiveKVCacheEstimator.from_hf_config(
-                raw_config,
+            options = dict(
+                backend=backend,
+                backend_version=backend_version,
                 tp_size=1,
                 pp_size=1,
+                system=system,
+                systems_paths=systems_paths,
+                system_spec=system_spec,
             )
+            if backend == "vllm" and os.path.isdir(model_path):
+                # Local checkpoint metadata can change between generator requests.
+                estimator = NaiveKVCacheEstimator.from_model_path(model_path, allow_hf_config_download=True, **options)
+            else:
+                if backend == "vllm" and raw_config.get("hf_quant_config") is not None:
+                    # The timing parser normalizes legacy sidecars. Capacity needs the original class and exclusions.
+                    _, raw_config = _load_model_config_documents(model_path)
+                estimator = NaiveKVCacheEstimator.from_hf_config(raw_config, **options)
             weight_bytes = estimator.weight_bytes()
             if weight_bytes is None:
                 raise ValueError(
@@ -263,7 +305,7 @@ def _estimate_model_weight_bytes(model_path: str, *, model_metadata: dict[str, A
                 num_experts = estimator.geometry.get("num_experts") or 0
                 model_metadata.update(
                     architecture=architecture,
-                    is_moe=bool(num_experts and num_experts > 1),
+                    is_moe=num_experts > 1 and estimator.geometry.get("num_routed_layers", 1) > 0,
                 )
             return weight_bytes
         except Exception as fallback_error:
@@ -402,6 +444,8 @@ def build_naive_generator_params(
     generator_overrides: dict[str, Any] | None = None,
     preserve_engine_limits: bool = False,
     model_config: dict[str, Any] | None = None,
+    backend_version: str | None = None,
+    system_spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Build generator parameters for naive configuration generation.
@@ -419,6 +463,7 @@ def build_naive_generator_params(
         total_gpus: Total number of GPUs available.
         system_name: Name of the system (e.g., 'h200_sxm', 'gb200').
         backend_name: Name of the backend (e.g., 'trtllm', 'sglang', 'vllm').
+        backend_version: Serving backend release for config-only sizing.
         mode: Serving mode — ``"agg"`` (aggregated, single worker type) or
             ``"disagg"`` (disaggregated, separate prefill/decode workers).
         optimization_type: ``"throughput"`` or ``"latency"`` (or ``None``
@@ -439,6 +484,8 @@ def build_naive_generator_params(
             from this payload verbatim and no filesystem or network model
             resolution happens -- render stays a pure function of the frozen
             plan even for checkpoints only reachable inside the cluster.
+        system_spec: Optional frozen hardware specification. Collection renders
+            use the plan's hardware instead of consulting process-local roots.
 
     Returns:
         Dictionary containing generator parameters.  When ``mode="agg"``,
@@ -447,7 +494,12 @@ def build_naive_generator_params(
         identical parallelization.
     """
     # Get system config (GPUs per node and VRAM)
-    system_config = _get_system_config(system_name)
+    hardware_spec = perf_database.load_hardware_spec(system_name) if system_spec is None else system_spec
+    # Only omitted hardware can use the missing-file fallback. Explicit empty
+    # specifications must reach validation without reading ambient roots.
+    system_config = _get_system_config(
+        system_name, system_spec=hardware_spec if system_spec is not None else hardware_spec or None
+    )
     gpus_per_node = system_config["gpus_per_node"]
     vram_per_gpu = system_config["vram_per_gpu"]
 
@@ -458,7 +510,14 @@ def build_naive_generator_params(
     if model_config is not None:
         model_weight_bytes = _estimate_weight_bytes_from_config(model_config, model_name)
     else:
-        model_weight_bytes = _estimate_model_weight_bytes(model_name, model_metadata=model_metadata)
+        model_weight_bytes = _estimate_model_weight_bytes(
+            model_name,
+            backend=backend_name,
+            backend_version=backend_version,
+            system=system_name,
+            system_spec=hardware_spec,
+            model_metadata=model_metadata,
+        )
 
     # Calculate minimum GPU count that fits the model
     min_gpus, fits, required_tp = _calculate_min_tp(
@@ -518,7 +577,7 @@ def build_naive_generator_params(
         "gpus_per_worker": min_gpus,
     }
     # NVFP4 DSA checkpoints on vLLM need an explicit fp8 kv-cache dtype (see
-    # utils.vllm_dsa_kv_cache_dtype); the naive path has no perf task, so the
+    # utils.vllm_dsa_kv_cache_dtype); the naive path has no quant mode, so the
     # artifact fact comes from the bundled config
     _kv_dtype = vllm_dsa_kv_cache_dtype(backend_name, model_name, model_config=model_config)
     if _kv_dtype is not None:
@@ -562,7 +621,7 @@ def build_naive_generator_params(
     # sparse-attention implementation as the optimized path — otherwise a
     # naive deployment runs the TRT-LLM default the perf rows do not
     # represent (PR #1507 review 4969690316).
-    _msa_impl = msa_sparse_implementation(backend_name, model_name, system_name)
+    _msa_impl = msa_sparse_implementation(backend_name, model_name, system_name, system_spec=hardware_spec)
     if _msa_impl is not None:
         model_config["msa_sparse_implementation"] = _msa_impl
     # TRT-LLM >= rc29 requires sparse_attention_config.algorithm for M3 (every SM)

@@ -25,11 +25,12 @@ from aisim.generator.dynamo_features import (
     kvbm_shell_exports_from_dyn_config,
     vllm_worker_role_args,
 )
+from aisim.generator.jinja_env import text_environment
 from aisim.generator.utils import has_fixed_request_lengths
 
 from .rule_engine import _align_token_budgets, apply_rule_plugins
 
-_JINJA_ENV = Environment(trim_blocks=True, lstrip_blocks=True)
+_JINJA_ENV = text_environment(trim_blocks=True, lstrip_blocks=True)
 _JINJA_ENV.filters.setdefault("multiply", lambda value, factor: value * factor)
 _TEMPLATE_ENV_CACHE: dict[str, Environment] = {}
 logger = logging.getLogger(__name__)
@@ -382,7 +383,7 @@ def render_backend_templates(
             search_paths.append(benchmark_dir)
         if os.path.isdir(sflow_dir):
             search_paths.append(sflow_dir)
-        env = Environment(loader=FileSystemLoader(search_paths), trim_blocks=True, lstrip_blocks=True)
+        env = text_environment(loader=FileSystemLoader(search_paths), trim_blocks=True, lstrip_blocks=True)
         _TEMPLATE_ENV_CACHE[templates_dir] = env
 
     # Capture the raw request params BEFORE rule plugins run so facts can be
@@ -463,7 +464,7 @@ def render_backend_templates(
 
     # ── Apply the hardware-derived moe_backend fact onto the shared context ──
     # HARDWARE selection (not a model default): trtllm needs the right MoE kernel
-    # (WIDEEP on Blackwell, CUTLASS on Hopper — the wrong choice on Blackwell is a
+    # (WIDEEP on Blackwell where the release accepts it — the wrong choice on Blackwell is a
     # startup crash). Applied here, BEFORE the engine render loop, which reads
     # ``context["moe_config"]["backend"]`` via each per-worker ``wc = dict(context)``
     # (the shallow copy aliases the ``moe_config`` dict, so the fill is visible to
@@ -819,14 +820,50 @@ def render_backend_templates(
 
     # Render auxiliary templates based on deployment target
     if deployment_target == "llm-d-kustomize":
-        # llm-d v0.7+ modelserver deployment: render Kustomize overlay patches.
+        # llm-d modelserver deployment: render a Kustomize overlay.
+        #
+        # Two layouts exist. `deployment` (the default) matches guides whose
+        # P/D roles are two Deployments. `disaggregatedset` matches the
+        # llm-d v1.0+ layout, where both roles live in one DisaggregatedSet
+        # CRD; those patches must be JSON 6902, because a CRD list has no
+        # strategic-merge key. Aggregated mode always renders a Deployment:
+        # there is no P/D split to group.
         is_agg_mode = (context.get("DynConfig") or {}).get("mode", "disagg") == "agg"
-        kustomize_templates = [
-            ("llm-d-kustomization.yaml.j2", "kustomization.yaml"),
-            ("llm-d-patch-decode.yaml.j2", "patch-vllm.yaml" if is_agg_mode else "patch-decode.yaml"),
-        ]
-        if not is_agg_mode:
-            kustomize_templates.append(("llm-d-patch-prefill.yaml.j2", "patch-prefill.yaml"))
+        layout_setting = (context.get("LlmdConfig") or {}).get("kustomize_layout")
+        if layout_setting is None:
+            layout = "deployment"
+        elif not isinstance(layout_setting, str):
+            # A false or numeric value is a configuration error, not "unset":
+            # silently treating it as the default would deploy a different
+            # layout than the caller asked for.
+            raise ValueError(
+                f"LlmdConfig.kustomize_layout must be 'deployment' or 'disaggregatedset', got {layout_setting!r}"
+            )
+        else:
+            layout = layout_setting.strip().lower()
+        if layout not in {"deployment", "disaggregatedset"}:
+            raise ValueError(
+                f"unknown LlmdConfig.kustomize_layout {layout!r}; expected 'deployment' or 'disaggregatedset'"
+            )
+        if layout == "disaggregatedset" and not is_agg_mode:
+            kustomize_templates = [
+                ("llm-d-disaggregatedset-kustomization.yaml.j2", "kustomization.yaml"),
+                ("llm-d-disaggregatedset-name-reference.yaml.j2", "name-reference.yaml"),
+                ("llm-d-disaggregatedset-patch-decode.yaml.j2", "patch-decode.yaml"),
+                ("llm-d-disaggregatedset-patch-prefill.yaml.j2", "patch-prefill.yaml"),
+            ]
+        else:
+            if layout == "disaggregatedset":
+                logger.warning(
+                    "LlmdConfig.kustomize_layout='disaggregatedset' applies to disaggregated "
+                    "deployments; aggregated mode renders the Deployment overlay."
+                )
+            kustomize_templates = [
+                ("llm-d-kustomization.yaml.j2", "kustomization.yaml"),
+                ("llm-d-patch-decode.yaml.j2", "patch-vllm.yaml" if is_agg_mode else "patch-decode.yaml"),
+            ]
+            if not is_agg_mode:
+                kustomize_templates.append(("llm-d-patch-prefill.yaml.j2", "patch-prefill.yaml"))
         for template_name, artifact_name in kustomize_templates:
             if not (template_path / template_name).exists():
                 continue
@@ -1321,6 +1358,16 @@ def prepare_template_context(param_values: dict[str, Any], backend: str) -> dict
             # Always expose param_key variables
             context[param_key] = value
             context[f"{worker_type}_{param_key}"] = value
+            if backend == "sglang" and param_key == "chunked_prefill_size" and value is None:
+                # An unset explicit chunk must not overwrite the legacy mapping.
+                continue
+            if (
+                backend == "sglang"
+                and param_key == "enable_chunked_prefill"
+                and worker_config.get("chunked_prefill_size") is not None
+            ):
+                # Both knobs map to the same flag. The explicit budget wins in either order.
+                continue
             if param_key in param_to_backend:
                 backend_mapping = param_to_backend[param_key]
 

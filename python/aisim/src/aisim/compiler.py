@@ -9,19 +9,30 @@ from __future__ import annotations
 
 import json
 import os
+import warnings
 from dataclasses import replace
 from typing import Any
 
+from pydantic import ValidationError
+
 from aisim_core._native import validate_afd_attention_tp, validate_afd_routing_location
+from aisim_core.decoder_config import decoder_config_key, decoder_config_problem, wrapper_key_problem
 from aisim_core.sdk.common import DefaultHFModels
+from aisim_core.sdk.hf_model_files import HuggingFaceDownloadError
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
-from aisim_core.sdk.utils import _load_local_config, _load_pre_downloaded_hf_config
+from aisim_core.sdk.utils import (
+    _download_hf_config,
+    _load_available_hf_config,
+    _load_local_config,
+    _load_model_config_from_model_path,
+)
 
 from .capacity import (
     estimate_kv_bytes_per_token,
     materialize_aic_num_gpu_blocks,
     reject_pipeline_parallelism,
     resolve_model_context_length,
+    resolve_model_context_length_from_config,
 )
 from .config.ais_perf_model import check_entry_identity
 from .config.cli import CorePredictionConfig
@@ -53,8 +64,26 @@ def prediction_to_replay_spec(
     *,
     adapter_specs: dict[str, AdapterReplaySpec] | None = None,
     execution_mode: str = "offline",
+    cpu_overhead_endpoint: str | None = None,
+    cpu_overhead_host_cpu: str | None = None,
+    estimate_missing_state_cache: bool = False,
 ) -> ReplaySpec:
-    """Compile one concrete public prediction config."""
+    """Compile one concrete public prediction config.
+
+    ``estimate_missing_state_cache`` sizes the request state of a recurrent-state model that configures no
+    ``kv_cache.state_cache``, where :func:`aisim_core.sdk.estimate_state_cache` supports the model. The result is the
+    one ``state_cache: {}`` gives, reported as ``default_estimate`` with a warning, because no measurement confirms
+    it. Without the option, native Replay refuses such a model.
+
+    ``cpu_overhead_endpoint`` (for example ``"chat"``) opts in to the measured serving-path CPU overhead of the
+    pinned ``host-cost`` dataset (:mod:`aisim_core.host_cost.replay`) for offline token replay without adapters. It
+    fills ``engine.tokenization`` and ``engine.extra_cpu_overhead`` only where the config leaves them unset, and only
+    for a deployment that has been measured; there is no default for any other. ``cpu_overhead_host_cpu`` is the
+    serving nodes' host CPU model (for example ``"Intel(R) Xeon(R) Platinum 8559C"``) and is required with it: a
+    system name does not say which CPU its hosts have, and a measurement is used only on the CPU it was taken on.
+    """
+    if (cpu_overhead_endpoint is None) != (cpu_overhead_host_cpu is None):
+        raise ValueError("cpu_overhead_endpoint and cpu_overhead_host_cpu must be given together")
 
     if (
         config.engine.speculation is not None
@@ -64,6 +93,9 @@ def prediction_to_replay_spec(
         raise ValueError("ngram speculation requires the offline engine stack without adapters")
     if config.engine.speculation is not None and execution_mode != "offline":
         raise ValueError("speculation requires offline execution")
+    warmup_policy = config.traffic.load.agentic_warmup_policy
+    if warmup_policy != "repeated_prefixes" and execution_mode != "offline":
+        raise ValueError(f"{warmup_policy} requires offline execution")
     if has_afd(config.engine.workers) and (adapter_specs or execution_mode != "offline"):
         raise ValueError("AFD roles require the offline engine stack without adapters")
     for role in ("aggregated", "prefill", "decode"):
@@ -72,8 +104,14 @@ def prediction_to_replay_spec(
             validate_afd_routing_location(worker.afd.routing_location)
             validate_afd_attention_tp(worker.afd.tp_a)
     workload, concurrency = _traffic(config)
-    deployment = _deployment(config.engine, workload=workload)
+    deployment = _deployment(
+        config.engine, workload=workload, estimate_missing_state_cache=estimate_missing_state_cache
+    )
     deployment = _pin_estimator_version_aliases(deployment, config.engine)
+    if cpu_overhead_endpoint is not None and execution_mode == "offline" and not adapter_specs:
+        deployment = _apply_measured_cpu_overhead(
+            deployment, config.engine, cpu_overhead_endpoint, cpu_overhead_host_cpu
+        )
     metadata = dict(deployment.performance_model_metadata)
     for role, field in (
         ("aggregated", "agg_engine_args"),
@@ -259,6 +297,85 @@ def _tokenization(engine: EnginePredictionConfig) -> dict[str, JSONValue] | None
     }
 
 
+def _extra_cpu_overhead(engine: EnginePredictionConfig) -> dict[str, JSONValue] | None:
+    extra = getattr(engine, "extra_cpu_overhead", None)
+    if extra is None or not extra.active:
+        return None
+    payload: dict[str, JSONValue] = {"base_ms": extra.base_ms, "per_input_token_ms": extra.per_input_token_us / 1000.0}
+    if extra.jitter_ms:
+        payload["jitter_ms"] = extra.jitter_ms
+    return payload
+
+
+def _apply_measured_cpu_overhead(
+    deployment: BackendDeploymentSpec, engine: EnginePredictionConfig, endpoint: str, host_cpu: str
+) -> BackendDeploymentSpec:
+    """Fill unset CPU-overhead stages and keep jitter on top of measured coefficients."""
+    configured_extra = engine.extra_cpu_overhead
+    fill_extra = configured_extra is None or configured_extra.jitter_only
+    if engine.tokenization is not None and not fill_extra:
+        return deployment
+    if has_afd(engine.workers) or engine.workers.encoder is not None:
+        return deployment
+    worker = engine.workers.aggregated if engine.mode == "aggregated" else engine.workers.prefill
+    if worker is None or worker.frontend is not None or worker.host_profile is not None:
+        return deployment  # an SGLang frontend stage already prices the request path
+    system = worker.hardware or engine.hardware
+    version = deployment.backend_version
+    if not version or version in {"current", "previous", "next"}:
+        if worker.timing.type != "default":
+            # A self-contained timing model reads no performance data, so it has no version to key a measurement by
+            # (and resolving one would compose the default operation tables). Set ``engine.backend_version``.
+            return deployment
+        # An omitted version is the documented ``current`` default; resolve it (and any alias the estimator did not
+        # pin) as the runtime does: the ``current`` slot, else the latest version under slotless roots.
+        from aisim_core.sdk.perf_database import get_latest_database_version, resolve_query_version
+
+        from .sweeper.forward_pass_estimator import resolve_systems_paths
+
+        roots = list(resolve_systems_paths(worker.timing.systems_paths or engine.systems_paths))
+        try:
+            version = (
+                get_latest_database_version(system, engine.backend, systems_paths=roots)
+                if version in {None, "", "current"}
+                else resolve_query_version(system, engine.backend, version, systems_paths=roots)
+            )
+        except ValueError:
+            version = None
+        if not version:
+            return deployment  # no version to resolve: nothing to key a measurement by
+    from aisim_core.host_cost.replay import measured_overhead
+
+    measured = measured_overhead(
+        backend=engine.backend,
+        backend_version=version,
+        endpoint=endpoint,
+        system=system,
+        host_cpu=host_cpu,
+        model=engine.model,
+    )
+    if measured is None:
+        return deployment
+    updates: dict[str, JSONValue] = {}
+    if engine.tokenization is None:
+        tokenization = measured.tokenization
+        updates["tokenization"] = {
+            "workers": tokenization["workers"],
+            "base_ms": tokenization["base_ms"],
+            "per_input_token_ms": tokenization["per_input_token_us"] / 1000.0,
+        }
+    if fill_extra and measured.extra_cpu_overhead is not None:
+        extra = measured.extra_cpu_overhead
+        overhead = {
+            "base_ms": extra["base_ms"],
+            "per_input_token_ms": extra["per_input_token_us"] / 1000.0,
+        }
+        if configured_extra is not None and configured_extra.jitter_ms:
+            overhead["jitter_ms"] = configured_extra.jitter_ms
+        updates["extra_cpu_overhead"] = overhead
+    return replace(deployment, **updates) if updates else deployment
+
+
 def _detokenization(engine: EnginePredictionConfig) -> dict[str, JSONValue] | None:
     detokenization = getattr(engine, "detokenization", None)
     if detokenization is None or not detokenization.active:
@@ -274,9 +391,13 @@ def _deployment(
     engine: EnginePredictionConfig,
     *,
     workload: dict[str, JSONValue],
+    estimate_missing_state_cache: bool = False,
 ) -> BackendDeploymentSpec:
     if has_afd(engine.workers):
         return _roles_with_afd_deployment(engine, workload=workload)
+    estimated_roles: frozenset[str] = frozenset()
+    if estimate_missing_state_cache:
+        engine, estimated_roles = _with_default_state_cache(engine)
     mode = "agg" if engine.mode == "aggregated" else "disagg"
     # Check every replayed role before any role sizes its state or KV cache.
     for role in ("aggregated",) if mode == "agg" else ("prefill", "decode"):
@@ -291,25 +412,53 @@ def _deployment(
     if mode == "disagg":
         from aisim_core.sdk.perf_database import load_system_spec
 
-        from .sweeper.forward_pass_estimator import resolve_systems_paths
+        from .sweeper.forward_pass_estimator import request_systems_paths, resolve_systems_paths
 
         workers = (engine.workers.prefill, engine.workers.decode)
+        resolve_role_versions = engine.backend_version is None and any(
+            worker is not None and (worker.hardware is not None or worker.timing.systems_paths is not None)
+            for worker in workers
+        )
         root_kwargs = {}
         for role, worker in zip(("prefill", "decode"), workers, strict=True):
             paths = engine.systems_paths
             if worker is not None and worker.timing.systems_paths is not None:
                 paths = worker.timing.systems_paths
-            root_kwargs[role] = {"systems_paths": list(resolve_systems_paths(paths))}
+            # Expanding an unset root can fetch operation tables. Fixed and polynomial
+            # roles without overrides only need directory validation of explicit roots.
+            if (
+                worker is not None
+                and worker.timing.type != "default"
+                and worker.hardware is None
+                and paths is None
+                and not resolve_role_versions
+            ):
+                request_systems_paths(None)
+                continue
+            # Only AIC timing reads operation tables; fixed and polynomial roles keep directory-only resolution.
+            dataset_config = None
+            if worker is not None and worker.timing.type == "default":
+                dataset_config = {
+                    "model": engine.model,
+                    "system": worker.hardware or engine.hardware,
+                    "backend": engine.backend,
+                    "backend_version": engine.backend_version,
+                    "estimation_mode": worker.timing.estimation_mode or engine.estimation_mode,
+                    "estimator_config": worker.timing.estimator_config
+                    if worker.timing.estimator_config is not None
+                    else engine.estimator_config,
+                }
+                # Dataset selection must honor the same shared-layer choice as construction.
+                if engine.enable_shared_layer is not None:
+                    dataset_config["enable_shared_layer"] = engine.enable_shared_layer
+            root_kwargs[role] = {"systems_paths": list(resolve_systems_paths(paths, dataset_config=dataset_config))}
             if (
                 worker is not None
                 and worker.hardware is not None
                 and not load_system_spec(worker.hardware, **root_kwargs[role])
             ):
                 raise ValueError(f"unknown workers.{role}.hardware {worker.hardware!r}: no system configuration found")
-        if engine.backend_version is None and any(
-            worker is not None and (worker.hardware is not None or worker.timing.systems_paths is not None)
-            for worker in workers
-        ):
+        if resolve_role_versions:
             versions = {
                 role: resolve_backend_version(worker.hardware or engine.hardware, engine.backend, **root_kwargs[role])
                 for role, worker in zip(("prefill", "decode"), workers, strict=True)
@@ -327,6 +476,7 @@ def _deployment(
         "backend": engine.backend,
         "backend_version": engine.backend_version or "",
         "tokenization": _tokenization(engine),
+        "extra_cpu_overhead": _extra_cpu_overhead(engine),
         "detokenization": _detokenization(engine),
     }
     if mode == "agg":
@@ -334,7 +484,9 @@ def _deployment(
         worker, vl_metadata, vision = _host_worker(engine, engine.workers.aggregated, workload)
         _require_exclusive_context_parallelism(worker)
         parallel = _parallel_mapping(worker, prefix="")
-        worker, state_size = _resolve_state_cache(engine, worker, "aggregated")
+        worker, state_size = _resolve_state_cache(
+            engine, worker, "aggregated", default_estimate="aggregated" in estimated_roles
+        )
         return BackendDeploymentSpec(
             parallel_config=parallel,
             performance_model_metadata={"aggregated": {**_state_metadata(engine, worker, state_size), **vl_metadata}},
@@ -347,10 +499,18 @@ def _deployment(
     assert engine.workers.prefill is not None and engine.workers.decode is not None
     prefill, vl_metadata, vision = _host_worker(engine, engine.workers.prefill, workload)
     _require_disaggregated_context_parallelism(engine.backend, prefill, engine.workers.decode)
-    prefill, prefill_state = _resolve_state_cache(engine, prefill, "prefill")
-    decode, decode_state = _resolve_state_cache(engine, engine.workers.decode, "decode")
+    prefill, prefill_state = _resolve_state_cache(
+        engine, prefill, "prefill", default_estimate="prefill" in estimated_roles
+    )
+    decode, decode_state = _resolve_state_cache(
+        engine, engine.workers.decode, "decode", default_estimate="decode" in estimated_roles
+    )
     transfer_bytes_per_token = None
-    if engine.kv_transfer is not None:
+    prefill_deployment = fpm_profile_deployment(engine, prefill, "prefill") if engine.fpm_profile is not None else None
+    # A grouped prefill rank derives its transfer payload from its cache groups.
+    if engine.kv_transfer is not None and (
+        prefill_deployment is None or prefill_deployment.resources.cache_layout != "grouped"
+    ):
         configured = engine.kv_transfer.bytes_per_token
         if configured == "auto" and prefill_state is not None:
             # The state estimate already resolved this role's token KV bytes.
@@ -383,14 +543,157 @@ def _deployment(
     )
 
 
+# Checkpoint architectures that native Replay refuses without request-state geometry and that
+# ``estimate_state_cache`` sizes. Kimi K3.1 automatic sizing is not qualified, and DeepSeek V4 replays
+# without a state cache unless the configuration asks for one.
+_DEFAULT_STATE_ESTIMATE_ARCHITECTURES = frozenset({"KimiK3ForConditionalGeneration"})
+
+
+def _default_state_cache_error(engine: EnginePredictionConfig, error: ValueError) -> ValueError:
+    cause = (
+        "; ".join(item["msg"].removeprefix("Value error, ") for item in error.errors())
+        if isinstance(error, ValidationError)
+        else str(error)
+    )
+    return ValueError(
+        f"{engine.model} keeps a recurrent state for every request, and this configuration sets no "
+        "kv_cache.state_cache. The default estimate, the same as `state_cache: {}`, does not apply to this "
+        f"configuration: {cause}. Set kv_cache.state_cache explicitly, or change the configuration so that "
+        "the estimate applies."
+    )
+
+
+def _with_default_state_cache(engine: EnginePredictionConfig) -> tuple[EnginePredictionConfig, frozenset[str]]:
+    """Add ``state_cache: {}`` to a recurrent-state model whose workers configure no state cache.
+
+    Native Replay refuses such a model, because token KV capacity does not hold its request state.
+    A prediction sizes that state with the automatic estimate instead of stopping. Everything the
+    estimate does not cover keeps the native check: another backend, a custom timing model, an
+    ``engine.fpm_profile`` (its memory resources decide) and a model without automatic sizing.
+    """
+    if engine.backend != "vllm" or engine.fpm_profile is not None:
+        return engine, frozenset()
+    roles = [
+        role
+        for role in (("aggregated",) if engine.mode == "aggregated" else ("prefill", "decode"))
+        if getattr(engine.workers, role) is not None
+    ]
+    workers = [getattr(engine.workers, role) for role in roles]
+    if not roles or any(
+        worker.kv_cache.state_cache is not None or worker.timing.type != "default" for worker in workers
+    ):
+        return engine, frozenset()
+    from .sweeper.state_snapshot import saved_snapshot_config
+
+    # A fitted snapshot can restore an FPM profile even when engine.fpm_profile is unset.
+    # Its resources own that role's cache geometry. Exclude it before parsing a checkpoint
+    # that the profile-backed path may not need to read at all.
+    roles = [
+        role
+        for role, worker in zip(roles, workers, strict=True)
+        if saved_snapshot_config(
+            worker.timing.estimator_config if worker.timing.estimator_config is not None else engine.estimator_config
+        ).get("fpm_profile")
+        is None
+    ]
+    if not roles:
+        return engine, frozenset()
+    try:
+        raw = _load_model_config_from_model_path(engine.model, include_processor=False)
+    except (OSError, ValueError, KeyError, HuggingFaceDownloadError):
+        # The unchanged compilation below reports a checkpoint it cannot read.
+        return engine, frozenset()
+    # Fitted token-only models can have only text_config.architectures, or no SDK
+    # parser at all. Inspect the raw declaration before asking the K3 sizing path
+    # to parse model geometry; native Replay still validates every other model.
+    architectures = raw.get("architectures")
+    if (
+        not isinstance(architectures, list)
+        or not architectures
+        or not isinstance(architectures[0], str)
+        or architectures[0] not in _DEFAULT_STATE_ESTIMATE_ARCHITECTURES
+    ):
+        return engine, frozenset()
+    # Synthesized state bypasses native Replay's checkpoint check just like authored geometry.
+    # Preserve its decoder and architecture validation before making that declaration for the user.
+    try:
+        if (problem := wrapper_key_problem(raw)) is not None:
+            raise ValueError(problem)
+        key = decoder_config_key(raw)
+        decoder = raw.get(key) if key is not None else raw
+        if key is not None and (problem := decoder_config_problem(key, decoder)) is not None:
+            raise ValueError(problem)
+        for metadata in (raw, decoder):
+            names = metadata.get("architectures")
+            if names is not None and (
+                not isinstance(names, list)
+                or not names
+                or not all(isinstance(name, str) for name in names)
+                or not names[0].strip()
+            ):
+                raise ValueError("checkpoint architectures must contain a nonempty architecture list of strings")
+    except ValueError as error:
+        raise _default_state_cache_error(engine, error) from error
+    # Validate what an authored `state_cache: {}` would have to pass. Only authored fields are
+    # reloaded, because the compiler reads `model_fields_set` to tell them from defaults.
+    raw = engine.model_dump(mode="python", exclude_unset=True)
+    # This excluded field retains the normalized identities checked during compilation.
+    if engine.ais_perf_model is not None:
+        raw["ais_perf_model"] = engine.ais_perf_model
+    # op_level/fpm_interpolation reconstruct forward_model during validation and mark it as set.
+    # Restore the excluded legacy field only when estimation_mode cannot reconstruct its choice.
+    for role in ("aggregated", "prefill", "decode"):
+        worker = getattr(engine.workers, role)
+        if (
+            worker is not None
+            and "forward_model" in worker.timing.model_fields_set
+            and worker.timing.estimation_mode not in {"op_level", "fpm_interpolation"}
+        ):
+            raw.setdefault("workers", {}).setdefault(role, {}).setdefault("timing", {})["forward_model"] = (
+                worker.timing.forward_model
+            )
+    for role in roles:
+        raw.setdefault("workers", {}).setdefault(role, {}).setdefault("kv_cache", {})["state_cache"] = {}
+    try:
+        return type(engine).model_validate(raw), frozenset(roles)
+    except ValueError as error:
+        raise _default_state_cache_error(engine, error) from error
+
+
 def _resolve_state_cache(
-    engine: EnginePredictionConfig, worker: WorkerPredictionConfig, role: str
+    engine: EnginePredictionConfig, worker: WorkerPredictionConfig, role: str, *, default_estimate: bool = False
 ) -> tuple[WorkerPredictionConfig, dict[str, Any] | None]:
     """Return the worker with resolved state geometry and its sizing report."""
     cache = worker.kv_cache
     if cache.state_cache is None:
         return worker, None
-    size = resolve_state_size(engine, worker, role)
+    try:
+        size = resolve_state_size(
+            engine,
+            worker,
+            role,
+            kvcache_quant_mode=(
+                _kv_geometry_controls(engine, worker)["kvcache_quant_mode"]
+                if cache.state_cache.bytes_per_request is None
+                else None
+            ),
+        )
+    except ValueError as error:
+        if not default_estimate:
+            raise
+        raise _default_state_cache_error(engine, error) from error
+    if default_estimate:
+        warning = (
+            f"{engine.model} keeps a recurrent state for every request, and the {role} worker sets no "
+            f"kv_cache.state_cache. This prediction estimates state at {size['bytes_per_request']} bytes "
+            f"per request per rank and reserves {size['state_blocks']} cache blocks "
+            f"({size['allocated_bytes_per_request']} bytes per request per rank). No measurement of this deployment "
+            "confirms the estimate, so treat results that depend on cache capacity as unverified. To replace "
+            "it, set kv_cache.state_cache.bytes_per_request to the state the engine allocates, together with "
+            "numeric kv_cache.block_size and kv_cache.bytes_per_token for that rank."
+        )
+        warnings.warn(warning, UserWarning, stacklevel=2)
+        size = {**size, "source": "default_estimate", "warning": warning}
     state = cache.state_cache.model_copy(
         update={
             "bytes_per_request": size["bytes_per_request"],
@@ -416,7 +719,7 @@ def _state_metadata(
     return metadata
 
 
-def _afd_role(engine, worker, role):
+def _afd_role(engine, worker, role, workload, *, model_config):
     from .afd_config import afd_worker_runtime, afd_worker_timing
 
     afd = worker.afd
@@ -454,6 +757,17 @@ def _afd_role(engine, worker, role):
         and worker.parallelism.attention_data != topology.a_replica_count
     ):
         raise ValueError("parallelism.attention_data conflicts with the AFD A-replica count")
+    context_length = worker.context_length or engine.context_length
+    default_context_length = None
+    if context_length == "max":
+        # Reuse the checkpoint already resolved for this role. A second loader
+        # can resolve a different Hub revision or misinterpret a local ~/ path.
+        default_context_length = resolve_model_context_length_from_config(model_config["raw_config"], engine.model)
+        fixed_workload = workload.get("source_type") == "synthetic" and workload.get("random_range_ratio", 1) == 1
+        if fixed_workload and "context_length" not in engine.model_fields_set:
+            context_length = None
+        else:
+            context_length = default_context_length
     performance_metadata: dict[str, dict[str, JSONValue]] = {
         role: {
             "provider": "afd",
@@ -464,14 +778,12 @@ def _afd_role(engine, worker, role):
             # the frozen measurement provenance.
             "model": engine.model,
             "hardware": engine.hardware,
-            # KV window for the native memory gate: the qualification reserves
-            # KV for the full context window per request — "max" resolves to
-            # the model's max context length.
-            "context_length": (
-                worker.context_length or engine.context_length
-                if isinstance(worker.context_length or engine.context_length, int)
-                else resolve_model_context_length(engine.model)
-            ),
+            # An omitted fixed-workload window lets the native memory gate
+            # reserve the measured request length separately from scheduler headroom.
+            "context_length": context_length,
+            # Keep the public model ceiling and default batching budget even
+            # when the KV declaration is workload-sized.
+            **({"default_context_length": default_context_length} if context_length is None else {}),
             # Estimator policy passthrough for the afd provider: the
             # native path honors these verbatim.
             "estimator": {
@@ -542,7 +854,7 @@ def _roles_with_afd_deployment(engine, *, workload):
             reject_pipeline_parallelism(role, worker.parallelism.pipeline)
         if not is_afd_worker(worker) and (_prefill_cp(worker.parallelism) != 1 or _decode_cp(worker.parallelism) != 1):
             raise ValueError(f"AFD companion ({role}) workers do not support context parallelism; set both to 1")
-    validate_afd_model(engine.model)
+    model_config = validate_afd_model(engine.model)
     # All role hardware uses one literal backend version. Check each unique data root.
     from .sweeper.forward_pass_estimator import resolve_afd_backend_version, resolve_systems_paths
 
@@ -581,14 +893,18 @@ def _roles_with_afd_deployment(engine, *, workload):
                 else estimate_kv_bytes_per_token(
                     engine.model,
                     tp_size=worker.afd.tp_a,
-                    pp_size=1,
-                    moe_tp_size=1,
-                    moe_ep_size=1,  # KV belongs to one A replica, independently of F-pool EP.
-                    kvcache_quant_mode=(
-                        worker.timing.kvcache_quant_mode
-                        if worker.timing is not None and worker.timing.kvcache_quant_mode is not None
-                        else engine.kvcache_quant_mode
+                    backend=engine.backend,
+                    backend_version=version,
+                    system=worker.afd.a_system or engine.hardware,
+                    systems_paths=list(
+                        resolve_systems_paths(
+                            (worker.timing.systems_paths if worker.timing else None) or engine.systems_paths
+                        )
                     ),
+                    pp_size=1,
+                    moe_tp_size=worker.afd.tp_a,
+                    moe_ep_size=1,  # KV belongs to one A replica, independently of F-pool EP.
+                    **_kv_geometry_controls(engine, worker),
                 )
             )
         else:
@@ -598,7 +914,7 @@ def _roles_with_afd_deployment(engine, *, workload):
     for role in roles:
         worker = getattr(engine.workers, role)
         if is_afd_worker(worker):
-            raw, meta, topology = _afd_role(engine, worker, role)
+            raw, meta, topology = _afd_role(engine, worker, role, workload, model_config=model_config)
             metadata[role] = meta
             parallel[role] = {"type": "afd", **topology.provenance()}
             counts[role] = 1
@@ -896,6 +1212,12 @@ def _worker_engine_args(
     if capacity.type == "default" and memory_fraction is None:
         memory_fraction = 0.88 if backend == "sglang" else 0.9
     block_size = resolve_block_size(backend, cache.block_size)
+    chunk = worker.scheduler.chunked_prefill_size
+    if chunk is not None and chunk // parallel.attention_data < block_size:
+        raise ValueError(
+            f"workers.{role}.scheduler.chunked_prefill_size={chunk} must provide at least one "
+            f"block ({block_size} tokens) per attention_data rank ({parallel.attention_data})"
+        )
     payload: dict[str, JSONValue] = {
         "worker_type": role,
         "engine_type": backend,
@@ -912,6 +1234,8 @@ def _worker_engine_args(
         "enable_prefix_caching": cache.prefix_caching,
         "startup_time": worker.startup_seconds,
     }
+    if worker.wait_power_w is not None:
+        payload["wait_power_w"] = worker.wait_power_w
     if backend == "sglang" and role == "decode" and cache.decode_radix_cache:
         payload["sglang"] = {"disaggregation_decode_enable_radix_cache": True}
     if backend == "sglang" and role == "decode" and worker.scheduler.reserved_decode_tokens is not None:
@@ -962,15 +1286,17 @@ def _worker_engine_args(
         payload["prefix_match_unit"] = cache.prefix_match_unit
     deployment = (
         fpm_profile_deployment(engine, worker, role)
-        if engine.fpm_profile is not None and cache.prefix_caching
+        if engine.fpm_profile is not None and (cache.prefix_caching or role != "aggregated")
         else None
     )
     if deployment is not None and deployment.resources.cache_layout == "grouped":
-        # The rank hashes at the profile's hash_block_size_tokens and follows the grouped rules of the deployment's
-        # backend_version.
-        payload["prefix_match_unit"] = (
-            cache.prefix_match_unit or deployment.resources.runtime_memory.hash_block_size_tokens
-        )
+        if cache.prefix_caching:
+            # The rank hashes at the profile's hash_block_size_tokens.
+            payload["prefix_match_unit"] = (
+                cache.prefix_match_unit or deployment.resources.runtime_memory.hash_block_size_tokens
+            )
+        # The rank follows the grouped rules of the deployment's backend_version: the prefix-caching rules, and on a
+        # prefill or decode rank also the transfer rules.
         payload["vllm_version"] = deployment.backend_version
     if cache.state_cache is not None:
         payload["state_cache"] = {"bytes_per_request": cache.state_cache.bytes_per_request}
@@ -1027,9 +1353,11 @@ def _worker_engine_args(
         ):
             payload.pop(name, None)
     if worker.timing.type == "default" and engine.workers.encoder is None:
+        from aisim_core.data.ensure import pin_from_environment
         from aisim_core.sdk import ForwardPassPerfModelConfig
+        from aisim_core.sdk.rust_engine_step import _ensure_dataset
 
-        from .sweeper.forward_pass_estimator import resolve_systems_paths
+        from .sweeper.forward_pass_estimator import request_systems_paths, resolve_systems_paths
         from .sweeper.state_snapshot import saved_snapshot_config, snapshot_pinned_controls, spell_as_saved
 
         timing = worker.timing
@@ -1040,6 +1368,12 @@ def _worker_engine_args(
         # packed data from the snapshot wherever the configuration places it.
         saved = saved_snapshot_config(estimator_config)
         snapshot = snapshot_pinned_controls(saved)
+        # With a dataset pinned (AISIM_DATASET, AISIM_DATA_LOCAL or `aisim init`), select it from the request roots
+        # here, as construction would: expanding them first would freeze the packaged default, and native replay of a
+        # role that skips capacity materialization (an explicit state cache) builds from the compiled roots. Without
+        # a pin both resolve to the same roots, so keep the expanded form existing consumers read.
+        dataset_pinned = pin_from_environment() is not None
+        roots_for = request_systems_paths if dataset_pinned else resolve_systems_paths
         canonical = ForwardPassPerfModelConfig(
             model=engine.model,
             fpm_profile=engine.fpm_profile.model_dump(mode="json") if engine.fpm_profile is not None else None,
@@ -1066,35 +1400,46 @@ def _worker_engine_args(
             **_prefill_cp_knob(parallel, "cp_size"),
             kv_block_size=block_size,
             nextn=engine.nextn,
-            **{
-                name: getattr(timing, name, None) if getattr(timing, name, None) is not None else getattr(engine, name)
-                for name in ENGINE_MODEL_CONTROL_FIELDS
-            },
+            **{name: _worker_model_control(engine, worker, name, saved) for name in ENGINE_MODEL_CONTROL_FIELDS},
             speculation=engine.speculation.cost_config() if engine.speculation is not None else None,
             estimation_mode=timing.estimation_mode or engine.estimation_mode,
             fallback_policy=timing.fallback_policy or engine.fallback_policy,
             estimator_config=estimator_config,
             database_mode=timing.database_mode or engine.database_mode,
             transfer_policy=timing.transfer_policy if timing.transfer_policy is not None else engine.transfer_policy,
-            systems_paths=resolve_systems_paths(
-                timing.systems_paths or engine.systems_paths, require_directories=not snapshot
-            ),
+            systems_paths=roots_for(timing.systems_paths or engine.systems_paths, require_directories=not snapshot),
             # A rank hosting the vision tower prices encoder calls through the same estimator.
             encoder_parallel=vision.encoder_parallel if vision is not None else None,
         )
-        timing_config = omit_inactive_moe_controls(canonical.to_dict())
+        timing_config = omit_inactive_moe_controls(canonical.to_dict(resolve_systems_paths=not dataset_pinned))
         if saved:
             # Restoration compares the saved identity exactly, including how
             # it spells unset context parallelism, MoE and model controls.
             timing_config.update(spell_as_saved(saved, timing_config))
         # The unified key may restate what this config already fixes. A value
-        # that says something else would be ignored, so it is an error.
+        # that says something else would be ignored, so it is an error. Compare
+        # the requested identity: dataset selection may resolve a version alias.
         check_entry_identity(engine.ais_perf_model, role, timing_config)
-        if timing.fpm_parquet_path is not None:
-            interpolation = timing_config["estimator_config"].setdefault("fpm_interpolation", {})
-            if interpolation.get("fpm_parquet_path", timing.fpm_parquet_path) != timing.fpm_parquet_path:
-                raise ValueError("conflicting fpm_parquet_path and estimator_config.fpm_interpolation.fpm_parquet_path")
-            interpolation["fpm_parquet_path"] = timing.fpm_parquet_path
+
+        # A pin that yields (a saved `aisim init` source under named roots or an FPM mode) keeps the request roots,
+        # so a literal `default` stays visible and native construction resolves unset roots to the default data. A
+        # state snapshot restores its own inputs, so a snapshot's saved spelling never meets a selected dataset.
+        def with_fpm_parquet_path(config: dict) -> dict:
+            if timing.fpm_parquet_path is not None:
+                interpolation = config["estimator_config"].setdefault("fpm_interpolation", {})
+                if interpolation.get("fpm_parquet_path", timing.fpm_parquet_path) != timing.fpm_parquet_path:
+                    raise ValueError(
+                        "conflicting fpm_parquet_path and estimator_config.fpm_interpolation.fpm_parquet_path"
+                    )
+                interpolation["fpm_parquet_path"] = timing.fpm_parquet_path
+            return config
+
+        timing_config = with_fpm_parquet_path(timing_config)
+        if dataset_pinned:
+            # Selection sees the user's library path, which staging keeps instead of supplying its own.
+            ensured = _ensure_dataset(with_fpm_parquet_path(canonical.to_dict(resolve_systems_paths=False)), None)
+            if ensured is not None:
+                timing_config = omit_inactive_moe_controls(ensured.config)
         for key in (
             "gpu_memory_utilization",
             "mem_fraction_static",
@@ -1114,6 +1459,8 @@ def _worker_engine_args(
     if engine.nextn:
         payload["aic_nextn"] = engine.nextn
         payload["aic_nextn_accepted"] = engine.nextn_accepted
+        if engine.nextn_acceptance_sampling != "independent":
+            payload["nextn_acceptance_sampling"] = engine.nextn_acceptance_sampling
     host_offload = cache.host_offload
     if host_offload is not None or cache.hicache is not None:
         payload["kv_cache_bytes_per_token"] = _resolve_kv_bytes_per_token(
@@ -1130,6 +1477,10 @@ def _worker_engine_args(
         payload["g3_offload"] = cache.g3_offload.model_dump(mode="json")
     if cache.kvcr is not None:
         payload["kvcr"] = cache.kvcr.model_dump(mode="json")
+    if engine.kv_connector is not None:
+        if engine.kv_connector.endpoint is None:
+            raise ValueError("engine.kv_connector.launch starts its workers in predict only")
+        payload["kv_connector"] = engine.kv_connector.model_dump(mode="json", exclude={"launch"})
     if engine.kv_transfer is not None:
         transfer = engine.kv_transfer
         if transfer.bandwidth_gb_per_second is not None:
@@ -1144,6 +1495,11 @@ def _worker_engine_args(
                 frontend=worker.frontend,
             )
         )
+    if chunk is not None:
+        payload.setdefault("sglang", {}).update(
+            chunked_prefill_size=chunk,
+            max_prefill_tokens=worker.scheduler.max_batched_tokens,
+        )
     # After the host arguments, which replace the `sglang` entry.
     swa_prefix_tails = _swa_prefix_tails(engine, worker, role)
     if swa_prefix_tails is not None:
@@ -1153,10 +1509,15 @@ def _worker_engine_args(
     if cache.hicache is not None:
         payload.setdefault("sglang", {})["hicache"] = cache.hicache.model_dump(mode="json")
     if worker.scheduler.load_balance_method != "round_robin":
-        if role != "decode":
-            raise ValueError(f"workers.{role}.scheduler.load_balance_method is supported only for the decode role")
-        # Replay-only: the runner moves it to the decode pool's placement.
+        if role not in ("aggregated", "decode"):
+            raise ValueError(
+                f"workers.{role}.scheduler.load_balance_method is supported only for the aggregated and decode roles"
+            )
+        # Replay-only: the runner moves it to the aggregated or decode pool's placement.
         payload["load_balance_method"] = worker.scheduler.load_balance_method
+    if worker.scheduler.session_affinity:
+        # Replay-only: the runner moves it to the placement of the role's pool.
+        payload["session_affinity"] = True
     if backend == "sglang":
         if worker.scheduler.scheduler_select_time_ms:
             payload.setdefault("sglang", {})["scheduler_select_time_ms"] = worker.scheduler.scheduler_select_time_ms
@@ -1169,9 +1530,23 @@ def _worker_engine_args(
             sglang = payload.setdefault("sglang", {})
             assert isinstance(sglang, dict)
             sglang.setdefault("chunked_prefill_size", worker.scheduler.max_batched_tokens)
-        if isinstance(sglang, dict) and isinstance(chunk := sglang.get("chunked_prefill_size"), int):
-            sglang["chunked_prefill_size"] = max(block_size, chunk // block_size * block_size)
+        if (
+            isinstance(sglang, dict)
+            and chunk is None
+            and isinstance(fallback := sglang.get("chunked_prefill_size"), int)
+        ):
+            sglang["chunked_prefill_size"] = max(block_size, fallback // block_size * block_size)
     return payload
+
+
+def _worker_model_control(engine, worker, name: str, saved: dict):
+    """Resolve explicit role/engine controls before the named snapshot's identity."""
+    value = getattr(worker.timing, name, None)
+    if value is None:
+        value = getattr(engine, name)
+        if name == "enable_eplb" and name not in engine.model_fields_set and name in saved:
+            return saved[name]
+    return saved.get(name) if value is None else value
 
 
 _SWA_PREFIX_ARCHITECTURES = frozenset({"DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM"})
@@ -1179,8 +1554,8 @@ _SWA_PREFIX_ARCHITECTURES = frozenset({"DeepseekV4ForCausalLM", "DeepseekV41ForC
 
 def _swa_prefix_tails(engine: EnginePredictionConfig, worker: WorkerPredictionConfig, role: str) -> int | None:
     """SGLang keeps a DeepSeek-V4 sequence's sliding-window KV only at its tail, so a prefix hit ends
-    where a whole window is still cached. `auto` turns this on for a DeepSeek-V4 checkpoint whose
-    config is available offline, with SGLang's default of four tails per running request."""
+    where a whole window is still cached. `auto` turns this on for a DeepSeek-V4 checkpoint that is
+    a supported model or a local directory, with SGLang's default of four tails per running request."""
     configured = worker.kv_cache.swa_prefix_tails
     if configured is None:
         return None
@@ -1192,19 +1567,21 @@ def _swa_prefix_tails(engine: EnginePredictionConfig, worker: WorkerPredictionCo
         return None
     if configured != "auto":
         return configured
-    # Bundled or local configs only: resolving any other model path would download it. Only the
+    # Supported or local models only: resolving any other model path would download it. Only the
     # raw architecture is read, so a model without a performance model keeps SWA reuse off.
     try:
         if os.path.isdir(engine.model):
             raw = _load_local_config(engine.model)
         elif engine.model in DefaultHFModels:
-            raw = _load_pre_downloaded_hf_config(engine.model)
+            # AISim distributes no model config. The run of a supported model downloads this one anyway;
+            # without it here, a model's first run would replay without SWA reuse and every later run with it.
+            raw = _load_available_hf_config(engine.model) or _download_hf_config(engine.model)
         else:
             return None
     except json.JSONDecodeError as error:
         # A config that is present but corrupt is invalid input, not a model without SWA reuse.
         raise ValueError(f"{engine.model} config is not valid JSON: {error}") from error
-    except (OSError, ValueError):
+    except (OSError, ValueError, HuggingFaceDownloadError):
         # A missing or unreadable config is not a DeepSeek-V4 checkpoint `auto` can recognize.
         return None
     if not isinstance(raw, dict):
@@ -1217,6 +1594,22 @@ def _swa_prefix_tails(engine: EnginePredictionConfig, worker: WorkerPredictionCo
     return 4 * worker.scheduler.max_sequences
 
 
+def _kv_geometry_controls(engine, worker) -> dict[str, str | None]:
+    """Use the same authored/restored dtype and layout for every KV consumer."""
+    from .sweeper.state_snapshot import saved_snapshot_config
+
+    controls = worker.timing.estimator_config if worker.timing is not None else None
+    saved = saved_snapshot_config(controls if controls is not None else engine.estimator_config)
+
+    def control(name: str) -> str | None:
+        value = _worker_model_control(engine, worker, name, saved)
+        # Unknown is an exact restoration identity, not a physical KV dtype
+        # or layout. Geometry may still derive those from checkpoint metadata.
+        return None if value == "unknown" else value
+
+    return {name: control(name) for name in ("attention_backend", "kvcache_quant_mode")}
+
+
 def _resolve_kv_bytes_per_token(
     engine: EnginePredictionConfig,
     worker: WorkerPredictionConfig,
@@ -1226,26 +1619,31 @@ def _resolve_kv_bytes_per_token(
 ) -> int:
     if configured != "auto":
         return configured
+    paths = worker.timing.systems_paths or engine.systems_paths
     parallel = worker.parallelism
+    sharded_moe = parallel.moe_tensor * parallel.moe_expert > 1
     return estimate_kv_bytes_per_token(
         engine.model,
         tp_size=parallel.tensor,
         pp_size=parallel.pipeline,
-        moe_tp_size=parallel.moe_tensor,
-        moe_ep_size=parallel.moe_expert,
+        moe_tp_size=parallel.moe_tensor if sharded_moe else None,
+        moe_ep_size=parallel.moe_expert if sharded_moe else None,
+        backend=engine.backend,
+        backend_version=engine.backend_version,
+        attention_dp_size=parallel.attention_data,
+        cp_size=_prefill_cp(parallel),
+        dcp_size=_decode_cp(parallel),
+        system=worker.hardware or engine.hardware,
+        **({"systems_paths": paths} if engine.fpm_profile is None else {}),
         **(
             {
                 "fpm_profile": engine.fpm_profile.model_dump(mode="json"),
                 "worker_type": role,
-                "system": worker.hardware or engine.hardware,
-                "backend": engine.backend,
-                "backend_version": engine.backend_version,
-                "attention_dp_size": parallel.attention_data,
             }
             if engine.fpm_profile is not None
             else {}
         ),
-        kvcache_quant_mode=worker.timing.kvcache_quant_mode or engine.kvcache_quant_mode,
+        **_kv_geometry_controls(engine, worker),
     )
 
 

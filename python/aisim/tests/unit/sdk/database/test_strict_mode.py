@@ -33,9 +33,9 @@ from pathlib import Path
 import pytest
 import yaml
 
-from aisim.sdk import common
-from aisim.sdk.operations.base import resolve_op_data_path
-from aisim.sdk.perf_database import (
+from aisim_core.sdk import common
+from aisim_core.sdk.operations.base import resolve_op_data_path
+from aisim_core.sdk.perf_database import (
     _STRICT_VALIDATED_REQUESTS,
     PerfDatabase,
     _new_database_dict,
@@ -664,6 +664,7 @@ def test_non_strict_warns_on_unreadable_version_dir(systems_root: Path, caplog: 
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 def test_real_tree_smoke_strict_on() -> None:
     databases_cache.clear()
     try:

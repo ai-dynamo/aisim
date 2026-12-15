@@ -1209,9 +1209,9 @@ fn aggregated_prefill_batch_uses_the_final_prefill_forward_once(
 #[case::vllm_prefill_only(Backend::Vllm, 1, 10.0, 10.0, &[])]
 #[case::vllm_full_round(Backend::Vllm, 3, 10.0, 12.0, &[5])]
 #[case::vllm_truncated_last_round(Backend::Vllm, 4, 10.0, 14.0, &[5, 7])]
-#[case::trtllm_first_output_unchanged(Backend::Trtllm, 1, 12.0, 12.0, &[4])]
-#[case::trtllm_truncated_last_round_unchanged(Backend::Trtllm, 3, 12.0, 14.0, &[4, 6])]
-#[case::trtllm_full_round_unchanged(Backend::Trtllm, 4, 12.0, 14.0, &[4, 6])]
+#[case::trtllm_prefill_only(Backend::Trtllm, 1, 10.0, 10.0, &[])]
+#[case::trtllm_full_round(Backend::Trtllm, 3, 10.0, 12.0, &[5])]
+#[case::trtllm_whole_last_round(Backend::Trtllm, 4, 10.0, 14.0, &[5, 7])]
 fn speculative_first_output_and_verification_follow_backend_policy(
     #[case] backend: Backend,
     #[case] output_tokens: usize,
@@ -1231,8 +1231,9 @@ fn speculative_first_output_and_verification_follow_backend_policy(
     assert_eq!(report.per_request[0].first_token_ms, Some(first_token_ms));
     assert_eq!(report.per_request[0].terminal_time_ms, terminal_ms);
     // Hand oracle: prefill costs 10 ms, every verification costs 2 ms, and
-    // K=1/all-accept emits two tokens per round. vLLM's initial prefill emits
-    // one base token; TRT-LLM keeps its existing initial verification burst.
+    // K=1/all-accept emits two tokens per round. Both engines sample the
+    // first token in the prefill forward. vLLM drops drafts that would pass
+    // the output limit; TRT-LLM verifies a whole round and keeps what fits.
     let mut expected = vec![TimingCall::Prefill(1, 4, 0)];
     expected.extend(
         decode_contexts
@@ -1249,9 +1250,9 @@ fn aggregated_mixed_pass_prices_only_ongoing_decoders_and_completes_together(
     let timing = Arc::new(RecordingTiming::default());
     let mut replay = recording_timing_spec(backend);
     // The mixed pass needs the mid-pass arrival in the next pass, where a
-    // synchronous vLLM engine admits it.
+    // synchronous vLLM engine or a serial TensorRT-LLM executor admits it.
     let mut config: ReplayEngineConfig = serde_json::from_value(replay.engine).unwrap();
-    config.rank.async_scheduling = (backend == Backend::Vllm).then_some(false);
+    config.rank.async_scheduling = Some(false);
     replay.engine = serde_json::to_value(config).unwrap();
     replay.requests = vec![
         request_with_tokens("decoding", 0.0, vec![1, 2, 3, 4], 2),
@@ -1718,6 +1719,52 @@ fn engine_replay_preserves_exact_output_token_plan() {
     assert_eq!(report.request_counts.total_output_tokens, 3);
     assert_eq!(report.per_request[0].requested_output_length, 3);
     assert_eq!(report.per_request[0].output_length, 3);
+}
+
+/// An inline request may author `output_tokens` above its exact `output_token_ids`. SGLang
+/// then budgets admission from the authored maximum, as it reserves room for
+/// `max_new_tokens`, while generation stops at the exact tokens.
+///
+/// A 52-token pool, and three requests at time 0 with 8-token prompts and 4 exact outputs.
+/// Each runs one 10 ms prefill pass and three 1 ms decode passes.
+/// - Authoring 4 output tokens, a request reserves 8 + 4 + 4 = 16 and 3 * 16 = 48 fits: all
+///   three are admitted at 0 and end at 13.
+/// - Authoring 20, the first reserves 8 + 20 + 4 = 32 and leaves 20, less than the 32 the
+///   next needs. While it runs it holds 12 tokens and holds back the rest of its maximum at
+///   the 0.7 ratio, at most 52 - 12 - 17 * 0.7 = 28.1 free, so the next waits until it ends:
+///   they are admitted at 0, 13 and 26.
+#[rstest::rstest]
+#[case::the_exact_count(4, [0.0, 0.0, 0.0])]
+#[case::above_the_exact_count(20, [0.0, 13.0, 26.0])]
+fn engine_replay_budgets_sglang_admission_from_the_authored_maximum(
+    #[case] output_tokens: usize,
+    #[case] admitted_ms: [f64; 3],
+) {
+    let mut config = engine_config(TimingModelConfig::Fixed {
+        prefill_ms: 10.0,
+        decode_ms: 1.0,
+    });
+    config.rank.backend = Backend::Sglang;
+    config.rank.num_gpu_blocks = 13;
+    let mut replay = spec(config);
+    replay.requests = (0..3u32)
+        .map(|n| {
+            let prompt = (100 * n..100 * n + 8).collect();
+            let mut request =
+                request_with_tokens(&format!("request-{n}"), 0.0, prompt, output_tokens);
+            request.output_token_ids = Some((1000 * (n + 1)..1000 * (n + 1) + 4).collect());
+            request
+        })
+        .collect();
+
+    let report = run_engine_replay(replay).unwrap();
+    assert_eq!(report.per_request.len(), 3);
+    for (record, admitted) in report.per_request.iter().zip(admitted_ms) {
+        assert_eq!(record.first_admit_ms, Some(admitted));
+        assert_eq!(record.first_token_ms, Some(admitted + 10.0));
+        assert_eq!(record.terminal_time_ms, admitted + 13.0);
+        assert_eq!(record.output_length, 4);
+    }
 }
 
 #[test]

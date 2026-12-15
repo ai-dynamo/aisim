@@ -12,7 +12,7 @@ calib v1/v2 phase split), D2 (GDN decode-recurrence aliases).
 
 import pytest
 
-from aisim.sdk import common
+from aisim_core.sdk import common
 
 pytestmark = pytest.mark.unit
 
@@ -20,17 +20,23 @@ pytestmark = pytest.mark.unit
 # --- B1: DSA kernel_source -> configured-backend bucket(s) ------------------
 
 
-def _dsa_bucket_view(tmp_path, rows):
+def _dsa_bucket_view(tmp_path, rows, phase="context"):
     """Serve the DSA context view over synthetic rows (the Python bucket
     helper retired with the parsers; the rule is observed through which
     backend buckets a row's isl lands under — same fixture pattern as
     test_table_view_dsa_dsv4_shapes.py)."""
+    from aisim_core.sdk.engine_table_view import fetch_table_view
+
+    db = _dsa_bucket_database(tmp_path, rows, phase)
+    return fetch_table_view(db, f"_{phase}_dsa_module_data")
+
+
+def _dsa_bucket_database(tmp_path, rows, phase):
     import pyarrow as pa
     import pyarrow.parquet as pq
     import yaml
 
-    from aisim.sdk.perf_database import PerfDatabase
-    from aisim_core.sdk.engine_table_view import fetch_table_view
+    from aisim_core.sdk.perf_database import PerfDatabase
 
     root = tmp_path / "systems"
     root.mkdir(exist_ok=True)
@@ -57,12 +63,11 @@ def _dsa_bucket_view(tmp_path, rows):
         ),
         encoding="utf-8",
     )
-    path = root / "data/h100_sxm/sparse_attention/sglang/1.0.0/dsa_context_module_perf.parquet"
+    path = root / f"data/h100_sxm/sparse_attention/sglang/1.0.0/dsa_{phase}_module_perf.parquet"
     path.parent.mkdir(parents=True, exist_ok=True)
     pq.write_table(pa.table({k: [r[k] for r in rows] for k in rows[0]}), path)
     # Synthetic bucket-classification rows intentionally omit Collector V3 sidecars.
-    db = PerfDatabase("h100_sxm", "sglang", "1.0.0", str(root), database_mode="HYBRID", strict_provenance=False)
-    return fetch_table_view(db, "_context_dsa_module_data")
+    return PerfDatabase("h100_sxm", "sglang", "1.0.0", str(root), database_mode="HYBRID", strict_provenance=False)
 
 
 def _dsa_bucket_row(ks: str, kv: str, isl: int) -> dict:
@@ -121,11 +126,105 @@ def test_dsa_fp8_rows_bucket_by_executed_kernel_name(tmp_path):
         assert _buckets_containing(view, common.KVCacheQuantMode.fp8, 100 + i) == expected
 
 
+@pytest.mark.parametrize("phase", ["context", "generation"])
+def test_k31_rows_keep_only_the_serving_mode_and_cache_layout(tmp_path, phase):
+    architecture = "KimiK31ForConditionalGeneration"
+    rows = []
+    for layout, graph_ms, eager_ms in (("flashmla_packed", 2.0, 7.0), ("raw_fp8", 1.5, 3.0)):
+        for mode, latency in (("cuda_graph", graph_ms), ("eager", eager_ms)):
+            row = _dsa_bucket_row(f"sglang_dsa_dense_mha_trtllm_ragged_kv_{layout}_{mode}", "fp8", 1024)
+            row.update(architecture=architecture, latency=latency)
+            rows.append(row)
+    view = _dsa_bucket_view(tmp_path, rows, phase)
+    if phase == "context":
+        view = view[common.FMHAQuantMode.bfloat16]
+    table = view[common.KVCacheQuantMode.fp8][common.GEMMQuantMode.bfloat16][architecture]
+    for backend, graph_ms, eager_ms in (("flashmla_kv", 2.0, 7.0), ("trtllm", 1.5, 3.0)):
+        leaf = table[backend][32]
+        if phase == "context":
+            assert leaf[0][1024][1]["latency"] == eager_ms
+        else:
+            assert leaf[1][1024]["latency"] == graph_ms
+
+
+def test_k31_hopper_fa3_prefill_keeps_flashmla_packed_cache_bucket(tmp_path):
+    # FA3 executes dense prefill, but the native H100/H200 cache is FlashMLA.
+    architecture = "KimiK31ForConditionalGeneration"
+    row = _dsa_bucket_row("sglang_dsa_dense_mha_fa3_kv_flashmla_packed_eager", "fp8", 1024)
+    row.update(architecture=architecture, latency=7.0)
+    view = _dsa_bucket_view(tmp_path, [row], "context")
+    table = view[common.FMHAQuantMode.bfloat16][common.KVCacheQuantMode.fp8][common.GEMMQuantMode.bfloat16][
+        architecture
+    ]
+    assert set(table) == {"flashmla_kv"}
+    assert table["flashmla_kv"][32][0][1024][1]["latency"] == 7.0
+
+
+@pytest.mark.parametrize("phase", ["context", "generation"])
+@pytest.mark.parametrize(
+    ("source", "kv"),
+    [
+        ("sglang_dsa_dense_mha_trtllm_ragged_eager", "fp8"),
+        ("sglang_dsa_indexer_flashmla_kv_eager", "fp8"),
+        ("sglang_dsa_kv_raw_fp8_kv_flashmla_packed_eager", "fp8"),
+        ("sglang_dsa_indexer_flashmla_kv_kv_flashmla_packed_eager", "bfloat16"),
+    ],
+)
+def test_k31_measured_rows_require_one_native_fp8_cache_layout(tmp_path, phase, source, kv):
+    row = _dsa_bucket_row(source, kv, 1024)
+    row["architecture"] = "KimiK31ForConditionalGeneration"
+    with pytest.raises(ValueError, match="invalid performance data: Kimi K3.1 DSA rows require FP8 KV"):
+        _dsa_bucket_view(tmp_path, [row], phase)
+
+
+@pytest.mark.parametrize("phase", ["context", "generation"])
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_k31_fallback_propagates_corrupt_metadata_but_allows_missing_coverage(tmp_path, phase, corrupt):
+    from aisim_core.sdk.engine import EngineHandle
+    from aisim_core.sdk.operations import ContextDSAModule, FallbackOp, GenerationDSAModule, OverlapOp
+
+    source = "sglang_dsa_kv_raw_fp8_kv_flashmla_packed_eager" if corrupt else "default"
+    row = _dsa_bucket_row(source, "fp8", 1024)
+    row["num_heads"] = 96  # Native K3.1 TP1 geometry.
+    if corrupt:
+        row["architecture"] = "KimiK31ForConditionalGeneration"
+    # The missing-coverage control has valid legacy data but no K3.1 rows.
+    db = _dsa_bucket_database(tmp_path, [row], phase)
+    handle = EngineHandle.for_database(db, systems_path=str(tmp_path / "systems"))
+    kwargs = dict(architecture="KimiK31ForConditionalGeneration", attention_backend="flashmla")
+    primary = (
+        ContextDSAModule(
+            "dsa",
+            1.0,
+            96,
+            common.KVCacheQuantMode.fp8,
+            common.FMHAQuantMode.bfloat16,
+            common.GEMMQuantMode.bfloat16,
+            **kwargs,
+        )
+        if phase == "context"
+        else GenerationDSAModule("dsa", 1.0, 96, common.KVCacheQuantMode.fp8, common.GEMMQuantMode.bfloat16, **kwargs)
+    )
+    fallback = FallbackOp("fallback", primary=primary, fallback=[OverlapOp("empty", group_a=[], group_b=[])])
+
+    def query():
+        return handle.evaluate_ops_json(
+            "[" + fallback._spec_json() + "]", is_context=phase == "context", batch_size=1, s=1024
+        )
+
+    for _ in range(2):  # Also exercise the lazy loader's cached error clone.
+        if corrupt:
+            with pytest.raises(ValueError, match="invalid performance data: Kimi K3.1 DSA rows require FP8 KV"):
+                query()
+        else:
+            assert query()[0][1] == 0.0  # Empty fallback executes zero work.
+
+
 # --- B2: native DSV4 checkpoints remap to arch-specific MoE quant modes -----
 
 
 def test_dsv4_native_checkpoints_remap_by_system_family():
-    from aisim.sdk.models.helpers import resolve_dsv4_moe_arch_mode
+    from aisim_core.sdk.models.helpers import resolve_dsv4_moe_arch_mode
 
     for path in ("deepseek-ai/DeepSeek-V4-Pro", "deepseek-ai/DeepSeek-V4-Flash"):
         assert resolve_dsv4_moe_arch_mode(path, "b200_sxm", "sglang") is common.MoEQuantMode.w4a8_mxfp4_mxfp8_trtllm
@@ -139,7 +238,7 @@ def test_dsv4_native_checkpoints_remap_by_system_family():
 
 
 def test_kimi_k3_moe_remaps_to_w4a8_on_blackwell_only():
-    from aisim.sdk.models.helpers import resolve_kimi_k3_moe_arch_mode
+    from aisim_core.sdk.models.helpers import resolve_kimi_k3_moe_arch_mode
 
     # Blackwell serving quantizes activations to mxfp8 (kimi-k3 branch
     # Mxfp4MoEMethod default precision); Hopper keeps the checkpoint's plain
@@ -154,7 +253,7 @@ def test_kimi_k3_moe_remaps_to_w4a8_on_blackwell_only():
 
 
 def test_dsv4_arch_remap_never_overrides_explicit_mode():
-    from aisim.sdk.models.helpers import resolve_dsv4_moe_arch
+    from aisim_core.sdk.models.helpers import resolve_dsv4_moe_arch
 
     class _Cfg:
         moe_quant_mode = common.MoEQuantMode.fp8_block

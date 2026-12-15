@@ -13,6 +13,8 @@ SPDX-License-Identifier: Apache-2.0
 | G2 | Host (CPU) memory | `host_offload` |
 | G3 | Storage shared by workers | `g3_offload` |
 | G2 peer fetch (KVCR) | Another rank's G2 | `kvcr` |
+| KVCR-owned memory | Host memory KVCR owns, behind each rank's G2 | `kvcr.local_g2` |
+| KVCR-owned disk | Local disk KVCR owns, behind each rank's KVCR-owned memory | `kvcr.g3` |
 
 Recurrent-state models also use `state_cache`; see
 [state cache](#state-cache).
@@ -30,7 +32,7 @@ engine:
         capacity: {type: default, memory_fraction: 0.9}
         host_offload:            # optional G2
           num_host_blocks: 4096
-        g3_offload:              # optional G3: aggregated only, requires host_offload
+        g3_offload:              # optional G3: not on decode, requires host_offload
           scope: cluster_shared
           num_g3_blocks: 16384
         # kvcr: {}               # optional KVCR peer fetch: not on decode, requires private host_offload, not with g3_offload
@@ -43,10 +45,10 @@ All paths below are under `engine.workers.<role>.kv_cache`.
 | Knob | Default | Recommend | Rules |
 |---|---|---|---|
 | `block_size` | vLLM `64`, SGLang `1`, TensorRT-LLM `32` | Searchable; fixed by default | Tokens per block. vLLM and TensorRT-LLM require at least 2. |
-| `prefix_caching` | `true` | fixed | Keep completed prompt blocks for reuse by later requests. |
+| `prefix_caching` | `true` | fixed | Keep completed prompt blocks for reuse by later requests. A grouped FPM cache can turn it on only under the conditions of [grouped caches](#other-cache-modes). |
 | `swa_prefix_tails` | `auto` | fixed | SGLang only. Sequence tails per attention-DP rank that keep their DeepSeek-V4 sliding-window KV; `null` turns it off. `auto` uses four per running request for a DeepSeek-V4 checkpoint and is off for other models. See [DeepSeek-V4 SWA prefix reuse](#deepseek-v4-swa-prefix-reuse). |
 | `decode_radix_cache` | `false` | fixed | SGLang `decode` only. Enables the decode worker's radix cache (`--disaggregation-decode-enable-radix-cache`); requires `prefix_caching: true` and no speculative decoding. See [SGLang decode radix cache](#sglang-decode-radix-cache). |
-| `bytes_per_token` | `auto` | fixed | KV bytes per token on one TP shard. `auto` derives it from the model, KV precision and this role's parallelism. |
+| `bytes_per_token` | `auto` | fixed | Token KV bytes per rank, excluding fixed per-request state. `auto` preserves the model, KV precision, attention backend and this role's parallelism. For a worker with `host_offload` or `hicache`, and without an FPM profile and without `state_cache`, it reads the model's `config.json` and fails for a config that the [naive estimate](../../perf-model/memory.md#kv-cache-capacity-reservation) refuses. |
 | `capacity.type` | `default` | fixed | `default` sizes G1 from GPU memory; `fixed` uses `blocks` or `bytes`. |
 | `capacity.memory_fraction` | vLLM/TensorRT-LLM `0.9`, SGLang `0.88` | Searchable; fixed by default | In `(0, 1]`. `default` capacity only. Same meaning as vLLM `gpu_memory_utilization`, SGLang `mem_fraction_static`, TensorRT-LLM `free_gpu_memory_fraction`. |
 | `capacity.cuda_graph_reserved_bytes` | `0` | predict only | Bytes held back from G1 for CUDA graphs. `default` capacity only. |
@@ -56,8 +58,8 @@ All paths below are under `engine.workers.<role>.kv_cache`.
 | `hicache` | Unset (off) | Rejected | SGLang host KV cache for aggregated prediction; see [SGLang HiCache](#sglang-hicache). |
 | `g3_offload` | Unset (off) | Rejected | G3 block; see [G3 offload](#g3-offload). |
 | `kvcr` | Unset (off) | Rejected | KVCR block; see [KVCR peer fetch](#kvcr-peer-fetch). |
-| `state_cache` | Unset (off) | Rejected | Recurrent-state block; see [state cache](#state-cache). |
-| `prefix_match_unit` | Unset | Rejected | Prefix-matching granularity with `state_cache`. |
+| `state_cache` | Unset (off; a Kimi K3 prediction [estimates it](#default-estimate-for-kimi-k3)) | MTP depth search | Recurrent-state block; see [state cache](#state-cache). |
+| `prefix_match_unit` | Unset | Fixed with an MTP depth search and state cache | Prefix-matching granularity with `state_cache`. For a grouped FPM cache with prefix caching, it is the profile's `hash_block_size_tokens`: unset uses it, and a set value must equal it. See [grouped caches](#other-cache-modes). |
 
 The block-size defaults above are simulation defaults. When a Sweeper candidate's
 role block size is absent or `null`, the deployment generator omits `--block-size`
@@ -72,8 +74,12 @@ from a simulation default. vLLM accepts the block count directly. Set
 ## GPU cache (G1)
 
 Each attention-DP rank has its own G1 cache and its own running requests.
-Tensor parallelism splits each token's KV across GPUs. `bytes_per_token` and
-`capacity` are therefore per TP shard and per DP rank.
+`bytes_per_token` and `capacity` describe one TP rank within an attention-DP
+replica. Whether TP partitions or replicates token KV depends on the model;
+for example, Kimi K3.1 replicates its latent and indexer entries on each TP
+rank, while its KDA state is partitioned by attention heads.
+
+Replay of fitted timing for an unregistered text decoder uses the same state-cache admission as Kimi K3. Supply the decoder's own per-request state geometry for vLLM G1, or a qualified grouped FPM memory profile with a state group. A token KV limit alone cannot establish that the decoder has no recurrent state. A third-party checkpoint that identifies an ordinary registered decoder (for example, Qwen3) follows that decoder's existing memory rules.
 
 With `capacity.type: default`, the number of G1 blocks comes from the
 performance model's memory estimate, which applies `memory_fraction` the way
@@ -120,6 +126,73 @@ radix cache receives the prompt at running admission and the output at terminal
 cleanup, rather than extending a leaf after every token. These host allocation
 choices do not reserve simulated GPU pages or change predicted serving times.
 
+### Native SGLang Mamba checkpoints
+
+The Rust `EngineConfig.sglang.mamba_cache` option models the non-speculative
+SGLang `extra_buffer` checkpoint cache. It is an opt-in **native Replay**
+configuration, available in a Rust `ReplaySpec.engine.rank` or the equivalent
+`run_replay_json` payload. The Python `KvCachePredictionConfig`, prediction YAML,
+compiler and deployment generator do not expose or forward this option. The
+native-only scope is deliberate: state-slot capacity must come from the measured
+deployment, and automatic Python capacity inference is not qualified here.
+This option is separate from the Python `kv_cache.state_cache` configuration.
+Fitted timing can use this explicit state pool alongside fixed token blocks;
+fixed token blocks alone do not account for a recurrent decoder's state.
+
+All paths in this table are relative to native `EngineConfig`:
+
+| Field | Default | Rules |
+| --- | --- | --- |
+| `sglang.mamba_cache` | Absent (off) | Optional `SglangMambaCacheConfig`; native aggregated SGLang Replay, including fitted timing with an explicit state pool. |
+| `sglang.mamba_cache.prefill_checkpoint_interval` | `64` | Positive tokens; must be a multiple of `block_size`. |
+| `sglang.mamba_cache.decode_checkpoint_interval` | `256` | Positive tokens; must be a multiple of `prefill_checkpoint_interval`. |
+| `sglang.mamba_cache.max_states` | Required | Effective native `max_mamba_cache_size` in state slots, at least `4`; includes live state, retained waiting copies and resident checkpoints. |
+
+For example, merge this fragment into the native rank descriptor:
+
+```json
+{
+  "backend": "sglang",
+  "block_size": 64,
+  "enable_prefix_caching": true,
+  "sglang": {
+    "chunked_prefill_size": 16384,
+    "mamba_cache": {
+      "prefill_checkpoint_interval": 64,
+      "decode_checkpoint_interval": 256,
+      "max_states": 994
+    }
+  }
+}
+```
+
+`994` is an example measured state-pool size, not a default. The native chunk
+size must be divisible by `block_size`. The supported scope requires
+`worker_type: aggregated`, prefix caching enabled, attention DP 1, prefill
+context parallelism 1 and pipeline parallelism 1. Speculative decoding, KV
+events, HiCache, native host/G3 offload, SWA prefix tails and Belady eviction
+are rejected. Tensor parallelism may shard the worker normally.
+
+A token prefix is reusable only at a resident recurrent-state checkpoint.
+Splitting a radix edge does not create a checkpoint. Prefill selects an aligned
+branch checkpoint when available, otherwise the last complete checkpoint
+interval in the chunk; a short final chunk does not create a new checkpoint.
+Decode tracks the configured decode interval. With `host_loop: true`, prefill
+publication waits until its producing forward is observed, including
+one-output completion. A matched waiting request retains one private state
+copy across admission retries; admission transfers that reservation into the
+active request's three state slots, and cancellation releases it.
+
+Checkpoint eviction and state-pool reclamation under pressure are not modeled.
+Exceeding `max_states` or requiring KV eviction returns an explicit runtime
+error rather than an optimistic hit or an idle pass with stranded work. Choose
+capacity sufficient for the whole replay; increasing the token pool alone does
+not increase `max_states`.
+
+The [historical Qwen diagnostic receipt](../../../benchmarks/evidence/sglang-mamba-cache/README.md)
+records input requirements, scoring commands and accuracy limits. It does not
+qualify automatic memory sizing or current-head end-to-end serving accuracy.
+
 ### SGLang decode radix cache
 
 An SGLang decode server runs a chunk cache unless it is launched with
@@ -150,15 +223,20 @@ in `requests.jsonl`:
 | --- | --- |
 | `first_admission_reused_input_tokens` | Prompt tokens reused from all tiers when the request was first admitted; later readmissions do not change it. |
 | `reused_input_tokens` | Largest reuse across the request's prefill admissions, or across all admissions without a prefill stage. |
+| `decode_reused_input_tokens` | Largest reuse across decode admissions. A grouped vLLM handoff counts the prefix already on the decode worker when its reservation succeeds. A partial match counts whole scheduler blocks, and a complete match includes its sub-block tail. Tokens fetched from the prefill worker contribute zero. |
 | `first_admission_g1_reused_input_tokens` | Prompt tokens served from G1 when the request was first admitted. |
-| `first_admission_host_reused_input_tokens` | Prompt tokens restored from G2, including G3 restores and KVCR pulls. |
+| `first_admission_host_reused_input_tokens` | Prompt tokens restored from G2, including G3 restores and KVCR pulls, or loaded through `engine.kv_connector`. |
 | `admission_history` | Every admission of the request, including after preemption, with the pool it reused from. |
 
 The Dynamo KV Router's overlap score is a routing estimate; these fields record
 what Replay actually reused. A readmission after preemption can reuse KV the
 request itself computed, which raises `reused_input_tokens` but not
 `first_admission_reused_input_tokens`; the summary's
-`first_admission_prefix_cache_reused_ratio` aggregates the latter.
+`first_admission_prefix_cache_reused_ratio` aggregates the latter. On a vLLM
+worker with a linear prefix cache, that KV can hold output tokens of the
+request, so `reused_input_tokens` can exceed the input length. A
+[grouped cache](#other-cache-modes) caps the reported reuse at the input length. The summary's
+`prefix_cache_reused_ratio` sums `reused_input_tokens` and divides by the sum of input tokens. Both summary ratios count completed, admitted requests in their numerators and denominators. The reuse ratio can exceed 1 after preemption. For a single completed 100-token P/D request with 30 reused prefill tokens and 40 reused decode tokens, the request reports 30 reused input tokens and 40 decode reused input tokens. Earlier reports mixed the two stages in the summary and gave 0.4. The corrected summary gives 0.3 for both linear and grouped caches.
 
 ### SGLang request cache salt
 
@@ -228,8 +306,11 @@ the host only after repeated hits, so the device pool alone bounds the cached
 SWA pages.
 
 `auto` sizes the pool as SGLang's `cap` mode does: four tails per running
-request (`max_sequences`). It applies to a checkpoint whose bundled or local
-config has architecture `DeepseekV4ForCausalLM` or `DeepseekV41ForCausalLM`.
+request (`max_sequences`). It applies to a supported model or a local model
+directory whose config has architecture `DeepseekV4ForCausalLM` or
+`DeepseekV41ForCausalLM`. For a supported model, AISim reads the config from its
+data cache and downloads it on the first run; when it can do neither, as in an
+offline run before `aisim data fetch --category model-config`, `auto` is off.
 Set a number to match a server that sized its SWA pool another way (for
 `swa_full_tokens_ratio`, the pool's tokens beyond 384 per running request,
 divided by 384), or `null` to match full KV at any page. These are modeling
@@ -309,7 +390,7 @@ engine:
   model: Qwen/Qwen3-32B-FP8
   hardware: h200_sxm
   backend: vllm
-  backend_version: "0.24.0"
+  backend_version: current
   context_length: 8192
   workers:
     aggregated:
@@ -355,7 +436,8 @@ aisim predict --stack engine --config host-offload-prediction.yaml --capture-per
   time adds to TTFT.
 - G1 blocks that are still being copied to G2 are not overwritten.
 - A decode rank with G2 admits requests whose P/D handoff has arrived before
-  other waiting requests, as vLLM's FCFS scheduler does.
+  other waiting requests, as vLLM's FCFS scheduler does. A decode rank with
+  [grouped caches](#other-cache-modes) does the same without G2.
 
 <a id="g2-connector-profiles"></a>
 
@@ -375,7 +457,8 @@ eviction rules G2 follows:
 | A hit before its load | Not pinned | Not pinned | Pinned until the request loads it or looks it up again |
 | G1 blocks being copied | Freed with their request; a new owner waits for the copy | The same | Held until the copy completes, then freed first block first |
 | A preemption | Waits for the preempted request's stores | The same | Waits for every transfer in flight |
-| A waiting request that holds G1 for its load | Keeps its place among the requests that have waited on G2, unless the rank has G3 or has pulled over KVCR | Once its load lands, is admitted before every waiting request that holds none | The same |
+| A waiting request that holds G1 for its load | Keeps its place among the requests that have waited on G2, unless the rank has G3 or has pulled over KVCR | Once its load lands (with [`launch`](workers.md#vllm-pass-launch), once vLLM has seen it), is admitted before every waiting request that holds none | The same |
+| A completed load, with [`launch`](workers.md#vllm-pass-launch) | Seen when its copy ends | On a busy rank, seen by the first later launch that ends at or after the copy; schedulable two passes later. When the restore is the rank's only work, replay's zero-cost empty steps make it schedulable when the copy ends. The copy waits for the issuing pass's GPU work. | The same busy-polling delay and idle completion rule, but the copy starts when the issuing pass's launch ends |
 
 On a decode rank with G2, or while a destination reservation is pending, an
 activated handoff is admitted before a fresh G2 restore, including one whose
@@ -456,12 +539,13 @@ caching and any `attention_data`. It also keeps the states of a
 [state cache](#state-cache): a recurrent state on a v0.32.0 profile, see
 [hybrid models](#hybrid-g2), and a sliding-window state under either offloading
 connector name. G2
-is rejected with SGLang, TensorRT-LLM, ngram speculation and Belady eviction.
+is rejected with SGLang, TensorRT-LLM, ngram speculation, Belady eviction
+and a [grouped FPM cache](#other-cache-modes).
 
 Canonical `engine.speculation.kind: mtp` can combine with G2 on aggregated and
-disaggregated vLLM workers, with any `attention_data`, prefix caching and no
-G3. An aggregated worker needs `scope: dp_rank_local`; prefill and decode
-workers take either scope. Use explicit fixed KV capacity and default timing.
+disaggregated vLLM workers, with any `attention_data`, either
+[scope](#g2-scope), prefix caching and optional [G3](#g3-offload). Use explicit fixed KV capacity
+and default timing.
 Scheduling is synchronous. Separate draft models and grouped caches are
 unsupported. See
 [speculation](speculation.md#registered-schemes) for the complete composition.
@@ -491,13 +575,24 @@ drafter KV group loads a connector hit without its last block; with
 non-speculative rules. Accepted drafts that take a G1 block a store still
 reads make the forward that writes it wait for that copy, and so does
 preempting a request whose store is in flight; a store prepared in that same
-pass delays the rank's next pass. A preempted request resumes once G1 has room
-for its tokens, its state and its next token; a shared pool, and a rank that
+pass delays the rank's next pass. A preempted request that resumes without a
+G2 load does so once G1 has room for its tokens, its state and its next token;
+one that a load restores is admitted once its restored blocks fit. A shared
+pool, and a rank that
 offloads state checkpoints, keep the G1 blocks they copy until each copy
-completes, so their stores can delay that. The capacity guard above does not
-cover these workers: when G1 holds fewer than about two requests, a replay can
-end with a stall error or not terminate, with or without G2. Size G1 for
-several concurrent requests.
+completes, so their stores can delay that.
+
+A waiting request that holds no G1 does not keep one that does from running: a
+handoff whose KV arrived goes first, and a request that must wait for room
+yields to those whose G2 load has landed. vLLM schedules the requests that hold
+KV first (`kv_holding_waiting`, from v0.31.0). A small G1 therefore cannot
+leave the blocks a waiter needs with a request queued behind it. A request
+that G1 cannot hold even alone is rejected, see
+[context limits](workers.md#context-limits). One case remains when G1 holds
+barely one request, with MTP and G2 on prefill and decode workers: a load can
+take the block another request's next token needs, and the two requests then
+preempt each other in turn without completing. Size G1 for several concurrent
+requests.
 
 For shared pools, the report's `g2_domains` gives capacity and resident blocks.
 Workers that publish KV events report G2 changes with `"tier": "host_pinned"`;
@@ -534,6 +629,11 @@ These defaults are modeling assumptions, not measured values.
   including blocks written by a worker that has since been removed. With
   `worker_local`, workers cannot read each other's blocks.
 - G3 evicts least recently used blocks that are not being transferred.
+- The `attention_data` ranks of one worker are one G3 client: they read each
+  other's blocks under either scope and divide the worker's read and write
+  bandwidth, so the per-worker limit also bounds a multi-GPU worker.
+- In P/D, G3 belongs to the prefill workers. A decode worker starts from the
+  transferred prefix and rejects `g3_offload`.
 - With `worker_local`, total bandwidth grows with the worker count (16 workers
   at 10 GB/s reach 160 GB/s). `cluster_shared` caps it at the shared limits and
   divides them max-min fairly, as in a [shared G2 pool](#g2-scope).
@@ -546,9 +646,13 @@ The prediction summary includes a `g3_offload` section with lookup hits,
 read/write jobs and bytes, evictions, resident blocks and
 `cross_worker_read_blocks` (blocks read by a worker other than the writer).
 
-Supported: aggregated vLLM with `attention_data: 1`, prefix caching, and either
-G2 scope; fixed or Planner-scaled workers. Rejected: `recommend`, P/D,
-native MTP, and a `host_offload.connector` other than `offloading_v0_24`.
+Supported: vLLM aggregated or prefill workers with any `attention_data`, prefix
+caching and either G2 scope; fixed workers or Planner-scaled aggregated
+workers; canonical MTP
+[as G2 supports it](#supported); [agentic traffic](#agentic-g2) on fixed
+workers. Rejected: `recommend`, decode workers, other speculation, a
+[state cache](#hybrid-g2), `kvcr`, and a `host_offload.connector` other than
+`offloading_v0_24`.
 
 When a request's prefix is larger than G2 can hold, restores can keep evicting
 each other. If the rank makes no progress for 1,024 consecutive restore rounds,
@@ -561,23 +665,38 @@ the request recomputes the missing part instead. Each time this happens
 
 KVCR (KV Cache Runner) lets a rank pull a prompt prefix it is missing from
 another rank's G2 over the network, instead of recomputing it. A router attaches
-a hint naming the source rank; without hints KVCR does nothing. It requires
+a hint naming the source rank; without hints KVCR pulls nothing. With
+`local_g2` it also keeps blocks in memory of its own on each rank and restores
+them without a hint. It requires
 private G2 (`host_offload` with the default `scope: dp_rank_local`). Add it next
 to `host_offload` in the [host offload example](#host-offload-g2):
 
 ```yaml
 kvcr:
   latency_to_first_byte_ms: 1.0
-  bandwidth_gbps: 50.0
+  bandwidth_gbps: 32.0
+  # local_g2: {num_blocks: 4096}   # optional KVCR-owned memory per rank
+  # g3: {num_blocks: 65536}        # optional KVCR-owned disk per rank; requires local_g2
 ```
 
 | Knob (under `kvcr`) | Default | Rules |
 |---|---|---|
 | `latency_to_first_byte_ms` | `1.0` | Fixed delay before each pull moves bytes, for the control round trip and the source pin. |
-| `bandwidth_gbps` | `50.0` | Per source rank (one attention-DP rank of a worker), decimal GB/s (a 400 Gb/s NIC is `50`). All GPUs of the rank share it, and so do concurrent pulls from it, equally. `0` means unlimited. |
+| `bandwidth_gbps` | `32.0` | Per source rank (one attention-DP rank of a worker), decimal GB/s (a 400 Gb/s NIC is `50`). All GPUs of the rank share it, and so do concurrent pulls from it, equally. `0` means unlimited. |
+| `local_g2` | Unset (off) | Host memory KVCR owns on each rank; see [KVCR-owned memory](#kvcr-owned-memory). |
+| `local_g2.num_blocks` | Required | Capacity of each rank, in the rank's G2 blocks (vLLM `secondary_g2_slots`). Integer from 1 through 2^64 − 1; omit `local_g2` to turn it off. |
+| `local_g2.policy` | `lru` | `lru` or `fifo`, the block to drop when the memory is full. |
+| `local_g2.copy_bandwidth_gbps` | `6.0` | Rate of the copies between a rank's G2 and its KVCR-owned memory, decimal GB/s. `0` means the copies take no time. |
+| `g3` | Unset (off) | Local disk KVCR owns on each rank; requires `local_g2`. See [KVCR-owned disk](#kvcr-owned-disk). |
+| `g3.num_blocks` | Required | Capacity of each rank, in the rank's G2 blocks. Integer from 1 through 2^64 − 1; omit `g3` to turn it off. |
+| `g3.latency_to_first_byte_ms` | `3.0` | Fixed delay of each read and each write. |
+| `g3.read_bandwidth_gbps` | `5.0` | Rate of reads from disk into the rank's G2, decimal GB/s. `0` means the bytes take no time. |
+| `g3.write_bandwidth_gbps` | `0.8` | Rate of writes from KVCR-owned memory to disk, decimal GB/s. `0` means the bytes take no time. |
+| `g3.spill_timeout_ms` | `1000.0` | How long a block of a completed G2 store waits for room in KVCR-owned memory (KVCR `operation_timeout_ms`). Must be positive. |
 
-`kvcr: {}` uses the defaults. These defaults are modeling assumptions, not
-measured values.
+`kvcr: {}` uses the defaults. The default `bandwidth_gbps` approximates pulls
+over RDMA between B200 nodes; set the rate of your transport.
+`latency_to_first_byte_ms` is a modeling assumption.
 
 ### How KVCR behaves
 
@@ -586,7 +705,7 @@ measured values.
   order, and pulls each missing block the source holds. It stops at the first
   block the source lacks.
 - A pull starts when the source finishes its current forward pass, including
-  a pass that starts at the same instant the pull is requested, waits
+  a pass started in the same worker drive scan as the pull, waits
   `latency_to_first_byte_ms`, then moves bytes. Each pulled block carries the
   KV of every GPU of the source rank: G2 block bytes times the role's
   `parallelism.tensor` (native `tensor_parallel_size`). The ranks of one worker run
@@ -600,16 +719,30 @@ The model simplifies KVCR:
 
 - The rank sees the source's G2 contents when it looks up the prefix. The
   source's blocks are then protected from eviction until the rank takes the
-  landed pull: as soon as it lands if the rank's worker is idle, otherwise when
-  that worker's current pass ends. The pulled blocks become usable in the
-  rank's G2 at the same point.
+  completed peer transfer: as soon as it lands if the rank's worker is idle,
+  otherwise when that worker's current pass ends. For a standalone pull, the
+  pulled blocks become usable in the rank's G2 at the same point. A pull joined
+  with a local promotion can still be waiting for the local copy after this
+  source protection ends.
+  Releasing the last source G2 pin makes those blocks most recently used in
+  hash-key order. A peer read therefore refreshes source recency, without
+  preserving vLLM's reverse prompt touch order; under G2 pressure, this can
+  evict blocks from the middle of a prefix.
 - The rank reserves G2 slots only for the blocks the source holds, all in one
   reservation per pull. A pull never evicts from the rank's G2 a block of the
   hinted prompt that the rank's G1 does not hold; it stops at the first block
   it has no other room for. G2 copies of prompt blocks already in G1 stay
   evictable, since the request does not load them.
-- While its pull is in flight, a request is not looked up again, as vLLM skips
+- While its pull is in flight a request is not looked up again, as vLLM skips
   a request that waits for remote KV.
+- Bandwidth contention is per source rank only. Target ingress is unbounded,
+  and peer transfers do not share the target's H2D or D2H bandwidth. The
+  target's subsequent G2-to-G1 load still uses its normal H2D lane.
+- Parked pulls start at the end of a worker drive scan, independent of worker
+  order within that scan. Replay can drive workers again at the same logical
+  timestamp; a source pass started in a later scan does not delay a pull
+  that already started. Starting pulls only after the timestamp settles is
+  deferred work.
 - Pulls do not fail or time out, and the first pull between two ranks has no
   connection setup cost.
 - A pull moves one block share per tensor-parallel GPU. KV that each GPU
@@ -621,10 +754,15 @@ each other. If the rank makes no progress for 1,024 consecutive pull rounds,
 the request recomputes the missing part instead. Each time this happens
 `kvcr.bypassed` increments. vLLM has no such rule.
 
-The prediction summary includes a `kvcr` section: `pulls` by result (`success`,
-or `partial` when the source held only part of the missing blocks or the rank
-had no free G2 slot for the rest, including a block the same request already
-pulled at that instant), pulled `blocks` and `bytes` (summed over
+The prediction summary includes a `kvcr` section. A landed pull counts as
+`success` when staging reaches the end of the missing prompt blocks, or
+`partial` when it stops at a block absent from the source, a block the target
+cannot reserve room for, or a block the same request already pulled at that
+instant. An ordinary multi-turn follow-up that extends the source's cached
+prefix therefore counts as partial; this is not a separate measure of target
+capacity pressure or a guarantee of native KVCR counter parity.
+
+The section also reports pulled `blocks` and `bytes` (summed over
 the GPUs of each source rank),
 `remote_deliver_ms` (total time from submit to landing in G2), `source_wait_ms`
 (total time spent waiting for the source's pass to end) and `loaded_blocks`
@@ -639,13 +777,122 @@ bookkeeping still queries shared pool state from per-rank calls. Large worker
 or attention-DP pools can substantially increase replay wall time. Further
 overhead reductions are deferred; they must preserve CanonicalV1 replay output bytes.
 
+<a id="kvcr-owned-memory"></a>
+
+### KVCR-owned memory
+
+With `kvcr.local_g2`, each rank has a second host cache that KVCR owns, behind
+the rank's G2. Only G2 exchanges blocks with the GPU, so the two caches work
+as a chain:
+
+- **Store.** A completed G2 store's blocks are copied into KVCR-owned memory
+  and are readable there once the copy ends. A block already there is
+  skipped, and one that finds the memory full with nothing to drop is not
+  copied.
+- **Evict and order.** The two caches evict independently. `lru` drops the
+  block used least recently: a request's stores, promotion and finish and a
+  peer's read count as use, lookups do not. `fifo` drops the block stored
+  longest ago; a promotion queues its blocks again. A block being copied or
+  read by a peer is never dropped.
+- **Promote.** A lookup that misses G2 checks KVCR-owned memory next, before
+  the hinted peer and without a hint. A block found there is copied back into
+  G2, which can evict another G2 block, and loads to G1 like any G2 hit; copy
+  and load both add to TTFT.
+- **Peer pulls.** A source serves a pull from both caches. If its KVCR-owned
+  memory holds every requested block, the pull starts at once; otherwise it
+  waits for the source's pass. Pulled blocks land in the target's G2 only.
+- **Router events.** KVCR-owned memory publishes `HostPinned` events in the
+  cache-owner domain (`"domain": "cache_owner"`), from the end of a block's
+  copy until memory evicts it or its disk write ends. The worker's
+  `HostPinned` events cover G2 alone.
+
+A copy between the two caches takes a block's bytes, its KV for every GPU of
+the rank, divided by `copy_bandwidth_gbps`; each direction runs a rank's
+copies one after another. The default approximates a B200 node without RDMA;
+set the rate of your transport. Promotions count toward the 1,024-round limit
+above.
+
+The model simplifies KVCR-owned memory:
+
+- Copies do not fail or time out.
+- G2 cannot evict a store's blocks until their copy into KVCR-owned memory
+  ends, and then ranks them as most recently used.
+- A promotion never evicts a G2 block of the same prompt and stops at the
+  first block it has no other room for.
+
+Under `lru`, the order can differ from vLLM's in corner cases, such
+as a pull that lands without a promotion.
+
+With `local_g2` the `kvcr` summary gains a `local_g2` section of block counts:
+`stored_blocks` (counted when the copy completes), `dropped_blocks` (not
+copied for lack of room), `evicted_blocks`, `promoted_blocks` and
+`loaded_blocks` (promoted blocks, counted at their first load into G1).
+
+A joined promotion and peer pull become readable in G2 together. The pull's
+delivery counters update only then, and `remote_deliver_ms` includes any wait
+for the local copy. Its source blocks are released when the target takes the
+completed peer transfer, even before the local copy ends.
+
+Guard ownership and custom policies are not modeled.
+
+<a id="kvcr-owned-disk"></a>
+
+### KVCR-owned disk
+
+With `kvcr.g3`, each rank also has a disk cache that KVCR owns: a block that
+KVCR-owned memory evicts is written there instead of dropped, and a lookup
+that misses G2 and that memory reads it back into G2. The `local_g2.policy`
+values `lru` and `fifo` then stand for vLLM's `g3_lru` and `g3_fifo`.
+
+- **Write.** KVCR writes one block at a time. A block of a completed G2 store
+  that finds KVCR-owned memory full waits for the write that frees its slot,
+  up to `spill_timeout_ms`; after that it stays in G2 only. A write still
+  running at that point fails and its block is dropped. A rank sees a
+  finished write when its pass ends, so a busy rank finishes at most one
+  write per pass. While a block waits, G2 cannot evict any block of its
+  store, so a long `spill_timeout_ms` with a slow disk can hold most of G2.
+  A store that times out holds its blocks until the write in flight ends, up
+  to one write longer; KVCR releases them at the timeout.
+- **Evict.** A full disk drops a block by the memory's policy, never one
+  being read; when all are being read, the block memory evicts is dropped
+  unsaved. Under `lru` a block keeps the rank it had in memory and the same
+  uses count on disk; `fifo` drops the block unused longest since it was
+  written or last read.
+- **Read.** A block found only on disk is read into G2, like a promotion and
+  before the hinted peer. It stays on disk and out of KVCR-owned memory.
+- **Peer pulls.** A peer cannot pull a block that is only on disk.
+- **Router events.** A block is published with tier `Disk` (`"tier": "disk"`),
+  in the cache-owner domain, when its write ends and removed when the disk
+  drops it.
+
+The timing defaults describe a local NVMe drive; set the values of your
+storage. With them a 9.4 MB block, its KV for every GPU of the rank, is
+written in about 15 ms. Each rank's disk is modeled on its own, so lower
+`write_bandwidth_gbps` for ranks whose disk caches share a drive.
+
+The model simplifies the disk tier: reads do not fail or time out, where
+KVCR fails a read that outlasts its operation timeout, 1 s by default. Under
+`lru`, the order in memory and on disk can differ from KVCR's in corner
+cases, such as a store that gives up before copying all of its blocks.
+
+With `g3` the `kvcr` summary gains a `g3` section of block counts:
+`stored_blocks` (written to disk), `evicted_blocks` (dropped from disk) and
+`read_blocks` (read back into G2). In the `local_g2` section, `evicted_blocks`
+then includes blocks written to disk, `dropped_blocks` those that waited too
+long and `loaded_blocks` those read from disk.
+
+`kvcr.g3` runs on `--stack engine`; another stack is rejected unless its
+runner declares support.
+
 ### Supported
 
 KVCR supports vLLM aggregated workers with any `attention_data`, and pulls
 between the prefill ranks of P/D. Workers may be fixed or Planner-scaled; a
-draining worker is removed only after every pull from or into it has landed and
-been taken by its target. Rejected: missing or `cluster_shared` `host_offload`,
-a `host_offload.connector` other than `offloading_v0_24`, `g3_offload` together with `kvcr`, `kvcr` on the decode role, MTP on a prefill role with `kvcr`, `parallelism.pipeline` above 1,
+draining worker cannot source newly staged pulls, including from requests
+queued before draining or looked up again after preemption. Pulls already
+staged from or into it finish normally, and removal waits until they have
+landed and been taken by their targets. Rejected: missing or `cluster_shared` `host_offload`,
+a `host_offload.connector` other than `offloading_v0_24`, `g3_offload` together with `kvcr`, `kvcr.g3` without `kvcr.local_g2`, `kvcr` on the decode role, MTP on a prefill role with `kvcr`, `parallelism.pipeline` above 1,
 `parallelism.prefill_context` above 1 (native `prefill_context_parallel_size`), and `recommend`.
 Everything G2 rejects is rejected too, including SGLang and TensorRT-LLM.
 
@@ -654,8 +901,8 @@ Hints come from the placement policy (see
 from `kv_hints` on native ReplaySpec requests (see
 [Rust API](../api/rust.md#serializable-spec)). Replay ignores a hint that names
 the receiving rank. CLI traffic carries no hints, so
-`aisim predict --stack engine` runs KVCR idle: apart from the `kvcr`
-section, the results equal G2 alone.
+`aisim predict --stack engine` runs peer fetch idle: without `local_g2`, the
+results equal G2 alone apart from the `kvcr` section.
 
 For a complete CLI example with router-generated hints, follow
 [Simulate KVCR peer reuse](../dynamo.md#simulate-kvcr-peer-reuse). It uses
@@ -698,6 +945,15 @@ This gives eight 1024-byte blocks. Each request's state takes two blocks
 
 `state_cache: {}` infers Kimi K3 geometry from the model. `block_size` is then
 a requested page size (default 64) that is enlarged to fit one state per layer.
+An MTP depth recommendation resolves this geometry separately for each topology
+before excluding shapes for insufficient capacity. With a fixed block count,
+the token capacity is the remaining block count after reserving one request's
+state and any explicit speculative scratch copies, multiplied by the resolved
+page size. A topology remains
+eligible when at least one searched depth and page size holds the requested
+context length; Replay still checks each selected candidate's exact geometry.
+Inferred logarithmic page-size domains defer capacity pruning to that candidate
+check, because resolving just the endpoints could exclude a valid interior size.
 For example, TP8 with FP8 KV and `block_size: 128` resolves to 1536-token blocks
 of 13824 bytes per token. The same estimate is available in the SDK:
 
@@ -707,13 +963,48 @@ from aisim_core.sdk import estimate_state_cache
 state = estimate_state_cache("moonshotai/Kimi-K3", tp_size=8, kvcache_quant_mode="fp8", block_size=128)
 ```
 
+With `parallelism.decode_context` above 1, `block_size` is the logical block.
+vLLM widens the page by the decode CP width, so each rank stores
+`block_size / decode_context` of a block's tokens. The inferred
+`bytes_per_token` is then the rank's rate, and a state pads to the rank's page.
+`block_size` must be a multiple of 16 tokens on every rank. For example, TP8
+with FP8 KV, `decode_context: 8` and `block_size: 12288` resolves to 1,728
+bytes per token and a 61,046,784-byte state: the bytes of a 1,536-token block
+without decode CP. A numeric `bytes_per_token` is already the rank's rate. The
+SDK takes the width as `dcp_size`; its input and returned `block_size` are both
+logical token counts. When omitted, the requested size is 64 tokens per rank,
+or `64 * dcp_size` logical tokens, before enlargement to fit a state.
+
+Kimi K3.1 requires explicit state accounting at the native Replay entry point,
+including fixed-capacity configurations and saved estimators. Supply manual
+`state_cache.bytes_per_request` with numeric token geometry under the vLLM G1
+contract, or a compatible grouped FPM memory profile with per-request state
+groups. An attention-only profile or `capacity.blocks` alone is insufficient.
+Automatic `state_cache: {}` sizing for K3.1 remains unsupported: the analytic
+K3 five-slot state estimate does not establish native physical page geometry.
+Manual geometry is a user-supplied simulation input, not runtime qualification.
+
+Replay identifies this requirement from the compiled model or validated FPM
+profile, including the `KimiLinearForCausalLM` decoder architecture. A fitted
+estimator, including a restored snapshot, without either must retain readable
+checkpoint architecture metadata, or supply explicit state geometry. Replay reports an error if it
+cannot verify the architecture; renaming a checkpoint does not bypass the check.
+This also applies to non-Kimi fitted snapshots with explicit `capacity.blocks`.
+To migrate an existing snapshot, retain or restore its `config.json` at the
+saved model path (weights are unnecessary), or provide explicit manual state
+geometry under the vLLM G1 contract above. Restoring timing alone remains
+checkpoint-independent; it does not establish the cache resources for Replay.
+
 For DeepSeek V4, `state_cache: {}` follows vLLM's allocation. vLLM stores
 `fp8_ds_mla` KV and gives every cache group the same pool row, as wide as the
-widest group. A request holds one row per 256 tokens of compressed KV and
+widest group. Replay models one row per 256 tokens of compressed KV and
 indexer keys (`block_size` 256, `bytes_per_token` one row per 256 tokens), plus
 a 26-row state for its sliding-window groups (SWA KV and compressor states). For
 DeepSeek-V4-Flash, 1,002,240-byte rows give 3915 bytes per token and a
-26,058,240-byte state on every TP rank.
+26,058,240-byte state on every TP rank. The SDK can derive the marginal byte
+rate from the checkpoint. Its config-only capacity estimate requires runtime
+group allocations to account for live sliding-window and prefill pages and the
+pool-wide null row. [KV-cache capacity reservation](../../perf-model/memory.md#kv-cache-capacity-reservation)
 Leave `block_size` and `bytes_per_token` unset. Speculative decoding (`nextn`
 or `speculation`) widens each sliding window by the draft tokens, so one draft
 token gives 30 rows. These are modeling assumptions: 26 rows is vLLM's decode
@@ -744,11 +1035,124 @@ DeepSeek V4 falls back to one recurrent-style checkpoint per request.
 Kimi K3's recurrent state resumes only from a stored snapshot, so it does not
 land on every matching token. With `block_size: 1536` and `prefix_match_unit: 128`, a cold
 24,300-token prompt keeps snapshots at 23,040 and 24,192 tokens. A later request
-sharing 23,700 tokens resumes at 23,040. This follows vLLM v0.29.0 align mode,
-with one difference: when a prompt ends on a block boundary, replay also keeps
-the state one block earlier (two under the EAGLE block drop), so an identical
-resend resumes there. vLLM keeps a state there only if a prefill chunk ended
-there.
+sharing 23,700 tokens resumes at 23,040. This follows vLLM v0.29.0 align mode.
+Two differences are known for the default switches. The first is at the end of
+a prompt: when a prompt ends on a block boundary, replay also keeps the state
+one block earlier (two under the EAGLE block drop), so an identical resend
+resumes there. vLLM keeps a state there only if a prefill chunk ended there.
+
+The second difference is with async scheduling: replay then holds some state
+copies for one scheduler step less than vLLM. With `prefix_match_unit` set, a
+request holds three kinds of state copy that it no longer writes: the previous
+copy after a write that moves the state to a new block, the cached state of a
+hit on a block boundary, and the `prefill_checkpoint` copy. Replay releases
+each of them at the request's next allocation, with and without async
+scheduling, on aggregated, prefill and decode workers. vLLM frees such a block
+at the first allocation of the request whose processed token count lies past
+the block. The processed count is the computed token count less the tokens of a
+step in flight. See vLLM v0.29.0
+[`kv_cache_manager.py:503-507`](https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/v1/core/kv_cache_manager.py#L503-L507)
+and
+[`single_type_kv_cache_manager.py:1529-1557`](https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/v1/core/single_type_kv_cache_manager.py#L1529-L1557),
+vLLM v0.31.0
+[`kv_cache_manager.py:552-556`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/kv_cache_manager.py#L552-L556)
+and
+[`single_type_kv_cache_manager.py:1647-1675`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/single_type_kv_cache_manager.py#L1647-L1675),
+vLLM v0.32.0
+[`kv_cache_manager.py:555-559`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/kv_cache_manager.py#L555-L559)
+and
+[`single_type_kv_cache_manager.py:1613-1641`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/single_type_kv_cache_manager.py#L1613-L1641),
+and vLLM v0.33.0
+[`kv_cache_manager.py:564-568`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/kv_cache_manager.py#L564-L568)
+and
+[`single_type_kv_cache_manager.py:1629-1657`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/single_type_kv_cache_manager.py#L1629-L1657).
+With `async_scheduling: false` no step is in flight at an allocation, so vLLM
+frees the block at the request's next allocation, as replay does. With async
+scheduling the step before is still in flight (see
+[vLLM async scheduling](workers.md#vllm-async-scheduling)), and vLLM frees the
+block one step later. During that step replay counts one state copy less for
+the request than vLLM does. A released copy that holds a cache key also enters
+the eviction order one step early. vLLM v0.29.0 can keep such a block until the
+request ends, when a prefill chunk of more than one block left an empty slot
+above it. See vLLM v0.29.0
+[`single_type_kv_cache_manager.py:605-630`](https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/v1/core/single_type_kv_cache_manager.py#L605-L630).
+
+vLLM's startup check reserves two state blocks per Mamba group for one request,
+plus the speculative and prefill checkpoint blocks of the group. With the
+longer hold a request can hold one block per group more than that. See vLLM
+v0.31.0
+[`kv_cache_interface.py:1083-1094`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/kv_cache_interface.py#L1083-L1094),
+vLLM v0.32.0
+[`kv_cache_interface.py:1076-1082`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/kv_cache_interface.py#L1076-L1082)
+and vLLM v0.33.0
+[`kv_cache_interface.py:1135-1141`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/kv_cache_interface.py#L1135-L1141).
+So in a pool that the blocks of one request nearly fill, vLLM can preempt that
+request and compute its tokens again, or with a `prefix_match_unit` below
+`block_size` refuse it at every later step. See vLLM v0.33.0
+[`kv_cache_manager.py:570-588`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/kv_cache_manager.py#L570-L588),
+[`scheduler.py:930-980`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L930-L980)
+and
+[`kv_cache_manager.py:531-548`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/kv_cache_manager.py#L531-L548).
+Replay does not preempt the request in such a pool, and the request completes.
+
+Replay keeps the hold of one step for a state cache. The comparison above is
+for requests without speculative decoding. A
+[grouped cache](#other-cache-modes) uses the processed token count on prefill
+and decode workers. Aggregated workers use the computed count for a state hit
+and scheduler steps for their working-state copies.
+
+### Default estimate for Kimi K3
+
+Native Replay refuses Kimi K3 without request-state geometry, because token KV
+capacity does not hold the KDA state. `aisim predict` therefore sizes the state
+itself when a Kimi K3 configuration sets no `state_cache` and the selected runner
+opts into compiler sizing. The native engine opts in; optional runners retain
+ownership of missing geometry unless they separately opt in through
+[`uses_compiler_state_cache_estimate`](../../adapters/runner-abi.md#capabilities).
+Supporting explicit state-cache geometry alone does not enable the estimate.
+The result is the one `state_cache: {}` resolves,
+and the same rules apply, such as fixed capacity. The prediction then:
+
+- prints a warning that names the estimated bytes per request per rank and the
+  blocks they take;
+- reports the geometry in `prediction.json` under `state_cache.<role>`, with
+  `source: default_estimate` and the warning text. An authored `state_cache: {}`
+  reports `source: inferred`, and authored bytes report `source: overridden`.
+
+For a fixed `capacity.bytes` pool with automatic token geometry, explicitly set
+`state_cache: {}`. Without it, initial configuration validation requires numeric
+`block_size` and `bytes_per_token` before the compiler can add the default state
+estimate.
+
+The estimate comes from the checkpoint and vLLM's allocation rules, not from a
+measurement of the deployment. The published Example A timing-only FPM profile
+does not record the state an engine allocated. Other FPM profiles can record
+grouped state-cache geometry in their resources, which Replay uses instead of
+this estimate. Treat results that use the estimate and depend on cache capacity,
+such as the admitted concurrency of a full pool, as unverified. To replace the
+estimate, read the state allocation from the running
+engine and set `state_cache.bytes_per_request` with numeric `block_size` and
+`bytes_per_token`. Please contribute a measured allocation, with the deployment
+it came from, through an AISim issue or pull request
+([contributing](../../../CONTRIBUTING.md)), so that AISim can publish it with
+the profile.
+
+`fallback_policy` selects the timing estimator. It does not govern this memory
+estimate, which also applies under `fallback_policy: deny`.
+
+The default applies to the vLLM backend with the default timing model. A role
+whose effective `estimator_config.state_snapshot` restores an FPM profile keeps
+that profile's cache geometry. In P/D, if only one role restores an FPM profile,
+adding the default estimate to its peer fails validation: `state_cache` must be
+set on both prefill and decode workers. Automatic estimation does not bridge
+this mixed case; configure a supported, compatible cache layout for both roles.
+Other eligible roles use the estimate. Kimi K3.1, another backend, a
+configuration with `engine.fpm_profile` (the profile's memory resources decide),
+and `aisim recommend` keep the existing native checks and geometry requirements.
+Fixed and polynomial timing skip checkpoint-based state validation and the
+default estimate; they retain their existing cache behavior, including a
+token-only cache when no state geometry is configured. A configuration that the
+estimate cannot size reports the rule it does not meet.
 
 ### State pool from recorded runtime memory
 
@@ -790,6 +1194,21 @@ Two align-mode behaviors of vLLM are opt-in and off by default:
   `c = (P - 1) // block_size * block_size`, the chunk runs to the prompt end and
   its forward exports the state at `c` into one extra state reserved for that
   pass. Without it the chunk stops at `c`, which costs one more pass.
+  With this switch, replay and vLLM differ in the order in which one allocation
+  releases two cached states. A request that resumes from a cached state on a
+  block boundary holds that state for its first step. When that step is also
+  its final prefill chunk, the step publishes the checkpoint state too. The
+  request's next allocation then releases the state of the hit first and the
+  checkpoint state second, with and without async scheduling. vLLM frees the
+  blocks that a request no longer needs from the highest block index down, so
+  it frees the checkpoint block first, and the block that it frees first is the
+  block that it evicts first. So when the pool evicts, replay evicts the state
+  of the hit before the checkpoint state, and vLLM the checkpoint state before
+  the state of the hit. A later request can then find the other one of the two
+  states. See vLLM v0.33.0
+  [`single_type_kv_cache_manager.py:1608-1627`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/single_type_kv_cache_manager.py#L1608-L1627)
+  and
+  [`block_pool.py:816-847`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/block_pool.py#L816-L847).
 - **`junction_checkpoints`** is vLLM's default at v0.29.0, the revision the
   align model follows. When a lookup's attention
   hit runs deeper than its deepest state (`shared_prefix_boundary`), the
@@ -827,10 +1246,10 @@ boundary and the checkpoint, which becomes the request's state there, as the
 state a prefill worker hands to a decode worker does. G1 also caches the window
 at that boundary when it has room, so a later request resumes there from G1.
 
-vLLM has sliding-window groups from v0.32.0 on, so a rank-local pool that
-offloads a sliding-window state follows the `offloading_v0_32`
-[profile](#connector-profiles), whether `connector` names it or keeps its
-default. `simple_cpu_v0_32` is rejected: vLLM's `SimpleCPUOffloadConnector`
+vLLM has sliding-window groups from v0.32.0 on. For rank-local sliding-window
+G2, both `offloading_v0_24` (the default) and `offloading_v0_32` follow the
+[v0.32 offloading rules](#g2-connector-profiles).
+`simple_cpu_v0_32` is rejected: vLLM's `SimpleCPUOffloadConnector`
 keeps sliding-window groups too, but replay does not model how it stores them
 block by block. Blocks and checkpoints are ranked when their store starts. A finishing request offers a cohort it could not store
 earlier and re-ranks what it stored, offered or loaded, each checkpoint just
@@ -864,10 +1283,12 @@ EAGLE block drop.
 This explicit mode models full-state scratch storage, not ReplaySSM or
 RecoverSSM rings or temporary records.
 
-Rejected: `recommend`, G3 offload, G2 for a recurrent state except as a
-[hybrid G2](#hybrid-g2), G2 for a sliding-window state with `kvcr` or a
-`host_offload.connector` other than `offloading_v0_24`, and speculative
-sub-block matching without an explicit full-state scratch count.
+For an [MTP depth search](../../sweeper/search-space.md#mtp-draft-depth), `recommend` uses fixed block counts and absolute traffic load. The selected depth supplies the scratch count for an explicit recurrent state.
+
+Rejected: other recommendation searches, G3 offload, G2 for a recurrent state except as a
+[hybrid G2](#hybrid-g2), G2 for a sliding-window state with `kvcr` or
+`simple_cpu_v0_32`, and speculative sub-block matching without an explicit
+full-state scratch count.
 
 ## Other cache modes
 
@@ -877,9 +1298,801 @@ sub-block matching without an explicit full-state scratch count.
 - **Grouped caches.** Some whole-forward (FPM) profiles describe several KV
   groups, such as sliding-window and full attention, sharing one byte budget.
   Replay then allocates each group separately. A `state` group holds a fixed
-  number of blocks for each running request. Grouped caches require cold
-  aggregated vLLM with `prefix_caching: false`, no offload, no P/D and default
-  capacity. See [memory accounting](../../perf-model/memory.md).
+  number of blocks for each running request. Grouped caches require vLLM, no
+  offload and default capacity. They run cold with `prefix_caching: false`. No
+  offload means no `host_offload`, `g3_offload` or `kvcr` on an aggregated,
+  prefill or decode rank, with prefix caching on or off. A `sliding_window`
+  group or a `state` group of a grouped cache is not the sliding-window
+  [state cache](#state-cache) whose checkpoints [G2](#host-offload-g2) keeps.
+  See
+  [memory accounting](../../perf-model/memory.md).
+  With prefix caching off, replay admits a waiting request only when the
+  bytes of its whole sequence fit the free bytes of the pool, as vLLM does by
+  default, because its option `scheduler_reserve_full_isl` is on. The whole
+  sequence holds the output tokens of a resumed request too, and a
+  sliding-window group counts at most its admission cap. A request whose
+  whole sequence is larger than the pool is rejected. With prefix caching
+  on, replay tests the blocks of the whole prompt. See vLLM v0.31.0
+  [`config/scheduler.py:191`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/config/scheduler.py#L191),
+  [`kv_cache_manager.py:519-536`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/kv_cache_manager.py#L519-L536),
+  [`scheduler.py:1218`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/sched/scheduler.py#L1218)
+  and
+  [`:1223-1230`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/sched/scheduler.py#L1223-L1230),
+  vLLM v0.32.0
+  [`config/scheduler.py:190`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/config/scheduler.py#L190),
+  [`kv_cache_manager.py:522-539`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/kv_cache_manager.py#L522-L539),
+  [`scheduler.py:1270`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/sched/scheduler.py#L1270)
+  and
+  [`:1275-1282`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/sched/scheduler.py#L1275-L1282),
+  and vLLM v0.33.0
+  [`config/scheduler.py:190`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/config/scheduler.py#L190),
+  [`kv_cache_manager.py:531-548`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/kv_cache_manager.py#L531-L548),
+  [`single_type_kv_cache_manager.py:214-227`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/single_type_kv_cache_manager.py#L214-L227),
+  [`scheduler.py:1449`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L1449)
+  and
+  [`:1454-1461`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L1454-L1461).
+
+  Grouped caches run with prefix caching on only under these conditions,
+  which prediction, recommendation and planning check. Planning tests the
+  vLLM version of the evidence, as the next paragraph says. The profile
+  deployment's `backend_version` is `0.31.0`, `0.32.0` or `0.33.0`, and its
+  runtime memory records `enable_prefix_caching: true` and
+  `hash_block_size_tokens`.
+  Every group declares `prefix_cacheable`. A `convolution` group has
+  `prefix_cacheable: true`: replay runs it as the sliding window that vLLM
+  builds for it, with its `sliding_window` as the window. No
+  attention group with a `sliding_window` has `prefix_cacheable: false`: a
+  ring must be a `state` group with `blocks_per_request: 1` and
+  `prefix_cacheable: false`, and replay does not model a bounded replay window,
+  so turn prefix caching off for it. All
+  groups have the same `page_size_bytes`. A prefix-cacheable `state` group
+  also needs `mamba_cache_mode: align` in the runtime memory. When the
+  runtime memory records `runtime_framework_version`, the vLLM version of its
+  evidence, that version equals the `backend_version`. A set
+  `prefix_match_unit` equals `hash_block_size_tokens`. For GLM-5.3-Flash, the
+  hash block and `max_batched_tokens` are multiples of 4. On vLLM 0.33.0,
+  `scheduler.prefill_schedule_interval` is 1. vLLM 0.33.0 holds prefills at
+  attention DP size 1 too, and replay does not model that; see
+  [vLLM prefill schedule interval](workers.md#vllm-prefill-schedule-interval).
+  A recommendation and an onboarding plan run with 1. A prediction or a native
+  rank that you write by hand and that sets another value is refused.
+
+  The runtime probe import takes prefix-caching evidence only from a vLLM
+  0.33.0 record, and it records that version as
+  `runtime_memory.runtime_framework_version`. `aisim onboard plan` and
+  `aisim onboard finalize` test the vLLM version of the evidence: that field,
+  else the request's `runtime_framework_version`, else the `backend_version`.
+  They turn prefix caching on only when that version has grouped rules and
+  equals the `backend_version`. So the plan of a profile from the runtime
+  probe with the label `0.33.0` sets `prefix_caching: true` when the profile
+  meets the conditions above, also when `onboard init --fpm-profile` reuses
+  the profile. Under another label the plan sets `prefix_caching: false`.
+  A plan that sets `prefix_caching: false` for a grouped profile records the
+  reason in `fpm.prefix_caching_reason` of `support-plan.json`. When the probe
+  ran with prefix caching, these commands also print that text. For such a
+  probe, the text names the version of the evidence when that version has no
+  grouped rules or differs from the label, and with grouped rules it also names
+  the label. In every other case the text is that of the condition above that
+  failed. When the probe ran without prefix caching, the commands print
+  nothing. The
+  [onboarding guide](../../perf-model/fpm-self-service/implementation.md#run-the-generated-ordinary-configurations)
+  gives the texts and says how the commands check a saved plan. A
+  prediction or recommendation that turns prefix caching on for a profile
+  whose recorded version differs from its label is refused before replay.
+  `onboard probe-runtime` keeps an explicit dataset label that differs from the
+  observed runtime; keep the label equal to the probed version. A plan that
+  was saved while replay had no grouped rules for vLLM 0.33.0 holds
+  `prefix_caching: false`. The commands that verify a saved plan still accept
+  it and keep its files. `aisim onboard plan --overwrite` writes the plan again
+  with prefix caching on, and `aisim onboard finalize` writes the plan of the
+  resolved profile with prefix caching on. A profile
+  imported before the version was recorded holds no `prefix_cacheable` marks
+  either, because the import writes the marks and the version together, so
+  its plan is cold and a prediction or recommendation with prefix caching is
+  refused. When the marks are what the profile lacks, the reason of its cold
+  plan and the refusal name them and say to import the runtime probe again. Do
+  that: run `aisim onboard import-observations` again on the same observations,
+  into a fresh `--output-dir`.
+  The new import writes the marks and the version, and the
+  [migration guide](../../aic-backward-compatibility/migration.md#rust-resource-and-memory-literals)
+  gives the steps and their cost. Do not set the marks of an imported profile
+  by hand. The onboarding commands check the resources of a draft from the
+  runtime probe import against the record that the import saved. They refuse a
+  draft whose cache groups state a mark that the record does not state, with
+  `runtime cache geometry or settings changed; a compatible fresh probe is
+  required`. A new probe is not needed for the marks, because the new import of
+  the saved observations gives them. The import writes no mark for a group that
+  holds a `SlidingWindowMLASpec` layer, so the plan of a profile with such a
+  group stays cold. Only a hand-made profile sets `prefix_cacheable` itself, on
+  every cache group. If its evidence comes from a probe, also set
+  `runtime_memory.runtime_framework_version` to the version that the probe ran
+  on. With the marks and without the version, a label of `0.31.0` or `0.32.0`
+  on vLLM 0.33.0 evidence can plan prefix caching on and passes these
+  conditions, and native replay applies the rules of the label to that
+  evidence, after the startup checks below. That use is not modeled. A
+  hand-made profile of `backend_version`
+  0.31.0, 0.32.0 or 0.33.0 with prefix-caching evidence, without a recorded
+  version or with that version, can turn grouped prefix caching on, also in
+  its plan.
+
+  Native replay checks more at startup and refuses the rank otherwise. Every
+  state group holds one block per request. At least one group is
+  prefix-cacheable. The hash block divides the block of every
+  prefix-cacheable group, and the scheduler block is a multiple of it. The
+  scheduler block, the least common multiple of the group blocks, fits in
+  the machine's unsigned integer size. The rank has at most 65,536 cache
+  groups, the groups with `prefix_cacheable: false` included. On
+  vLLM 0.31.0 no prefix-cacheable state group has a positive
+  `prefill_checkpoint_blocks`. On vLLM 0.32.0 and 0.33.0, which replay checks
+  the same way, every prefix-cacheable state group records
+  `prefill_checkpoint_blocks`, and all of them record one count, 0 or 1. With
+  a count of 1 they record one `prefill_checkpoint_alignment`, and each of
+  them has the smallest block of the prefix-cacheable groups. With a count of
+  0 no group has an alignment. On
+  vLLM 0.33.0 `prefill_schedule_interval` is 1. On every modeled version no
+  `state` group with `prefix_cacheable: false` has a positive
+  `prefill_checkpoint_blocks`. `max_model_len` is set, and the pool holds one prompt of
+  `max_model_len` plus the state blocks of one request. `preemption_mode` is
+  `lifo`, the default, which is vLLM's order: it preempts the last running
+  request. Planning, that is `aisim onboard plan` and `aisim onboard finalize`,
+  decides prefix caching by the conditions above only. It does not run the
+  startup checks of native replay. So a profile can meet the conditions above
+  and fail a startup check that they do not hold, for example one block per
+  request for every state group, the prefill checkpoint rules, the hash block
+  against the block of every prefix-cacheable group, or the capacity for one
+  prompt of `max_model_len` plus the state blocks of one request. Such a
+  profile plans prefix caching on, and its plan records no reason. Replay then
+  refuses the rank when it starts, with the text of the failed check, for
+  example `kv_cache_groups with vllm_version=0.33.0 require
+  prefill_checkpoint_blocks on every prefix-cacheable state group; set the
+  field (0 or 1) on each such group`. In a hand-made profile, correct what the
+  text names: `blocks_per_request` or the prefill checkpoint fields of the
+  group; the `block_size_tokens` of the group or
+  `runtime_memory.hash_block_size_tokens`, which the text calls
+  `prefix_match_unit`; and for the capacity `runtime_memory.kv_cache_bytes`.
+  The runtime probe import writes `blocks_per_request` of every state group and
+  the prefill checkpoint fields of every Mamba state group from the probe
+  record. A draft from the import holds these fields, and the onboarding
+  commands refuse a draft that lacks one. The native rank does not hold the
+  Mamba cache mode, so native replay does not check align mode. It does not
+  hold the profile's `runtime_framework_version` either: a replay spec or a
+  native rank that you write by hand states `vllm_version` itself, and native
+  replay does not check it against the version that the profile records.
+  An aggregated rank with cache groups and prefix caching off ignores
+  `vllm_version`. A saved rank can omit it or keep its recorded value.
+  A native rank does not hold the runtime memory either, so native replay
+  does not check the probe evidence there, that `prefix_match_unit` equals
+  `hash_block_size_tokens`, or the multiples of 4 of GLM-5.3-Flash.
+
+  Replay also assumes vLLM settings that it has no field for. The scheduling
+  policy is FCFS. No aux-output connector and no HiSparse placement are in
+  use. Requests are text requests without a LoRA adapter. Replay has no gate
+  for these assumptions, and a deployment that differs in one of them is not
+  modeled.
+
+  Replay then follows the rules of the vLLM version in
+  `engine.backend_version`. For the cases that replay models, vLLM 0.33.0 has
+  the rules of vLLM 0.32.0:
+
+  - Replay hashes prompts in blocks of the profile's `hash_block_size_tokens`.
+    vLLM allows hits inside a block under two conditions. A prefix-cacheable
+    `state` group has a block larger than the hash block. Every
+    prefix-cacheable sliding-window group has a block equal to the hash
+    block. A hit then ends on a multiple of the hash block. Otherwise it ends
+    on a multiple of the least common multiple of the group block sizes.
+    When the hash block is smaller than a full-attention block, a cached
+    block can hold two keys, as in vLLM: the key of its block end and the
+    key of a prompt's partial tail inside the block. The partial tail is the
+    last hash boundary at or before the end of the prompt on vLLM 0.31.0,
+    and the last hash boundary before the end of the prompt on vLLM 0.32.0
+    and 0.33.0. With more than one cache group and no hits inside a block,
+    replay caches the full-attention blocks of a request only up to the last
+    multiple of the scheduler block that its computed tokens reach, as vLLM
+    does.
+  - State groups resume only at the boundaries that vLLM keeps under its
+    default `prefix_cache_retention_interval` of 0, such as the last block
+    boundary before the end of a prompt. A `state` group with
+    `prefix_cacheable: false` is a ring, such as an indexer tail. It holds one
+    block for the whole request and never hits. An attention group with
+    `prefix_cacheable: false` and no `sliding_window` takes no part in hits
+    and takes blocks for the whole prompt. No full-attention cache spec of
+    vLLM 0.31.0, 0.32.0 or 0.33.0 opts out of prefix caching.
+  - Replay caches the full-attention blocks that output tokens fill, as
+    vLLM does. Under the default retention a `state` or sliding-window group
+    caches nothing at the positions that a request decodes. So the first
+    later prompt that repeats those output tokens hits the blocks only when
+    every prefix-cacheable group is full attention. With a prefix-cacheable
+    `state` group it gets a shared-prefix junction at the end of the blocks:
+    its prefill stops there, and each `state` group keeps its state there.
+    A request that resumes after a preemption looks up its hit over its own
+    output tokens too.
+  - A grouped prefill or decode worker releases skipped state and window blocks
+    on the processed token count, the computed tokens minus tokens in flight.
+    See vLLM v0.31.0
+    [`kv_cache_manager.py:552-556`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/kv_cache_manager.py#L552-L556),
+    vLLM v0.32.0
+    [`kv_cache_manager.py:555-559`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/kv_cache_manager.py#L555-L559)
+    and vLLM v0.33.0
+    [`kv_cache_manager.py:564-568`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/kv_cache_manager.py#L564-L568).
+    With `async_scheduling: false` no step is in flight at an allocation, so
+    the processed count is the computed count. With async scheduling vLLM
+    forms a step while the step before it is in flight (see
+    [vLLM async scheduling](workers.md#vllm-async-scheduling)). The prefill and
+    decode workers keep the blocks needed by that pass in every layout. They also
+    defer preemption of a request running in that pass (the connector role below
+    gives this stop). A request can then hold one block per
+    prefix-cacheable state
+    group more than vLLM's startup check reserves, `2 + c` with `c` the
+    group's `prefill_checkpoint_blocks`: three blocks without a checkpoint
+    block, and four in a final chunk that takes the checkpoint block. See
+    vLLM v0.31.0
+    [`kv_cache_interface.py:1083-1094`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/kv_cache_interface.py#L1083-L1094),
+    vLLM v0.32.0
+    [`kv_cache_interface.py:1076-1082`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/kv_cache_interface.py#L1076-L1082)
+    and vLLM v0.33.0
+    [`kv_cache_interface.py:1135-1141`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/kv_cache_interface.py#L1135-L1141).
+    So in a pool of exactly that count a request near `max_model_len` can
+    preempt itself, as in vLLM, and compute its tokens again from the last
+    state that it kept, so a long prompt can be preempted several times.
+    [Memory accounting](../../perf-model/memory.md#fpm-profile-cache-groups-and-byte-budgets)
+    gives a case that never completes.
+  - A request that resumes from a cached state on a block boundary holds the
+    cached block and its running block during its first step. It releases the
+    cached block when the computed count on an aggregated worker, or the processed
+    count on a P/D worker, passes the hit block end. The block stays cached until
+    eviction. See vLLM
+    v0.31.0
+    [`kv_cache_manager.py:552-556`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/kv_cache_manager.py#L552-L556)
+    and
+    [`single_type_kv_cache_manager.py:1626-1645`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/single_type_kv_cache_manager.py#L1626-L1645),
+    vLLM v0.32.0
+    [`kv_cache_manager.py:555-559`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/kv_cache_manager.py#L555-L559)
+    and
+    [`single_type_kv_cache_manager.py:1592-1611`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/single_type_kv_cache_manager.py#L1592-L1611),
+    and vLLM v0.33.0
+    [`kv_cache_manager.py:564-568`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/kv_cache_manager.py#L564-L568)
+    and
+    [`single_type_kv_cache_manager.py:1608-1627`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/single_type_kv_cache_manager.py#L1608-L1627).
+    A hit inside a block of a full-attention or `state` group copies the
+    cached block in its first step, and the copy replaces the cached block in
+    the request. As in vLLM, the cached block stays in use until the
+    scheduling pass ends, so that the copy can read it. A request that the
+    same pass admits later cannot take it. Replay then releases these blocks
+    group by group, in the order of the admissions. See vLLM v0.31.0
+    [`single_type_kv_cache_manager.py:454-474`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/single_type_kv_cache_manager.py#L454-L474)
+    and
+    [`scheduler.py:1434-1442`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/sched/scheduler.py#L1434-L1442),
+    vLLM v0.32.0
+    [`single_type_kv_cache_manager.py:454-474`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/single_type_kv_cache_manager.py#L454-L474)
+    and
+    [`scheduler.py:1474-1482`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/sched/scheduler.py#L1474-L1482),
+    and vLLM v0.33.0
+    [`single_type_kv_cache_manager.py:455-475`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/single_type_kv_cache_manager.py#L455-L475)
+    and
+    [`scheduler.py:1698-1706`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L1698-L1706).
+  - Prefill chunks end on block boundaries, so that the state there can be
+    cached. Some chunks end inside a block. The final chunk ends at the end of
+    the prompt. If one block is larger than `max_batched_tokens`, chunks
+    advance by up to that budget until they reach the next block boundary.
+    With hits inside a block, a chunk can also stop at a hash boundary inside
+    the last block of the prompt, so that a later hit can resume there.
+    As in vLLM, this align split applies only to a rank with a
+    prefix-cacheable `state` group. A rank with only full-attention and
+    sliding-window groups is not split.
+  - On vLLM 0.32.0 and 0.33.0 a prefix-cacheable `state` group can carry a
+    prefill checkpoint block, such as the FlashKDA block of a KDA group. The
+    request takes that block in the chunk that reaches the end of its prefill.
+    An aggregated worker releases the checkpoint at the next allocation.
+    A P/D worker releases it when processed tokens pass the checkpoint position.
+    A prefill that
+    resumes after a preemption ends one token before its last known token,
+    so it covers the output tokens too. The block stays cached until eviction
+    when it holds the prompt's checkpoint, the last position before the end
+    of the prompt where a hit can end, or the end of a shared prefix where
+    the request's hit stopped short. vLLM drops any other
+    checkpoint under its default retention of 0. Only a resumed request takes
+    such a checkpoint.
+
+  Replay differs from vLLM in these known ways:
+
+  - Aggregated workers retain their previous working-state block through the
+    scheduler step that crossed the boundary. They release a separate partial-hit
+    destination and a prefill checkpoint at the next allocation. A boundary hit
+    stays pinned until computed tokens pass its block end. In an async batch this
+    can release state a pass before vLLM and change admission or eviction order.
+    A P/D worker tracks the processed position of each hold instead. For example,
+    with four GLM state groups a boundary hit at 4,352 tokens can keep four extra
+    blocks pinned while the next chunk is still in flight. Both layouts pin the
+    source of a partial hit through the end of its scheduling pass.
+  - Aggregated, prefill and decode workers retain sliding-window and convolution
+    pages through the last in-flight forward that reads them, including when
+    their cache groups have different block sizes. They retire pages below
+    the window of the processed token count. A pool below vLLM's startup size
+    can therefore refuse a forward under async scheduling.
+  - Replay releases held blocks in another order than vLLM in two cases.
+    When one allocation releases a checkpoint block and a previous state
+    block that a crossing after the checkpoint step left, replay releases the
+    checkpoint block first, where vLLM frees from the highest block index
+    down, the previous block first. When a prefill or decode worker drops a request whose step is in
+    flight, replay releases the request's held blocks before its other
+    blocks, where vLLM frees them with the other blocks, tail first. The
+    blocks are the same, and only their order in the eviction queue differs.
+    See vLLM v0.33.0
+    [`single_type_kv_cache_manager.py:1608-1627`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/single_type_kv_cache_manager.py#L1608-L1627),
+    [`:591-599`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/single_type_kv_cache_manager.py#L591-L599)
+    and
+    [`scheduler.py:3367-3375`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L3367-L3375).
+  - Replay caches a full-attention block that output tokens fill in the
+    pass that fills it. With `async_scheduling: false` vLLM does the same.
+    With async scheduling vLLM 0.31.0, 0.32.0 and 0.33.0 form a step before
+    they have appended the output token of the step before, so the block
+    gets its key later: in the request's next allocation that succeeds, or
+    when vLLM processes the outputs of the filling step, unless the request
+    was preempted before. A request that replay admits in the filling pass
+    can therefore hit that block one step earlier than in vLLM. A request
+    that is preempted in its next allocation loses the block without its key
+    in vLLM and keeps the key in replay. So when a request preempts itself
+    in the pass after the one that filled the block, its next admission
+    finds the block in replay, where vLLM computes those tokens again and
+    can preempt the request once more. Replay then counts one preemption
+    fewer than vLLM.
+  - Replay does not let a waiting request hit a state block that another
+    request cached in the same scheduler step, or a state whose copy another
+    request took in that step. The request gets the shorter
+    hit and can start in that step. vLLM keeps the request, and the requests
+    queued behind it, waiting for that step, and gives it the longer hit in
+    the next step. vLLM 0.32.0 also holds such a request in the step or steps
+    after the publishing step, when the next cache step of the publishing
+    request marks the same block again. Replay does not model that. vLLM
+    0.33.0 does not mark a block that already has its key, so it does not
+    hold the request there. See vLLM v0.32.0
+    [`single_type_kv_cache_manager.py:1977-1982`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/single_type_kv_cache_manager.py#L1977-L1982)
+    and
+    [`:1688-1696`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/single_type_kv_cache_manager.py#L1688-L1696),
+    and vLLM v0.33.0
+    [`single_type_kv_cache_manager.py:2112-2115`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/single_type_kv_cache_manager.py#L2112-L2115).
+  - vLLM looks up prefix-cacheable groups together only when their cache specs
+    are equal in every field. The profile records only a group's kind, block
+    size, window and checkpoint setting, so replay looks up groups that agree
+    on these together, also when vLLM keeps them apart because another field
+    differs, such as the head size, the data type or the state shape. Replay
+    can then miss a prefill stop where vLLM saves an extra state, and with hits
+    inside a block it can give a shorter hit. The profile does not record which
+    groups share a spec. The kind is part of what replay compares, so replay
+    never looks up a `convolution` group together with an attention group.
+  - With hits inside a block and a state group whose block is larger than the
+    hash block, a request can write past a state that it published inside a
+    block. Replay then takes a new block and keeps the published block
+    cached, as vLLM does. As in vLLM, the admission count does not include
+    that block, so this write can find no free block, and the last running
+    request is preempted. Replay releases the published block at the end of
+    the scheduling pass that writes past it, as vLLM frees the copy at the
+    end of the scheduling pass that took it. When that write also crosses a
+    block boundary, vLLM takes two blocks in the pass, the copy and the new
+    running block, and replay takes one. See vLLM v0.33.0
+    [`single_type_kv_cache_manager.py:1872-1874`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/single_type_kv_cache_manager.py#L1872-L1874).
+    Replay then holds the published block as a previous state block, by the
+    rule above this list, as vLLM holds the block that the copy leaves in the
+    request.
+  - With hits inside a block and a prefill checkpoint block, vLLM 0.32.0 and
+    0.33.0 can give a later request a longer hit than replay. The case needs a
+    request whose state hit ends inside a block, while its full-attention
+    groups match at least one block boundary further. That boundary is the end
+    of the shared prefix. With a checkpoint block the request's first chunk
+    does not stop at that boundary. vLLM still gives the key of that boundary
+    to the request's state block that ends at it. By a reading of vLLM's code,
+    that block holds the state of a shorter prefix: the copy of the cached
+    state, or the state at the place inside the block where an earlier chunk
+    stopped. A later request with the same prefix then hits at the boundary in
+    vLLM and continues from that state. Replay publishes a state key only
+    where a chunk ended, so the later request hits the shorter prefix and
+    computes the tokens up to the boundary again. Replay does not copy this
+    behavior of vLLM, and it accepts the configuration. Without a checkpoint
+    block a chunk stops at the boundary in vLLM and in replay, and the two
+    agree. See vLLM v0.32.0
+    [`scheduler.py:526-543`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/sched/scheduler.py#L526-L543),
+    [`single_type_kv_cache_manager.py:510-511`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/single_type_kv_cache_manager.py#L510-L511),
+    [`:1584-1588`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/single_type_kv_cache_manager.py#L1584-L1588)
+    and
+    [`block_pool.py:277-280`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/block_pool.py#L277-L280),
+    and vLLM v0.33.0
+    [`scheduler.py:632-649`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L632-L649),
+    [`single_type_kv_cache_manager.py:512-513`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/single_type_kv_cache_manager.py#L512-L513),
+    [`:1600-1604`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/single_type_kv_cache_manager.py#L1600-L1604)
+    and
+    [`block_pool.py:281-284`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/block_pool.py#L281-L284).
+  - With async scheduling an aggregated worker never preempts a request
+    whose last step is in flight. Replay takes such a request out of its
+    running requests when it forms that step, and frees its blocks after it
+    has formed the next pass. vLLM 0.31.0, 0.32.0 and 0.33.0 keep a request
+    in their running list until they process the outputs of the request's
+    last step, and they form the next step before that. The request that
+    vLLM preempts is the last request of that list, so it can be a request
+    whose last step is in flight, and vLLM then frees its blocks at once.
+    Replay preempts the last of its running requests.
+
+  In `mode: disaggregated`, the prefill and decode deployments need equal
+  tensor parallelism, identical cache groups and the same `kv_cache_dtype`.
+  When both deployments identify an attention backend, the backends must match.
+  Replay also compares the initialized model path and literal cache dtype when
+  both runtimes recorded them. For example, `fp8` and `fp8_e4m3` can use the same
+  FPM table label and still yield different handshake hashes.
+  An indexed import of both phases keeps prefill's cache groups and prefix
+  settings. Mamba's block size can differ in a cold decode phase. Replay checks
+  each phase's ranks against one another and checks the selected profile against
+  the retained geometry, prefix settings and usable capacity. A profiled warm
+  rank requires measured prefix caching and a matching positive hash block size.
+  A finalized profile uses the minimum measured capacity across compatible cells
+  at their recorded GPU memory utilization, scheduler limits and context limit.
+  A draft can record an explicit capacity override.
+
+  Replay compares recorded KV head counts and dimensions for ordinary attention.
+  At equal tensor parallelism, an initialized layer's cache spec or GPU view can
+  establish incompatible per-rank dimensions even when its page bytes match.
+  For an identified ordinary decoder, its recorded constructor settings can
+  establish the corresponding dimensions in a compact profile. NemotronH takes
+  its physical KV heads and head width from the top-level model configuration.
+  Qwen2 takes its layer width from the selected text decoder's hidden size
+  divided by its attention-head count. Its NIXL model hash uses the converter's
+  head width, which can come from an explicit `head_dim`. Two Qwen2 roles can
+  therefore have identical cache tensors and incompatible connector hashes.
+  Native dispatch uses the recorded architecture order and the class registry
+  for the profiled vLLM release.
+  A scalar override on an enclosing model applies to that model. A saved
+  effective configuration takes precedence. A matching checkpoint reference
+  supplies the original fields, and a verified draft uses its staged copy after
+  the original launch path moves. Recorded overrides apply to the outer
+  model or its nested text configuration. Qwen2-VL and Qwen2.5-VL first
+  construct their text configuration, including when a checkpoint stores the
+  text dimensions at the top level. A later outer `head_dim` therefore leaves
+  the language model unchanged, while a text override reaches its converter.
+  Fields from an unavailable checkpoint
+  remain unknown. An override establishes the model-wide KV-head count when
+  the runtime's higher-priority checkpoint aliases are known. When the probe
+  records disjoint GPU pages for each ordinary attention layer, replay compares the
+  registered names, including layers interleaved within each block. One pool
+  block can span several kernel blocks. A noncontiguous block-major row can
+  register once under the first layer that uses its backing allocation.
+  NemotronH derives its attention and Mamba positions and its layer count from
+  the effective layer list. The first cache at each address owns its registered
+  name, so moving a later aliased attention or state layer can preserve it.
+  An Inkling convolution window also constrains the physical GPU layout.
+  When serving evidence identifies the NIXL connector, both roles must use the
+  same transfer mode. `NixlConnector` is the pull alias. An explicit push
+  uses the prefill-side handshake and requires a common physical GPU layout
+  across participating workers. A cache made entirely of single-head MLA
+  latents has the same byte order when only the position of the head axis changes.
+  The measured MLA cache specs and their head counts can identify that case.
+  An observer can record the concrete latent and indexer specs in the normalized
+  group and retain only their shared uniform wrapper in the raw cache config.
+  Pull can use the decode-side permutation.
+  Replay compares a recorded effective hidden-layer count, including layers
+  without a KV cache. It reads checkpoint overrides when their model converter
+  establishes the effective value. A sparse record can omit these dimensions.
+  vLLM hashes the model ID, KV head geometry, hidden-layer count, initialized model dtype, KV cache dtype,
+  resolved attention backend and transfer mode during the NIXL handshake. See [v0.31.0](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py#L182-L199),
+  [v0.32.0](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py#L185-L202)
+  and [v0.33.0](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py#L186-L203).
+  A missing initialized model dtype in an older worker leaves that comparison unresolved.
+  `engine.backend_version` must be `0.31.0`, `0.32.0` or `0.33.0`. On
+  `0.33.0`, a prefill or decode rank refuses a `scheduler.prefill_schedule_interval` above 1, with prefix caching
+  on or off, also with `attention_data` above 1. See
+  [vLLM prefill schedule interval](workers.md#vllm-prefill-schedule-interval).
+  Every group must declare `prefix_cacheable` and
+  `transfer_bytes_per_block`. A rank with prefix caching off compares the
+  release part of its observed `runtime_framework_version` with the deployment's
+  `backend_version`. For example, `0.32.0+cu130` matches `0.32.0`. A rank
+  with prefix caching on requires an exact match. If both ranks have an
+  observed version, the two observed strings must also match, including their build suffixes.
+  Set `transfer_bytes_per_block` only from evidence that identifies the
+  bytes of that group for that vLLM version, as
+  [memory accounting](../../perf-model/memory.md#fpm-profile-cache-groups-and-byte-budgets)
+  describes. So a model with several state groups can run P/D only with such
+  evidence for each of these groups. Their combined transfer size does not
+  give the value of one group. On a prefill or decode rank, the full-attention
+  groups also share one `block_size_tokens`, and native replay refuses the rank
+  otherwise. Grouped P/D refuses a bounded replay window, an attention group
+  with a `sliding_window` and `prefix_cacheable: false`, with prefix caching
+  on or off. Replay does not model its transfer: vLLM 0.32.0 and 0.33.0 also
+  stop the prefill one token short for it, and vLLM 0.31.0 computes its window
+  again after the load. A ring must be a `state` group with
+  `prefix_cacheable: false`. Every P/D state group has `blocks_per_request: 1`.
+  A prefix-cacheable state group can also reserve a prefill checkpoint under its release's rules. For a native pair,
+  replay checks that the prefill and decode
+  roles have identical `kv_cache_groups` and the same `vllm_version`, and
+  it runs the gate of each rank. Native replay checks equal `tensor_parallel_size`
+  and `prefill_context_parallel_size=1` on both roles. It compares the model
+  ID, KV cache dtype and attention backend when both timing models identify them. Each rank's `vllm_version` must match its known
+  timing `backend_version`. The same cold and warm checks apply when the selected
+  FPM deployment records an observed runtime version. P/D
+  moves whole blocks of full-attention groups, the last blocks of window groups
+  and one block of each state group.
+  Grouped prefill and decode workers require a nonempty original prompt,
+  as in vLLM v0.31.0
+  [`input_processor.py:516-517`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/engine/input_processor.py#L516-L517),
+  vLLM v0.32.0
+  [`input_processor.py:565-566`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/engine/input_processor.py#L565-L566)
+  and vLLM v0.33.0
+  [`input_processor.py:565-566`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/engine/input_processor.py#L565-L566).
+  The prefill worker checks the original prompt against its context limit.
+  For a model with recurrent state layers, prefill then stops one token
+  short, and the decode worker recomputes that token. The prefill
+  of a one-token prompt computes that token, and the decode worker computes
+  it again. A `state` group with `prefix_cacheable: true` marks such layers.
+  Without these layers, prefill transfers the whole prompt. Decode keeps
+  those pages and schedules the last prompt token again to sample its first
+  output, consuming one token of its scheduler budget.
+  [KV transfer](kv-transfer.md) gives the transferred bytes.
+
+  As in vLLM, a decode worker makes two tests to reserve a transferred
+  request. Its whole prompt, less the blocks of its local prefix hit (see
+  below), must fit the free capacity. Hit blocks that no request holds count
+  too, as they are part of the free capacity. Its transferred blocks
+  must also leave free what the prefills in flight still take to hold their
+  known tokens. They include the other transferred requests, from their
+  reservation until their first step allocates. They also include the local
+  prefills in progress, such as the recompute of a preempted request. As in
+  vLLM, a request that published a state inside its running block counts one
+  more block for the copy that its next step takes. With a hash block smaller
+  than the state block, that is the case when the transferred tokens end at
+  the prompt's partial tail, its last hash boundary, which vLLM caches when the
+  load completes. For a prompt of more than one token in block mode, replay
+  counts the partial-state copy from reservation onward, both for the
+  request itself and for later transfers. vLLM starts counting it after
+  the load finishes.
+
+  For a held load, vLLM 0.31.0, 0.32.0 and 0.33.0 cap the count of a
+  sliding-window or `convolution` group at the admission limit. The first
+  forward can require another window page beyond that limit. When multiple
+  transfers have reserved the pool and every first forward needs more free
+  pages, the decode scheduler can return empty steps until a client aborts
+  a request. For example, two distinct 161-token prompts with 40 output
+  tokens each finish prefill together. The decode worker has 16-token
+  blocks, a 33-token window, one full-attention group, one state group, a
+  240-token model limit and a 32-token batch budget. Both roles use
+  `async_scheduling: false` and the handoff takes 50 ms. With prefix caching
+  off, both requests finish with 26 usable pages, stall with 27 and finish
+  after one preemption with 28.
+  With prefix caching on, the same three outcomes occur at 27, 28 and 29
+  pages. Offline replay stops when there is no future event and reports
+  `offline disagg replay encountered an effect-free zero-duration pass`
+  with the number of requests still in flight.
+
+  A similar stall occurs in vLLM 0.31.0 with one full-attention group, one
+  Mamba group, four-token blocks and a one-token hash block. Two one-token
+  requests reserve all four usable pages before either transfer finishes.
+  Each first forward needs a new page to copy the state that activation
+  published. Five usable pages let the requests finish in sequence and
+  six let both start together. On vLLM 0.33.0 both finish with four pages
+  because the last token is outside the partial-state cache boundary.
+  Before a decode worker accepts a transferred request, it also checks the
+  first step after the load, from the transferred tokens to the whole
+  prompt, without the admission cap. When that step needs more than the
+  whole pool, the decode worker refuses the request with the text
+  `destination prompt and state exceed the grouped KV pool capacity`.
+
+  A decode worker prices a recompute after a preemption at 0 ms, with or
+  without prefix caching. So a request can preempt itself twice at one time,
+  at the same point of its sequence. Replay then compares the worker at both
+  times: the bytes and the number of blocks in use, the number of cached
+  blocks, the set of cached keys and the number of running requests. If all
+  of them are the same, replay waits for the next event. vLLM repeats that
+  recompute until a transfer finishes. A prefill worker applies the same
+  rule. If a prefill pass takes 0 ms, a request can preempt itself twice at
+  one time there too. A native replay spec with a fixed prefill time of 0 ms
+  gives such a pass.
+
+  When a request ends on a prefill or decode worker, the worker first
+  releases the blocks that the request's next step does not need. Examples
+  are the blocks below a window, the previous state block, the cached block
+  of a hit on a block boundary, the copy block of a hit inside a block and
+  the checkpoint block. vLLM does this before it hands the
+  block table to its connector. Then the worker releases the rest. vLLM does
+  both when it processes the outputs of the step that ended the request.
+  With async scheduling that comes after it has scheduled the next step, so
+  replay releases both after it has formed the next pass, one right after
+  the other, as it frees a finished request on other ranks
+  (see [vLLM async scheduling](workers.md#vllm-async-scheduling)). A source
+  that a prefill worker holds for its transfer releases its skipped blocks
+  then too, and the rest when it is released or cancelled, as vLLM frees
+  the rest when the transfer ends. A source that is released or cancelled
+  before the next pass is formed releases its skipped blocks first and the
+  rest right after them. A cancelled request releases both at once, the
+  skipped blocks first.
+
+  Each worker can run prefix caching under the conditions above. In this
+  paragraph and in the list after it, a full-attention group means a
+  prefix-cacheable one. A decode worker with prefix caching picks its local
+  prefix as vLLM's NIXL connector does. For a model with recurrent state
+  layers and a full-attention group, that is the full-attention hit. In three
+  cases it is the hit that every group agrees on: the model has no such
+  layers, the profile has no full-attention group, or another group's own hit
+  is deeper. The hit stops before the last prompt token. It also ends on a
+  multiple of the scheduler block, the least common multiple of the group
+  blocks for a remote load. If full attention covers all transferred tokens
+  and another cacheable group hits a shorter prefix, the connector skips the
+  remote read. The decode worker resumes at the prefix every group can reuse
+  and computes the remaining prompt tokens. For a 65-token prompt with
+  attention cached through 64 and state through 32, decode computes 33 tokens.
+  With no remote read, decode holds the matching local state, including a
+  state inside a physical page. A state published by another request becomes
+  usable at the next scheduler step. During a remote load the fixed state
+  arrives with the transfer. Both admission tests count a retained lagging
+  state while no request holds it. A state hit past the block-aligned local
+  prefix is discarded before admission.
+
+  The known differences above also apply to prefill and decode workers with
+  prefix caching. A decode worker also differs from vLLM in these ways:
+
+  - When the local hit covers the transferred tokens, a vLLM Pull connector
+    can notify the source without reading any remote blocks. In
+    `destination_missing` mode replay charges zero payload time for that hit.
+    A complete matching prefix still requires a destination reservation and
+    enough free capacity for the first decode pass. See [KV transfer](kv-transfer.md).
+  - The decode rank pins locally cached sliding-window and convolution pages that overlap its load and counts only missing pages in the transfer.
+  - A decode worker of vLLM runs its connector in the role `kv_consumer` or
+    `kv_both`. With async scheduling vLLM then defers the free of blocks that
+    a step in flight may still write: it does not preempt a request that the
+    step in flight runs, and it frees a request that is cancelled, or that
+    stops on a stop token while a later step runs it, only after that step
+    ends. See vLLM v0.31.0
+    [`scheduler.py:175-181`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/sched/scheduler.py#L175-L181),
+    [`:773-775`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/sched/scheduler.py#L773-L775)
+    and
+    [`:2694-2710`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/sched/scheduler.py#L2694-L2710),
+    vLLM v0.32.0
+    [`scheduler.py:186-192`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/sched/scheduler.py#L186-L192),
+    [`:804-806`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/sched/scheduler.py#L804-L806)
+    and
+    [`:2759-2775`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/sched/scheduler.py#L2759-L2775),
+    and vLLM v0.33.0
+    [`scheduler.py:189-195`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L189-L195),
+    [`:940-942`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L940-L942)
+    and
+    [`:3077-3093`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L3077-L3093).
+    Replay follows the first part of this rule on a decode worker with cache
+    groups: it does not preempt a request that the pass in flight scheduled.
+    When the allocation of a running request fails and the last running
+    request is such a request, the new pass schedules no further running
+    request, and the pass after it tries again. Replay does not follow the
+    second part: it frees a cancelled request at once. A
+    request that ends at its output limit is not run by a later step, so
+    vLLM frees it when it processes the outputs, as replay does. Under the
+    same rule vLLM also holds the copy sources of a hit inside a block, and
+    the published block that a request writes past, until it processes the
+    outputs of the step that took the copy. Replay releases them at the end
+    of the scheduling pass on a decode worker too. See vLLM
+    v0.31.0
+    [`scheduler.py:2712-2721`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/sched/scheduler.py#L2712-L2721),
+    vLLM v0.32.0
+    [`scheduler.py:2777-2786`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/sched/scheduler.py#L2777-L2786)
+    and vLLM v0.33.0
+    [`scheduler.py:3095-3104`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L3095-L3104).
+    vLLM applies the same rule to a prefill worker whose connector runs in
+    the role `kv_both`. vLLM counts `kv_both` as a consumer role. See vLLM
+    v0.31.0
+    [`kv_transfer.py:11-12`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/config/kv_transfer.py#L11-L12),
+    vLLM v0.32.0
+    [`kv_transfer.py:11-12`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/config/kv_transfer.py#L11-L12)
+    and vLLM v0.33.0
+    [`kv_transfer.py:11-12`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/config/kv_transfer.py#L11-L12).
+    Replay follows the first part on a prefill worker with cache groups
+    too, and it releases the copy sources there at the end of the scheduling
+    pass too. With async scheduling vLLM also holds the blocks that a
+    request no longer needs one step longer on such a worker, as on every
+    worker, and it pairs that hold with the stop of this item. A prefill
+    worker and a decode worker with cache groups have both in replay, in
+    every layout. A prefill worker whose connector runs in the role
+    `kv_producer` has no such stop in vLLM: it holds these blocks one step
+    longer and can preempt a request that the step in flight runs. Replay
+    does not model the role of a connector, so it gives every prefill worker
+    with cache groups the stop. A prefill or decode worker without cache
+    groups has no such stop in replay, except with a CPU tier (see
+    [vLLM async scheduling](workers.md#vllm-async-scheduling)). A
+    [state cache](#state-cache) holds a previous state copy for one step on
+    every worker, an aggregated worker too.
+  - Replay tests a waiting transferred request again between two passes: at
+    the end of the forward of a pass, before it schedules the next pass. P/D
+    replay does this for every KV cache type. vLLM tests such a request in
+    the waiting loop of a `schedule()` call that preempted no request, after
+    the running loop, in which each running request first frees the blocks
+    that it skips. See
+    vLLM v0.31.0
+    [`scheduler.py:628-630`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/sched/scheduler.py#L628-L630),
+    [`:873`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/sched/scheduler.py#L873)
+    and
+    [`kv_cache_manager.py:552-556`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/kv_cache_manager.py#L552-L556),
+    vLLM v0.32.0
+    [`scheduler.py:657-659`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/sched/scheduler.py#L657-L659),
+    [`:900`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/sched/scheduler.py#L900)
+    and
+    [`kv_cache_manager.py:555-559`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/kv_cache_manager.py#L555-L559),
+    and vLLM v0.33.0
+    [`scheduler.py:793-795`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L793-L795),
+    [`:1050`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L1050)
+    and
+    [`kv_cache_manager.py:564-568`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/kv_cache_manager.py#L564-L568).
+    So room that a running request frees inside a pass serves the waiting
+    request one forward pass later than vLLM reserves it. Such room includes,
+    among other blocks, the previous state block, a checkpoint block and the
+    cached block of a hit on a block boundary. With async scheduling vLLM's
+    worker starts the load one batch after the reservation, so the transfer
+    starts at the same time as in replay. With `async_scheduling: false` the
+    transfer starts one forward pass later in replay. See vLLM v0.31.0
+    [`core.py:697`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/engine/core.py#L697),
+    [`:740-755`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/engine/core.py#L740-L755),
+    [`kv_connector_model_runner_mixin.py:77`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/worker/kv_connector_model_runner_mixin.py#L77),
+    [`:83-90`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/worker/kv_connector_model_runner_mixin.py#L83-L90)
+    and
+    [`pull_worker.py:47-51`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py#L47-L51),
+    vLLM v0.32.0
+    [`core.py:725`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/engine/core.py#L725),
+    [`:768-783`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/engine/core.py#L768-L783),
+    [`kv_connector_model_runner_mixin.py:77`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/worker/kv_connector_model_runner_mixin.py#L77),
+    [`:83-90`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/worker/kv_connector_model_runner_mixin.py#L83-L90)
+    and
+    [`pull_worker.py:47-51`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py#L47-L51),
+    and vLLM v0.33.0
+    [`core.py:735`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/engine/core.py#L735),
+    [`:778-793`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/engine/core.py#L778-L793),
+    [`kv_connector_model_runner_mixin.py:77`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/worker/kv_connector_model_runner_mixin.py#L77),
+    [`:83-90`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/worker/kv_connector_model_runner_mixin.py#L83-L90)
+    and
+    [`pull_worker.py:49-53`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py#L49-L53).
+    The difference also goes the other way. Replay tests the waiting request
+    before the running requests of the next pass take their new blocks, and
+    vLLM tests it after them. Replay can then reserve the load one pass before
+    vLLM does and preempt a running request that vLLM keeps.
+  - With a hash block below the block of a prefix-cacheable `state` group, a
+    transferred request of more than one prompt token whose transferred
+    tokens end at the prompt's last hash boundary inside that block takes
+    one more block of that group in its first step, for the copy of the
+    loaded state. vLLM counts that block only after the load has finished,
+    when it caches the loaded state. Until then the block is in neither of
+    vLLM's two tests. See vLLM v0.31.0
+    [`scheduler.py:1194-1204`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/sched/scheduler.py#L1194-L1204),
+    [`:3003-3017`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/sched/scheduler.py#L3003-L3017),
+    [`:3032-3036`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/sched/scheduler.py#L3032-L3036),
+    [`:3083-3085`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/sched/scheduler.py#L3083-L3085)
+    and
+    [`single_type_kv_cache_manager.py:1770-1777`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/single_type_kv_cache_manager.py#L1770-L1777),
+    and vLLM v0.32.0
+    [`scheduler.py:1241-1251`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/sched/scheduler.py#L1241-L1251),
+    [`:3060-3076`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/sched/scheduler.py#L3060-L3076),
+    [`:3088-3092`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/sched/scheduler.py#L3088-L3092),
+    [`:3155-3157`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/sched/scheduler.py#L3155-L3157)
+    and
+    [`single_type_kv_cache_manager.py:1732-1739`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/single_type_kv_cache_manager.py#L1732-L1739).
+    Replay keeps the block free from the reservation on, in the request's
+    own test and for later transferred requests. Two results differ. When
+    two such requests arrive together in a pool that their blocks fill, vLLM
+    reserves both, and after the loads neither can take its copy: vLLM
+    0.31.0, 0.32.0 and 0.33.0 wait without end. Replay reserves the second
+    request later and completes both. When such a request arrives beside a
+    running request and the free blocks equal its transferred blocks, vLLM
+    reserves it, and the running request preempts itself to free a block.
+    Replay reserves the transferred request only when a block for the copy
+    is free too, so reservation times and preemption counts differ. For a
+    one-token prompt, replay follows the tagged scheduler's activation-time
+    charge. The four-page vLLM 0.31.0 stall and the vLLM 0.33.0 completion
+    are described with the admission tests above.
+  - vLLM 0.31.0, 0.32.0 and 0.33.0 put a preempted request at the front of
+    their waiting queue. The waiting loop takes the requests of that queue
+    in order and ends at the first request that does not fit, so vLLM
+    reserves no load for a transferred request that arrived later while the
+    preempted request does not fit. Replay keeps the transferred requests
+    that wait for a reservation in a queue of their own, and a preempted
+    request that waits does not hold back the first of them. So replay can
+    reserve a load that vLLM holds back behind a preempted request. While a
+    transferred request waits for a reservation, the waiting loop of replay
+    takes only requests that hold their loaded KV and does not test a
+    preempted request, where vLLM tests the request at the front of its
+    waiting queue after those. On a decode pool that holds only a few
+    requests, preempted requests can then wait until no transferred request
+    waits, and if the loaded requests hold the pool and none of their first
+    steps fits, the replay ends with the error
+    `replay invariant violated: offline disagg replay encountered an effect-free zero-duration pass`.
+
 - **Belady eviction.** The native ReplaySpec field
   `engine.kv_eviction_policy: belady` evicts the block whose next use in the
   trace is farthest away. It is not available in `predict` YAML. It requires an
@@ -894,7 +2107,11 @@ AgentX snapshot, warmup and continuous-profile traffic supports G2 on vLLM with
 static aggregated or prefill/decode workers of any count and `attention_data`,
 with either G2 scope. A role may omit G2. Each role uses canonical MTP, within
 the [combined scope](#supported) above, MTP on a [hybrid G2](#hybrid-g2), or no
-speculation. G3 is not supported.
+speculation. [G3](#g3-offload) is supported below G2 within its own scope.
+Primer and warmup writes finish before the profile starts and stay in G3; the
+`g3_offload` counters cover the profile only.
+An aggregated SGLang worker supports [HiCache](#sglang-hicache) under that
+option's own limits.
 When the replay composition captures engine
 KV events, each worker publishes its G2 residency as native `HostPinned` events,
 so a KV-aware placement policy can follow a G2-resident prefix to its owner, or

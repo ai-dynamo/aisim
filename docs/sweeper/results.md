@@ -62,6 +62,7 @@ Every materialized or capability-gated candidate attempt has one record when ret
 | `candidate_id` | Stable within the result, formatted `candidate-NNNNNN`. |
 | `status` | `feasible`, `infeasible`, `unsupported`, `timed_out`, `failed`, or `resource_limited`. |
 | `config` | Concrete backend, topology, engine knobs, load, and adapter configuration available at the terminal status. |
+| `config.forward_pass_estimators.<role>.hardware_facts` | Hardware facts captured from the resolved estimator's systems root, including `sm_version`, for later deployment rendering. Older ledgers may omit this field. |
 | `prediction_config` | Concrete public `aisim predict` configuration when produced by the unified CLI. |
 | `used_gpus` | Provisioned GPU count, or `null` if materialization failed before it was known. Unit: GPUs. |
 | `score` | Scalar score normalized so larger is better; for a Pareto row it is the first objective's raw value. |
@@ -70,6 +71,12 @@ Every materialized or capability-gated candidate attempt has one record when ret
 | `reason_category` | Stable category for a non-feasible candidate. |
 | `reason` | Human-readable detail; consumers branch on `reason_category`, not this text. |
 | `provenance` | Model, hardware, backend/version, topology, workload, objective/SLA, data, power, and per-operation evidence. |
+
+MiniMax-M3 deployment rendering uses the saved SM fact to preserve the evaluated sparse-attention
+implementation after a scoring cache is edited or removed. Ledgers without hardware facts retain
+the earlier root-based resolution path; keep their selected hardware YAML available for rendering,
+or pass an explicit `ModelConfig.msa_sparse_implementation` generator override if those files are
+missing. Retained hardware facts still participate in consistency checks across roles.
 
 Metric names and units are explicit: throughput is `*_tok_s`, latency is `*_ms`, energy is `*_j`,
 power is `*_w`, duration is `duration_ms`, and `gpu_hours` is GPU-hours. `score` is not assumed to
@@ -113,7 +120,7 @@ not create a duplicate ledger row.
 | Status | When used |
 |---|---|
 | `feasible` | Replay succeeded, required metrics were present, and budget gates passed. |
-| `infeasible` | A modeled constraint such as GPU budget, KV capacity, or strict aggregate SLA rejected the candidate. |
+| `infeasible` | A modeled constraint such as GPU budget, KV capacity, or strict aggregate SLA rejected the candidate, or the FPM profile of the candidate cannot run one of its engine settings. |
 | `unsupported` | The runner does not support the backend/topology pair. |
 | `timed_out` | Replay exceeded `max_eval_seconds`. It remains infeasible to the optimizer, but is distinct in results. |
 | `failed` | Materialization, runner execution, or the runner/result contract failed. |
@@ -122,6 +129,11 @@ not create a duplicate ledger row.
 Stable reason categories are `gpu_budget`, `kv_capacity`, `sla_constraint`, `load_constraint`, `backend_topology`, `runtime_timeout`,
 `candidate_materialization`, `replay_runtime`, `runner_contract`, `invalid_metrics`, `no_samples`,
 `parallel_projection`, `adapter_constraint`, `resource_limit`, and `unknown`.
+
+`backend_topology` marks an `unsupported` backend/topology pair. It also marks an `infeasible`
+candidate whose FPM profile cannot run one of its engine settings with grouped prefix caching, such
+as a GLM-5.3-Flash candidate whose `max_num_batched_tokens` is not a multiple of 4. The reason of
+such a candidate is `candidate engine settings infeasible:` and then the requirement that failed.
 
 ## Provenance
 

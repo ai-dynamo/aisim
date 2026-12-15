@@ -10,31 +10,50 @@ schema-v8 FPM component energy. Unified prediction and recommendation display
 `power_w` and `power_coverage`. Use `predict --detail energy` for the
 breakdown. Combined EPD power remains unavailable.
 
-SDK static, aggregate, and disaggregated results and legacy `cli_estimate()`
-use the same 90% coverage threshold. For mixed FPM, measured prefill energy
+SDK static and aggregate results use the same 90% coverage
+threshold. For mixed FPM, measured prefill energy
 is retained and decode marginal energy subtracts the measured KV-floor
 baseline. A marginal with zero latency or missing target or floor power
 contributes zero energy. A positive-latency marginal with zero energy is
 uncovered.
 
-FPM Replay with attention DP sums energy and covered component time across
-working ranks and divides each by summed modeled active rank time, as op-level
-Replay does. The scheduler still uses the slowest rank to price the step.
-[Attention-DP wait accounting](https://linear.app/nvidia/issue/AISIM-2452)
-tracks a later change to both paths.
+FPM and op-level Replay with attention DP sum active energy and covered
+component time across working ranks. The summary divides each by summed
+active rank time and applies the existing 90% coverage gate. The scheduler
+uses the slowest rank to price the step.
+
+With `predict --stack engine --detail energy`, `attention_dp_wait_ms` reports
+the modeled wait inside lockstep forward passes, in rank-ms. Each executed
+pass contributes `N × T − Σ t_r`, where `N` is the attention-DP width,
+`T` is the corrected step duration and `t_r` is a rank's corrected active
+duration. A rank with no modeled work waits for the full step.
+
+`step_power_w` estimates watts per GPU over those passes. For each role,
+multiply its wait by its assumed [`wait_power_w`](../replay/engine/workers.md#attention-dp-wait-power)
+and add that energy to the role's active energy. Pool the energy and rank
+time across roles before dividing. Step watts are null when active watts
+are unavailable or a role with positive wait lacks its input. When there
+is no wait, step watts equal active watts. Uncovered active work supplies
+no modeled energy. If any role's timing model does not track attention-DP
+wait, such as AFD timing, Replay omits `attention_dp_wait_ms` and reports
+null step watts rather than assuming zero wait. Active watts and coverage
+are unchanged.
+
+For example, one of two ranks works for 10 ms at 400 W while the other
+waits for 10 ms. With `wait_power_w: 60`, step power is
+`(400 × 10 + 60 × 10) / 20 = 230 W/GPU`. The active result is still
+400 W/GPU with 100% active coverage.
 
 FPM v6/v7 have no row-power evidence. FPM watts are withheld for speculative
-schemes, models with encoder operations, and language-only EPD workers. The
-legacy disaggregated result withholds watts when either worker withholds them.
+schemes, models with encoder operations, and language-only EPD workers.
 Missing `power_w` keys, explicit `None`, and NaN all mean withheld worker power.
-This also applies to SDK E+agg and E+P+D sweeps and single-point `Task` rows:
-the encoder overlay preserves `power_w: None` when any language worker lacks
+This also applies to the analytical encoder overlay:
+it preserves `power_w: None` when any language worker lacks
 power, without changing latency or throughput. An omitted overlay power
-argument is withheld as well. Sweep rows without a coverage field also withhold
+argument is withheld as well. Rows without a coverage field also withhold
 watts when encoder coverage is below 1.0 or unavailable. Explicit zero worker
 watts remain numeric during composition; absence is never replaced with zero.
-`Task.run_single_agg()` and `Task.run_single_disagg()` include `power_coverage`.
-Raw SDK summaries expose it through `get_power_data_coverage()`. Below
+Raw SDK summaries expose coverage through `get_power_data_coverage()`. Below
 the gate, available operation energy remains accessible for diagnostics.
 Mixed-step watts are **unqualified** until the measured mixed-step campaign
 passes. The result uses the standard power fields.
@@ -235,13 +254,9 @@ or direct method over a schema-8 vLLM self-benchmark table, on these paths:
 
 - native Replay and unified `aisim predict` and `aisim recommend`, including
   attention-DP configurations;
-- the SDK `InferenceSession.run_static` (`static`, `static_ctx`,
-  `static_gen`), `InferenceSession.run_agg` and
-  `DisaggInferenceSession.run_disagg`;
-- `aiconfigurator cli estimate` with `--estimate-mode static`, `static_ctx`,
-  `static_gen`, `agg` or `disagg`, and the aggregated and disaggregated rows
-  of the `default` and `exp` sweeps, all without `--enable-epd` (EPD rows are
-  [withheld](#withheld-or-unsupported)).
+- the SDK backend methods `run_static` (`static`, `static_ctx`,
+  `static_gen`) and `run_agg`, except for `language_only` (EPD) workers,
+  which are [withheld](#withheld-or-unsupported).
 
 An aggregated run combines mixed steps with pure-decode steps. Non-speculative
 mixed steps retain measured prefill energy and subtract measured KV-floor
@@ -255,15 +270,12 @@ without power contributes `E_i = 0` and is uncovered. Every step of a static
 decode trajectory counts as its own query, weighted by its repeat count, so
 coverage is the latency share of the queries that touched only powered rows.
 The [coverage](#operation-evidence-and-coverage) formulas above apply
-unchanged. A disaggregated row weights each worker's watts by its time:
-`(prefill_power_w * ttft + decode_power_w * decode_ms) / (ttft + decode_ms)`,
-with `decode_ms = tpot * (osl - 1)`.
+unchanged.
 
 The SDK applies the 0.9 [publication gate](#publication-gate) to FPM models
-itself, so direct SDK callers and the legacy CLI see the same result: below
+itself, so every direct SDK caller sees the same result: below
 the gate, `power_w` and the context, generation and end-to-end power getters
 return `None`, while latency, energy and the true coverage stay available.
-A disaggregated row has no watts when either worker withheld its own.
 Op-level SDK outputs are not gated and keep their raw watts and coverage.
 
 Coverage depends on the context length per request. Decode points below
@@ -273,6 +285,120 @@ even on a powered table.
 
 A static or disaggregated FPM run over a schema-6 or 7 table now reports
 `power_w: None` instead of `0.0`. Its latency is unchanged.
+
+### Try the published H200 profile
+
+Schema-8 tables with measured power are published for Qwen/Qwen3-32B-FP8,
+TP2, vLLM 0.34.0 on H200 SXM, B200 SXM and GB200. The pins are marked as
+development, so
+`fetch` requires `--allow-unqualified`. To collect a measured-power profile, follow
+[Example F](fpm-self-service/examples.md#example-f-collect-a-qwen3-32b-fp8-tp2-profile-with-measured-power).
+
+Fetch the profile. The command prints the local folder and the
+`systems_paths` line for it:
+
+```bash
+aisim perf-model fetch qwen3_32b_fpm h200_sxm-vllm-fp8-tp2 --allow-unqualified
+```
+
+Run the prediction from the repository root, with the printed folder in place
+of `FOLDER`:
+
+```bash
+aisim predict --stack engine -c examples/cli/fpm-power-predict.yaml \
+  --set 'engine.ais_perf_model.systems_paths=["FOLDER"]' \
+  --detail energy --output-dir ./fpm-power-prediction
+```
+
+**Expected:** the summary reports `power_w` 546.13 W per GPU and
+`power_coverage` 100%, and `--detail energy` adds the prefill and decode
+breakdown. The workload is 256 synthetic requests of 2,048 input and 256
+output tokens at concurrency 8. Adding `--set traffic.load.concurrency=1`
+gives 461.74 W, and `--set traffic.load.concurrency=32` gives 658.56 W.
+
+The example file names the table's exact identity under
+`workers.aggregated`: MoE TP 2, a `bfloat16` KV cache and attention backend
+`default`. With another value the run stops with `No FPM cell matches`. See
+[`perf-model fetch`](../reference/cli.md#perf-model-fetch) for the cache and
+offline options.
+
+### Compare against captured H200 arrivals
+
+The measurement used a shared H200 SXM GPU pair with Qwen/Qwen3-32B-FP8
+(checkpoint `aa55da1ecc13d006e8b8e4f54579b1ea8c3db2df`), TP2/PP1/DP1, and
+vLLM 0.34.0 from Dynamo `c2dba18c6db916153db553925e1da51ccda0ef99`.
+The vLLM runtime OCI digest was
+`sha256:62d85e8a01c7739bc271bdb59f14b44b43ce2b581799ac51bd1083caf53f9653`.
+
+The comparison used the staged Linux x86-64 AISim 0.15.0 review wheel,
+`aisim-0.15.0-cp311-abi3-manylinux_2_34_x86_64.whl`. To reproduce it, set
+`wheel` to the local review wheel and run these commands from the repository
+root with `uv` installed.
+
+```bash
+wheel=/absolute/path/to/aisim-0.15.0-cp311-abi3-manylinux_2_34_x86_64.whl
+printf '%s  %s\n' e8ef1dc2d1da17fb2a9cc25ecd9b843ae6523c60da407f6b6597fb8d773477c5 "$wheel" | sha256sum -c
+uv venv --python 3.12 .venv-h200-power
+uv pip install --python .venv-h200-power/bin/python "$wheel"
+.venv-h200-power/bin/python examples/cli/fpm-power-prepare-h200.py ./fpm-h200
+for concurrency in 1 4 8; do
+  AIC_ALLOW_UNLISTED_VERSIONS=1 .venv-h200-power/bin/aisim predict \
+    --stack engine -c "fpm-h200/h200-c${concurrency}.yaml" \
+    --detail energy --capture-per-request \
+    --output-dir "fpm-h200/h200-c${concurrency}"
+done
+```
+
+The preparation script checks the Parquet and metadata hashes in the
+[packaged pin manifest](../../python/aisim/src/aisim_core/systems/profiles/qwen3_32b_fpm/hf_dataset.json).
+It turns the captured submit offsets into three timestamped Mooncake traces.
+Each trace has 64 requests with 2,048 input and 256 output tokens and no
+shared prefixes. Replay uses the same offered arrivals and request lengths.
+In-flight concurrency can differ when Replay completion times differ.
+
+Measured watts are the two GPUs' NVML energy over scheduler busy intervals,
+normalized per GPU. Replay reports its modeled active-forward `power_w`.
+Latency uses submit, first visible token, and last visible token timestamps
+on both sides. Paired values are measured / Replay.
+
+| Captured concurrency | Active-forward W/GPU | Power error | `power_coverage` | Mean TTFT (ms) | Mean TPOT (ms) | Mean request latency (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 461.58 / 463.33 | +0.38% | 100% | 89.18 / 98.60 | 7.70 / 8.08 | 2052.77 / 2158.61 |
+| 4 | 510.79 / 509.16 | −0.32% | 100% | 231.71 / 240.05 | 8.16 / 9.50 | 2312.80 / 2663.53 |
+| 8 | 553.57 / 550.95 | −0.47% | 100% | 437.26 / 447.01 | 8.89 / 9.24 | 2703.02 / 2802.67 |
+
+All three cases passed the 90% coverage and 10% aggregate active-forward
+power error criteria across the NVML energy-attribution bounds. At
+captured concurrency 4, Replay reached eight in-flight requests and mean
+request latency was 15.2% high. The aggregate results include 32 mixed
+prefill/decode steps at concurrency 4 and 16 at concurrency 8. NVML sampling
+could not isolate their energy tightly enough to evaluate the separate
+10% mixed-step power criterion.
+
+### Compare against captured B200 SXM and GB200 arrivals
+
+Use the environment above, then prepare and run each hardware case. The
+[dataset pin](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/f3a67509673fafa379ccbda4192fc6085ea51d15)
+covers both sets of profile files. The preparation script checks their hashes
+and reconstructs the three original request traces from relative submit times.
+
+```bash
+for hardware in b200_sxm gb200; do
+  gpu=${hardware%_sxm}
+  output_dir="./fpm-${gpu}"
+  .venv-h200-power/bin/python examples/cli/fpm-power-prepare-h200.py \
+    "$output_dir" --hardware "$hardware"
+  for concurrency in 1 4 8; do
+    case_name="${gpu}-c${concurrency}"
+    AIC_ALLOW_UNLISTED_VERSIONS=1 .venv-h200-power/bin/aisim predict \
+      --stack engine -c "$output_dir/$case_name.yaml" \
+      --detail energy --capture-per-request --output-dir "$output_dir/$case_name"
+  done
+done
+```
+
+See the [B200 SXM and GB200 benchmark evidence](../../benchmarks/evidence/fpm-power-b200-gb200.md)
+for measured and Replay power, latency, and the mixed-step qualification limits.
 
 ### Withheld or unsupported
 
@@ -285,20 +411,29 @@ These report no numeric FPM watts in V1. Latency is unaffected.
 | Draft-scheme FPM (FPM target with operation-level draft, such as EAGLE-3) | Watts withheld pending qualification. |
 | Speculative Option 1 (`draft_length`) and Option 2 (measured SD-round tables) | Latency-only. |
 | A multimodal model with `fpm_interpolation.text_only` | Watts withheld whenever the model has encoder operations, including runs without images and the decode worker of a disaggregated run. |
-| EPD (`--enable-epd`) with FPM language-model workers (`language_only`) | Watts withheld in E+agg (aggregate rule) and E+P+D, single point and sweep, because the row would mix op-level encoder energy with FPM energy. Single-point rows keep the true coverage. |
+| EPD with FPM language-model workers (`language_only`) | Watts withheld, because the deployment would mix op-level encoder energy with FPM energy. |
 | Schema-6 and 7 tables, including every table published before schema 8 | `power_w: null`. |
 | GLM-5.3-Flash native-median, SGLang native-FPM and native-CUDA (`model_step_cuda`) tables | Latency-only. V1 covers the vLLM self-benchmark only. |
 | DeepSeek-V4.1 real-KV and GLM-5.3-Flash prefix-seed adapter cells | Collected without a power window. |
+| SGLang self-benchmark cells (`--backend sglang`) | Collected without a power window; the launcher has none. |
 | Decode points of hybrid, sliding-window and Mamba KV-warmup shadow layouts | Power unavailable per point. |
 
 ### Collection requirement
 
-The FPM collector measures power by default. A power-measuring plan needs a
+The FPM collector measures power by default for vLLM plans
+(`--backend vllm`). A power-measuring plan needs a
 Dynamo image whose self-benchmark accepts `--benchmark-power-window-s`, and
 fails before model loading on an older image. Opt out with
 `--no-fpm-measure-power`, or `collection.measure_power: false` in guided
 onboarding; see the
 [onboarding guide](fpm-self-service/implementation.md#how-the-collection-grid-is-determined).
+
+An SGLang plan (`--backend sglang`) measures no power, because its launcher
+has no power window. The option is off by default for this backend,
+`--no-fpm-measure-power` changes nothing, and `--fpm-measure-power` is
+refused when the plan is made. The rows of an SGLang table carry no
+`power_w`; see the
+[collector README](../../python/aisim/collector/README.md).
 
 An archived latency-only campaign has power disabled, including when its
 saved plan predates the `measure_power` field. Guided readiness rejects it
@@ -321,11 +456,8 @@ not accuracy:
   schema-8 tables give `None` with unchanged latency; that unpowered low-KV
   decode rows remove exactly their queries' latency from coverage; that Replay,
   `predict` and `recommend` publish power from fully powered schema-8 tables;
-  that restored fitted roles remain unsupported; that a draft-scheme static
-  `cli estimate` withholds watts at full coverage; that aggregate sweeps
-  publish watts only at 0.9 coverage, retaining mixed-step energy, and
-  none under a draft scheme; and that disaggregated sweep rows weight each
-  worker's watts by its time.
+  that restored fitted roles remain unsupported; and that a draft-scheme static
+  estimate withholds watts at full coverage.
 - In [`test_fpm_forward.py`](../../python/aisim/tests/unit/sdk/test_fpm_forward.py),
   `TestFPMPowerPublication` checks each publication gate, and
   `TestFPMStaticPowerCoverage` checks per-query coverage of static decode
@@ -386,6 +518,10 @@ serializing. Existing Rust struct literals that enumerate the old fields
 without a `..` update no longer compile. Callers should use
 `..Default::default()` for unspecified fields. This source compatibility
 change is separate from the additive JSON fields.
+
+**AISIM-2452 release note.** Engine Replay energy details add
+`attention_dp_wait_ms` and `step_power_w`. The `power-metrics-v1` summary
+continues to describe active work and retains its 90% gate.
 
 Support and accuracy remain separate gates. Execution with sufficient data
 coverage establishes that a power result can be produced; parity with AIC and

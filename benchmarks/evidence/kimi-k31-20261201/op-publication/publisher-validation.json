@@ -1,0 +1,258 @@
+{
+  "build": {
+    "source_commit": null,
+    "n_manifests": 6,
+    "n_files": 20,
+    "n_converted_tables": 14,
+    "n_copied": 6,
+    "n_skipped": 0,
+    "source_bytes": 162274,
+    "published_bytes": 397453,
+    "declared_reuse": {}
+  },
+  "audit": {
+    "ok": true,
+    "checked": 20,
+    "by_hash_basis": {
+      "file-bytes": 6,
+      "arrow-rows": 12,
+      "embedded-source": 2
+    },
+    "problems": [],
+    "unmapped_destinations": [],
+    "unmapped_sources": [],
+    "declared_reuse_status": {}
+  },
+  "public": {
+    "repo": "ai-dynamo/aisim-data",
+    "profile": "public",
+    "validator_fingerprint": "b5f145d8fe21fbe331be2a72a74651721a9bb2214e9ef9dafecb6f01af396194",
+    "ok": true,
+    "files": 45,
+    "configurations": 6,
+    "eval_records": 0,
+    "findings": []
+  },
+  "names": {
+    "ok": true,
+    "source": {
+      "path": "six-platform-candidate"
+    },
+    "manifests": 6,
+    "dataset_catalog_checked": true,
+    "categories_without_offline_checker": [],
+    "findings": []
+  },
+  "unchanged_measured_rows": 576,
+  "source_pin": "c26e3541d8eab0fe43c21d4cc7a88a7ac1d97615",
+  "parallelism": [
+    {
+      "tp": 1,
+      "findings": [],
+      "gaps": [
+        {
+          "rule_id": "U004-node-layout",
+          "missing": [
+            "gpus_per_node"
+          ],
+          "rule_set_version": "parallelism-rules/v1"
+        },
+        {
+          "rule_id": "U005-expert-divisibility",
+          "missing": [
+            "num_experts"
+          ],
+          "rule_set_version": "parallelism-rules/v1"
+        },
+        {
+          "rule_id": "U006-head-divisibility",
+          "missing": [
+            "heads"
+          ],
+          "rule_set_version": "parallelism-rules/v1"
+        },
+        {
+          "rule_id": "U007-boolean-numeric-agreement",
+          "missing": [
+            "attention_dp_enabled"
+          ],
+          "rule_set_version": "parallelism-rules/v1"
+        }
+      ],
+      "rule_set_version": "parallelism-rules/v1",
+      "blocks_import": false
+    },
+    {
+      "tp": 2,
+      "findings": [],
+      "gaps": [
+        {
+          "rule_id": "U004-node-layout",
+          "missing": [
+            "gpus_per_node"
+          ],
+          "rule_set_version": "parallelism-rules/v1"
+        },
+        {
+          "rule_id": "U005-expert-divisibility",
+          "missing": [
+            "num_experts"
+          ],
+          "rule_set_version": "parallelism-rules/v1"
+        },
+        {
+          "rule_id": "U006-head-divisibility",
+          "missing": [
+            "heads"
+          ],
+          "rule_set_version": "parallelism-rules/v1"
+        },
+        {
+          "rule_id": "U007-boolean-numeric-agreement",
+          "missing": [
+            "attention_dp_enabled"
+          ],
+          "rule_set_version": "parallelism-rules/v1"
+        }
+      ],
+      "rule_set_version": "parallelism-rules/v1",
+      "blocks_import": false
+    },
+    {
+      "tp": 4,
+      "findings": [],
+      "gaps": [
+        {
+          "rule_id": "U004-node-layout",
+          "missing": [
+            "gpus_per_node"
+          ],
+          "rule_set_version": "parallelism-rules/v1"
+        },
+        {
+          "rule_id": "U005-expert-divisibility",
+          "missing": [
+            "num_experts"
+          ],
+          "rule_set_version": "parallelism-rules/v1"
+        },
+        {
+          "rule_id": "U006-head-divisibility",
+          "missing": [
+            "heads"
+          ],
+          "rule_set_version": "parallelism-rules/v1"
+        },
+        {
+          "rule_id": "U007-boolean-numeric-agreement",
+          "missing": [
+            "attention_dp_enabled"
+          ],
+          "rule_set_version": "parallelism-rules/v1"
+        }
+      ],
+      "rule_set_version": "parallelism-rules/v1",
+      "blocks_import": false
+    },
+    {
+      "tp": 8,
+      "findings": [],
+      "gaps": [
+        {
+          "rule_id": "U004-node-layout",
+          "missing": [
+            "gpus_per_node"
+          ],
+          "rule_set_version": "parallelism-rules/v1"
+        },
+        {
+          "rule_id": "U005-expert-divisibility",
+          "missing": [
+            "num_experts"
+          ],
+          "rule_set_version": "parallelism-rules/v1"
+        },
+        {
+          "rule_id": "U006-head-divisibility",
+          "missing": [
+            "heads"
+          ],
+          "rule_set_version": "parallelism-rules/v1"
+        },
+        {
+          "rule_id": "U007-boolean-numeric-agreement",
+          "missing": [
+            "attention_dp_enabled"
+          ],
+          "rule_set_version": "parallelism-rules/v1"
+        }
+      ],
+      "rule_set_version": "parallelism-rules/v1",
+      "blocks_import": false
+    }
+  ],
+  "catalog_size_findings": [],
+  "payloads": [
+    {
+      "source": "data/op-latency/b200_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/dsa_context_module_perf.parquet",
+      "sha256": "2b86d8cc52abf7f60ec51836c02b7951c9426a95aa51e1c2296c1157f5b59cb4",
+      "rows": 52
+    },
+    {
+      "source": "data/op-latency/b200_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/dsa_generation_module_perf.parquet",
+      "sha256": "04b889680aa554ce91be2401ae56286cd9ade974c9f7c49bf4ea29a1ca157332",
+      "rows": 44
+    },
+    {
+      "source": "data/op-latency/b300_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/dsa_context_module_perf.parquet",
+      "sha256": "371fc4baa345cb48ada6615bbae9d9ac1c0139ddde0ea971c44cd6c1685b81ca",
+      "rows": 52
+    },
+    {
+      "source": "data/op-latency/b300_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/dsa_generation_module_perf.parquet",
+      "sha256": "e7397e0f5cf951a5e8b397df24e6ab12edbbc9bf447fae3535cab7618bb729be",
+      "rows": 44
+    },
+    {
+      "source": "data/op-latency/gb200/sparse_attention/sglang/0.0.0.dev1+ge79de62d2.d20261104/dsa_context_module_perf.parquet",
+      "sha256": "ea277495cf1cac34668d36763ce6520e2abcf5c3c78e1aa74929c046b1fe35cc",
+      "rows": 52
+    },
+    {
+      "source": "data/op-latency/gb200/sparse_attention/sglang/0.0.0.dev1+ge79de62d2.d20261104/dsa_generation_module_perf.parquet",
+      "sha256": "207036fdf224b53ea4f4f9770f6bcb8dbb07c8927450e8aa3ddd8903bca4bedf",
+      "rows": 44
+    },
+    {
+      "source": "data/op-latency/gb300/sparse_attention/sglang/0.0.0.dev1+ge79de62d2.d20261104/dsa_context_module_perf.parquet",
+      "sha256": "bc0bb9882172354063fc80c90b75790f7fa1a81138922f3ec3ec79c781863f8a",
+      "rows": 52
+    },
+    {
+      "source": "data/op-latency/gb300/sparse_attention/sglang/0.0.0.dev1+ge79de62d2.d20261104/dsa_generation_module_perf.parquet",
+      "sha256": "e59220e8f5e492a68aa025241ce6058197d10a646f5795dada506feadd0df8fb",
+      "rows": 44
+    },
+    {
+      "source": "data/op-latency/h100_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/dsa_context_module_perf.parquet",
+      "sha256": "25a2f7cd7547495d80d48b85a7edd48c02b9790190783b9118602612d63944f1",
+      "rows": 52
+    },
+    {
+      "source": "data/op-latency/h100_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/dsa_generation_module_perf.parquet",
+      "sha256": "3a12a8028d55b22f917acfbd6ce9c952c56826799828bae6072ff7897b63f76d",
+      "rows": 44
+    },
+    {
+      "source": "data/op-latency/h200_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/dsa_context_module_perf.parquet",
+      "sha256": "8da7e4d4947355bbade4911a6ec722a8c227af644f9dc54b1f584d33b29af459",
+      "rows": 52
+    },
+    {
+      "source": "data/op-latency/h200_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/dsa_generation_module_perf.parquet",
+      "sha256": "468e7ee01f76b8d0033352e009ece298941cf325670d2990fccd2f309cef5130",
+      "rows": 44
+    }
+  ],
+  "support_bytes": 14123
+}

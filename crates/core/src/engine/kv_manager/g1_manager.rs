@@ -23,6 +23,7 @@ use crate::engine::common::protocols::{KvEventPublishers, PrefillCost};
 use crate::engine::common::sequence::RequestSequence;
 
 use super::grouped_prefix::{AdmissionLimits, GroupedPrefixRules};
+use super::grouped_transfer::GroupedTransferRules;
 use super::vllm_backend::{
     BlockRequestLease, DecodeBlockReservation as VllmDecodeBlockReservation,
     DestinationReservation as VllmDestinationReservation,
@@ -68,6 +69,19 @@ impl StoreSourceSnapshot<'_> {
 }
 
 impl DestinationReservation {
+    pub(crate) fn fresh_source_reads(&self) -> impl Iterator<Item = SourceReuseDependency> + '_ {
+        self.inner.fresh_source_reads()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixed_transfer_bytes(&self, rules: &GroupedTransferRules, tokens: usize) -> u64 {
+        self.inner.fixed_transfer_bytes(rules, tokens)
+    }
+
+    pub(crate) fn grouped_local_prefix_tokens(&self) -> Option<usize> {
+        self.inner.grouped_local_prefix_tokens()
+    }
+
     pub(crate) fn transferable_prompt_tokens(&self, block_size: usize) -> usize {
         self.inner.transferable_prompt_tokens(block_size)
     }
@@ -87,8 +101,21 @@ impl G1Manager {
         self.inner.set_grouped_cache(groups);
     }
 
+    #[cfg(test)]
+    pub(crate) fn grouped_mut(&mut self) -> &mut GroupedKvPool {
+        self.inner.grouped_mut()
+    }
+
     pub(crate) fn grouped(&self) -> Option<&GroupedKvPool> {
         self.inner.grouped()
+    }
+
+    pub(crate) fn grouped_inflight_need(&self) -> u64 {
+        self.inner.grouped_inflight_need()
+    }
+
+    pub(crate) fn grouped_published_epoch(&self) -> u64 {
+        self.inner.grouped_published_epoch()
     }
 
     pub(crate) fn set_grouped_prefix_rules(
@@ -104,9 +131,34 @@ impl G1Manager {
         self.inner.grouped_prefix_rules()
     }
 
+    pub(crate) fn set_grouped_admission_limits(&mut self, limits: AdmissionLimits) {
+        self.inner.set_grouped_admission_limits(limits);
+    }
+
+    pub(crate) fn set_grouped_transfer_rules(&mut self, rules: GroupedTransferRules) {
+        self.inner.set_grouped_transfer_rules(rules);
+    }
+
+    /// The bytes of the whole sequence of `tokens` tokens in a byte-mode
+    /// pool, admission cap and state blocks included.
+    pub(crate) fn grouped_whole_sequence_bytes(&self, tokens: usize) -> u64 {
+        self.inner.grouped_whole_sequence_bytes(tokens)
+    }
+
+    /// The transfer rules of a grouped cache on a prefill or decode rank.
+    pub(crate) fn grouped_transfer(&self) -> Option<&GroupedTransferRules> {
+        self.inner.grouped_transfer()
+    }
+
     /// The whole-prompt blocks of `known_tokens` without a prefix hit.
     pub(crate) fn grouped_cold_admission_blocks(&self, known_tokens: usize) -> usize {
         self.inner.grouped_cold_admission_blocks(known_tokens)
+    }
+
+    /// The bytes that a grouped destination of `prompt_tokens` needs for its
+    /// loaded tokens. `None` without a grouped cache.
+    pub(crate) fn grouped_destination_required_bytes(&self, prompt_tokens: usize) -> Option<u64> {
+        self.inner.grouped_destination_required_bytes(prompt_tokens)
     }
 
     pub(crate) fn set_belady_oracle(&mut self, oracle: BeladyOracle) {
@@ -171,12 +223,38 @@ impl G1Manager {
         self.inner.state_reserved_blocks()
     }
 
+    pub(crate) fn begin_grouped_lookup_step(&mut self) {
+        self.inner.begin_grouped_lookup_step();
+    }
+
     pub(crate) fn begin_step(&mut self) {
         self.inner.begin_step();
     }
 
+    pub(crate) fn set_previous_pass_in_flight(&mut self, in_flight: bool) {
+        self.inner.set_previous_pass_in_flight(in_flight);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn previous_pass_in_flight(&self) -> bool {
+        self.inner.previous_pass_in_flight()
+    }
+
+    pub(crate) fn processed_tokens(
+        &self,
+        lease: &BlockRequestLease,
+        computed_before: usize,
+    ) -> usize {
+        self.inner.processed_tokens(lease, computed_before)
+    }
+
     pub(crate) fn release_grouped_copy_sources(&mut self) {
         self.inner.release_grouped_copy_sources();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn grouped_copy_source_count(&self) -> usize {
+        self.inner.grouped_copy_source_count()
     }
 
     pub(crate) fn accepts_sequence_length(&self, tokens: usize) -> bool {
@@ -334,6 +412,17 @@ impl G1Manager {
         self.inner.preempt_lease(owner, lease);
     }
 
+    /// Free the grouped blocks that an ending request of a prefill or decode
+    /// rank no longer needs, before its other blocks.
+    pub(crate) fn release_skipped_blocks(
+        &mut self,
+        owner: Uuid,
+        lease: &mut BlockRequestLease,
+        computed: usize,
+    ) {
+        self.inner.release_skipped_blocks(owner, lease, computed);
+    }
+
     pub(crate) fn finish_native(&mut self, owner: Uuid, lease: BlockRequestLease) {
         self.inner.finish_lease(owner, lease);
     }
@@ -366,20 +455,30 @@ impl G1Manager {
         self.inner.get_waiting_lease_prefill_cost(sequence, lease)
     }
 
+    /// What a request with `lease` still needs to hold its `tokens` tokens:
+    /// blocks in block mode, bytes in byte mode. 0 without grouped blocks.
+    pub(crate) fn grouped_remaining_need(&self, lease: &BlockRequestLease, tokens: usize) -> u64 {
+        self.inner.grouped_remaining_need(lease, tokens)
+    }
+
+    /// `local_prefill_need` is what the local prefills in flight still need.
+    /// A grouped destination keeps it free, and a linear one ignores it.
     pub(crate) fn reserve_native_destination_at(
         &mut self,
         owner: Uuid,
         sequence: &RequestSequence,
         lease: &BlockRequestLease,
         mode: DestinationReservationMode,
-        eviction_now_ms: Option<f64>,
+        local_prefill_need: u64,
+        lookup: &mut Option<crate::engine::PrefixCacheLookupCounts>,
     ) -> G1Acquire<DestinationReservation> {
         into_g1_acquire(self.inner.reserve_destination_lease(
             owner,
             sequence,
             lease,
             mode,
-            eviction_now_ms,
+            local_prefill_need,
+            lookup,
         ))
         .map(|inner| DestinationReservation { inner })
     }
@@ -464,15 +563,22 @@ impl G1Manager {
             .attach_store_source_dependency(owner, snapshot.inner, dependency);
     }
 
-    pub(crate) fn publish_host_pinned_event(&mut self, data: crate::engine::KvEventData) {
-        self.inner.publish_host_pinned_event(data);
+    pub(crate) fn publish_residency_event(
+        &mut self,
+        data: crate::engine::KvEventData,
+        tier: crate::engine::KvEventTier,
+        domain: crate::engine::KvEventDomain,
+    ) {
+        self.inner.publish_residency_event(data, tier, domain);
     }
 
     pub(crate) fn satisfy_native_source_dependency(
         &mut self,
         dependency: SourceReuseDependency,
+        retain_source_read: bool,
     ) -> bool {
-        self.inner.satisfy_source_reuse_dependency(dependency)
+        self.inner
+            .satisfy_source_reuse_dependency(dependency, retain_source_read)
     }
 
     pub(crate) fn is_native_source_dependency_pending(

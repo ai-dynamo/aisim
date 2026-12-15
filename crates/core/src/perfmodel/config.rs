@@ -134,7 +134,26 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 // - 30 (AFD): append four communication variants and the typed source-ordered
 //   pool execution plan; P2P fabric selectors and independent F-node width
 //   are part of the same positional wire-format change.
-pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 30;
+// - 31 (Kimi K3.1 DSA): DsaModuleOp carries an optional explicit sparse
+//   attention backend/cache layout at its tail. JSON defaults preserve legacy
+//   operators; positional bincode payloads from v30 must be rejected.
+// - 32 (KDA FPM state precision): KdaOp carries the observed recurrent dtype.
+//   Legacy JSON leaves FPM state precision unrecorded; v31 bincode is rejected.
+//   Kimi fused all-reduce appends tag 51 under v32. Both readers round-trip
+//   earlier v32 op encodings byte for byte. A pre-tag-51 reader rejects tag 51 at decode.
+//   A frozen-bytes test pinned a pre-tag-51 encoding until schema 33.
+//   Fused MoE appends tag 52 by the same rule. The preceding reader round-trips
+//   tag 51 and rejects tag 52. The newer reader can decode both. Tag 52 requires a fitted cell reference.
+// - 33 (MSA per-checkpoint architecture; claimed 32 on its branch while
+//   main's KDA state precision took 32, renumbered at merge): `MsaModuleOp`
+//   gained the checkpoint's own `architecture` between `scale_factor` and
+//   `num_heads` (positional bincode), so a Qwen QSA row resolves on its own
+//   identity instead of the hardcoded M3 one. The serde default covers JSON
+//   only; schema-32 bincode payloads are rejected.
+//   engine::spec::tests::v33_engine_spec_matches_frozen_bytes pins a v33
+//   encoding, and that v32 is refused.
+//   HostEmbedding appends tag 53 under v33 (same append-only positional rule).
+pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 33;
 
 /// Static engine identity and setup information carried by an
 /// [`crate::perfmodel::engine::spec::EngineSpec`].
@@ -234,8 +253,53 @@ pub struct EngineConfig {
     #[serde(default)]
     pub transfer_policy: Option<Vec<String>>,
 
+    /// Captured CUDA-graph decode batch sizes (strictly ascending positive
+    /// logical request counts). Empty disables CUDA-graph batch padding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cuda_graph_batch_sizes: Vec<u32>,
+
     #[serde(default)]
     pub extra: BTreeMap<String, String>,
+}
+
+/// Validate captured CUDA-graph batch sizes: strictly ascending positive
+/// integers whose packed verify width `size * (nextn + 1)` fits in `u32`,
+/// currently supported on TensorRT-LLM only.
+pub(crate) fn validate_cuda_graph_batch_sizes(
+    sizes: &[u32],
+    backend: &BackendKind,
+    nextn: u32,
+) -> Result<(), crate::AicError> {
+    if sizes.is_empty() {
+        return Ok(());
+    }
+    if *backend != BackendKind::Trtllm {
+        return Err(crate::AicError::InvalidEngineConfig(
+            "cuda_graph_batch_sizes is only supported on backend='trtllm'".into(),
+        ));
+    }
+    if sizes.contains(&0) {
+        return Err(crate::AicError::InvalidEngineConfig(
+            "cuda_graph_batch_sizes must contain only positive integers".into(),
+        ));
+    }
+    if sizes.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(crate::AicError::InvalidEngineConfig(
+            "cuda_graph_batch_sizes must be strictly ascending".into(),
+        ));
+    }
+    let verify_width = nextn.checked_add(1).ok_or_else(|| {
+        crate::AicError::InvalidEngineConfig(
+            "cuda_graph_batch_sizes verify width (nextn + 1) overflows u32".into(),
+        )
+    })?;
+    if sizes.iter().any(|&s| s.checked_mul(verify_width).is_none()) {
+        return Err(crate::AicError::InvalidEngineConfig(
+            "cuda_graph_batch_sizes entry multiplied by verify width (nextn + 1) overflows u32"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Per-op-file ordered source list, keyed by op-file basename. See

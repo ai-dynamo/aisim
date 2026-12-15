@@ -336,8 +336,8 @@ mod tests {
     ///
     /// ```text
     /// PYTHONPATH=src python3 -c "
-    /// from aisim.sdk.perf_database import PerfDatabase
-    /// from aisim.sdk import common
+    /// from aisim_core.sdk.perf_database import PerfDatabase
+    /// from aisim_core.sdk import common
     /// db = PerfDatabase('b200_sxm','sglang','0.5.10',
     ///                   systems_root='python/aisim/src/aisim_core/systems', database_mode='SOL')
     /// for nt, op in [(3,'pre'), (3,'post'), (3,'both'), (8,'pre')]:
@@ -359,10 +359,7 @@ mod tests {
     fn mhc_query_regime_routing() {
         // Structural routing over the three op lanes and an off-grid token
         // count. Math on synthetic grids in perf_interp; values in goldens.
-        let table = MhcTable::new(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../python/aisim/src/aisim_core/systems/data/b200_sxm/sglang/0.5.14"),
-        );
+        let table = MhcTable::new(crate::test_systems::path("data/b200_sxm/sglang/0.5.14"));
         for &(op, nt) in &[("pre", 3u32), ("post", 3), ("both", 3), ("pre", 8)] {
             let got = table
                 .query_module(op, nt, 4, 7168, &linear_sol)

@@ -1,6 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-FileCopyrightText: Copyright 2023-2026 SGLang Team
 // SPDX-License-Identifier: Apache-2.0
+// Hybrid checkpoint contract adapted and modified from SGLang (Apache-2.0).
+// Copyright 2023-2026 SGLang Team.
+// Source: https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/runtime_context.py
+// TensorRT-LLM 7a44720abe0f72f78f45a9db4cf95d1d443aec77 overlap-scheduler batch depth
+// adapted (Apache-2.0); see THIRD_PARTY_NOTICES.md.
+// See THIRD_PARTY_NOTICES.md for the complete source list and modification scope.
 // Modified behavioral adaptation of SGLang v0.5.22; see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
 // Modified native port of heterogeneous AFD/fabric behavior; source revision and
@@ -8,8 +14,9 @@
 // Source: https://github.com/LPhgh/aisimulate/tree/af56328c4ba7ffa1b8c42c8375244568c2e7bb8c
 // Copyright contributors to the vLLM project.
 // Modified Rust simulation of the vLLM v0.31.0
-// (db9527a46873454610df6dbedf79a36d6bf1a7f6) and v0.32.0
-// (5df63a7203cdb9328d824a27b682e77c7b9928be) grouped KV rules.
+// (db9527a46873454610df6dbedf79a36d6bf1a7f6), v0.32.0
+// (5df63a7203cdb9328d824a27b682e77c7b9928be) and v0.33.0
+// (4ba787ec9959e566d3b587a796dff07673324da5) grouped KV rules.
 // Immutable sources and license: THIRD_PARTY_NOTICES.md.
 
 //! Serializable engine configuration.
@@ -19,12 +26,16 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::engine::common::speculative::normalize_conditional_accept_rates;
+use crate::engine::common::speculative::{
+    TrtllmForcedAcceptance, normalize_conditional_accept_rates,
+};
 use crate::engine::handoff::TransferTimingMode;
 use crate::engine::host_offload::HostPolicy;
-use crate::engine::kv_manager::{GroupedPrefixRules, SourceReleaseOrder, VllmRuleVersion};
+use crate::engine::kv_manager::{
+    GroupedPrefixRules, GroupedTransferRules, SourceReleaseOrder, VllmRuleVersion,
+};
 use crate::engine::timing::{TimingModel, TimingModelConfig, built_in_timing_model};
-use crate::perfmodel::FpmCacheGroup;
+use crate::perfmodel::{FpmCacheGroup, FpmCacheKind};
 
 const DEFAULT_MAX_PREFILL_TOKENS: usize = 16_384;
 const DEFAULT_CHUNKED_PREFILL_SIZE: usize = 8_192;
@@ -286,6 +297,27 @@ pub enum PreemptionMode {
     Fifo,
 }
 
+/// How MTP/EAGLE verification rounds draw their accepted draft count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NextnAcceptanceSampling {
+    /// Each rank samples the conditional acceptance rates from its own seeded
+    /// stream (`aic_mtp_seed` plus the rank's seed offset).
+    #[default]
+    Independent,
+    /// TensorRT-LLM's forced acceptance
+    /// (`TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS`): a fixed pool indexed by
+    /// the forward counter and the row's generation slot, shared by every
+    /// attention-DP rank. The rates must encode a forced count.
+    TrtllmForced,
+}
+
+impl NextnAcceptanceSampling {
+    fn is_independent(&self) -> bool {
+        *self == Self::Independent
+    }
+}
+
 /// SGLang waiting-queue ordering.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -361,6 +393,9 @@ impl FrontendConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SglangConfig {
+    /// SGLang extra-buffer recurrent checkpoints required for hybrid prefix reuse.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mamba_cache: Option<SglangMambaCacheConfig>,
     /// Per-rank host KV cache for aggregated SGLang workers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hicache: Option<SglangHiCacheConfig>,
@@ -419,6 +454,7 @@ const fn default_vlm_cache_bytes() -> u64 {
 impl Default for SglangConfig {
     fn default() -> Self {
         Self {
+            mamba_cache: None,
             hicache: None,
             schedule_policy: SglangSchedulePolicy::Fifo,
             max_prefill_tokens: default_max_prefill_tokens(),
@@ -453,6 +489,83 @@ impl SglangConfig {
         ensure!(
             self.schedule_conservativeness.is_finite() && self.schedule_conservativeness >= 0.0,
             "sglang.schedule_conservativeness must be finite and non-negative"
+        );
+        Ok(())
+    }
+}
+
+/// Checkpoint geometry for SGLang's non-speculative `extra_buffer` Mamba cache.
+///
+/// Modified simulation contract from SGLang v0.5.20, revision
+/// 94602c9c2b7cbdb8efd5c52802dac6a1c180089e, `mamba_radix_cache.py` and
+/// `schedule_batch.py`. Copyright 2023-2024 SGLang Team and contributors,
+/// Apache-2.0. See THIRD_PARTY_NOTICES.md.
+/// State-pool pressure is rejected at runtime; checkpoint eviction is not modeled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SglangMambaCacheConfig {
+    #[serde(default = "default_mamba_prefill_interval")]
+    pub prefill_checkpoint_interval: usize,
+    #[serde(default = "default_mamba_decode_interval")]
+    pub decode_checkpoint_interval: usize,
+    /// Effective native `max_mamba_cache_size`, in state slots, including live requests.
+    pub max_states: usize,
+}
+
+const fn default_mamba_prefill_interval() -> usize {
+    64
+}
+
+const fn default_mamba_decode_interval() -> usize {
+    256
+}
+
+impl SglangMambaCacheConfig {
+    fn validate(&self, engine: &EngineConfig) -> Result<()> {
+        ensure!(
+            engine.backend == Backend::Sglang && engine.worker_type == WorkerType::Aggregated,
+            "sglang.mamba_cache requires backend=sglang and worker_type=aggregated"
+        );
+        ensure!(
+            engine.enable_prefix_caching,
+            "sglang.mamba_cache requires enable_prefix_caching=true"
+        );
+        ensure!(
+            engine.aic_nextn.is_none(),
+            "sglang.mamba_cache does not support speculative decoding"
+        );
+        ensure!(
+            engine.sglang.hicache.is_none()
+                && engine.native_host_offload.is_none()
+                && engine.g3_offload.is_none(),
+            "sglang.mamba_cache does not support host or G3 offload"
+        );
+        ensure!(
+            !engine.emit_kv_events,
+            "sglang.mamba_cache does not support KV events"
+        );
+        ensure!(
+            engine.sglang.swa_prefix_tails.is_none(),
+            "sglang.mamba_cache does not support SWA prefix tails"
+        );
+        ensure!(
+            self.prefill_checkpoint_interval > 0
+                && engine.block_size > 0
+                && self
+                    .prefill_checkpoint_interval
+                    .is_multiple_of(engine.block_size),
+            "sglang.mamba_cache.prefill_checkpoint_interval must be a positive multiple of block_size"
+        );
+        ensure!(
+            self.decode_checkpoint_interval > 0
+                && self
+                    .decode_checkpoint_interval
+                    .is_multiple_of(self.prefill_checkpoint_interval),
+            "sglang.mamba_cache.decode_checkpoint_interval must be a positive multiple of prefill_checkpoint_interval"
+        );
+        ensure!(
+            self.max_states >= 4,
+            "sglang.mamba_cache.max_states must fit three active state slots and one cached checkpoint"
         );
         Ok(())
     }
@@ -639,14 +752,149 @@ pub struct KvcrConfig {
     /// Per-source-rank bandwidth in decimal GB/s, shared by the rank's GPUs
     /// and by concurrent pulls from it. Zero is unlimited.
     pub bandwidth_gbps: f64,
+    /// Host memory KVCR owns on each rank, behind the rank's own G2. Unset:
+    /// KVCR only moves blocks between the ranks' G2 caches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_g2: Option<KvcrLocalG2Config>,
+    /// Local disk KVCR owns on each rank, behind `local_g2`: a block that
+    /// memory evicts is written here instead of dropped. Unset: no disk tier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub g3: Option<KvcrG3Config>,
+}
+
+/// KVCR-owned disk cache of one rank (KVCR's `g3`). The timing defaults are
+/// what a B200 node's local NVMe gave through NIXL's POSIX backend.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KvcrG3Config {
+    /// Capacity of each rank, in blocks of the rank's G2.
+    pub num_blocks: usize,
+    /// Fixed delay of each read and each write.
+    #[serde(default = "default_g3_latency_ms")]
+    pub latency_to_first_byte_ms: f64,
+    /// Rate of reads into the rank's G2, in decimal GB/s. Zero is unlimited.
+    #[serde(default = "default_g3_read_bandwidth_gbps")]
+    pub read_bandwidth_gbps: f64,
+    /// Rate of writes from KVCR-owned memory, in decimal GB/s. Zero is
+    /// unlimited.
+    #[serde(default = "default_g3_write_bandwidth_gbps")]
+    pub write_bandwidth_gbps: f64,
+    /// How long a block of a completed store waits for room in KVCR-owned
+    /// memory before KVCR gives it up (KVCR's `operation_timeout_ms`).
+    #[serde(default = "default_g3_spill_timeout_ms")]
+    pub spill_timeout_ms: f64,
+}
+
+fn default_g3_latency_ms() -> f64 {
+    3.0
+}
+
+fn default_g3_read_bandwidth_gbps() -> f64 {
+    5.0
+}
+
+fn default_g3_write_bandwidth_gbps() -> f64 {
+    0.8
+}
+
+fn default_g3_spill_timeout_ms() -> f64 {
+    1000.0
+}
+
+impl KvcrG3Config {
+    /// `num_blocks` of disk with the default timing.
+    pub fn new(num_blocks: usize) -> Self {
+        Self {
+            num_blocks,
+            latency_to_first_byte_ms: default_g3_latency_ms(),
+            read_bandwidth_gbps: default_g3_read_bandwidth_gbps(),
+            write_bandwidth_gbps: default_g3_write_bandwidth_gbps(),
+            spill_timeout_ms: default_g3_spill_timeout_ms(),
+        }
+    }
+}
+
+/// KVCR-owned host memory of one rank (vLLM's `secondary_g2_slots`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KvcrLocalG2Config {
+    /// Capacity of each rank, in blocks of the rank's G2.
+    pub num_blocks: usize,
+    #[serde(default)]
+    pub policy: KvcrLocalG2Policy,
+    /// Rate of the copies between the rank's G2 and this memory, in decimal
+    /// GB/s. Zero is unlimited.
+    #[serde(default = "default_local_g2_copy_bandwidth_gbps")]
+    pub copy_bandwidth_gbps: f64,
+}
+
+fn default_local_g2_copy_bandwidth_gbps() -> f64 {
+    6.0
+}
+
+impl KvcrLocalG2Config {
+    /// `num_blocks` of memory with the default policy and copy rate.
+    pub fn new(num_blocks: usize) -> Self {
+        Self {
+            num_blocks,
+            policy: KvcrLocalG2Policy::default(),
+            copy_bandwidth_gbps: default_local_g2_copy_bandwidth_gbps(),
+        }
+    }
+}
+
+/// Which block KVCR-owned memory drops when it is full.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KvcrLocalG2Policy {
+    /// Least recently used; later prompt blocks first among equals.
+    #[default]
+    Lru,
+    /// Stored longest ago; a promotion queues its blocks again.
+    Fifo,
 }
 
 impl KvcrConfig {
     pub(crate) fn validate(&self) -> Result<()> {
-        for value in [self.latency_to_first_byte_ms, self.bandwidth_gbps] {
+        let copy_gbps = self
+            .local_g2
+            .as_ref()
+            .map(|local| local.copy_bandwidth_gbps);
+        let g3 = self.g3.as_ref();
+        let g3_timing = g3.into_iter().flat_map(|g3| {
+            [
+                g3.latency_to_first_byte_ms,
+                g3.read_bandwidth_gbps,
+                g3.write_bandwidth_gbps,
+                g3.spill_timeout_ms,
+            ]
+        });
+        for value in [self.latency_to_first_byte_ms, self.bandwidth_gbps]
+            .into_iter()
+            .chain(copy_gbps)
+            .chain(g3_timing)
+        {
             ensure!(
                 value.is_finite() && value >= 0.0,
                 "kvcr timing must be finite and non-negative"
+            );
+        }
+        ensure!(
+            self.local_g2
+                .as_ref()
+                .is_none_or(|local| local.num_blocks > 0),
+            "kvcr.local_g2.num_blocks must be positive; omit local_g2 to disable it"
+        );
+        if let Some(g3) = g3 {
+            // KVCR writes to disk only what its memory evicts.
+            ensure!(self.local_g2.is_some(), "kvcr.g3 requires kvcr.local_g2");
+            ensure!(
+                g3.num_blocks > 0,
+                "kvcr.g3.num_blocks must be positive; omit g3 to disable it"
+            );
+            ensure!(
+                g3.spill_timeout_ms > 0.0,
+                "kvcr.g3.spill_timeout_ms must be positive"
             );
         }
         Ok(())
@@ -657,7 +905,9 @@ impl Default for KvcrConfig {
     fn default() -> Self {
         Self {
             latency_to_first_byte_ms: 1.0,
-            bandwidth_gbps: 50.0,
+            bandwidth_gbps: 32.0,
+            local_g2: None,
+            g3: None,
         }
     }
 }
@@ -736,6 +986,7 @@ impl G2Connector {
                 reranks_at_finish: false,
                 preemption_waits_for_all: false,
                 admits_kv_holders_first: false,
+                polled_load_start: None,
             },
             Self::OffloadingV032 => ConnectorRules {
                 policy: HostPolicy::Ranked,
@@ -751,6 +1002,7 @@ impl G2Connector {
                 reranks_at_finish: true,
                 preemption_waits_for_all: false,
                 admits_kv_holders_first: true,
+                polled_load_start: Some(LoadCopyStart::PassEnd),
             },
             Self::SimpleCpuV032 => ConnectorRules {
                 policy: HostPolicy::FreeQueue,
@@ -766,6 +1018,7 @@ impl G2Connector {
                 reranks_at_finish: false,
                 preemption_waits_for_all: true,
                 admits_kv_holders_first: true,
+                polled_load_start: Some(LoadCopyStart::LaunchEnd),
             },
         }
     }
@@ -811,8 +1064,26 @@ pub(crate) struct ConnectorRules {
     pub(crate) preemption_waits_for_all: bool,
     /// The scheduler admits a waiting request that holds G1 for a load
     /// before every other waiter (`kv_holding_waiting`). Otherwise skipped
-    /// requests keep the order of their first skip (`skipped_waiting`).
+    /// requests keep the order of their first skip (`skipped_waiting`), and
+    /// one that must wait for room yields to those that hold G1 for a load.
     pub(crate) admits_kv_holders_first: bool,
+    /// Under `launch`, a finished load waits for a later pass to poll the
+    /// connector, and its copy starts at this point of the pass that issued
+    /// it. `None`: the load is seen when its copy ends.
+    pub(crate) polled_load_start: Option<LoadCopyStart>,
+}
+
+/// When a load's copy starts, relative to the pass that issued it. The
+/// connector submits it after the pass's launch, in vLLM's post-forward, and
+/// runs copies one at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoadCopyStart {
+    /// When the launch ends: a copy thread copies the pass's loads as one
+    /// batch, without waiting for compute, and reports them together.
+    LaunchEnd,
+    /// When the pass's GPU work ends: each load is its own copy on a stream
+    /// that waits for compute.
+    PassEnd,
 }
 
 const DEFAULT_SHARED_HOST_OFFLOAD_BANDWIDTH_GBPS: f64 = 80.0;
@@ -946,7 +1217,10 @@ impl NativeHostOffloadConfig {
 ///
 /// vLLM decides and launches pass k+1 before it returns pass k's outputs, so a
 /// pass's outputs leave once the next pass is launched, and a request joins the
-/// first pass decided after it arrives.
+/// first pass decided after it arrives. With an `offloading_v0_32` or
+/// `simple_cpu_v0_32` CPU tier, a finished load is admitted only after vLLM
+/// (Model Runner V2) polls the connector. With MTP and G2, launch timing
+/// requires a recurrent state cache and `disable_eagle_block_drop`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PassLaunchConfig {
@@ -1082,7 +1356,7 @@ pub struct EngineConfig {
     /// Optional prompt-plus-output token limit for every backend.
     /// Prompts at or above the limit are rejected; generation stops at the limit.
     /// For afd, None preserves the undeclared memory window; EngineFactory
-    /// derives the runtime scheduler limit from the provider's isl + osl.
+    /// derives the runtime scheduler limit with role-specific SGLang headroom.
     pub max_model_len: Option<usize>,
     /// Maximum concurrently runnable sequences. JSON null removes the explicit
     /// limit; SGLang then derives its request capacity from KV and context size.
@@ -1104,9 +1378,11 @@ pub struct EngineConfig {
     /// Includes chunk continuation and idle rounds; zero disables the interval.
     #[serde(default)]
     pub prefill_decode_interval: usize,
-    /// vLLM `--async-scheduling`. The engine then keeps a second batch queued
-    /// behind the running one, which a request arriving at a busy engine
-    /// misses. `None` selects vLLM's default: on, except with ngram drafts.
+    /// vLLM `--async-scheduling` or TensorRT-LLM's overlap scheduler
+    /// (`disable_overlap_scheduler: false`). The engine keeps a second batch
+    /// committed behind the running one. vLLM defaults to async scheduling
+    /// except with ngram drafts or MTP and G2 without a recurrent state cache.
+    /// TensorRT-LLM defaults to async on aggregated and decode workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub async_scheduling: Option<bool>,
     /// vLLM async scheduling's CPU launch costs: a pass's outputs leave once
@@ -1115,6 +1391,8 @@ pub struct EngineConfig {
     /// A rank holds the outputs until the driver releases them through
     /// `GeneralizedMockerEngine::take_due_emissions`, as offline replay does;
     /// other drivers must leave this unset.
+    /// With `offloading_v0_32` or `simple_cpu_v0_32`, Model Runner V2 polls
+    /// for completed loads. See [`PassLaunchConfig`] for the MTP restriction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<PassLaunchConfig>,
     /// Whether complete blocks remain reusable after request release.
@@ -1129,6 +1407,9 @@ pub struct EngineConfig {
     /// Additional divisor applied to decode latency.
     #[serde(default = "default_one")]
     pub decode_speedup_ratio: f64,
+    /// Assumed watts per GPU during in-pass attention-DP rank wait.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_power_w: Option<f64>,
     /// Later pipeline stages a prefill forward still crosses after its pass retires (PP size - 1
     /// on a PP prefill worker, whose passes retire at the per-stage rate); delays the KV handoff.
     #[serde(default)]
@@ -1144,6 +1425,13 @@ pub struct EngineConfig {
     /// Base seed for deterministic worker-local MTP acceptance sampling.
     #[serde(default = "default_aic_mtp_seed")]
     pub aic_mtp_seed: u64,
+    /// How verification rounds draw accepted drafts; see
+    /// [`NextnAcceptanceSampling`].
+    #[serde(
+        default,
+        skip_serializing_if = "NextnAcceptanceSampling::is_independent"
+    )]
+    pub nextn_acceptance_sampling: NextnAcceptanceSampling,
     /// vLLM `speculative_config.disable_eagle_block_drop`: MTP keeps the
     /// non-speculative prefix-cache rules (no trailing-block drop).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1168,8 +1456,9 @@ pub struct EngineConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kv_cache_capacity_bytes: Option<u64>,
     /// vLLM release whose grouped-cache rules this rank follows. A rank with
-    /// `kv_cache_groups` and `enable_prefix_caching` must set it to `0.31.0`
-    /// or `0.32.0`. A grouped rank with prefix caching off does not read it.
+    /// `kv_cache_groups` and `enable_prefix_caching`, and a grouped prefill or
+    /// decode rank, must set it to `0.31.0`, `0.32.0` or `0.33.0`. A grouped
+    /// aggregated rank with prefix caching off ignores this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vllm_version: Option<String>,
     /// Optional framework-native host-offload simulation.
@@ -1180,6 +1469,9 @@ pub struct EngineConfig {
     /// Optional KVCR peer G2 fetch. Replay-owned.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kvcr: Option<crate::engine::KvcrConfig>,
+    /// Optional external KV manager reached through a connector worker.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_connector: Option<crate::engine::KvConnectorConfig>,
     /// Optional manual vLLM G1 token/state cache configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_cache: Option<StateCacheConfig>,
@@ -1255,6 +1547,8 @@ struct EngineConfigWire {
     #[serde(default = "default_one")]
     decode_speedup_ratio: f64,
     #[serde(default)]
+    wait_power_w: Option<f64>,
+    #[serde(default)]
     pipeline_fill_passes: f64,
     #[serde(default)]
     aic_nextn: Option<usize>,
@@ -1262,6 +1556,8 @@ struct EngineConfigWire {
     aic_nextn_accept_rates: Option<String>,
     #[serde(default = "default_aic_mtp_seed")]
     aic_mtp_seed: u64,
+    #[serde(default)]
+    nextn_acceptance_sampling: NextnAcceptanceSampling,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     disable_eagle_block_drop: bool,
     #[serde(default)]
@@ -1292,6 +1588,8 @@ struct EngineConfigWire {
     g3_offload: Option<crate::engine::G3OffloadConfig>,
     #[serde(default)]
     kvcr: Option<crate::engine::KvcrConfig>,
+    #[serde(default)]
+    kv_connector: Option<crate::engine::KvConnectorConfig>,
     #[serde(default)]
     kv_transfer_bandwidth: Option<f64>,
     #[serde(default)]
@@ -1344,10 +1642,12 @@ impl<'de> Deserialize<'de> for EngineConfig {
             enable_chunked_prefill: wire.enable_chunked_prefill,
             speedup_ratio: wire.speedup_ratio,
             decode_speedup_ratio: wire.decode_speedup_ratio,
+            wait_power_w: wire.wait_power_w,
             pipeline_fill_passes: wire.pipeline_fill_passes,
             aic_nextn: wire.aic_nextn,
             aic_nextn_accept_rates: wire.aic_nextn_accept_rates,
             aic_mtp_seed: wire.aic_mtp_seed,
+            nextn_acceptance_sampling: wire.nextn_acceptance_sampling,
             disable_eagle_block_drop: wire.disable_eagle_block_drop,
             worker_type: wire.worker_type,
             preemption_mode: wire.preemption_mode,
@@ -1361,6 +1661,7 @@ impl<'de> Deserialize<'de> for EngineConfig {
             native_host_offload: wire.native_host_offload,
             g3_offload: wire.g3_offload,
             kvcr: wire.kvcr,
+            kv_connector: wire.kv_connector,
             state_cache: wire.state_cache,
             prefix_match_unit: wire.prefix_match_unit,
             kv_transfer_bandwidth: wire.kv_transfer_bandwidth,
@@ -1396,10 +1697,12 @@ impl Default for EngineConfig {
             enable_chunked_prefill: true,
             speedup_ratio: 1.0,
             decode_speedup_ratio: 1.0,
+            wait_power_w: None,
             pipeline_fill_passes: 0.0,
             aic_nextn: None,
             aic_nextn_accept_rates: None,
             aic_mtp_seed: default_aic_mtp_seed(),
+            nextn_acceptance_sampling: NextnAcceptanceSampling::Independent,
             disable_eagle_block_drop: false,
             worker_type: WorkerType::Aggregated,
             preemption_mode: PreemptionMode::Lifo,
@@ -1413,6 +1716,7 @@ impl Default for EngineConfig {
             native_host_offload: None,
             g3_offload: None,
             kvcr: None,
+            kv_connector: None,
             state_cache: None,
             prefix_match_unit: None,
             kv_transfer_bandwidth: None,
@@ -1437,15 +1741,54 @@ impl EngineConfig {
             && let TimingModelConfig::External { provider, config } = &self.timing_model
             && matches!(provider.as_str(), "afd" | "aic-afd")
         {
-            self.max_model_len = Some(Self::afd_workload_window(config)?);
+            let (isl, osl) = Self::afd_workload_lengths(config)?;
+            // SGLang reserves positions for admission and generation. Keep
+            // these runtime limits separate from workload-sized KV memory.
+            let required_window = match self.worker_type {
+                WorkerType::Prefill => isl + 7,
+                WorkerType::Decode => isl + osl + 2,
+                WorkerType::Aggregated => (isl + 7).max(isl + osl + 2),
+            };
+            let window = match self.worker_type {
+                // Native traffic can differ from the provider's reference
+                // lengths. Retain the previous isl+osl admission range.
+                WorkerType::Prefill => required_window.max(isl + osl),
+                _ => required_window,
+            };
+            self.max_model_len =
+                Some(usize::try_from(window).context("AFD scheduler window exceeds usize range")?);
         }
         self.validate()?;
         Ok(self)
     }
 
-    /// Read only the AFD workload needed to resolve an undeclared scheduler
-    /// window. Borrowing the descriptor avoids cloning the model/estimator data.
+    /// Capture the omitted-window policy before resolving the runtime window.
+    /// Timing reference lengths need not describe the requests being replayed.
+    pub(crate) fn afd_request_kv_capacity(&self) -> Result<Option<usize>> {
+        if self.max_model_len.is_none()
+            && self.afd.is_some()
+            && matches!(&self.timing_model, TimingModelConfig::External { provider, .. }
+                if matches!(provider.as_str(), "afd" | "aic-afd"))
+        {
+            Ok(Some(
+                self.num_gpu_blocks
+                    .checked_mul(self.block_size)
+                    .context("AFD KV capacity exceeds usize range")?,
+            ))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Recognize legacy scheduler declarations, which omitted headroom.
+    #[cfg(any(feature = "python", test))]
     pub(crate) fn afd_workload_window(timing: &serde_json::Value) -> Result<usize> {
+        let (isl, osl) = Self::afd_workload_lengths(timing)?;
+        usize::try_from(isl + osl).context("AFD workload window exceeds usize range")
+    }
+
+    /// Borrow the workload without cloning the model/estimator descriptor.
+    fn afd_workload_lengths(timing: &serde_json::Value) -> Result<(u64, u64)> {
         #[derive(Deserialize)]
         struct Workload {
             isl: u32,
@@ -1456,8 +1799,7 @@ impl EngineConfig {
             workload.isl > 0 && workload.osl > 0,
             "AFD isl/osl must be positive"
         );
-        usize::try_from(u64::from(workload.isl) + u64::from(workload.osl))
-            .context("AFD scheduler window exceeds usize range")
+        Ok((u64::from(workload.isl), u64::from(workload.osl)))
     }
 
     /// The public G2 exception requires the complete canonical cost identity;
@@ -1523,17 +1865,89 @@ impl EngineConfig {
     /// two with async scheduling and one without. Engine replay does not model
     /// pipeline parallelism, which would raise this depth. MTP with G2 runs
     /// synchronously, except with a recurrent state cache.
+    ///
+    /// TensorRT-LLM's overlap scheduler keeps the same two batches: iteration
+    /// k+1 schedules and launches its batch before it waits for pass k and
+    /// processes pass k's outputs (`PyExecutor._executor_loop_overlap`).
     pub(crate) fn max_concurrent_batches(&self) -> usize {
-        if self.backend == Backend::Vllm
-            && self.async_scheduling != Some(false)
-            && !(self.native_host_offload.is_some()
-                && self.aic_nextn.is_some()
-                && !self.has_recurrent_state())
+        let overlapped = match self.backend {
+            Backend::Vllm => {
+                self.async_scheduling != Some(false)
+                    && !(self.native_host_offload.is_some()
+                        && self.aic_nextn.is_some()
+                        && !self.has_recurrent_state())
+            }
+            Backend::Trtllm => self
+                .async_scheduling
+                .unwrap_or(self.worker_type != WorkerType::Prefill),
+            Backend::Sglang => false,
+        };
+        if overlapped { 2 } else { 1 }
+    }
+
+    /// The gate of a grouped prefill or decode rank. `VllmCore` construction
+    /// builds `GroupedTransferRules` for such a rank to price its handoff. The
+    /// rules follow vLLM 0.31.0, 0.32.0 and 0.33.0, read the marker and the
+    /// transfer bytes of every group, and count the handoff in full-attention
+    /// blocks of one size.
+    fn validate_grouped_transfer(&self) -> Result<()> {
+        // The transfer rules name their own versions, so a later row of the
+        // rule table of prefix caching does not open P/D alone.
+        let version = self
+            .vllm_version
+            .as_deref()
+            .and_then(VllmRuleVersion::parse);
+        ensure!(
+            matches!(
+                version,
+                Some(
+                    VllmRuleVersion::V0_31_0 | VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0
+                )
+            ),
+            "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0 or 0.33.0"
+        );
+        // vLLM 0.33.0 applies the interval without data parallelism (v0.33
+        // `sched/scheduler.py:396-425`, `:780-791`), with prefix caching on
+        // or off. Replay applies it only for an attention DP size above 1.
+        ensure!(
+            version != Some(VllmRuleVersion::V0_33_0) || self.prefill_schedule_interval == 1,
+            "kv_cache_groups with worker_type=prefill or decode on vLLM 0.33.0 require prefill_schedule_interval=1; vLLM 0.33.0 holds prefills at attention DP size 1 too, and replay does not model that"
+        );
+        ensure!(
+            self.kv_cache_groups.iter().all(|group| {
+                group.prefix_cacheable.is_some() && group.transfer_bytes_per_block.is_some()
+            }),
+            "kv_cache_groups with worker_type=prefill or decode require every group to declare prefix_cacheable and transfer_bytes_per_block; supply connector transfer bytes for each group from evidence for this vLLM version"
+        );
+        // A sliding-window attention group that opts out of prefix caching
+        // is a bounded replay window (`SlidingWindowMLASpec`, V31
+        // `kvi:949-955`, V32 `kvi:968-974`). Its transfer rule is not
+        // modeled: vLLM 0.32.0 leaves one prompt token to the decode rank
+        // for it (V32 `nixl/base_scheduler.py:103-107`, `:379-394`), and
+        // vLLM 0.31.0 floors the loaded tokens to a block and computes the
+        // window again (V31 `sched:963-972`, `:3087-3094`). A ring is a state
+        // group.
+        ensure!(
+            !self.kv_cache_groups.iter().any(|group| {
+                group.kind == FpmCacheKind::Attention
+                    && group.sliding_window.is_some()
+                    && group.prefix_cacheable == Some(false)
+            }),
+            "kv_cache_groups with worker_type=prefill or decode do not model a sliding-window attention group with prefix_cacheable=false; describe a ring buffer as a state group with blocks_per_request: 1 and prefix_cacheable: false, and replay a bounded replay window on an aggregated rank with prefix caching off"
+        );
+        let rules = GroupedTransferRules::new(&self.kv_cache_groups)?;
+        if self.worker_type == WorkerType::Prefill
+            && let Some(rate) = self.kv_transfer_bandwidth.filter(|&rate| rate > 0.0)
         {
-            2
-        } else {
-            1
+            // Even the first nonempty handoff must have a representable duration.
+            // Replay also checks the actual source payload at the handoff boundary.
+            ensure!(
+                (rate * 1e9).is_finite()
+                    && super::transfer_delay_ms(rules.payload_bytes(1, 0) as f64, rate).is_finite(),
+                "grouped kv_transfer_bandwidth produces an unrepresentable transfer duration"
+            );
         }
+        Ok(())
     }
 
     /// The grouped prefix-caching gate. Every group declares whether it
@@ -1541,10 +1955,12 @@ impl EngineConfig {
     /// version are set, the rule table accepts the groups, and the pool
     /// holds the full prompt of `max_model_len` plus the state blocks of one
     /// request, summed per group as vLLM's startup check does (v0.31
-    /// `kv_cache_utils.py:938-942`, v0.32 `:1043-1047`). The preemption order
-    /// is vLLM's: under the `fcfs` policy the victim is the last running
-    /// request (v0.31 `scheduler.py:771`, `:803`, v0.32 `:802`, `:834`), and
-    /// no vLLM policy takes the first running request by position.
+    /// `kv_cache_utils.py:938-942`, v0.32 `:1043-1047`, v0.33
+    /// `kv_cache_planning.py:90-94`). The preemption order is vLLM's: under
+    /// the `fcfs` policy the victim is the last running request (v0.31
+    /// `scheduler.py:771`, `:803`, v0.32 `:802`, `:834`, v0.33 `:938`,
+    /// `:970`), and no vLLM policy takes the first running request by
+    /// position.
     fn validate_grouped_prefix_caching(&self) -> Result<()> {
         ensure!(
             self.preemption_mode == PreemptionMode::Lifo,
@@ -1577,9 +1993,16 @@ impl EngineConfig {
             .and_then(VllmRuleVersion::parse)
         else {
             bail!(
-                "kv_cache_groups with enable_prefix_caching=true require vllm_version 0.31.0 or 0.32.0"
+                "kv_cache_groups with enable_prefix_caching=true require vllm_version 0.31.0, 0.32.0 or 0.33.0"
             );
         };
+        // vLLM 0.33.0 applies the interval without data parallelism (v0.33
+        // `sched/scheduler.py:396-425`, `:780-791`). Replay applies it only
+        // for an attention DP size above 1.
+        ensure!(
+            version != VllmRuleVersion::V0_33_0 || self.prefill_schedule_interval == 1,
+            "grouped prefix caching on vLLM 0.33.0 requires prefill_schedule_interval=1; vLLM 0.33.0 holds prefills at attention DP size 1 too, and replay does not model that"
+        );
         let rules = GroupedPrefixRules::new(groups, unit, version)?;
         // vLLM always sizes the pool with a model length.
         let Some(max_model_len) = self.max_model_len else {
@@ -1597,6 +2020,24 @@ impl EngineConfig {
             "kv_cache_groups with enable_prefix_caching=true need capacity for the full prompt of max_model_len plus the state blocks of one request"
         );
         Ok(())
+    }
+
+    /// Whether vLLM would run this engine's KV connector steps in the engine
+    /// process while it keeps a second batch committed. vLLM steps its worker
+    /// in process only with one rank in all: one tensor-parallel and one
+    /// attention-DP rank (pipeline parallelism is not modeled). A connector
+    /// load or save then blocks the engine thread. An engine whose driver
+    /// does not state the tensor-parallel size is taken to use worker
+    /// processes.
+    pub(crate) fn kv_connector_runs_in_process(
+        &self,
+        tensor_parallel_size: Option<u32>,
+        dp_size: u32,
+    ) -> bool {
+        self.kv_connector.is_some()
+            && tensor_parallel_size == Some(1)
+            && dp_size == 1
+            && self.max_concurrent_batches() == 2
     }
 
     fn validate_state_cache(&self) -> Result<()> {
@@ -1730,6 +2171,9 @@ impl EngineConfig {
     /// Validate rank configuration without constructing a scheduler or timing provider.
     pub fn validate(&self) -> Result<()> {
         self.validate_state_cache()?;
+        if let Some(mamba) = &self.sglang.mamba_cache {
+            mamba.validate(self)?;
+        }
         if let Some(hicache) = &self.sglang.hicache {
             hicache.validate(self)?;
         }
@@ -1767,13 +2211,14 @@ impl EngineConfig {
             "prefill_decode_interval is supported only for backend=sglang"
         );
         ensure!(
-            self.backend == Backend::Vllm || self.async_scheduling.is_none(),
-            "async_scheduling is supported only for backend=vllm"
+            matches!(self.backend, Backend::Vllm | Backend::Trtllm)
+                || self.async_scheduling.is_none(),
+            "async_scheduling is supported only for backend=vllm or backend=trtllm"
         );
         if let Some(launch) = &self.launch {
             launch.validate()?;
             ensure!(
-                self.max_concurrent_batches() > 1,
+                self.backend == Backend::Vllm && self.max_concurrent_batches() > 1,
                 "launch requires vLLM async_scheduling"
             );
             ensure!(
@@ -1859,6 +2304,11 @@ impl EngineConfig {
             "decode_speedup_ratio must be finite and non-negative"
         );
         ensure!(
+            self.wait_power_w
+                .is_none_or(|watts| watts.is_finite() && watts >= 0.0),
+            "wait_power_w must be finite and non-negative"
+        );
+        ensure!(
             self.pipeline_fill_passes.is_finite()
                 && self.pipeline_fill_passes >= 0.0
                 && self.pipeline_fill_passes.fract() == 0.0,
@@ -1869,7 +2319,29 @@ impl EngineConfig {
             "pipeline_fill_passes must be at most {MAX_PIPELINE_FILL_PASSES}"
         );
         if let Some(nextn) = self.aic_nextn {
-            normalize_conditional_accept_rates(nextn, self.aic_nextn_accept_rates.as_deref())?;
+            let rates =
+                normalize_conditional_accept_rates(nextn, self.aic_nextn_accept_rates.as_deref())?;
+            if self.nextn_acceptance_sampling == NextnAcceptanceSampling::TrtllmForced {
+                ensure!(
+                    self.backend == Backend::Trtllm,
+                    "nextn_acceptance_sampling=trtllm_forced requires backend=trtllm"
+                );
+                ensure!(
+                    self.aic_nextn_accept_rates
+                        .as_deref()
+                        .is_some_and(|rates| !rates.trim().is_empty()),
+                    "nextn_acceptance_sampling=trtllm_forced requires explicit aic_nextn_accept_rates"
+                );
+                TrtllmForcedAcceptance::from_conditional_rates(&rates)?;
+            }
+            // TensorRT-LLM verifies a whole draft round or none, so a smaller
+            // budget would never schedule a generation step.
+            ensure!(
+                self.backend != Backend::Trtllm
+                    || self.worker_type == WorkerType::Prefill
+                    || self.max_num_batched_tokens > nextn,
+                "backend=trtllm with aic_nextn requires max_num_batched_tokens of at least aic_nextn + 1, one whole verification round"
+            );
             ensure!(
                 self.decode_speedup_ratio == 1.0,
                 "aic_nextn requires decode_speedup_ratio=1.0 because MTP output acceleration is modeled by burst sampling"
@@ -1882,6 +2354,10 @@ impl EngineConfig {
             ensure!(
                 !self.disable_eagle_block_drop,
                 "disable_eagle_block_drop requires aic_nextn"
+            );
+            ensure!(
+                self.nextn_acceptance_sampling == NextnAcceptanceSampling::Independent,
+                "nextn_acceptance_sampling=trtllm_forced requires aic_nextn"
             );
         }
         ensure!(
@@ -1925,8 +2401,8 @@ impl EngineConfig {
             );
         } else {
             ensure!(
-                self.backend == Backend::Vllm && self.worker_type == WorkerType::Aggregated,
-                "kv_cache_groups currently require backend=vllm and worker_type=aggregated"
+                self.backend == Backend::Vllm,
+                "kv_cache_groups currently require backend=vllm"
             );
             ensure!(
                 self.native_host_offload.is_none() && self.g3_offload.is_none(),
@@ -1942,8 +2418,7 @@ impl EngineConfig {
             );
             ensure!(
                 self.kv_cache_bytes_per_token.is_none()
-                    && self.kv_transfer_bytes_per_token.is_none()
-                    && self.kv_transfer_bandwidth.is_none(),
+                    && self.kv_transfer_bytes_per_token.is_none(),
                 "kv_cache_groups cannot use linear cache or KV transfer byte geometry"
             );
             ensure!(
@@ -1955,6 +2430,9 @@ impl EngineConfig {
             for group in &self.kv_cache_groups {
                 group.validate()?;
                 ensure!(names.insert(&group.name), "duplicate KV cache group name");
+            }
+            if self.worker_type != WorkerType::Aggregated {
+                self.validate_grouped_transfer()?;
             }
             if self.enable_prefix_caching {
                 self.validate_grouped_prefix_caching()?;
@@ -1970,9 +2448,10 @@ impl EngineConfig {
                 host.connector.is_default(),
                 "g3_offload requires host_offload.connector=offloading_v0_24"
             );
+            // A decode worker starts from the transferred prefix.
             ensure!(
-                self.worker_type == WorkerType::Aggregated,
-                "g3_offload is supported only for worker_type=aggregated"
+                self.worker_type != WorkerType::Decode,
+                "g3_offload supports aggregated and prefill workers only"
             );
         }
         if let Some(kvcr) = &self.kvcr {
@@ -1996,6 +2475,40 @@ impl EngineConfig {
             ensure!(
                 self.worker_type != WorkerType::Decode,
                 "kvcr supports aggregated and prefill workers only"
+            );
+        }
+        if let Some(kv_connector) = &self.kv_connector {
+            kv_connector.validate()?;
+            ensure!(
+                self.backend == Backend::Vllm,
+                "kv_connector is supported only for backend=vllm"
+            );
+            ensure!(
+                self.worker_type == WorkerType::Aggregated,
+                "kv_connector is supported only for worker_type=aggregated"
+            );
+            ensure!(
+                self.enable_prefix_caching,
+                "kv_connector requires enable_prefix_caching=true"
+            );
+            // The external manager is the only tier below G1.
+            ensure!(
+                self.native_host_offload.is_none() && self.g3_offload.is_none(),
+                "kv_connector cannot be combined with native_host_offload or g3_offload"
+            );
+            // Externally loaded tokens are folded into scalar token blocks only.
+            ensure!(
+                self.state_cache.is_none() && self.kv_cache_groups.is_empty(),
+                "kv_connector requires a scalar uniform FullAttention KV pool"
+            );
+            ensure!(
+                self.aic_nextn.is_none(),
+                "kv_connector does not support speculative decoding"
+            );
+            // `launch` times vLLM's engine loop without a connector step in it.
+            ensure!(
+                self.launch.is_none(),
+                "kv_connector cannot be combined with launch"
             );
         }
         self.validate_host_offload_speculation()?;
@@ -2033,15 +2546,6 @@ impl EngineConfig {
                 ensure!(
                     self.async_scheduling != Some(true),
                     "native_host_offload with MTP requires async_scheduling=false"
-                );
-                ensure!(
-                    host_offload.scope == G2Scope::DpRankLocal
-                        || self.worker_type != WorkerType::Aggregated,
-                    "native_host_offload with aic_nextn on an aggregated worker requires dp_rank_local scope"
-                );
-                ensure!(
-                    self.g3_offload.is_none(),
-                    "native_host_offload with aic_nextn does not support g3_offload"
                 );
                 ensure!(
                     self.kvcr.is_none() || self.worker_type == WorkerType::Aggregated,
@@ -2099,12 +2603,14 @@ impl EngineConfig {
         );
         // Only the prefill source prices the handoff, so a positive bandwidth
         // needs payload bytes rather than the topology's fallback latency.
+        // Cache groups carry their own transfer bytes.
         ensure!(
             self.worker_type != WorkerType::Prefill
                 || self
                     .kv_transfer_bandwidth
                     .is_none_or(|bandwidth| bandwidth <= 0.0)
-                || self.kv_transfer_bytes_per_token.is_some(),
+                || self.kv_transfer_bytes_per_token.is_some()
+                || !self.kv_cache_groups.is_empty(),
             "kv_transfer_bandwidth requires kv_transfer_bytes_per_token on prefill workers"
         );
         match &self.timing_model {
@@ -2140,6 +2646,126 @@ impl EngineConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_power_round_trips_and_rejects_negative_or_non_finite_watts() {
+        let config: EngineConfig =
+            serde_json::from_value(serde_json::json!({"wait_power_w": 60.0})).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.wait_power_w, Some(60.0));
+        let wire = serde_json::to_value(&config).unwrap();
+        assert_eq!(wire["wait_power_w"], 60.0);
+        let round_trip: EngineConfig = serde_json::from_value(wire).unwrap();
+        assert_eq!(round_trip.wait_power_w, Some(60.0));
+
+        let unset = EngineConfig::default();
+        assert!(unset.wait_power_w.is_none());
+        assert!(
+            serde_json::to_value(&unset)
+                .unwrap()
+                .get("wait_power_w")
+                .is_none()
+        );
+
+        for watts in [-1.0, f64::NAN, f64::INFINITY] {
+            let config = EngineConfig {
+                wait_power_w: Some(watts),
+                ..EngineConfig::default()
+            };
+            let error = config.validate().unwrap_err().to_string();
+            assert!(
+                error.contains("wait_power_w must be finite and non-negative"),
+                "{watts}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn mamba_native_config_round_trip_defaults_and_rejections() {
+        let base = serde_json::json!({
+            "backend": "sglang", "block_size": 64,
+            "sglang": {"mamba_cache": {"max_states": 994}}
+        });
+        let config: EngineConfig = serde_json::from_value(base.clone()).unwrap();
+        config.validate().unwrap();
+        let mamba = config.sglang.mamba_cache.unwrap();
+        assert_eq!(mamba.prefill_checkpoint_interval, 64);
+        assert_eq!(mamba.decode_checkpoint_interval, 256);
+        let round_trip: EngineConfig =
+            serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+        assert_eq!(round_trip.sglang.mamba_cache, Some(mamba));
+        let off = EngineConfig::for_backend(Backend::Sglang);
+        assert!(off.sglang.mamba_cache.is_none());
+        let mut missing = base.clone();
+        missing["sglang"]["mamba_cache"] = serde_json::json!({});
+        assert!(serde_json::from_value::<EngineConfig>(missing).is_err());
+        let mut unknown = base.clone();
+        unknown["sglang"]["mamba_cache"]["typo"] = 1.into();
+        assert!(serde_json::from_value::<EngineConfig>(unknown).is_err());
+
+        for (path, value, expected) in [
+            (
+                "/sglang/mamba_cache/prefill_checkpoint_interval",
+                serde_json::json!(0),
+                "prefill_checkpoint_interval",
+            ),
+            (
+                "/sglang/mamba_cache/prefill_checkpoint_interval",
+                serde_json::json!(96),
+                "prefill_checkpoint_interval",
+            ),
+            (
+                "/sglang/mamba_cache/decode_checkpoint_interval",
+                serde_json::json!(0),
+                "decode_checkpoint_interval",
+            ),
+            (
+                "/sglang/mamba_cache/decode_checkpoint_interval",
+                serde_json::json!(100),
+                "decode_checkpoint_interval",
+            ),
+            (
+                "/sglang/mamba_cache/max_states",
+                serde_json::json!(3),
+                "max_states",
+            ),
+            (
+                "/sglang/chunked_prefill_size",
+                serde_json::json!(100),
+                "chunked_prefill_size",
+            ),
+            (
+                "/sglang/swa_prefix_tails",
+                serde_json::json!(8),
+                "SWA prefix tails",
+            ),
+            ("/backend", serde_json::json!("vllm"), "backend=sglang"),
+            (
+                "/worker_type",
+                serde_json::json!("prefill"),
+                "worker_type=aggregated",
+            ),
+            (
+                "/enable_prefix_caching",
+                serde_json::json!(false),
+                "enable_prefix_caching",
+            ),
+            ("/emit_kv_events", serde_json::json!(true), "KV events"),
+            ("/aic_nextn", serde_json::json!(2), "speculative"),
+            (
+                "/sglang/hicache",
+                serde_json::json!({"num_host_blocks": 10}),
+                "offload",
+            ),
+        ] {
+            let mut payload = serde_json::to_value(&config).unwrap();
+            let (parent, field) = path.rsplit_once('/').unwrap();
+            payload.pointer_mut(parent).unwrap()[field] = value;
+            let config: EngineConfig = serde_json::from_value(payload).unwrap();
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains(expected), "{path}: {error}");
+        }
+    }
 
     fn sample_afd_config() -> AfdEngineConfig {
         AfdEngineConfig {
@@ -2760,7 +3386,7 @@ mod tests {
             (
                 "worker_type",
                 serde_json::json!("decode"),
-                "worker_type=aggregated",
+                "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0 or 0.33.0",
             ),
             (
                 "enable_prefix_caching",
@@ -2885,13 +3511,13 @@ mod tests {
     const GLM_PAGE: u64 = 13_045_120;
 
     /// Six GLM-5.3-Flash TP 4 cache groups as a hand-made profile of vLLM
-    /// 0.31.0 or 0.32.0, the versions that the rule table holds. Their kinds
-    /// and blocks are those that the vLLM 0.33.0 runtime probe records
+    /// 0.31.0, 0.32.0 or 0.33.0, the versions that the rule table holds. Their
+    /// kinds and blocks are those that the vLLM 0.33.0 runtime probe records
     /// (fixture `glm53flash_vllm_0330_probe`): MLA attention and four KDA
     /// `MambaSpec` states with 2,176-token blocks, and a 4-token
     /// `CircularBufferSpec` ring. The layer counts and the one page size are
-    /// hand-made. `checkpoint` is the `prefill_checkpoint_blocks` of G2 to
-    /// G5, with alignment 16 for 1.
+    /// hand-made. `checkpoint` is the `prefill_checkpoint_blocks` of G2 to G5,
+    /// with alignment 16 for 1.
     /// The page is the sum of the pages of the attention layers, 13,045,120 bytes,
     /// the block row of vLLM 0.31.0. vLLM 0.32.0 rounds the row up to the least
     /// common multiple of the block-stride alignments of all layers (v0.32.0
@@ -2974,16 +3600,23 @@ mod tests {
         // The version rules.
         assert!(
             validation_error(glm_prefix_wire(None, None))
-                .contains("require vllm_version 0.31.0 or 0.32.0")
+                .contains("require vllm_version 0.31.0, 0.32.0 or 0.33.0")
         );
         assert!(
             validation_error(glm_prefix_wire(Some("0.30.0"), None))
-                .contains("require vllm_version 0.31.0 or 0.32.0")
+                .contains("require vllm_version 0.31.0, 0.32.0 or 0.33.0")
         );
-        // The rule table models no vLLM 0.33.0 profile.
+        // The 0.33.0 row needs the checkpoint field, as the 0.32.0 row does.
+        validates(glm_prefix_wire(Some("0.33.0"), Some(0)));
+        validates(glm_prefix_wire(Some("0.33.0"), Some(1)));
+        assert_eq!(
+            validation_error(glm_prefix_wire(Some("0.33.0"), None)),
+            "kv_cache_groups with vllm_version=0.33.0 require prefill_checkpoint_blocks on every prefix-cacheable state group; set the field (0 or 1) on each such group"
+        );
+        // The gate compares the exact version text.
         assert!(
-            validation_error(glm_prefix_wire(Some("0.33.0"), None))
-                .contains("require vllm_version 0.31.0 or 0.32.0")
+            validation_error(glm_prefix_wire(Some("0.33.1"), Some(0)))
+                .contains("require vllm_version 0.31.0, 0.32.0 or 0.33.0")
         );
         validates(glm_prefix_wire(Some("0.32.0"), Some(0)));
         assert!(
@@ -2996,7 +3629,12 @@ mod tests {
         );
 
         // The capacity rule: cdiv(131072, 2176) + (2 + checkpoint) * 4 + 1.
-        for (version, checkpoint, bound) in [("0.31.0", Some(0), 70), ("0.32.0", Some(1), 74)] {
+        for (version, checkpoint, bound) in [
+            ("0.31.0", Some(0), 70),
+            ("0.32.0", Some(1), 74),
+            ("0.33.0", Some(0), 70),
+            ("0.33.0", Some(1), 74),
+        ] {
             let mut wire = glm_prefix_wire(Some(version), checkpoint);
             wire["kv_cache_capacity_bytes"] = ((bound - 1) * GLM_PAGE).into();
             assert!(
@@ -3051,7 +3689,7 @@ mod tests {
         // Host offload stays refused with prefix caching on, under every
         // connector name and pool scope. Only a sliding-window state_cache
         // of a linear pool offloads its checkpoints.
-        for version in ["0.31.0", "0.32.0"] {
+        for version in ["0.31.0", "0.32.0", "0.33.0"] {
             for host in [
                 serde_json::json!({"num_host_blocks": 64}),
                 serde_json::json!({"num_host_blocks": 64, "connector": "offloading_v0_32"}),
@@ -3107,6 +3745,33 @@ mod tests {
     }
 
     #[test]
+    fn grouped_aggregated_rank_without_prefix_caching_ignores_the_version() {
+        let wire = |version: Option<&str>| {
+            let mut wire = glm_prefix_wire(version, None);
+            wire["enable_prefix_caching"] = false.into();
+            wire.as_object_mut().unwrap().remove("prefix_match_unit");
+            wire
+        };
+        for version in [None, Some("0.30.0"), Some("0.33.0")] {
+            validates(wire(version));
+        }
+        // Transfer and prefix caching each require a supported version.
+        for role in ["prefill", "decode"] {
+            let mut wire = glm_pd_wire(role);
+            wire["vllm_version"] = "0.30.0".into();
+            assert_eq!(
+                validation_error(wire),
+                "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0 or 0.33.0",
+                "{role}"
+            );
+        }
+        assert_eq!(
+            validation_error(glm_prefix_wire(Some("0.30.0"), None)),
+            "kv_cache_groups with enable_prefix_caching=true require vllm_version 0.31.0, 0.32.0 or 0.33.0"
+        );
+    }
+
+    #[test]
     fn grouped_prefix_caching_refuses_a_startup_count_above_usize() {
         // Two full-attention groups of two-token blocks need 2^63 blocks each
         // for a max_model_len of u64::MAX. vLLM sums Python integers, which
@@ -3140,7 +3805,7 @@ mod tests {
     fn grouped_prefix_caching_refuses_fifo_preemption() {
         // Only grouped prefix caching follows vLLM's preemption order. A
         // grouped rank without prefix caching and a linear rank keep `fifo`.
-        for version in ["0.31.0", "0.32.0"] {
+        for version in ["0.31.0", "0.32.0", "0.33.0"] {
             let mut fifo = glm_prefix_wire(Some(version), Some(0));
             fifo["preemption_mode"] = "fifo".into();
             assert_eq!(
@@ -3166,10 +3831,16 @@ mod tests {
     }
 
     #[test]
-    fn grouped_prefix_caching_refuses_convolution_groups() {
-        // The grouped rule table has no rule for a convolution group, so the
-        // gate refuses it with prefix caching on, whatever the capacity. Cold
-        // replay keeps the group.
+    fn grouped_prefix_caching_accepts_convolution_groups() {
+        // The grouped rule table takes a convolution group as a sliding
+        // window, and the startup check counts its admission cap:
+        // cdiv(min(window - 1 + tokens in flight, max_model_len), block) + 1
+        // (v0.31.0 kv_cache_interface.py:859-866, v0.32.0 :878-885, v0.33.0
+        // :937-944). Two batches of 8 tokens are 16 tokens in flight, so the
+        // one group needs cdiv(min(3 + 16, 128), 4) + 1 = 6 blocks: 6 pages
+        // validate and 5 are refused with the capacity text. A convolution
+        // group that opts out of prefix caching beside a cacheable group has
+        // no rule. Cold replay keeps the group.
         let wire = |prefix_caching: bool, version: &str, pages: u64| {
             let mut wire = serde_json::json!({
                 "backend": "vllm",
@@ -3189,16 +3860,314 @@ mod tests {
             }
             wire
         };
-        for version in ["0.31.0", "0.32.0"] {
-            for pages in [8, 32] {
-                assert_eq!(
-                    validation_error(wire(true, version, pages)),
-                    "grouped prefix caching does not support convolution cache groups; turn prefix caching off to replay them cold",
-                    "{version} at {pages} pages"
-                );
+        for version in ["0.31.0", "0.32.0", "0.33.0"] {
+            for pages in [6, 32] {
+                validates(wire(true, version, pages));
             }
+            assert_eq!(
+                validation_error(wire(true, version, 5)),
+                "kv_cache_groups with enable_prefix_caching=true need capacity for the full prompt of max_model_len plus the state blocks of one request",
+                "{version}"
+            );
+            let mut opted_out = wire(true, version, 64);
+            opted_out["kv_cache_groups"][0]["prefix_cacheable"] = false.into();
+            opted_out["kv_cache_groups"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "name": "full", "kind": "attention", "num_layers": 1,
+                    "block_size_tokens": 4, "page_size_bytes": 64, "prefix_cacheable": true
+                }));
+            assert_eq!(
+                validation_error(opted_out),
+                "kv_cache_groups with enable_prefix_caching=true do not model a convolution group with prefix_cacheable=false; turn prefix caching off to replay it cold",
+                "{version}"
+            );
         }
         validates(wire(false, "", 8));
+    }
+
+    #[test]
+    fn grouped_prefix_caching_refuses_more_groups_than_a_cache_key_can_name() {
+        // A cache key of block mode holds the group position in 16 bits. Byte
+        // mode has no key, so prefix caching off keeps any group count.
+        let wire = |groups: usize, prefix_caching: bool| {
+            let groups: Vec<_> = (0..groups)
+                .map(|i| {
+                    serde_json::json!({
+                        "name": format!("g{i}"), "kind": "attention", "num_layers": 1,
+                        "block_size_tokens": 16, "page_size_bytes": 1, "prefix_cacheable": true
+                    })
+                })
+                .collect();
+            let mut wire = serde_json::json!({
+                "backend": "vllm",
+                "enable_prefix_caching": prefix_caching,
+                "max_model_len": 16,
+                "kv_cache_capacity_bytes": 65_537,
+                "kv_cache_groups": groups,
+            });
+            if prefix_caching {
+                wire["prefix_match_unit"] = 16.into();
+                wire["vllm_version"] = "0.31.0".into();
+            }
+            wire
+        };
+        validates(wire(65_536, true));
+        assert_eq!(
+            validation_error(wire(65_537, true)),
+            "kv_cache_groups with enable_prefix_caching=true support at most 65536 groups; use fewer groups, or turn prefix caching off to replay them cold"
+        );
+        validates(wire(65_537, false));
+    }
+
+    /// `glm_groups_wire` with the bytes that the connector reads for one
+    /// block of each GLM-5.3-Flash group at TP 4 on `version`: attention, ring
+    /// and four KDA states. A live run measured the attention value and the
+    /// sum of the other five groups
+    /// (`benchmarks/evidence/nixl-pd-transfer-bytes-20261115/`). The split of
+    /// that sum is a reading of the connector code. The 0.33.0 groups hold
+    /// one checkpoint block at alignment 16, and a log of each group
+    /// measured their bytes
+    /// ([0.33.0 measurements](https://github.com/ai-dynamo/aisim/blob/e347f817d4921f99010298cd9a0a63a4d395c092/benchmarks/evidence/nixl-pd-transfer-bytes-20261117/README.md)). The gate
+    /// reads neither these bytes nor the `num_layers` of this wire.
+    fn glm_transfer_groups_wire(version: &str) -> serde_json::Value {
+        let mut groups = glm_groups_wire((version == "0.33.0").then_some(1));
+        let bytes = match version {
+            "0.31.0" => [
+                13_045_120, 13_045_120, 9_768_960, 9_768_960, 9_768_960, 9_768_960,
+            ],
+            "0.32.0" | "0.33.0" => [
+                21_978_496, 92_288, 9_768_960, 9_768_960, 9_768_960, 9_768_960,
+            ],
+            _ => unreachable!("no measured GLM-5.3-Flash transfer bytes"),
+        };
+        for (group, bytes) in groups.as_array_mut().unwrap().iter_mut().zip(bytes) {
+            group["transfer_bytes_per_block"] = bytes.into();
+        }
+        groups
+    }
+
+    /// A GLM-shaped rank of `role` with prefix caching off. The groups give
+    /// the handoff payload, so it sets a bandwidth and no
+    /// `kv_transfer_bytes_per_token`.
+    fn glm_pd_wire(role: &str) -> serde_json::Value {
+        serde_json::json!({
+            "backend": "vllm",
+            "worker_type": role,
+            "enable_prefix_caching": false,
+            "vllm_version": "0.31.0",
+            "kv_cache_capacity_bytes": 128 * GLM_PAGE,
+            "kv_cache_groups": glm_transfer_groups_wire("0.31.0"),
+            "kv_transfer_bandwidth": 50.0,
+        })
+    }
+
+    /// A sliding-window attention group of the GLM block and page.
+    fn sliding_window_wire(prefix_cacheable: bool) -> serde_json::Value {
+        serde_json::json!({
+            "name": "window", "kind": "attention", "num_layers": 1,
+            "block_size_tokens": 2176, "page_size_bytes": GLM_PAGE, "sliding_window": 4096,
+            "prefix_cacheable": prefix_cacheable, "transfer_bytes_per_block": GLM_PAGE
+        })
+    }
+
+    #[test]
+    fn grouped_prefill_bandwidth_must_fit_the_timing_divisor() {
+        for rate in [0.0, 1.0, 1e-310, 1e300] {
+            let mut wire = glm_pd_wire("prefill");
+            wire["kv_transfer_bandwidth"] = rate.into();
+            let rank: EngineConfig = serde_json::from_value(wire).unwrap();
+            if matches!(rate, 1e-310 | 1e300) {
+                assert!(
+                    rank.validate()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("unrepresentable transfer duration")
+                );
+            } else {
+                rank.validate().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_pd_configuration_validates_its_transfer_geometry() {
+        let version = "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0 or 0.33.0";
+        let declare = "kv_cache_groups with worker_type=prefill or decode require every group to declare prefix_cacheable and transfer_bytes_per_block; supply connector transfer bytes for each group from evidence for this vLLM version";
+        let one_block = "kv_cache_groups with worker_type=prefill or decode require one block_size_tokens across full-attention groups";
+        let byte_geometry = "kv_cache_groups cannot use linear cache or KV transfer byte geometry";
+        let replay_window = "kv_cache_groups with worker_type=prefill or decode do not model a sliding-window attention group with prefix_cacheable=false; describe a ring buffer as a state group with blocks_per_request: 1 and prefix_cacheable: false, and replay a bounded replay window on an aggregated rank with prefix caching off";
+        type Refusal = (fn(&mut serde_json::Value), &'static str);
+        let refusals: [Refusal; 18] = [
+            (
+                |wire| wire["kv_cache_groups"][1]["prefill_checkpoint_blocks"] = 1.into(),
+                "grouped FPM cache P/D cannot transfer a prefill checkpoint block on a state group with prefix_cacheable=false",
+            ),
+            (
+                |wire| {
+                    wire.as_object_mut().unwrap().remove("vllm_version");
+                },
+                version,
+            ),
+            (|wire| wire["vllm_version"] = "0.30.0".into(), version),
+            // With prefix caching on, the rule of the role fires before the
+            // version rule of prefix caching.
+            (
+                |wire| {
+                    wire["enable_prefix_caching"] = true.into();
+                    wire["prefix_match_unit"] = 2176.into();
+                    wire["max_model_len"] = 131_072.into();
+                    wire.as_object_mut().unwrap().remove("vllm_version");
+                },
+                version,
+            ),
+            // The per-group check runs first, so a malformed group keeps its
+            // own text.
+            (
+                |wire| wire["kv_cache_groups"][0]["transfer_bytes_per_block"] = 0.into(),
+                "invalid engine config: transfer_bytes_per_block must be positive and at most 2**53",
+            ),
+            (
+                |wire| {
+                    wire["kv_cache_groups"][1]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("transfer_bytes_per_block");
+                },
+                declare,
+            ),
+            (
+                |wire| {
+                    wire["kv_cache_groups"][2]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("prefix_cacheable");
+                },
+                declare,
+            ),
+            // Each state group owns and transfers one steady-state block per request.
+            (
+                |wire| wire["kv_cache_groups"][2]["blocks_per_request"] = 2.into(),
+                "grouped FPM cache P/D requires blocks_per_request=1 for every state group",
+            ),
+            (
+                |wire| wire["kv_cache_groups"][1]["blocks_per_request"] = 2.into(),
+                "grouped FPM cache P/D requires blocks_per_request=1 for every state group",
+            ),
+            (
+                |wire| {
+                    wire["kv_cache_groups"][1]["blocks_per_request"] = 2.into();
+                    wire["enable_prefix_caching"] = true.into();
+                    wire["prefix_match_unit"] = 2176.into();
+                    wire["max_model_len"] = 131_072.into();
+                },
+                "grouped FPM cache P/D requires blocks_per_request=1 for every state group",
+            ),
+            // Full-attention groups must agree on the block size used to count missing pages.
+            (
+                |wire| {
+                    wire["kv_cache_groups"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(serde_json::json!({
+                            "name": "mla_64", "kind": "attention", "num_layers": 1,
+                            "block_size_tokens": 64, "page_size_bytes": GLM_PAGE,
+                            "prefix_cacheable": true, "transfer_bytes_per_block": GLM_PAGE
+                        }));
+                },
+                one_block,
+            ),
+            // A bounded replay window, with prefix caching off and on.
+            (
+                |wire| {
+                    wire["kv_cache_groups"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(sliding_window_wire(false));
+                },
+                replay_window,
+            ),
+            (
+                |wire| {
+                    wire["enable_prefix_caching"] = true.into();
+                    wire["prefix_match_unit"] = 2176.into();
+                    wire["max_model_len"] = 131_072.into();
+                    wire["kv_cache_groups"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(sliding_window_wire(false));
+                },
+                replay_window,
+            ),
+            (
+                |wire| wire["kv_transfer_bytes_per_token"] = 5995.into(),
+                byte_geometry,
+            ),
+            (
+                |wire| wire["kv_cache_bytes_per_token"] = 1.into(),
+                byte_geometry,
+            ),
+            (
+                |wire| wire["backend"] = "sglang".into(),
+                "kv_cache_groups currently require backend=vllm",
+            ),
+            // The rank checks of every worker type refuse speculative decoding
+            // and host offload on a grouped rank.
+            (
+                |wire| wire["aic_nextn"] = 1.into(),
+                "kv_cache_groups currently do not support speculative decoding",
+            ),
+            (
+                |wire| wire["native_host_offload"] = serde_json::json!({"num_host_blocks": 1}),
+                "kv_cache_groups currently support only HBM without host or G3 offload",
+            ),
+        ];
+        for role in ["prefill", "decode"] {
+            // A positive bandwidth needs no kv_transfer_bytes_per_token.
+            validates(glm_pd_wire(role));
+            // The measured bytes of vLLM 0.32.0, above the page of the wire.
+            let mut v32 = glm_pd_wire(role);
+            v32["vllm_version"] = "0.32.0".into();
+            v32["kv_cache_groups"] = glm_transfer_groups_wire("0.32.0");
+            validates(v32);
+            // The measured bytes of vLLM 0.33.0, with prefix caching off and on.
+            let mut v33 = glm_pd_wire(role);
+            v33["vllm_version"] = "0.33.0".into();
+            v33["kv_cache_groups"] = glm_transfer_groups_wire("0.33.0");
+            validates(v33.clone());
+            v33["enable_prefix_caching"] = true.into();
+            v33["prefix_match_unit"] = 2176.into();
+            v33["max_model_len"] = 131_072.into();
+            validates(v33);
+            // A vLLM 0.33.0 rank whose groups hold no transfer bytes gets the text of the markers.
+            let mut unmarked = glm_pd_wire(role);
+            unmarked["vllm_version"] = "0.33.0".into();
+            unmarked["kv_cache_groups"] = glm_groups_wire(Some(1));
+            assert_eq!(validation_error(unmarked), declare, "{role}");
+            let mut prefix_caching = glm_pd_wire(role);
+            prefix_caching["enable_prefix_caching"] = true.into();
+            prefix_caching["prefix_match_unit"] = 2176.into();
+            prefix_caching["max_model_len"] = 131_072.into();
+            validates(prefix_caching);
+            // A sliding-window group that takes part in prefix caching. The
+            // ring of the GLM groups is a state group.
+            let mut window = glm_pd_wire(role);
+            window["kv_cache_groups"]
+                .as_array_mut()
+                .unwrap()
+                .push(sliding_window_wire(true));
+            validates(window);
+            for (index, (mutate, expected)) in refusals.iter().enumerate() {
+                let mut wire = glm_pd_wire(role);
+                mutate(&mut wire);
+                assert_eq!(validation_error(wire), *expected, "{role} case {index}");
+            }
+        }
+        // A bandwidth is harmless without a prefill or decode role.
+        let mut aggregated = glm_pd_wire("aggregated");
+        aggregated["kv_transfer_bandwidth"] = 1.0.into();
+        validates(aggregated);
     }
 
     #[test]
@@ -3228,13 +4197,83 @@ mod tests {
                 }, other],
             })
         };
-        for version in ["0.31.0", "0.32.0"] {
+        for version in ["0.31.0", "0.32.0", "0.33.0"] {
             assert_eq!(
                 validation_error(wire(version, Some(17))),
                 "kv_cache_groups with enable_prefix_caching=true do not model a sliding-window attention group with prefix_cacheable=false; describe a ring buffer as a state group with blocks_per_request: 1 and prefix_cacheable: false, and turn prefix caching off for a bounded replay window, which replay does not model",
                 "{version}"
             );
             validates(wire(version, None));
+        }
+    }
+
+    #[test]
+    fn grouped_prefix_caching_on_vllm_0330_refuses_a_prefill_schedule_interval_above_one() {
+        // vLLM 0.33.0 applies the interval without data parallelism (v0.33
+        // sched:396-425, :780-791). Replay applies it only for an attention
+        // DP size above 1.
+        let mut wire = glm_prefix_wire(Some("0.33.0"), Some(1));
+        wire["prefill_schedule_interval"] = 2.into();
+        assert_eq!(
+            validation_error(wire.clone()),
+            "grouped prefix caching on vLLM 0.33.0 requires prefill_schedule_interval=1; vLLM 0.33.0 holds prefills at attention DP size 1 too, and replay does not model that"
+        );
+        wire["prefill_schedule_interval"] = 1.into();
+        validates(wire);
+        // The rows of 0.31.0 and 0.32.0 keep the interval.
+        for version in ["0.31.0", "0.32.0"] {
+            let mut wire = glm_prefix_wire(Some(version), Some(0));
+            wire["prefill_schedule_interval"] = 2.into();
+            validates(wire);
+        }
+        // A grouped aggregated rank with prefix caching off has no rule that
+        // depends on the version.
+        let mut off = glm_prefix_wire(Some("0.33.0"), Some(1));
+        off["enable_prefix_caching"] = false.into();
+        off.as_object_mut().unwrap().remove("prefix_match_unit");
+        off["prefill_schedule_interval"] = 2.into();
+        validates(off);
+    }
+
+    #[test]
+    fn grouped_pd_rank_on_vllm_0330_refuses_a_prefill_schedule_interval_above_one() {
+        // vLLM 0.33.0 applies the interval without data parallelism (v0.33
+        // sched:396-425, :780-791), with prefix caching on or off. Replay
+        // applies it only for an attention DP size above 1.
+        let interval = "kv_cache_groups with worker_type=prefill or decode on vLLM 0.33.0 require prefill_schedule_interval=1; vLLM 0.33.0 holds prefills at attention DP size 1 too, and replay does not model that";
+        for role in ["prefill", "decode"] {
+            for prefix_caching in [false, true] {
+                let mut wire = glm_pd_wire(role);
+                wire["vllm_version"] = "0.33.0".into();
+                wire["kv_cache_groups"] = glm_transfer_groups_wire("0.33.0");
+                if prefix_caching {
+                    wire["enable_prefix_caching"] = true.into();
+                    wire["prefix_match_unit"] = 2176.into();
+                    wire["max_model_len"] = 131_072.into();
+                }
+                wire["prefill_schedule_interval"] = 2.into();
+                assert_eq!(
+                    validation_error(wire.clone()),
+                    interval,
+                    "{role} {prefix_caching}"
+                );
+                wire["prefill_schedule_interval"] = 1.into();
+                validates(wire);
+            }
+            // The interval comes before the markers.
+            let mut unmarked = glm_pd_wire(role);
+            unmarked["vllm_version"] = "0.33.0".into();
+            unmarked["kv_cache_groups"] = glm_groups_wire(Some(1));
+            unmarked["prefill_schedule_interval"] = 2.into();
+            assert_eq!(validation_error(unmarked), interval, "{role}");
+            // The rows of 0.31.0 and 0.32.0 keep the interval.
+            for version in ["0.31.0", "0.32.0"] {
+                let mut wire = glm_pd_wire(role);
+                wire["vllm_version"] = version.into();
+                wire["kv_cache_groups"] = glm_transfer_groups_wire(version);
+                wire["prefill_schedule_interval"] = 2.into();
+                validates(wire);
+            }
         }
     }
 
@@ -3425,13 +4464,13 @@ mod tests {
             (|config| config.backend = Backend::Sglang, "backend=vllm"),
             (
                 |config| {
-                    config.worker_type = WorkerType::Prefill;
+                    config.worker_type = WorkerType::Decode;
                     config.g3_offload = serde_json::from_value(serde_json::json!(
                         {"scope": "worker_local", "num_g3_blocks": 1}
                     ))
                     .unwrap();
                 },
-                "g3_offload is supported only for worker_type=aggregated",
+                "g3_offload supports aggregated and prefill workers only",
             ),
             (
                 |config| {
@@ -3453,25 +4492,6 @@ mod tests {
                     config.async_scheduling = Some(true);
                 },
                 "requires async_scheduling=false",
-            ),
-            (
-                |config| {
-                    set_canonical_mtp(config, 2);
-                    let host = config.native_host_offload.as_mut().unwrap();
-                    host.scope = G2Scope::ClusterShared;
-                    host.kv_layout_id = Some("test-layout".into());
-                },
-                "requires dp_rank_local scope",
-            ),
-            (
-                |config| {
-                    set_canonical_mtp(config, 2);
-                    config.g3_offload = serde_json::from_value(serde_json::json!(
-                        {"scope": "worker_local", "num_g3_blocks": 1}
-                    ))
-                    .unwrap();
-                },
-                "with aic_nextn does not support g3_offload",
             ),
             (
                 |config| {
@@ -3581,7 +4601,9 @@ mod tests {
             config,
             KvcrConfig {
                 latency_to_first_byte_ms: 1.0,
-                bandwidth_gbps: 50.0
+                bandwidth_gbps: 32.0,
+                local_g2: None,
+                g3: None,
             }
         );
         assert_eq!(config, KvcrConfig::default());
@@ -3606,12 +4628,149 @@ mod tests {
         let encoded = serde_json::to_value(&engine).unwrap();
         assert_eq!(
             encoded["kvcr"],
-            serde_json::json!({"latency_to_first_byte_ms": 1.0, "bandwidth_gbps": 50.0})
+            serde_json::json!({"latency_to_first_byte_ms": 1.0, "bandwidth_gbps": 32.0})
         );
         assert_eq!(
             serde_json::from_value::<EngineConfig>(encoded).unwrap(),
             engine
         );
+
+        // KVCR-owned memory: the policy and copy rate default and round-trip.
+        let local = serde_json::json!({"local_g2": {"num_blocks": 4}});
+        let config: KvcrConfig = serde_json::from_value(local).unwrap();
+        assert_eq!(config.local_g2, Some(KvcrLocalG2Config::new(4)));
+        let encoded = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            encoded["local_g2"],
+            serde_json::json!({"num_blocks": 4, "policy": "lru", "copy_bandwidth_gbps": 6.0})
+        );
+        for rejected in [
+            serde_json::json!({"num_blocks": 4, "policy": "g3_lru"}),
+            serde_json::json!({"num_blocks": 4, "slots": 1}),
+            serde_json::json!({"policy": "fifo"}),
+        ] {
+            let wire = serde_json::json!({ "local_g2": rejected });
+            assert!(serde_json::from_value::<KvcrConfig>(wire).is_err());
+        }
+
+        // KVCR-owned disk: its timing defaults and round-trips.
+        let disk = serde_json::json!({"local_g2": {"num_blocks": 4}, "g3": {"num_blocks": 8}});
+        let config: KvcrConfig = serde_json::from_value(disk).unwrap();
+        assert_eq!(config.g3, Some(KvcrG3Config::new(8)));
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["g3"],
+            serde_json::json!({
+                "num_blocks": 8,
+                "latency_to_first_byte_ms": 3.0,
+                "read_bandwidth_gbps": 5.0,
+                "write_bandwidth_gbps": 0.8,
+                "spill_timeout_ms": 1000.0,
+            })
+        );
+        let unknown = serde_json::json!({"g3": {"num_blocks": 8, "scope": "worker_local"}});
+        assert!(serde_json::from_value::<KvcrConfig>(unknown).is_err());
+    }
+
+    /// Give `config`'s KVCR memory and a disk tier changed by `change`.
+    fn with_g3(config: &mut EngineConfig, change: fn(&mut KvcrG3Config)) {
+        let kvcr = config.kvcr.as_mut().unwrap();
+        kvcr.local_g2 = Some(KvcrLocalG2Config::new(4));
+        change(kvcr.g3.insert(KvcrG3Config::new(8)));
+    }
+
+    #[test]
+    fn kv_connector_parses_and_rejects_unsupported_combinations() {
+        let mut wire = serde_json::to_value(EngineConfig::default()).unwrap();
+        assert!(wire.get("kv_connector").is_none());
+        wire["kv_connector"] = serde_json::json!({"endpoint": "/run/kv-{worker}.sock"});
+        let base: EngineConfig = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            base.kv_connector,
+            Some(crate::engine::KvConnectorConfig {
+                endpoint: "/run/kv-{worker}.sock".into(),
+                timeout_ms: 30_000,
+            })
+        );
+        base.validate().unwrap();
+
+        // In process only with a connector, one rank in all and a queued batch.
+        let synchronous = EngineConfig {
+            async_scheduling: Some(false),
+            ..base.clone()
+        };
+        assert!(base.kv_connector_runs_in_process(Some(1), 1));
+        assert!(!base.kv_connector_runs_in_process(Some(2), 1));
+        assert!(!base.kv_connector_runs_in_process(Some(1), 2));
+        assert!(!base.kv_connector_runs_in_process(None, 1));
+        assert!(!synchronous.kv_connector_runs_in_process(Some(1), 1));
+        assert!(!EngineConfig::default().kv_connector_runs_in_process(Some(1), 1));
+
+        let cases: &[InvalidHostConfigCase] = &[
+            (
+                |config| config.kv_connector.as_mut().unwrap().endpoint.clear(),
+                "kv_connector.endpoint must be nonempty",
+            ),
+            (
+                |config| config.kv_connector.as_mut().unwrap().timeout_ms = 0,
+                "kv_connector.timeout_ms must be positive",
+            ),
+            (
+                |config| config.backend = Backend::Trtllm,
+                "kv_connector is supported only for backend=vllm",
+            ),
+            (
+                |config| config.worker_type = WorkerType::Prefill,
+                "kv_connector is supported only for worker_type=aggregated",
+            ),
+            (
+                |config| config.enable_prefix_caching = false,
+                "kv_connector requires enable_prefix_caching=true",
+            ),
+            (
+                |config| {
+                    let host = native_host_offload_config();
+                    config.block_size = host.block_size;
+                    config.kv_cache_bytes_per_token = host.kv_cache_bytes_per_token;
+                    config.native_host_offload = host.native_host_offload;
+                },
+                "kv_connector cannot be combined with native_host_offload or g3_offload",
+            ),
+            (
+                |config| {
+                    config.kv_cache_bytes_per_token = Some(1024);
+                    config.state_cache = Some(StateCacheConfig {
+                        bytes_per_request: 1024,
+                        sliding_window: None,
+                        num_speculative_states: None,
+                        prefill_checkpoint: false,
+                        junction_checkpoints: false,
+                    });
+                },
+                "kv_connector requires a scalar uniform FullAttention KV pool",
+            ),
+            (
+                |config| set_canonical_mtp(config, 1),
+                "kv_connector does not support speculative decoding",
+            ),
+            (
+                |config| {
+                    config.launch = Some(PassLaunchConfig {
+                        decode_ms: 5.0,
+                        piecewise_ms: 50.0,
+                        eager_ms: 150.0,
+                        max_cudagraph_capture_size: 512,
+                        eager_queue_fraction: 0.4,
+                    });
+                },
+                "kv_connector cannot be combined with launch",
+            ),
+        ];
+        for &(mutate, expected) in cases {
+            let mut config = base.clone();
+            mutate(&mut config);
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected:?} not in {error:?}");
+        }
     }
 
     #[test]
@@ -3676,6 +4835,35 @@ mod tests {
             (
                 |config| config.kvcr.as_mut().unwrap().latency_to_first_byte_ms = f64::INFINITY,
                 "kvcr timing must be finite and non-negative",
+            ),
+            (
+                |config| config.kvcr.as_mut().unwrap().local_g2 = Some(KvcrLocalG2Config::new(0)),
+                "kvcr.local_g2.num_blocks must be positive",
+            ),
+            (
+                |config| {
+                    config.kvcr.as_mut().unwrap().local_g2 = Some(KvcrLocalG2Config {
+                        copy_bandwidth_gbps: -1.0,
+                        ..KvcrLocalG2Config::new(4)
+                    })
+                },
+                "kvcr timing must be finite and non-negative",
+            ),
+            (
+                |config| config.kvcr.as_mut().unwrap().g3 = Some(KvcrG3Config::new(8)),
+                "kvcr.g3 requires kvcr.local_g2",
+            ),
+            (
+                |config| with_g3(config, |g3| g3.num_blocks = 0),
+                "kvcr.g3.num_blocks must be positive",
+            ),
+            (
+                |config| with_g3(config, |g3| g3.read_bandwidth_gbps = -1.0),
+                "kvcr timing must be finite and non-negative",
+            ),
+            (
+                |config| with_g3(config, |g3| g3.spill_timeout_ms = 0.0),
+                "kvcr.g3.spill_timeout_ms must be positive",
             ),
         ];
         for &(mutate, expected) in cases {
@@ -3880,41 +5068,137 @@ mod tests {
         }
     }
 
-    #[test]
-    fn async_scheduling_defaults_to_vllm_and_sets_the_batch_queue_depth() {
-        for (backend, depth) in [("vllm", 2), ("sglang", 1), ("trtllm", 1)] {
-            let mut config: EngineConfig =
-                serde_json::from_value(serde_json::json!({ "backend": backend })).unwrap();
-            assert_eq!(config.async_scheduling, None);
-            assert_eq!(config.max_concurrent_batches(), depth);
-            assert!(
-                !serde_json::to_value(&config)
-                    .unwrap()
-                    .as_object()
-                    .unwrap()
-                    .contains_key("async_scheduling")
-            );
-            config.validate().unwrap();
+    #[rstest::rstest]
+    #[case::vllm(Backend::Vllm, WorkerType::Aggregated, 2)]
+    #[case::sglang(Backend::Sglang, WorkerType::Aggregated, 1)]
+    #[case::trtllm_aggregated(Backend::Trtllm, WorkerType::Aggregated, 2)]
+    #[case::trtllm_decode(Backend::Trtllm, WorkerType::Decode, 2)]
+    #[case::trtllm_prefill(Backend::Trtllm, WorkerType::Prefill, 1)]
+    fn async_scheduling_sets_the_batch_queue_depth(
+        #[case] backend: Backend,
+        #[case] worker_type: WorkerType,
+        #[case] default_depth: usize,
+    ) {
+        let mut config = EngineConfig {
+            backend,
+            worker_type,
+            ..EngineConfig::default()
+        };
+        assert_eq!(config.async_scheduling, None);
+        assert_eq!(config.max_concurrent_batches(), default_depth);
+        assert!(
+            serde_json::to_value(&config)
+                .unwrap()
+                .get("async_scheduling")
+                .is_none()
+        );
+        config.validate().unwrap();
 
-            for enabled in [false, true] {
-                config.async_scheduling = Some(enabled);
-                if backend == "vllm" {
-                    config.validate().unwrap();
-                    assert_eq!(config.max_concurrent_batches(), if enabled { 2 } else { 1 });
-                    let decoded: EngineConfig =
-                        serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
-                    assert_eq!(decoded.async_scheduling, Some(enabled));
-                } else {
-                    assert!(
-                        config
-                            .validate()
-                            .unwrap_err()
-                            .to_string()
-                            .contains("async_scheduling is supported only for backend=vllm")
-                    );
-                }
+        for (enabled, depth) in [(false, 1), (true, 2)] {
+            config.async_scheduling = Some(enabled);
+            if backend == Backend::Sglang {
+                assert!(config.validate().unwrap_err().to_string().contains(
+                    "async_scheduling is supported only for backend=vllm or backend=trtllm"
+                ));
+            } else {
+                config.validate().unwrap();
+                assert_eq!(config.max_concurrent_batches(), depth);
+                let decoded: EngineConfig =
+                    serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+                assert_eq!(decoded.async_scheduling, Some(enabled));
+                assert_eq!(decoded.max_concurrent_batches(), depth);
             }
         }
+    }
+
+    #[rstest::rstest]
+    #[case::aggregated(WorkerType::Aggregated, false)]
+    #[case::decode(WorkerType::Decode, false)]
+    #[case::prefill(WorkerType::Prefill, true)]
+    fn trtllm_draft_round_must_fit_the_token_budget(
+        #[case] worker_type: WorkerType,
+        #[case] accepted: bool,
+    ) {
+        let mut config: EngineConfig =
+            serde_json::from_value(serde_json::json!({ "backend": "trtllm" })).unwrap();
+        config.worker_type = worker_type;
+        config.aic_nextn = Some(3);
+        config.max_num_batched_tokens = 4;
+        config.validate().unwrap();
+        config.max_num_batched_tokens = 3;
+        let result = config.validate();
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+        if let Err(error) = result {
+            assert!(error.to_string().contains("one whole verification round"));
+        }
+        config.backend = Backend::Vllm;
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn trtllm_forced_acceptance_requires_trtllm_and_a_forced_count() {
+        let mut config: EngineConfig = serde_json::from_value(serde_json::json!({
+            "backend": "trtllm",
+            "aic_nextn": 3,
+            "aic_nextn_accept_rates": "1,0.6,0",
+            "nextn_acceptance_sampling": "trtllm_forced",
+        }))
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["nextn_acceptance_sampling"],
+            "trtllm_forced",
+        );
+        config.backend = Backend::Vllm;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("requires backend=trtllm")
+        );
+        config.backend = Backend::Trtllm;
+
+        config.aic_nextn_accept_rates = Some("0.85,0.3,0".into());
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("fraction")
+        );
+        config.aic_nextn = Some(1);
+        for rates in [None, Some(""), Some(" \t ")] {
+            config.aic_nextn_accept_rates = rates.map(str::to_owned);
+            assert!(
+                config
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("explicit")
+            );
+        }
+        config.aic_nextn_accept_rates = Some("0.85".into());
+        config.validate().unwrap();
+        config.aic_nextn = None;
+        config.aic_nextn_accept_rates = None;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("requires aic_nextn")
+        );
+        config.nextn_acceptance_sampling = NextnAcceptanceSampling::default();
+        config.aic_nextn = Some(1);
+        config.aic_nextn_accept_rates = Some(" ".into());
+        config.validate().unwrap();
+        assert!(
+            serde_json::to_value(&config)
+                .unwrap()
+                .get("nextn_acceptance_sampling")
+                .is_none()
+        );
     }
 
     #[test]
@@ -3936,8 +5220,24 @@ mod tests {
         assert_eq!(decoded.launch, Some(launch));
         for (edit, message) in [
             (
-                (|config: &mut EngineConfig| config.async_scheduling = Some(false))
-                    as fn(&mut EngineConfig),
+                (|config: &mut EngineConfig| {
+                    config.backend = Backend::Trtllm;
+                    config.async_scheduling = Some(true);
+                }) as fn(&mut EngineConfig),
+                "launch requires vLLM async_scheduling",
+            ),
+            (
+                |config| config.async_scheduling = Some(false),
+                "launch requires vLLM async_scheduling",
+            ),
+            (
+                |config| {
+                    config.kv_cache_bytes_per_token = Some(128);
+                    config.native_host_offload = Some(
+                        NativeHostOffloadConfig::new(8).with_connector(G2Connector::OffloadingV032),
+                    );
+                    set_canonical_mtp(config, 2);
+                },
                 "launch requires vLLM async_scheduling",
             ),
             (

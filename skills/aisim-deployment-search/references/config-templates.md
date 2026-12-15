@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 # Recommendation config templates
 
 Schema reference: `docs/reference/configuration.md` and
-`docs/sweeper/search-space.md` in ai-dynamo/aisim (0.14.0). Both templates
+`docs/sweeper/search-space.md` in ai-dynamo/aisim (0.14.0). The templates
 below were run with aisim 0.14.0 on CPU.
 
 ## A. Best throughput per GPU on a fixed GPU type and budget (8 x B300)
@@ -105,6 +105,57 @@ optimization:
 ```
 
 `goodput` and `goodput_per_gpu` need at least one SLA bound.
+
+## D. A recorded trace as the workload
+
+```yaml
+traffic:
+  source:
+    type: trace
+    paths: [mixed-lengths.jsonl]    # a list; a single `path` key is rejected
+    format: mooncake
+    block_size: 512
+  load: {type: concurrency, concurrency: 16}
+```
+
+Each Mooncake line holds `timestamp` (ms), `input_length`, `output_length`
+and `hash_ids`. Without `traffic.stop` the whole trace is replayed. A
+`concurrency` load keeps that many requests in flight and ignores the
+recorded arrival times; `load: {type: trace_timestamps}` replays them.
+Set `engine.context_length` to cover the longest request in the trace.
+The rest of the file is the same as for synthetic traffic, in a search or
+in a single prediction.
+
+## E. One named configuration, for `aisim predict`
+
+When the user names the exact deployment, write its shape out and run the
+prediction (step 5) without a search. The file has no `optimization` or
+`optimizer` block:
+
+```yaml
+traffic:
+  source: {type: synthetic, input_tokens: 1024, output_tokens: 128}
+  load: {type: concurrency, concurrency: 10}
+  stop: {requests: 100}
+
+engine:
+  mode: aggregated
+  model: Qwen/Qwen3.5-35B-A3B
+  hardware: b200_sxm
+  backend: vllm
+  context_length: 2048
+  workers:
+    aggregated:
+      parallelism: {replicas: 1, tensor: 1}    # one replica at TP1
+
+evaluation:
+  sla: {itl_ms: 6.7}    # optional
+```
+
+The `parallelism` keys are `replicas`, `tensor`, `pipeline`,
+`attention_data`, `moe_tensor` and `moe_expert`. Short names such as `tp`
+are rejected. With an SLA, `prediction.json` reports
+`goodput_completed_requests`: how many requests met every bound.
 
 ## Optional: cap local resources
 

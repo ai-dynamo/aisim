@@ -1,0 +1,222 @@
+{
+  "dataset_repository": "ai-dynamo/aisim-data",
+  "dataset_revision": "03b404cad4ff213c7474aaa78838c178cf1bbe4a",
+  "materialization": "Retained Git exports, Arrow-row-hash matched to manifests at dataset_revision; pinned YAML sidecars. Published Parquet bytes were not downloaded or verified by this run.",
+  "export_repository": "https://github.com/ai-dynamo/aisim",
+  "export_revision": "16fe5071fe618fca1370ef3d1997c46913ba7843",
+  "source_root": "/home/jasonzho/.local/state/aisimulate-pr-review/merge-babysit/repair/runs/pr-745-20261201T170835877884Z/scratch/pinned-row-verified/systems",
+  "verifier_invocation": [
+    "/home/jasonzho/.local/state/aisimulate-pr-review/merge-babysit/repair/runs/pr-745-20261201T170835877884Z/scratch/venv/bin/python",
+    "benchmarks/evidence/kimi-k31-20261201/op-publication/verify_native_consumer.py",
+    "--work-dir",
+    "/home/jasonzho/.local/state/aisimulate-pr-review/merge-babysit/repair/runs/pr-745-20261201T170835877884Z/scratch/tmp/../pinned-row-verified",
+    "--output",
+    "benchmarks/evidence/kimi-k31-20261201/op-publication/native-consumer.json"
+  ],
+  "verifier_sha256": "7d55f65d5e722884dc12ea1668288b2868eb1a4668329093f6daf00d5098f4ea",
+  "native_sha256": "3ab96910ceed96955ffc66d136ae907df862bbdfc137d1cb5e20b516b64ff1b8",
+  "downloaded_metadata_bytes": 1271145,
+  "verified_metadata": {
+    "catalog/op-latency.json": "42d5554cc05ed2b0fb8dce33fc4654054659726478ce7f02653423e914aef854",
+    "data/op-latency/h200_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/manifest.json": "44017e64882aa454772b1436a9f133df18ef43d57bff8e5b97ecf9da7ff80461",
+    "data/op-latency/h200_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/collection_meta.yaml": "8c07e2dd1a14402b3c91489f337e786f6a7f77de040a56dbc89be6d5707cb064",
+    "data/op-latency/b300_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/manifest.json": "e531b7db95e55c049a28d1618d490e1d558b7e66c1986765be0d1869164e86f3",
+    "data/op-latency/b300_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/collection_meta.yaml": "e65133e65d23913900895b0e0e1f7ac02cb73e0b033af3a81e1a76dd374e26a3",
+    "data/op-latency/b200_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/manifest.json": "6cadc7706865c877df91051d58ae59c4cea7c71a292ac645f0e51c86d89ac85e",
+    "data/op-latency/b200_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/collection_meta.yaml": "b5069af35d560ae740d27c8fa0464fcdec889ee1ecad323877f71e0018541784",
+    "data/op-latency/h100_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/manifest.json": "507a7997d9688bc0bcca1f9aaef466a1ae8f58a3801eecbe32243ee0e615b889",
+    "data/op-latency/h100_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/collection_meta.yaml": "2b6a6c0b82231d750e5ed300adddada136cbb1694a5bf9a1c51c195d2acdc879",
+    "data/op-latency/gb200/sparse_attention/sglang/0.0.0.dev1+ge79de62d2.d20261104/manifest.json": "4d1e6a6645bd0428dddd739db6f72f336b48f1b59be1bf09935200906fa1f0a4",
+    "data/op-latency/gb200/sparse_attention/sglang/0.0.0.dev1+ge79de62d2.d20261104/collection_meta.yaml": "1da3e915a4ca3916250ac2a52fea02cca0384266bc0690d962acba41c35ac54d",
+    "data/op-latency/gb300/sparse_attention/sglang/0.0.0.dev1+ge79de62d2.d20261104/manifest.json": "c7cc0f2901ede1f0b56d0b1621715a36eadd1ff36b102bc0626345f7183a66b9",
+    "data/op-latency/gb300/sparse_attention/sglang/0.0.0.dev1+ge79de62d2.d20261104/collection_meta.yaml": "aef7182c9219bbb0b96d33d667de8d89121a06da80fe0acbdceaa376e5f6b90a"
+  },
+  "source_files": {
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/h200_sxm/tp1/dsa_context_module_perf.parquet": "786e26f269751db3b4d72985c8a156bc9d86216f62b135c17f79830ab98d0ab1",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/h200_sxm/tp2/dsa_context_module_perf.parquet": "41670b2c76e30752a795b333d2930a07b79a41d349a04f232aa9a7a30a77c401",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/h200_sxm/tp4/dsa_context_module_perf.parquet": "5443969d9afe1a96c541506daed7a8979b815fe91cd8398761c8b8147174acfe",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/h200_sxm/tp8/dsa_context_module_perf.parquet": "22f560f9e2b23563aa682bacab46a3dbd980e6076eb366c4dec75e3ef798746b",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/h200_sxm/tp1/dsa_generation_module_perf.parquet": "2c6e1bae3cbb5e3d46838306b32e6e33104a96a4d8d7ba306c7ca383f6f5123d",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/h200_sxm/tp2/dsa_generation_module_perf.parquet": "8129fd6354b9bdf03a6f1ffcfd4681d38309a52641dd99237dc9c9376d9b50d1",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/h200_sxm/tp4/dsa_generation_module_perf.parquet": "2a02e5b36ccf39c87fe2babfb82b5d979c8dce79677c2229f9243c43f3b2fbf7",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/h200_sxm/tp8/dsa_generation_module_perf.parquet": "c88f9eb9a0354543022002716dbc6e678e721778b2ad08e2f94fe432aeabf6f3",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/b300_sxm/published-72/dsa_context_module_perf.parquet": "85ab7e801884bc32b0acef612be0b2fcc5ffd5a8155f9b019fca370c8fe8725a",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/b300_sxm/tp8/dsa_context_module_perf.parquet": "8741f392a1b4dbd4168c1b6f0c5bfcae60bb62c83cf2b1f54927e8636c5dd760",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/b300_sxm/published-72/dsa_generation_module_perf.parquet": "491f3774aea5b614c0d6b5c7e0afa7fe2af1223b7e9335cc2527f38d62573a4c",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/b300_sxm/tp8/dsa_generation_module_perf.parquet": "d49e71383aa17445cc3f231b9dd453ebf88a373c28ac24ab33ad894b919f6c18",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/b200_sxm/tp1/dsa_context_module_perf.parquet": "a7554e0e4f982c66a482f86421e5d0387784bbc03a54dcda1c1d5e12847c6b5c",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/b200_sxm/tp2/dsa_context_module_perf.parquet": "3ef4c7fbe3e7d70f9eed2a582506a9bcaa54e8cd431619d1c8e123bd4609ac9e",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/b200_sxm/tp4/dsa_context_module_perf.parquet": "b98c269dc7d31e5f7e3cf63f42f5019ad8ab7145bb1efec54bd11cf90c493980",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/b200_sxm/tp8/dsa_context_module_perf.parquet": "2f17a98ddc7434d583943a7f98342e8aa2b4cb1060b3fb7e9ceba5d4b30ae391",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/b200_sxm/tp1/dsa_generation_module_perf.parquet": "e951014316550b0725fab5fa851e93eb9d6e0cd030479a6c29658d87dae0c610",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/b200_sxm/tp2/dsa_generation_module_perf.parquet": "3a6227bc8e14cb83e9eef4b95d99ec5ddc16e69ad2dca6ad9bf8a0b241802b3a",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/b200_sxm/tp4/dsa_generation_module_perf.parquet": "4368fa21c819fdbcdc2750cd7100e26a1b07443245467f6cad4a765704967295",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/b200_sxm/tp8/dsa_generation_module_perf.parquet": "e9536679e5277de3bf9be73a25998406ea21984f74ef46914daccdc266de7a87",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/h100_sxm/tp1/dsa_context_module_perf.parquet": "d5305194d21571ba551c2de7eba4ba0863ae9ab9adc6de109cced81d0d60c491",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/h100_sxm/tp2/dsa_context_module_perf.parquet": "a4319e9d64cad5ee3a4437202d3f52d0fbf5ef42ee67872c49a08e1a207d6b58",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/h100_sxm/tp4/dsa_context_module_perf.parquet": "c8a3735b35a35409d56d9c10ce3f498078863774bbc7b1609dec2457849cc344",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/h100_sxm/tp8/dsa_context_module_perf.parquet": "e9c0bd4d05c09c82d00aa00f296048f2f2421353377c8fc24a37cc5ae78d39b6",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/h100_sxm/tp1/dsa_generation_module_perf.parquet": "de52f46afefddd8b3a3bfce2170b825206b76e2326a91d46487505a0c5371287",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/h100_sxm/tp2/dsa_generation_module_perf.parquet": "6c7b9dfc546e74152389a3c89a987755ca4e66975397f87da6af50cacd9d505c",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/h100_sxm/tp4/dsa_generation_module_perf.parquet": "f645a82d35aab0c074ab7f41225ea195a38e9518c1431525abbceb2c17fd0865",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/h100_sxm/tp8/dsa_generation_module_perf.parquet": "167c428496433f656e2dc959c84a22c0201c7ddc65d6acfc16a3e3a70790e516",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/arm/gb200/union/dsa_context_module_perf.parquet": "e48b9cf93f867e3623ee250d63373ea61a959b922718dc814800295a15571f93",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/arm/gb200/union/dsa_generation_module_perf.parquet": "efe67b67e311b301c905fe15f2b4bfcf33aeacba0954b7f71a64466126efc585",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/arm/gb300/tp1248/tables/dsa_context_module_perf.parquet": "80320366d22b4e2a983d89aeb58280c17f11b3a276d7a9c7941e806bc688129a",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/arm/gb300/tp1248/tables/dsa_generation_module_perf.parquet": "d79234bcf55ca77424a285fbe56ea93cca7b8ff50b527b94226be2df77e8fc6b"
+  },
+  "tables": [
+    {
+      "path": "data/op-latency/h200_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/dsa_context_module_perf.parquet",
+      "rows": 52,
+      "arrow_content_sha256": "a5e3d56b24d0ce9a6026482abc447054bd5354a4fd9b22b1fe3790035c74299f",
+      "published_file_sha256": "887d26270cab4af39aaf463fe6bbf6864d887e8ba79d1a67b2cebd8d2018dda8",
+      "consumed_file_sha256": "d196b0675f8c1e771a6e9e70a0fd601c92dce511cc0e1fbe250009c851be1d13"
+    },
+    {
+      "path": "data/op-latency/h200_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/dsa_generation_module_perf.parquet",
+      "rows": 44,
+      "arrow_content_sha256": "52c9f372920b167a49d231c56faac336faa0ccdea3a286b99f8aae5343944a4a",
+      "published_file_sha256": "4d2ef92c233c43d3ed944b02f4f62193dbdd81271272b6ec485a676d244e5924",
+      "consumed_file_sha256": "0cb8122c942398255ee7cead5fb6e872f14f9e83de915e81f83bf271df62b523"
+    },
+    {
+      "path": "data/op-latency/b300_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/dsa_context_module_perf.parquet",
+      "rows": 52,
+      "arrow_content_sha256": "d974aad954fb6ed319373bd3942c28648e14f15148266126014d77a8ea120831",
+      "published_file_sha256": "1d901694a69c3219d376aa62a7a44e2568a84c1d77581b83c126a354ef1cf517",
+      "consumed_file_sha256": "37b6b1c3dcec523049acc75e6981eab48cafd22ff38ddc38fd0b7089bcb4182f"
+    },
+    {
+      "path": "data/op-latency/b300_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/dsa_generation_module_perf.parquet",
+      "rows": 44,
+      "arrow_content_sha256": "095d8c2ebfe6129d9c78ffc01df5c4043ee1da17dac63694fd2e041a749ff134",
+      "published_file_sha256": "fe6d2e3d46926da8dd7e5be5053bfbff3fdabe4781e6956dc89aa5c3da1bf537",
+      "consumed_file_sha256": "e41d4eec1a371fb4365ea7d9e994266a4771de84b7805f46ca193a43e379cd60"
+    },
+    {
+      "path": "data/op-latency/b200_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/dsa_context_module_perf.parquet",
+      "rows": 52,
+      "arrow_content_sha256": "c8ffe2916defaf584d69d0abedaeff92c766c04c68f73b1817b41bba5e2025eb",
+      "published_file_sha256": "83d3d845f3e44289a448313192cb2ca55e57c25b4dd24f236cc243ce2228cd47",
+      "consumed_file_sha256": "8d37c6744dce0af82b2c3e01458abcec8c359bb4594c62f10900fc8b478ba931"
+    },
+    {
+      "path": "data/op-latency/b200_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/dsa_generation_module_perf.parquet",
+      "rows": 44,
+      "arrow_content_sha256": "96df66772cca130b3b574d0ccecad709dbd1ba7607f3d3adbfe295bd5e27a5ef",
+      "published_file_sha256": "3e167ba05de8199b9dc284cfbbd49f85f13593603884a31ec6e12fbb27c4c618",
+      "consumed_file_sha256": "5e4a7f8dbfaa8cdfe60682ab4d206f794b513bf5e243f6008fbe88c8ff4fd542"
+    },
+    {
+      "path": "data/op-latency/h100_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/dsa_context_module_perf.parquet",
+      "rows": 52,
+      "arrow_content_sha256": "54e411ecc2af91333d5ea95d0a218fe4708ac0b109475c9f75bde53d6e7f7242",
+      "published_file_sha256": "66e6349b8cc0b5c87f6a927d1536380e4eb990fbeb21057a32a703c9f31b1ad2",
+      "consumed_file_sha256": "616dc110485bc12496dd9e92418d638126886951addf339b489cdbf0fd9d5707"
+    },
+    {
+      "path": "data/op-latency/h100_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104/dsa_generation_module_perf.parquet",
+      "rows": 44,
+      "arrow_content_sha256": "3da676f8d2b21006023ff8982dd2b688006e9dea3ed496989f96224e2216c4a7",
+      "published_file_sha256": "8c3d8a791433ead0b31f54a25c0f9710d1b403d21c227bd093e0574eca248b11",
+      "consumed_file_sha256": "b5cc9e1bf988144c03484f2f15388a1f5e8344ae92cab448c992647b454e41b6"
+    },
+    {
+      "path": "data/op-latency/gb200/sparse_attention/sglang/0.0.0.dev1+ge79de62d2.d20261104/dsa_context_module_perf.parquet",
+      "rows": 52,
+      "arrow_content_sha256": "6baa51c5d024126128105c31515f35d4250ea5092206db301e39df29f6bf2cb9",
+      "published_file_sha256": "697691f5a919a4dc0c6fca175269d968a156ef9065386462122d44867494657d",
+      "consumed_file_sha256": "41c7dbc06028fe0c1b04bd05870ffd4764924f513badef59fd588647b531aaa8"
+    },
+    {
+      "path": "data/op-latency/gb200/sparse_attention/sglang/0.0.0.dev1+ge79de62d2.d20261104/dsa_generation_module_perf.parquet",
+      "rows": 44,
+      "arrow_content_sha256": "282b6e5fc7d6e530af4ecc26bacd2a7b382ae59cd51a4527f9622cfba37e009e",
+      "published_file_sha256": "a03bec25fdbede4ca72f3c595991fe0585e8fee0ced9dae4dd8b49e400db8e6b",
+      "consumed_file_sha256": "9096220ed01478b8ad278774b982e605d27b1274b041a98b47435b612d9b1894"
+    },
+    {
+      "path": "data/op-latency/gb300/sparse_attention/sglang/0.0.0.dev1+ge79de62d2.d20261104/dsa_context_module_perf.parquet",
+      "rows": 52,
+      "arrow_content_sha256": "dcbc76607a269ddb729cdd97fc81309fb7ffbe59a6f8c610fc2628c50923afa6",
+      "published_file_sha256": "25260531dbcd5f242967efc6806aac51414668ccc81645be66a3803e29443e5e",
+      "consumed_file_sha256": "93338d8f1f0330ccda9c67b33dbe16e8d07327ffb1a4b395887b5b5752b968ba"
+    },
+    {
+      "path": "data/op-latency/gb300/sparse_attention/sglang/0.0.0.dev1+ge79de62d2.d20261104/dsa_generation_module_perf.parquet",
+      "rows": 44,
+      "arrow_content_sha256": "591613cae27e68c21da375ca48a2c4412f019b4448a18059f712dcf9c4dfff12",
+      "published_file_sha256": "ce4fc3c30c9b42b33b4b65e9f7e152fbbd02e018fdaf8b161467900589eb042c",
+      "consumed_file_sha256": "007479e6cd475bb7d2a3b20413744678e1457d71b476045cb21421dceca871ed"
+    }
+  ],
+  "systems_config_files": {
+    "b200_sxm.yaml": "2cf8081b7a78da88cc332d4fdaf4259ba7b47f48397f9c100bbf7206e5245cfd",
+    "b300_sxm.yaml": "1d1a193aeb61b21ced4504c4ad93f8cc00f3e61c6b2df3d2e33ca34590afb4c2",
+    "gb200.yaml": "0eae1446798493cf7d2b60b5edcf22f7eebe9d6ece3edd7216347c9b453309f1",
+    "gb300.yaml": "e0a7041d7637068073aa0ec8c08f4fc09a24a45d24e477af4f3f08870fcdfa11",
+    "h100_sxm.yaml": "bbbe72e97e0271364ec047d94bade25d03f0ef9c43981b0a81cd86ae4fe1f039",
+    "h200_sxm.yaml": "1d7359c1a6615efb6c09bb0edcac05fd35ba0a3743a9908e041c4a6c1ec3909d",
+    "query_versions.yaml": "fcf5cc65386d3355a0de17c8978c794330567f896f5f4b6c2b75d428cd230e60"
+  },
+  "verified_rows": 576,
+  "systems": [
+    {
+      "system": "h200_sxm",
+      "rows": 96,
+      "slot": "current",
+      "resolved_version": "0.5.23",
+      "mode": "SILICON",
+      "strict_provenance": true,
+      "unlisted_runtime_escape": false
+    },
+    {
+      "system": "b300_sxm",
+      "rows": 96,
+      "slot": "current",
+      "resolved_version": "0.5.23",
+      "mode": "SILICON",
+      "strict_provenance": true,
+      "unlisted_runtime_escape": false
+    },
+    {
+      "system": "b200_sxm",
+      "rows": 96,
+      "slot": "current",
+      "resolved_version": "0.5.23",
+      "mode": "SILICON",
+      "strict_provenance": true,
+      "unlisted_runtime_escape": false
+    },
+    {
+      "system": "h100_sxm",
+      "rows": 96,
+      "slot": "current",
+      "resolved_version": "0.5.23",
+      "mode": "SILICON",
+      "strict_provenance": true,
+      "unlisted_runtime_escape": false
+    },
+    {
+      "system": "gb200",
+      "rows": 96,
+      "slot": "current",
+      "resolved_version": "0.5.23",
+      "mode": "SILICON",
+      "strict_provenance": true,
+      "unlisted_runtime_escape": false
+    },
+    {
+      "system": "gb300",
+      "rows": 96,
+      "slot": "current",
+      "resolved_version": "0.5.23",
+      "mode": "SILICON",
+      "strict_provenance": true,
+      "unlisted_runtime_escape": false
+    }
+  ],
+  "scope": "Exact native SILICON retrieval of row-equivalent pinned data; not a dataset download audit, new GPU collection, or serving accuracy claim.",
+  "replaces": "New verification. The earlier receipt did not retain its source revision; no revision is retroactively attributed to that run."
+}

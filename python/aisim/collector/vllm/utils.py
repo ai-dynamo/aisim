@@ -8,6 +8,7 @@
 
 import atexit
 import functools
+import inspect
 import shutil
 import tempfile
 from contextlib import ExitStack
@@ -41,6 +42,13 @@ from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, kv_cache_dtype_str_
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.utils import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec, get_kv_quant_mode
+
+# Constructor surface of the runtime's own CommonAttentionMetadata. The
+# per-row CPU fields it carries moved between releases (0.24/0.25 store
+# ``_seq_lens_cpu`` / ``_num_computed_tokens_cpu``; 0.31 dropped both and keeps
+# only ``seq_lens_cpu_upper_bound``), so pass a field only when the installed
+# dataclass declares it — same approach as utils_xpu.py.
+_COMMON_ATTN_METADATA_PARAMS = set(inspect.signature(CommonAttentionMetadata).parameters)
 
 
 class MockAttentionLayer:
@@ -116,25 +124,61 @@ def create_common_attn_metadata(
     # Calculate max query length
     max_query_len = max(batch_spec.query_lens)
 
-    # Serving population site: vllm/v1/worker/gpu/attn_utils.py:456-475
-    # passes seq_lens + seq_lens_cpu_upper_bound (no private *_cpu fields — the
-    # 0.29 `_seq_lens_cpu` / `_num_computed_tokens_cpu` were removed in 0.30;
-    # computed-token counts derive from seq_lens and query_start_loc inside the
-    # dataclass).
-    del num_computed_tokens_cpu
-    return CommonAttentionMetadata(
-        query_start_loc=query_start_loc,
-        query_start_loc_cpu=query_start_loc_cpu,
-        seq_lens=seq_lens,
-        seq_lens_cpu_upper_bound=seq_lens_cpu,
-        num_reqs=batch_spec.batch_size,
-        num_actual_tokens=num_tokens,
-        max_query_len=max_query_len,
-        max_seq_len=max_seq_len,
-        block_table_tensor=block_table_tensor,
-        slot_mapping=slot_mapping,
-        causal=True,
+    metadata_kwargs = {
+        "query_start_loc": query_start_loc,
+        "query_start_loc_cpu": query_start_loc_cpu,
+        "seq_lens": seq_lens,
+        "num_reqs": batch_spec.batch_size,
+        "num_actual_tokens": num_tokens,
+        "max_query_len": max_query_len,
+        "max_seq_len": max_seq_len,
+        "block_table_tensor": block_table_tensor,
+        "slot_mapping": slot_mapping,
+        "causal": True,
+    }
+    if "seq_lens_cpu_upper_bound" in _COMMON_ATTN_METADATA_PARAMS:
+        metadata_kwargs["seq_lens_cpu_upper_bound"] = seq_lens_cpu
+    if "_seq_lens_cpu" in _COMMON_ATTN_METADATA_PARAMS:
+        metadata_kwargs["_seq_lens_cpu"] = seq_lens_cpu
+    elif "seq_lens_cpu" in _COMMON_ATTN_METADATA_PARAMS:
+        metadata_kwargs["seq_lens_cpu"] = seq_lens_cpu
+    if "_num_computed_tokens_cpu" in _COMMON_ATTN_METADATA_PARAMS:
+        metadata_kwargs["_num_computed_tokens_cpu"] = num_computed_tokens_cpu
+    elif "num_computed_tokens_cpu" in _COMMON_ATTN_METADATA_PARAMS:
+        metadata_kwargs["num_computed_tokens_cpu"] = num_computed_tokens_cpu
+    return CommonAttentionMetadata(**metadata_kwargs)
+
+
+def common_attn_seq_lens_cpu(common_attn_metadata) -> torch.Tensor:
+    """Per-request sequence lengths on the CPU, across metadata revisions.
+
+    0.24/0.25 expose ``seq_lens_cpu``; 0.31 keeps only
+    ``seq_lens_cpu_upper_bound`` (exact for prefill rows and for every row
+    outside async spec decode, which is every row these collectors build).
+    """
+    for name in ("seq_lens_cpu", "_seq_lens_cpu", "seq_lens_cpu_upper_bound"):
+        value = getattr(common_attn_metadata, name, None)
+        if value is not None:
+            return value
+    raise AttributeError(
+        "CommonAttentionMetadata carries no CPU sequence lengths "
+        f"({sorted(_COMMON_ATTN_METADATA_PARAMS)}); create the metadata through create_common_attn_metadata"
     )
+
+
+def common_attn_num_computed_tokens_cpu(common_attn_metadata) -> torch.Tensor:
+    """Per-request computed (context) token counts on the CPU.
+
+    0.24/0.25 expose ``num_computed_tokens_cpu``; 0.31 dropped the field and
+    keeps the device-side ``compute_num_computed_tokens()``, so derive the same
+    quantity from the CPU query start locations (``seq_lens - query_lens``).
+    """
+    value = getattr(common_attn_metadata, "num_computed_tokens_cpu", None)
+    if value is not None:
+        return value
+    query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
+    query_lens = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
+    return common_attn_seq_lens_cpu(common_attn_metadata) - query_lens
 
 
 def get_attention_backend(backend_name: AttentionBackendEnum):
@@ -143,10 +187,19 @@ def get_attention_backend(backend_name: AttentionBackendEnum):
     return backend_class.get_builder_cls(), backend_class.get_impl_cls()
 
 
+_MODEL_WINDOW = object()
+
+
 def create_standard_kv_cache_spec(
-    vllm_config: VllmConfig, use_fp8_kv_cache: bool = False
+    vllm_config: VllmConfig, use_fp8_kv_cache: bool = False, *, sliding_window=_MODEL_WINDOW
 ) -> FullAttentionSpec | SlidingWindowSpec:
-    """Create the KV-cache spec used by vLLM's production attention layer."""
+    """Create the KV-cache spec used by vLLM's production attention layer.
+
+    ``sliding_window`` is the layer's window, None for full attention; left
+    out, it is the model-wide one. Serving's layer takes its own window from
+    the model (``per_layer_sliding_window``, model_executor/layers/attention/
+    attention.py:265-273 at v0.32.0) and builds its spec from it (:606-622).
+    """
     spec_kwargs = dict(
         block_size=vllm_config.cache_config.block_size,
         num_kv_heads=vllm_config.model_config.get_num_kv_heads(vllm_config.parallel_config),
@@ -155,17 +208,77 @@ def create_standard_kv_cache_spec(
         dtype=kv_cache_dtype_str_to_dtype(vllm_config.cache_config.cache_dtype, vllm_config.model_config),
         kv_quant_mode=get_kv_quant_mode(vllm_config.cache_config.cache_dtype),
     )
-    sliding_window = vllm_config.model_config.get_sliding_window()
+    if sliding_window is _MODEL_WINDOW:
+        sliding_window = vllm_config.model_config.get_sliding_window()
     if sliding_window is not None:
         return SlidingWindowSpec(sliding_window=sliding_window, **spec_kwargs)
     return FullAttentionSpec(**spec_kwargs)
+
+
+def set_attention_layer_shape(
+    model_config: ModelConfig,
+    *,
+    head_dim: int | None = None,
+    num_heads: int | None = None,
+    num_kv_heads: int | None = None,
+) -> None:
+    """Give a ModelConfig the head shape of the one attention layer a harness builds.
+
+    The attention builders and KV-cache specs read the layer's shape off the
+    model: ModelConfig.get_head_size, get_num_kv_heads and
+    get_num_attention_heads (config/model.py:1643-1685 at v0.32.0) return the
+    whole-model values of ``model_arch_config``. A value left at None keeps
+    the model's own.
+    """
+    if head_dim is not None:
+        model_config.hf_config.head_dim = head_dim
+        model_config.model_arch_config.head_size = head_dim
+    # ModelConfig.model_arch_config is built once in __init__, so keep its
+    # cached head counts aligned with the HF config used by this harness.
+    arch_cfg = model_config.model_arch_config
+    if num_heads is not None:
+        model_config.hf_config.num_attention_heads = num_heads
+        arch_cfg.total_num_attention_heads = num_heads
+    if num_kv_heads is not None:
+        model_config.hf_config.num_key_value_heads = num_kv_heads
+        arch_cfg.total_num_kv_heads = num_kv_heads
+
+
+def set_attention_layer_of_model(
+    model_config: ModelConfig,
+    *,
+    head_dim: int,
+    num_heads: int,
+    num_kv_heads: int,
+    max_model_len: int,
+) -> None:
+    """Narrow a real model's ModelConfig to one dense attention layer, after its config hooks ran.
+
+    Besides the head shape, a real model carries two model-wide values the
+    builders and specs read for every layer:
+
+    - ``model_arch_config.is_deepseek_mla``: an MLA model reports one KV head
+      for every layer (ModelConfig.get_num_kv_heads, config/model.py:1650-1670
+      at v0.32.0, through use_mla, :2050-2063); the layer under test is dense.
+    - ``max_model_len``: the FlashInfer builder sizes its per-request page
+      table from it (flashinfer.py:774). The harness passes the length of the
+      case it times, which may exceed what the model's config allows.
+
+    The model-wide sliding window (``hf_text_config.sliding_window``) stays:
+    the Transformers config classes type it as an int and reject None, and no
+    builder reads it. A layer's window goes to the consumers that take one per
+    layer, the KV-cache spec and the impl.
+    """
+    set_attention_layer_shape(model_config, head_dim=head_dim, num_heads=num_heads, num_kv_heads=num_kv_heads)
+    model_config.model_arch_config.is_deepseek_mla = False
+    model_config.max_model_len = max_model_len
 
 
 def create_vllm_config(
     model_name: str = "meta-llama/Meta-Llama-3-8B",
     tensor_parallel_size: int = 1,
     distributed_executor_backend: str | None = None,
-    max_model_len: int = 1024,
+    max_model_len: int | None = 1024,
     dtype: Union[ModelDType, torch.dtype] = "auto",
     num_gpu_blocks: int = 1000,
     block_size: int | None = 16,
@@ -187,6 +300,16 @@ def create_vllm_config(
     ``hf_overrides`` is forwarded verbatim to ``ModelConfig`` — the same
     mechanism as vLLM's ``--hf-overrides`` serving flag, applied to the HF
     config before architecture resolution (config/model.py:496-541).
+
+    ``max_model_len=None`` keeps the length the model's config derives, as
+    serving does without ``--max-model-len``.
+
+    The layer shape (``sliding_window``, ``head_dim``, ``num_heads``,
+    ``num_kv_heads``) is written before ``VllmConfig`` is built, so a model's
+    config hook (VllmConfig.try_verify_and_update_config, config/vllm.py:
+    2629-2658 at v0.32.0) sees it in place of the model's own. A caller that
+    needs the hook to see the real model leaves these at None and calls
+    :func:`set_attention_layer_of_model` on the returned config.
     """
 
     model_config = ModelConfig(
@@ -257,18 +380,7 @@ def create_vllm_config(
 
     if hf_config_override:
         model_config.hf_config.update(hf_config_override)
-    if head_dim is not None:
-        model_config.hf_config.head_dim = head_dim
-        model_config.model_arch_config.head_size = head_dim
-    # ModelConfig.model_arch_config is built once in __init__, so keep its
-    # cached head counts aligned with the fake HF config used by this harness.
-    arch_cfg = model_config.model_arch_config
-    if num_heads is not None:
-        model_config.hf_config.num_attention_heads = num_heads
-        arch_cfg.total_num_attention_heads = num_heads
-    if num_kv_heads is not None:
-        model_config.hf_config.num_key_value_heads = num_kv_heads
-        arch_cfg.total_num_kv_heads = num_kv_heads
+    set_attention_layer_shape(model_config, head_dim=head_dim, num_heads=num_heads, num_kv_heads=num_kv_heads)
 
     return VllmConfig(
         model_config=model_config,
@@ -349,13 +461,9 @@ def create_and_prepopulate_kv_cache_mla(
         MLA KV cache tensor
     """
     batch_size = len(kv_c_contexts)
-    # 0.30 removed the seq_lens_cpu property; the CPU view serving carries is
-    # seq_lens_cpu_upper_bound (vllm/v1/worker/gpu/attn_utils.py:460)
-    seq_lens = common_attn_metadata.seq_lens_cpu_upper_bound
+    seq_lens = common_attn_seq_lens_cpu(common_attn_metadata)
     query_lens = common_attn_metadata.query_start_loc_cpu[1:] - common_attn_metadata.query_start_loc_cpu[:-1]
-    # 0.30: property removed; seq_lens - query_lens on device
-    # (utils.py CommonAttentionMetadata.compute_num_computed_tokens)
-    context_lens = common_attn_metadata.compute_num_computed_tokens().cpu()
+    context_lens = common_attn_num_computed_tokens_cpu(common_attn_metadata)
     block_table = common_attn_metadata.block_table_tensor
     slot_mapping = common_attn_metadata.slot_mapping
 
@@ -465,13 +573,9 @@ def create_kv_cache_and_block_mappings(
         Tuple of the empty KV cache and flattened history slot mapping
     """
     batch_size = common_attn_metadata.num_reqs
-    # 0.30 removed the seq_lens_cpu property; the CPU view serving carries is
-    # seq_lens_cpu_upper_bound (vllm/v1/worker/gpu/attn_utils.py:460)
-    seq_lens = common_attn_metadata.seq_lens_cpu_upper_bound
+    seq_lens = common_attn_seq_lens_cpu(common_attn_metadata)
     query_lens = common_attn_metadata.query_start_loc_cpu[1:] - common_attn_metadata.query_start_loc_cpu[:-1]
-    # 0.30: property removed; seq_lens - query_lens on device
-    # (utils.py CommonAttentionMetadata.compute_num_computed_tokens)
-    context_lens = common_attn_metadata.compute_num_computed_tokens().cpu()
+    context_lens = common_attn_num_computed_tokens_cpu(common_attn_metadata)
     block_table = common_attn_metadata.block_table_tensor
     slot_mapping = common_attn_metadata.slot_mapping
 

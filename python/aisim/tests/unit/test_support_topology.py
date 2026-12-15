@@ -116,6 +116,25 @@ def test_model_size_and_hardware_capacity_change_starting_widths(tmp_path):
     assert all(item.status == "estimated_fit" for item in large.candidates + bigger_gpu.candidates)
 
 
+def test_caller_supplied_system_drives_topology_and_profile_estimates(tmp_path):
+    payload = _request(gpu="sample_gpu", context_length=2048).model_dump(mode="json")
+    payload["system_spec"] = yaml.safe_dump(
+        {
+            "gpu": {"sm_version": 99, "mem_capacity": 2 * 1024**3},
+            "node": {"num_gpus_per_node": 2, "intra_node_bw": 1000, "inter_node_bw": 100},
+            "misc": {"other_mem": 123, "nccl_mem": {1: 0, 2: 678}},
+        }
+    )
+    request = SupportRequest.model_validate(payload)
+    report = suggest_topologies(_config(tmp_path), request, _runtime())
+    assert report.hardware.source == "caller-supplied systems/sample_gpu.yaml"
+    assert report.hardware.per_gpu_bytes == 2 * 1024**3
+    assert report.hardware.fast_domain_gpus == 2
+    candidate = next(item for item in report.candidates if item.required_gpus == 2)
+    assert candidate.draft.resolved["runtime_overhead_bytes"] == 123
+    assert candidate.draft.resolved["comm_overhead_bytes"] == 678
+
+
 def test_grouped_fit_uses_windowed_native_peak_instead_of_linear_context_rate(tmp_path, monkeypatch):
     # The budget fits the short window plus a prefill chunk but not the full
     # retained context at TP1. The existing linear route requires TP2.
@@ -135,6 +154,19 @@ def test_grouped_fit_uses_windowed_native_peak_instead_of_linear_context_rate(tm
     assert windowed.default.estimated_required_bytes < windowed.hardware.memory_budget_bytes
     assert windowed.default.draft.profile.deployments[0].resources.kv_bytes_per_token is None
     assert any("Rust's window" in item for item in windowed.assumptions)
+    # The peak of the one window group at TP1: pages of 16 tokens * 2 layers * (K and V) * 2 KV heads * 4 dims *
+    # 2 bytes = 1,024 bytes, and vLLM's startup count with two batches of 256 tokens in flight,
+    # cdiv(min(127 + 2 * 256, 2048), 16) + 1 = 41 pages.
+    assert windowed.default.known_required_bytes == non_kv + 41 * 1024
+    # TP1 fits from a budget of exactly that peak above the non-KV bytes, and one byte less needs TP2.
+    for extra, gpus in [(41 * 1024 - 1, 2), (41 * 1024, 1)]:
+        _hardware(tmp_path, monkeypatch, gpu={"mem_capacity": ((non_kv + extra) * 10 + 8) // 9})
+        edge = suggest_topologies(
+            _config(tmp_path, sliding_window=128),
+            request,
+            {**runtime, "cache_block_sizes": {"sliding_attention": 16}},
+        )
+        assert edge.default.required_gpus == gpus, extra
 
 
 def test_grouped_missing_runtime_blocks_never_establish_fit(tmp_path):
@@ -410,15 +442,19 @@ def test_gpu_memory_fraction_changes_topology_admission(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("extra_token", [0, 1])
 def test_full_context_boundary_matches_existing_plan_admission(tmp_path, monkeypatch, extra_token):
+    from aisim.support import plan as support_plan
     from aisim.support.plan import create_plan
-    from aisim_core.sdk import perf_database
 
     # Hand-counted TP1 tensors plus the existing 70 MiB minimum activation estimate.
     total = 13472 + 70 * 1024**2 + 64 * (4096 + extra_token)
     capacity = (total * 10 + 8) // 9
-    spec, _ = _hardware(tmp_path, monkeypatch, gpu={"mem_capacity": capacity})
-    monkeypatch.setattr(perf_database, "load_system_spec", lambda *args, **kwargs: spec)
+    _, path = _hardware(tmp_path, monkeypatch, gpu={"mem_capacity": capacity})
     config, request = _config(tmp_path), _request(concurrency=1)
+    # The plan prices memory against the packaged definition that it saves, so that file must be this hardware too.
+    packaged = tmp_path / "packaged" / "systems"
+    packaged.mkdir(parents=True)
+    (packaged / f"{request.identity.gpu}.yaml").write_bytes(path.read_bytes())
+    monkeypatch.setattr(support_plan, "files", lambda _package: packaged.parent)
     report = suggest_topologies(config, request, _runtime())
     payload = request.model_dump()
     payload["fpm_profile"] = derive_profile(
@@ -588,7 +624,7 @@ def test_cold_process_suggestions_do_not_import_native_runtime_models_or_timing_
         path.write_text(json.dumps({"torch_dtype": raw.pop("torch_dtype"), "text_config": raw}))
     code = """
 import builtins, importlib.abc, json, sys
-forbidden = ('aiconfigurator', 'aiconfigurator_core', 'aisim.sdk', 'aisim_core.sdk',
+forbidden = ('aiconfigurator', 'aiconfigurator_core', 'aisim_core.sdk',
              'aisim_core._native', 'aisim._native', 'aisim._runtime',
              'aisim.runner', 'aisim.engine', 'transformers', 'huggingface_hub',
              'collector', 'numpy', 'pandas', 'pyarrow', 'torch')

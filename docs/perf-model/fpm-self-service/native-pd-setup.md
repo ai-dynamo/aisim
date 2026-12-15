@@ -48,6 +48,53 @@ path and hash there. Keep its provenance and license with the capture. The image
 digest alone does not identify the corrected producer. A different SGLang version
 needs its own source check; do not apply this patch blindly.
 
+### Published SGLang capture
+
+The SGLang run's native traces are public, so the main guide's offline steps can
+run on them without GPUs. They are in the `ai-dynamo/aisim-data` dataset on
+Hugging Face at revision `d977b808a988f3f63d2bbd0e3622456523a8137a`, in this
+entry:
+
+```text
+data/fpm/deepseek-ai--DeepSeek-V4.1-Flash/b200-sxm/sglang/git-e087e662ba1a-fpm-a8d7a3de2ce6/tep4
+```
+
+Download the entry's five trace files (22 MB):
+
+```bash
+hf download ai-dynamo/aisim-data \
+  --repo-type dataset \
+  --revision d977b808a988f3f63d2bbd0e3622456523a8137a \
+  --include "data/fpm/deepseek-ai--DeepSeek-V4.1-Flash/b200-sxm/sglang/git-e087e662ba1a-fpm-a8d7a3de2ce6/tep4/measurements/provenance/traces/*" \
+  --local-dir ./sglang-pd-capture
+```
+
+Copy the downloaded `traces/prefill/` and `traces/decode/` directories into
+`$FPM_RUN/traces/` and check each file's hash:
+
+| File under `traces/` | Lines | SHA-256 |
+| --- | --- | --- |
+| `prefill/fpm.2581866163312986118.000000.jsonl.gz` | 24,012 | `a40091c0925c61c86149158098f96810e3fca7026c8901567f560832778fef7e` |
+| `decode/fpm.2581866163312986120.000000.jsonl.gz` | 186,280 | `96a08d3f76f1d6f7d9973e2e1b210c18e13458149c9ea0cb537f5bd46c2f947f` |
+| `decode/fpm.2581866163312986120.000001.jsonl.gz` | 182,754 | `4c803f0b393146b8a1089eadc84e799702602a81d9157599ddde5ac501a96025` |
+| `decode/fpm.2581866163312986120.000002.jsonl.gz` | 181,207 | `6dc95ba78e03281b3a8569e7be372a52552a3505810c0c9812edf872802dab50` |
+| `decode/fpm.2581866163312986120.000003.jsonl.gz` | 63,249 | `ccd8e4ea5fb4b52ff9f4b9ee2768e117d922ac873811f2865f11104697afc105` |
+
+Use these values in the main guide's
+[data preparation](e2e-gbdt.md#2-check-and-prepare-the-data):
+
+| Role | `--expect` arguments | First workload line |
+| --- | --- | --- |
+| prefill | `prefill pr280-sglang-5520049 prefill 2581866163312986118 2581866163312986118 0` | 389 of segment `000000` |
+| decode | `decode pr280-sglang-5520049 backend 2581866163312986120 2581866163312986120 0` | 385 of segment `000000` |
+
+Earlier lines in segment `000000` are startup smoke requests and idle
+heartbeats. Select from the first workload line to the last line of that file,
+and every line of the later decode segments. This selection keeps the
+workload's warmup, sending and drain rows. The entry's
+`measurements/provenance/collection_evidence.json` records the same values with
+the four stage boundaries and request counts.
+
 ## Prepare your deployment and workload
 
 Use an existing instrumented deployment, launch one with your infrastructure's

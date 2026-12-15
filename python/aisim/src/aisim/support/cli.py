@@ -57,6 +57,22 @@ from .schema import (
 from .topology import TopologySuggestions, suggest_topologies
 
 
+def _extra_env_argument(value: str):
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate object key in extra-env")
+        return fields
+
+    try:
+        environment = json.loads(value, object_pairs_hook=unique_fields)
+        if not isinstance(environment, list):
+            raise ValueError("extra-env must be a JSON list")
+        return FPMDeployment(extra_env=environment).extra_env
+    except (TypeError, ValueError) as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
 def add_support_parser(subparsers: Any) -> None:
     onboard = subparsers.add_parser(
         "onboard",
@@ -107,6 +123,13 @@ def add_support_parser(subparsers: Any) -> None:
         help="Backend data version label (custom strings accepted); omitted: detect in the collection image.",
     )
     init.add_argument("--gpu", help="Target GPU system name, for example h200_sxm.")
+    init.add_argument(
+        "--system-spec",
+        type=Path,
+        metavar="PATH",
+        help="Local AISim system YAML for planning with existing FPM data; supply --framework-version.",
+    )
+    init.add_argument("--system-device-name", help="CUDA device name to record with --system-spec.")
     init.add_argument("--interconnect", help="Interconnect, for example nvswitch, pcie, or none.")
     init.add_argument(
         "--worker-type",
@@ -201,6 +224,11 @@ def add_support_parser(subparsers: Any) -> None:
         help="vLLM capture limit for this role; aggregated applies it to both launches. "
         "Requires runtime prefill policy.",
     )
+    init.add_argument(
+        "--warmup-iterations",
+        type=int,
+        help="Global warm-up iterations of the collector (collector default: 5). A GLM-5.3-Flash collection needs 0.",
+    )
     init.add_argument("--ttft-ms", type=float, help="Synthetic validation TTFT target in ms (default: 1000).")
     init.add_argument("--tpot-ms", type=float, help="Synthetic validation TPOT target in ms (default: 100).")
     init.add_argument(
@@ -276,6 +304,15 @@ def add_deployment_arguments(parser: Any, *, default_executor: str | None = "kub
     )
     deployment.add_argument("--dynamo-version", help="Optional Dynamo version metadata; does not select templates.")
     deployment.add_argument(
+        "--extra-env",
+        type=_extra_env_argument,
+        help=(
+            "Deployment environment as a JSON list. For credentials, use {name, value_from_env, value_sha256} "
+            "with value_from_env equal to name and the SHA-256 of the exact UTF-8 value. "
+            "Use literal {name, value} only for non-secret settings."
+        ),
+    )
+    deployment.add_argument(
         "--image", help="Collector container image; required for Slurm. Prefer an immutable digest."
     )
     deployment.add_argument(
@@ -313,6 +350,7 @@ def _request_from_args(args: argparse.Namespace) -> SupportRequest:
     )
     payload = {
         "identity": _values(args, SupportIdentity),
+        **({"system_spec": args.system_spec} if getattr(args, "system_spec", None) is not None else {}),
         "workload": {**_values(args, WorkloadSpec), "slo": _values(args, SloSpec)},
         "search": _values(args, SearchProfile),
         "collection": collection,
@@ -408,6 +446,7 @@ _CORRECTION_PROMPTS = {
         lambda value: [int(x) for x in value.split()],
     ),
     "max_cudagraph_capture_size": ("CUDA graph capture limit for this role", int),
+    "warmup_iterations": ("Collector warm-up iterations", int),
     "framework": ("Runtime (vllm)", str),
     "tokenizer_revision": ("Pinned tokenizer revision", str),
     "chat_template_revision": ("Pinned chat-template revision", str),
@@ -496,6 +535,10 @@ def _validate_guided_request(args: argparse.Namespace) -> SupportRequest:
         try:
             return _request_from_args(args)
         except ValidationError as exc:
+            if not exc.errors(include_url=False)[0]["loc"] and (
+                args.system_spec is not None or args.system_device_name is not None
+            ):
+                raise
             _correct_option(args, exc)
 
 
@@ -625,6 +668,8 @@ def _review_config_profile(
         settings = request.collection_settings()
         print(f"  Runtime context limit: {request.search.context_length} tokens per request.")
         print(f"  Collection: {json.dumps(settings, sort_keys=True)}")
+        if request.collection.warmup_iterations is not None:
+            print(f"  Collector warm-up iterations: {request.collection.warmup_iterations}")
         print("  AISim launches and manages benchmark workers when collection is executed.")
         print("  vLLM loads the model and allocates caches; Dynamo self-benchmark generates and measures the grid.")
         print("  AISim supplies runtime limits and collection policies; no HTTP server is needed beforehand.")
@@ -1300,6 +1345,9 @@ def _write_onboarding(requests: list[SupportRequest], root: Path) -> dict[str, A
 
 
 def _init(args: argparse.Namespace) -> int:
+    if args.system_spec is not None:
+        spec_path = args.system_spec.expanduser()
+        args.system_spec = yaml.safe_dump(load_yaml(spec_path), sort_keys=True)
     if args.resource_overrides and not args.model_config:
         raise ValueError("--resource-overrides requires --model-config")
     if args.parallel_configs is not None:
@@ -1361,6 +1409,8 @@ def _init(args: argparse.Namespace) -> int:
         f"{request.parallel_preset} {request.parallelism()}; runtime context {request.search.context_length} tokens."
     )
     print("Collection settings: " + json.dumps(request.collection_settings(), sort_keys=True))
+    if request.collection.warmup_iterations is not None:
+        print(f"Collector warm-up iterations: {request.collection.warmup_iterations}")
     print(f"Collection GPUs required: {request.worker_gpus} for one selected worker; availability is unchecked.")
     if args.model_config:
         print(

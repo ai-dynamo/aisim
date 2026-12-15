@@ -4,8 +4,9 @@
 """Unit tests for generator naive module — nvbug 5941223."""
 
 import json
+import logging
 import re
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import pytest
 
@@ -13,6 +14,7 @@ from aisim.generator.naive import (
     _ENGINE_LIMIT_KEYS,
     _calculate_min_tp,
     _estimate_model_weight_bytes,
+    _get_system_config,
     _sanitize_rfc1123,
     build_naive_generator_params,
 )
@@ -32,6 +34,155 @@ _UNSUPPORTED_MOE_CONFIG = {
     "architectures": ["UnsupportedMoeForCausalLM"],
     "num_local_experts": 8,
 }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("root_source", ["sdk", "env", "packaged"])
+@pytest.mark.parametrize("has_yaml", [True, False])
+def test_system_config_reads_hardware_without_operation_data(tmp_path, monkeypatch, root_source, has_yaml):
+    from aisim_core.sdk import perf_database
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("hardware lookup opened the operation dataset")
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(perf_database, "_default_systems_path", forbidden)
+    monkeypatch.setattr(perf_database, "get_database", forbidden)
+    if root_source == "sdk":
+        perf_database.set_systems_paths([str(tmp_path)])
+    elif root_source == "env":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    if has_yaml:
+        (tmp_path / "h100_sxm.yaml").write_text("node: {num_gpus_per_node: 4}\ngpu: {mem_capacity: 123456789}\n")
+    expected = {"gpus_per_node": 4, "vram_per_gpu": 123456789}
+    if root_source == "packaged" or not has_yaml:
+        expected = {"gpus_per_node": 8, "vram_per_gpu": 80 << 30}
+    assert _get_system_config("h100_sxm") == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("source", ["sdk", "env", "frozen"])
+def test_capacity_only_gb200_override_keeps_four_gpu_nodes(tmp_path, monkeypatch, source):
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)] if source == "sdk" else None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    if source == "env":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    capacity = 80 * 1024**3
+    (tmp_path / "gb200.yaml").write_text(f"gpu: {{mem_capacity: {capacity}}}\n")
+    spec = {"gpu": {"mem_capacity": capacity}} if source == "frozen" else None
+    assert _get_system_config("gb200", system_spec=spec) == {"gpus_per_node": 4, "vram_per_gpu": capacity}
+
+
+@pytest.mark.unit
+def test_system_config_rejects_corrupt_environment_yaml(tmp_path, monkeypatch):
+    import yaml
+
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    (tmp_path / "h100_sxm.yaml").write_text("gpu: [")
+    with pytest.raises(yaml.YAMLError):
+        _get_system_config("h100_sxm")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("source", ["sdk", "env"])
+def test_topology_enumeration_rejects_duplicate_node_counts(tmp_path, monkeypatch, source):
+    from aisim.generator import enumerate as enumeration
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)] if source == "sdk" else None)
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    (tmp_path / "h100_sxm.yaml").write_text(
+        "gpu: {mem_capacity: 80000000000}\nnode:\n  num_gpus_per_node: 4\n  num_gpus_per_node: 8\n"
+    )
+    monkeypatch.setattr(enumeration, "check_is_moe", lambda *a: pytest.fail("corrupt hardware reached model lookup"))
+    with pytest.raises(ValueError, match="duplicate YAML key.*num_gpus_per_node"):
+        enumeration.enumerate_profiling_configs(
+            model_path="synthetic/model", system="h100_sxm", backend="vllm", total_gpus=8
+        )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("spec", [[1], 1, "invalid", True])
+@pytest.mark.parametrize("source", ["env", "frozen"])
+def test_generator_rejects_non_mapping_hardware(tmp_path, monkeypatch, spec, source):
+    import yaml
+
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    (tmp_path / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    with pytest.raises(ValueError, match="invalid hardware specification"):
+        build_naive_generator_params(
+            "MiniMaxAI/MiniMax-M3", 8, "b200_sxm", "trtllm", **({"system_spec": spec} if source == "frozen" else {})
+        )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("backend", ["trtllm", "vllm", "sglang"])
+def test_generator_rejects_explicit_empty_hardware_without_reading_ambient(tmp_path, monkeypatch, backend):
+    from aisim_core.sdk import perf_database
+
+    (tmp_path / "h100_sxm.yaml").write_text("node: {num_gpus_per_node: 4}\ngpu: {mem_capacity: 123456789}\n")
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)])
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("explicit hardware must not read ambient roots")
+
+    monkeypatch.setattr(perf_database, "hardware_systems_paths", forbidden)
+    monkeypatch.setattr(perf_database, "load_hardware_spec", forbidden)
+    with pytest.raises(ValueError, match="gpu.mem_capacity"):
+        build_naive_generator_params("synthetic/model", 8, "h100_sxm", backend, system_spec={})
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("gpu", [None, {}, {"mem_capacity": 0}, {"mem_capacity": -1}, {"mem_capacity": True}])
+def test_generator_rejects_selected_hardware_without_valid_memory(tmp_path, monkeypatch, gpu):
+    import yaml
+
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    spec = {"node": {"num_gpus_per_node": 8}}
+    if gpu is not None:
+        spec["gpu"] = gpu
+    (tmp_path / "h100_sxm.yaml").write_text(yaml.safe_dump(spec))
+    # An incomplete H100 override must never inherit the generic 141 GiB capacity.
+    with pytest.raises(ValueError, match="gpu.mem_capacity"):
+        build_naive_generator_params("synthetic/large", 8, "h100_sxm", "vllm")
+
+
+@pytest.mark.unit
+def test_selected_hardware_rejects_duplicate_capacities(tmp_path, monkeypatch):
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)])
+    (tmp_path / "h100_sxm.yaml").write_text(
+        "gpu:\n  mem_capacity: 80000000000\n  mem_capacity: 160000000000\n"
+        "  sm_version: 90\nnode: {num_gpus_per_node: 8}\n"
+    )
+    with pytest.raises(ValueError, match="duplicate YAML key.*mem_capacity"):
+        build_naive_generator_params("synthetic/large", 8, "h100_sxm", "vllm")
+
+
+@pytest.mark.unit
+def test_hardware_yaml_preserves_merge_overrides_and_numeric_keys():
+    from aisim_core.sdk.system_spec import parse_system_spec_yaml
+
+    spec = parse_system_spec_yaml(
+        "defaults: &gpu {mem_capacity: 80000000000, sm_version: 90}\n"
+        "gpu: {<<: *gpu, mem_capacity: 160000000000}\n"
+        "misc: {nccl_mem: {1: 0, 2: 1234}}\n"
+    )
+    assert spec["gpu"] == {"mem_capacity": 160000000000, "sm_version": 90}
+    assert spec["misc"]["nccl_mem"] == {1: 0, 2: 1234}
 
 
 @pytest.mark.unit
@@ -234,6 +385,61 @@ class TestEstimateModelWeightBytes:
 
         assert _estimate_model_weight_bytes(str(tmp_path)) == 153354240
 
+    def test_refuses_an_invalid_config_of_a_supported_architecture_with_the_parser_message(self, tmp_path):
+        (tmp_path / "config.json").write_text(json.dumps({"architectures": ["LlamaForCausalLM"], "hidden_size": 128}))
+
+        with pytest.raises(RuntimeError) as error:
+            _estimate_model_weight_bytes(str(tmp_path))
+        assert str(error.value) == (
+            f"Could not estimate model size for {str(tmp_path)!r}: the config parser refuses the HF config of the "
+            "supported architecture LlamaForCausalLM: ValueError: Model config must define 'num_hidden_layers' or a "
+            "parseable layer pattern."
+        )
+
+    def test_logs_the_raw_config_estimator_as_the_step_after_a_failed_parse(self, tmp_path, caplog):
+        (tmp_path / "config.json").write_text(json.dumps({"architectures": ["LlamaForCausalLM"], "hidden_size": 128}))
+
+        with caplog.at_level(logging.INFO, logger="aisim.generator.naive"), pytest.raises(RuntimeError):
+            _estimate_model_weight_bytes(str(tmp_path))
+        assert f"Normalized model parsing failed for {tmp_path}; trying the raw-config estimator." in caplog.messages
+
+    def test_sglang_generator_selects_its_own_mixed_attention_decoder(self, tmp_path):
+        from aisim.generator.api import generate_naive_config
+        from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+        raw = _load_pre_downloaded_hf_config("Qwen/Qwen3-0.6B")
+        raw.update(use_sliding_window=True, max_window_layers=14)
+        raw.pop("layer_types", None)
+        raw.pop("sliding_window", None)
+        wrapper = {"architectures": ["LlavaForConditionalGeneration"], "text_config": raw}
+        (tmp_path / "config.json").write_text(json.dumps(wrapper))
+        result = generate_naive_config(str(tmp_path), 1, "h100_sxm", "sglang", backend_version="0.5.20")
+        assert result["parallelism"]["tp"] == 1
+        with pytest.raises(RuntimeError, match="vLLM Qwen3 does not support sliding attention"):
+            _estimate_model_weight_bytes(str(tmp_path), backend="vllm", backend_version="0.32.0")
+
+    def test_estimates_an_unknown_wrapper_from_its_decoder(self, tmp_path):
+        decoder = {
+            "hidden_size": 256,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "intermediate_size": 1024,
+            "vocab_size": 1000,
+            "torch_dtype": "bfloat16",
+        }
+        wrapper = {
+            "architectures": ["UnknownWrapperForConditionalGeneration"],
+            "hidden_size": 4096,
+            "num_hidden_layers": 48,
+            "num_attention_heads": 32,
+            "text_config": decoder,
+        }
+        (tmp_path / "config.json").write_text(json.dumps(wrapper))
+
+        # 2 * 1,000 * 256 + 4 * (4 * 256**2 + 3 * 256 * 1,024) = 4,706,304 parameters at 2 bytes each.
+        assert _estimate_model_weight_bytes(str(tmp_path)) == 9_412_608
+
     @patch(
         "aisim.generator.naive._load_model_config_from_model_path",
         return_value=_UNSUPPORTED_GPT_NEOX_CONFIG,
@@ -241,6 +447,36 @@ class TestEstimateModelWeightBytes:
     def test_remote_unsupported_architecture_loads_config_once(self, mock_load_config):
         assert _estimate_model_weight_bytes("EleutherAI/pythia-70m") == 153354240
         mock_load_config.assert_called_once_with("EleutherAI/pythia-70m")
+
+    def test_remote_sidecar_and_root_are_reused_across_generations(self):
+        from aisim_core.sdk import utils
+        from aisim_core.sdk.memory import NaiveKVCacheEstimator
+
+        root = {
+            "architectures": ["LlavaForConditionalGeneration"],
+            "torch_dtype": "float16",
+            "text_config": {"model_type": "llama", "vocab_size": 2048},
+        }
+        sidecar = {"quant_method": "modelopt", "quantization": {"quant_algo": "FP8", "exclude_modules": ["*mlp*"]}}
+        utils._load_model_config_from_model_path.cache_clear()
+        with (
+            patch.object(utils, "_download_hf_config", return_value=root) as config_read,
+            patch.object(utils, "_download_hf_json", return_value=sidecar) as sidecar_read,
+            patch.object(
+                NaiveKVCacheEstimator, "from_model_path", side_effect=AssertionError("unexpected remote metadata read")
+            ),
+        ):
+            first = _estimate_model_weight_bytes("test/remote-sidecar", backend_version="0.32.0")
+            expected = NaiveKVCacheEstimator.from_hf_config(
+                {**root, "hf_quant_config": sidecar}, tp_size=1, pp_size=1, backend_version="0.32.0"
+            ).weight_bytes()
+            assert first == expected
+            assert _estimate_model_weight_bytes("test/remote-sidecar", backend_version="0.32.0") == first
+            # One model-file session keeps both reads on the same commit.
+            config_read.assert_called_once_with("test/remote-sidecar", files=ANY)
+            sidecar_read.assert_called_once_with(
+                "test/remote-sidecar", "hf_quant_config.json", raise_on_404=False, files=ANY
+            )
 
     @patch(
         "aisim.generator.naive._get_system_config",
@@ -493,7 +729,7 @@ def test_frozen_model_config_renders_without_model_resolution(monkeypatch):
     def _boom(*_a, **_k):
         raise AssertionError("model resolution must not run when model_config is provided")
 
-    monkeypatch.setattr("aisim.sdk.utils.get_model_config_from_model_path", _boom)
+    monkeypatch.setattr("aisim_core.sdk.utils.get_model_config_from_model_path", _boom)
     frozen = {
         "layers": 4,
         "hidden_size": 128,

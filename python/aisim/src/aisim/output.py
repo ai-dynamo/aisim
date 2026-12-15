@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import fcntl
 import json
@@ -26,6 +27,8 @@ if TYPE_CHECKING:
 
 _RECOMMENDATION_NAME = re.compile(r"^[0-9]{4}\.yaml$")
 _COMPACT_JSON = json.JSONEncoder(sort_keys=True, separators=(",", ":"))
+_STRICT_COMPACT_JSON = json.JSONEncoder(sort_keys=True, separators=(",", ":"), allow_nan=False)
+_INDENTED_JSON = json.JSONEncoder(indent=2, sort_keys=True)
 
 
 # Files a finished run leaves behind. Their presence means the directory holds
@@ -412,20 +415,62 @@ def _open_result(path: Path, *, exclusive: bool):
         raise ValueError(f"{path} appeared after the output directory was prepared; refusing to replace it") from error
 
 
-def write_prediction_report(root: Path, report: dict[str, Any], *, exclusive: bool = False) -> Path:
+def write_prediction_report(
+    root: Path, report: dict[str, Any], *, exclusive: bool = False, with_requests: bool = False
+) -> Path:
+    """Write prediction.json and, if ``with_requests``, the report's ``per_request`` rows as requests.jsonl."""
+
     path = root / "prediction.json"
-    # json.dump writes the chunks json.dumps would join, so a large per-request
-    # report is never held as one string. A failed encoding leaves no report, as before.
-    output = _open_result(path, exclusive=exclusive)
-    identity = _file_identity(output)
+    requests_path = root / "requests.jsonl"
+    # The report is written in pieces, so a large per-request
+    # report is never held as one string. A failed encoding leaves neither file.
+    created: list[tuple[Path, tuple[int, int]]] = []
     try:
-        with output:
-            json.dump(report, output, indent=2, sort_keys=True)
+        with contextlib.ExitStack() as files:
+            output = files.enter_context(_open_result(path, exclusive=exclusive))
+            created.append((path, _file_identity(output)))
+            requests_file = None
+            if with_requests:
+                requests_file = files.enter_context(_open_result(requests_path, exclusive=exclusive))
+                created.append((requests_path, _file_identity(requests_file)))
+            _write_with_compact_rows(output, report, "\n", requests_file)
             output.write("\n")
     except BaseException:
-        _unlink_if_same(path, identity)
+        for created_path, identity in created:
+            _unlink_if_same(created_path, identity)
         raise
     return path
+
+
+def _write_with_compact_rows(output: TextIO, value: Any, newline: str, requests_file: TextIO | None = None) -> None:
+    """Write ``value`` as json.dump does with indent=2 and sorted keys, but each per-request row on one line.
+
+    json.dump encodes an indented document in Python, a chunk per token. A row goes through the C
+    encoder instead, as in requests.jsonl. ``newline`` is the line break at the depth of ``value``.
+    ``requests_file``, when given, also gets each row of ``value``'s own ``per_request`` as a line.
+    """
+
+    if not (isinstance(value, dict) and value and all(isinstance(key, str) for key in value)):
+        # Encoded JSON has no newline inside a string, so this only indents the value.
+        for chunk in _INDENTED_JSON.iterencode(value):
+            output.write(chunk.replace("\n", newline))
+        return
+    inner = newline + "  "
+    for index, key in enumerate(sorted(value)):
+        output.write(("," if index else "{") + inner + _INDENTED_JSON.encode(key) + ": ")
+        item = value[key]
+        if key == "per_request" and isinstance(item, list) and item:
+            for position, row in enumerate(item):
+                text = _COMPACT_JSON.encode(row)
+                output.write(("," if position else "[") + inner + "  ")
+                output.write(text)
+                if requests_file is not None:
+                    requests_file.write(text)
+                    requests_file.write("\n")
+            output.write(inner + "]")
+        else:
+            _write_with_compact_rows(output, item, inner)
+    output.write(newline + "}")
 
 
 def write_fpm_coverage(root: Path, coverage: dict[str, Any]) -> Path:
@@ -433,15 +478,6 @@ def write_fpm_coverage(root: Path, coverage: dict[str, Any]) -> Path:
 
     path = root / "fpm-coverage.json"
     path.write_text(json.dumps(coverage, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return path
-
-
-def write_requests(root: Path, records: list[dict[str, Any]], *, exclusive: bool = False) -> Path:
-    path = root / "requests.jsonl"
-    with _open_result(path, exclusive=exclusive) as output:
-        for record in records:
-            output.write(json.dumps(record, sort_keys=True, separators=(",", ":")))
-            output.write("\n")
     return path
 
 
@@ -476,7 +512,8 @@ def write_telemetry(root: Path, telemetry: dict[str, Any], *, exclusive: bool = 
             with _open_result(path, exclusive=exclusive) as output:
                 created.append((path, _file_identity(output)))
                 for record in telemetry[stream]:
-                    json.dump(record, output, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                    # One C-encoder call per row; json.dump walks the row in Python, one write per token.
+                    output.write(_STRICT_COMPACT_JSON.encode(record))
                     output.write("\n")
     except BaseException:
         for path, identity in created:
@@ -597,31 +634,6 @@ def format_prediction_stdout(
     return table
 
 
-def write_prediction_stdout(
-    output: TextIO,
-    summary: dict[str, Any],
-    output_format: str,
-    *,
-    details: dict[str, Any] | None = None,
-    power_diagnostics: dict[str, Any] | None = None,
-    diagnostics_top_n: int = 12,
-) -> None:
-    """Write format_prediction_stdout's text without building JSON output as one string."""
-
-    if output_format == "json":
-        _write_compact_json(output, _prediction_json_payload(summary, details, power_diagnostics))
-        return
-    output.write(
-        format_prediction_stdout(
-            summary,
-            output_format,
-            details=details,
-            power_diagnostics=power_diagnostics,
-            diagnostics_top_n=diagnostics_top_n,
-        )
-    )
-
-
 def _prediction_json_payload(
     summary: dict[str, Any],
     details: dict[str, Any] | None,
@@ -634,37 +646,6 @@ def _prediction_json_payload(
             **({"details": details} if details is not None else {}),
         }
     return summary if details is None else {"summary": summary, "details": details}
-
-
-def _write_compact_json(output: TextIO, value: Any, _enclosing: frozenset[int] = frozenset()) -> None:
-    """Write _COMPACT_JSON.encode(value) piecewise.
-
-    Objects are walked key by key and lists element by element, so a large
-    per-request list is never one string. Every leaf and list element goes
-    through the same encoder, keeping the bytes identical.
-    """
-
-    if isinstance(value, dict) and all(isinstance(key, str) for key in value):
-        if id(value) in _enclosing:
-            raise ValueError("Circular reference detected")
-        enclosing = _enclosing | {id(value)}
-        output.write("{")
-        for index, key in enumerate(sorted(value)):
-            if index:
-                output.write(",")
-            output.write(_COMPACT_JSON.encode(key))
-            output.write(":")
-            _write_compact_json(output, value[key], enclosing)
-        output.write("}")
-    elif isinstance(value, list):
-        output.write("[")
-        for index, item in enumerate(value):
-            if index:
-                output.write(",")
-            output.write(_COMPACT_JSON.encode(item))
-        output.write("]")
-    else:
-        output.write(_COMPACT_JSON.encode(value))
 
 
 def format_recommendation_stdout(rows: list[dict[str, Any]], output_format: str) -> str:

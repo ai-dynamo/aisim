@@ -10,6 +10,8 @@ provenance:
     - Rust changes include compiled Python, collector installation, prediction, parity, and release consumers.
     - Collector and performance-data changes include their prediction and parity consumers.
     - Unknown, dependency, test-configuration, and CI-contract changes run every component.
+    - Application tests, wheel verification, and the release-artifact contract all consume the application test wheel build.
+    - A main push that main has moved past within the debounce builds, verifies, and stages its wheel; the newest main commit runs every component.
 
 cases:
   - id: documentation
@@ -23,6 +25,21 @@ cases:
     selected:
       - readme_commands
       - platform_wheels
+      - application_test_wheel
+      - application_wheel
+      - application_tests
+      - python_compatibility
+      - release_artifact_contract
+
+  - id: kv-connector-worker
+    paths: [python/aisim/src/aisim/kv_connector/server.py]
+    run_all: false
+    selected:
+      - readme_commands
+      - platform_wheels
+      - rust
+      - rust_feature_modes
+      - application_test_wheel
       - application_wheel
       - application_tests
       - python_compatibility
@@ -35,6 +52,23 @@ cases:
       - readme_commands
       - platform_wheels
       - prediction_regression
+      - application_test_wheel
+      - application_wheel
+      - application_tests
+      - python_compatibility
+      - engine_golden_regression
+      - release_artifact_contract
+
+  # Native AFD preflight uses this module for fit checks and KV capacity;
+  # Engine Golden Regression runs test_afd_execution_plan_parity.py.
+  - id: afd-memory-preflight
+    paths: [python/aisim/src/aisim/afd_memory.py]
+    run_all: false
+    selected:
+      - readme_commands
+      - platform_wheels
+      - prediction_regression
+      - application_test_wheel
       - application_wheel
       - application_tests
       - python_compatibility
@@ -49,6 +83,7 @@ cases:
       - platform_wheels
       - collector_data
       - prediction_regression
+      - application_test_wheel
       - application_wheel
       - application_tests
       - python_compatibility
@@ -66,6 +101,7 @@ cases:
       - rust
       - rust_feature_modes
       - public_api_rust
+      - application_test_wheel
       - application_wheel
       - application_tests
       - python_compatibility
@@ -84,6 +120,7 @@ cases:
       - rust
       - rust_feature_modes
       - public_api_rust
+      - application_test_wheel
       - application_wheel
       - application_tests
       - python_compatibility
@@ -96,6 +133,7 @@ cases:
     selected:
       - readme_commands
       - platform_wheels
+      - application_test_wheel
       - application_wheel
       - application_tests
       - python_compatibility
@@ -104,12 +142,12 @@ cases:
   - id: application-test
     paths: [tests/test_runner.py]
     run_all: false
-    selected: [application_tests]
+    selected: [application_test_wheel, application_tests]
 
   - id: executable-example
     paths: [examples/sweeper/run_sweep.py]
     run_all: false
-    selected: [application_tests]
+    selected: [application_test_wheel, application_tests]
 
   - id: rename-across-boundaries
     paths: [docs/old-name.md, crates/core/src/replay/new_name.rs]
@@ -122,6 +160,7 @@ cases:
       - rust
       - rust_feature_modes
       - public_api_rust
+      - application_test_wheel
       - application_wheel
       - application_tests
       - python_compatibility
@@ -148,3 +187,10 @@ cases:
     paths: [README.md]
     force_all: true
     run_all: true
+
+  - id: superseded-main-commit
+    paths: []
+    force_all: true
+    superseded: true
+    run_all: false
+    selected: [application_test_wheel, application_wheel]
