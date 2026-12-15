@@ -306,6 +306,11 @@ def feasible_shape_tokens(
                 **({"nextn": nextn} if nextn else {}),
             )
         except IllegalParallelShape as exc:
+            if isinstance(exc, QuantizedShardRejection) and shape in pinned_shapes:
+                # Unwrap the enumeration-only classification so an authored
+                # quantized shard keeps the original builder diagnostic.
+                refusal = exc.__cause__ or exc
+                raise refusal from refusal.__cause__
             illegal[shape] = str(exc)
             continue
         except ValueError as exc:

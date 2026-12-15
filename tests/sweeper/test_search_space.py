@@ -990,6 +990,77 @@ def test_mixed_presets_reserve_topology_legal_peer_width(tiny_moe_model, pinned_
 
 
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("heterogeneous", [False, True])
+@pytest.mark.parametrize("preset_widths", [(32, 2), (2, 32)])
+@pytest.mark.parametrize(
+    "budget,peer_width,replica_domain,peer_replicas",
+    [
+        (41, 1, {"choices": [1, 39]}, 39),
+        (42, 8, {"range": {"min": 1, "max": 1_000_000, "scale": "log"}}, 5),
+    ],
+    ids=["discrete-replica-gap", "width-gap-with-large-replica-range"],
+)
+def test_mixed_presets_require_a_peer_within_both_gpu_bounds(
+    tiny_moe_model, pinned_role, heterogeneous, preset_widths, budget, peer_width, replica_domain, peer_replicas
+):
+    peer = "decode" if pinned_role == "prefill" else "prefill"
+    public = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                "mode": "disaggregated",
+                "model": str(tiny_moe_model),
+                "hardware": "gb300",
+                "backend": "sglang",
+                "backend_version": "0.5.23",
+                "context_length": 4096,
+                "workers": {
+                    pinned_role: {
+                        **({"hardware": "h200_sxm"} if heterogeneous else {}),
+                        "parallelism": {
+                            "preset": [
+                                {
+                                    "tensor": tp,
+                                    "pipeline": 1,
+                                    "attention_data": 1,
+                                    "moe_tensor": 1,
+                                    "moe_expert": tp,
+                                    "replicas": 1,
+                                }
+                                for tp in preset_widths
+                            ]
+                        },
+                    },
+                    peer: {
+                        "parallelism": {
+                            "preset": False,
+                            "tensor": peer_width,
+                            "attention_data": 1,
+                            "moe_tensor": 1,
+                            "moe_expert": peer_width,
+                            "replicas": replica_domain,
+                        }
+                    },
+                },
+            },
+            "optimization": {"constraints": {"min_candidate_gpus": budget, "max_candidate_gpus": budget}},
+        }
+    )
+    (branch,) = enumerate_branches(recommendation_to_sweeper(public))
+    preset = ReplicaParallelConfig(ParallelShape(tp=2, dp=1, moe_tp=1, moe_ep=2), 1)
+    peer_config = ReplicaParallelConfig(ParallelShape(tp=peer_width, dp=1, moe_tp=1, moe_ep=peer_width), peer_replicas)
+    expected = DisaggParallelConfig(**{pinned_role: preset, peer: peer_config})
+    assert expected.total_gpus == budget
+    assert branch.parallel_configs == (expected,)
+
+    # EP32 can pair at the lower boundary once it is admitted. It must then
+    # retain its real builder error, irrespective of the successful sibling.
+    public.optimization.constraints.min_candidate_gpus = 32 + peer_width
+    with pytest.raises(ValueError, match="ep size cannot be larger than num_experts 16") as error:
+        enumerate_branches(recommendation_to_sweeper(public))
+    assert isinstance(error.value.__cause__, AssertionError)
+
+
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
 @pytest.mark.parametrize("preset_widths", [(4, 32), (32, 4)])
 def test_mixed_budget_diagnostic_stops_before_unreachable_wider_preset(tiny_moe_model, pinned_role, preset_widths):
     peer = "decode" if pinned_role == "prefill" else "prefill"
@@ -1122,13 +1193,63 @@ def test_mixed_presets_resolve_data_roots_as_without_presets(monkeypatch, pinned
 
     assert configs == [_DISAGG_DP1_CFG]
     if distinct is None:
-        assert set(resolved) == {"prefill"}
+        assert resolved == ["prefill"]
         assert used == {"gb200": {("/roots/prefill",)}}
     else:
         assert set(resolved) == {"prefill", "decode"}
         prefill_hardware = "h200_sxm" if distinct == "hardware" else "gb200"
         assert ("/roots/prefill",) in used[prefill_hardware]
         assert ("/roots/decode",) in used["gb200"]
+
+
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("include_sibling", [False, True])
+@pytest.mark.parametrize("refused_first", [False, True])
+def test_mixed_presets_preserve_quantized_hybrid_builder_refusals(
+    tmp_path, pinned_role, include_sibling, refused_first
+):
+    # Authored tiny FP8 hybrid metadata; MoE-TP4 makes a 320-wide expert
+    # shard, which the real SGLang builder rejects for its 128-element block.
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["Step3p7FlashForCausalLM"],
+                "num_hidden_layers": 2,
+                "hidden_size": 256,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 8,
+                "head_dim": 32,
+                "vocab_size": 128,
+                "max_position_embeddings": 8192,
+                "intermediate_size": 512,
+                "sliding_window": 128,
+                "layer_types": ["full_attention", "sliding_attention"],
+                "first_k_dense_replace": 0,
+                "num_experts": 8,
+                "num_experts_per_tok": 2,
+                "moe_intermediate_size": 1280,
+                "share_expert_dim": 1280,
+                "n_shared_experts": 1,
+                "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]},
+            }
+        )
+    )
+    refused = {"tp": 8, "moe_tp": 4, "moe_ep": 2}
+    good = {"tp": 4, "moe_tp": 2, "moe_ep": 2}
+    entries = ([refused, good] if refused_first else [good, refused]) if include_sibling else [refused]
+    config = _config(
+        model_name=str(tmp_path),
+        hardware_sku="gb300",
+        deployment_mode=["disagg"],
+        backend=["sglang"],
+        backend_version="0.5.23",
+        gpu_budget=9,
+        parallel_custom_configs_by_mode={"disagg": {pinned_role: entries}},
+    )
+    with pytest.raises(ModelBuildRefusal, match="Invalid quantized MoE configuration") as error:
+        enumerate_branches(config, max_seq_len=4096)
+    assert type(error.value.__cause__) is ValueError
+    assert "moe_tp_size=4" in str(error.value.__cause__)
 
 
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])

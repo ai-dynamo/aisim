@@ -564,15 +564,20 @@ def _heterogeneous_disagg_configs(
     ) == search_space.systems_paths_for("decode")
 
     @cache
+    def resolved_roots(role):
+        return _estimator_root_kwargs(search_space, role, backend)
+
     def role_roots(role):
         # Data roots resolve exactly as they do without role presets, whatever
         # the capacity or timing source: once, from the prefill role, when both
         # roles share hardware and roots (the single-call search), and per role
         # otherwise. Do not defer, skip or re-derive this per role: a selected
         # dataset, a saved source and the release default must keep one precedence.
-        return _estimator_root_kwargs(search_space, "prefill" if shared_roots else role, backend)
+        return resolved_roots("prefill" if shared_roots else role)
 
-    def minimum_role_gpus(role):
+    @cache
+    def role_allocation_domains(role):
+        """Topology-legal GPU widths and allowed replicas, without sizing memory."""
         role_choices = {
             name.removeprefix(f"{role}_"): values for name, values in choices.items() if name.startswith(f"{role}_")
         }
@@ -580,7 +585,8 @@ def _heterogeneous_disagg_configs(
             name.removeprefix(f"{role}_"): values for name, values in bounds.items() if name.startswith(f"{role}_")
         }
         if not pinned_roles.get(role) and not role_choices and not role_bounds:
-            return 1  # Every default topology menu includes the one-GPU worker.
+            # Every default menu includes a one-GPU worker with any replica count.
+            return ((1, range(1, search_space.gpu_budget + 1)),)
         mh = resolve_model_hardware(search_space.model_name, role_hardware[role], backend=backend, **role_roots(role))
         if entries := pinned_roles.get(role):
             candidates = [_replica_from_dict(entry) for entry in entries]
@@ -596,21 +602,48 @@ def _heterogeneous_disagg_configs(
                     allow_hybrid=True,
                 )
             ]
-        else:
-            replicas = (
-                role_bounds["replicas"][0] if "replicas" in role_bounds else min(role_choices.get("replicas") or (1,))
+            return tuple(
+                (config.shape.gpus_per_worker, (config.replicas,))
+                for config in candidates
+                if matches_parallel_domains(config, role_choices, role_bounds)
             )
-            candidates = [
-                ReplicaParallelConfig(shape, replicas)
-                for width in _DEFAULT_GPUS_PER_WORKER
-                for shape in enumerate_worker_shapes(
-                    is_moe=mh.is_moe, backend=backend, gpus_per_worker=width, enable_wideep=mh.enable_wideep
-                )
-            ]
-        return min(
-            (config.total_gpus for config in candidates if matches_parallel_domains(config, role_choices, role_bounds)),
-            default=search_space.gpu_budget + 1,
+        replica_choices = role_choices.pop("replicas", None)
+        replica_bounds = role_bounds.pop("replicas", None)
+        replicas = (
+            range(replica_bounds[0], replica_bounds[1] + 1)
+            if replica_bounds is not None
+            else tuple(sorted(replica_choices))
+            if replica_choices
+            else range(1, search_space.gpu_budget + 1)
         )
+        candidates = [
+            ReplicaParallelConfig(shape, 1)
+            for width in _DEFAULT_GPUS_PER_WORKER
+            for shape in enumerate_worker_shapes(
+                is_moe=mh.is_moe, backend=backend, gpus_per_worker=width, enable_wideep=mh.enable_wideep
+            )
+        ]
+        return tuple(
+            (width, replicas)
+            for width in sorted(
+                {
+                    config.total_gpus
+                    for config in candidates
+                    if matches_parallel_domains(config, role_choices, role_bounds)
+                }
+            )
+        )
+
+    def has_budget_peer(role, allocated_gpus):
+        lower = max(1, (search_space.min_gpu_budget or 0) - allocated_gpus)
+        upper = search_space.gpu_budget - allocated_gpus
+        if lower > upper:
+            return False
+        for width, replicas in role_allocation_domains(role):
+            index = bisect_left(replicas, (lower + width - 1) // width)
+            if index < len(replicas) and replicas[index] <= upper // width:
+                return True
+        return False
 
     # Validate authored presets first so automatic sizing reserves a feasible
     # peer, rather than one that topology or capacity checks will discard.
@@ -638,10 +671,10 @@ def _heterogeneous_disagg_configs(
             name.removeprefix(f"{role}_"): values for name, values in bounds.items() if name.startswith(f"{role}_")
         }
         if candidate_configs is None and role_candidates is not None:
-            # A preset that leaves no room for even the peer's minimum authored
-            # allocation is unreachable, just like an over-budget complete pair.
-            role_budget -= minimum_role_gpus(peer)
-            role_candidates = [config for config in role_candidates if config.total_gpus <= role_budget]
+            # Size only presets with a topology-legal peer inside both joint
+            # GPU bounds. Replica domains can have gaps; their minimum is not
+            # enough to establish that any complete pair is reachable.
+            role_candidates = [config for config in role_candidates if has_budget_peer(peer, config.total_gpus)]
             if not role_candidates:
                 per_role[role] = []
                 continue

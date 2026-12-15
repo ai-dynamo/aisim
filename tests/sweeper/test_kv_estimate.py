@@ -230,6 +230,33 @@ def test_quantized_shard_rejection_does_not_count_as_estimated(monkeypatch, capl
 
 
 @pytest.mark.parametrize("refused_first", [True, False])
+@pytest.mark.parametrize("include_sibling", [True, False])
+def test_quantized_shard_pins_preserve_the_original_refusal(monkeypatch, caplog, refused_first, include_sibling):
+    invalid_shard = ValueError("Invalid quantized MoE configuration: misaligned expert shard")
+    refusals = []
+
+    def estimate(*args, moe_tp_size, **kwargs):
+        if moe_tp_size == 4:
+            try:
+                raise invalid_shard
+            except ValueError as cause:
+                refusal = ModelBuildRefusal(f"unsupported model/backend/GPU for KV-cache estimation: {cause}")
+                refusals.append(refusal)
+                raise refusal from cause
+        return {"total_kv_size_tokens": 40000}
+
+    monkeypatch.setattr(kv_estimate_mod, "estimate_kv_cache", estimate)
+    refused = ParallelShape(tp=8, dp=1, moe_tp=4, moe_ep=2)
+    good = ParallelShape(tp=4, dp=1, moe_tp=2, moe_ep=2)
+    shapes = ([refused, good] if refused_first else [good, refused]) if include_sibling else [refused]
+    with pytest.raises(ModelBuildRefusal) as error:
+        feasible_shape_tokens(shapes, pinned_shapes={refused, good}, max_seq_len=1024, **_COMMON)
+    assert error.value is refusals[0]
+    assert error.value.__cause__ is invalid_shard
+    assert "Skipped" not in caplog.text
+
+
+@pytest.mark.parametrize("refused_first", [True, False])
 @pytest.mark.parametrize("pin_refused", [True, False])
 def test_feasible_shape_tokens_preserves_pin_identity(monkeypatch, caplog, refused_first, pin_refused):
     monkeypatch.setattr(kv_estimate_mod, "estimate_kv_cache", _reject_data_parallel_and_tp16)
