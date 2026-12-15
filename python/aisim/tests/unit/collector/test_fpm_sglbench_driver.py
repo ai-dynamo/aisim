@@ -1762,6 +1762,29 @@ def test_an_invalid_header_fails_the_run(tmp_path, edit, reason):
     _assert_failed_before_the_grid(fake, f"recorder_header_invalid: {reason}")
 
 
+@pytest.mark.parametrize("format_version", [3, 4])
+def test_power_run_requires_an_eager_overlap_format_four_header(tmp_path, format_version):
+    def edit_header(_process, header):
+        return {
+            **header,
+            "format": format_version,
+            "power_mode": True,
+            "enable_overlap": True,
+            "prefill_graph_sizes": [],
+            "decode_graph_sizes": [],
+        }
+
+    fake = _start(tmp_path, edit_header=edit_header, measure_power=True, prefill_graphs_replay=False)
+    if format_version == 3:
+        _assert_failed_before_the_grid(fake, "recorder_header_invalid: sched-4100.jsonl: format 3, expected 4")
+    else:
+        assert (fake.run.status, fake.run.reason) == ("complete", None)
+        payload = fake.payload()
+        assert {row["fpms"][0]["power"]["unavailable_reason"] for row in payload["results"]} == {
+            "unsupported_power_point"
+        }
+
+
 UNREADABLE = {"unreadable": "RuntimeError('FAKE: not published')"}
 
 

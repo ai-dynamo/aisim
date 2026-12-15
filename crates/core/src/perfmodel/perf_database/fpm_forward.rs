@@ -57,7 +57,7 @@ pub const FPM_FORWARD_BASENAME: &str = "fpm_forward_perf.parquet";
 pub const FPM_FORWARD_SCHEMA_NAME: &str = "aic_fpm_forward_perf";
 pub const FPM_FORWARD_SCHEMA_VERSION: u64 = 7;
 /// Schema 8 adds the required nullable per-row `power_w` column (W per GPU)
-/// and admits only [`FPM_FORWARD_POWER_MEASUREMENT_POLICY`].
+/// and binds each power-window policy to its backend (vLLM, SGLang, or TRT-LLM).
 pub const FPM_FORWARD_POWER_SCHEMA_VERSION: u64 = 8;
 pub const FPM_FORWARD_COORDINATE_SYSTEM: &str = "iteration_totals_balanced_v1";
 pub const FPM_FORWARD_PARTITION_POLICY: &str = "balanced_v1";
@@ -67,7 +67,7 @@ pub const FPM_FORWARD_PARTITION_POLICY: &str = "balanced_v1";
 pub const FPM_FORWARD_MEASUREMENT_POLICY: &str = "dynamo_native_single_sample_v1";
 pub const FPM_NATIVE_CUDA_MEASUREMENT_POLICY: &str = "vllm_native_fpm_model_step_cuda_v1";
 pub const FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY: &str = "vllm_native_ar_model_step_cuda_v1";
-/// Single-sample latency plus a separate >= 2 s power window (schema 8, vLLM).
+/// The vLLM schema-8 power-window policy. SGLang and TRT-LLM have their own policies.
 pub const FPM_FORWARD_POWER_MEASUREMENT_POLICY: &str =
     "dynamo_native_single_sample_power_window_v1";
 const SGLBENCH_POWER_MEASUREMENT_POLICY: &str = "sglbench_single_sample_power_window_v1";

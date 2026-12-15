@@ -3250,6 +3250,28 @@ def test_accepted_variables_of_sglang(name, value):
     launcher._check_sglang_environment({})
 
 
+@pytest.mark.parametrize(("version", "tp_size"), [("0.5.22", 2), ("0.5.23", 1)])
+def test_power_flag_sets_recorder_environment_and_rejects_unsupported_placement(
+    tmp_path, monkeypatch, version, tp_size
+):
+    monkeypatch.delenv(recorder.ENV_POWER, raising=False)
+
+    def prepare(world, _pod_dir):
+        world.version = version
+
+    launch = _launch(tmp_path, monkeypatch, tp_size=tp_size, flags=["--benchmark-measure-power"], prepare=prepare)
+
+    _assert_failed_before_the_grid(launch, 64, "rejected: SGLang power requires v0.5.23, dense TP2/DP1")
+    assert os.environ[recorder.ENV_POWER] == "1"
+
+
+def test_latency_launch_clears_inherited_recorder_power_environment(tmp_path, monkeypatch):
+    launch = _launch(tmp_path, monkeypatch, env={recorder.ENV_POWER: "1"})
+
+    assert launch.code == 0
+    assert recorder.ENV_POWER not in os.environ
+
+
 @pytest.mark.parametrize("version", ["0.5.21", "0.5.24", "0.5.23.post1", "0.0.0.dev0", "0.5.230"])
 def test_an_untested_release_is_refused_first(tmp_path, monkeypatch, version):
     def prepare(world, _pod_dir):

@@ -397,8 +397,7 @@ An SGLang plan must give:
 It may not give `--fpm-model-profile`, `--fpm-runtime-instrumentation`,
 `--fpm-runtime-launch`, `--fpm-runtime-configuration`, `--fpm-cudagraph-mode`,
 `--fpm-cudagraph-capture-sizes`, `--fpm-max-cudagraph-capture-size`,
-`--fpm-enforce-eager`, `--fpm-decoder-replay`, `--fpm-measure-power`, or an
-explicit backend identity
+`--fpm-decoder-replay`, or an explicit backend identity
 (`--fpm-moe-backend`, `--fpm-attention-backend`, `--fpm-enable-wideep true`,
 `--fpm-enable-eplb true`). Planning also refuses a model with an FPM execution
 identity (DeepSeek V4.1, GLM-5.3-Flash) and, for an MoE model, every cell

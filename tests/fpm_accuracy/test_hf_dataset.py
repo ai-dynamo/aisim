@@ -31,6 +31,7 @@ SNAPSHOT_ID = "aisim-commit-aaaaaaaa"
 MEASUREMENT_POLICY_ID = "aisim-fpm/forward-pass-measurement-v1/max-rank-v3"
 POWER_MEASUREMENT_POLICY = "dynamo_native_single_sample_power_window_v1"
 TRTLLM_POWER_MEASUREMENT_POLICY = "trtllm_observer_single_sample_power_window_v1"
+SGLANG_POWER_MEASUREMENT_POLICY = "sglbench_single_sample_power_window_v1"
 
 
 def _sha256(path: Path) -> str:
@@ -57,9 +58,10 @@ def _build_dataset(
     selector_extensions: dict | None = None,
     power_policy: str | None = None,
 ) -> HfDataset:
-    power_policy = power_policy or (
-        TRTLLM_POWER_MEASUREMENT_POLICY if framework == "trtllm" else POWER_MEASUREMENT_POLICY
-    )
+    power_policy = power_policy or {
+        "sglang": SGLANG_POWER_MEASUREMENT_POLICY,
+        "trtllm": TRTLLM_POWER_MEASUREMENT_POLICY,
+    }.get(framework, POWER_MEASUREMENT_POLICY)
     measurement_entries = []
     for index, (role, suffix, content) in enumerate(files):
         relative = f"{CONFIGURATION_PATH}/measurements/{suffix}"
@@ -1511,14 +1513,6 @@ def test_schema_eight_rejects_missing_or_wrong_sidecar_policy(tmp_path, policy):
         dataset.measurement_case(CONFIGURATION_PATH)
 
 
-def test_schema_eight_rejects_non_vllm_power_artifacts(tmp_path):
-    dataset = _build_dataset(
-        tmp_path, protocol_id="forward-pass-record-v1", files=[], fpm_schema_version=8, framework="sglang"
-    )
-    with pytest.raises(DataError, match="schema 8 requires the power policy"):
-        dataset.measurement_case(CONFIGURATION_PATH)
-
-
 @pytest.mark.parametrize("backend", ["missing", None, "sglang"])
 def test_schema_eight_requires_vllm_sidecar_backend(tmp_path, backend):
     dataset = _build_dataset(tmp_path, protocol_id="forward-pass-record-v1", files=[], fpm_schema_version=8)
@@ -1546,14 +1540,18 @@ def test_schema_eight_rejects_mismatched_selector_policy(tmp_path, policy):
         dataset.measurement_case(CONFIGURATION_PATH)
 
 
-def test_schema_eight_accepts_the_trtllm_power_policy(tmp_path):
+@pytest.mark.parametrize(
+    ("framework", "policy"),
+    [("trtllm", TRTLLM_POWER_MEASUREMENT_POLICY), ("sglang", SGLANG_POWER_MEASUREMENT_POLICY)],
+)
+def test_schema_eight_accepts_the_backend_power_policy(tmp_path, framework, policy):
     dataset = _build_dataset(
         tmp_path,
         protocol_id="forward-pass-record-v1",
         files=[],
         fpm_schema_version=8,
-        framework="trtllm",
-        selector_extensions={"measurement_policy": TRTLLM_POWER_MEASUREMENT_POLICY},
+        framework=framework,
+        selector_extensions={"measurement_policy": policy},
     )
     case = dataset.measurement_case(CONFIGURATION_PATH)
     assert [artifact.row_count for artifact in case.fpm_artifacts] == [1]
@@ -1562,6 +1560,7 @@ def test_schema_eight_accepts_the_trtllm_power_policy(tmp_path):
 _CROSSED_POWER_POLICIES = [
     ("vllm", TRTLLM_POWER_MEASUREMENT_POLICY),
     ("trtllm", POWER_MEASUREMENT_POLICY),
+    ("sglang", POWER_MEASUREMENT_POLICY),
 ]
 
 

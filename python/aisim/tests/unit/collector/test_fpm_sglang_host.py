@@ -520,7 +520,11 @@ def test_sglang_plans_renders_and_aggregates_the_eager_tp2_power_points(tmp_path
         fpm_gpu_counts=[2], fpm_measure_power=True, fpm_enforce_eager=True, fpm_benchmark_points_file=str(points)
     )
     overrides = {"K8sConfig": {"k8s_image": "example/sglang:test"}}
-    plan = build_collection_plan(**_plan_inputs(tmp_path, options=options, generator_overrides=overrides))
+    inputs = _plan_inputs(tmp_path, options=options, generator_overrides=overrides)
+    with pytest.raises(ValueError, match=r"SGLang FPM power requires v0\.5\.23 and dense TP2/DP1"):
+        build_collection_plan(**{**inputs, "options": dataclasses.replace(options, gpu_counts=(1,))})
+
+    plan = build_collection_plan(**inputs)
     assert plan.options.measure_power
     assert all(cell.topology.moe_tp == cell.topology.tp for cell in plan.cells)
     assert {(cell.workload_kind, cell.topology.tp) for cell in plan.cells} == {("prefill", 2), ("decode", 2)}
