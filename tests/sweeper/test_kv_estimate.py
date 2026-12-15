@@ -184,6 +184,52 @@ def test_feasible_shape_tokens_counts_a_shape_without_kv_budget_as_estimated(mon
 
 
 @pytest.mark.parametrize("refused_first", [True, False])
+@pytest.mark.parametrize("estimable", [None, "capacity", "no-kv-budget"])
+def test_quantized_shard_rejection_does_not_count_as_estimated(monkeypatch, caplog, refused_first, estimable):
+    # Use the real estimator wrapper to distinguish a failed build from a
+    # successfully built memory model with zero KV capacity.
+    invalid_config = ValueError("invalid shared expert configuration")
+    invalid_shard = ValueError(
+        "Invalid quantized MoE configuration: (moe_intermediate_size=1280 / moe_tp_size=4) "
+        "% weight_block_size=128 != 0."
+    )
+
+    def build(cls, *args, tp_size, **kwargs):
+        if tp_size == 1:
+            raise invalid_config
+        if tp_size == 4:
+            raise invalid_shard
+        weights = 100_000 if estimable == "no-kv-budget" else 0
+        return cls(
+            {
+                "weights_bytes": weights,
+                "activations_bytes": 0,
+                "runtime_overhead_bytes": 0,
+                "comm_overhead_bytes": 0,
+                "non_kv_bytes": weights,
+                "kv_size_per_token_bytes": 1,
+                "gpu_memory_capacity_bytes": 100_000,
+            }
+        )
+
+    monkeypatch.setattr(KVCacheEstimator, "from_request", classmethod(build))
+    refused = ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1)
+    shard = ParallelShape(tp=4, dp=1, moe_tp=4, moe_ep=1)
+    good = ParallelShape(tp=2, dp=1, moe_tp=2, moe_ep=1)
+    shapes = [refused, shard] if refused_first else [shard, refused]
+    if estimable is None:
+        with pytest.raises(ModelBuildRefusal, match="invalid shared expert configuration") as error:
+            feasible_shape_tokens(shapes, max_seq_len=1024, **_COMMON)
+        assert error.value.__cause__ is invalid_config
+        assert "Skipped" not in caplog.text
+    else:
+        feasible = feasible_shape_tokens([*shapes, good], max_seq_len=1024, **_COMMON)
+        assert set(feasible) == ({good} if estimable == "capacity" else set())
+        assert "Skipped 2 parallel shape(s)" in caplog.text
+        assert str(invalid_shard) in caplog.text
+
+
+@pytest.mark.parametrize("refused_first", [True, False])
 @pytest.mark.parametrize("pin_refused", [True, False])
 def test_feasible_shape_tokens_preserves_pin_identity(monkeypatch, caplog, refused_first, pin_refused):
     monkeypatch.setattr(kv_estimate_mod, "estimate_kv_cache", _reject_data_parallel_and_tp16)

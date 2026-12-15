@@ -577,9 +577,14 @@ def _heterogeneous_disagg_configs(
 
     @cache
     def role_roots(role):
+        from aisim_core.data.ensure import pin_from_environment
+
         # Estimated pools must read hardware from the same selected dataset as
         # capacity sizing: an explicit pin overrides even named systems roots.
-        # Fixed pools retain hardware-only preflight without composing a catalog.
+        # That precedence also applies to fixed pools; only an ambient catalog
+        # can stay deferred when hardware-only preflight suffices.
+        pin = pin_from_environment()
+        explicit_op_pin = pin is not None and not pin.saved_source and pin.categories == ("op-latency",)
         estimated = (
             search_space.fpm_profile is None
             and _role_runtime(search_space, backend, role)[3] is None
@@ -587,7 +592,7 @@ def _heterogeneous_disagg_configs(
         )
         return (
             capacity_roots(role)
-            if estimated
+            if estimated or explicit_op_pin
             else _estimator_root_kwargs(search_space, role, backend, resolve_dataset=False)
         )
 

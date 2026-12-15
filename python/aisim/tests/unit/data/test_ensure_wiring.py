@@ -500,12 +500,14 @@ def test_init_source_reaches_native_prediction(native_dataset, monkeypatch, over
     "source,named_roots", [("local", False), ("saved", False), ("local", True), ("environment", True)]
 )
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("fixed_role", [None, "prefill", "decode", "both", "resolver"])
 def test_mixed_recommendation_sizes_from_selected_dataset_offline(
     native_dataset,  # noqa: F811
     monkeypatch,
     source,
     pinned_role,
     named_roots,
+    fixed_role,
 ):
     from aisim.config import CoreRecommendationConfig
     from aisim.recommend import recommendation_to_sweeper
@@ -569,7 +571,12 @@ def test_mixed_recommendation_sizes_from_selected_dataset_offline(
                             ]
                             if role == pinned_role
                             else "default"
-                        }
+                        },
+                        **(
+                            {"kv_cache": {"capacity": {"type": "fixed", "blocks": 128}, "block_size": 64}}
+                            if fixed_role in {role, "both"}
+                            else {}
+                        ),
                     }
                     for role in ("prefill", "decode")
                 },
@@ -577,7 +584,8 @@ def test_mixed_recommendation_sizes_from_selected_dataset_offline(
             "optimization": {"constraints": {"max_candidate_gpus": 2}},
         }
     )
-    (branch,) = enumerate_branches(recommendation_to_sweeper(public))
+    kwargs = {"fixed_capacity_resolver": lambda backend, role, shape: 8192} if fixed_role == "resolver" else {}
+    (branch,) = enumerate_branches(recommendation_to_sweeper(public), **kwargs)
     tp1 = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
     assert branch.parallel_configs == (DisaggParallelConfig(prefill=tp1, decode=tp1),)
 

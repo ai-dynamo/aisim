@@ -232,15 +232,11 @@ def estimate_kv_tokens(
         )
     except ValueError as exc:
         msg = str(exc)
-        # Shape-specific infeasibility -> skip this shape (don't abort the whole enumeration):
-        #  - "no KV budget": weights + activations already fill VRAM (the shape OOMs).
-        #  - "Invalid quantized MoE configuration": the shape's moe_tp/moe_ep doesn't evenly
-        #    shard the model's (FP8 block-)quantized MoE dims (e.g. MiniMax-M2.5 moe_tp=8:
-        #    moe_intermediate_size 1536 / 8 not divisible by weight_block_size 128). This is a
-        #    property of *this shape*, not the model, so the enumerator should just drop it.
-        if "no KV budget" in msg or "Invalid quantized MoE configuration" in msg:
+        # Only a successful build with no remaining KV space counts as an
+        # estimate. A rejected quantized shard never reached memory sizing.
+        if "no KV budget" in msg:
             return None
-        if _TP_DIVISIBILITY.search(msg):
+        if "Invalid quantized MoE configuration" in msg or _TP_DIVISIBILITY.search(msg):
             raise IllegalParallelShape(str(exc.__cause__ or exc).strip()) from exc
         raise
     return int(est["total_kv_size_tokens"])
