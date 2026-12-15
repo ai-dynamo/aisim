@@ -166,6 +166,8 @@ fn kv_request(model: &str, moe_ep_size: u32) -> KvCacheEstimateRequest {
             database_mode: Default::default(),
             transfer_policy: None,
             cuda_graph_batch_sizes: Vec::new(),
+            sparse_kv_offload: None,
+            spec_state_mode: None,
             extra: BTreeMap::new(),
         },
         max_num_tokens: 8192,
