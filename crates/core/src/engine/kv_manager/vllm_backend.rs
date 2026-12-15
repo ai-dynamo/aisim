@@ -227,11 +227,12 @@ impl PrefixHashMemo {
 }
 
 /// The last scheduled step of a request on a grouped pool or a state cache,
-/// for the processed token count of its next allocation. Only a grouped pool
-/// reads that count: its allocation frees held blocks on it, and the
-/// scheduler checks a grouped forward against it. A state cache records the
-/// step but does not read the count: an allocation of the request releases
-/// the copies that an earlier step held, with one batch and with two.
+/// for the processed token count of its next allocation. A grouped pool's
+/// allocation frees held blocks on that count, and the scheduler checks a
+/// grouped forward against it. A state cache in align mode without
+/// speculative states, an internal checkpoint or a sliding window frees its
+/// previous state copies on it; another state cache frees them at the next
+/// allocation of the request, with one batch and with two.
 #[derive(Debug, Clone, Copy)]
 struct ScheduledStep {
     /// [`VllmKvManager`]'s step counter at the step.
@@ -787,13 +788,16 @@ pub(crate) struct VllmKvManager {
     /// when the step before this one is still in flight and the rank is a
     /// grouped prefill or decode rank, or an aggregated rank whose layout
     /// passes [`GroupedPrefixRules::keeps_in_flight_hold`] or
-    /// has no grouped prefix rules: with async scheduling
+    /// has no grouped prefix rules, a linear one only without a host tier or
+    /// KV connector: with async scheduling
     /// vLLM forms a step before it processes the outputs of the step before
     /// (v0.33 `vllm/v1/engine/core.py:735`, `:778-793`). On a linear prefill
     /// or decode rank it stays false, also with a step in flight. Only
-    /// [`Self::processed_tokens`] reads it, and only a grouped pool frees held
-    /// blocks on that count: a linear state cache releases its held copies by
-    /// the step. [`Self::begin_step`] clears it.
+    /// [`Self::processed_tokens`] reads it. A grouped pool frees held blocks
+    /// on that count, and so does a linear state cache in align mode without
+    /// speculative states, an internal checkpoint or a sliding window; another
+    /// state cache releases its held copies by the step. [`Self::begin_step`]
+    /// clears it.
     previous_pass_in_flight: bool,
     /// The sum of `first_pass_need` over the grouped destination loads in
     /// flight: reserved, or activated before their first pass. vLLM keeps
@@ -1626,8 +1630,9 @@ impl VllmKvManager {
     ) -> NativeAllocation<usize> {
         // Match remove_skipped_blocks: release only a completed previous
         // state. Never reclaim this pass's input before its forward can run.
+        let processed = self.processed_tokens(lease, lease.allocated_tokens);
         if let (Some(manager), Some(state)) = (&mut self.state_cache, &mut lease.state) {
-            manager.release_previous(&mut self.pool, state);
+            manager.release_previous(&mut self.pool, state, processed);
         }
         let reusable_tokens =
             reusable_prefix_blocks * self.prefix_match_unit.unwrap_or(self.block_size);
@@ -1705,7 +1710,11 @@ impl VllmKvManager {
         // previous working state.
         for _ in 0..partial_restore_blocks {
             let copy = self.pool.allocate_private(&mut outcome.reservation);
-            manager.hold_previous(state, copy);
+            manager.hold_previous_through(
+                state,
+                copy,
+                reusable_tokens.next_multiple_of(self.block_size),
+            );
         }
         manager.apply(
             &mut self.pool,
@@ -1718,7 +1727,7 @@ impl VllmKvManager {
         for (key, copy) in sources {
             if self.prefix_match_unit.is_some() {
                 if matches!(key, CacheKey::State { .. }) && !partial_source {
-                    manager.hold_previous(state, copy);
+                    manager.hold_previous_through(state, copy, reusable_tokens);
                 } else {
                     manager.hold_copy(state, copy);
                 }

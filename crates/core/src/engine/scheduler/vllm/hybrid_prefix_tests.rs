@@ -159,18 +159,16 @@ fn disable_eagle_block_drop_keeps_the_last_matched_block_under_mtp() {
 }
 
 #[test]
-fn linear_state_cache_holds_a_previous_copy_for_one_step_in_both_scheduling_modes() {
+fn linear_state_cache_holds_a_previous_copy_until_the_processed_count_passes_it() {
     // A budget of one block per pass prefills the 13-token prompt in chunks
     // that end at 4, 8, 12 and 13 tokens. A chunk that ends at `t` writes the
     // state into slot (t - 1) / B: slots 0, 1, 2 and 3, so every chunk moves
     // the state to a new block. The request then takes a new working copy and
-    // holds the copy before it for the step of that chunk, and its next
-    // allocation releases the held copy, because the copy was held in an
-    // earlier step. After each pass the request has 1, 2, 3 and 4 token
-    // blocks, the working copy, and from the second chunk on one held copy:
-    // 2, 4, 5 and 6 blocks. The release reads the step and no token count, so
-    // a pass in flight does not change it, and the counts are the same with
-    // one batch and with two.
+    // holds the copy before it, and its next allocation releases the held
+    // copy when its processed count lies past the copy's block. With one
+    // batch, after each pass the request has 1, 2, 3 and 4 token blocks, the
+    // working copy, and from the second chunk on one held copy: 2, 4, 5 and 6
+    // blocks.
     //
     // With async scheduling vLLM frees a state block only when the processed
     // token count of the request, the computed count minus the tokens of the
@@ -181,12 +179,10 @@ fn linear_state_cache_holds_a_previous_copy_for_one_step_in_both_scheduling_mode
     // single_type_kv_cache_manager.py:1629-1657). So vLLM holds one state
     // copy more for one step: the third chunk still holds the block of the
     // first, and the fourth the block of the second, 6 and 7 blocks. Replay
-    // keeps the hold of one step for a state cache in both scheduling modes,
-    // and the State cache section of docs/replay/engine/kv-cache.md lists this
-    // difference.
-    for (max_concurrent_batches, in_flight) in [
-        (1, [false, false, false, false]),
-        (2, [false, true, true, true]),
+    // does the same on an aggregated rank.
+    for (max_concurrent_batches, in_flight, blocks) in [
+        (1, [false, false, false, false], [2, 4, 5, 6]),
+        (2, [false, true, true, true], [2, 4, 6, 7]),
     ] {
         let mut config = args(false, false);
         config.max_num_batched_tokens = Some(B);
@@ -216,11 +212,7 @@ fn linear_state_cache_holds_a_previous_copy_for_one_step_in_both_scheduling_mode
             [4, 8, 12, 13],
             "{max_concurrent_batches}"
         );
-        assert_eq!(
-            seen.map(|pass| pass.2),
-            [2, 4, 5, 6],
-            "{max_concurrent_batches}"
-        );
+        assert_eq!(seen.map(|pass| pass.2), blocks, "{max_concurrent_batches}");
     }
 }
 
@@ -244,12 +236,10 @@ fn back_to_back_passes(core: &mut VllmCore, id: Uuid, count: usize) -> Vec<(bool
 }
 
 #[test]
-fn linear_state_cache_holds_the_copy_of_a_hit_for_one_step_in_both_scheduling_modes() {
+fn linear_state_cache_holds_the_copy_of_a_hit_until_the_processed_count_passes_it() {
     // A request that hits a cached state on a block boundary holds that
     // state as the source of its first pass, and its next allocation
-    // releases it, because the copy was held in an earlier step. The release
-    // reads the step and no token count, so the counts are the same with one
-    // batch and with two.
+    // releases it when its processed count lies past the hit.
     //
     // A 13-token prompt completes and leaves its state at 12 tokens. A
     // 21-token prompt with the same first 13 tokens hits that state and runs
@@ -264,10 +254,12 @@ fn linear_state_cache_holds_the_copy_of_a_hit_for_one_step_in_both_scheduling_mo
     //
     // vLLM frees such a block at the first allocation whose processed token
     // count lies past it (v0.31 kv_cache_manager.py:549-556, v0.32 :552-559,
-    // v0.33 :561-568), which is one step later with async scheduling. The
-    // State cache section of docs/replay/engine/kv-cache.md lists this
-    // difference.
-    for max_concurrent_batches in [1, 2] {
+    // v0.33 :561-568), which is one step later with async scheduling. With two
+    // batches the processed counts of passes 2, 3 and 4 are 12, 16 and 20, so
+    // each held copy stays one pass longer: the hit through pass 2, the copy
+    // of slot 3 through pass 3 and that of slot 4 through pass 4, 8, 9 and 8
+    // blocks.
+    for (max_concurrent_batches, blocks) in [(1, [6, 7, 8, 7]), (2, [6, 8, 9, 8])] {
         let in_flight = max_concurrent_batches == 2;
         let mut config = args(false, false);
         config.max_num_batched_tokens = Some(B);
@@ -280,10 +272,10 @@ fn linear_state_cache_holds_the_copy_of_a_hit_for_one_step_in_both_scheduling_mo
         assert_eq!(
             back_to_back_passes(&mut core, id, 4),
             [
-                (false, 16, 6),
-                (in_flight, 20, 7),
-                (in_flight, 21, 8),
-                (in_flight, 22, 7),
+                (false, 16, blocks[0]),
+                (in_flight, 20, blocks[1]),
+                (in_flight, 21, blocks[2]),
+                (in_flight, 22, blocks[3]),
             ],
             "{max_concurrent_batches}"
         );

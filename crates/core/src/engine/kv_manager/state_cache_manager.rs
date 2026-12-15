@@ -587,10 +587,38 @@ impl StateCacheManager {
         Some(copies)
     }
 
-    pub(crate) fn release_previous(&self, pool: &mut VllmBlockPool, state: &mut StateRequest) {
-        state
-            .blocks
-            .release_previous(self.step, |id| pool.release(id));
+    /// Release the previous copies that this allocation no longer reads.
+    /// `processed` is the request's processed token count.
+    pub(crate) fn release_previous(
+        &self,
+        pool: &mut VllmBlockPool,
+        state: &mut StateRequest,
+        processed: usize,
+    ) {
+        state.blocks.previous.retain(|&(id, until)| {
+            let held = match until {
+                PreviousRelease::AfterStep(step) => step >= self.step,
+                PreviousRelease::Above(end) => processed <= end,
+            };
+            if !held {
+                pool.release(id);
+            }
+            held
+        });
+    }
+
+    /// When a previous copy of a block that ends at token `end` goes. vLLM
+    /// v0.29.0 frees it at the first allocation of the request whose processed
+    /// token count, the computed count less the tokens of a step in flight,
+    /// lies past `end` (`kv_cache_manager.py:503-507`,
+    /// `single_type_kv_cache_manager.py:1529-1557`). Other layouts keep the
+    /// request's next allocation.
+    fn previous_release(&self, end: usize) -> PreviousRelease {
+        if self.plain_align().is_some() {
+            PreviousRelease::Above(end)
+        } else {
+            PreviousRelease::AfterStep(self.step)
+        }
     }
 
     /// Hold a source or saved copy through this step's allocation/compute
@@ -607,14 +635,28 @@ impl StateCacheManager {
         state.blocks.hold_previous(id, self.step);
     }
 
+    /// Hold a copy of the block that ends at token `end` as a previous state.
+    pub(crate) fn hold_previous_through(
+        &self,
+        state: &mut StateRequest,
+        id: BlockCopyId,
+        end: usize,
+    ) {
+        state.blocks.previous.push((id, self.previous_release(end)));
+    }
+
     /// Sources from this pass cannot be reclaimed to satisfy sampled-token
-    /// headroom. Earlier previous-state refs are released by the next allocation.
+    /// headroom. Earlier previous-state refs are released by the next
+    /// allocation, unless they wait for the processed count.
     pub(crate) fn current_source_blocks(&self, state: &StateRequest) -> usize {
         let previous = state
             .blocks
             .previous
             .iter()
-            .filter(|(_, until)| *until == PreviousRelease::AfterStep(self.step))
+            .filter(|(_, until)| match until {
+                PreviousRelease::AfterStep(step) => *step == self.step,
+                PreviousRelease::Above(_) => true,
+            })
             .count();
         let copies = if state.copy_step == self.step {
             state.copy_holds.len()
@@ -811,12 +853,15 @@ impl StateCacheManager {
             StateWrite::Keep => {}
             StateWrite::Start => self.start(pool, state, reservation, computed, target),
             StateWrite::Rotate => {
-                state.blocks.rotate(
-                    pool,
-                    reservation,
-                    self.blocks_per_state,
-                    Some(PreviousRelease::AfterStep(self.step)),
-                );
+                let until = state
+                    .working_slot
+                    .zip(self.align_block_size)
+                    .map_or(PreviousRelease::AfterStep(self.step), |(slot, block)| {
+                        self.previous_release((slot + 1) * block)
+                    });
+                state
+                    .blocks
+                    .rotate(pool, reservation, self.blocks_per_state, Some(until));
                 state.working_slot = self.working_slot(target);
             }
             StateWrite::Preserve => self.preserve_working(pool, state, reservation),

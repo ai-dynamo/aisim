@@ -1571,21 +1571,26 @@ impl VllmCore {
         // connector, so a grouped prefill rank has the stop of a `kv_both`
         // connector, which a `kv_producer` connector lacks. A linear prefill
         // or decode rank has no stop and frees on the computed count.
-        // The flag has an effect only on a rank with cache groups, through the
-        // processed count: the hold rules of its allocation use that count, and
-        // so does the forward check of a grouped request on an aggregated rank.
-        // An aggregated rank with cache groups has no offload tier and so no
-        // connector. A linear state cache does not use the count: it frees a
-        // previous state copy at the next allocation of its request on every
-        // rank.
+        // The flag has an effect through the processed count: the hold rules
+        // of a grouped allocation use that count, and so does the forward
+        // check of a grouped request on an aggregated rank. An aggregated rank
+        // with cache groups has no offload tier and so no connector. A linear
+        // state cache in align mode without speculative states, an internal
+        // checkpoint or a sliding window frees its previous state copies on
+        // the count too. It gets the flag only on an aggregated rank without
+        // a host tier or KV connector; elsewhere it frees a copy at the next
+        // allocation of its request.
         // On an aggregate worker the layout controls when window blocks can
-        // retire and the forward-capacity check. State copies on that worker
-        // retain their existing scheduler-step and computed-token lifetimes.
+        // retire and the forward-capacity check. Grouped state copies on that
+        // worker retain their existing scheduler-step and computed-token
+        // lifetimes.
         let aggregated_hold = self.args.worker_type == WorkerType::Aggregated
             && self
                 .kv_manager
                 .grouped_prefix_rules()
-                .is_none_or(GroupedPrefixRules::keeps_in_flight_hold);
+                .is_none_or(GroupedPrefixRules::keeps_in_flight_hold)
+            && (self.kv_manager.grouped().is_some()
+                || (self.native_host_offload.is_none() && self.kv_connector.is_none()));
         self.kv_manager.set_previous_pass_in_flight(
             previous_in_flight && (aggregated_hold || self.kv_manager.grouped_transfer().is_some()),
         );

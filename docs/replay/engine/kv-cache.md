@@ -1050,15 +1050,18 @@ resend resumes there. vLLM keeps a state there only if a prefill chunk ended
 there.
 
 The second difference is with async scheduling: replay then holds some state
-copies for one scheduler step less than vLLM. With `prefix_match_unit` set, a
-request holds three kinds of state copy that it no longer writes: the previous
-copy after a write that moves the state to a new block, the cached state of a
-hit on a block boundary, and the `prefill_checkpoint` copy. Replay releases
-each of them at the request's next allocation, with and without async
-scheduling, on aggregated, prefill and decode workers. vLLM frees such a block
-at the first allocation of the request whose processed token count lies past
-the block. The processed count is the computed token count less the tokens of a
-step in flight. See vLLM v0.29.0
+copies for one scheduler step less than vLLM, except in the case below. With
+`prefix_match_unit` set, a request holds three kinds of state copy that it no
+longer writes: the previous copy after a write that moves the state to a new
+block, the cached state of a hit on a block boundary, and the
+`prefill_checkpoint` copy. vLLM frees such a block at the first allocation of
+the request whose processed token count lies past the block. The processed
+count is the computed token count less the tokens of a step in flight. Replay
+frees the copies on the processed count too on an aggregated worker without
+MTP, `prefill_checkpoint`, a sliding window, a host tier or a KV connector.
+Elsewhere it releases each of them at the request's next allocation, with and
+without async scheduling, on aggregated, prefill and decode workers. See vLLM
+v0.29.0
 [`kv_cache_manager.py:503-507`](https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/v1/core/kv_cache_manager.py#L503-L507)
 and
 [`single_type_kv_cache_manager.py:1529-1557`](https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/v1/core/single_type_kv_cache_manager.py#L1529-L1557),
@@ -1078,8 +1081,9 @@ With `async_scheduling: false` no step is in flight at an allocation, so vLLM
 frees the block at the request's next allocation, as replay does. With async
 scheduling the step before is still in flight (see
 [vLLM async scheduling](workers.md#vllm-async-scheduling)), and vLLM frees the
-block one step later. During that step replay counts one state copy less for
-the request than vLLM does. A released copy that holds a cache key also enters
+block one step later. Where replay releases the copies at the next
+allocation, during that step it counts one state copy less for the request
+than vLLM does. A released copy that holds a cache key also enters
 the eviction order one step early. vLLM v0.29.0 can keep such a block until the
 request ends, when a prefill chunk of more than one block left an empty slot
 above it. See vLLM v0.29.0
@@ -1101,10 +1105,13 @@ request and compute its tokens again, or with a `prefix_match_unit` below
 [`scheduler.py:930-980`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L930-L980)
 and
 [`kv_cache_manager.py:531-548`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/kv_cache_manager.py#L531-L548).
-Replay does not preempt the request in such a pool, and the request completes.
+Where replay releases the copies at the next allocation, it does not preempt
+the request in such a pool, and the request completes. Where it holds them on
+the processed count, it rejects the request once its blocks no longer fit the
+pool, as it does without async scheduling.
 
-Replay keeps the hold of one step for a state cache. The comparison above is
-for requests without speculative decoding. A
+Outside the case above, replay keeps the hold of one step for a state cache.
+The comparison above is for requests without speculative decoding. A
 [grouped cache](#other-cache-modes) uses the processed token count on prefill
 and decode workers. Aggregated workers use the computed count for a state hit
 and scheduler steps for their working-state copies.
