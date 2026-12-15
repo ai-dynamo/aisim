@@ -1460,7 +1460,8 @@ def enumerate_branches(
                             by_preset.setdefault(key, []).append(candidate)
                         best = None
                         for group in by_preset.values():
-                            if best is not None and group[0].total_gpus >= best.total_gpus:
+                            # Validate ties so authored refusals do not depend on preset order.
+                            if best is not None and group[0].total_gpus > best.total_gpus:
                                 break
                             probe_space = ss.model_copy(update={"gpu_budget": group[-1].total_gpus})
                             try:

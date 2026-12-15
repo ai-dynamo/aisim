@@ -1160,6 +1160,57 @@ def test_mixed_budget_diagnostic_stops_before_unreachable_wider_preset(tiny_moe_
 
 
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("refused_first", [False, True])
+@pytest.mark.parametrize("heterogeneous", [False, True])
+def test_mixed_budget_diagnostic_validates_equal_cost_presets(
+    tiny_moe_model, pinned_role, refused_first, heterogeneous
+):
+    model_config = tiny_moe_model / "config.json"
+    metadata = json.loads(model_config.read_text())
+    metadata["num_local_experts"] = 2
+    model_config.write_text(json.dumps(metadata))
+    # Both presets need four GPUs, but the real builder rejects EP4 with two
+    # experts. A TP4/MoE-TP4 budget witness must not hide that authored error.
+    presets = [
+        {
+            "tensor": 4,
+            "pipeline": 1,
+            "attention_data": 1,
+            "moe_tensor": moe_tp,
+            "moe_expert": moe_ep,
+            "replicas": 1,
+        }
+        for moe_tp, moe_ep in ((4, 1), (1, 4))
+    ]
+    if refused_first:
+        presets.reverse()
+    peer = "decode" if pinned_role == "prefill" else "prefill"
+    workers = {
+        pinned_role: {"parallelism": {"preset": presets}},
+        peer: {"parallelism": {"preset": False, "tensor": 1, "attention_data": 1, "moe_expert": 1}},
+    }
+    if heterogeneous:
+        workers["decode"]["hardware"] = "b200_sxm"
+    public = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                "mode": "disaggregated",
+                "model": str(tiny_moe_model),
+                "hardware": "gb300",
+                "backend": "sglang",
+                "backend_version": "0.5.23",
+                "context_length": 4096,
+                "workers": workers,
+            },
+            "optimization": {"constraints": {"max_candidate_gpus": 4}},
+        }
+    )
+    with pytest.raises(ValueError, match="ep size cannot be larger than num_experts 2") as error:
+        enumerate_branches(recommendation_to_sweeper(public))
+    assert isinstance(error.value.__cause__, AssertionError)
+
+
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
 @pytest.mark.parametrize("heterogeneous", [False, True])
 @pytest.mark.parametrize("preset_width", [4, 32])
 def test_mixed_budget_probe_validates_preset_after_empty_automatic_role(
