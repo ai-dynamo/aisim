@@ -1494,8 +1494,10 @@ def enumerate_branches(
                                 for cfg in legal
                                 if _runner_supports_parallel_config(runner_capabilities, deployment_mode, cfg)
                             ]
+                            # On a tie the earlier witness stays, so the error names
+                            # the pair it named before ties were validated.
                             best = min(
-                                legal + ([best] if best is not None else []), key=lambda c: c.total_gpus, default=None
+                                ([best] if best is not None else []) + legal, key=lambda c: c.total_gpus, default=None
                             )
                         legal = [best] if best is not None else []
                     except (NoPerfDatabase, NoViableParallelConfig):
