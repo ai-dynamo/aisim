@@ -131,6 +131,7 @@ from aisim_core.sdk.utils import (
     _load_model_config_from_model_path,
     _load_pre_downloaded_hf_config,
     _load_pre_downloaded_hf_quant_config,
+    _parse_expert_config,
     _parse_hf_config_json,
     fp8_weight_block_shape,
     gemma4_cache_requires_release,
@@ -1365,6 +1366,23 @@ def _raw_decoder_expert_count(decoder: dict) -> int | None:
     return defaults[2] if defaults is not None else None
 
 
+def _vllm_text_only_decoder_config(
+    document: dict, decoder: dict, key: str | None, parent_type: str | None, architecture: str
+) -> tuple[dict, bool]:
+    """Select the config read by a native text class in a wrapper document."""
+    if key == "text_config" and parent_type in _QWEN3_VL_TEXT_DEFAULTS:
+        decoder["model_type"] = f"{parent_type}_text"
+        for field, default in _QWEN3_VL_TEXT_DEFAULTS[parent_type].items():
+            decoder.setdefault(field, default)
+    # vLLM remaps llm_config to text_config before these constructors read get_text_config().
+    parent_output_head = architecture in ("MiMoForCausalLM", "MiMoV2FlashForCausalLM", "Qwen3ForCausalLM")
+    child_reader = parent_output_head or architecture in ("Qwen2ForCausalLM", "Qwen3MoeForCausalLM")
+    if not child_reader:
+        decoder = {k: v for k, v in document.items() if k not in ("llm_config", "text_config")}
+    decoder["architectures"] = [architecture]
+    return decoder, parent_output_head
+
+
 def _raw_config_selects_dense_vllm_decoder(
     raw_config: dict[str, Any],
     decoder: dict[str, Any],
@@ -1420,6 +1438,10 @@ def _raw_config_selects_dense_vllm_decoder(
                     _TEXT_WRAPPERS if key == "text_config" else set(),
                 )
                 text_only = native_text is not None
+                if text_only:
+                    raw_decoder, _ = _vllm_text_only_decoder_config(
+                        raw_config, raw_decoder, key, parent_type, architecture
+                    )
             _, selected = _select_text_decoder(
                 raw_decoder, None if text_only else key, architecture, parent_type, backend, backend_version
             )
@@ -2039,6 +2061,7 @@ class NaiveKVCacheEstimator:
         self.moe_tp_size = validate_parallel_size("moe_tp_size", moe_tp_size)
         self._v4_cache_mode: KVCacheQuantMode | None = None
         self._selected_decoder: dict | None = None
+        self._is_gemma4 = False
         self._is_nested_decoder = False
         self._wrapper_config: dict | None = None
         self._wrapper_requires_residency = False
@@ -2319,20 +2342,9 @@ class NaiveKVCacheEstimator:
                     )
                     text_only = native_text is not None
                     if text_only:
-                        if key == "text_config" and parent_type in _QWEN3_VL_TEXT_DEFAULTS:
-                            raw_decoder["model_type"] = f"{parent_type}_text"
-                            for field, default in _QWEN3_VL_TEXT_DEFAULTS[parent_type].items():
-                                raw_decoder.setdefault(field, default)
-                        # vLLM remaps llm_config to text_config before these constructors read get_text_config().
-                        parent_output_head = architecture in (
-                            "MiMoForCausalLM",
-                            "MiMoV2FlashForCausalLM",
-                            "Qwen3ForCausalLM",
+                        raw_decoder, parent_output_head = _vllm_text_only_decoder_config(
+                            hf_config, raw_decoder, key, parent_type, architecture
                         )
-                        child_reader = parent_output_head or architecture in ("Qwen2ForCausalLM", "Qwen3MoeForCausalLM")
-                        if not child_reader:
-                            raw_decoder = {k: v for k, v in hf_config.items() if k not in ("llm_config", "text_config")}
-                        raw_decoder["architectures"] = [architecture]
                 elif key is not None and backend == "sglang":
                     architecture, needs_wrapper_weights, transformers_wrapper = _sglang_wrapper(
                         architectures, backend_version, hf_config, raw_decoder
@@ -2499,12 +2511,20 @@ class NaiveKVCacheEstimator:
                 decoder._set_checkpoint_cache_precision(decoder._selected_decoder, backend, backend_version, hf_config)
                 decoder.architecture = decoder.architecture or architecture
                 return decoder
-        if parsed is not None and ARCHITECTURE_TO_MODEL_FAMILY.get(parsed["architecture"]) == "GEMMA4MIX":
+        gemma4 = (
+            ARCHITECTURE_TO_MODEL_FAMILY.get(parsed["architecture"]) == "GEMMA4MIX"
+            if parsed is not None
+            else model_type == "gemma4_text"
+        )
+        if gemma4:
             # Validate the document the policy-aware loader actually returned.
             # Geometry drops topk, so inconsistent routing would otherwise be
             # priced as dense (or as an invalid routed model). No extra read or
             # download is needed to apply the native classifier's contract.
-            check_is_moe(parsed["architecture"], model_info=parsed)
+            if parsed is not None:
+                check_is_moe(parsed["architecture"], model_info=parsed)
+            else:
+                _parse_expert_config(hf_config, "Gemma4ForConditionalGeneration")
         if deepseek_v4:
             if architecture != "DeepseekV4ForCausalLM" or model_type not in (
                 None,
@@ -2545,6 +2565,7 @@ class NaiveKVCacheEstimator:
             moe_tp_size=moe_tp_size,
         )
         estimator.architecture = architecture
+        estimator._is_gemma4 = gemma4
         if architecture == "Llama4ForConditionalGeneration":
             estimator._wrapper_config = hf_config
             estimator._checkpoint_dir = checkpoint_dir
@@ -4565,14 +4586,7 @@ def estimate_kv_cache(
         if model_class is not None or naive._selected_decoder is not None:
             naive._validate_attention_tp()
         experts = naive.geometry.get("num_experts") if naive.geometry.get("num_routed_layers", 1) else 0
-        if (
-            not experts
-            and moe_ep_size not in (None, 1)
-            and (
-                naive.architecture == "Gemma4ForConditionalGeneration"
-                or (naive._selected_decoder or {}).get("model_type") == "gemma4_text"
-            )
-        ):
+        if not experts and moe_ep_size not in (None, 1) and naive._is_gemma4:
             # The metadata the fallback just loaded is authoritative. The
             # earlier ``validate_dense_gemma4_moe_ep`` read may have failed
             # transiently, so apply the rule to the loaded geometry as well.

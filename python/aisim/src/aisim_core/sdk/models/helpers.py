@@ -28,6 +28,7 @@ from aisim_core.sdk.utils import (
     _resolve_model_checkpoint,
     parse_compressed_tensors_quant,
     validate_fp8_moe_shard,
+    validate_gemma4_expert_metadata,
 )
 
 if TYPE_CHECKING:
@@ -1598,27 +1599,7 @@ def check_is_moe(model_path: str, model_info: dict | None = None) -> bool:
     if family in _MOE_MODEL_FAMILIES:
         return True
     if family == "GEMMA4MIX":
-        # The family name alone must not enable MoE search, or the sweeper
-        # proposes moe_ep>1 shapes that the dense model rejects. A checkpoint
-        # that declares only one of the two expert fields, or routing widths
-        # that cannot describe a routed layer, is corrupt: failing loudly beats
-        # silently building a graph with no routed-expert work. Negative values
-        # are truthy, so a plain presence check would accept them too.
-        num_experts = model_info.get("num_experts")
-        topk = model_info.get("topk")
-        # Validate types before sentinel equality: False and 0.0 compare equal
-        # to zero, and a TypeError from range checks would allow fallback.
-        if any(value is not None and type(value) is not int for value in (num_experts, topk)):
-            raise InvalidEngineConfigurationError(
-                f"Gemma 4 checkpoint has inconsistent expert metadata: num_experts={num_experts!r}, topk={topk!r}"
-            )
-        if num_experts in (None, 0) and topk in (None, 0):
-            return False
-        if num_experts is None or topk is None or num_experts < 1 or topk < 1 or topk > num_experts:
-            raise InvalidEngineConfigurationError(
-                f"Gemma 4 checkpoint has inconsistent expert metadata: num_experts={num_experts!r}, topk={topk!r}"
-            )
-        return True
+        return validate_gemma4_expert_metadata(model_info.get("num_experts"), model_info.get("topk"))
     if family == "QWEN35":
         extra_params = model_info.get("extra_params")
         return isinstance(extra_params, common.Qwen35Config) and extra_params.num_experts > 0
