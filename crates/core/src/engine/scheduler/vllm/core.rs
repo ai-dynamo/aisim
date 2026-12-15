@@ -42,7 +42,8 @@ use crate::engine::host_offload::{G2Binding, HostTierHandle, TransferId};
 use crate::engine::kv_manager::AllocationRequirement;
 use crate::engine::kv_manager::StateAlignRules;
 use crate::engine::kv_manager::trtllm_kvcm_v2::{
-    Admission as KvcmAdmission, TrtllmKvcmV2, force_chunk, rewind_position,
+    Admission as KvcmAdmission, TrtllmKvcmV2, force_chunk, intermediate_scratch_slots,
+    rewind_position,
 };
 use crate::engine::kv_manager::{
     AdmissionLimits, G1Manager, GroupedKvPool, GroupedPoolState, GroupedPrefixRules,
@@ -1411,11 +1412,7 @@ impl VllmCore {
                 crate::engine::SpecStateMode::IntermediatePromotion,
                 |snapshots| snapshots.spec_state_mode,
             );
-            let scratch = if mode == crate::engine::SpecStateMode::IntermediatePromotion {
-                args.aic_nextn.unwrap_or(0)
-            } else {
-                0
-            };
+            let scratch = intermediate_scratch_slots(mode, args.aic_nextn).unwrap_or(usize::MAX);
             TrtllmKvcmV2::new(
                 args.num_gpu_blocks,
                 state_slots,

@@ -151,6 +151,47 @@ fn trtllm_hybrid_fixed_pool_waits_independently_of_token_pool() {
 }
 
 #[test]
+fn trtllm_hybrid_intermediate_promotion_reserves_verification_width_slots() {
+    let mut args = trtllm_hybrid_args(32, 6);
+    args.aic_nextn = Some(2);
+    let mut core = VllmCore::new(args);
+    let first = hybrid_submit(&mut core, 820_041, vec![1; 4], 4);
+    let second = hybrid_submit(&mut core, 820_042, vec![2; 4], 4);
+    let pass = hybrid_step(&mut core);
+    assert_eq!(
+        pass.admissions.iter().map(|a| a.uuid).collect::<Vec<_>>(),
+        [first]
+    );
+    assert_eq!(core.state.requests[&second].status, RequestStatus::Waiting);
+
+    let mut args = trtllm_hybrid_args(32, 8);
+    args.aic_nextn = Some(2);
+    let mut core = VllmCore::new(args);
+    let first = hybrid_submit(&mut core, 820_043, vec![1; 4], 4);
+    let second = hybrid_submit(&mut core, 820_044, vec![2; 4], 4);
+    let pass = hybrid_step(&mut core);
+    let admitted = pass.admissions.iter().map(|a| a.uuid).collect::<Vec<_>>();
+    assert_eq!(admitted.len(), 2);
+    assert!(admitted.contains(&first));
+    assert!(admitted.contains(&second));
+
+    let mut args = trtllm_hybrid_args(32, 2);
+    args.aic_nextn = Some(2);
+    args.trtllm_hybrid_snapshots
+        .as_mut()
+        .unwrap()
+        .spec_state_mode = crate::engine::SpecStateMode::StateReplay;
+    let mut core = VllmCore::new(args);
+    let first = hybrid_submit(&mut core, 820_045, vec![1; 4], 4);
+    let second = hybrid_submit(&mut core, 820_046, vec![2; 4], 4);
+    let pass = hybrid_step(&mut core);
+    let admitted = pass.admissions.iter().map(|a| a.uuid).collect::<Vec<_>>();
+    assert_eq!(admitted.len(), 2);
+    assert!(admitted.contains(&first));
+    assert!(admitted.contains(&second));
+}
+
+#[test]
 fn trtllm_hybrid_periodic_snapshots_bound_chunks_and_prune_evictions() {
     let mut core = VllmCore::new(trtllm_hybrid_args(32, 3));
     let first = hybrid_submit(&mut core, 820_011, (0..20).collect(), 0);

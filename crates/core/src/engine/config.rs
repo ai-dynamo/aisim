@@ -31,6 +31,7 @@ use crate::engine::common::speculative::{
 };
 use crate::engine::handoff::TransferTimingMode;
 use crate::engine::host_offload::HostPolicy;
+use crate::engine::kv_manager::trtllm_kvcm_v2::intermediate_scratch_slots;
 use crate::engine::kv_manager::{
     GroupedPrefixRules, GroupedTransferRules, SourceReleaseOrder, VllmRuleVersion,
 };
@@ -2127,19 +2128,15 @@ impl EngineConfig {
         }
         if let Some(state_cache) = &self.state_cache {
             if self.backend == Backend::Trtllm {
-                let scratch = if self
+                let mode = self
                     .trtllm
                     .hybrid_snapshots
                     .as_ref()
                     .map_or(SpecStateMode::IntermediatePromotion, |config| {
                         config.spec_state_mode
-                    })
-                    == SpecStateMode::IntermediatePromotion
-                {
-                    self.aic_nextn.unwrap_or(0)
-                } else {
-                    0
-                };
+                    });
+                let scratch = intermediate_scratch_slots(mode, self.aic_nextn)
+                    .ok_or_else(|| anyhow::anyhow!("state slot capacity overflowed"))?;
                 let required = scratch
                     .checked_add(1)
                     .ok_or_else(|| anyhow::anyhow!("state slot capacity overflowed"))?;
@@ -3584,7 +3581,9 @@ mod tests {
         invalid.enable_prefix_caching = false;
         invalid.validate().unwrap();
         invalid = config.clone();
-        invalid.aic_nextn = Some(3);
+        invalid.aic_nextn = Some(1);
+        invalid.validate().unwrap();
+        invalid.aic_nextn = Some(2);
         assert!(invalid.validate().is_err());
         invalid
             .trtllm

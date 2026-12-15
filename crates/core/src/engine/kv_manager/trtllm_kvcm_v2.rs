@@ -12,6 +12,16 @@ use uuid::Uuid;
 use super::g1_manager::DecodeBlockReservation;
 use crate::engine::{SparseKvOffloadConfig, SpecStateMode, TrtllmHybridSnapshotConfig};
 
+pub(crate) fn intermediate_scratch_slots(
+    mode: SpecStateMode,
+    nextn: Option<usize>,
+) -> Option<usize> {
+    match (mode, nextn) {
+        (SpecStateMode::IntermediatePromotion, Some(n)) if n > 0 => n.checked_add(1),
+        _ => Some(0),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Admission {
     Admit,
