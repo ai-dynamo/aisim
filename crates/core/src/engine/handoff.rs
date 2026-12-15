@@ -87,6 +87,19 @@ pub struct HandoffTransferTiming {
     /// The transfer becomes ready that much later; it is not part of `delay_ms`.
     #[serde(default)]
     pub pipeline_fill_ms: f64,
+    /// Fixed per-request transfer overhead in milliseconds (e.g. SDK call/handshake
+    /// latency alpha * num_ops). Defaults to zero.
+    #[serde(default)]
+    pub fixed_overhead_ms: f64,
+    /// Payload amplification multiplier applied to KV token bytes when source/destination
+    /// layouts require redundant writes (e.g. split-TP fan-out). Defaults to 1.0 and does
+    /// not scale `state_bytes`.
+    #[serde(default = "default_write_amplification")]
+    pub write_amplification: f64,
+}
+
+fn default_write_amplification() -> f64 {
+    1.0
 }
 
 impl HandoffTransferTiming {
@@ -106,14 +119,18 @@ impl HandoffTransferTiming {
         else {
             return None;
         };
-        if bandwidth_gb_s <= 0.0 {
+        if bandwidth_gb_s <= 0.0
+            || !self.fixed_overhead_ms.is_finite()
+            || self.fixed_overhead_ms < 0.0
+            || !self.write_amplification.is_finite()
+            || self.write_amplification <= 0.0
+        {
             return None;
         }
 
-        Some(transfer_delay_ms(
-            tokens as f64 * bytes_per_token as f64 + self.state_bytes as f64,
-            bandwidth_gb_s,
-        ))
+        let payload_bytes = tokens as f64 * bytes_per_token as f64 * self.write_amplification
+            + self.state_bytes as f64;
+        Some(self.fixed_overhead_ms + transfer_delay_ms(payload_bytes, bandwidth_gb_s))
     }
 
     /// Calculate delay using the full prompt irrespective of `mode`.
@@ -154,6 +171,8 @@ pub fn prefill_handoff_delay_ms(
         state_bytes: 0,
         bandwidth_gb_s,
         pipeline_fill_ms: 0.0,
+        fixed_overhead_ms: 0.0,
+        write_amplification: 1.0,
     }
     .full_prompt_delay_ms()
 }
@@ -178,6 +197,8 @@ mod tests {
             state_bytes: 0,
             bandwidth_gb_s: Some(1.0),
             pipeline_fill_ms: 0.0,
+            fixed_overhead_ms: 0.0,
+            write_amplification: 1.0,
         };
 
         assert_eq!(timing.delay_ms(20), Some(0.02));
@@ -198,6 +219,8 @@ mod tests {
             state_bytes: 50_000,
             bandwidth_gb_s: Some(1.0),
             pipeline_fill_ms: 0.0,
+            fixed_overhead_ms: 0.0,
+            write_amplification: 1.0,
         };
         let close = |value: Option<f64>, expected: f64| (value.unwrap() - expected).abs() < 1e-12;
         assert!(close(timing.delay_ms(0), 0.05));
@@ -214,6 +237,8 @@ mod tests {
             state_bytes: 0,
             bandwidth_gb_s: Some(1.0),
             pipeline_fill_ms: 0.0,
+            fixed_overhead_ms: 0.0,
+            write_amplification: 1.0,
         };
         assert_eq!(timing.delay_ms(0), None);
 
@@ -240,5 +265,36 @@ mod tests {
             prefill_handoff_delay_ms(WorkerType::Decode, true, args.0, args.1, args.2,),
             None
         );
+    }
+
+    #[test]
+    fn fixed_overhead_and_write_amplification_apply_to_kv_payload_only() {
+        let timing = HandoffTransferTiming {
+            mode: TransferTimingMode::DestinationMissing,
+            full_prompt_tokens: 100,
+            kv_bytes_per_token: Some(1_000),
+            state_bytes: 50_000,
+            bandwidth_gb_s: Some(1.0),
+            pipeline_fill_ms: 0.0,
+            fixed_overhead_ms: 2.5,
+            write_amplification: 4.0,
+        };
+        let close = |value: Option<f64>, expected: f64| (value.unwrap() - expected).abs() < 1e-12;
+        // 20 tokens * 1000B * 4.0 = 80_000B (+ 50_000B state) = 130_000B @ 1 GB/s = 0.13 ms + 2.5 ms
+        assert!(close(timing.delay_ms(20), 2.63));
+        // 100 tokens * 1000B * 4.0 = 400_000B (+ 50_000B state) = 450_000B @ 1 GB/s = 0.45 ms + 2.5 ms
+        assert!(close(timing.full_prompt_delay_ms(), 2.95));
+
+        let bad_overhead = HandoffTransferTiming {
+            fixed_overhead_ms: -0.5,
+            ..timing
+        };
+        assert_eq!(bad_overhead.delay_ms(20), None);
+
+        let bad_amp = HandoffTransferTiming {
+            write_amplification: 0.0,
+            ..timing
+        };
+        assert_eq!(bad_amp.delay_ms(20), None);
     }
 }

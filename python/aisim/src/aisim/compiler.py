@@ -925,6 +925,10 @@ def _roles_with_afd_deployment(engine, *, workload):
                 )
                 if engine.kv_transfer.bandwidth_gb_per_second is not None:
                     raw["kv_transfer_bandwidth"] = engine.kv_transfer.bandwidth_gb_per_second
+                if engine.kv_transfer.fixed_overhead_ms > 0.0:
+                    raw["kv_transfer_fixed_overhead_ms"] = engine.kv_transfer.fixed_overhead_ms
+                if engine.kv_transfer.write_amplification != 1.0:
+                    raw["kv_transfer_write_amplification"] = engine.kv_transfer.write_amplification
         else:
             if isinstance(worker, HostWorkerPredictionConfig):
                 unsupported = [name for name in ("vision", "host_profile") if getattr(worker, name) is not None]
@@ -1484,6 +1488,10 @@ def _worker_engine_args(
         if transfer.bandwidth_gb_per_second is not None:
             payload["kv_transfer_bandwidth"] = transfer.bandwidth_gb_per_second
         payload["kv_transfer_timing_mode"] = transfer.timing_mode
+        if transfer.fixed_overhead_ms > 0.0:
+            payload["kv_transfer_fixed_overhead_ms"] = transfer.fixed_overhead_ms
+        if transfer.write_amplification != 1.0:
+            payload["kv_transfer_write_amplification"] = transfer.write_amplification
     if backend == "sglang" and isinstance(worker, HostWorkerPredictionConfig):
         payload.update(
             sglang_host_engine_args(

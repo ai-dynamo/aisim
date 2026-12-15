@@ -269,6 +269,10 @@ pub(crate) struct MockEngineArgs {
     pub kv_transfer_bandwidth: Option<f64>,
     #[builder(default = "KvTransferTimingMode::FullPrompt")]
     pub kv_transfer_timing_mode: KvTransferTimingMode,
+    #[builder(default = "0.0")]
+    pub kv_transfer_fixed_overhead_ms: f64,
+    #[builder(default = "1.0")]
+    pub kv_transfer_write_amplification: f64,
     #[builder(default = "PreemptionMode::Lifo")]
     pub preemption_mode: PreemptionMode,
     #[builder(default = "None")]

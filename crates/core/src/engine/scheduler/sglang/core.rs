@@ -851,6 +851,8 @@ impl SglangCore {
             self.config.kv_transfer_timing_mode,
         );
         transfer_timing.pipeline_fill_ms = pipeline_fill_ms;
+        transfer_timing.fixed_overhead_ms = self.config.kv_transfer_fixed_overhead_ms;
+        transfer_timing.write_amplification = self.config.kv_transfer_write_amplification;
         let payload = HeldSglangPrefill { request };
         let released = match self.source_holds.complete_source(uuid, payload) {
             SourceCompletion::Release(payload) => {

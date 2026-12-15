@@ -24,6 +24,8 @@ pub fn prefill_handoff_transfer_timing(
         state_bytes,
         bandwidth_gb_s: kv_transfer_bandwidth,
         pipeline_fill_ms: 0.0,
+        fixed_overhead_ms: 0.0,
+        write_amplification: 1.0,
     }
 }
 

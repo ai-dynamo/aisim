@@ -1483,6 +1483,15 @@ pub struct EngineConfig {
     pub kv_transfer_bandwidth: Option<f64>,
     /// Prompt footprint used to model disaggregated transfer time.
     pub kv_transfer_timing_mode: TransferTimingMode,
+    /// Fixed per-request KV transfer overhead in milliseconds (alpha * num_ops).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub kv_transfer_fixed_overhead_ms: f64,
+    /// Payload amplification multiplier applied to KV token bytes on transfer.
+    #[serde(
+        default = "default_kv_transfer_write_amplification",
+        skip_serializing_if = "is_one_f64"
+    )]
+    pub kv_transfer_write_amplification: f64,
     /// Serializable timing-provider descriptor.
     pub timing_model: TimingModelConfig,
     /// SGLang-only scheduler controls.
@@ -1595,6 +1604,10 @@ struct EngineConfigWire {
     #[serde(default)]
     kv_transfer_timing_mode: TransferTimingMode,
     #[serde(default)]
+    kv_transfer_fixed_overhead_ms: f64,
+    #[serde(default = "default_kv_transfer_write_amplification")]
+    kv_transfer_write_amplification: f64,
+    #[serde(default)]
     timing_model: TimingModelConfig,
     #[serde(default)]
     sglang: SglangConfig,
@@ -1666,6 +1679,8 @@ impl<'de> Deserialize<'de> for EngineConfig {
             prefix_match_unit: wire.prefix_match_unit,
             kv_transfer_bandwidth: wire.kv_transfer_bandwidth,
             kv_transfer_timing_mode: wire.kv_transfer_timing_mode,
+            kv_transfer_fixed_overhead_ms: wire.kv_transfer_fixed_overhead_ms,
+            kv_transfer_write_amplification: wire.kv_transfer_write_amplification,
             timing_model: wire.timing_model,
             sglang: wire.sglang,
             trtllm: wire.trtllm,
@@ -1721,6 +1736,8 @@ impl Default for EngineConfig {
             prefix_match_unit: None,
             kv_transfer_bandwidth: None,
             kv_transfer_timing_mode: TransferTimingMode::FullPrompt,
+            kv_transfer_fixed_overhead_ms: 0.0,
+            kv_transfer_write_amplification: 1.0,
             timing_model: TimingModelConfig::Polynomial,
             sglang: SglangConfig::default(),
             trtllm: TrtllmConfig::default(),
@@ -2170,6 +2187,16 @@ impl EngineConfig {
 
     /// Validate rank configuration without constructing a scheduler or timing provider.
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.kv_transfer_fixed_overhead_ms.is_finite()
+                && self.kv_transfer_fixed_overhead_ms >= 0.0,
+            "kv_transfer_fixed_overhead_ms must be finite and >= 0"
+        );
+        ensure!(
+            self.kv_transfer_write_amplification.is_finite()
+                && self.kv_transfer_write_amplification > 0.0,
+            "kv_transfer_write_amplification must be finite and > 0"
+        );
         self.validate_state_cache()?;
         if let Some(mamba) = &self.sglang.mamba_cache {
             mamba.validate(self)?;
@@ -2641,6 +2668,18 @@ impl EngineConfig {
     pub(crate) fn built_in_timing_model(&self) -> Result<Arc<dyn TimingModel>> {
         built_in_timing_model(&self.timing_model)
     }
+}
+
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
+}
+
+fn is_one_f64(value: &f64) -> bool {
+    *value == 1.0
+}
+
+fn default_kv_transfer_write_amplification() -> f64 {
+    1.0
 }
 
 #[cfg(test)]
@@ -5563,5 +5602,35 @@ mod tests {
                 .to_string()
                 .contains("pipeline_fill_passes must be at most 1024")
         );
+    }
+
+    #[test]
+    fn kv_transfer_fixed_overhead_and_write_amplification_round_trip_and_validate() {
+        let default_cfg = EngineConfig::default();
+        let default_json = serde_json::to_value(&default_cfg).unwrap();
+        assert!(default_json.get("kv_transfer_fixed_overhead_ms").is_none());
+        assert!(
+            default_json
+                .get("kv_transfer_write_amplification")
+                .is_none()
+        );
+
+        let mut custom = EngineConfig::default();
+        custom.kv_transfer_fixed_overhead_ms = 6.5;
+        custom.kv_transfer_write_amplification = 4.0;
+        let json = serde_json::to_value(&custom).unwrap();
+        assert_eq!(json["kv_transfer_fixed_overhead_ms"], 6.5);
+        assert_eq!(json["kv_transfer_write_amplification"], 4.0);
+        let decoded: EngineConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.kv_transfer_fixed_overhead_ms, 6.5);
+        assert_eq!(decoded.kv_transfer_write_amplification, 4.0);
+
+        let mut bad_overhead = EngineConfig::default();
+        bad_overhead.kv_transfer_fixed_overhead_ms = -1.0;
+        assert!(bad_overhead.validate().is_err());
+
+        let mut bad_amp = EngineConfig::default();
+        bad_amp.kv_transfer_write_amplification = 0.0;
+        assert!(bad_amp.validate().is_err());
     }
 }

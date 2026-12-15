@@ -2362,24 +2362,28 @@ impl VllmCore {
 
     fn complete_source(&mut self, uuid: Uuid) {
         let transfer_timing = self.state.requests.get(&uuid).map(|request| {
-            if let Some(rules) = self.kv_manager.grouped_transfer() {
+            let mut timing = if let Some(rules) = self.kv_manager.grouped_transfer() {
                 // The submission truncated the prompt to the transferred
                 // tokens. The timing counts their full-attention blocks.
-                return rules.handoff_transfer_timing(
+                rules.handoff_transfer_timing(
                     request.sequence.num_input_tokens(),
                     self.args.kv_transfer_bandwidth,
                     self.args.kv_transfer_timing_mode,
-                );
-            }
-            prefill_handoff_transfer_timing(
-                request.sequence.num_input_tokens(),
-                self.args.kv_transfer_bandwidth,
-                self.args.kv_transfer_bytes_per_token,
-                self.args
-                    .state_cache
-                    .map_or(0, |state| state.bytes_per_request),
-                self.args.kv_transfer_timing_mode,
-            )
+                )
+            } else {
+                prefill_handoff_transfer_timing(
+                    request.sequence.num_input_tokens(),
+                    self.args.kv_transfer_bandwidth,
+                    self.args.kv_transfer_bytes_per_token,
+                    self.args
+                        .state_cache
+                        .map_or(0, |state| state.bytes_per_request),
+                    self.args.kv_transfer_timing_mode,
+                )
+            };
+            timing.fixed_overhead_ms = self.args.kv_transfer_fixed_overhead_ms;
+            timing.write_amplification = self.args.kv_transfer_write_amplification;
+            timing
         });
         let mut request = self
             .state
