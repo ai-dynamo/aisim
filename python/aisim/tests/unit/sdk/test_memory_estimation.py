@@ -8492,7 +8492,7 @@ def test_kv_native_remote_checkpoint_loading_stays_after_database(monkeypatch):
         events.append("database")
         return get_database(*args, **kwargs)
 
-    def _download(model_path):
+    def _download(model_path, *, files=None):
         events.append("download")
         return raw
 
