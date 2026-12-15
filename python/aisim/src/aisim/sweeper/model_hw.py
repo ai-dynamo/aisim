@@ -158,7 +158,6 @@ def parallel_configs_for(
     candidate_configs: list[ReplicaParallelConfig] | list[DisaggParallelConfig] | None = None,
     pinned_shapes_by_role: dict[str, Collection[ParallelShape]] | None = None,
     fixed_capacity_resolver: FixedCapacityResolver | None = None,
-    capacity_systems_paths: Callable[[], list[str]] | None = None,
     config_filter: Callable[[ReplicaParallelConfig | DisaggParallelConfig], bool] | None = None,
 ) -> list[ReplicaParallelConfig] | list[DisaggParallelConfig]:
     """Resolve the model/hardware, then enumerate the parallel configs that fit
@@ -188,8 +187,6 @@ def parallel_configs_for(
     their authored role pins.
 
     ``config_filter`` restricts the caller's topology domain before KV sizing.
-    ``capacity_systems_paths`` lazily resolves data roots for estimated capacity;
-    hardware facts and fixed pools use ``systems_paths`` without loading timing data.
     """
 
     def runtime_for(role):
@@ -278,10 +275,6 @@ def parallel_configs_for(
         if not configs:
             raise NoViableParallelConfig("no pinned parallel configuration is legal within the GPU budget")
 
-    @cache
-    def capacity_paths():
-        return capacity_systems_paths() if capacity_systems_paths is not None else systems_paths
-
     # KV-cache validity: keep configs whose every role-shape holds a max_seq_len sequence.
     def resolved_role_seq_len(role: str) -> int:
         configured_role_seq_len = (role_max_seq_len or {}).get(role)
@@ -332,7 +325,7 @@ def parallel_configs_for(
                     hardware_sku=hardware_sku,
                     backend=backend,
                     backend_version=backend_version,
-                    systems_paths=capacity_paths(),
+                    systems_paths=systems_paths,
                     fpm_profile=fpm_profile,
                     worker_type=profile_role,
                     context_length=role_seq_len,
@@ -366,7 +359,7 @@ def parallel_configs_for(
             hardware_sku=hardware_sku,
             backend=backend,
             backend_version=backend_version,
-            systems_paths=capacity_paths(),
+            systems_paths=systems_paths,
             max_seq_len=role_seq_len,
             max_num_tokens=role_tokens,
             max_batch_size=role_batch,

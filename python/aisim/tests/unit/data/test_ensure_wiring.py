@@ -500,14 +500,17 @@ def test_init_source_reaches_native_prediction(native_dataset, monkeypatch, over
     "source,named_roots", [("local", False), ("saved", False), ("local", True), ("environment", True)]
 )
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
-@pytest.mark.parametrize("fixed_role", [None, "prefill", "decode", "both", "resolver"])
+@pytest.mark.parametrize("fixed_role", [None, "prefill", "decode", "both", "both-default-size", "resolver"])
+@pytest.mark.parametrize("decode_timing", [None, "fpm_interpolation", "fpm_learned"])
 def test_mixed_recommendation_sizes_from_selected_dataset_offline(
     native_dataset,  # noqa: F811
     monkeypatch,
+    tmp_path,
     source,
     pinned_role,
     named_roots,
     fixed_role,
+    decode_timing,
 ):
     from aisim.config import CoreRecommendationConfig
     from aisim.recommend import recommendation_to_sweeper
@@ -547,6 +550,26 @@ def test_mixed_recommendation_sizes_from_selected_dataset_offline(
 
     monkeypatch.setattr(default_systems, "_compose", unused_default)
     monkeypatch.setattr("aisim_core.data.fetch.HfTransport", unused_default)
+    # The prefill role selects the dataset of both roles, as it does without a
+    # preset: decode timing that needs no operation data must not replace it.
+    timing = {"estimation_mode": decode_timing} if decode_timing else None
+    if decode_timing == "fpm_learned":
+        artifact = tmp_path / "decode.json"
+        # Synthetic constant timing: this covers dataset selection, not accuracy.
+        artifact.write_text(
+            json.dumps(
+                {
+                    "schema": "aic_fpm_learned_forward_perf",
+                    "schema_version": 1,
+                    "worker_type": "decode",
+                    "target": "ms",
+                    "features": ["num_decode_requests"],
+                    "stores": {"pure_decode": {"baseline": 2.0, "trees": []}},
+                    "metadata": {},
+                }
+            )
+        )
+        timing["estimator_config"] = {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}}
     public = CoreRecommendationConfig.model_validate(
         {
             "engine": {
@@ -575,8 +598,11 @@ def test_mixed_recommendation_sizes_from_selected_dataset_offline(
                         **(
                             {"kv_cache": {"capacity": {"type": "fixed", "blocks": 128}, "block_size": 64}}
                             if fixed_role in {role, "both"}
+                            else {"kv_cache": {"capacity": {"type": "fixed", "blocks": 128}}}
+                            if fixed_role == "both-default-size"
                             else {}
                         ),
+                        **({"timing": timing} if timing and role == "decode" else {}),
                     }
                     for role in ("prefill", "decode")
                 },

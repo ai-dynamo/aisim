@@ -286,7 +286,6 @@ def test_heterogeneous_disagg_enumerates_each_role_on_its_effective_hardware(mon
         role_runtime=None,
         role_max_seq_len=None,
         systems_paths=None,
-        capacity_systems_paths=None,
     ):
         calls.append((hardware, deployment_mode, backend_version, role_runtime, role_max_seq_len, worker_type))
         return [_AGG_CFG if hardware == "h200_sxm" else _DP8_CFG]
@@ -1032,7 +1031,7 @@ def test_mixed_budget_diagnostic_stops_before_unreachable_wider_preset(tiny_moe_
 
 
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
-@pytest.mark.parametrize("capacity_source", ["blocks", "blocks-default", "resolver", "estimated"])
+@pytest.mark.parametrize("capacity_source", ["blocks", "resolver", "estimated"])
 @pytest.mark.parametrize("backend", ["vllm", "sglang", "trtllm"])
 def test_mixed_shared_fixed_capacity_needs_no_performance_catalog(
     tmp_path, tiny_dense_model, pinned_role, capacity_source, backend
@@ -1046,9 +1045,9 @@ def test_mixed_shared_fixed_capacity_needs_no_performance_catalog(
         {
             f"{role}_{key}": value
             for role in ("prefill", "decode")
-            for key, value in (("num_gpu_blocks", 128), ("block_size", 64 if capacity_source == "blocks" else None))
+            for key, value in (("num_gpu_blocks", 128), ("block_size", 64))
         }
-        if capacity_source in {"blocks", "blocks-default"}
+        if capacity_source == "blocks"
         else {}
     )
     config = _config(
@@ -1061,25 +1060,93 @@ def test_mixed_shared_fixed_capacity_needs_no_performance_catalog(
         parallel_custom_configs_by_mode={"disagg": {pinned_role: [{"tp": 1}]}},
         **capacities,
     )
-    max_seq_len = 64 if capacity_source == "blocks-default" else 4096
     if capacity_source == "estimated":
         with pytest.raises(NoViableParallelConfig):
-            enumerate_branches(config, max_seq_len=max_seq_len)
+            enumerate_branches(config, max_seq_len=4096)
         return
 
     kwargs = {"fixed_capacity_resolver": lambda backend, role, shape: 8192} if capacity_source == "resolver" else {}
-    (branch,) = enumerate_branches(config, max_seq_len=max_seq_len, **kwargs)
+    (branch,) = enumerate_branches(config, max_seq_len=4096, **kwargs)
 
     assert branch.parallel_configs == (_DISAGG_DP1_CFG,)
     assert branch.supported_backends[_DISAGG_DP1_CFG] == frozenset({backend})
 
 
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
-@pytest.mark.parametrize("capacity_source", ["blocks", "blocks-default", "resolver", "estimated", "resolver_fallback"])
+@pytest.mark.parametrize("distinct", [None, "hardware", "roots"])
+def test_mixed_presets_resolve_data_roots_as_without_presets(monkeypatch, pinned_role, distinct):
+    """A role preset must not change which data roots a P/D search reads.
+
+    Without role presets, roles that share hardware and roots resolve them
+    once, from the prefill role; distinct hardware or roots resolve per role.
+    """
+    resolved, used = [], {}
+
+    def roots(search_space, role, backend):
+        resolved.append(role)
+        return {"systems_paths": [f"/roots/{role}"]}
+
+    def model_hardware(model, hardware, *, backend, systems_paths, **kwargs):
+        return ModelHardware(
+            model_name=model,
+            hardware_sku=hardware,
+            backend=backend,
+            is_moe=False,
+            mla=False,
+            enable_wideep=False,
+            weight_bytes=1,
+            vram_per_gpu=80,
+            gpus_per_node=8,
+            max_context=2048,
+        )
+
+    def feasible(shapes, *, systems_paths, hardware_sku, **kwargs):
+        used.setdefault(hardware_sku, set()).add(tuple(systems_paths))
+        return dict.fromkeys(shapes, 4096)
+
+    monkeypatch.setattr(search_space_module, "_estimator_root_kwargs", roots)
+    monkeypatch.setattr("aisim.sweeper.model_hw.resolve_model_hardware", model_hardware)
+    monkeypatch.setattr("aisim.sweeper.model_hw.feasible_shape_tokens", feasible)
+    monkeypatch.setattr("aisim.sweeper.search_space.resolve_backend_version", lambda *args, **kwargs: "1.0")
+    config = _config(
+        model_name="model",
+        deployment_mode=["disagg"],
+        backend=["vllm"],
+        gpu_budget=2,
+        parallel_custom_configs_by_mode={"disagg": {pinned_role: [{"tp": 1, "replicas": 1}]}},
+        **({"prefill_hardware_sku": "h200_sxm"} if distinct == "hardware" else {}),
+        **({"role_estimator_controls": {"decode": {"systems_paths": ["/decode-only"]}}} if distinct == "roots" else {}),
+    )
+
+    configs = search_space_module._heterogeneous_disagg_configs(config.search_space, backend="vllm", max_seq_len=None)
+
+    assert configs == [_DISAGG_DP1_CFG]
+    if distinct is None:
+        assert set(resolved) == {"prefill"}
+        assert used == {"gb200": {("/roots/prefill",)}}
+    else:
+        assert set(resolved) == {"prefill", "decode"}
+        prefill_hardware = "h200_sxm" if distinct == "hardware" else "gb200"
+        assert ("/roots/prefill",) in used[prefill_hardware]
+        assert ("/roots/decode",) in used["gb200"]
+
+
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("fpm_role", ["prefill", "decode"])
+@pytest.mark.parametrize("capacity_source", ["blocks", "resolver"])
 @pytest.mark.parametrize("systems_paths", [None, ["default"]])
-def test_mixed_fixed_capacity_defers_saved_catalog_lookup(
-    monkeypatch, tmp_path, tiny_dense_model, pinned_role, capacity_source, systems_paths
+def test_mixed_presets_select_the_catalog_as_without_presets(
+    monkeypatch, tmp_path, tiny_dense_model, pinned_role, fpm_role, capacity_source, systems_paths
 ):
+    """The prefill role's timing selects the catalog of a shared-hardware P/D
+    search, whichever role carries the preset.
+
+    The revision saved by ``aisim init`` is not cached; the release default is.
+    FPM-interpolation prefill timing or the literal ``default`` root reads the
+    release default. Otherwise the saved revision is required and nothing else
+    replaces it, although fixed pools need no measurement.
+    """
+    from aisim_core.data import default_systems
     from aisim_core.data.config import InitConfig, save_config
     from aisim_core.data.ensure import MissingDataError
 
@@ -1094,28 +1161,34 @@ def test_mixed_fixed_capacity_defers_saved_catalog_lookup(
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "data-cache"))
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
-    # Neither this saved revision nor the release-default catalog is cached.
-    save_config(InitConfig(repo="ai-dynamo/aisim-data", revision="1" * 40))
-    automatic_role = "decode" if pinned_role == "prefill" else "prefill"
+    saved_revision = "1" * 40
+    save_config(InitConfig(repo="ai-dynamo/aisim-data", revision=saved_revision))
+    release_default = tmp_path / "release-default"
+    release_default.mkdir()
+    shutil.copyfile(PACKAGED_SYSTEMS_DIR / "gb300.yaml", release_default / "gb300.yaml")
+    composed = []
+
+    def compose(repo, revision, *args, **kwargs):
+        composed.append(revision)
+        return release_default
+
+    monkeypatch.setattr(default_systems, "_compose", compose)
+    monkeypatch.setattr(default_systems, "_resolved", {})
+    fixed_role = "decode" if fpm_role == "prefill" else "prefill"
     workers = {
-        pinned_role: {
-            "parallelism": {
-                "preset": [
-                    {"tensor": 1, "pipeline": 1, "attention_data": 1, "moe_tensor": 1, "moe_expert": 1, "replicas": 1}
-                ]
-            },
-            "timing": {"estimation_mode": "fpm_interpolation"},
-        },
-        automatic_role: {
-            "parallelism": {"preset": "default"},
-            "timing": {"type": "fixed", "prefill_ms": 1, "decode_ms": 1},
-        },
+        fpm_role: {"timing": {"estimation_mode": "fpm_interpolation"}},
+        fixed_role: {"timing": {"type": "fixed", "prefill_ms": 1, "decode_ms": 1}},
     }
-    if capacity_source in {"blocks", "blocks-default"}:
-        for worker in workers.values():
-            worker["kv_cache"] = {"capacity": {"type": "fixed", "blocks": 128}}
-            if capacity_source == "blocks":
-                worker["kv_cache"]["block_size"] = 64
+    for role, worker in workers.items():
+        worker["parallelism"] = {
+            "preset": [
+                {"tensor": 1, "pipeline": 1, "attention_data": 1, "moe_tensor": 1, "moe_expert": 1, "replicas": 1}
+            ]
+            if role == pinned_role
+            else "default"
+        }
+        if capacity_source == "blocks":
+            worker["kv_cache"] = {"capacity": {"type": "fixed", "blocks": 128}, "block_size": 64}
     public = CoreRecommendationConfig.model_validate(
         {
             "engine": {
@@ -1131,106 +1204,15 @@ def test_mixed_fixed_capacity_defers_saved_catalog_lookup(
         }
     )
     lowered = recommendation_to_sweeper(public)
-    if capacity_source in {"estimated", "resolver_fallback"}:
-        kwargs = (
-            {"fixed_capacity_resolver": lambda backend, role, shape: None}
-            if capacity_source == "resolver_fallback"
-            else {}
-        )
-        with pytest.raises(MissingDataError):
-            enumerate_branches(lowered, **kwargs)
-        return
     kwargs = {"fixed_capacity_resolver": lambda backend, role, shape: 8192} if capacity_source == "resolver" else {}
+    if fpm_role == "decode" and systems_paths is None:
+        with pytest.raises(MissingDataError, match="ai-dynamo/aisim-data"):
+            enumerate_branches(lowered, **kwargs)
+        assert not composed
+        return
     (branch,) = enumerate_branches(lowered, **kwargs)
     assert branch.parallel_configs == (_DISAGG_DP1_CFG,)
-
-
-@pytest.mark.parametrize("block_size", [None, 64])
-def test_offline_mixed_recommendation_replays_learned_fixed_pool(
-    monkeypatch, tmp_path, tiny_dense_model, supervised_child_budget, block_size
-):
-    from aisim.recommend import run_recommendation
-    from aisim.runner import EngineReplayRunnerFactory
-    from aisim.sweeper.result import CandidateStatus
-    from aisim_core.data.config import InitConfig, save_config
-
-    for name in (
-        "AISIM_DATASET",
-        "AISIM_DATA_LOCAL",
-        "AISIM_DATA_CATEGORIES",
-        "AISIM_OP_LATENCY_LOCAL",
-        "AISIM_OP_LATENCY_DATASET",
-        "AICONFIGURATOR_SYSTEMS_PATH",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "data-cache"))
-    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
-    monkeypatch.setenv("_AISIM_SUPERVISED_BUDGET", supervised_child_budget)
-    save_config(InitConfig(repo="ai-dynamo/aisim-data", revision="1" * 40))
-    artifact = tmp_path / "decode.json"
-    # Synthetic constant timing tests local-artifact wiring, not prediction accuracy.
-    artifact.write_text(
-        json.dumps(
-            {
-                "schema": "aic_fpm_learned_forward_perf",
-                "schema_version": 1,
-                "worker_type": "decode",
-                "target": "ms",
-                "features": ["num_decode_requests"],
-                "stores": {"pure_decode": {"baseline": 2.0, "trees": []}},
-                "metadata": {},
-            }
-        )
-    )
-    workers = {
-        role: {
-            "parallelism": {
-                "preset": [
-                    {"tensor": 1, "pipeline": 1, "attention_data": 1, "moe_tensor": 1, "moe_expert": 1, "replicas": 1}
-                ]
-            }
-            if role == "prefill"
-            else {"preset": "default"},
-            "scheduler": {"max_batched_tokens": 64, "max_sequences": 1},
-            "kv_cache": {
-                "capacity": {"type": "fixed", "blocks": 128},
-                **({"block_size": block_size} if block_size is not None else {}),
-            },
-            "timing": {"type": "fixed", "prefill_ms": 1, "decode_ms": 1}
-            if role == "prefill"
-            else {
-                "estimation_mode": "fpm_learned",
-                "estimator_config": {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}},
-            },
-        }
-        for role in ("prefill", "decode")
-    }
-    public = CoreRecommendationConfig.model_validate(
-        {
-            "engine": {
-                "mode": "disaggregated",
-                "model": str(tiny_dense_model),
-                "hardware": "h200_sxm",
-                "backend": "vllm",
-                "backend_version": "0.19.0",
-                "context_length": 256,
-                "workers": workers,
-            },
-            "traffic": {
-                "source": {"type": "synthetic", "input_tokens": 16, "output_tokens": 8},
-                "load": {"type": "concurrency", "concurrency": 1},
-                "stop": {"requests": 2},
-            },
-            "optimization": {"constraints": {"max_candidate_gpus": 2}},
-            "optimizer": {"algorithm": "random", "max_trials": 1, "parallelism": 1, "seed": 42},
-        }
-    )
-    result = run_recommendation(public, stack="engine", runner_factory=EngineReplayRunnerFactory(), show_progress=False)
-    (candidate,) = result.candidates
-    assert candidate.status == CandidateStatus.FEASIBLE, candidate.reason
-    assert candidate.metrics["total_output_tokens"] == 16
-    for role in ("prefill", "decode"):
-        assert candidate.prediction_config["engine"]["workers"][role]["kv_cache"]["block_size"] == 64
+    assert composed and saved_revision not in composed
 
 
 @pytest.fixture

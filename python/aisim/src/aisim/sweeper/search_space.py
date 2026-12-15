@@ -26,7 +26,7 @@ from functools import cache
 from heapq import merge
 from typing import Any
 
-from aisim.config.engine import PREFILL_INTERVAL_FIELDS, resolve_block_size
+from aisim.config.engine import PREFILL_INTERVAL_FIELDS
 from aisim_core._native import validate_afd_attention_tp, validate_afd_routing_location
 
 from .afd_parallel import (
@@ -247,17 +247,19 @@ def _mixed_budget_candidates(search_space, backend: str, custom_by_role) -> list
     bounds = search_space.parallel_independent_log_ranges_by_mode.get("disagg", {})
     per_role = {}
     for role in ("prefill", "decode"):
-        if role in custom_by_role:
-            # Authored shapes may lie outside the automatic menu. The sizing
-            # probe applies the explicit topology rules before reporting a budget.
-            per_role[role] = custom_by_role[role]
-            continue
+        # Resolve every role, in order, so an unknown model or hardware keeps
+        # its own error instead of the generic no-viable-configuration one.
         mh = resolve_model_hardware(
             search_space.model_name,
             search_space.hardware_sku_for(role),
             backend=backend,
             **_estimator_root_kwargs(search_space, role, backend),
         )
+        if role in custom_by_role:
+            # Authored shapes may lie outside the automatic menu. The sizing
+            # probe applies the explicit topology rules before reporting a budget.
+            per_role[role] = custom_by_role[role]
+            continue
         shapes = [
             shape
             for width in _DEFAULT_GPUS_PER_WORKER
@@ -461,23 +463,9 @@ def _engine_memory_kwargs(search_space):
     }
 
 
-def _estimator_root_kwargs(search_space, role, backend, *, resolve_dataset=True):
+def _estimator_root_kwargs(search_space, role, backend):
     paths = search_space.systems_paths_for(role)
     from .forward_pass_estimator import resolve_systems_paths
-
-    if not resolve_dataset:
-        from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
-        from aisim_core.sdk.perf_database import hardware_systems_paths
-
-        from .forward_pass_estimator import request_systems_paths
-
-        # Preflight needs hardware definitions only. Keep default timing data
-        # unresolved until capacity sizing can select the requested dataset.
-        roots = request_systems_paths(paths)
-        return {
-            "systems_paths": [str(PACKAGED_SYSTEMS_DIR) if root == "default" else root for root in roots]
-            or hardware_systems_paths()
-        }
 
     controls = search_space.role_estimator_controls.get(role, {})
     dataset_config = {
@@ -508,8 +496,8 @@ def _role_runtime(search_space, backend: str, role: str) -> tuple[int, int, floa
     concrete_memory = [float(value) for value in memory_values if value is not None]
     default_memory = 0.88 if backend == "sglang" else 0.9
     block_values = block_size if isinstance(block_size, list) else [block_size]
-    concrete_blocks = [resolve_block_size(backend, value) for value in block_values]
-    fixed_tokens = int(blocks) * min(concrete_blocks) if blocks is not None else None
+    concrete_blocks = [int(value) for value in block_values if value is not None]
+    fixed_tokens = int(blocks) * min(concrete_blocks) if blocks is not None and concrete_blocks else None
     return (
         int(search_space.engine_integer_log_ranges.get(token_name, [0, max(tokens)])[1]),
         int(search_space.engine_integer_log_ranges.get(sequence_name, [0, max(sequences)])[1]),
@@ -571,30 +559,18 @@ def _heterogeneous_disagg_configs(
     bounds = search_space.parallel_independent_log_ranges_by_mode.get("disagg", {})
     per_role: dict[str, list[ReplicaParallelConfig]] = {}
 
-    @cache
-    def capacity_roots(role):
-        return _estimator_root_kwargs(search_space, role, backend)
+    shared_roots = role_hardware["prefill"] == role_hardware["decode"] and search_space.systems_paths_for(
+        "prefill"
+    ) == search_space.systems_paths_for("decode")
 
     @cache
     def role_roots(role):
-        from aisim_core.data.ensure import pin_from_environment
-
-        # Estimated pools must read hardware from the same selected dataset as
-        # capacity sizing: an explicit pin overrides even named systems roots.
-        # That precedence also applies to fixed pools; only an ambient catalog
-        # can stay deferred when hardware-only preflight suffices.
-        pin = pin_from_environment()
-        explicit_op_pin = pin is not None and not pin.saved_source and pin.categories == ("op-latency",)
-        estimated = (
-            search_space.fpm_profile is None
-            and _role_runtime(search_space, backend, role)[3] is None
-            and fixed_capacity_resolver is None
-        )
-        return (
-            capacity_roots(role)
-            if estimated or explicit_op_pin
-            else _estimator_root_kwargs(search_space, role, backend, resolve_dataset=False)
-        )
+        # Data roots resolve exactly as they do without role presets, whatever
+        # the capacity or timing source: once, from the prefill role, when both
+        # roles share hardware and roots (the single-call search), and per role
+        # otherwise. Do not defer, skip or re-derive this per role: a selected
+        # dataset, a saved source and the release default must keep one precedence.
+        return _estimator_root_kwargs(search_space, "prefill" if shared_roots else role, backend)
 
     def minimum_role_gpus(role):
         role_choices = {
@@ -705,7 +681,6 @@ def _heterogeneous_disagg_configs(
                 ),
                 **_engine_memory_kwargs(search_space),
                 **role_roots(role),
-                capacity_systems_paths=lambda role=role: capacity_roots(role)["systems_paths"],
                 **(
                     {"config_filter": lambda config: matches_parallel_domains(config, role_choices, role_bounds)}
                     if role_choices or role_bounds
