@@ -466,7 +466,18 @@ def _estimator_root_kwargs(search_space, role, backend, *, resolve_dataset=True)
     from .forward_pass_estimator import resolve_systems_paths
 
     if not resolve_dataset:
-        return {"systems_paths": list(resolve_systems_paths(paths))}
+        from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+        from aisim_core.sdk.perf_database import hardware_systems_paths
+
+        from .forward_pass_estimator import request_systems_paths
+
+        # Preflight needs hardware definitions only. Keep default timing data
+        # unresolved until capacity sizing can select the requested dataset.
+        roots = request_systems_paths(paths)
+        return {
+            "systems_paths": [str(PACKAGED_SYSTEMS_DIR) if root == "default" else root for root in roots]
+            or hardware_systems_paths()
+        }
 
     controls = search_space.role_estimator_controls.get(role, {})
     dataset_config = {

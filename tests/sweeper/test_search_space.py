@@ -943,17 +943,25 @@ def test_mixed_shared_fixed_capacity_needs_no_performance_catalog(
 
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
 @pytest.mark.parametrize("capacity_source", ["blocks", "resolver", "estimated", "resolver_fallback"])
+@pytest.mark.parametrize("systems_paths", [None, ["default"]])
 def test_mixed_fixed_capacity_defers_saved_catalog_lookup(
-    monkeypatch, tmp_path, tiny_dense_model, pinned_role, capacity_source
+    monkeypatch, tmp_path, tiny_dense_model, pinned_role, capacity_source, systems_paths
 ):
     from aisim_core.data.config import InitConfig, save_config
     from aisim_core.data.ensure import MissingDataError
 
-    for name in ("AISIM_DATASET", "AISIM_DATA_LOCAL", "AISIM_DATA_CATEGORIES", "AICONFIGURATOR_SYSTEMS_PATH"):
+    for name in (
+        "AISIM_DATASET",
+        "AISIM_DATA_LOCAL",
+        "AISIM_DATA_CATEGORIES",
+        "AISIM_OP_LATENCY_LOCAL",
+        "AISIM_OP_LATENCY_DATASET",
+        "AICONFIGURATOR_SYSTEMS_PATH",
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "data-cache"))
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
-    # This revision has never been cached; the release-default catalog remains available.
+    # Neither this saved revision nor the release-default catalog is cached.
     save_config(InitConfig(repo="ai-dynamo/aisim-data", revision="1" * 40))
     automatic_role = "decode" if pinned_role == "prefill" else "prefill"
     workers = {
@@ -981,6 +989,7 @@ def test_mixed_fixed_capacity_defers_saved_catalog_lookup(
                 "hardware": "gb300",
                 "backend": "vllm",
                 "context_length": 4096,
+                "systems_paths": systems_paths,
                 "workers": workers,
             },
             "optimization": {"constraints": {"max_candidate_gpus": 2}},
