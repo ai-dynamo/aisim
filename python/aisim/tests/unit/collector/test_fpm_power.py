@@ -687,7 +687,10 @@ def test_sglang_power_fixture_publishes_schema_eight(tmp_path):
             2: {0: _unavailable("rank_steps_mismatch")},
         },
     )
+    cell = replace(cell, topology=replace(cell.topology, moe_tp=2, moe_ep=1))
+    plan.cells = (cell,)
     plan.backend = "sglang"
+    plan.capability.is_moe = False
     plan.runtime_backend_version = "0.5.23"
     provenance_path = next((cell_dir / "raw").glob("*/collector-provenance.json"))
     provenance = json.loads(provenance_path.read_text())
@@ -699,6 +702,9 @@ def test_sglang_power_fixture_publishes_schema_eight(tmp_path):
             "sglang_version": "0.5.23",
             "kv_cache_dtype": "fp8_e4m3",
             "kv_cache_stored_dtype": "torch.float8_e4m3fn",
+            "tp_size": 2,
+            "attn_dp_size": 1,
+            "moe": None,
         }
 
     _edit_ranks(cell_dir, add_sglang_producer)

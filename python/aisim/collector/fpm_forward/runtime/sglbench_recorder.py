@@ -639,6 +639,13 @@ class _PowerWindow:
         else:
             return None
 
+        # Deviation from eager TP2 serving with overlap enabled.
+        # The leader synchronously reads both counters before stock result processing. Initialization
+        # and handle lookup on the first read also delay the scheduler, even though t0 excludes them.
+        # Either delay can shift the launch timing and change the mix of work and idle time in the window.
+        # The H200 pilot recorded the read intervals and compared both modes (AISIM-2519). Their
+        # contribution to serving throughput is uncertain because the pilot used one fixed-order pair.
+        # Retire this intervention once an off-thread sampler can match the same verified GPU windows.
         record = {"type": "power", "event": event, "run": run, "forward_iter": forward_iter}
         record["t0"] = time.monotonic()
         try:
