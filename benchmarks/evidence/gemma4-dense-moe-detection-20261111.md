@@ -7,12 +7,14 @@ SPDX-License-Identifier: Apache-2.0
 
 This document records the dense/routed classification of the Gemma 4 family,
 the MoE-width contract that the capacity paths now enforce, and the checks that
-pin both. The branch was rebuilt on `origin/main` `9727d8045` on 2026-12-15; the
-"this branch" column and every pytest/Rust result below were measured at that
-rebuild on macOS arm64 (Python 3.13.18). The baseline column was measured the
-same day in a detached worktree at the same base, `origin/main` `9727d8045`, not
-by monkeypatching the classifier. No GPU was used, and no performance data was
-collected, re-collected or re-fitted.
+pin both. The branch was rebuilt on `origin/main` `9727d8045` on 2026-12-15 and
+later merged `origin/main` `ce058468d`. The "this branch" column and the
+before/after capacity figures below were measured at the `9727d8045` rebuild on
+macOS arm64 (Python 3.13.18); the classification and width rules they exercise
+are unchanged by the merge. The suite results were re-measured at the merged
+head. The baseline column was measured the same day in a detached worktree at
+`9727d8045`, not by monkeypatching the classifier. No GPU was used, and no
+performance data was collected, re-collected or re-fitted.
 
 ## Scope
 
@@ -61,6 +63,13 @@ The parse guard also rejects a checkpoint that enables the routed block but
 carries no expert routing, because normalizing that to zero experts would price
 away the routed work the checkpoint declares. The gate follows the serving
 version, as recorded next.
+
+A declared but falsy expert count is corrupt, not absent: `num_local_experts:
+false`, `0.0`, `""` or `[]` raises the inconsistent-metadata diagnostic instead
+of falling through the alias chain to the default zero and pricing as dense. An
+integer zero keeps its meaning as the valid dense declaration, and every count
+alias (`num_local_experts`, `n_routed_experts`, `moe_num_experts`,
+`num_experts`) carries the same contract.
 
 ## Serving-version evidence
 
@@ -257,11 +266,50 @@ as terminal. No in-tree Rust caller matches on the variant;
 `python.rs::estimate_aic_num_gpu_blocks` calls the Python entry point directly
 and propagates its error.
 
+## Follow-up fixes on this branch
+
+After the review pass the maintainer added three commits on top of the series.
+They keep the rules above and extend the same validation into the raw and
+fallback paths:
+
+- `b604c1761` shares the vLLM root-versus-child decoder selection with the
+  routed preflight, so a dense wrapper export with an unused routed child
+  reaches sizing while a selected routed child still requires explicit widths.
+  It also reuses the Gemma 4 routing validation (`_parse_expert_config` →
+  `validate_gemma4_expert_metadata`, the extracted parse guard above) before
+  flat config geometry drops `topk`, and keeps the dense-EP rejection on the
+  parsed identity.
+- `f6db526e5` merges `origin/main` `ce058468d` and keeps the width preflight and
+  the terminal `InvalidEngineConfigurationError` handling alongside main's
+  `sparse_kv_offload` and `spec_state_mode` propagation and its new fallback
+  refusals.
+- `89fea7295` resolves vLLM backend slots with the config-only version resolver
+  before the raw classifier selects a decoder, and reads `moe_num_experts` the
+  same way as `num_experts` in raw preflight and naive geometry, so that alias
+  cannot bypass the omitted-width rejection at TP2.
+
+A further commit on top of those rejects a declared-but-falsy expert count
+instead of letting the alias chain replace it with the dense default, and
+refreshes this document's verification rows.
+
+The `origin/main` merge also added `sparse_kv_offload` and `spec_state_mode` to
+the performance-model `EngineConfig`. The bridge fixture initializes both, so
+the enforced bridge target compiles at the merged head; without them the
+`rust-feature-modes` step fails at compile time rather than running the dense
+assertions.
+
+These commits carry their own validation in their commit messages (Linux x86_64,
+Python 3.12.12, optimized release wheel, no GPU or model weights). The figures
+in this document that predate them are re-checked by the suite results below; no
+runtime accuracy claim is made for any of them.
+
 ## Verification at the reviewed head
 
-The numbers below were measured on this branch's tree after the final review
-pass, on base `9727d8045`. The download-policy finding near `kv_cache.py:4326`
-is addressed by the branch tip: it checks real
+The numbers below were measured on this branch's tree, with base `9727d8045`
+for the before/after figures and `origin/main` `ce058468d` merged in; the rows
+that predate the merge say so. The download-policy finding near
+`kv_cache.py:4326`
+is addressed by the native preflight: it checks real
 local metadata availability (`_has_pre_downloaded_hf_config`) instead of
 treating the supported-ID roster as locally readable, loads the checkpoint once
 under the fallback's download policy, and validates Gemma 4 routing on that
@@ -283,15 +331,15 @@ editable install's `.pth`.
 
 | Verification | Result |
 | --- | --- |
-| Targeted pytest selection of the eleven changed test paths (generator, model config, AFD, MoE kernel sources, utils, memory estimation, both support-matrix guards, hardware facts, recommendation context) | 1098 passed, 589 skipped, 0 failed |
-| Full SDK unit suite (`python/aisim/tests/unit/sdk`) | 3777 passed, 3164 skipped, 0 failed |
-| CLI plus cross-package suites (`python/aisim/tests/unit/cli`, `python/aisim/tests/cross_package`) | 377 passed, 5 skipped, 0 failed |
-| Sweeper suite (`tests/sweeper`, repo-root `pytest.ini`) | 2157 passed, 358 skipped, 0 failed |
-| `cargo test -p aisim-core --features embed-python --lib perfmodel::` | 1647 passed, 0 failed, 2 ignored |
-| `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1 cargo test -p aisim-core --features embed-python --test perfmodel_dense_gemma4_bridge` | 6 passed, 0 failed, no skips |
+| Affected pytest selection at the merged head (`tests/unit/generator`, `tests/unit/sdk/models`, `test_utils.py`, `test_memory_estimation.py`, `test_afd_composition.py`, `test_moe_kernel_source_consumers.py`, `tests/unit/support_matrix`, hardware facts, recommendation context) | 2968 passed, 2396 skipped, 0 failed |
+| Full SDK unit suite (`python/aisim/tests/unit/sdk`) before the merge | 3777 passed, 3164 skipped, 0 failed |
+| CLI plus cross-package suites (`python/aisim/tests/unit/cli`, `python/aisim/tests/cross_package`) at the merged head | 379 passed, 5 skipped, 0 failed |
+| Sweeper suite (`tests/sweeper`, repo-root `pytest.ini`) at the merged head | 2157 passed, 358 skipped, 0 failed |
+| `cargo test -p aisim-core --features embed-python --lib perfmodel::` before the merge | 1647 passed, 0 failed, 2 ignored |
+| `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1 cargo test -p aisim-core --features embed-python --test perfmodel_dense_gemma4_bridge` at the merged head | 6 passed, 0 failed, no skips |
 | The same bridge run with `AISIM_DATA_CACHE` populated by `aisim data fetch --category model-config --model nvidia/Gemma-4-31B-IT-NVFP4,nvidia/Gemma-4-26B-A4B-NVFP4` and no local `model_configs/` | 6 passed, 0 failed; the enforced run reads the fetched metadata, as the `rust-feature-modes` step does |
-| `ruff check --config python/aisim/pyproject.toml python/aisim tests` | clean |
-| `ruff format --check --config python/aisim/pyproject.toml python/aisim tests` | clean |
+| `ruff check --config python/aisim/pyproject.toml python/aisim/src python/aisim/collector tests` | clean |
+| `ruff format --check --config python/aisim/pyproject.toml python/aisim/src python/aisim/collector tests` | clean |
 
 The Python rows were measured with the seven public model configurations the
 `rust-feature-modes` job fetches restored in `model_configs/`
@@ -462,6 +510,9 @@ documents the disagreement instead of claiming the matrices are current.
 | `test_gemma4_truthy_routed_block_flag_without_experts_raises` | a truthy `enable_moe_block`/`use_second_mlp_block` (`1`, `"true"`) with absent routing raises instead of being read as a falsy identity |
 | `test_gemma4_falsy_routed_block_flag_without_experts_is_dense` | falsy flags (`0`, `False`, `None`) stay a valid dense checkpoint |
 | `test_gemma4_truthy_routed_block_flag_with_experts_parses_as_routed` | a truthy flag with routing present stays routed, matching the runtime's truthiness |
+| `test_gemma4_falsy_expert_count_alias_raises` | `False`, `0.0`, `""` and `[]` supplied as any count alias raise instead of falling through to the default zero |
+| `test_gemma4_integer_zero_expert_count_alias_is_dense` | an integer zero on any count alias stays the valid dense declaration |
+| `test_gemma4_routed_expert_count_alias_parses_as_routed` | `num_local_experts`, `n_routed_experts` and `moe_num_experts` each carry a routed declaration |
 | `test_estimate_kv_cache_rejects_gemma4_second_mlp_alias_without_routed_experts` | the alias-only local checkpoint raises through `estimate_kv_cache` with `allow_naive_fallback=True` |
 | `test_gemma4_disabled_moe_block_without_routed_experts_stays_dense` | a genuinely dense checkpoint still classifies dense |
 | `test_dense_variant_rejects_moe_ep_gt_1` | the dense guard raises `InvalidEngineConfigurationError`, not `AssertionError` |
