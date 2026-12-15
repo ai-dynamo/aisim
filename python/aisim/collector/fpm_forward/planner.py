@@ -475,7 +475,10 @@ def _backend_policies(
         expected_markers["config.engine_args.attention_config.backend"] = f"AttentionBackendEnum.{native_attention}"
         expected_markers["config.engine_args.attention_config.indexer_kv_dtype"] = "fp8"
     if options.enforce_eager:
-        expected_markers["config.engine_args.enforce_eager"] = "True"
+        eager_marker = (
+            "config.server_args.disable_cuda_graph" if backend == "sglang" else "config.engine_args.enforce_eager"
+        )
+        expected_markers[eager_marker] = "True"
     if moe != "auto":
         extra_cli_args += ["--kernel-config", json.dumps({"moe_backend": moe})]
         expected_markers["config.engine_args.kernel_config.moe_backend"] = moe

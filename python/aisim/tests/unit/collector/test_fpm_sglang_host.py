@@ -505,7 +505,7 @@ def test_sglang_power_is_opt_in_and_requires_eager_explicit_points(tmp_path):
     )
 
 
-def test_sglang_plans_and_renders_the_two_eager_tp2_power_points(tmp_path):
+def test_sglang_plans_renders_and_aggregates_the_eager_tp2_power_points(tmp_path):
     points = tmp_path / "power-points.json"
     points.write_text(
         json.dumps(
@@ -532,6 +532,64 @@ def test_sglang_plans_and_renders_the_two_eager_tp2_power_points(tmp_path):
         assert "--disable-cuda-graph" in command
         assert "--benchmark-power-window-s" not in command
         assert "FPM_POWER_WINDOW_REQUIRED" not in command
+
+    prefill = next(cell for cell in plan.cells if cell.workload_kind == "prefill")
+    cell_dir = tmp_path / prefill.cell_id
+    pod = _pod(cell_dir, prefill)
+    provenance_path = pod / "collector-provenance.json"
+    provenance = json.loads(provenance_path.read_text())
+    provenance["plan_sha256"] = plan.sha256
+    provenance_path.write_text(json.dumps(provenance))
+    point = {
+        "point_type": "prefill",
+        "benchmark_id": 1,
+        "batch_size": 4,
+        "total_prefill_tokens": 8192,
+        "total_kv_read_tokens": 0,
+        "sample_reasons": ["explicit"],
+    }
+    fpm = artifact.build_fpm(
+        point,
+        0,
+        0.3,
+        power={
+            "status": "measured",
+            "unavailable_reason": None,
+            "window_s": 2.0,
+            "window_iterations": 6,
+            "kv_drift_tokens": 0,
+            "step_wall_times_s": [0.3] * 6,
+            "gpu_energy": [
+                {"gpu_uuid": "GPU-a", "energy_wms": 600_000},
+                {"gpu_uuid": "GPU-b", "energy_wms": 640_000},
+            ],
+        },
+    )
+    (payload,) = _rank_artifacts(
+        "prefill",
+        [point],
+        measure_power=True,
+        measurements=[artifact.build_measurement(point, {0: fpm})],
+        config={"points_source": "manifest"},
+        producer={
+            **LAUNCHER_PRODUCER,
+            **POD_KV_CACHE[prefill.kv_cache_dtype],
+            "points_file": {"name": points.name, "sha256": plan.options.benchmark_points_sha256},
+            "tp_size": 2,
+            "attn_dp_size": 1,
+            "moe": None,
+        },
+    )
+    artifact.atomic_write_json(str(pod / "benchmark.json"), payload)
+    resolved = pod / "resolved-config-sglang.json"
+    resolved.write_text(json.dumps({"config": {"server_args": {"disable_cuda_graph": True}}}))
+
+    (row,) = aggregate_cell(plan, prefill, cell_dir, expected_attempt_id="attempt")
+    assert row["power_w"] == 310.0
+
+    resolved.write_text(json.dumps({"config": {"server_args": {"disable_cuda_graph": False}}}))
+    with pytest.raises(ValueError, match=r"backend marker mismatch.*config\.server_args\.disable_cuda_graph"):
+        aggregate_cell(plan, prefill, cell_dir, expected_attempt_id="attempt")
 
 
 def test_a_moe_plan_with_the_tep_preset_is_frozen_with_a_single_and_a_tep_cell(tmp_path):
