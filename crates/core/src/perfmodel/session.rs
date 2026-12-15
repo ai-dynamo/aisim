@@ -334,6 +334,21 @@ impl<'p> QueryMemo<'p> {
     }
 }
 
+/// Global token total for one op in a phase walk: target/shared work reads
+/// the iteration-wide total, while phase-specific draft work reads that
+/// phase's cross-rank total when one is known.
+pub(crate) fn draft_phase_global_tokens(
+    op: &Op,
+    full: Option<u32>,
+    phase_full: Option<u32>,
+) -> Option<u32> {
+    if op.name().starts_with("draft_") {
+        phase_full.or(full)
+    } else {
+        full
+    }
+}
+
 /// Context-op selection for [`run_context_ops`]. Mirrors the name-based
 /// filtering Python's `_get_mix_step_latency` applies to `run_static`'s
 /// per-op breakdown: pass 1 keeps every op EXCEPT `"context_attention"`,
@@ -404,6 +419,7 @@ pub(crate) fn run_context_ops_with<'a>(
         seq_imbalance_correction_scale,
         filter,
         None,
+        None,
         |_, op, result| on_op(op, result.into_owned()),
     )
 }
@@ -423,6 +439,7 @@ pub(crate) fn run_context_ops_planned<'a>(
     seq_imbalance_correction_scale: f64,
     filter: ContextOpFilter,
     global_num_tokens: Option<u32>,
+    draft_global_num_tokens: Option<u32>,
     mut on_op: impl FnMut(usize, &'a Op, Cow<'_, PerformanceResult>),
 ) -> Result<f64, AicError> {
     let mut memo = QueryMemo::new(plan, ops);
@@ -434,6 +451,8 @@ pub(crate) fn run_context_ops_planned<'a>(
             ContextOpFilter::OnlyContextAttention if !op.is_context_attention() => continue,
             _ => {}
         }
+        let global_num_tokens =
+            draft_phase_global_tokens(op, global_num_tokens, draft_global_num_tokens);
         let result = memo.query(index, || {
             let ctx = RuntimeContext {
                 global_num_tokens,
@@ -596,6 +615,7 @@ pub(crate) fn run_generation_ops_step_beamed_with<'a>(
         db,
         &ctx,
         kv_seq_tokens.saturating_sub(1),
+        None,
         only_generation_attention,
         |_, op, result| on_op(op, result.into_owned()),
     )
@@ -612,6 +632,7 @@ pub(crate) fn run_generation_ops_step_planned<'a>(
     db: &PerfDatabase,
     ctx: &RuntimeContext,
     past: u32,
+    draft_global_num_tokens: Option<u32>,
     only_generation_attention: bool,
     mut on_op: impl FnMut(usize, &'a Op, Cow<'_, PerformanceResult>),
 ) -> Result<f64, AicError> {
@@ -630,7 +651,15 @@ pub(crate) fn run_generation_ops_step_planned<'a>(
         if only_generation_attention && !op.is_generation_attention() {
             continue;
         }
-        let price = || shared_query(op_memo, db, OpList::Generation, index, op, ctx, past);
+        let ctx = RuntimeContext {
+            global_num_tokens: draft_phase_global_tokens(
+                op,
+                ctx.global_num_tokens,
+                draft_global_num_tokens,
+            ),
+            ..*ctx
+        };
+        let price = || shared_query(op_memo, db, OpList::Generation, index, op, &ctx, past);
         let result = match row.as_ref().and_then(|row| row[index].as_ref()) {
             Some(slot) => Cow::Borrowed(slot.get_or_price(db, price)?),
             None => memo.query(index, price)?,
@@ -736,6 +765,8 @@ pub(crate) fn get_mix_step_ops<'a>(
     kv_per_decode_req: u32,
     decode_batch: u32,
     global_num_tokens: Option<u32>,
+    prefill_global_num_tokens: Option<u32>,
+    decode_global_num_tokens: Option<u32>,
     mut on_op: impl FnMut(bool, usize, &'a Op, &RuntimeContext, Cow<'_, PerformanceResult>, f64),
 ) -> Result<f64, AicError> {
     // ---- Pass 1: combined non-attention work (batch=1, isl=ctx+gen) ----
@@ -818,7 +849,11 @@ pub(crate) fn get_mix_step_ops<'a>(
             } else {
                 ctx_tokens
             },
-            global_num_tokens,
+            global_num_tokens: draft_phase_global_tokens(
+                op,
+                global_num_tokens,
+                prefill_global_num_tokens,
+            ),
             eager_decode: false,
             seq_imbalance_correction_scale: 1.0,
             gen_seq_imbalance_correction_scale: 1.0,
@@ -850,7 +885,11 @@ pub(crate) fn get_mix_step_ops<'a>(
                 s: kv_per_decode_req.max(1),
                 prefix: 0,
                 num_tokens: decode_batch,
-                global_num_tokens,
+                global_num_tokens: draft_phase_global_tokens(
+                    op,
+                    global_num_tokens,
+                    decode_global_num_tokens,
+                ),
                 eager_decode: false,
                 seq_imbalance_correction_scale: 1.0,
                 gen_seq_imbalance_correction_scale: 1.0,

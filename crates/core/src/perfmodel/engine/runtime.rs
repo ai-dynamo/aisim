@@ -36,9 +36,9 @@ use crate::perfmodel::afd::plan::AfdExecutionPlan;
 use crate::perfmodel::engine::spec::{EncoderImageShape, EngineSpec, VisionSpec};
 use crate::session::{
     ContextOpFilter, OpList, OpListPlan, OpMemo, QueryMemo, context_op_runtime,
-    generation_op_runtime, get_mix_step_ops, query_context_op, query_generation_op,
-    run_context_ops, run_context_ops_planned, run_context_ops_with, run_generation_ops_step,
-    run_generation_ops_step_beamed_with, run_generation_ops_step_planned,
+    draft_phase_global_tokens, generation_op_runtime, get_mix_step_ops, query_context_op,
+    query_generation_op, run_context_ops, run_context_ops_planned, run_context_ops_with,
+    run_generation_ops_step, run_generation_ops_step_beamed_with, run_generation_ops_step_planned,
 };
 use crate::{ForwardPassMetrics, ForwardPassWorkerType, validate_forward_pass_metrics};
 
@@ -677,6 +677,8 @@ enum RankObserver<'a> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 struct RaggedGlobalTokens {
     full: Option<u32>,
+    prefill_full: Option<u32>,
+    decode_full: Option<u32>,
     bounded: Option<(u32, u32)>,
     eager_decode: bool,
 }
@@ -1303,6 +1305,8 @@ pub struct Engine {
     uses_global_tokens: bool,
     /// Whether any op has an eager decode lane distinct from CUDA-graph execution.
     uses_eager_decode_lane: bool,
+    /// Whether a draft op reads an iteration-wide token total.
+    uses_draft_global_tokens: bool,
 }
 
 impl std::fmt::Debug for Engine {
@@ -1502,6 +1506,11 @@ impl Engine {
             .iter()
             .chain(&spec.generation_ops)
             .any(Op::uses_eager_decode_lane);
+        let uses_draft_global_tokens = spec
+            .context_ops
+            .iter()
+            .chain(&spec.generation_ops)
+            .any(|op| op.name().starts_with("draft_") && op.uses_global_num_tokens());
         let spec_sha256 = spec.content_sha256()?;
         Ok(Engine {
             legacy_profile: spec.engine.extra.contains_key("execution_profile_phase")
@@ -1568,6 +1577,7 @@ impl Engine {
             dsv41_bounded_window,
             uses_global_tokens,
             uses_eager_decode_lane,
+            uses_draft_global_tokens,
         })
     }
 
@@ -2387,6 +2397,7 @@ impl Engine {
             runtime.seq_imbalance_correction_scale,
             ContextOpFilter::All,
             None,
+            None,
             |_, op, result| on_op(op, result.into_owned()),
         )
     }
@@ -2467,6 +2478,7 @@ impl Engine {
                 &self.db,
                 &ctx,
                 past,
+                None,
                 false,
                 |index, op, r| {
                     let r = r.into_owned();
@@ -3699,6 +3711,7 @@ impl Engine {
                 runtime.seq_imbalance_correction_scale,
                 ContextOpFilter::All,
                 None,
+                None,
                 |index, op, r| on_op(true, self.context_plan.name_slot(index), op, r.into_owned()),
             )?;
         }
@@ -4432,9 +4445,23 @@ impl Engine {
             });
             Some((window, sum))
         });
+        let (prefill_full, decode_full) = if full.is_some() && self.uses_draft_global_tokens {
+            (
+                Some(metrics_by_rank.iter().fold(0u32, |acc, m| {
+                    acc.saturating_add(m.scheduled_requests.sum_prefill_tokens)
+                })),
+                Some(metrics_by_rank.iter().fold(0u32, |acc, m| {
+                    acc.saturating_add(m.scheduled_requests.num_decode_requests)
+                })),
+            )
+        } else {
+            (None, None)
+        };
         let eager_decode = self.uses_eager_decode_lane && eager_decode;
         RaggedGlobalTokens {
             full,
+            prefill_full,
+            decode_full,
             bounded,
             eager_decode,
         }
@@ -4870,6 +4897,8 @@ impl Engine {
                 kv_per_req,
                 n_decode,
                 global_num_tokens,
+                global_tokens.prefill_full,
+                global_tokens.decode_full,
                 |context, index, op, runtime, result, divisor| {
                     let (phase, slot, query_slot) = if context {
                         let query_slot = self.context_plan.query_slot(index);
@@ -4916,13 +4945,18 @@ impl Engine {
                         1.0,
                         ContextOpFilter::All,
                         global_num_tokens,
+                        global_tokens.prefill_full,
                         |index, op, result| {
                             let slot = Some(self.context_plan.name_slot(index));
                             let query_slot = self.context_plan.query_slot(index);
                             let query_slot = query_slot.map(|slot| (OpList::Context, slot));
                             operations.add("context", slot, query_slot, op, result, 1.0, || {
                                 RuntimeContext {
-                                    global_num_tokens,
+                                    global_num_tokens: draft_phase_global_tokens(
+                                        op,
+                                        global_num_tokens,
+                                        global_tokens.prefill_full,
+                                    ),
                                     ..context_op_runtime(
                                         op,
                                         n_prefill,
@@ -4955,12 +4989,22 @@ impl Engine {
                 &self.db,
                 &runtime,
                 kv_per_req,
+                global_tokens.decode_full,
                 false,
                 |index, op, result| {
                     let slot = Some(self.generation_plan.name_slot(index));
                     let query_slot = self.generation_plan.query_slot(index);
                     let query_slot = query_slot.map(|slot| (OpList::Generation, slot));
-                    operations.add("generation", slot, query_slot, op, result, 1.0, || runtime);
+                    operations.add("generation", slot, query_slot, op, result, 1.0, || {
+                        RuntimeContext {
+                            global_num_tokens: draft_phase_global_tokens(
+                                op,
+                                global_num_tokens,
+                                global_tokens.decode_full,
+                            ),
+                            ..runtime
+                        }
+                    });
                 },
             )?;
         }
@@ -7723,6 +7767,108 @@ pub(crate) mod tests {
         assert!(detailed.ranks[0].latency_ms > 0.0);
     }
 
+    #[test]
+    fn dp2_mixed_draft_ops_use_phase_global_token_totals() {
+        use crate::common::enums::MoeQuantMode;
+        use crate::operators::MoeOp;
+        use crate::operators::op::TokenScaleOp;
+
+        let tmp = tempfile::tempdir().unwrap();
+        crate::perf_database::energy_test_fixtures::write_energy_systems_root(tmp.path());
+        let db = Arc::new(
+            PerfDatabase::load(tmp.path(), "testsys", "vllm", "1.0")
+                .unwrap()
+                .with_mode(DatabaseMode::Sol, TransferPolicy::default()),
+        );
+        let mut config = fixture_engine_config(Some(3));
+        config.system_name = "testsys".into();
+        config.backend_version = Some("1.0".into());
+        config.database_mode = DatabaseMode::Sol;
+        config.parallel.tp_size = 1;
+        config.parallel.attention_dp_size = Some(2);
+        config.parallel.moe_tp_size = Some(1);
+        config.parallel.moe_ep_size = Some(1);
+        let moe = |name: &str| {
+            let mut op = MoeOp::new(
+                name,
+                4096,
+                1024,
+                2,
+                8,
+                1,
+                1,
+                MoeQuantMode::Bfloat16,
+                "uniform",
+            );
+            op.attention_dp_size = 2;
+            Op::Moe(op)
+        };
+        let oracle = MoeOp::new(
+            "oracle",
+            4096,
+            1024,
+            2,
+            8,
+            1,
+            1,
+            MoeQuantMode::Bfloat16,
+            "uniform",
+        );
+        let target = moe("target_moe");
+        let draft_context = moe("draft_context_moe");
+        let draft_generation = Op::TokenScale(TokenScaleOp {
+            op: Box::new(moe("draft_generation_next_moe")),
+            numerator: 1,
+            denominator: 4,
+        });
+        let engine = Engine::build(
+            EngineSpec::new(
+                config,
+                vec![target.clone(), draft_context.clone()],
+                vec![draft_generation.clone()],
+            ),
+            db,
+        )
+        .unwrap();
+        let sol = |tokens| oracle.query(engine.database(), tokens).unwrap().latency_ms;
+        assert_ne!(sol(2048), sol(2064));
+        assert_ne!(sol(4), sol(516));
+        let row =
+            |operations: &[crate::perfmodel::engine::diagnostics::StaticOperationDiagnostics],
+             name: &str| {
+                operations
+                    .iter()
+                    .find(|op| op.name == name)
+                    .unwrap_or_else(|| panic!("missing {name}"))
+                    .latency_ms
+            };
+        let close = |got: f64, want: f64| assert!((got - want).abs() < 1e-10, "{got} != {want}");
+
+        let mixed = [
+            rank_fpm(1, 1024, 0, 8, 8 * 512),
+            rank_fpm(1, 1024, 0, 8, 8 * 512),
+        ];
+        let detailed = engine.forward_pass_estimate(&mixed, true, None).unwrap();
+        let operations = &detailed.ranks[0].operations;
+        close(row(operations, "target_moe"), sol(2064));
+        close(row(operations, "draft_context_moe"), sol(2048));
+        close(row(operations, "draft_generation_next_moe"), sol(4));
+
+        let asymmetric = [rank_fpm(1, 1024, 0, 0, 0), rank_fpm(0, 0, 0, 8, 8 * 512)];
+        let detailed = engine
+            .forward_pass_estimate(&asymmetric, true, None)
+            .unwrap();
+        close(row(&detailed.ranks[0].operations, "target_moe"), sol(1032));
+        close(
+            row(&detailed.ranks[0].operations, "draft_context_moe"),
+            sol(1024),
+        );
+        close(
+            row(&detailed.ranks[1].operations, "draft_generation_next_moe"),
+            sol(2),
+        );
+    }
+
     /// Every rank's operations sum to its latency, and observing them does not
     /// change a value. Returns the detailed ranks.
     fn assert_rank_operations_sum(
@@ -8331,11 +8477,7 @@ pub(crate) mod tests {
                 .peek(&RankKey::of(
                     rank,
                     RankDetail::Values,
-                    RaggedGlobalTokens {
-                        full: Some(1028),
-                        bounded: None,
-                        eager_decode: false,
-                    },
+                    RaggedGlobalTokens::default(),
                 ))
                 .unwrap();
             assert!(stored <= fired);
@@ -11731,6 +11873,8 @@ pub(crate) mod tests {
                 requests * prefix,
                 kv,
                 generation,
+                None,
+                None,
                 None,
                 |_, _, _, _, _, _| {},
             )

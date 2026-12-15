@@ -1225,13 +1225,28 @@ def test_logits_gemm_naming_and_flat_causallm_nvsa_arch(checkpoint, tmp_path):
 
 def test_index_state_memory_without_context_length_uses_sequence_budget(checkpoint):
     from types import SimpleNamespace
+    from unittest.mock import patch
 
     from aisim_core.sdk.backends.factory import get_backend
 
     model = _trtllm_model(checkpoint, nextn=2)
-    model._context_length = None
     backend = get_backend("trtllm")
     db = SimpleNamespace(system_spec={"misc": {"nccl_mem": {1: 0}, "other_mem": 0}})
+    with patch.object(model, "get_index_state_buffer_bytes", wraps=model.get_index_state_buffer_bytes) as index_bytes:
+        backend._get_memory_usage(
+            model,
+            db,
+            batch_size=4,
+            beam_width=1,
+            isl=4096,
+            osl=8,
+            num_tokens=1024,
+            max_seq_len=1,
+            mtp_activation_scaling=False,
+        )
+    index_bytes.assert_called_once_with(4, model._context_length)
+
+    model._context_length = None
     usage = backend._get_memory_usage(
         model, db, batch_size=4, beam_width=1, isl=4096, osl=8, num_tokens=1024, mtp_activation_scaling=False
     )

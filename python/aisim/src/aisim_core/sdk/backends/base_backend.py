@@ -2637,11 +2637,7 @@ class BaseBackend:
                     min(max(mtp_scaled_tokens, 0), num_tokens) if mtp_scaled_tokens is not None else num_tokens
                 )
             activations += model.get_additional_activation_bytes(special_tokens)
-            index_seq_len = (
-                max_seq_len
-                if max_seq_len is not None
-                else (model._context_length if model._context_length is not None else seq_tokens)
-            )
+            index_seq_len = model._context_length if model._context_length is not None else seq_tokens
             activations += model.get_index_state_buffer_bytes(batch_size, index_seq_len)
             activations += model.get_mtp_intermediate_scratch_bytes(batch_size)
 
