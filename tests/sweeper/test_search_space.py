@@ -819,12 +819,8 @@ def mixed_parallel_config(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
-@pytest.mark.parametrize("heterogeneous", [False, True])
-@pytest.mark.parametrize("include_refused_pin", [True, False])
-def test_mixed_recommend_preserves_builder_refusals_for_role_presets(
-    monkeypatch, caplog, pinned_role, heterogeneous, include_refused_pin
-):
+@pytest.fixture
+def dp1_only_builder(monkeypatch):
     def model_hardware(model, hardware, *, backend, **kwargs):
         return ModelHardware(
             model_name=model,
@@ -840,6 +836,7 @@ def test_mixed_recommend_preserves_builder_refusals_for_role_presets(
         )
 
     monkeypatch.setattr("aisim.sweeper.model_hw.resolve_model_hardware", model_hardware)
+    monkeypatch.setattr("aisim.sweeper.search_space.resolve_model_hardware", model_hardware)
     cause = NotImplementedError("model requires attention_dp_size=1")
 
     def build(cls, *args, attention_dp_size, **kwargs):
@@ -859,6 +856,16 @@ def test_mixed_recommend_preserves_builder_refusals_for_role_presets(
         )
 
     monkeypatch.setattr(KVCacheEstimator, "from_request", classmethod(build))
+    return cause
+
+
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("heterogeneous", [False, True])
+@pytest.mark.parametrize("include_refused_pin", [True, False])
+@pytest.mark.parametrize("gpu_budget", [4, 5, 8])
+def test_mixed_recommend_preserves_builder_refusals_for_role_presets(
+    dp1_only_builder, caplog, pinned_role, heterogeneous, include_refused_pin, gpu_budget
+):
     common = {"pipeline": 1, "moe_tensor": 1, "replicas": 1}
     good = {**common, "tensor": 4, "attention_data": 1, "moe_expert": 4}
     refused = {**common, "tensor": 1, "attention_data": 2, "moe_expert": 2}
@@ -881,7 +888,7 @@ def test_mixed_recommend_preserves_builder_refusals_for_role_presets(
                 "context_length": 4096,
                 "workers": workers,
             },
-            "optimization": {"constraints": {"max_candidate_gpus": 8}},
+            "optimization": {"constraints": {"max_candidate_gpus": gpu_budget}},
         }
     )
     lowered = recommendation_to_sweeper(config)
@@ -891,7 +898,11 @@ def test_mixed_recommend_preserves_builder_refusals_for_role_presets(
     if include_refused_pin:
         with pytest.raises(ModelBuildRefusal, match="requires attention_dp_size=1") as error:
             enumerate_branches(lowered)
-        assert error.value.__cause__ is cause
+        assert error.value.__cause__ is dp1_only_builder
+    elif gpu_budget == 4:
+        with pytest.raises(NoViableParallelConfig, match="used_gpus=5 exceeds gpu_budget=4"):
+            enumerate_branches(lowered)
+        assert "Skipped" in caplog.text
     else:
         (branch,) = enumerate_branches(lowered)
         assert branch.parallel_configs
@@ -899,6 +910,29 @@ def test_mixed_recommend_preserves_builder_refusals_for_role_presets(
             assert getattr(candidate, pinned_role).shape == ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4)
             assert getattr(candidate, automatic_role).shape.dp == 1
         assert "Skipped" in caplog.text
+
+
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("heterogeneous", [False, True])
+def test_complete_pins_preserve_refusals_alongside_role_presets(dp1_only_builder, pinned_role, heterogeneous):
+    preset = {"tp": 4, "moe_ep": 4}
+    refused = {"tp": 1, "attention_dp": 2, "moe_ep": 2}
+    other_role = "decode" if pinned_role == "prefill" else "prefill"
+    config = _config(
+        model_name="model",
+        hardware_sku="gb300",
+        decode_hardware_sku="b200_sxm" if heterogeneous else "gb300",
+        backend=["sglang"],
+        backend_version="0.5.23",
+        deployment_mode=["disagg"],
+        gpu_budget=8,
+        parallel_configs=[{pinned_role: preset, other_role: shape} for shape in (refused, {"tp": 1})],
+        parallel_custom_configs_by_mode={"disagg": {pinned_role: [preset]}},
+    )
+
+    with pytest.raises(ModelBuildRefusal, match="requires attention_dp_size=1") as error:
+        enumerate_branches(config)
+    assert error.value.__cause__ is dp1_only_builder
 
 
 def test_mixed_parallel_budget_probe_handles_large_replica_range(mixed_parallel_config):

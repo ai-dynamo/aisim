@@ -544,9 +544,11 @@ def _heterogeneous_disagg_configs(
             )
         backend_version = role_versions["prefill"]
 
+    pinned_roles = search_space.parallel_custom_configs_by_mode.get("disagg", {})
+    complete_pins = search_space.parallel_configs_by_mode.get("disagg", search_space.parallel_configs)
     per_role: dict[str, list[ReplicaParallelConfig]] = {}
     for role, hardware in role_hardware.items():
-        pinned_entries = search_space.parallel_custom_configs_by_mode.get("disagg", {}).get(role, ())
+        pinned_entries = pinned_roles.get(role, ())
         try:
             configs = parallel_configs_for(
                 search_space.model_name,
@@ -562,7 +564,7 @@ def _heterogeneous_disagg_configs(
                 role_runtime={"agg": _role_runtime(search_space, backend, role)},
                 **(
                     {"pinned_shapes_by_role": {"agg": {_shape_from_dict(entry) for entry in pinned_entries}}}
-                    if pinned_entries
+                    if pinned_roles and not complete_pins
                     else {}
                 ),
                 role_max_seq_len=(
@@ -810,6 +812,7 @@ def _legal_parallel_configs(
         )
     role = "agg" if deployment_mode == "agg" else "prefill"
     pinned_roles = search_space.parallel_custom_configs_by_mode.get(deployment_mode, {})
+    complete_pins = search_space.parallel_configs_by_mode.get(deployment_mode, search_space.parallel_configs)
     return parallel_configs_for(
         search_space.model_name,
         search_space.hardware_sku_for(role),
@@ -826,7 +829,7 @@ def _legal_parallel_configs(
                     role: {_shape_from_dict(entry) for entry in entries} for role, entries in pinned_roles.items()
                 }
             }
-            if pinned_roles
+            if pinned_roles and not complete_pins
             else {}
         ),
         role_max_seq_len=_context_by_role(search_space, deployment_mode, max_seq_len),

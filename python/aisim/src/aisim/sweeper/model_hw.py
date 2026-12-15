@@ -178,10 +178,12 @@ def parallel_configs_for(
     budget. Grouped P/D defaults to prefix caching on prefill and cold decode. A role that requests
     prefix caching requires captured warm geometry.
 
-    ``candidate_configs`` pins complete configurations. ``pinned_shapes_by_role``
-    additionally identifies authored shapes in a mixed preset/automatic search,
-    keyed by ``agg``, ``prefill`` or ``decode``. Builder refusals of those shapes
-    propagate even when other shapes can be estimated.
+    ``candidate_configs`` restricts the candidate pool and treats every shape as
+    authored by default. ``pinned_shapes_by_role``, when supplied, overrides that
+    default with the authored shapes in a mixed preset/automatic search, keyed by
+    ``agg``, ``prefill`` or ``decode``. Builder refusals of authored shapes propagate
+    even when other shapes can be estimated; generated budget probes retain only
+    their authored role pins.
     """
 
     def runtime_for(role):
@@ -340,7 +342,13 @@ def parallel_configs_for(
             return {shape: fixed_tokens for shape in dict.fromkeys(shapes) if fixed_tokens > role_seq_len}
         linear_feasible = feasible_shape_tokens(
             shapes,
-            pinned_shapes=set(shapes) if candidate_configs is not None else (pinned_shapes_by_role or {}).get(role, ()),
+            pinned_shapes=(
+                pinned_shapes_by_role.get(role, ())
+                if pinned_shapes_by_role is not None
+                else set(shapes)
+                if candidate_configs is not None
+                else ()
+            ),
             model_name=model_name,
             hardware_sku=hardware_sku,
             backend=backend,
