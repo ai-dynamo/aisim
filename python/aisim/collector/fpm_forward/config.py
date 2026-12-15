@@ -995,7 +995,7 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "Freeze eager execution in the plan. vLLM uses worker --enforce-eager to disable CUDA graphs "
-            "and torch.compile. SGLang uses --disable-cuda-graph."
+            "and torch.compile. SGLang uses --disable-cuda-graph for opt-in power collection."
         ),
     )
     group.add_argument(

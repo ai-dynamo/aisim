@@ -412,8 +412,9 @@ SGLang power collection is opt-in. The initial pilot path requires SGLang
 cached prefix, or batch-4 decode at 32,768 total KV-read tokens. The
 collector records latency first, then runs a separate power window and
 checks both TP logs. Power-enabled runs publish schema 8 and leave power
-null for points without qualifying evidence. With power off, the SGLang
-collector publishes the usual schema-7 latency table.
+null for points without qualifying evidence. Use a separate destination
+from schema-7 latency tables. SGLang latency-only plans use the runtime's
+CUDA graph policy.
 
 With the default benchmark timeout of 10,800 seconds, SGLang can start points
 for 10,200 seconds, measured from launcher startup. A point started just before

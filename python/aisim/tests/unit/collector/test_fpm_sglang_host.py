@@ -501,6 +501,11 @@ def test_sglang_power_is_opt_in_and_requires_eager_explicit_points(tmp_path):
 
     _refused(
         tmp_path,
+        "^SGLang FPM eager collection is supported only with --fpm-measure-power$",
+        options=_options(fpm_enforce_eager=True),
+    )
+    _refused(
+        tmp_path,
         "^SGLang FPM power requires --fpm-enforce-eager and an explicit points file$",
         options=_options(fpm_measure_power=True),
     )
@@ -529,6 +534,10 @@ def test_sglang_plans_renders_and_aggregates_the_eager_tp2_power_points(tmp_path
     assert plan.options.measure_power
     assert all(cell.topology.moe_tp == cell.topology.tp for cell in plan.cells)
     assert {(cell.workload_kind, cell.topology.tp) for cell in plan.cells} == {("prefill", 2), ("decode", 2)}
+
+    graph_options = dataclasses.replace(options, measure_power=False, enforce_eager=False)
+    graph_plan = build_collection_plan(**{**inputs, "options": graph_options})
+    assert {cell.cell_id for cell in plan.cells}.isdisjoint(cell.cell_id for cell in graph_plan.cells)
 
     for cell in plan.cells:
         artifacts = runner._render_cell(plan, cell, tmp_path / cell.cell_id, overrides)
@@ -1283,10 +1292,6 @@ def _fake_cluster(plan):
             }
             (payload,) = _rank_artifacts(phase, _points(phase), producer=producer)
             artifact.atomic_write_json(str(self.pod / "benchmark.json"), payload)
-            if plan.options.enforce_eager:
-                (self.pod / "resolved-config-sglang.json").write_text(
-                    json.dumps({"config": {"server_args": {"disable_cuda_graph": True}}})
-                )
 
         def collect(self, _pods, *, require_benchmark=True):
             pass
@@ -1294,13 +1299,10 @@ def _fake_cluster(plan):
     return FakeCluster, created
 
 
-@pytest.mark.parametrize("eager", [False, True])
-def test_an_sglang_campaign_renders_with_the_real_builder_publishes_and_resumes(tmp_path, monkeypatch, eager):
+def test_an_sglang_campaign_renders_with_the_real_builder_publishes_and_resumes(tmp_path, monkeypatch):
     overrides = {"K8sConfig": {"k8s_image": "example/sglang:test"}}
     plan = build_collection_plan(
-        **_plan_inputs(
-            tmp_path, options=_options(fpm_max_gpus=1, fpm_enforce_eager=eager), generator_overrides=overrides
-        )
+        **_plan_inputs(tmp_path, options=_options(fpm_max_gpus=1), generator_overrides=overrides)
     )
     prefill, decode = plan.cells
     cluster, pods = _fake_cluster(plan)
@@ -1324,7 +1326,7 @@ def test_an_sglang_campaign_renders_with_the_real_builder_publishes_and_resumes(
         (line,) = [line for line in run_script.splitlines() if line.startswith("engine_command=(")]
         commands[pod.cell.cell_id] = shlex.split(line[len("engine_command=(") : -1])
         assert commands[pod.cell.cell_id][:2] == ["python3", "/tmp/fpm-bench/sglbench_launcher.py"]
-        assert ("--disable-cuda-graph" in commands[pod.cell.cell_id]) is eager
+        assert "--disable-cuda-graph" not in commands[pod.cell.cell_id]
         assert "--benchmark-measure-power" not in commands[pod.cell.cell_id]
         assert pod.staged == [*STAGED_FOR_EVERY_CELL, *SGLBENCH_FILES]
     # The files of both pods were validated as SGLang files and published under the data label of the plan.

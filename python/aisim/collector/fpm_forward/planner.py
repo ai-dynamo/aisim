@@ -1221,6 +1221,8 @@ def _require_sglang_launcher_inputs(
     ):
         if given:
             raise ValueError(f"{flag} is a vLLM engine setting and is not supported with --backend sglang")
+    if options.enforce_eager and not options.measure_power:
+        raise ValueError("SGLang FPM eager collection is supported only with --fpm-measure-power")
     if options.measure_power and (not options.enforce_eager or options.benchmark_points_json is None):
         raise ValueError("SGLang FPM power requires --fpm-enforce-eager and an explicit points file")
     if options.benchmark_points_json is not None:
