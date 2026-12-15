@@ -1442,17 +1442,38 @@ def _parse_expert_config(config: dict, architecture: str) -> tuple[int | None, i
         topk = config.get("moe_top_k")
     if topk is None:
         topk = 0
-    num_experts = (
-        config.get("num_local_experts")
-        or config.get("n_routed_experts")
-        # Step-3.7/3.5 spell the expert count moe_num_experts.
-        or config.get("moe_num_experts")
-        or config.get("num_experts", 0)
-    )
     if ARCHITECTURE_TO_MODEL_FAMILY.get(architecture) == "GEMMA4MIX":
+        # A declared but falsy count (`False`, `0.0`, `""`, `[]`) is corrupt,
+        # not absent: the shared `or` chain in the other branch replaces it with
+        # 0 and the checkpoint prices as dense. Keep the first alias the
+        # checkpoint actually declares so the validator sees the value it
+        # supplied, and treat only `None`/omission as absent. Integer zero stays
+        # the valid dense sentinel.
+        num_experts = next(
+            (
+                value
+                for value in (
+                    config.get("num_local_experts"),
+                    config.get("n_routed_experts"),
+                    # Step-3.7/3.5 spell the expert count moe_num_experts.
+                    config.get("moe_num_experts"),
+                    config.get("num_experts"),
+                )
+                if value is not None
+            ),
+            0,
+        )
         # Match the runtime's truthiness, including the vLLM <=0.31 alias.
         validate_gemma4_expert_metadata(
             num_experts, topk, routed_block=bool(config.get("enable_moe_block") or config.get("use_second_mlp_block"))
+        )
+    else:
+        num_experts = (
+            config.get("num_local_experts")
+            or config.get("n_routed_experts")
+            # Step-3.7/3.5 spell the expert count moe_num_experts.
+            or config.get("moe_num_experts")
+            or config.get("num_experts", 0)
         )
     return num_experts, topk
 

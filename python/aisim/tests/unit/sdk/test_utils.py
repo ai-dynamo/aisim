@@ -1339,6 +1339,54 @@ class TestParseHFConfig:
         assert result["num_experts"] == 128
         assert result["topk"] == 8
 
+    @pytest.mark.parametrize(
+        "alias", ["num_local_experts", "n_routed_experts", "moe_num_experts", "num_experts"]
+    )
+    @pytest.mark.parametrize("value", [False, 0.0, "", []])
+    def test_gemma4_falsy_expert_count_alias_raises(self, alias, value):
+        """A declared but falsy expert count is corrupt, not an absent declaration.
+
+        The alias chain used `or`, so ``num_local_experts: false`` fell through to
+        the default zero and the checkpoint priced as dense without ever reaching
+        the type validator.
+        """
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        text = hf_config["text_config"]
+        del text["num_experts"]
+        del text["top_k_experts"]
+        text[alias] = value
+        with pytest.raises(InvalidEngineConfigurationError, match="inconsistent expert metadata"):
+            _parse_hf_config_json(hf_config)
+
+    @pytest.mark.parametrize(
+        "alias", ["num_local_experts", "n_routed_experts", "moe_num_experts", "num_experts"]
+    )
+    def test_gemma4_integer_zero_expert_count_alias_is_dense(self, alias):
+        """Integer zero keeps its meaning as the valid dense declaration."""
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        text = hf_config["text_config"]
+        del text["num_experts"]
+        del text["top_k_experts"]
+        text[alias] = 0
+
+        result = _parse_hf_config_json(hf_config)
+
+        assert result["num_experts"] == 0
+        assert result["topk"] == 0
+
+    @pytest.mark.parametrize("alias", ["num_local_experts", "n_routed_experts", "moe_num_experts"])
+    def test_gemma4_routed_expert_count_alias_parses_as_routed(self, alias):
+        """Every supported count alias carries the routed declaration."""
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        text = hf_config["text_config"]
+        del text["num_experts"]
+        text[alias] = 128
+
+        result = _parse_hf_config_json(hf_config)
+
+        assert result["num_experts"] == 128
+        assert result["topk"] == 8
+
     def test_gemma4_layer_types_length_mismatch_raises(self):
         """layer_types length must equal num_hidden_layers."""
         hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
