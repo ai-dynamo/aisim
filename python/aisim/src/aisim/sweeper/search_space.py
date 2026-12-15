@@ -28,6 +28,7 @@ from typing import Any
 
 from aisim.config.engine import PREFILL_INTERVAL_FIELDS
 from aisim_core._native import validate_afd_attention_tp, validate_afd_routing_location
+from aisim_core.sdk.errors import ModelBuildRefusal
 
 from .afd_parallel import (
     AFDInfeasible,
@@ -531,8 +532,13 @@ def _heterogeneous_disagg_configs(
     max_seq_len: int | None,
     candidate_configs: list[DisaggParallelConfig] | None = None,
     fixed_capacity_resolver: FixedCapacityResolver | None = None,
+    automatic_refusals: list[ModelBuildRefusal] | None = None,
 ) -> list[DisaggParallelConfig]:
-    """Size each role's presets or automatic menu, then apply the shared budget."""
+    """Size each role's presets or automatic menu, then apply the shared budget.
+
+    Budget probes may collect automatic refusals to try another preset group.
+    Authored refusals always propagate.
+    """
     role_hardware = {role: search_space.hardware_sku_for(role) for role in ("prefill", "decode")}
     backend_version = search_space.requested_backend_version(backend)
     # Shared roots resolve the version lazily in KV sizing, which fixed pools
@@ -610,7 +616,7 @@ def _heterogeneous_disagg_configs(
         replica_choices = role_choices.pop("replicas", None)
         replica_bounds = role_bounds.pop("replicas", None)
         replicas = (
-            range(replica_bounds[0], replica_bounds[1] + 1)
+            range(replica_bounds[0], min(replica_bounds[1], search_space.gpu_budget) + 1)
             if replica_bounds is not None
             else tuple(sorted(replica_choices))
             if replica_choices
@@ -730,6 +736,15 @@ def _heterogeneous_disagg_configs(
                 ),
                 **({"candidate_configs": role_candidates} if role_candidates is not None else {}),
             )
+        except ModelBuildRefusal as exc:
+            if automatic_refusals is None or pinned_entries or complete_pins:
+                raise
+            # A budget probe can try another preset's automatic menu. Keep
+            # the original error if none yields a feasible budget witness,
+            # while still validating the authored role in this group.
+            if not automatic_refusals:
+                automatic_refusals.append(exc)
+            configs = []
         except (NoPerfDatabase, NoViableParallelConfig) as exc:
             raise type(exc)(f"{role} hardware_sku={hardware!r}: {exc}") from exc
         per_role[role] = configs
@@ -938,7 +953,14 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len):
 
 
 def _legal_parallel_configs(
-    search_space, deployment_mode, backend, max_seq_len, candidate_configs, fixed_capacity_resolver=None
+    search_space,
+    deployment_mode,
+    backend,
+    max_seq_len,
+    candidate_configs,
+    fixed_capacity_resolver=None,
+    *,
+    automatic_refusals: list[ModelBuildRefusal] | None = None,
 ):
     pinned_roles = search_space.parallel_custom_configs_by_mode.get(deployment_mode, {})
     complete_pins = search_space.parallel_configs_by_mode.get(deployment_mode, search_space.parallel_configs)
@@ -953,6 +975,7 @@ def _legal_parallel_configs(
             max_seq_len=max_seq_len,
             candidate_configs=candidate_configs,
             fixed_capacity_resolver=fixed_capacity_resolver,
+            automatic_refusals=automatic_refusals,
         )
     role = "agg" if deployment_mode == "agg" else "prefill"
     choices = search_space.parallel_independent_by_mode.get(deployment_mode, {})
@@ -1397,6 +1420,7 @@ def enumerate_branches(
                 # Preserve each mixed role's authored or automatic domain. A declared
                 # FPM profile has a separate topology domain and is not probed here.
                 over_budget = []
+                automatic_refusals = []
                 for backend in unique_backends:
                     if backend in runner_incompatible:
                         continue
@@ -1425,6 +1449,7 @@ def enumerate_branches(
                                     shared_context,
                                     group,
                                     fixed_capacity_resolver,
+                                    automatic_refusals=automatic_refusals,
                                 )
                             except NoViableParallelConfig:
                                 continue
@@ -1459,6 +1484,8 @@ def enumerate_branches(
                         "(optimization.constraints.max_candidate_gpus in recommend); "
                         "remove this preset or increase the GPU budget"
                     )
+                if automatic_refusals:
+                    raise automatic_refusals[0]
             if (pinned is not None or custom_by_role) and all_runner_incompatible:
                 raise RunnerIncompatibleError(
                     "no configured backend/topology is supported by the Replay runner; "

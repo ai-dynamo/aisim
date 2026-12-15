@@ -1602,6 +1602,145 @@ def test_mixed_parallel_budget_probe_handles_large_replica_range(mixed_parallel_
         enumerate_branches(mixed_parallel_config)
 
 
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("replica_min", [1, 3])
+def test_mixed_presets_bound_replica_range_before_bisection(dp1_only_builder, pinned_role, replica_min):
+    peer = "decode" if pinned_role == "prefill" else "prefill"
+    public = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                "mode": "disaggregated",
+                "model": "model",
+                "hardware": "gb300",
+                "backend": "sglang",
+                "backend_version": "0.5.23",
+                "context_length": 4096,
+                "workers": {
+                    pinned_role: {
+                        "parallelism": {
+                            "preset": [
+                                {
+                                    "tensor": 1,
+                                    "pipeline": 1,
+                                    "attention_data": 1,
+                                    "moe_tensor": 1,
+                                    "moe_expert": 1,
+                                    "replicas": 1,
+                                }
+                            ]
+                        }
+                    },
+                    peer: {
+                        "parallelism": {
+                            "preset": False,
+                            "tensor": 1,
+                            "attention_data": 1,
+                            "moe_tensor": 1,
+                            "moe_expert": 1,
+                            "replicas": {"range": {"min": replica_min, "max": 10**19, "scale": "log"}},
+                        }
+                    },
+                },
+            },
+            "optimization": {"constraints": {"max_candidate_gpus": 2}},
+        }
+    )
+    lowered = recommendation_to_sweeper(public)
+    if replica_min == 1:
+        (branch,) = enumerate_branches(lowered)
+        assert branch.parallel_configs == (_DISAGG_DP1_CFG,)
+    else:
+        with pytest.raises(NoViableParallelConfig, match="used_gpus=4 exceeds gpu_budget=2"):
+            enumerate_branches(lowered)
+
+
+@pytest.mark.parametrize("heterogeneous", [False, True])
+@pytest.mark.parametrize("outcome", ["budget", "automatic-refusal", "authored-refusal", "unrelated-error"])
+def test_mixed_budget_probe_continues_after_automatic_refusals(monkeypatch, dp1_only_builder, heterogeneous, outcome):
+    refusals = []
+    authored_cause = NotImplementedError("authored shape is unsupported")
+    unrelated = ValueError("invalid memory setting")
+
+    def estimate(*args, tp_size, attention_dp_size, **kwargs):
+        if attention_dp_size in (2, 4):
+            cause = authored_cause if attention_dp_size == 2 else dp1_only_builder
+            try:
+                raise cause
+            except NotImplementedError as exc:
+                refusal = ModelBuildRefusal(str(exc))
+                refusals.append(refusal)
+                raise refusal from exc
+        if tp_size == 2 and outcome == "unrelated-error":
+            raise unrelated
+        # Synthetic memory: TP1 cannot fit, TP2 + TP4 is the first feasible pair.
+        return {"total_kv_size_tokens": 100_000 if tp_size >= 2 else 0}
+
+    monkeypatch.setattr("aisim.sweeper.kv_estimate.estimate_kv_cache", estimate)
+    preset_shapes = [(1, 1), (4, 1)]
+    if outcome == "authored-refusal":
+        preset_shapes = [(1, 1), (2, 2)]
+    public = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                "mode": "disaggregated",
+                "model": "model",
+                "hardware": "gb300",
+                "backend": "sglang",
+                "backend_version": "0.5.23",
+                "context_length": 4096,
+                "workers": {
+                    "decode": {
+                        **({"hardware": "b200_sxm"} if heterogeneous else {}),
+                        "parallelism": {
+                            "preset": [
+                                {
+                                    "tensor": tp,
+                                    "pipeline": 1,
+                                    "attention_data": dp,
+                                    "moe_tensor": 1,
+                                    "moe_expert": tp * dp,
+                                    "replicas": 1,
+                                }
+                                for tp, dp in preset_shapes
+                            ]
+                        },
+                    },
+                    "prefill": {
+                        "parallelism": {
+                            "preset": False,
+                            "tensor": {"choices": [1, 2]} if outcome != "automatic-refusal" else 1,
+                            "attention_data": {"choices": [1, 4]},
+                            "moe_tensor": 1,
+                            "moe_expert": {"choices": [2, 4]},
+                            "replicas": 1,
+                        }
+                    },
+                },
+            },
+            "optimization": {"constraints": {"max_candidate_gpus": 3}},
+        }
+    )
+    lowered = recommendation_to_sweeper(public)
+    if outcome == "budget":
+        with pytest.raises(NoViableParallelConfig, match="used_gpus=6 exceeds gpu_budget=3"):
+            enumerate_branches(lowered)
+        assert refusals
+    elif outcome == "unrelated-error":
+        with pytest.raises(ValueError) as error:
+            enumerate_branches(lowered)
+        assert refusals[0].__cause__ is dp1_only_builder
+        assert error.value is unrelated
+    else:
+        with pytest.raises(ModelBuildRefusal) as error:
+            enumerate_branches(lowered)
+        if outcome == "automatic-refusal":
+            assert error.value is refusals[0]
+            assert error.value.__cause__ is dp1_only_builder
+        else:
+            assert refusals[0].__cause__ is dp1_only_builder
+            assert error.value.__cause__ is authored_cause
+
+
 def test_mixed_parallel_budget_diagnostic_requires_kv_feasible_evidence(monkeypatch, mixed_parallel_config):
     monkeypatch.setattr(
         "aisim.sweeper.model_hw.feasible_shape_tokens",

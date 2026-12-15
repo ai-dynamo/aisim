@@ -119,14 +119,17 @@ def test_estimate_kv_tokens_flags_tp_that_does_not_split_heads(monkeypatch):
         estimate_kv_tokens(ParallelShape(tp=16, dp=1, moe_tp=1, moe_ep=16), **_COMMON)
 
 
-def test_feasible_shape_tokens_skips_and_logs_illegal_tp(monkeypatch, caplog):
+@pytest.mark.parametrize("pinned", [True, False])
+def test_feasible_shape_tokens_skips_and_logs_illegal_tp(monkeypatch, caplog, pinned):
     monkeypatch.setattr(kv_estimate_mod, "estimate_kv_cache", _reject_tp16)
     caplog.set_level("WARNING", logger="aisim.sweeper.kv_estimate")
     tp8 = ParallelShape(tp=8, dp=1, moe_tp=1, moe_ep=8)
     tp16 = ParallelShape(tp=16, dp=1, moe_tp=1, moe_ep=16)
     tp2 = ParallelShape(tp=2, dp=1, moe_tp=1, moe_ep=2)  # 20000 tokens, short of 25000
 
-    feasible = feasible_shape_tokens([tp8, tp16, tp2], max_seq_len=25000, **_COMMON)
+    feasible = feasible_shape_tokens(
+        [tp8, tp16, tp2], pinned_shapes={tp8, tp16, tp2} if pinned else (), max_seq_len=25000, **_COMMON
+    )
 
     assert feasible == {tp8: 80000}
     assert (
@@ -235,7 +238,7 @@ def test_quantized_shard_rejection_does_not_count_as_estimated(monkeypatch, capl
 def test_quantized_shard_is_skipped_and_logged_for_pinned_shapes_too(
     monkeypatch, caplog, refused_first, include_sibling, pinned
 ):
-    # The one refusal a pinned shape does not propagate: a backend release that
+    # A refusal a pinned shape does not propagate: a backend release that
     # cannot split the quantized shard. The shape is skipped with the builder's
     # reason, exactly like an enumerated one, and its sibling is returned.
     invalid_shard = ValueError("Invalid quantized MoE configuration: misaligned expert shard")
