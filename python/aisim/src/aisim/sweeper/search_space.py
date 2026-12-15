@@ -775,6 +775,21 @@ def _heterogeneous_disagg_configs(
             configs = []
         except NoPerfDatabase as exc:
             raise type(exc)(f"{role} hardware_sku={hardware!r}: {exc}") from exc
+        if candidate_configs is None and pinned_entries and search_space.fpm_profile is None:
+            # Mixed presets used to filter the automatic menu. Retain its
+            # width/shape/replica order so seeded trials stay stable, while
+            # still admitting presets outside that menu. Sort after sizing
+            # to preserve authored validation and budget-probe diagnostics.
+            configs.sort(
+                key=lambda config: (
+                    config.shape.gpus_per_worker,
+                    config.shape.tp,
+                    config.shape.dp,
+                    config.shape.moe_tp,
+                    config.shape.moe_ep,
+                    config.replicas,
+                )
+            )
         per_role[role] = configs
 
     minimum = search_space.min_gpu_budget or 0

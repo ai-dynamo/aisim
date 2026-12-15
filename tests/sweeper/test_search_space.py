@@ -5,6 +5,7 @@
 
 import json
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,7 @@ from aisim.sweeper.parallel_enum import (
 )
 from aisim.sweeper.replay import RunnerCapabilities
 from aisim.sweeper.sample import unroll_sample
+from aisim.sweeper.sampler import RandomBranchSampler
 from aisim.sweeper.search_space import (
     RunnerIncompatibleError,
     branch_knob_choices,
@@ -980,6 +982,78 @@ def tiny_moe_model(tmp_path):
         )
     )
     return tmp_path
+
+
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("heterogeneous", [False, True])
+@pytest.mark.parametrize("is_moe", [False, True])
+def test_mixed_presets_preserve_automatic_order_and_seeded_trials(
+    tiny_dense_model, tiny_moe_model, pinned_role, heterogeneous, is_moe
+):
+    # Presets in the automatic menu used to filter that menu, irrespective of
+    # authored order. Include different MoE strategies and replica counts.
+    presets = (
+        [
+            ReplicaParallelConfig(ParallelShape(2, 1, 2, 1), 1),
+            ReplicaParallelConfig(ParallelShape(2, 1, 1, 2), 1),
+            ReplicaParallelConfig(ParallelShape(1, 2, 2, 1), 1),
+            ReplicaParallelConfig(ParallelShape(1, 2, 1, 2), 1),
+            ReplicaParallelConfig(_AGG_CFG.shape, 2),
+            _AGG_CFG,
+        ]
+        if is_moe
+        else [ReplicaParallelConfig(ParallelShape(2, 1, 1, 1), 1), _AGG_CFG]
+    )
+    workers = {
+        ("decode" if pinned_role == "prefill" else "prefill"): {"parallelism": {"preset": "default"}},
+        pinned_role: {
+            "parallelism": {
+                "preset": [
+                    {
+                        "tensor": pin.shape.tp,
+                        "pipeline": pin.shape.pp,
+                        "attention_data": pin.shape.dp,
+                        "moe_tensor": pin.shape.moe_tp,
+                        "moe_expert": pin.shape.moe_ep,
+                        "replicas": pin.replicas,
+                    }
+                    for pin in presets
+                ]
+            }
+        },
+    }
+    if heterogeneous:
+        workers["decode"]["hardware"] = "b200_sxm"
+    public = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                "mode": "disaggregated",
+                "model": str(tiny_moe_model if is_moe else tiny_dense_model),
+                "hardware": "gb300",
+                "backend": "sglang",
+                "backend_version": "0.5.23",
+                "context_length": 4096,
+                "workers": workers,
+            },
+            "optimization": {"constraints": {"max_candidate_gpus": 4}},
+        }
+    )
+    (branch,) = enumerate_branches(recommendation_to_sweeper(public))
+    expected = tuple(
+        pair
+        for pair in enumerate_disagg_configs(is_moe=is_moe, backend="sglang", gpu_budget=4)
+        if getattr(pair, pinned_role) in presets
+    )
+    baseline = replace(branch, parallel_configs=expected)
+    actual_trials = RandomBranchSampler(branch, seed=42).suggest(len(expected))
+    baseline_trials = RandomBranchSampler(baseline, seed=42).suggest(len(expected))
+    assert [(trial.parallel_config, trial.selection) for trial in actual_trials] == [
+        (trial.parallel_config, trial.selection) for trial in baseline_trials
+    ]
+    assert branch.parallel_configs == expected
+    if not is_moe and pinned_role == "prefill":
+        assert len(expected) == 7
+        assert actual_trials[0].parallel_config.total_gpus == 3
 
 
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
