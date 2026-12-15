@@ -1358,6 +1358,10 @@ def _raw_decoder_expert_count(decoder: dict) -> int | None:
     after ``_apply_decoder_geometry_defaults``. ``gpt_oss`` is the case that
     matters here: it declares no ``num_local_experts`` and means 128.
     """
+    if decoder.get("model_type") == "gemma4_text":
+        # Preserve the native parser's aliases and routing validation before
+        # geometry discards top-k. Zero experts is the valid dense declaration.
+        return _parse_expert_config(decoder, "Gemma4ForConditionalGeneration")[0] or None
     explicit = NaiveKVCacheEstimator._raw_dimension(decoder, "n_routed_experts", "num_local_experts", "num_experts")
     if explicit is not None:
         return explicit
@@ -1488,7 +1492,12 @@ def _raw_config_declares_routed_experts(
 
 
 def _classify_checkpoint_moe(
-    model_path: str, *, backend: str = "vllm", backend_version: str | None = None
+    model_path: str,
+    *,
+    backend: str = "vllm",
+    backend_version: str | None = None,
+    system: str | None = None,
+    systems_path: str | list[str] | None = None,
 ) -> tuple[bool, bool]:
     """Return ``(is_routed_moe, architecture_supported)`` for a checkpoint.
 
@@ -1509,7 +1518,14 @@ def _classify_checkpoint_moe(
     except InvalidEngineConfigurationError:
         raise
     except Exception:
-        return _raw_config_declares_routed_experts(model_path, backend=backend, backend_version=backend_version), False
+        # Raw vLLM decoder dispatch is release-dependent. Resolve slots exactly
+        # as the config-only fallback does, without loading a timing database.
+        version = (
+            _config_only_backend_version(system, backend, backend_version, systems_path)
+            if backend == "vllm"
+            else backend_version
+        )
+        return _raw_config_declares_routed_experts(model_path, backend=backend, backend_version=version), False
 
 
 def _checkpoint_config_is_local(model_path: str) -> bool:
@@ -1738,7 +1754,7 @@ class KVCacheEstimator:
         # checkpoint with explicit expert parallelism must hear that rule, not a
         # width-inference error about dims it never reads.
         is_moe, architecture_supported = _classify_checkpoint_moe(
-            model_path, backend=backend, backend_version=backend_version
+            model_path, backend=backend, backend_version=backend_version, system=system, systems_path=systems_path
         )
         resolved_moe_tp, resolved_moe_ep = _resolve_moe_dimensions(
             is_moe=is_moe,
@@ -2520,15 +2536,10 @@ class NaiveKVCacheEstimator:
             if parsed is not None
             else model_type == "gemma4_text"
         )
-        if gemma4:
-            # Validate the document the policy-aware loader actually returned.
-            # Geometry drops topk, so inconsistent routing would otherwise be
-            # priced as dense (or as an invalid routed model). No extra read or
-            # download is needed to apply the native classifier's contract.
-            if parsed is not None:
-                check_is_moe(parsed["architecture"], model_info=parsed)
-            else:
-                _parse_expert_config(hf_config, "Gemma4ForConditionalGeneration")
+        if gemma4 and parsed is not None:
+            # Raw Gemma geometry applies the same validation while normalizing
+            # its expert count below; parsed metadata uses the native classifier.
+            check_is_moe(parsed["architecture"], model_info=parsed)
         if deepseek_v4:
             if architecture != "DeepseekV4ForCausalLM" or model_type not in (
                 None,
@@ -3340,14 +3351,15 @@ class NaiveKVCacheEstimator:
         if head_dim is None and hidden and heads:
             head_dim = int(hidden) // int(heads)
         num_experts = (
-            dimension(
+            _raw_decoder_expert_count(hf_config)
+            if hf_config.get("model_type") == "gemma4_text"
+            else dimension(
                 hf_config,
                 "n_routed_experts",
                 "num_local_experts",
                 "num_experts",
             )
-            or 0
-        )
+        ) or 0
         inter = dimension(hf_config, "intermediate_size", "ffn_dim", "n_inner", "ffn_hidden_size")
         if inter is None and hidden and not num_experts:
             # Dense decoder families conventionally use a 4x hidden FFN when the

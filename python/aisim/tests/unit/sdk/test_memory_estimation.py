@@ -8113,7 +8113,8 @@ def test_raw_routed_probe_applies_the_gpt_oss_expert_default(tmp_path):
 
 
 @pytest.mark.parametrize("selected", ["LlamaForCausalLM", "Qwen3MoeForCausalLM"])
-def test_kv_fallback_width_gate_uses_the_selected_root_or_child(tmp_path, monkeypatch, selected):
+@pytest.mark.parametrize("backend_version", ["0.31.0", "current", None])
+def test_kv_fallback_width_gate_uses_the_selected_root_or_child(tmp_path, monkeypatch, selected, backend_version):
     # vLLM skips the unknown training class. Llama reads the root and ignores
     # the GPT-OSS child; Qwen3MoE reads its child and must retain the TP2 gate.
     raw = {
@@ -8132,6 +8133,13 @@ def test_kv_fallback_width_gate_uses_the_selected_root_or_child(tmp_path, monkey
         raw["text_config"] = {"model_type": "qwen3_moe", "num_experts": 8}
     checkpoint = _write_config(tmp_path, raw)
     _fallback_without_database(monkeypatch)
+    systems = tmp_path / "systems"
+    systems.mkdir()
+    (systems / "h200_sxm.yaml").write_text("data_dir: data/h200_sxm\n")
+    (systems / "data/h200_sxm/vllm/0.31.0").mkdir(parents=True)
+    (systems / "query_versions.yaml").write_text(
+        "schema_version: 1\noverrides: {h200_sxm: {vllm: {current: '0.31.0'}}}\n"
+    )
     kwargs = dict(
         max_num_tokens=128,
         max_batch_size=1,
@@ -8140,12 +8148,13 @@ def test_kv_fallback_width_gate_uses_the_selected_root_or_child(tmp_path, monkey
         tp_size=2,
         gpu_memory_capacity_bytes_override=_GIB,
         allow_naive_fallback=True,
+        systems_path=str(systems),
     )
     if selected == "Qwen3MoeForCausalLM":
         with pytest.raises(InvalidEngineConfigurationError, match="At least one of"):
-            memory.estimate_kv_cache(checkpoint, "h200_sxm", "vllm", "0.31.0", **kwargs)
+            memory.estimate_kv_cache(checkpoint, "h200_sxm", "vllm", backend_version, **kwargs)
     else:
-        omitted = memory.estimate_kv_cache(checkpoint, "h200_sxm", "vllm", "0.31.0", **kwargs)
+        omitted = memory.estimate_kv_cache(checkpoint, "h200_sxm", "vllm", backend_version, **kwargs)
         # Removing an unused child cannot change either the weights or KV.
         raw.pop("text_config")
         root_only = tmp_path / "root-only"
@@ -8156,6 +8165,66 @@ def test_kv_fallback_width_gate_uses_the_selected_root_or_child(tmp_path, monkey
         assert omitted["total_kv_size_tokens"] == reference["total_kv_size_tokens"] > 0
         # Two layers, K and V, one replicated KV head, 16 BF16 elements.
         assert omitted["kv_size_per_token_bytes"] == 128
+
+
+@pytest.mark.parametrize("expert_field", ["num_experts", "moe_num_experts"])
+@pytest.mark.parametrize("tp_size, moe_ep_size", [(1, None), (2, None), (2, 2)])
+def test_kv_fallback_prices_flat_gemma4_expert_aliases(tmp_path, monkeypatch, expert_field, tp_size, moe_ep_size):
+    raw = _synthetic_gemma4_config(**{expert_field: 8}, top_k_experts=2)["text_config"]
+    raw.update(num_hidden_layers=1, layer_types=["full_attention"])
+    checkpoint = _write_config(tmp_path, raw)
+    _fallback_without_database(monkeypatch)
+    kwargs = dict(
+        max_num_tokens=128,
+        max_batch_size=1,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        gpu_memory_capacity_bytes_override=1024 * 1024,
+        naive_kv_reservation=0.5,
+        tp_size=tp_size,
+        moe_ep_size=moe_ep_size,
+        allow_naive_fallback=True,
+    )
+    if tp_size == 2 and moe_ep_size is None:
+        with pytest.raises(InvalidEngineConfigurationError, match="At least one of"):
+            memory.estimate_kv_cache(checkpoint, "h200_sxm", "sglang", "0.5.10", **kwargs)
+    else:
+        result = memory.estimate_kv_cache(checkpoint, "h200_sxm", "sglang", "0.5.10", **kwargs)
+        assert result["source"] == "naive_fallback"
+        # Rough sizing reserves 12,288 BF16 embedding/attention parameters and
+        # 49,152 BF16 expert parameters at TP1. EP2 halves the expert weights;
+        # TP2 halves the embedding/attention weights. No runtime truth is claimed.
+        weights = 122_880 if tp_size == 1 else 61_440
+        assert result["total_kv_size_bytes"] == (1024 * 1024 - weights) // 2
+        assert result["kv_size_per_token_bytes"] == (64 if tp_size == 1 else 32)
+        assert result["total_kv_size_tokens"] > 0
+
+
+@pytest.mark.parametrize("expert_field", ["num_experts", "moe_num_experts"])
+def test_kv_fallback_rejects_flat_gemma4_omitted_widths_after_failed_preflight(tmp_path, monkeypatch, expert_field):
+    from aisim_core.sdk.memory import kv_cache
+
+    # A failed early classification must not let the policy-aware loader price
+    # an omitted routed pair as dense after it successfully reads the metadata.
+    monkeypatch.setattr(kv_cache, "_classify_checkpoint_moe", lambda *args, **kwargs: (False, False))
+    raw = _synthetic_gemma4_config(**{expert_field: 8}, top_k_experts=2)["text_config"]
+    raw.update(num_hidden_layers=1, layer_types=["full_attention"])
+    checkpoint = _write_config(tmp_path, raw)
+    _fallback_without_database(monkeypatch)
+    with pytest.raises(InvalidEngineConfigurationError, match="At least one of"):
+        memory.estimate_kv_cache(
+            checkpoint,
+            "h200_sxm",
+            "sglang",
+            "0.5.10",
+            max_num_tokens=128,
+            max_batch_size=1,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            gpu_memory_capacity_bytes_override=_GIB,
+            tp_size=2,
+            allow_naive_fallback=True,
+        )
 
 
 @pytest.mark.parametrize(
