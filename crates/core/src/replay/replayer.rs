@@ -1814,7 +1814,9 @@ mod generated_replay_tests {
 mod wall_clock_tests {
     use super::*;
     use crate::engine::kv_connector_tests::{ok, serve};
-    use crate::engine::{Backend, EngineConfig, KvConnectorConfig, TimingModelConfig};
+    use crate::engine::{
+        Backend, EngineConfig, KvConnectorConfig, PassLaunchConfig, TimingModelConfig,
+    };
     use crate::replay::{ReplayRequest, ReplayRoleConfig, ReplayTopology, WorkerPoolSpec};
     use std::os::unix::net::UnixListener;
     use std::path::Path;
@@ -2019,23 +2021,37 @@ mod wall_clock_tests {
         assert!(wall_ms >= last_ms, "{wall_ms} < {last_ms}");
     }
 
+    const LAUNCH: PassLaunchConfig = PassLaunchConfig {
+        decode_ms: 8.0,
+        piecewise_ms: 12.0,
+        eager_ms: 20.0,
+        max_cudagraph_capture_size: 512,
+        eager_queue_fraction: 0.4,
+    };
+
     #[rstest::rstest]
-    #[case::aggregated(ReplayTopology::aggregated(1))]
+    #[case::aggregated(ReplayTopology::aggregated(1), None)]
     #[case::disaggregated(ReplayTopology::Disaggregated {
         prefill: WorkerPoolSpec { initial_workers: 1, startup_delay_ms: 0.0 },
         decode: WorkerPoolSpec { initial_workers: 1, startup_delay_ms: 0.0 },
         handoff_latency_ms: 1.0,
-    })]
-    fn a_wall_clock_run_with_tokenization_reports_the_virtual_times(
+    }, None)]
+    #[case::aggregated_with_launch(ReplayTopology::aggregated(1), Some(LAUNCH))]
+    fn a_wall_clock_run_with_cpu_stages_reports_the_virtual_times(
         #[case] topology: ReplayTopology,
+        #[case] launch: Option<PassLaunchConfig>,
     ) {
         let run = |wall_clock: bool| {
-            let spec = spec(engine(None), topology.clone(), arrivals(&[0.0, 3.0, 120.0]));
+            let mut engine = engine(None);
+            engine.rank.launch = launch;
+            let spec = spec(engine, topology.clone(), arrivals(&[0.0, 3.0, 120.0]));
             let replayer = Replayer::new(spec, ReplayEngineFactory::new())
                 .unwrap()
                 .with_tokenization(1, 20.0, 1.0)
                 .unwrap()
                 .with_extra_cpu_overhead(2.0, 0.0)
+                .unwrap()
+                .with_detokenization(1, 3.0, 0.5)
                 .unwrap();
             let report = if wall_clock {
                 replayer.with_wall_clock().run()
@@ -2349,6 +2365,49 @@ mod wall_clock_tests {
                 "{first_tokens_ms:?}"
             );
         }
+    }
+
+    #[test]
+    fn outputs_a_connector_worker_held_are_detokenized_when_it_releases_them() {
+        const DETOKENIZE_MS: f64 = 7.0;
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let worker = connector_worker(&socket, None);
+        let mut engine = engine(Some(&socket));
+        engine.rank.async_scheduling = Some(true);
+
+        // The worker holds the first pass's outputs until the second pass's
+        // step has run, as in the in-process case above.
+        let report = Replayer::new(
+            spec(
+                engine,
+                ReplayTopology::aggregated(1),
+                arrivals(&[0.0, 10.0]),
+            ),
+            ReplayEngineFactory::new(),
+        )
+        .unwrap()
+        .with_detokenization(1, DETOKENIZE_MS, 0.0)
+        .unwrap()
+        .with_wall_clock()
+        .run()
+        .unwrap();
+        worker.join().unwrap();
+
+        // The one detokenizer server takes the held outputs at their release
+        // and the second pass's outputs after them. Taken at the first pass's
+        // end, the held outputs would have reached the client before the
+        // second step ended.
+        let first_tokens_ms = first_tokens_ms(&report);
+        assert!(
+            first_tokens_ms[0] >= 2.0 * STEP_PASS_MS + DETOKENIZE_MS,
+            "{first_tokens_ms:?}"
+        );
+        let apart_ms = first_tokens_ms[1] - first_tokens_ms[0];
+        assert!(
+            (apart_ms - DETOKENIZE_MS).abs() < 1e-6,
+            "{first_tokens_ms:?}"
+        );
     }
 
     #[rstest::rstest]
