@@ -615,7 +615,7 @@ def test_recommendation_refuses_unsupported_warmup_before_any_candidate(policy, 
 
 
 class WarmupStack:
-    """Engine stack that may hide its warmup support; its runners log each replayed policy to ``log``."""
+    """Engine stack that may hide warmup support; its runners log each policy and execution mode."""
 
     def __init__(self, advertise, log):
         self.advertise = advertise
@@ -639,7 +639,15 @@ class LoggingRunner:
 
     def run(self, spec, **kwargs):
         with self.log.open("a") as log:
-            log.write(spec.workload.get("agentic_warmup_policy", "repeated_prefixes") + "\n")
+            log.write(
+                json.dumps(
+                    {
+                        "policy": spec.workload.get("agentic_warmup_policy", "repeated_prefixes"),
+                        "execution_mode": spec.execution_mode,
+                    }
+                )
+                + "\n"
+            )
         return self.runner.run(spec, **kwargs)
 
     def close(self):
@@ -696,7 +704,9 @@ def test_cli_runs_warmup_only_on_a_stack_that_advertises_it(
     monkeypatch.setenv("_AISIM_SUPERVISED_BUDGET", supervised_child_budget)
     status, log = run_warmup_cli(tmp_path, monkeypatch, command, "advertising", policy)
     assert status == 0
-    assert set(log.read_text().split()) == {policy}
+    records = [json.loads(line) for line in log.read_text().splitlines()]
+    assert records
+    assert all(record == {"policy": policy, "execution_mode": "offline"} for record in records)
 
     with pytest.raises(SystemExit) as exc:
         run_warmup_cli(tmp_path, monkeypatch, command, "silent", policy)
@@ -711,7 +721,9 @@ def test_cli_runs_warmup_online_on_a_stack_that_advertises_it(
     monkeypatch.setenv("_AISIM_SUPERVISED_BUDGET", supervised_child_budget)
     status, log = run_warmup_cli(tmp_path, monkeypatch, "predict", "advertising", policy, "--online")
     assert status == 0
-    assert log.read_text().split() == [policy]
+    assert [json.loads(line) for line in log.read_text().splitlines()] == [
+        {"policy": policy, "execution_mode": "online"}
+    ]
 
     # Online execution does not replace the stack's own answer.
     with pytest.raises(SystemExit) as exc:
