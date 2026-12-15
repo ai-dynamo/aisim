@@ -336,37 +336,36 @@ editable install's `.pth`.
 | CLI plus cross-package suites (`python/aisim/tests/unit/cli`, `python/aisim/tests/cross_package`) at the merged head | 379 passed, 5 skipped, 0 failed |
 | Sweeper suite (`tests/sweeper`, repo-root `pytest.ini`) at the merged head | 2157 passed, 358 skipped, 0 failed |
 | `cargo test -p aisim-core --features embed-python --lib perfmodel::` before the merge | 1647 passed, 0 failed, 2 ignored |
-| `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1 cargo test -p aisim-core --features embed-python --test perfmodel_dense_gemma4_bridge` at the merged head, with no repository-root `model_configs/` and an empty `AISIM_DATA_CACHE` (the fresh-checkout state) | 6 passed, 0 failed, no skips; the classifier reads the checkpoint copies tracked under `python/aisim/src/aisim_core/model_configs`, and `aisim data fetch` reports both Gemma 4 checkpoints as `bundled` and writes no cache entry |
-| `cargo test --workspace --features embed-python,replay-bench --no-run`, the `rust-feature-modes` compile command, at the merged head | every test target compiles |
+| `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1 cargo test -p aisim-core --features embed-python --test perfmodel_dense_gemma4_bridge` at this head, with the private configurations restored and an empty `AISIM_DATA_CACHE` | 6 passed, 0 failed, no skips |
+| The same command with the package `model_configs/` empty and only `aisim data fetch` supplying the two Gemma 4 checkpoints to the data cache (`status: cached`) | 6 passed, 0 failed, no skips; this is the `rust-feature-modes` state |
+| `cargo test --workspace --features embed-python,replay-bench --no-run`, the `rust-feature-modes` compile command, at this head | every test target compiles |
 | `ruff check --config python/aisim/pyproject.toml python/aisim/src python/aisim/collector tests` | clean |
 | `ruff format --check --config python/aisim/pyproject.toml python/aisim/src python/aisim/collector tests` | clean |
 
-The Python rows were measured with the seven public model configurations the
-`rust-feature-modes` job fetches restored in `model_configs/`
-(`scripts/ci/private_test_configs.py` restores reviewed copies in CI). A fresh
-checkout and a wheel ship that directory empty, so checkpoint-dependent tests
-skip there, and the skip names the missing file.
+The Python rows were measured with the private test configurations restored into
+the package's `model_configs/` directory (`scripts/ci/private_test_configs.py`
+restores reviewed copies from Actions secrets). A fresh checkout and a wheel
+hold no copy, so checkpoint-dependent tests skip there, and the skip names the
+missing file.
 
-The restored-configuration run is also what exercises the four
-`test_kv_checkpoint_policy_preserves_gemma4_validation` cases, and it caught
+Those restored copies are what exercise the four
+`test_kv_checkpoint_policy_preserves_gemma4_validation` cases; the run caught
 their download stub patching `utils._download_hf_config` while the fallback
-loader calls the name bound in `kv_cache`; the stub now patches the module that
-calls it, as the neighbouring download-ordering test does.
+loader calls the name bound in `kv_cache`, so the stub now patches the module
+that calls it, as the neighbouring download-ordering test does.
 
-The targeted selection is:
+The affected selection is:
 
 ```
-VIRTUAL_ENV=python/aisim/.venv PYTHONPATH=python/aisim/src \
-  python/aisim/.venv/bin/python -m pytest -c python/aisim/pytest.ini -p no:timeout -q \
-  python/aisim/tests/unit/generator/test_gemma4_dense_enumeration.py \
-  python/aisim/tests/unit/sdk/models/test_model_config.py \
-  python/aisim/tests/unit/sdk/test_afd_composition.py \
-  python/aisim/tests/unit/sdk/test_moe_kernel_source_consumers.py \
+VENV=python/aisim/.venv PYTHONPATH=python/aisim/src
+$VENV/bin/python -m pytest -c python/aisim/pytest.ini --timeout=3600 -q \
+  python/aisim/tests/unit/generator \
+  python/aisim/tests/unit/sdk/models \
   python/aisim/tests/unit/sdk/test_utils.py \
   python/aisim/tests/unit/sdk/test_memory_estimation.py \
-  python/aisim/tests/unit/support_matrix/test_fpe_support_matrix_dense_gemma4.py \
-  python/aisim/tests/unit/support_matrix/test_fpe_support_matrix.py \
-  python/aisim/tests/unit/support_matrix/test_support_matrix_dense_gemma4.py \
+  python/aisim/tests/unit/sdk/test_afd_composition.py \
+  python/aisim/tests/unit/sdk/test_moe_kernel_source_consumers.py \
+  python/aisim/tests/unit/support_matrix \
   python/aisim/tests/unit/test_model_hw_gemma4_facts.py \
   python/aisim/tests/unit/test_modern_recommend_context.py
 ```
