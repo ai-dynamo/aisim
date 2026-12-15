@@ -40,6 +40,10 @@ from aisim_core.sdk.perf_database import get_latest_database_version
 from .forward_pass_estimator import resolve_systems_paths
 from .parallel_enum import ParallelShape
 
+# One immutable role's raw sizing outcomes, shared only across its budget probes.
+# Feasibility and authored/automatic refusal policy are reapplied on every call.
+ShapeTokenEstimates = dict[ParallelShape, int | None | ValueError]
+
 # Runtime knobs the estimate needs; defaults mirror AIC's memory-estimation tests.
 DEFAULT_MAX_NUM_TOKENS = 8192
 DEFAULT_MAX_BATCH_SIZE = 256
@@ -268,6 +272,7 @@ def feasible_shape_tokens(
     worker_type: str = "aggregated",
     model_controls: dict[str, str | int | bool] | None = None,
     nextn: int = 0,
+    shape_estimates: ShapeTokenEstimates | None = None,
 ) -> dict[ParallelShape, int]:
     """Map each *feasible* shape to its KV-cache token capacity.
 
@@ -275,6 +280,11 @@ def feasible_shape_tokens(
     that OOM (no KV budget), fall short, or that the model cannot be split into
     are omitted; the last two are logged with the reason. Estimates are computed
     once per distinct shape, so repeated shapes across replica counts are free.
+
+    ``shape_estimates`` may share raw results across probe groups for one fixed
+    role configuration. The caller must keep model, hardware, backend/version,
+    data roots, runtime, context, profile and model controls unchanged throughout
+    its lifetime. Refusals are cached too, but each group applies its own policy.
 
     A model builder can also refuse a shape outright, for example a model with no
     data-parallel attention contract. That is a property of the shape only when the
@@ -302,22 +312,33 @@ def feasible_shape_tokens(
     estimated = False
     for shape in dict.fromkeys(shapes):  # dedup, preserve first-seen order
         try:
-            tokens = estimate_kv_tokens(
-                shape,
-                model_name=model_name,
-                hardware_sku=hardware_sku,
-                backend=backend,
-                backend_version=backend_version,
-                systems_paths=systems_paths,
-                max_num_tokens=max_num_tokens,
-                max_batch_size=max_batch_size,
-                memory_fraction=memory_fraction,
-                **({"fpm_profile": fpm_profile, "worker_type": worker_type} if fpm_profile is not None else {}),
-                **({"context_length": max_seq_len} if fpm_profile is not None else {}),
-                **({"model_controls": model_controls} if model_controls else {}),
-                **({"nextn": nextn} if nextn else {}),
-            )
+            if shape_estimates is not None and shape in shape_estimates:
+                tokens = shape_estimates[shape]
+                if isinstance(tokens, ValueError):
+                    # Reusing an exception must not accumulate one traceback
+                    # per replica group. Preserve its identity and cause.
+                    raise tokens.with_traceback(None)
+            else:
+                tokens = estimate_kv_tokens(
+                    shape,
+                    model_name=model_name,
+                    hardware_sku=hardware_sku,
+                    backend=backend,
+                    backend_version=backend_version,
+                    systems_paths=systems_paths,
+                    max_num_tokens=max_num_tokens,
+                    max_batch_size=max_batch_size,
+                    memory_fraction=memory_fraction,
+                    **({"fpm_profile": fpm_profile, "worker_type": worker_type} if fpm_profile is not None else {}),
+                    **({"context_length": max_seq_len} if fpm_profile is not None else {}),
+                    **({"model_controls": model_controls} if model_controls else {}),
+                    **({"nextn": nextn} if nextn else {}),
+                )
+                if shape_estimates is not None:
+                    shape_estimates[shape] = tokens
         except IllegalParallelShape as exc:
+            if shape_estimates is not None:
+                shape_estimates[shape] = exc
             # Includes pinned TP-divisibility failures and quantized MoE shards:
             # one backend's release cannot split a shard, another can.
             # Raising here would abort a search that another backend or a
@@ -326,6 +347,8 @@ def feasible_shape_tokens(
             continue
         except ValueError as exc:
             reason = _model_build_failure(exc)
+            if reason is not None and shape_estimates is not None:
+                shape_estimates[shape] = exc
             if reason is None or shape in pinned_shapes:
                 raise
             illegal[shape] = reason

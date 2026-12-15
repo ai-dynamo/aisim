@@ -286,9 +286,11 @@ def test_heterogeneous_disagg_enumerates_each_role_on_its_effective_hardware(mon
         role_runtime=None,
         role_max_seq_len=None,
         systems_paths=None,
+        config_filter=None,
     ):
         calls.append((hardware, deployment_mode, backend_version, role_runtime, role_max_seq_len, worker_type))
-        return [_AGG_CFG if hardware == "h200_sxm" else _DP8_CFG]
+        candidates = [_AGG_CFG if hardware == "h200_sxm" else _DP8_CFG]
+        return [candidate for candidate in candidates if config_filter is None or config_filter(candidate)]
 
     monkeypatch.setattr("aisim.sweeper.search_space.parallel_configs_for", fake_parallel_configs)
     monkeypatch.setattr("aisim.sweeper.search_space.resolve_backend_version", lambda *args, **kwargs: "1.0")
@@ -1680,6 +1682,106 @@ def test_independent_topology_preserves_builder_diagnostic(dp1_only_builder, rol
     assert all(
         search_space_module._parallel_role(config, selected_role).shape.dp == 1 for config in branch.parallel_configs
     )
+
+
+@pytest.mark.parametrize("constrained_role", ["prefill", "decode"])
+@pytest.mark.parametrize("heterogeneous", [False, True])
+@pytest.mark.parametrize("gpu_budget", [6, 8])
+def test_independent_roles_size_only_shapes_with_a_budget_peer(
+    dp1_only_builder, constrained_role, heterogeneous, gpu_budget
+):
+    peer = "decode" if constrained_role == "prefill" else "prefill"
+    workers = {
+        constrained_role: {
+            "parallelism": {
+                "preset": False,
+                "tensor": {"choices": [1, 4]},
+                "attention_data": {"choices": [1, 2]},
+                "moe_tensor": 1,
+                "moe_expert": {"choices": [2, 4]},
+                "replicas": 1,
+            }
+        },
+        peer: {
+            "parallelism": {
+                "preset": False,
+                "tensor": 4,
+                "attention_data": 1,
+                "moe_tensor": 1,
+                "moe_expert": 4,
+                "replicas": 1,
+            }
+        },
+    }
+    if heterogeneous:
+        workers["decode"]["hardware"] = "b200_sxm"
+    public = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                "mode": "disaggregated",
+                "model": "model",
+                "hardware": "gb300",
+                "backend": "sglang",
+                "backend_version": "0.5.23",
+                "context_length": 4096,
+                "workers": workers,
+            },
+            "optimization": {"constraints": {"max_candidate_gpus": gpu_budget}},
+        }
+    )
+    lowered = recommendation_to_sweeper(public)
+    if gpu_budget == 6:
+        # TP4/DP1 sizes successfully but cannot pair with the four-GPU peer.
+        # The only reachable shape, TP1/DP2, must retain its builder refusal.
+        with pytest.raises(ModelBuildRefusal, match="requires attention_dp_size=1") as error:
+            enumerate_branches(lowered)
+        assert error.value.__cause__ is dp1_only_builder
+    else:
+        (branch,) = enumerate_branches(lowered)
+        assert branch.parallel_configs
+        assert all(candidate.total_gpus == 8 for candidate in branch.parallel_configs)
+
+
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("heterogeneous", [False, True])
+@pytest.mark.parametrize("preset_count", [2, 100])
+def test_mixed_budget_probe_reuses_role_shape_estimates(
+    monkeypatch, dp1_only_builder, pinned_role, heterogeneous, preset_count
+):
+    calls = []
+    pinned_tokens = 8192 if pinned_role == "decode" else 16384
+
+    def estimate(model, hardware, backend, *, max_num_tokens, **kwargs):
+        shape = tuple(kwargs[name] for name in ("tp_size", "attention_dp_size", "moe_tp_size", "moe_ep_size"))
+        calls.append((hardware, backend, max_num_tokens, shape))
+        # The pinned role never fits, so every replica group must be checked.
+        return {"total_kv_size_tokens": 0 if max_num_tokens == pinned_tokens else 100_000}
+
+    monkeypatch.setattr("aisim.sweeper.kv_estimate.estimate_kv_cache", estimate)
+    config = _config(
+        model_name="model",
+        hardware_sku="gb300",
+        decode_hardware_sku="b200_sxm" if heterogeneous else "gb300",
+        backend=["sglang"],
+        backend_version="0.5.23",
+        deployment_mode=["disagg"],
+        gpu_budget=2,
+        prefill_max_num_batched_tokens=[16384],
+        decode_max_num_batched_tokens=[8192],
+        parallel_custom_configs_by_mode={
+            "disagg": {pinned_role: [{"tp": 1, "replicas": replicas} for replicas in range(3, 3 + preset_count)]}
+        },
+    )
+    # Caches live only for this backend's budget probe, never another search.
+    for _ in range(2):
+        calls.clear()
+        with pytest.raises(NoViableParallelConfig, match="no configured backend can run the pinned"):
+            enumerate_branches(config)
+        assert calls
+        assert len(calls) == len(set(calls))
+        # An empty authored prefill role stops the group before decode sizing.
+        expected_tokens = {16384} if pinned_role == "prefill" else {8192, 16384}
+        assert {call[2] for call in calls} == expected_tokens
 
 
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])

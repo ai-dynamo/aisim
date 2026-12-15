@@ -288,6 +288,36 @@ def test_feasible_shape_tokens_preserves_pin_identity(monkeypatch, caplog, refus
         assert feasible_shape_tokens(shapes, pinned_shapes=pinned, max_seq_len=1024, **_COMMON) == {estimable: 40000}
 
 
+@pytest.mark.parametrize("sibling_tokens", [None, 512, 40000])
+def test_cached_estimates_reapply_each_groups_refusal_policy(monkeypatch, sibling_tokens):
+    refused = ParallelShape(tp=1, dp=2, moe_tp=1, moe_ep=2)
+    estimable = ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4)
+    cause = NotImplementedError("model requires attention_dp_size=1")
+    calls = []
+
+    def estimate(shape, **kwargs):
+        calls.append(shape)
+        if shape == refused:
+            raise ModelBuildRefusal(str(cause)) from cause
+        return sibling_tokens
+
+    monkeypatch.setattr(kv_estimate_mod, "estimate_kv_tokens", estimate)
+    cache = {}
+    expected = {estimable: sibling_tokens} if sibling_tokens is not None and sibling_tokens > 1024 else {}
+    assert feasible_shape_tokens([refused, estimable], shape_estimates=cache, max_seq_len=1024, **_COMMON) == expected
+    # A cached successful sibling outside this group cannot hide all-refused
+    # automatic shapes; an authored refusal must also propagate on reuse.
+    with pytest.raises(ModelBuildRefusal) as automatic:
+        feasible_shape_tokens([refused], shape_estimates=cache, max_seq_len=1024, **_COMMON)
+    with pytest.raises(ModelBuildRefusal) as authored:
+        feasible_shape_tokens(
+            [estimable, refused], pinned_shapes={refused}, shape_estimates=cache, max_seq_len=1024, **_COMMON
+        )
+    assert automatic.value is authored.value
+    assert authored.value.__cause__ is cause
+    assert calls == [refused, estimable]
+
+
 @pytest.mark.parametrize(
     "shapes",
     [

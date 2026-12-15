@@ -38,6 +38,7 @@ from .kv_estimate import (
     DEFAULT_MAX_BATCH_SIZE,
     DEFAULT_MAX_NUM_TOKENS,
     DEFAULT_MEMORY_FRACTION,
+    ShapeTokenEstimates,
     feasible_shape_tokens,
 )
 from .parallel_enum import (
@@ -159,6 +160,7 @@ def parallel_configs_for(
     pinned_shapes_by_role: dict[str, Collection[ParallelShape]] | None = None,
     fixed_capacity_resolver: FixedCapacityResolver | None = None,
     config_filter: Callable[[ReplicaParallelConfig | DisaggParallelConfig], bool] | None = None,
+    shape_estimates_by_role: dict[str, ShapeTokenEstimates] | None = None,
 ) -> list[ReplicaParallelConfig] | list[DisaggParallelConfig]:
     """Resolve the model/hardware, then enumerate the parallel configs that fit
     the GPU budget and can hold a ``max_seq_len``-token sequence.
@@ -187,6 +189,8 @@ def parallel_configs_for(
     their authored role pins.
 
     ``config_filter`` restricts the caller's topology domain before KV sizing.
+    ``shape_estimates_by_role`` shares raw KV results across budget probes with
+    otherwise identical role settings; it never caches a group's refusal policy.
     """
 
     def runtime_for(role):
@@ -367,6 +371,11 @@ def parallel_configs_for(
             **({"fpm_profile": fpm_profile, "worker_type": profile_role} if fpm_profile is not None else {}),
             **({"model_controls": model_controls} if model_controls else {}),
             **({"nextn": nextn} if nextn else {}),
+            **(
+                {"shape_estimates": shape_estimates_by_role.setdefault(role, {})}
+                if shape_estimates_by_role is not None
+                else {}
+            ),
         )
         return set(linear_feasible) | grouped_feasible
 

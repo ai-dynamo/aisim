@@ -39,7 +39,7 @@ from .afd_parallel import (
     validate_afd_model,
 )
 from .config import ENGINE_MODEL_CONTROL_FIELDS, SmartSearchConfig
-from .kv_estimate import NoPerfDatabase, resolve_backend_version
+from .kv_estimate import NoPerfDatabase, ShapeTokenEstimates, resolve_backend_version
 from .model_hw import (
     FixedCapacityResolver,
     NoViableParallelConfig,
@@ -533,6 +533,7 @@ def _heterogeneous_disagg_configs(
     candidate_configs: list[DisaggParallelConfig] | None = None,
     fixed_capacity_resolver: FixedCapacityResolver | None = None,
     automatic_refusals: list[ModelBuildRefusal] | None = None,
+    shape_estimates_by_role: dict[str, ShapeTokenEstimates] | None = None,
 ) -> list[DisaggParallelConfig]:
     """Size each role's presets or automatic menu, then apply the shared budget.
 
@@ -703,7 +704,7 @@ def _heterogeneous_disagg_configs(
             if not matches_parallel_domains(config, role_choices, role_bounds):
                 return False
             if peer_totals is None:
-                return True
+                return candidate_configs is not None or has_budget_peer(peer, config.total_gpus)
             # Only a pair with an already sized preset can reach the search.
             # Exclude automatic allocations outside either bound before their
             # estimates can conceal a refusal of every reachable shape.
@@ -718,6 +719,11 @@ def _heterogeneous_disagg_configs(
                 gpu_budget=role_budget,
                 deployment_mode="agg",
                 worker_type=role,
+                **(
+                    {"shape_estimates_by_role": {"agg": shape_estimates_by_role.setdefault(role, {})}}
+                    if shape_estimates_by_role is not None
+                    else {}
+                ),
                 **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
                 backend=backend,
                 backend_version=backend_version,
@@ -738,7 +744,7 @@ def _heterogeneous_disagg_configs(
                 **role_roots(role),
                 **(
                     {"config_filter": eligible_allocation}
-                    if role_choices or role_bounds or peer_totals is not None
+                    if candidate_configs is None or role_choices or role_bounds or peer_totals is not None
                     else {}
                 ),
                 **(
@@ -983,6 +989,7 @@ def _legal_parallel_configs(
     fixed_capacity_resolver=None,
     *,
     automatic_refusals: list[ModelBuildRefusal] | None = None,
+    shape_estimates_by_role: dict[str, ShapeTokenEstimates] | None = None,
 ):
     pinned_roles = search_space.parallel_custom_configs_by_mode.get(deployment_mode, {})
     complete_pins = search_space.parallel_configs_by_mode.get(deployment_mode, search_space.parallel_configs)
@@ -998,6 +1005,7 @@ def _legal_parallel_configs(
             candidate_configs=candidate_configs,
             fixed_capacity_resolver=fixed_capacity_resolver,
             automatic_refusals=automatic_refusals,
+            shape_estimates_by_role=shape_estimates_by_role,
         )
     role = "agg" if deployment_mode == "agg" else "prefill"
     choices = search_space.parallel_independent_by_mode.get(deployment_mode, {})
@@ -1459,6 +1467,10 @@ def enumerate_branches(
                             key = tuple(getattr(candidate, role) for role in custom_by_role)
                             by_preset.setdefault(key, []).append(candidate)
                         best = None
+                        # Only the GPU budget/replica count changes between
+                        # groups. Keep raw outcomes per role for this backend;
+                        # every group still evaluates its own refusal policy.
+                        shape_estimates_by_role = {}
                         for group in by_preset.values():
                             # Validate ties so authored refusals do not depend on preset order.
                             if best is not None and group[0].total_gpus > best.total_gpus:
@@ -1473,6 +1485,7 @@ def enumerate_branches(
                                     group,
                                     fixed_capacity_resolver,
                                     automatic_refusals=automatic_refusals,
+                                    shape_estimates_by_role=shape_estimates_by_role,
                                 )
                             except NoViableParallelConfig:
                                 continue
