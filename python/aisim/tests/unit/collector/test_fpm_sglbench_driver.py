@@ -54,6 +54,7 @@ import itertools
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -71,6 +72,7 @@ import sglbench_artifact as artifact
 import sglbench_content as content
 import sglbench_driver as driver
 import sglbench_grid as grid
+import sglbench_recorder as recorder
 
 pytestmark = pytest.mark.unit
 
@@ -1783,6 +1785,75 @@ def test_power_run_requires_an_eager_overlap_format_four_header(tmp_path, format
         assert {row["fpms"][0]["power"]["unavailable_reason"] for row in payload["results"]} == {
             "unsupported_power_point"
         }
+
+
+@pytest.mark.parametrize(("step_seconds", "intervals"), [(1.5, 2), (3.0, 1)])
+def test_slow_prefill_uses_opening_shots_and_measurement_intervals(tmp_path, monkeypatch, step_seconds, intervals):
+    fake = _start(tmp_path, processes=2, execute=False)
+    run = fake.run
+    run._leaders = ["leader"]
+    run._followers = ["follower"]
+    run._plan = SimpleNamespace(prefill_prompt=lambda *_: [1] * 2048)
+    events, batches = [], []
+    headers = {
+        name: {"gpu_uuid": uuid, "ranks": {"attn_tp_rank": rank}}
+        for rank, (name, uuid) in enumerate([("leader", "GPU-a"), ("follower", "GPU-b")])
+    }
+    monkeypatch.setattr(recorder, "time", SimpleNamespace(monotonic=lambda: len(batches) * step_seconds))
+    monkeypatch.setattr(
+        recorder,
+        "_power_energy_reader",
+        lambda: lambda: [
+            {"gpu_uuid": header["gpu_uuid"], "energy_mj": int(len(batches) * step_seconds * 300_000)}
+            for header in headers.values()
+        ],
+    )
+    window = recorder._PowerWindow()
+    run.logs = SimpleNamespace(
+        poll=lambda: None,
+        forget=lambda: None,
+        faults=[],
+        headers=headers,
+        power_events=lambda _: events,
+        batches=lambda _: batches,
+    )
+
+    def generate(prompts, rids, outputs):
+        step = len(batches) + 1
+        batch = {
+            "mode": "EXTEND",
+            "forward_iter": step,
+            "rids": rids,
+            "out_ts": step * step_seconds,
+            "launch_ts": (step - 1) * step_seconds,
+            "copy_done": True,
+            "prefix_lens": [0] * 4,
+            "extend_lens": list(map(len, prompts)),
+            "extend_num_tokens": sum(map(len, prompts)),
+        }
+        batches.append(batch)
+        event = window.observe(mode="EXTEND", rids=rids, forward_iter=step, out_ts=batch["out_ts"])
+        if event is not None:
+            events.append(event)
+        return [
+            {
+                "rid": rid,
+                "prompt_tokens": len(prompt),
+                "cached_tokens": 0,
+                "completion_tokens": outputs,
+                "finish_type": "length",
+                "num_retractions": 0,
+            }
+            for rid, prompt in zip(rids, prompts, strict=True)
+        ]
+
+    point = grid.Point(1, grid.PREFILL, 4, 2048, 0)
+    power, _ = run._measure_power(SimpleNamespace(generate=generate), point, point.as_dict(), step_seconds)
+
+    assert power["status"] == "measured"
+    assert power["window_iterations"] == intervals
+    assert power["window_s"] == intervals * step_seconds
+    assert [event["forward_iter"] for event in events] == [3, 3 + intervals]
 
 
 UNREADABLE = {"unreadable": "RuntimeError('FAKE: not published')"}

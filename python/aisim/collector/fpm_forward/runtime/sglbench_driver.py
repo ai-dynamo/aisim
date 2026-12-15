@@ -2162,7 +2162,9 @@ class BenchmarkRun:
                 if any(response["cached_tokens"] != cached for response in responses):
                     return artifact.unavailable_power("decode_cache_mismatch"), {}
             else:
-                for shot in range(min(2000, max(3, repeats + 2))):
+                # The leader opens its window after the third result. Budget the
+                # measurement intervals in addition to those three opening shots.
+                for shot in range(min(2000, repeats + 3)):
                     prompts = [self._plan.prefill_prompt(0, slot, 0, point.new_tokens) for slot in range(4)]
                     generate(prompts, f"{run}-{shot}", 1)
                     if any(
