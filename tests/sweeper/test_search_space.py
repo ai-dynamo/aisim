@@ -1102,6 +1102,64 @@ def test_mixed_budget_diagnostic_stops_before_unreachable_wider_preset(tiny_moe_
 
 
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("heterogeneous", [False, True])
+@pytest.mark.parametrize("preset_width", [4, 32])
+def test_mixed_budget_probe_validates_preset_after_empty_automatic_role(
+    tiny_moe_model, pinned_role, heterogeneous, preset_width
+):
+    peer = "decode" if pinned_role == "prefill" else "prefill"
+    workers = {
+        pinned_role: {
+            "parallelism": {
+                "preset": [
+                    {
+                        "tensor": preset_width,
+                        "pipeline": 1,
+                        "attention_data": 1,
+                        "moe_tensor": 1,
+                        "moe_expert": preset_width,
+                        "replicas": 1,
+                    }
+                ]
+            }
+        },
+        peer: {
+            "parallelism": {"preset": "default"},
+            "kv_cache": {"capacity": {"type": "fixed", "blocks": 1}, "block_size": 64},
+        },
+    }
+    if heterogeneous:
+        workers["decode"]["hardware"] = "b200_sxm"
+    public = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                "mode": "disaggregated",
+                "model": str(tiny_moe_model),
+                "hardware": "gb300",
+                "backend": "sglang",
+                "backend_version": "0.5.23",
+                "context_length": 4096,
+                "workers": workers,
+            },
+            "optimization": {"constraints": {"max_candidate_gpus": 4}},
+        }
+    )
+    lowered = recommendation_to_sweeper(public)
+    if preset_width == 32:
+        # The real builder's authored EP32 refusal must survive even when the
+        # automatic prefill role has already found its fixed KV pool too small.
+        with pytest.raises(ValueError, match="ep size cannot be larger than num_experts 16") as error:
+            enumerate_branches(lowered)
+        assert isinstance(error.value.__cause__, AssertionError)
+    else:
+        # A valid preset still has no KV-feasible peer at any GPU budget.
+        with pytest.raises(NoViableParallelConfig, match="pinned parallel_configs") as error:
+            enumerate_branches(lowered)
+        assert "used_gpus=" not in str(error.value)
+        assert "increase the GPU budget" not in str(error.value)
+
+
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
 @pytest.mark.parametrize("capacity_source", ["blocks", "resolver", "estimated"])
 @pytest.mark.parametrize("backend", ["vllm", "sglang", "trtllm"])
 def test_mixed_shared_fixed_capacity_needs_no_performance_catalog(

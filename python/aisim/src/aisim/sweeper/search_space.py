@@ -536,8 +536,9 @@ def _heterogeneous_disagg_configs(
 ) -> list[DisaggParallelConfig]:
     """Size each role's presets or automatic menu, then apply the shared budget.
 
-    Budget probes may collect automatic refusals to try another preset group.
-    Authored refusals always propagate.
+    Budget probes keep empty automatic roles while validating authored presets
+    and may collect automatic refusals to try another preset group. Authored
+    refusals always propagate.
     """
     role_hardware = {role: search_space.hardware_sku_for(role) for role in ("prefill", "decode")}
     backend_version = search_space.requested_backend_version(backend)
@@ -745,7 +746,13 @@ def _heterogeneous_disagg_configs(
             if not automatic_refusals:
                 automatic_refusals.append(exc)
             configs = []
-        except (NoPerfDatabase, NoViableParallelConfig) as exc:
+        except NoViableParallelConfig as exc:
+            if automatic_refusals is None or pinned_entries or complete_pins:
+                raise type(exc)(f"{role} hardware_sku={hardware!r}: {exc}") from exc
+            # No fitting automatic shape still leaves the authored peer to
+            # validate. An empty role cannot supply an over-budget witness.
+            configs = []
+        except NoPerfDatabase as exc:
             raise type(exc)(f"{role} hardware_sku={hardware!r}: {exc}") from exc
         per_role[role] = configs
 
