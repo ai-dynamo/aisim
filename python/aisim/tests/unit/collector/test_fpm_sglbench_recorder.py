@@ -992,6 +992,22 @@ def test_power_recorder_samples_only_leader_boundaries(world, monkeypatch, leade
         assert world.lines_of("power") == []
 
 
+@pytest.mark.parametrize(("step_seconds", "closing_step"), [(0.125, 19), (0.25, 13)])
+def test_decode_power_window_waits_for_time_and_step_count(monkeypatch, step_seconds, closing_step):
+    current_time = 0.0
+    monkeypatch.setattr(recorder, "time", types.SimpleNamespace(monotonic=lambda: current_time))
+    monkeypatch.setattr(recorder, "_power_energy_reader", lambda: list)
+    window = recorder._PowerWindow()
+    events = []
+    for step in range(1, 21):
+        current_time = step * step_seconds
+        event = window.observe(mode="DECODE", rids=["pw-decode-run-a"], forward_iter=step, out_ts=current_time)
+        if event is not None:
+            events.append((event["event"], event["forward_iter"]))
+
+    assert events == [("open", 3), ("close", closing_step)]
+
+
 def test_power_init_failure_keeps_batch_evidence_and_stock_result(world, monkeypatch):
     monkeypatch.setenv(recorder.ENV_POWER, "1")
     monkeypatch.setattr(recorder, "_power_gpu_uuid", lambda: "GPU-a")

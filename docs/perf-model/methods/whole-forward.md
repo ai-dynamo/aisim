@@ -724,7 +724,8 @@ reads both GPUs' cumulative NVML energy at the opening and closing results
 in its tagged batch stream. The window spans at least two seconds and the
 collector verifies the ordered batches on both TP ranks. Prefill uses fresh
 prompts with no cached prefix. Decode repeats grow real KV on the same
-requests and must pass the latency stability gate on each rank. With
+requests. Each rank must record at least ten intervals and pass the latency
+stability gate. With
 overlap enabled, a boundary read can occur after the next batch has already
 launched. Qualified rows use the same per-GPU `power_w` calculation. The
 latency sample precedes the power window and remains available if the window

@@ -220,6 +220,8 @@ RECORD_FORMAT = 3
 POWER_RECORD_FORMAT = 4
 # The standalone runtime bundle has no dependency on aisim.fpm_contract.
 _POWER_MIN_WINDOW_S = 2.0  # FPM_POWER_MIN_WINDOW_S in the host contract.
+_POWER_MIN_DECODE_INTERVALS = 10  # FPM_POWER_LATENCY_GATE_MIN_STEPS in the host contract.
+_POWER_OPEN_STEP = 3
 _POWER_BATCH_MODES = {"prefill": "EXTEND", "decode": "DECODE"}
 
 # The name of the subclass. A reader compares the header's "class" with it. It is the only sign that the hook
@@ -632,9 +634,13 @@ class _PowerWindow:
             return None
 
         self.steps += 1
-        if self.steps == 3:
+        if self.steps == _POWER_OPEN_STEP:
             event = "open"
-        elif self.opened_at is not None and out_ts - self.opened_at >= _POWER_MIN_WINDOW_S:
+        elif (
+            self.opened_at is not None
+            and out_ts - self.opened_at >= _POWER_MIN_WINDOW_S
+            and (mode != "DECODE" or self.steps - _POWER_OPEN_STEP >= _POWER_MIN_DECODE_INTERVALS)
+        ):
             event = "close"
         else:
             return None
