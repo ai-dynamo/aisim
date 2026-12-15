@@ -974,18 +974,20 @@ def test_a_vllm_planner_snapshot_fitted_with_mtp_is_recommended_and_replayed_at_
 
 
 @pytest.mark.parametrize(
-    ("depth", "mode", "tensor", "attention_dp"),
+    ("depth", "mode", "tensor", "attention_dp", "weka_tokenization"),
     [
-        (0, "aggregated", 1, 1),
-        (1, "aggregated", 1, 1),
-        (3, "aggregated", 1, 1),
-        (7, "aggregated", 4, 1),
-        (7, "aggregated", 1, 2),
-        (7, "disaggregated", 1, 1),
+        (0, "aggregated", 1, 1, False),
+        (1, "aggregated", 1, 1, False),
+        (3, "aggregated", 1, 1, False),
+        (7, "aggregated", 4, 1, False),
+        (7, "aggregated", 1, 2, False),
+        (7, "disaggregated", 1, 1, False),
+        (3, "aggregated", 1, 1, True),
+        (7, "disaggregated", 1, 1, True),
     ],
 )
 def test_fitted_depth_with_explicit_state_cache_round_trips_through_predict(
-    tmp_path, depth, mode, tensor, attention_dp
+    tmp_path, depth, mode, tensor, attention_dp, weka_tokenization
 ):
     num_gpus = tensor * attention_dp
     model_name = "Qwen/Qwen3-30B-A3B" if num_gpus > 1 else _MODEL
@@ -995,6 +997,27 @@ def test_fitted_depth_with_explicit_state_cache_round_trips_through_predict(
         shape.update(moe_tensor=tensor, moe_expert=attention_dp)
     raw = _planner_request(None, decode_parallelism=shape, mode=mode)
     raw["engine"]["model"] = model_name
+    if weka_tokenization:
+        raw["engine"]["tokenization"] = {"workers": 2, "base_ms": 0.7, "per_input_token_us": 1.6}
+        trace = tmp_path / "play.json"
+        trace.write_text(
+            json.dumps(
+                {
+                    "id": "test",
+                    "models": ["model"],
+                    "block_size": _BLOCK,
+                    "hash_id_scope": "local",
+                    "requests": [
+                        {"type": "s", "t": 0, "model": "model", "in": _BLOCK, "out": 16, "hash_ids": [1]},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        raw["traffic"] = {
+            "source": {"type": "trace", "format": "weka", "paths": [str(trace)], "block_size": _BLOCK},
+            "load": {"type": "trace_timestamps", "agentic_lanes": 1},
+        }
     raw["optimization"]["constraints"]["max_candidate_gpus"] = max(2, num_gpus)
     rates = [0.9, 0.5, 0.7, 0.6, 0.5, 0.4, 0.3][:depth]
     raw["engine"]["speculation"] = {"kind": "mtp", "depth": {"choices": [depth]}, "acceptance_rates": rates, "seed": 11}
@@ -1028,6 +1051,8 @@ def test_fitted_depth_with_explicit_state_cache_round_trips_through_predict(
     path = tmp_path / "prediction.yaml"
     path.write_text(yaml.safe_dump(candidate.prediction_config))
     config = CorePredictionConfig.from_yaml(path)
+    if weka_tokenization:
+        assert config.engine.tokenization.model_dump() == raw["engine"]["tokenization"]
     if depth:
         assert config.engine.speculation.num_speculative_tokens == depth
         assert config.engine.speculation.acceptance_rates == rates
