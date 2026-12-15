@@ -79,6 +79,12 @@ checkpoint that enables the block through `use_second_mlp_block` and omits its
 routing raises instead of normalizing to dense. A checkpoint without the alias
 keeps the previous diagnostic.
 
+The guard reads both flags by truthiness, the same way
+`_check_gemma4_layer_attributes` and vLLM do. A converted checkpoint that stores
+`1` or `"true"` instead of a JSON Boolean still selects the routed block there,
+so a Boolean identity test would have priced it as dense; it now reaches the
+guard and either raises or classifies routed.
+
 The official `google/` and `nvidia/` Gemma 4 configs inspected for this branch
 do not ship `use_second_mlp_block`; the alias affects legacy and converted
 checkpoints that do.
@@ -210,6 +216,13 @@ estimator, and the native build agree on one layout:
 - both omitted at attention width one: resolved to `1x1`;
 - both omitted above width one: `InvalidEngineConfigurationError`.
 
+That inference belongs to the SDK KV estimator. The canonical performance-model
+configuration (`ForwardPassPerfModelConfig`) is stricter: it accepts both widths
+or neither, rejects a single width ("moe_tp_size and moe_ep_size must be
+configured together"), and requires the product to equal the attention width.
+`docs/perf-model/configuration.md` now states that split instead of attaching
+the inference rule to the canonical example.
+
 Dense checkpoints never use the widths, so they keep the caller's explicit value
 and `1` for an omitted one, matching direct construction. This branch also fixes
 the naive fallback, which used to shard expert weights by the raw
@@ -244,7 +257,18 @@ as terminal. No in-tree Rust caller matches on the variant;
 `python.rs::estimate_aic_num_gpu_blocks` calls the Python entry point directly
 and propagates its error.
 
-## Verification at this head
+## Verification at the reviewed head
+
+The numbers below were measured on this branch's tree after the final review
+pass, on base `9727d8045`. The download-policy finding near `kv_cache.py:4326`
+is addressed by the branch tip: it checks real
+local metadata availability (`_has_pre_downloaded_hf_config`) instead of
+treating the supported-ID roster as locally readable, loads the checkpoint once
+under the fallback's download policy, and validates Gemma 4 routing on that
+document before geometry drops `topk`. `test_kv_checkpoint_policy_preserves_gemma4_validation`
+covers a cached dense and a cached invalid configuration with downloads both
+allowed and refused, and `test_kv_fallback_downloads_checkpoint_metadata_when_enabled`
+pins the opt-in download path.
 
 The native extension was rebuilt from this tree with `maturin develop`
 (`extension-module,jemalloc` features). The interpreter and extension agree on
@@ -368,7 +392,9 @@ documents the disagreement instead of claiming the matrices are current.
    the first check from passing vacuously (at this base, through the current
    `a100_sxm` rows).
    `test_dense_gemma4_coverage_check_ignores_other_dense_families` proves the
-   coverage assertion is Gemma 4-specific. Retired-version rows fall outside
+   coverage assertion is Gemma 4-specific. Its precondition classifies through a
+   stub, so unrelated checkpoints are never handed to `check_is_moe` and their
+   metadata is never read or downloaded. Retired-version rows fall outside
    `generate_combinations()`, so the guard stays on current output; it does not
    certify the historical rows, which is why the artifact section above does not
    claim them.
@@ -433,6 +459,9 @@ documents the disagreement instead of claiming the matrices are current.
 | `test_gemma4_enabled_moe_block_without_routed_experts_raises` / `..._with_zero_routed_experts_raises` | `enable_moe_block=true` with absent or zero routing raises before normalization |
 | `test_gemma4_second_mlp_alias_without_routed_experts_raises` | the vLLM 0.31 `use_second_mlp_block` alias reaches the same guard |
 | `test_gemma4_second_mlp_alias_with_routed_experts_parses` | the alias alone is a valid routed checkpoint when routing is present |
+| `test_gemma4_truthy_routed_block_flag_without_experts_raises` | a truthy `enable_moe_block`/`use_second_mlp_block` (`1`, `"true"`) with absent routing raises instead of being read as a falsy identity |
+| `test_gemma4_falsy_routed_block_flag_without_experts_is_dense` | falsy flags (`0`, `False`, `None`) stay a valid dense checkpoint |
+| `test_gemma4_truthy_routed_block_flag_with_experts_parses_as_routed` | a truthy flag with routing present stays routed, matching the runtime's truthiness |
 | `test_estimate_kv_cache_rejects_gemma4_second_mlp_alias_without_routed_experts` | the alias-only local checkpoint raises through `estimate_kv_cache` with `allow_naive_fallback=True` |
 | `test_gemma4_disabled_moe_block_without_routed_experts_stays_dense` | a genuinely dense checkpoint still classifies dense |
 | `test_dense_variant_rejects_moe_ep_gt_1` | the dense guard raises `InvalidEngineConfigurationError`, not `AssertionError` |
