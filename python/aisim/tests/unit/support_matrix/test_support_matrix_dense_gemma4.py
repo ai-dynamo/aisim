@@ -30,6 +30,7 @@ pytestmark = pytest.mark.unit
 
 DENSE_REJECTION = "dense Gemma 4 variants require moe_ep_size=1"
 GEMMA4_ARCHITECTURE = "Gemma4ForConditionalGeneration"
+ROUTED_CHECKPOINT = "nvidia/Gemma-4-26B-A4B-NVFP4"
 
 MATRIX_DIR = Path(__file__).resolve().parents[3] / "src" / "aisim_core" / "systems" / "support_matrix"
 
@@ -88,9 +89,17 @@ def test_the_current_cli_matrix_still_covers_a_dense_gemma4_checkpoint():
 
 def test_dense_gemma4_coverage_check_ignores_other_dense_families(monkeypatch):
     # Removing every Gemma 4 row must fail the coverage assertion even though
-    # the matrix still contains dense rows from other families.
+    # the matrix still contains dense rows from other families. Classifying an
+    # unrelated checkpoint would read or download its metadata, so the
+    # precondition uses a stub: only the routed Gemma 4 control is MoE here and
+    # every other row counts as dense.
     rows = list(_matrix_rows())
     without_gemma4 = [(path, row) for path, row in rows if row["Architecture"] != GEMMA4_ARCHITECTURE]
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "check_is_moe",
+        lambda model_path: model_path == ROUTED_CHECKPOINT,
+    )
     assert any(not check_is_moe(row["HuggingFaceID"]) for _path, row in without_gemma4)
     monkeypatch.setattr(sys.modules[__name__], "_matrix_rows", lambda: iter(without_gemma4))
     with pytest.raises(AssertionError, match="no currently enumerated row covers a dense Gemma 4 checkpoint"):
