@@ -317,8 +317,8 @@ _DROPPED = _Row()
 _DROPPED_SWITCH = _Row(takes_value=False)
 
 # Every flag the vLLM command of a cell may hold. A flag that is not here refuses the cell, so a new flag of
-# the runner or of the Generator is never passed to SGLang unseen; --enforce-eager and --compilation-config
-# are refused that way, because the launcher has nothing to answer them with.
+# the runner or of the Generator is never passed to SGLang unseen. The builder has no translation for
+# --compilation-config.
 #
 # Deviation note (mixed chunk and the decode graph sizes are SGLang's defaults).
 # What differs: AISim's generated SGLang serving deployment passes --enable-mixed-chunk and its own
@@ -495,6 +495,8 @@ def _translate_command(tokens: list[str]) -> list[str]:
             if joined:
                 raise _refused(f"{flag} takes no value, got {value!r}")
             given[flag] = None
+            if row.writes and row.value_of is None:
+                written[flag] = list(row.writes)
             continue
         if not joined:
             if position == len(tokens) or tokens[position].startswith("--"):
