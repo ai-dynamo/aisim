@@ -79,6 +79,7 @@ _FPM_SCHEMA_VERSIONS = frozenset({6, 7, 8})
 _FPM_POWER_MEASUREMENT_POLICIES = {
     "vllm": "dynamo_native_single_sample_power_window_v1",
     "trtllm": "trtllm_observer_single_sample_power_window_v1",
+    "sglang": "sglbench_single_sample_power_window_v1",
 }
 _FPM_V7_SELECTOR_FIELDS = frozenset(
     {

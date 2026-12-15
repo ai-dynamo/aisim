@@ -629,8 +629,8 @@ Detailed per-query support and weights are described in the [Python API](../api/
 
 ## Measured power (schema 8)
 
-Schema 8 adds measured GPU power to vLLM self-benchmark tables and to the
-pinned TRT-LLM 1.3.0rc29 observer tables. It is the only whole-forward table
+Schema 8 adds measured GPU power to vLLM and SGLang self-benchmark tables
+and to the pinned TRT-LLM 1.3.0rc29 observer tables. It is the only whole-forward table
 that supplies operation energy. Where V1 publishes that power, and where it
 does not, is described in [modeled power](../power.md#whole-forward-fpm-power).
 
@@ -643,9 +643,10 @@ does not, is described in [modeled power](../power.md#whole-forward-fpm-power).
   | `backend` | `measurement_policy` |
   |---|---|
   | `vllm` | `dynamo_native_single_sample_power_window_v1` |
+  | `sglang` | `sglbench_single_sample_power_window_v1` |
   | `trtllm` | `trtllm_observer_single_sample_power_window_v1` |
 
-  A schema-8 pair with any other backend, or with the other backend's policy,
+  A schema-8 pair with any other backend, or with another backend's policy,
   is rejected. Every other policy stays at schema 6 or 7 and is latency-only.
 - Every row must also declare the sidecar's `measurement_policy`; missing,
   null, legacy, unknown or another backend's row policies are rejected. One

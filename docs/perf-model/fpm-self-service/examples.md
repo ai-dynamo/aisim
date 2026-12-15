@@ -1020,9 +1020,10 @@ python3 -m collector.fpm_forward "${collect_args[@]}" --plan-only
 
 **Expected:** the command prints the frozen plan as JSON, with one prefill cell
 and one decode cell at TP 1, and launches nothing. Planning refuses an option
-SGLang cells do not take, such as `--fpm-model-profile`, an explicit capture
-list or `--fpm-measure-power`, and names it. The points of each cell are
-planned in the pod, from the limits and graph sizes the engine reports.
+SGLang cells do not take, such as `--fpm-model-profile` or an explicit
+capture list, and names it. This TP1 example uses latency-only collection.
+The points of each cell are planned in the pod, from the limits and graph
+sizes the engine reports.
 
 This example was collected on Kubernetes. On Slurm, pass `--fpm-executor slurm`
 and `--fpm-slurm-container-image` in place of the Kubernetes image, inside your

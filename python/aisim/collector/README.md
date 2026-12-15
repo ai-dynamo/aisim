@@ -406,14 +406,15 @@ other than the one-GPU cell, the pure TP cells, the TEP cells and the DEP
 cells ([MoE cells](#moe-cells)).
 Repeatability validation and the runtime probe remain vLLM only.
 
-An SGLang plan measures no power. The launcher has no power window, so
-`--fpm-measure-power` is off by default for this backend, where it is on by
-default for vLLM, and is refused when it is given. The rows of an SGLang table
-therefore carry no `power_w`, as those of a vLLM campaign collected with
-`--no-fpm-measure-power`, the saved plan holds no `measure_power`, and the
-table is published with metadata schema 7. The option is refused and not
-ignored so that a saved plan never names a measurement its rows do not hold.
-`--no-fpm-measure-power` is accepted and changes nothing.
+SGLang power collection is opt-in. The initial pilot path requires SGLang
+0.5.23, dense TP2/DP1, overlap scheduling, and
+`--fpm-enforce-eager` with an explicit points manifest. Use
+`--fpm-measure-power` for batch-4 prefill with 8,192 new tokens and no
+cached prefix, or batch-4 decode at 32,768 total KV-read tokens. The
+collector records latency first, then runs a separate power window and
+checks both TP logs. Power-enabled runs publish schema 8 and leave power
+null for points without qualifying evidence. With power off, the SGLang
+collector publishes the usual schema-7 latency table.
 
 With the default benchmark timeout of 10,800 seconds, SGLang can start points
 for 10,200 seconds, measured from launcher startup. A point started just before

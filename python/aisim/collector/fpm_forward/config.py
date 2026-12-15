@@ -1002,8 +1002,7 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         help=(
             "Measure each point's GPU power over a separate window after its latency sample (Dynamo "
             "--benchmark-power-window-s); on by default, included in the frozen plan, never run by --smoke. "
-            "Off with --backend sglang, whose plans measure no power: the option is refused there, and "
-            "--no-fpm-measure-power changes nothing."
+            "Opt-in with SGLang 0.5.23 for the eager TP2 pilot points."
         ),
     )
     group.add_argument(

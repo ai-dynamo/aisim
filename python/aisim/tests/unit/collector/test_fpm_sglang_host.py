@@ -455,7 +455,6 @@ def test_the_vllm_only_inputs_of_a_plan_are_refused_by_name(tmp_path, inputs, fl
             {"fpm_worker_type": "aggregated", "fpm_max_cudagraph_capture_size": 8},
             "^--fpm-max-cudagraph-capture-size is a vLLM",
         ),
-        ({"fpm_enforce_eager": True}, "^--fpm-enforce-eager is a vLLM engine setting"),
         ({"fpm_decoder_replay": True}, "^--fpm-decoder-replay is a vLLM engine setting"),
     ],
     ids=[
@@ -464,7 +463,6 @@ def test_the_vllm_only_inputs_of_a_plan_are_refused_by_name(tmp_path, inputs, fl
         "cudagraph-mode",
         "capture-sizes",
         "max-capture-size",
-        "enforce-eager",
         "decoder-replay",
     ],
 )
@@ -491,7 +489,7 @@ def test_the_power_option_is_off_by_default_for_sglang_alone(arguments, measured
     assert FPMCollectionOptions.from_args(argparse.Namespace(**values)).measure_power is measured
 
 
-def test_an_sglang_plan_measures_no_power_and_refuses_to_be_asked_for_it(tmp_path):
+def test_sglang_power_is_opt_in_and_requires_eager_explicit_points(tmp_path):
     plan = build_collection_plan(**_plan_inputs(tmp_path))
     # No power in the plan, so no power window in a cell and the plan identity of a plan without the option.
     assert plan.options.measure_power is False
@@ -502,10 +500,38 @@ def test_an_sglang_plan_measures_no_power_and_refuses_to_be_asked_for_it(tmp_pat
 
     _refused(
         tmp_path,
-        "^--fpm-measure-power is not supported with --backend sglang: the launcher has no power window, so an "
-        "SGLang plan measures no power and its rows carry no power_w; leave the option out$",
+        "^SGLang FPM power requires --fpm-enforce-eager and an explicit points file$",
         options=_options(fpm_measure_power=True),
     )
+
+
+def test_sglang_plans_and_renders_the_two_eager_tp2_power_points(tmp_path):
+    points = tmp_path / "power-points.json"
+    points.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "prefill": [{"batch_size": 4, "total_prefill_tokens": 8192, "total_kv_read_tokens": 0}],
+                "decode": [{"batch_size": 4, "total_kv_read_tokens": 32768}],
+            }
+        )
+    )
+    options = _options(
+        fpm_gpu_counts=[2], fpm_measure_power=True, fpm_enforce_eager=True, fpm_benchmark_points_file=str(points)
+    )
+    overrides = {"K8sConfig": {"k8s_image": "example/sglang:test"}}
+    plan = build_collection_plan(**_plan_inputs(tmp_path, options=options, generator_overrides=overrides))
+    assert plan.options.measure_power
+    assert all(cell.topology.moe_tp == cell.topology.tp for cell in plan.cells)
+    assert {(cell.workload_kind, cell.topology.tp) for cell in plan.cells} == {("prefill", 2), ("decode", 2)}
+
+    for cell in plan.cells:
+        artifacts = runner._render_cell(plan, cell, tmp_path / cell.cell_id, overrides)
+        command = artifacts["run.sh"]
+        assert "--benchmark-measure-power" in command
+        assert "--disable-cuda-graph" in command
+        assert "--benchmark-power-window-s" not in command
+        assert "FPM_POWER_WINDOW_REQUIRED" not in command
 
 
 def test_a_moe_plan_with_the_tep_preset_is_frozen_with_a_single_and_a_tep_cell(tmp_path):

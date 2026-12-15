@@ -2259,10 +2259,10 @@ def test_an_unexpected_exception_is_recorded_as_an_internal_error(tmp_path, monk
     fake = _start(tmp_path, "prefill", execute=False)
     real = artifact.build_fpm
 
-    def fake_build_fpm(record, rank, wall_time, extra=None):
+    def fake_build_fpm(record, rank, wall_time, extra=None, *, power=None):
         if record["benchmark_id"] == 3:
             raise ZeroDivisionError("FAKE bug")
-        return real(record, rank, wall_time, extra=extra)
+        return real(record, rank, wall_time, extra=extra, power=power)
 
     monkeypatch.setattr(artifact, "build_fpm", fake_build_fpm)
     fake.execute()
@@ -2457,6 +2457,25 @@ def test_recorder_logs_read_only_what_was_appended_and_keep_a_half_written_line_
     assert logs.faults == [
         {"file": "sched-1.jsonl", "where": "reader", "error": "line 5: batch line with seq 5, expected 4"}
     ]
+
+
+@pytest.mark.parametrize("version,leader,accepted", [(4, True, True), (4, False, False), (3, True, False)])
+def test_recorder_logs_accept_power_lines_only_from_format_four_leaders(tmp_path, version, leader, accepted):
+    name = "sched-123.jsonl"
+    event = {"type": "power", "event": "open", "run": "pw-decode-run", "forward_iter": 3}
+    records = [{"type": "header", "format": version, "leader": leader}, event]
+    (tmp_path / name).write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+
+    logs = driver.RecorderLogs(tmp_path)
+    logs.poll()
+
+    assert logs.power_events(name) == ([event] if accepted else [])
+    assert bool(logs.faults) is not accepted
+    assert logs.batches(name) == []
+    logs.forget()
+    assert logs.power_events(name) == []
+    logs.poll()
+    assert logs.power_events(name) == []
 
 
 def test_recorder_logs_list_fault_lines_and_everything_that_is_not_a_line_of_the_format(tmp_path):

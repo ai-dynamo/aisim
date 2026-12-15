@@ -70,6 +70,7 @@ pub const FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY: &str = "vllm_native_ar_model_st
 /// Single-sample latency plus a separate >= 2 s power window (schema 8, vLLM).
 pub const FPM_FORWARD_POWER_MEASUREMENT_POLICY: &str =
     "dynamo_native_single_sample_power_window_v1";
+const SGLBENCH_POWER_MEASUREMENT_POLICY: &str = "sglbench_single_sample_power_window_v1";
 const TRTLLM_POWER_MEASUREMENT_POLICY: &str = "trtllm_observer_single_sample_power_window_v1";
 const FPM_ROW_MEASUREMENT_POLICY: &str = "per_row_single_sample_or_median_of_3";
 const FPM_FULL_GRID_MEASUREMENT_POLICY: &str = "per_row_single_sample_or_full_grid_median_v1";
@@ -647,6 +648,11 @@ fn validate_sidecar(
             Some(FPM_FORWARD_POWER_SCHEMA_VERSION),
             "trtllm",
         ) => MeasurementPolicy::SingleSamplePowerWindow(TRTLLM_POWER_MEASUREMENT_POLICY),
+        (
+            Some(SGLBENCH_POWER_MEASUREMENT_POLICY),
+            Some(FPM_FORWARD_POWER_SCHEMA_VERSION),
+            "sglang",
+        ) => MeasurementPolicy::SingleSamplePowerWindow(SGLBENCH_POWER_MEASUREMENT_POLICY),
         (Some("vllm_native_fpm_prefix_seed_median_v1"), Some(7), "vllm") => {
             MeasurementPolicy::VllmNativeFpmMedian
         }
@@ -3898,6 +3904,37 @@ pub(crate) mod tests {
                 .to_string()
                 .contains("row 7 measurement_policy must match sidecar")
         );
+    }
+
+    #[test]
+    fn schema_eight_sglang_power_policy_is_backend_bound() {
+        for backend in ["sglang", "vllm", "trtllm"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut rows = powered_rows();
+            for row in &mut rows {
+                row.backend = backend;
+                row.backend_version = "0.5.23";
+                row.measurement = Some((SGLBENCH_POWER_MEASUREMENT_POLICY, 1));
+            }
+            let path = write_pair_with(tmp.path(), &rows, |sidecar| {
+                sidecar.insert("backend".into(), backend.into());
+                sidecar.insert("backend_version".into(), "0.5.23".into());
+                sidecar.insert(
+                    "measurement_policy".into(),
+                    SGLBENCH_POWER_MEASUREMENT_POLICY.into(),
+                );
+            });
+            let loaded = load_pair(&path, "b200_sxm", backend, "0.5.23", true);
+            if backend == "sglang" {
+                let pair = loaded.unwrap().unwrap();
+                assert_eq!(leaves(&pair.cells[0].decode)[&vec![8, 4096]].power, 360.0);
+            } else {
+                assert!(
+                    loaded.is_err(),
+                    "accepted SGLang power policy for {backend}"
+                );
+            }
+        }
     }
 
     #[test]
