@@ -277,9 +277,17 @@ def feasible_shape_tokens(
     data-parallel attention contract. That is a property of the shape only when the
     model can be estimated in another shape of the same enumeration: the refused
     shapes are then skipped and logged like the ones above. Explicitly pinned
-    shapes in ``pinned_shapes`` always propagate their builder refusal. When no
-    shape can be estimated, the first refusal is raised unchanged, because it may
+    shapes in ``pinned_shapes`` propagate their builder refusal. When no shape
+    can be estimated, the first refusal is raised unchanged, because it may
     equally be a property of the request (an unsupported backend or option).
+
+    A quantized MoE shard that the serving release cannot split
+    (:class:`QuantizedShardRejection`) is the one refusal that a pinned shape
+    does not propagate. It is a property of the backend and its release, not
+    of the request: another configured backend can serve the same pin. The
+    shape is skipped and logged with the builder's reason, pinned or not, as it
+    was before builder refusals were skipped, so a sibling preset or another
+    backend still yields its candidates.
     """
     if backend_version is None:
         backend_version = resolve_backend_version(hardware_sku, backend, systems_paths=systems_paths)
@@ -306,11 +314,10 @@ def feasible_shape_tokens(
                 **({"nextn": nextn} if nextn else {}),
             )
         except IllegalParallelShape as exc:
-            if isinstance(exc, QuantizedShardRejection) and shape in pinned_shapes:
-                # Unwrap the enumeration-only classification so an authored
-                # quantized shard keeps the original builder diagnostic.
-                refusal = exc.__cause__ or exc
-                raise refusal from refusal.__cause__
+            # Includes a quantized MoE shard of a pinned shape, on purpose: one
+            # backend's release cannot split it, another can (see the docstring).
+            # Raising here would abort a search that another backend or a
+            # sibling preset completes.
             illegal[shape] = str(exc)
             continue
         except ValueError as exc:

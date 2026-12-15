@@ -231,29 +231,36 @@ def test_quantized_shard_rejection_does_not_count_as_estimated(monkeypatch, capl
 
 @pytest.mark.parametrize("refused_first", [True, False])
 @pytest.mark.parametrize("include_sibling", [True, False])
-def test_quantized_shard_pins_preserve_the_original_refusal(monkeypatch, caplog, refused_first, include_sibling):
+@pytest.mark.parametrize("pinned", [True, False])
+def test_quantized_shard_is_skipped_and_logged_for_pinned_shapes_too(
+    monkeypatch, caplog, refused_first, include_sibling, pinned
+):
+    # The one refusal a pinned shape does not propagate: a backend release that
+    # cannot split the quantized shard. The shape is skipped with the builder's
+    # reason, exactly like an enumerated one, and its sibling is returned.
     invalid_shard = ValueError("Invalid quantized MoE configuration: misaligned expert shard")
-    refusals = []
 
     def estimate(*args, moe_tp_size, **kwargs):
         if moe_tp_size == 4:
             try:
                 raise invalid_shard
             except ValueError as cause:
-                refusal = ModelBuildRefusal(f"unsupported model/backend/GPU for KV-cache estimation: {cause}")
-                refusals.append(refusal)
-                raise refusal from cause
+                raise ModelBuildRefusal(f"unsupported model/backend/GPU for KV-cache estimation: {cause}") from cause
         return {"total_kv_size_tokens": 40000}
 
     monkeypatch.setattr(kv_estimate_mod, "estimate_kv_cache", estimate)
+    caplog.set_level("WARNING", logger="aisim.sweeper.kv_estimate")
     refused = ParallelShape(tp=8, dp=1, moe_tp=4, moe_ep=2)
     good = ParallelShape(tp=4, dp=1, moe_tp=2, moe_ep=2)
     shapes = ([refused, good] if refused_first else [good, refused]) if include_sibling else [refused]
-    with pytest.raises(ModelBuildRefusal) as error:
-        feasible_shape_tokens(shapes, pinned_shapes={refused, good}, max_seq_len=1024, **_COMMON)
-    assert error.value is refusals[0]
-    assert error.value.__cause__ is invalid_shard
-    assert "Skipped" not in caplog.text
+
+    feasible = feasible_shape_tokens(
+        shapes, pinned_shapes={refused, good} if pinned else (), max_seq_len=1024, **_COMMON
+    )
+
+    assert feasible == ({good: 40000} if include_sibling else {})
+    assert "Skipped 1 parallel shape(s)" in caplog.text
+    assert "tp=8 dp=1 moe_tp=4 moe_ep=2: Invalid quantized MoE configuration: misaligned expert shard" in caplog.text
 
 
 @pytest.mark.parametrize("refused_first", [True, False])

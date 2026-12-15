@@ -1202,14 +1202,11 @@ def test_mixed_presets_resolve_data_roots_as_without_presets(monkeypatch, pinned
         assert ("/roots/decode",) in used["gb200"]
 
 
-@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
-@pytest.mark.parametrize("include_sibling", [False, True])
-@pytest.mark.parametrize("refused_first", [False, True])
-def test_mixed_presets_preserve_quantized_hybrid_builder_refusals(
-    tmp_path, pinned_role, include_sibling, refused_first
-):
-    # Authored tiny FP8 hybrid metadata; MoE-TP4 makes a 320-wide expert
-    # shard, which the real SGLang builder rejects for its 128-element block.
+@pytest.fixture
+def tiny_fp8_moe_model(tmp_path):
+    # Authored tiny FP8 MoE metadata. MoE-TP4 makes a 320-wide expert shard:
+    # the real SGLang builder rejects it for its 128-element block, and the
+    # real vLLM builder splits it.
     (tmp_path / "config.json").write_text(
         json.dumps(
             {
@@ -1234,22 +1231,45 @@ def test_mixed_presets_preserve_quantized_hybrid_builder_refusals(
             }
         )
     )
-    refused = {"tp": 8, "moe_tp": 4, "moe_ep": 2}
-    good = {"tp": 4, "moe_tp": 2, "moe_ep": 2}
-    entries = ([refused, good] if refused_first else [good, refused]) if include_sibling else [refused]
-    config = _config(
-        model_name=str(tmp_path),
-        hardware_sku="gb300",
-        deployment_mode=["disagg"],
-        backend=["sglang"],
-        backend_version="0.5.23",
-        gpu_budget=9,
-        parallel_custom_configs_by_mode={"disagg": {pinned_role: entries}},
-    )
-    with pytest.raises(ModelBuildRefusal, match="Invalid quantized MoE configuration") as error:
-        enumerate_branches(config, max_seq_len=4096)
-    assert type(error.value.__cause__) is ValueError
-    assert "moe_tp_size=4" in str(error.value.__cause__)
+    return tmp_path
+
+
+@pytest.mark.parametrize("pinned_role", ["agg", "prefill", "decode"])
+@pytest.mark.parametrize("refused_first", [False, True])
+def test_presets_skip_a_quantized_shard_for_its_backend_only(tiny_fp8_moe_model, caplog, pinned_role, refused_first):
+    # One backend's release cannot split the quantized shard; the request is
+    # not at fault, because another backend serves the same preset. The preset
+    # is therefore skipped and logged for that backend only, as it was before
+    # builder refusals were skipped. Raising its refusal instead would abort a
+    # search that a sibling preset or the other backend completes.
+    mode = "agg" if pinned_role == "agg" else "disagg"
+    refused = ParallelShape(tp=4, dp=1, moe_tp=4, moe_ep=1)
+    good = ParallelShape(tp=2, dp=1, moe_tp=2, moe_ep=1)
+    entry = {refused: {"tp": 4, "moe_tp": 4}, good: {"tp": 2, "moe_tp": 2}}
+
+    def backends_by_preset(backends, shapes):
+        config = _config(
+            model_name=str(tiny_fp8_moe_model),
+            hardware_sku="gb300",
+            deployment_mode=[mode],
+            backend=backends,
+            backend_version={"sglang": "0.5.23"},
+            gpu_budget=6,
+            parallel_custom_configs_by_mode={mode: {pinned_role: [entry[shape] for shape in shapes]}},
+        )
+        (branch,) = enumerate_branches(config, max_seq_len=4096)
+        served = {}
+        for candidate, supported in branch.supported_backends.items():
+            worker = candidate if mode == "agg" else getattr(candidate, pinned_role)
+            served.setdefault(worker.shape, set()).update(supported)
+        return served
+
+    shapes = [refused, good] if refused_first else [good, refused]
+    caplog.set_level("WARNING", logger="aisim.sweeper.kv_estimate")
+    assert backends_by_preset(["sglang"], shapes) == {good: {"sglang"}}
+    assert "moe_tp=4 moe_ep=1: Invalid quantized MoE configuration" in caplog.text
+    assert backends_by_preset(["sglang", "vllm"], shapes) == {refused: {"vllm"}, good: {"sglang", "vllm"}}
+    assert backends_by_preset(["sglang", "vllm"], [refused]) == {refused: {"vllm"}}
 
 
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
