@@ -901,6 +901,91 @@ def tiny_dense_model(tmp_path):
 
 
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("moe_dimension", ["moe_expert", "moe_tensor"])
+@pytest.mark.parametrize("replicas", [None, {"range": {"min": 2, "max": 4, "scale": "log"}}])
+def test_mixed_presets_reserve_topology_legal_peer_width(tmp_path, pinned_role, moe_dimension, replicas):
+    # Synthetic 16-expert Mixtral: EP32 is refused by the real builder. The peer
+    # needs eight GPUs per replica from its MoE domain, even with TP/DP unset.
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["MixtralForCausalLM"],
+                "model_type": "mixtral",
+                "num_hidden_layers": 2,
+                "hidden_size": 256,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "intermediate_size": 256,
+                "num_local_experts": 16,
+                "num_experts_per_tok": 2,
+                "vocab_size": 128,
+                "max_position_embeddings": 8192,
+            }
+        )
+    )
+    peer = "decode" if pinned_role == "prefill" else "prefill"
+    peer_parallelism = {"preset": False, moe_dimension: 8}
+    if replicas is not None:
+        peer_parallelism["replicas"] = replicas
+    # One below the first reachable pair containing the refused 32-GPU preset.
+    minimum_replicas = 1 if replicas is None else 2
+    budget = 32 + 8 * minimum_replicas - 1
+    public = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                "mode": "disaggregated",
+                "model": str(tmp_path),
+                "hardware": "gb300",
+                "backend": "sglang",
+                "backend_version": "0.5.23",
+                "context_length": 4096,
+                "workers": {
+                    pinned_role: {
+                        "parallelism": {
+                            "preset": [
+                                {
+                                    "tensor": tp,
+                                    "moe_expert": tp,
+                                    "pipeline": 1,
+                                    "attention_data": 1,
+                                    "moe_tensor": 1,
+                                    "replicas": 1,
+                                }
+                                for tp in (32, 2)
+                            ]
+                        }
+                    },
+                    peer: {"parallelism": peer_parallelism},
+                },
+            },
+            "optimization": {"constraints": {"max_candidate_gpus": budget}},
+        }
+    )
+    (branch,) = enumerate_branches(recommendation_to_sweeper(public))
+    preset = ReplicaParallelConfig(ParallelShape(tp=2, dp=1, moe_tp=1, moe_ep=2), 1)
+    # Independent reference: enumerate complete pairs, then apply authored
+    # domains. Complete pairs over budget never reach capacity estimation.
+    expected = {
+        candidate
+        for candidate in enumerate_disagg_configs(is_moe=True, backend="sglang", gpu_budget=budget)
+        if getattr(candidate, pinned_role) == preset
+        and getattr(getattr(candidate, peer).shape, "moe_ep" if moe_dimension == "moe_expert" else "moe_tp") == 8
+        and (replicas is None or 2 <= getattr(candidate, peer).replicas <= 4)
+    }
+    assert expected
+    assert set(branch.parallel_configs) == expected
+    if replicas is None:
+        assert len(expected) == 8
+
+    # At the exact boundary the authored EP32 shape is reachable and its
+    # refusal must still propagate, rather than becoming a skippable shape.
+    public.optimization.constraints.max_candidate_gpus = budget + 1
+    with pytest.raises(ValueError, match="ep size cannot be larger than num_experts 16") as error:
+        enumerate_branches(recommendation_to_sweeper(public))
+    assert isinstance(error.value.__cause__, AssertionError)
+
+
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
 @pytest.mark.parametrize("capacity_source", ["blocks", "resolver", "estimated"])
 def test_mixed_shared_fixed_capacity_needs_no_performance_catalog(
     tmp_path, tiny_dense_model, pinned_role, capacity_source

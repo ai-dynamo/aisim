@@ -570,6 +570,67 @@ def _heterogeneous_disagg_configs(
     choices = search_space.parallel_independent_by_mode.get("disagg", {})
     bounds = search_space.parallel_independent_log_ranges_by_mode.get("disagg", {})
     per_role: dict[str, list[ReplicaParallelConfig]] = {}
+
+    @cache
+    def capacity_roots(role):
+        return _estimator_root_kwargs(search_space, role, backend)
+
+    @cache
+    def role_roots(role):
+        # Estimated pools must read hardware from the same selected dataset as
+        # capacity sizing: an explicit pin overrides even named systems roots.
+        # Fixed pools retain hardware-only preflight without composing a catalog.
+        estimated = (
+            search_space.fpm_profile is None
+            and _role_runtime(search_space, backend, role)[3] is None
+            and fixed_capacity_resolver is None
+        )
+        return (
+            capacity_roots(role)
+            if estimated
+            else _estimator_root_kwargs(search_space, role, backend, resolve_dataset=False)
+        )
+
+    def minimum_role_gpus(role):
+        role_choices = {
+            name.removeprefix(f"{role}_"): values for name, values in choices.items() if name.startswith(f"{role}_")
+        }
+        role_bounds = {
+            name.removeprefix(f"{role}_"): values for name, values in bounds.items() if name.startswith(f"{role}_")
+        }
+        if not pinned_roles.get(role) and not role_choices and not role_bounds:
+            return 1  # Every default topology menu includes the one-GPU worker.
+        mh = resolve_model_hardware(search_space.model_name, role_hardware[role], backend=backend, **role_roots(role))
+        if entries := pinned_roles.get(role):
+            candidates = [_replica_from_dict(entry) for entry in entries]
+            candidates = [
+                config
+                for config in candidates
+                if config.shape
+                in enumerate_worker_shapes(
+                    is_moe=mh.is_moe,
+                    backend=backend,
+                    gpus_per_worker=config.shape.gpus_per_worker,
+                    enable_wideep=mh.enable_wideep,
+                    allow_hybrid=True,
+                )
+            ]
+        else:
+            replicas = (
+                role_bounds["replicas"][0] if "replicas" in role_bounds else min(role_choices.get("replicas") or (1,))
+            )
+            candidates = [
+                ReplicaParallelConfig(shape, replicas)
+                for width in _DEFAULT_GPUS_PER_WORKER
+                for shape in enumerate_worker_shapes(
+                    is_moe=mh.is_moe, backend=backend, gpus_per_worker=width, enable_wideep=mh.enable_wideep
+                )
+            ]
+        return min(
+            (config.total_gpus for config in candidates if matches_parallel_domains(config, role_choices, role_bounds)),
+            default=search_space.gpu_budget + 1,
+        )
+
     # Validate authored presets first so automatic sizing reserves a feasible
     # peer, rather than one that topology or capacity checks will discard.
     roles = (
@@ -598,13 +659,7 @@ def _heterogeneous_disagg_configs(
         if candidate_configs is None and role_candidates is not None:
             # A preset that leaves no room for even the peer's minimum authored
             # allocation is unreachable, just like an over-budget complete pair.
-            peer_minimum = math.prod(
-                bounds[f"{peer}_{name}"][0]
-                if f"{peer}_{name}" in bounds
-                else min(choices.get(f"{peer}_{name}") or (1,))
-                for name in ("replicas", "tp", "pp", "attention_dp")
-            )
-            role_budget -= peer_minimum
+            role_budget -= minimum_role_gpus(peer)
             role_candidates = [config for config in role_candidates if config.total_gpus <= role_budget]
             if not role_candidates:
                 per_role[role] = []
@@ -644,10 +699,8 @@ def _heterogeneous_disagg_configs(
                     else None
                 ),
                 **_engine_memory_kwargs(search_space),
-                **_estimator_root_kwargs(search_space, role, backend, resolve_dataset=False),
-                capacity_systems_paths=lambda role=role: _estimator_root_kwargs(search_space, role, backend)[
-                    "systems_paths"
-                ],
+                **role_roots(role),
+                capacity_systems_paths=lambda role=role: capacity_roots(role)["systems_paths"],
                 **(
                     {"config_filter": lambda config: matches_parallel_domains(config, role_choices, role_bounds)}
                     if role_choices or role_bounds

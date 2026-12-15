@@ -496,13 +496,16 @@ def test_init_source_reaches_native_prediction(native_dataset, monkeypatch, over
     assert model.predict_prefill_latency(1, 4) >= 7.0  # the published 7 ms attention measurement is consumed
 
 
-@pytest.mark.parametrize("source", ["local", "saved"])
+@pytest.mark.parametrize(
+    "source,named_roots", [("local", False), ("saved", False), ("local", True), ("environment", True)]
+)
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
 def test_mixed_recommendation_sizes_from_selected_dataset_offline(
     native_dataset,  # noqa: F811
     monkeypatch,
     source,
     pinned_role,
+    named_roots,
 ):
     from aisim.config import CoreRecommendationConfig
     from aisim.recommend import recommendation_to_sweeper
@@ -523,6 +526,15 @@ def test_mixed_recommendation_sizes_from_selected_dataset_offline(
             ensure_mod.pin_from_environment(),
             transport=FakeTransport(_tree(published)),
         )
+        if source == "environment":
+            monkeypatch.setenv("AISIM_DATASET", f"{REPO}@{SHA}")
+    roots = systems.parent / "named-systems"
+    if named_roots:
+        from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+        roots.mkdir()
+        shutil.copyfile(PACKAGED_SYSTEMS_DIR / "h100_sxm.yaml", roots / "h100_sxm.yaml")
+        assert not perf_database.load_system_spec("h200_sxm", systems_paths=[str(roots)])
     shutil.rmtree(systems / "data")
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
@@ -541,6 +553,7 @@ def test_mixed_recommendation_sizes_from_selected_dataset_offline(
                 "hardware": config.system,
                 "backend": config.backend,
                 "context_length": 16,
+                "systems_paths": [str(roots)] if named_roots else None,
                 "workers": {
                     role: {
                         "parallelism": {
