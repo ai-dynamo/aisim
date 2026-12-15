@@ -900,12 +900,9 @@ def tiny_dense_model(tmp_path):
     return model
 
 
-@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
-@pytest.mark.parametrize("moe_dimension", ["moe_expert", "moe_tensor"])
-@pytest.mark.parametrize("replicas", [None, {"range": {"min": 2, "max": 4, "scale": "log"}}])
-def test_mixed_presets_reserve_topology_legal_peer_width(tmp_path, pinned_role, moe_dimension, replicas):
-    # Synthetic 16-expert Mixtral: EP32 is refused by the real builder. The peer
-    # needs eight GPUs per replica from its MoE domain, even with TP/DP unset.
+@pytest.fixture
+def tiny_moe_model(tmp_path):
+    # Synthetic 16-expert Mixtral: EP32 is refused by the real builder.
     (tmp_path / "config.json").write_text(
         json.dumps(
             {
@@ -923,6 +920,14 @@ def test_mixed_presets_reserve_topology_legal_peer_width(tmp_path, pinned_role, 
             }
         )
     )
+    return tmp_path
+
+
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("moe_dimension", ["moe_expert", "moe_tensor"])
+@pytest.mark.parametrize("replicas", [None, {"range": {"min": 2, "max": 4, "scale": "log"}}])
+def test_mixed_presets_reserve_topology_legal_peer_width(tiny_moe_model, pinned_role, moe_dimension, replicas):
+    # The peer needs eight GPUs per replica from its MoE domain, even with TP/DP unset.
     peer = "decode" if pinned_role == "prefill" else "prefill"
     peer_parallelism = {"preset": False, moe_dimension: 8}
     if replicas is not None:
@@ -934,7 +939,7 @@ def test_mixed_presets_reserve_topology_legal_peer_width(tmp_path, pinned_role, 
         {
             "engine": {
                 "mode": "disaggregated",
-                "model": str(tmp_path),
+                "model": str(tiny_moe_model),
                 "hardware": "gb300",
                 "backend": "sglang",
                 "backend_version": "0.5.23",
@@ -986,48 +991,91 @@ def test_mixed_presets_reserve_topology_legal_peer_width(tmp_path, pinned_role, 
 
 
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
-@pytest.mark.parametrize("capacity_source", ["blocks", "resolver", "estimated"])
+@pytest.mark.parametrize("preset_widths", [(4, 32), (32, 4)])
+def test_mixed_budget_diagnostic_stops_before_unreachable_wider_preset(tiny_moe_model, pinned_role, preset_widths):
+    peer = "decode" if pinned_role == "prefill" else "prefill"
+    public = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                "mode": "disaggregated",
+                "model": str(tiny_moe_model),
+                "hardware": "gb300",
+                "backend": "sglang",
+                "backend_version": "0.5.23",
+                "context_length": 4096,
+                "workers": {
+                    pinned_role: {
+                        "parallelism": {
+                            "preset": [
+                                {
+                                    "tensor": tp,
+                                    "pipeline": 1,
+                                    "attention_data": 1,
+                                    "moe_tensor": 1,
+                                    "moe_expert": tp,
+                                    "replicas": 1,
+                                }
+                                for tp in preset_widths
+                            ]
+                        }
+                    },
+                    peer: {"parallelism": {"preset": False, "tensor": 1, "attention_data": 1, "moe_expert": 1}},
+                },
+            },
+            "optimization": {"constraints": {"max_candidate_gpus": 4}},
+        }
+    )
+    # TP4 + TP1 is KV-feasible and needs five GPUs. Building EP32 instead
+    # would mask this useful budget witness with the real builder's assertion.
+    with pytest.raises(NoViableParallelConfig, match="used_gpus=5 exceeds gpu_budget=4"):
+        enumerate_branches(recommendation_to_sweeper(public))
+
+
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("capacity_source", ["blocks", "blocks-default", "resolver", "estimated"])
+@pytest.mark.parametrize("backend", ["vllm", "sglang", "trtllm"])
 def test_mixed_shared_fixed_capacity_needs_no_performance_catalog(
-    tmp_path, tiny_dense_model, pinned_role, capacity_source
+    tmp_path, tiny_dense_model, pinned_role, capacity_source, backend
 ):
     systems = tmp_path / "systems"
     systems.mkdir()
     shutil.copyfile(PACKAGED_SYSTEMS_DIR / "gb300.yaml", systems / "gb300.yaml")
     with pytest.raises(NoPerfDatabase):
-        resolve_backend_version("gb300", "vllm", systems_paths=[str(systems)])
+        resolve_backend_version("gb300", backend, systems_paths=[str(systems)])
     capacities = (
         {
             f"{role}_{key}": value
             for role in ("prefill", "decode")
-            for key, value in (("num_gpu_blocks", 128), ("block_size", 64))
+            for key, value in (("num_gpu_blocks", 128), ("block_size", 64 if capacity_source == "blocks" else None))
         }
-        if capacity_source == "blocks"
+        if capacity_source in {"blocks", "blocks-default"}
         else {}
     )
     config = _config(
         model_name=str(tiny_dense_model),
         hardware_sku="gb300",
         systems_paths=[str(systems)],
-        backend=["vllm"],
+        backend=[backend],
         deployment_mode=["disagg"],
         gpu_budget=2,
         parallel_custom_configs_by_mode={"disagg": {pinned_role: [{"tp": 1}]}},
         **capacities,
     )
+    max_seq_len = 64 if capacity_source == "blocks-default" else 4096
     if capacity_source == "estimated":
         with pytest.raises(NoViableParallelConfig):
-            enumerate_branches(config, max_seq_len=4096)
+            enumerate_branches(config, max_seq_len=max_seq_len)
         return
 
     kwargs = {"fixed_capacity_resolver": lambda backend, role, shape: 8192} if capacity_source == "resolver" else {}
-    (branch,) = enumerate_branches(config, max_seq_len=4096, **kwargs)
+    (branch,) = enumerate_branches(config, max_seq_len=max_seq_len, **kwargs)
 
     assert branch.parallel_configs == (_DISAGG_DP1_CFG,)
-    assert branch.supported_backends[_DISAGG_DP1_CFG] == frozenset({"vllm"})
+    assert branch.supported_backends[_DISAGG_DP1_CFG] == frozenset({backend})
 
 
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
-@pytest.mark.parametrize("capacity_source", ["blocks", "resolver", "estimated", "resolver_fallback"])
+@pytest.mark.parametrize("capacity_source", ["blocks", "blocks-default", "resolver", "estimated", "resolver_fallback"])
 @pytest.mark.parametrize("systems_paths", [None, ["default"]])
 def test_mixed_fixed_capacity_defers_saved_catalog_lookup(
     monkeypatch, tmp_path, tiny_dense_model, pinned_role, capacity_source, systems_paths
@@ -1063,9 +1111,11 @@ def test_mixed_fixed_capacity_defers_saved_catalog_lookup(
             "timing": {"type": "fixed", "prefill_ms": 1, "decode_ms": 1},
         },
     }
-    if capacity_source == "blocks":
+    if capacity_source in {"blocks", "blocks-default"}:
         for worker in workers.values():
-            worker["kv_cache"] = {"capacity": {"type": "fixed", "blocks": 128}, "block_size": 64}
+            worker["kv_cache"] = {"capacity": {"type": "fixed", "blocks": 128}}
+            if capacity_source == "blocks":
+                worker["kv_cache"]["block_size"] = 64
     public = CoreRecommendationConfig.model_validate(
         {
             "engine": {
@@ -1093,6 +1143,94 @@ def test_mixed_fixed_capacity_defers_saved_catalog_lookup(
     kwargs = {"fixed_capacity_resolver": lambda backend, role, shape: 8192} if capacity_source == "resolver" else {}
     (branch,) = enumerate_branches(lowered, **kwargs)
     assert branch.parallel_configs == (_DISAGG_DP1_CFG,)
+
+
+@pytest.mark.parametrize("block_size", [None, 64])
+def test_offline_mixed_recommendation_replays_learned_fixed_pool(
+    monkeypatch, tmp_path, tiny_dense_model, supervised_child_budget, block_size
+):
+    from aisim.recommend import run_recommendation
+    from aisim.runner import EngineReplayRunnerFactory
+    from aisim.sweeper.result import CandidateStatus
+    from aisim_core.data.config import InitConfig, save_config
+
+    for name in (
+        "AISIM_DATASET",
+        "AISIM_DATA_LOCAL",
+        "AISIM_DATA_CATEGORIES",
+        "AISIM_OP_LATENCY_LOCAL",
+        "AISIM_OP_LATENCY_DATASET",
+        "AICONFIGURATOR_SYSTEMS_PATH",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "data-cache"))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setenv("_AISIM_SUPERVISED_BUDGET", supervised_child_budget)
+    save_config(InitConfig(repo="ai-dynamo/aisim-data", revision="1" * 40))
+    artifact = tmp_path / "decode.json"
+    # Synthetic constant timing tests local-artifact wiring, not prediction accuracy.
+    artifact.write_text(
+        json.dumps(
+            {
+                "schema": "aic_fpm_learned_forward_perf",
+                "schema_version": 1,
+                "worker_type": "decode",
+                "target": "ms",
+                "features": ["num_decode_requests"],
+                "stores": {"pure_decode": {"baseline": 2.0, "trees": []}},
+                "metadata": {},
+            }
+        )
+    )
+    workers = {
+        role: {
+            "parallelism": {
+                "preset": [
+                    {"tensor": 1, "pipeline": 1, "attention_data": 1, "moe_tensor": 1, "moe_expert": 1, "replicas": 1}
+                ]
+            }
+            if role == "prefill"
+            else {"preset": "default"},
+            "scheduler": {"max_batched_tokens": 64, "max_sequences": 1},
+            "kv_cache": {
+                "capacity": {"type": "fixed", "blocks": 128},
+                **({"block_size": block_size} if block_size is not None else {}),
+            },
+            "timing": {"type": "fixed", "prefill_ms": 1, "decode_ms": 1}
+            if role == "prefill"
+            else {
+                "estimation_mode": "fpm_learned",
+                "estimator_config": {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}},
+            },
+        }
+        for role in ("prefill", "decode")
+    }
+    public = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                "mode": "disaggregated",
+                "model": str(tiny_dense_model),
+                "hardware": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": "0.19.0",
+                "context_length": 256,
+                "workers": workers,
+            },
+            "traffic": {
+                "source": {"type": "synthetic", "input_tokens": 16, "output_tokens": 8},
+                "load": {"type": "concurrency", "concurrency": 1},
+                "stop": {"requests": 2},
+            },
+            "optimization": {"constraints": {"max_candidate_gpus": 2}},
+            "optimizer": {"algorithm": "random", "max_trials": 1, "parallelism": 1, "seed": 42},
+        }
+    )
+    result = run_recommendation(public, stack="engine", runner_factory=EngineReplayRunnerFactory(), show_progress=False)
+    (candidate,) = result.candidates
+    assert candidate.status == CandidateStatus.FEASIBLE, candidate.reason
+    assert candidate.metrics["total_output_tokens"] == 16
+    for role in ("prefill", "decode"):
+        assert candidate.prediction_config["engine"]["workers"][role]["kv_cache"]["block_size"] == 64
 
 
 @pytest.fixture

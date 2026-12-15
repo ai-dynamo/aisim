@@ -26,7 +26,7 @@ from functools import cache
 from heapq import merge
 from typing import Any
 
-from aisim.config.engine import PREFILL_INTERVAL_FIELDS
+from aisim.config.engine import PREFILL_INTERVAL_FIELDS, resolve_block_size
 from aisim_core._native import validate_afd_attention_tp, validate_afd_routing_location
 
 from .afd_parallel import (
@@ -508,8 +508,8 @@ def _role_runtime(search_space, backend: str, role: str) -> tuple[int, int, floa
     concrete_memory = [float(value) for value in memory_values if value is not None]
     default_memory = 0.88 if backend == "sglang" else 0.9
     block_values = block_size if isinstance(block_size, list) else [block_size]
-    concrete_blocks = [int(value) for value in block_values if value is not None]
-    fixed_tokens = int(blocks) * min(concrete_blocks) if blocks is not None and concrete_blocks else None
+    concrete_blocks = [resolve_block_size(backend, value) for value in block_values]
+    fixed_tokens = int(blocks) * min(concrete_blocks) if blocks is not None else None
     return (
         int(search_space.engine_integer_log_ranges.get(token_name, [0, max(tokens)])[1]),
         int(search_space.engine_integer_log_ranges.get(sequence_name, [0, max(sequences)])[1]),
@@ -1396,10 +1396,39 @@ def enumerate_branches(
                         candidates = _mixed_budget_candidates(ss, backend, custom_by_role)
                         if not candidates:
                             continue
-                        probe_space = ss.model_copy(update={"gpu_budget": max(c.total_gpus for c in candidates)})
-                        legal = _legal_parallel_configs(
-                            probe_space, deployment_mode, backend, shared_context, candidates, fixed_capacity_resolver
-                        )
+                        # Keep each preset's automatic menu together, preserving
+                        # shape-refusal diagnostics and sharing its KV sizing.
+                        # Groups enter in minimum-GPU order so a wider preset
+                        # cannot hide a smaller feasible budget witness.
+                        by_preset = {}
+                        for candidate in sorted(candidates, key=lambda c: c.total_gpus):
+                            key = tuple(getattr(candidate, role) for role in custom_by_role)
+                            by_preset.setdefault(key, []).append(candidate)
+                        best = None
+                        for group in by_preset.values():
+                            if best is not None and group[0].total_gpus >= best.total_gpus:
+                                break
+                            probe_space = ss.model_copy(update={"gpu_budget": group[-1].total_gpus})
+                            try:
+                                legal = _legal_parallel_configs(
+                                    probe_space,
+                                    deployment_mode,
+                                    backend,
+                                    shared_context,
+                                    group,
+                                    fixed_capacity_resolver,
+                                )
+                            except NoViableParallelConfig:
+                                continue
+                            legal = [
+                                cfg
+                                for cfg in legal
+                                if _runner_supports_parallel_config(runner_capabilities, deployment_mode, cfg)
+                            ]
+                            best = min(
+                                legal + ([best] if best is not None else []), key=lambda c: c.total_gpus, default=None
+                            )
+                        legal = [best] if best is not None else []
                     except (NoPerfDatabase, NoViableParallelConfig):
                         continue
                     over_budget.extend(

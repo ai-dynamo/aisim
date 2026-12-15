@@ -67,6 +67,10 @@ class IllegalParallelShape(ValueError):
     """The model cannot be split into this parallel shape (e.g. heads % tp != 0)."""
 
 
+class QuantizedShardRejection(IllegalParallelShape):
+    """A quantized MoE shard is illegal; single-shape load sizing has no capacity."""
+
+
 def _shape_label(shape: ParallelShape) -> str:
     label = f"tp={shape.tp} dp={shape.dp} moe_tp={shape.moe_tp} moe_ep={shape.moe_ep}"
     return label if shape.pp == 1 else f"{label} pp={shape.pp}"
@@ -236,7 +240,9 @@ def estimate_kv_tokens(
         # estimate. A rejected quantized shard never reached memory sizing.
         if "no KV budget" in msg:
             return None
-        if "Invalid quantized MoE configuration" in msg or _TP_DIVISIBILITY.search(msg):
+        if "Invalid quantized MoE configuration" in msg:
+            raise QuantizedShardRejection(str(exc.__cause__ or exc).strip()) from exc
+        if _TP_DIVISIBILITY.search(msg):
             raise IllegalParallelShape(str(exc.__cause__ or exc).strip()) from exc
         raise
     return int(est["total_kv_size_tokens"])
