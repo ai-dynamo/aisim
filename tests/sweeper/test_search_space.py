@@ -286,6 +286,7 @@ def test_heterogeneous_disagg_enumerates_each_role_on_its_effective_hardware(mon
         role_runtime=None,
         role_max_seq_len=None,
         systems_paths=None,
+        capacity_systems_paths=None,
     ):
         calls.append((hardware, deployment_mode, backend_version, role_runtime, role_max_seq_len, worker_type))
         return [_AGG_CFG if hardware == "h200_sxm" else _DP8_CFG]
@@ -826,7 +827,10 @@ def mixed_parallel_config(monkeypatch):
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
 @pytest.mark.parametrize("heterogeneous", [False, True])
 @pytest.mark.parametrize("replicas", [1, 2])
-def test_mixed_automatic_workers_fit_beside_role_presets(tmp_path, pinned_role, heterogeneous, replicas):
+@pytest.mark.parametrize("unreachable_preset", [False, True])
+def test_mixed_automatic_workers_fit_beside_role_presets(
+    tmp_path, pinned_role, heterogeneous, replicas, unreachable_preset
+):
     # Authored tiny Mixtral metadata, with the real builder's eight-expert limit.
     # Capacity is ample; this checks topology reachability, not timing accuracy.
     (tmp_path / "config.json").write_text(
@@ -847,6 +851,10 @@ def test_mixed_automatic_workers_fit_beside_role_presets(tmp_path, pinned_role, 
         )
     )
     preset = ReplicaParallelConfig(ParallelShape(tp=2, dp=1, moe_tp=1, moe_ep=2), replicas)
+    entries = [{"tp": 2, "moe_ep": 2, "replicas": replicas}]
+    if unreachable_preset:
+        # EP16 exceeds the model's eight experts, but cannot coexist with a peer.
+        entries.insert(0, {"tp": 16, "moe_ep": 16, "replicas": 1})
     config = _config(
         model_name=str(tmp_path),
         hardware_sku="gb300",
@@ -855,7 +863,7 @@ def test_mixed_automatic_workers_fit_beside_role_presets(tmp_path, pinned_role, 
         backend_version="0.5.23",
         deployment_mode=["disagg"],
         gpu_budget=16,
-        parallel_custom_configs_by_mode={"disagg": {pinned_role: [{"tp": 2, "moe_ep": 2, "replicas": replicas}]}},
+        parallel_custom_configs_by_mode={"disagg": {pinned_role: entries}},
     )
 
     (branch,) = enumerate_branches(config, max_seq_len=4096)
@@ -870,9 +878,8 @@ def test_mixed_automatic_workers_fit_beside_role_presets(tmp_path, pinned_role, 
     assert set(branch.parallel_configs) == expected
 
 
-@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
-@pytest.mark.parametrize("capacity_source", ["blocks", "resolver", "estimated"])
-def test_mixed_shared_fixed_capacity_needs_no_performance_catalog(tmp_path, pinned_role, capacity_source):
+@pytest.fixture
+def tiny_dense_model(tmp_path):
     model = tmp_path / "model"
     model.mkdir()
     (model / "config.json").write_text(
@@ -890,6 +897,14 @@ def test_mixed_shared_fixed_capacity_needs_no_performance_catalog(tmp_path, pinn
             }
         )
     )
+    return model
+
+
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("capacity_source", ["blocks", "resolver", "estimated"])
+def test_mixed_shared_fixed_capacity_needs_no_performance_catalog(
+    tmp_path, tiny_dense_model, pinned_role, capacity_source
+):
     systems = tmp_path / "systems"
     systems.mkdir()
     shutil.copyfile(PACKAGED_SYSTEMS_DIR / "gb300.yaml", systems / "gb300.yaml")
@@ -905,7 +920,7 @@ def test_mixed_shared_fixed_capacity_needs_no_performance_catalog(tmp_path, pinn
         else {}
     )
     config = _config(
-        model_name=str(model),
+        model_name=str(tiny_dense_model),
         hardware_sku="gb300",
         systems_paths=[str(systems)],
         backend=["vllm"],
@@ -924,6 +939,66 @@ def test_mixed_shared_fixed_capacity_needs_no_performance_catalog(tmp_path, pinn
 
     assert branch.parallel_configs == (_DISAGG_DP1_CFG,)
     assert branch.supported_backends[_DISAGG_DP1_CFG] == frozenset({"vllm"})
+
+
+@pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+@pytest.mark.parametrize("capacity_source", ["blocks", "resolver", "estimated", "resolver_fallback"])
+def test_mixed_fixed_capacity_defers_saved_catalog_lookup(
+    monkeypatch, tmp_path, tiny_dense_model, pinned_role, capacity_source
+):
+    from aisim_core.data.config import InitConfig, save_config
+    from aisim_core.data.ensure import MissingDataError
+
+    for name in ("AISIM_DATASET", "AISIM_DATA_LOCAL", "AISIM_DATA_CATEGORIES", "AICONFIGURATOR_SYSTEMS_PATH"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "data-cache"))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    # This revision has never been cached; the release-default catalog remains available.
+    save_config(InitConfig(repo="ai-dynamo/aisim-data", revision="1" * 40))
+    automatic_role = "decode" if pinned_role == "prefill" else "prefill"
+    workers = {
+        pinned_role: {
+            "parallelism": {
+                "preset": [
+                    {"tensor": 1, "pipeline": 1, "attention_data": 1, "moe_tensor": 1, "moe_expert": 1, "replicas": 1}
+                ]
+            },
+            "timing": {"estimation_mode": "fpm_interpolation"},
+        },
+        automatic_role: {
+            "parallelism": {"preset": "default"},
+            "timing": {"type": "fixed", "prefill_ms": 1, "decode_ms": 1},
+        },
+    }
+    if capacity_source == "blocks":
+        for worker in workers.values():
+            worker["kv_cache"] = {"capacity": {"type": "fixed", "blocks": 128}, "block_size": 64}
+    public = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                "mode": "disaggregated",
+                "model": str(tiny_dense_model),
+                "hardware": "gb300",
+                "backend": "vllm",
+                "context_length": 4096,
+                "workers": workers,
+            },
+            "optimization": {"constraints": {"max_candidate_gpus": 2}},
+        }
+    )
+    lowered = recommendation_to_sweeper(public)
+    if capacity_source in {"estimated", "resolver_fallback"}:
+        kwargs = (
+            {"fixed_capacity_resolver": lambda backend, role, shape: None}
+            if capacity_source == "resolver_fallback"
+            else {}
+        )
+        with pytest.raises(MissingDataError):
+            enumerate_branches(lowered, **kwargs)
+        return
+    kwargs = {"fixed_capacity_resolver": lambda backend, role, shape: 8192} if capacity_source == "resolver" else {}
+    (branch,) = enumerate_branches(lowered, **kwargs)
+    assert branch.parallel_configs == (_DISAGG_DP1_CFG,)
 
 
 @pytest.fixture
@@ -964,6 +1039,54 @@ def dp1_only_builder(monkeypatch):
 
     monkeypatch.setattr(KVCacheEstimator, "from_request", classmethod(build))
     return cause
+
+
+@pytest.mark.parametrize(
+    "role,heterogeneous",
+    [("aggregated", False), ("prefill", False), ("decode", False), ("prefill", True), ("decode", True)],
+)
+@pytest.mark.parametrize("allow_dp1", [False, True])
+def test_independent_topology_preserves_builder_diagnostic(dp1_only_builder, role, heterogeneous, allow_dp1):
+    workers = {name: {} for name in (("aggregated",) if role == "aggregated" else ("prefill", "decode"))}
+    workers[role] = {
+        "parallelism": {
+            "preset": False,
+            "tensor": 1,
+            "pipeline": 1,
+            "attention_data": {"choices": [1, 2]} if allow_dp1 else 2,
+            "moe_tensor": 1,
+            "moe_expert": {"choices": [1, 2]} if allow_dp1 else 2,
+            "replicas": 1,
+        }
+    }
+    if heterogeneous:
+        workers["decode"]["hardware"] = "b200_sxm"
+    public = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                "mode": "aggregated" if role == "aggregated" else "disaggregated",
+                "model": "model",
+                "hardware": "gb300",
+                "backend": "sglang",
+                "backend_version": "0.5.23",
+                "context_length": 4096,
+                "workers": workers,
+            },
+            "optimization": {"constraints": {"max_candidate_gpus": 4}},
+        }
+    )
+    lowered = recommendation_to_sweeper(public)
+    if not allow_dp1:
+        with pytest.raises(ModelBuildRefusal, match="requires attention_dp_size=1") as error:
+            enumerate_branches(lowered)
+        assert error.value.__cause__ is dp1_only_builder
+        return
+    (branch,) = enumerate_branches(lowered)
+    assert branch.parallel_configs
+    selected_role = "agg" if role == "aggregated" else role
+    assert all(
+        search_space_module._parallel_role(config, selected_role).shape.dp == 1 for config in branch.parallel_configs
+    )
 
 
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])

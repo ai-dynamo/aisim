@@ -461,9 +461,12 @@ def _engine_memory_kwargs(search_space):
     }
 
 
-def _estimator_root_kwargs(search_space, role, backend):
+def _estimator_root_kwargs(search_space, role, backend, *, resolve_dataset=True):
     paths = search_space.systems_paths_for(role)
     from .forward_pass_estimator import resolve_systems_paths
+
+    if not resolve_dataset:
+        return {"systems_paths": list(resolve_systems_paths(paths))}
 
     controls = search_space.role_estimator_controls.get(role, {})
     dataset_config = {
@@ -553,6 +556,8 @@ def _heterogeneous_disagg_configs(
 
     pinned_roles = search_space.parallel_custom_configs_by_mode.get("disagg", {})
     complete_pins = search_space.parallel_configs_by_mode.get("disagg", search_space.parallel_configs)
+    choices = search_space.parallel_independent_by_mode.get("disagg", {})
+    bounds = search_space.parallel_independent_log_ranges_by_mode.get("disagg", {})
     per_role: dict[str, list[ReplicaParallelConfig]] = {}
     # Validate authored presets first so automatic sizing reserves a feasible
     # peer, rather than one that topology or capacity checks will discard.
@@ -572,11 +577,34 @@ def _heterogeneous_disagg_configs(
             else None
         )
         role_budget = search_space.gpu_budget
+        peer = "decode" if role == "prefill" else "prefill"
+        role_choices = {
+            name.removeprefix(f"{role}_"): values for name, values in choices.items() if name.startswith(f"{role}_")
+        }
+        role_bounds = {
+            name.removeprefix(f"{role}_"): values for name, values in bounds.items() if name.startswith(f"{role}_")
+        }
+        if candidate_configs is None and role_candidates is not None:
+            # A preset that leaves no room for even the peer's minimum authored
+            # allocation is unreachable, just like an over-budget complete pair.
+            peer_minimum = math.prod(
+                bounds[f"{peer}_{name}"][0]
+                if f"{peer}_{name}" in bounds
+                else min(choices.get(f"{peer}_{name}") or (1,))
+                for name in ("replicas", "tp", "pp", "attention_dp")
+            )
+            role_budget -= peer_minimum
+            role_candidates = [config for config in role_candidates if config.total_gpus <= role_budget]
+            if not role_candidates:
+                per_role[role] = []
+                continue
         if role_candidates is None:
             # Never build an automatic worker that cannot share the budget
             # with even the smallest peer preset (including its replicas).
-            peer = "decode" if role == "prefill" else "prefill"
             if pinned_roles.get(peer):
+                if not per_role[peer]:
+                    per_role[role] = []
+                    continue
                 role_budget -= min(config.total_gpus for config in per_role[peer])
             if role_budget <= 0:
                 per_role[role] = []
@@ -605,7 +633,15 @@ def _heterogeneous_disagg_configs(
                     else None
                 ),
                 **_engine_memory_kwargs(search_space),
-                **_estimator_root_kwargs(search_space, role, backend),
+                **_estimator_root_kwargs(search_space, role, backend, resolve_dataset=False),
+                capacity_systems_paths=lambda role=role: _estimator_root_kwargs(search_space, role, backend)[
+                    "systems_paths"
+                ],
+                **(
+                    {"config_filter": lambda config: matches_parallel_domains(config, role_choices, role_bounds)}
+                    if role_choices or role_bounds
+                    else {}
+                ),
                 **(
                     {
                         "fpm_profile": search_space.fpm_profile,
@@ -842,6 +878,8 @@ def _legal_parallel_configs(
             fixed_capacity_resolver=fixed_capacity_resolver,
         )
     role = "agg" if deployment_mode == "agg" else "prefill"
+    choices = search_space.parallel_independent_by_mode.get(deployment_mode, {})
+    bounds = search_space.parallel_independent_log_ranges_by_mode.get(deployment_mode, {})
     return parallel_configs_for(
         search_space.model_name,
         search_space.hardware_sku_for(role),
@@ -862,6 +900,11 @@ def _legal_parallel_configs(
             else {}
         ),
         role_max_seq_len=_context_by_role(search_space, deployment_mode, max_seq_len),
+        **(
+            {"config_filter": lambda config: matches_parallel_domains(config, choices, bounds)}
+            if choices or bounds
+            else {}
+        ),
         **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
         **_engine_memory_kwargs(search_space),
         **_estimator_root_kwargs(search_space, role, backend),
