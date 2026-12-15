@@ -95,6 +95,8 @@ def validate_afd_worker(worker):
         raise ValueError("scheduler.chunked_prefill_size is unsupported for AFD; use afd.chunked_prefill_size")
     if scheduler is not None and getattr(scheduler, "scheduler_select_time_ms", 0.0):
         raise ValueError("scheduler.scheduler_select_time_ms is unsupported for AFD")
+    if scheduler is not None and getattr(scheduler, "reserved_decode_tokens", None) is not None:
+        raise ValueError("reserved_decode_tokens requires native disaggregated decode with backend=sglang")
     if scheduler is not None and (
         getattr(scheduler, "prefill_schedule_interval", 1) not in (None, 1)
         or getattr(scheduler, "async_scheduling", None) is not None

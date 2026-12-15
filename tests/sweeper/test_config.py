@@ -151,6 +151,22 @@ def test_decode_reserve_rejects_afd_sweeps(role, message):
         SearchSpace(**values, decode_reserved_decode_tokens=0)
 
 
+def test_decode_reserve_rejects_nested_afd_worker_scheduler_reserve():
+    values = _search_space(
+        backend=["sglang"],
+        deployment_mode=["disagg"],
+        afd_roles={
+            "decode": {
+                "type": "afd",
+                "afd": {"tp_a": 1, "a_batch_size": 8},
+                "scheduler": {"reserved_decode_tokens": 0},
+            }
+        },
+    )
+    with pytest.raises(ValidationError, match="reserved_decode_tokens requires native disaggregated decode"):
+        SearchSpace(**values)
+
+
 @pytest.mark.parametrize("modes", [["disagg"], ["agg", "disagg"]])
 @pytest.mark.parametrize(
     ("overrides", "message"),
