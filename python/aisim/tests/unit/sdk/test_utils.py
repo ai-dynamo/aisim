@@ -17,6 +17,7 @@ import pytest
 
 from aisim_core.sdk import common, config, hf_model_files, utils
 from aisim_core.sdk.backends.base_backend import BaseBackend
+from aisim_core.sdk.errors import InvalidEngineConfigurationError
 from aisim_core.sdk.models import Gemma4MixModel, HybridMoEModel
 from aisim_core.sdk.utils import (
     _parse_hf_config_json,
@@ -1228,6 +1229,72 @@ class TestParseHFConfig:
         assert vision.partial_rotary_factor == 1.0
         assert vision.standardize is True
 
+    @pytest.mark.parametrize("omitted", ["num_experts", "top_k_experts", "both"])
+    def test_gemma4_enabled_moe_block_without_routed_experts_raises(self, omitted):
+        """enable_moe_block=true with no routing must not normalize to a dense checkpoint."""
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        text = hf_config["text_config"]
+        text["enable_moe_block"] = True
+        if omitted in ("num_experts", "both"):
+            del text["num_experts"]
+        if omitted in ("top_k_experts", "both"):
+            del text["top_k_experts"]
+        with pytest.raises(InvalidEngineConfigurationError, match="enable_moe_block"):
+            _parse_hf_config_json(hf_config)
+
+    def test_gemma4_enabled_moe_block_with_zero_routed_experts_raises(self):
+        """Explicit zero expert counts normalize like absent ones, so they need the same guard."""
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        text = hf_config["text_config"]
+        text["enable_moe_block"] = True
+        text["num_experts"] = 0
+        text["top_k_experts"] = 0
+        with pytest.raises(InvalidEngineConfigurationError, match="enable_moe_block"):
+            _parse_hf_config_json(hf_config)
+
+    def test_gemma4_disabled_moe_block_without_routed_experts_stays_dense(self):
+        """Dense Gemma 4 checkpoints set enable_moe_block=false and omit routing."""
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        text = hf_config["text_config"]
+        text["enable_moe_block"] = False
+        del text["num_experts"]
+        del text["top_k_experts"]
+
+        result = _parse_hf_config_json(hf_config)
+
+        assert result["num_experts"] == 0
+        assert result["topk"] == 0
+
+    @pytest.mark.parametrize("omitted", ["num_experts", "top_k_experts", "both"])
+    def test_gemma4_second_mlp_alias_without_routed_experts_raises(self, omitted):
+        """vLLM 0.31 selects the routed block from use_second_mlp_block too.
+
+        The alias must reach the same corrupt-metadata guard, otherwise the
+        checkpoint normalizes to 0 experts and is priced as dense.
+        """
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        text = hf_config["text_config"]
+        text["enable_moe_block"] = False
+        text["use_second_mlp_block"] = True
+        if omitted in ("num_experts", "both"):
+            del text["num_experts"]
+        if omitted in ("top_k_experts", "both"):
+            del text["top_k_experts"]
+        with pytest.raises(InvalidEngineConfigurationError, match="use_second_mlp_block"):
+            _parse_hf_config_json(hf_config)
+
+    def test_gemma4_second_mlp_alias_with_routed_experts_parses(self):
+        """The alias alone is a valid routed checkpoint when routing is present."""
+        hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
+        text = hf_config["text_config"]
+        text["enable_moe_block"] = False
+        text["use_second_mlp_block"] = True
+
+        result = _parse_hf_config_json(hf_config)
+
+        assert result["num_experts"] > 0
+        assert result["topk"] > 0
+
     def test_gemma4_layer_types_length_mismatch_raises(self):
         """layer_types length must equal num_hidden_layers."""
         hf_config = self._gemma4_text_config(["sliding_attention"] * 5)
@@ -1552,7 +1619,7 @@ class TestGemma4MixModelBuilder:
             fmha_quant_mode=common.FMHAQuantMode.bfloat16,
             moe_quant_mode=common.MoEQuantMode.bfloat16,
         )
-        with pytest.raises(AssertionError, match="moe_ep_size=1"):
+        with pytest.raises(InvalidEngineConfigurationError, match="moe_ep_size=1"):
             Gemma4MixModel(
                 0,
                 None,
