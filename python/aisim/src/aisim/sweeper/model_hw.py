@@ -153,6 +153,7 @@ def parallel_configs_for(
     decode_enable_prefix_caching: bool = False,
     nextn: int = 0,
     candidate_configs: list[ReplicaParallelConfig] | list[DisaggParallelConfig] | None = None,
+    speculation: dict[str, Any] | None = None,
 ) -> list[ReplicaParallelConfig] | list[DisaggParallelConfig]:
     """Resolve the model/hardware, then enumerate the parallel configs that fit
     the GPU budget and can hold a ``max_seq_len``-token sequence.
@@ -337,6 +338,7 @@ def parallel_configs_for(
             max_batch_size=role_batch,
             memory_fraction=role_memory,
             kv_block_size=role_block_size,
+            speculation=speculation,
             **({"fpm_profile": fpm_profile, "worker_type": profile_role} if fpm_profile is not None else {}),
             **({"model_controls": model_controls} if model_controls else {}),
             **({"nextn": nextn} if nextn else {}),

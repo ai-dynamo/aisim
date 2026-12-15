@@ -52,6 +52,9 @@ logger = logging.getLogger(__name__)
 # sharded size such as intermediate_size). That is a property of the shape, not
 # of the model, so enumeration skips the shape instead of aborting.
 _TP_DIVISIBILITY = re.compile(r"divisible by (tp_size|tensor parallel size)")
+# vLLM SlidingWindowSpec prices PP=1 only. Enumeration skips the shape; load
+# resolution re-raises this text instead of relabeling it as an empty budget.
+_VLLM_SWA_PP_UNSUPPORTED = "pipeline parallelism is not supported for vLLM SlidingWindowSpec"
 
 
 class NoPerfDatabase(RuntimeError):
@@ -197,8 +200,11 @@ def estimate_kv_tokens(
     async_scheduling: bool | None = None,
 ) -> int | None:
     """Per-rank KV-cache capacity (in tokens) for ``shape``, or ``None`` when the
-    shape leaves no KV budget (weights + activations already fill VRAM -> OOM)
-    or vLLM SlidingWindowSpec cannot price ``pp`` greater than 1.
+    shape leaves no KV budget (weights + activations already fill VRAM -> OOM).
+
+    vLLM SlidingWindowSpec at ``pp`` greater than 1 raises ``ValueError`` with
+    the pipeline-parallelism rejection. Callers that enumerate shapes skip it;
+    load resolution keeps that reason.
 
     ``kv_block_size`` is the engine's resolved tokens-per-block. Load resolution
     and rematerialization must share it so vLLM SlidingWindowSpec reservation
@@ -241,13 +247,9 @@ def estimate_kv_tokens(
         #    shard the model's (FP8 block-)quantized MoE dims (e.g. MiniMax-M2.5 moe_tp=8:
         #    moe_intermediate_size 1536 / 8 not divisible by weight_block_size 128). This is a
         #    property of *this shape*, not the model, so the enumerator should just drop it.
-        #  - vLLM SlidingWindowSpec PP>1: the reservation is PP=1 only, so that width is
-        #    infeasible for this model rather than a sweep-wide failure.
-        if (
-            "no KV budget" in msg
-            or "Invalid quantized MoE configuration" in msg
-            or "pipeline parallelism is not supported for vLLM SlidingWindowSpec" in msg
-        ):
+        # SlidingWindowSpec PP>1 is not an empty budget: it propagates so load
+        # resolution can keep the pipeline-parallelism reason.
+        if "no KV budget" in msg or "Invalid quantized MoE configuration" in msg:
             return None
         if _TP_DIVISIBILITY.search(msg):
             raise IllegalParallelShape(str(exc.__cause__ or exc).strip()) from exc
@@ -272,6 +274,7 @@ def feasible_shape_tokens(
     model_controls: dict[str, str | int | bool] | None = None,
     nextn: int = 0,
     kv_block_size: int | None = None,
+    speculation: dict[str, Any] | None = None,
 ) -> dict[ParallelShape, int]:
     """Map each *feasible* shape to its KV-cache token capacity.
 
@@ -284,10 +287,18 @@ def feasible_shape_tokens(
     Always forwards ``context_length=max_seq_len`` (and optional ``kv_block_size``)
     so no-profile vLLM SWA sizing matches load resolution / rematerialization.
     """
+    from aisim.capacity import resolve_ngram_async_scheduling
+
+    scheduling: dict[str, Any] = {}
+    if speculation is not None:
+        scheduling["speculation"] = speculation
+    resolve_ngram_async_scheduling(scheduling)
+    resolved_async = scheduling.get("async_scheduling")
     if backend_version is None:
         backend_version = resolve_backend_version(hardware_sku, backend, systems_paths=systems_paths)
     feasible: dict[ParallelShape, int] = {}
     illegal: dict[ParallelShape, str] = {}
+    unsupported: dict[ParallelShape, str] = {}
     short: list[ParallelShape] = []
     for shape in dict.fromkeys(shapes):  # dedup, preserve first-seen order
         try:
@@ -302,6 +313,7 @@ def feasible_shape_tokens(
                 max_batch_size=max_batch_size,
                 memory_fraction=memory_fraction,
                 context_length=max_seq_len,
+                async_scheduling=resolved_async,
                 **({"kv_block_size": kv_block_size} if kv_block_size is not None else {}),
                 **({"fpm_profile": fpm_profile, "worker_type": worker_type} if fpm_profile is not None else {}),
                 **({"model_controls": model_controls} if model_controls else {}),
@@ -310,10 +322,23 @@ def feasible_shape_tokens(
         except IllegalParallelShape as exc:
             illegal[shape] = str(exc)
             continue
+        except ValueError as exc:
+            if _VLLM_SWA_PP_UNSUPPORTED in str(exc):
+                unsupported[shape] = str(exc)
+                continue
+            raise
         if tokens is not None and tokens > max_seq_len:
             feasible[shape] = tokens
         elif tokens is not None:
             short.append(shape)
+    if unsupported:
+        logger.warning(
+            "Skipped %d parallel shape(s) whose vLLM SlidingWindowSpec reservation does not "
+            "price pipeline width > 1 (backend=%s): %s",
+            len(unsupported),
+            backend,
+            "; ".join(f"{_shape_label(shape)}: {reason}" for shape, reason in unsupported.items()),
+        )
     if illegal:
         logger.warning(
             "Skipped %d parallel shape(s) that %s cannot be split into (backend=%s): %s",

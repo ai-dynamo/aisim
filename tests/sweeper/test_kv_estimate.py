@@ -40,7 +40,7 @@ def test_estimate_kv_tokens_returns_capacity(monkeypatch):
     assert estimate_kv_tokens(sh, **_COMMON) == 123456
 
 
-def test_estimate_kv_tokens_skips_vllm_swa_pipeline_parallelism(monkeypatch):
+def test_estimate_kv_tokens_raises_vllm_swa_pipeline_parallelism(monkeypatch):
     def boom(*a, **k):
         raise ValueError(
             "pipeline parallelism is not supported for vLLM SlidingWindowSpec KV capacity "
@@ -49,7 +49,29 @@ def test_estimate_kv_tokens_skips_vllm_swa_pipeline_parallelism(monkeypatch):
 
     monkeypatch.setattr(kv_estimate_mod, "estimate_kv_cache", boom)
     shape = ParallelShape(tp=1, pp=2, dp=1, moe_tp=1, moe_ep=1)
-    assert estimate_kv_tokens(shape, **_COMMON) is None
+    with pytest.raises(ValueError, match="pipeline parallelism is not supported for vLLM SlidingWindowSpec"):
+        estimate_kv_tokens(shape, context_length=4096, **_COMMON)
+
+
+def test_feasible_skips_swa_pp_and_keeps_other_shapes(monkeypatch, caplog):
+    def fake(*_args, **kwargs):
+        if kwargs.get("pp_size", 1) > 1:
+            raise ValueError(
+                "pipeline parallelism is not supported for vLLM SlidingWindowSpec KV capacity "
+                "(model=m, backend=trtllm, pp_size=2)"
+            )
+        if kwargs.get("tp_size") == 8:
+            raise ValueError("no KV budget: weights fill VRAM")
+        return {"total_kv_size_tokens": 10_000}
+
+    monkeypatch.setattr(kv_estimate_mod, "estimate_kv_cache", fake)
+    rejected = ParallelShape(tp=1, pp=2, dp=1, moe_tp=1, moe_ep=1)
+    exhausted = ParallelShape(tp=8, dp=1, moe_tp=1, moe_ep=1)
+    kept = ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1)
+    with caplog.at_level("WARNING"):
+        feasible = feasible_shape_tokens([rejected, exhausted, kept], max_seq_len=1024, **_COMMON)
+    assert feasible == {kept: 10_000}
+    assert "pipeline parallelism is not supported for vLLM SlidingWindowSpec" in caplog.text
 
 
 def test_estimate_kv_tokens_oom_returns_none(monkeypatch):
@@ -271,6 +293,118 @@ def test_feasible_gpt_oss_swa_matches_kv_load_capacity(tmp_path, monkeypatch):
     # Feasibility returns raw estimate tokens; load floors to whole engine pages.
     assert shape in feasible
     assert (feasible[shape] // block_size) * block_size == load.role_capacity_tokens["agg"] == 93_184
+
+
+def test_ngram_shape_survives_the_two_batch_threshold(monkeypatch):
+    """vLLM 0.32 at 1.5 GiB and context 32768: one in-flight batch fits, two do not.
+
+    Ngram forces the one-batch reservation, so the shape stays. The same shape
+    without ngram stays excluded.
+    """
+    import aisim_core.sdk.memory as memory
+
+    gib = 1 << 30
+
+    class _StubBackend:
+        def _get_memory_usage(self, *a, **k):
+            return {"weights": 0.0, "activations": 0.0, "others": 0.0, "nccl": 0.0, "kvcache": 0.0}
+
+    class _StubDB:
+        def __init__(self):
+            self.backend = "vllm"
+            self.version = "0.32.0"
+            self.system_spec = {"gpu": {"mem_capacity": int(1.5 * gib)}}
+
+    monkeypatch.setattr(memory, "get_backend", lambda backend: _StubBackend())
+    monkeypatch.setattr(memory.perf_database, "get_database", lambda *a, **k: _StubDB())
+
+    shape = ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1)
+    common = dict(
+        model_name="openai/gpt-oss-120b",
+        hardware_sku="h200_sxm",
+        backend="vllm",
+        backend_version="0.32.0",
+        max_num_tokens=8192,
+        max_batch_size=256,
+        memory_fraction=1.0,
+        max_seq_len=32768,
+        kv_block_size=64,
+    )
+    ngram = feasible_shape_tokens([shape], speculation={"kind": "ngram"}, **common)
+    plain = feasible_shape_tokens([shape], **common)
+    assert shape in ngram
+    assert shape not in plain
+
+
+def test_pp2_swa_load_keeps_the_pipeline_reason(tmp_path, monkeypatch):
+    """A context-bound PP=2 SlidingWindowSpec shape keeps its rejection, not an empty budget."""
+    import aisim_core.sdk.memory as memory
+    from aisim.sweeper import kv_load as kv_load_mod
+    from aisim.sweeper.config import Workload
+    from aisim.sweeper.kv_load import InfeasibleKVCapacity, resolve_kv_load
+    from aisim.sweeper.parallel_enum import ReplicaParallelConfig
+
+    gib = 1 << 30
+
+    class _StubBackend:
+        def _get_memory_usage(self, *a, **k):
+            return {"weights": 0.0, "activations": 0.0, "others": 0.0, "nccl": 0.0, "kvcache": 0.0}
+
+    class _StubDB:
+        def __init__(self):
+            self.backend = "vllm"
+            self.version = "0.32.0"
+            self.system_spec = {"gpu": {"mem_capacity": 8 * gib}}
+
+    monkeypatch.setattr(memory, "get_backend", lambda backend: _StubBackend())
+    monkeypatch.setattr(memory.perf_database, "get_database", lambda *a, **k: _StubDB())
+
+    shape = ParallelShape(tp=1, pp=2, dp=1, moe_tp=1, moe_ep=1)
+    context_length = 4096
+    assert (
+        feasible_shape_tokens(
+            [shape],
+            model_name="openai/gpt-oss-120b",
+            hardware_sku="h200_sxm",
+            backend="vllm",
+            backend_version="0.32.0",
+            max_seq_len=context_length,
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction=1.0,
+            kv_block_size=64,
+        )
+        == {}
+    )
+    systems_root = tmp_path / "systems"
+    systems_root.mkdir()
+    sample = {
+        "deployment_mode": "agg",
+        "model_name": "openai/gpt-oss-120b",
+        "hardware_sku": "h200_sxm",
+        "backend": "vllm",
+        "aic_nextn": None,
+        "context_length": context_length,
+        "agg_block_size": None,
+        "agg_max_num_batched_tokens": 8192,
+        "agg_max_num_seqs": 256,
+        "agg_gpu_memory_utilization": 1.0,
+        "forward_pass_estimators": {"agg": {"config": {"systems_paths": [str(systems_root)]}}},
+    }
+    kv_load_mod._per_rank_capacity_tokens.cache_clear()
+    try:
+        with pytest.raises(InfeasibleKVCapacity, match="pipeline parallelism is not supported") as excinfo:
+            resolve_kv_load(
+                sample,
+                workload=Workload(isl=32, osl=32, kv_load_ratio=1.0, request_count=1),
+                parallel_config=ReplicaParallelConfig(shape, replicas=1),
+                ratio=1.0,
+                backend_version="0.32.0",
+            )
+    finally:
+        kv_load_mod._per_rank_capacity_tokens.cache_clear()
+    assert "SlidingWindowSpec" in str(excinfo.value)
+    assert "no KV budget" not in str(excinfo.value)
 
 
 # --- integration: real AIC Core estimate ---

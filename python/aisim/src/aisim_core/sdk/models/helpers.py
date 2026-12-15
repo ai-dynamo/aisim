@@ -1641,8 +1641,11 @@ def calc_vllm_swa_batch_cap(
     _positive_count("max_batched", max_batched)
     _positive_count("max_model_len", max_model_len)
     _positive_count("block_size", block_size)
-    # Reject a bad flag before the empty-budget return, so callers cannot hide it.
+    # Reject a bad flag or layer rate before the empty-budget return, so callers
+    # cannot hide either behind a nonpositive budget. Valid rates still return 0.
     batches = vllm_swa_in_flight_batches(backend_version, async_scheduling)
+    global_rate = _finite_nonnegative_rate("global_per_token", global_per_token)
+    swa_rate = _finite_nonnegative_rate("swa_per_token", swa_per_token)
     budget = float(kv_budget_bytes)
     if budget <= 0.0:
         return 0
@@ -1660,10 +1663,9 @@ def calc_vllm_swa_batch_cap(
     # FullAttentionSpec's ``cdiv(max_model_len, block_size)`` page count. Block-
     # aligning the denominator is a separate fidelity change and is a no-op for
     # the pinned Gemma evidence (max_model_len=262144, block_size=16).
-    # Each rate is checked on its own: a negative global rate must not disappear
-    # into a still-positive SWA term, and zero is a layer group the model lacks.
-    global_rate = _finite_nonnegative_rate("global_per_token", global_per_token)
-    swa_rate = _finite_nonnegative_rate("swa_per_token", swa_per_token)
+    # Each rate was checked on its own before the budget return: a negative
+    # global rate must not disappear into a still-positive SWA term, and zero
+    # is a layer group the model lacks.
     effective_per_token = global_rate + swa_rate * swa_reservation / max_model_len
     if effective_per_token <= 0.0:
         return 0

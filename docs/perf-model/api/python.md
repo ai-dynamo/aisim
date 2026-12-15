@@ -229,13 +229,14 @@ performance database, or native engine until a name is used.
 ### Memory estimate and ModelConfig SWA fields
 
 `estimate_kv_cache` and `estimate_num_gpu_blocks` are the public scalar KV
-capacity APIs. Relevant optional parameters:
+capacity APIs. `scheduler_block_size` is required by `estimate_num_gpu_blocks`.
+`context_length`, `kv_block_size`, and `async_scheduling` are optional.
 
 | Parameter | Meaning |
 | --- | --- |
 | `context_length` | Positive prompt-plus-output bound; becomes native `ModelConfig.max_model_len`. |
 | `kv_block_size` | `estimate_kv_cache` only. Positive tokens per KV block for native SlidingWindowSpec reservation. |
-| `scheduler_block_size` | Tokens per scheduler block. The scalar `estimate_num_gpu_blocks` API does not accept `kv_block_size`; it forwards `scheduler_block_size` into the native reservation and the block conversion. `estimate_kv_cache` uses this size when `kv_block_size` is omitted. |
+| `scheduler_block_size` | Required by `estimate_num_gpu_blocks` (keyword-only, no default). That API does not accept `kv_block_size`; it forwards `scheduler_block_size` into the native reservation and the block conversion. Optional on `estimate_kv_cache`, which uses this size when `kv_block_size` is omitted. |
 | `async_scheduling` | vLLM async scheduling for the sliding-window reservation. `None` follows vLLM's default. `False` reserves one in-flight batch at PP=1. |
 
 `ModelConfig` accepts the same optional positive integers `max_model_len`,

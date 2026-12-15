@@ -49,6 +49,15 @@ def test_nonpositive_budget_still_rejects_invalid_async_scheduling():
         calc_vllm_swa_batch_cap(1024, 8192, 4096, 100.0, 100.0, 16, 0.0, async_scheduling="yes")
 
 
+def test_nonpositive_budget_still_rejects_invalid_per_token_rates():
+    with pytest.raises(ValueError, match="finite nonnegative"):
+        calc_vllm_swa_batch_cap(128, 8192, 131072, -1.0, 5.0, 16, 0.0)
+    with pytest.raises(ValueError, match="finite nonnegative"):
+        calc_vllm_swa_batch_cap(128, 8192, 131072, 1.0, float("nan"), 16, -1.0)
+    assert calc_vllm_swa_batch_cap(128, 8192, 131072, 0.0, 1.0, 16, 0.0) == 0
+    assert calc_vllm_swa_batch_cap(128, 8192, 131072, 1.0, 1.0, 16, -4.0, async_scheduling=False) == 0
+
+
 @pytest.mark.parametrize(
     ("global_per_token", "swa_per_token"),
     [(-1.0, 5.0), (1.0, -5.0), (float("nan"), 5.0), (1.0, float("inf")), (True, 5.0), (1.0, "5")],

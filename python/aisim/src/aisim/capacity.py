@@ -95,10 +95,6 @@ def materialize_aic_num_gpu_blocks(
 ) -> dict[str, Any]:
     """Return engine arguments with rank-local AIC KV capacity materialized."""
 
-    # Before profile and scalar lowering, so compiled and sweep-deployed specs
-    # price the same one-batch reservation the Runner uses for an ngram draft.
-    resolve_ngram_async_scheduling(raw)
-
     canonical_result = None
 
     def finish_lowering(value):
@@ -116,6 +112,7 @@ def materialize_aic_num_gpu_blocks(
             "prefix_match_unit",
             "kv_cache_bytes_per_token",
             "block_size",
+            "async_scheduling",
         ):
             if name in value:
                 result[name] = value[name]
@@ -129,7 +126,10 @@ def materialize_aic_num_gpu_blocks(
             result.pop(name, None)
         return result
 
+    # Normalize a copy. A failed request must leave the caller's dict unchanged,
+    # while both the ordinary and canonical returns keep the resolved mode.
     lowered = dict(raw)
+    resolve_ngram_async_scheduling(lowered)
     timing = lowered.get("timing_model")
     timing_system_roots = None
     if isinstance(timing, dict) and timing.get("type") == "external" and timing.get("provider") == "aic":

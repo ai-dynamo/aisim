@@ -1015,4 +1015,40 @@ mod tests {
             Ok(())
         }).expect("compiled memory identity must survive the public wire format");
     }
+
+    /// vLLM Gemma SlidingWindowSpec with a context bound: pipeline width 2 is
+    /// `KvCacheEstimateError::Unsupported`, and width 1 still returns a capacity.
+    /// `embed-python` is the CI feature that links the interpreter; it enables `python`.
+    #[cfg(all(feature = "python", feature = "embed-python"))]
+    #[test]
+    fn vllm_gemma_swa_pp2_is_unsupported_and_pp1_returns_capacity() {
+        pyo3::Python::initialize();
+        let mut req = python_forwarding_request();
+        req.engine.model_name = "google/gemma-4-26B-A4B".to_string();
+        req.engine.system_name = "h200_sxm".to_string();
+        req.engine.backend = BackendKind::Vllm;
+        req.engine.backend_version = Some("0.32.0".to_string());
+        req.max_batch_size = 1;
+        req.kv_cache_memory_fraction = KvCacheMemoryFraction::OfTotal(0.9);
+        req.cuda_graph_reserved_bytes = 0;
+        req.context_length = Some(4096);
+        req.engine.parallel.pp_size = 2;
+
+        let error = estimate_kv_cache(req.clone()).expect_err("pp=2 must be unsupported");
+        match error {
+            KvCacheEstimateError::Unsupported { reason, .. } => {
+                assert!(
+                    reason.contains(
+                        "pipeline parallelism is not supported for vLLM SlidingWindowSpec"
+                    ),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+
+        req.engine.parallel.pp_size = 1;
+        let estimate = estimate_kv_cache(req).expect("pp=1 returns a capacity");
+        assert!(estimate.total_kv_size_tokens > 0);
+    }
 }

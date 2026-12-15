@@ -12,7 +12,13 @@ from typing import Any
 
 from .config import ENGINE_MODEL_CONTROL_FIELDS, Workload
 from .forward_pass_estimator import resolve_systems_paths
-from .kv_estimate import DEFAULT_MEMORY_FRACTION, NoGroupedKVCapacity, estimate_grouped_cache_budget, estimate_kv_tokens
+from .kv_estimate import (
+    _VLLM_SWA_PP_UNSUPPORTED,
+    DEFAULT_MEMORY_FRACTION,
+    NoGroupedKVCapacity,
+    estimate_grouped_cache_budget,
+    estimate_kv_tokens,
+)
 from .parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
 from .sample import sample_systems_paths
 
@@ -64,27 +70,32 @@ def _per_rank_capacity_tokens(
     async_scheduling: bool | None = None,
     model_controls: tuple[tuple[str, str | int | bool], ...] = (),
 ) -> int:
-    tokens = estimate_kv_tokens(
-        shape,
-        model_name=model_name,
-        hardware_sku=hardware_sku,
-        backend=backend,
-        backend_version=backend_version,
-        systems_paths=list(systems_paths),
-        max_num_tokens=max_num_tokens,
-        max_batch_size=max_batch_size,
-        memory_fraction=memory_fraction,
-        nextn=nextn,
-        **({"context_length": context_length} if context_length is not None else {}),
-        **({"kv_block_size": kv_block_size} if kv_block_size is not None else {}),
-        async_scheduling=async_scheduling,
-        **(
-            {"fpm_profile": json.loads(fpm_profile_json), "worker_type": worker_type}
-            if fpm_profile_json is not None
-            else {}
-        ),
-        **({"model_controls": dict(model_controls)} if model_controls else {}),
-    )
+    try:
+        tokens = estimate_kv_tokens(
+            shape,
+            model_name=model_name,
+            hardware_sku=hardware_sku,
+            backend=backend,
+            backend_version=backend_version,
+            systems_paths=list(systems_paths),
+            max_num_tokens=max_num_tokens,
+            max_batch_size=max_batch_size,
+            memory_fraction=memory_fraction,
+            nextn=nextn,
+            **({"context_length": context_length} if context_length is not None else {}),
+            **({"kv_block_size": kv_block_size} if kv_block_size is not None else {}),
+            async_scheduling=async_scheduling,
+            **(
+                {"fpm_profile": json.loads(fpm_profile_json), "worker_type": worker_type}
+                if fpm_profile_json is not None
+                else {}
+            ),
+            **({"model_controls": dict(model_controls)} if model_controls else {}),
+        )
+    except ValueError as exc:
+        if _VLLM_SWA_PP_UNSUPPORTED in str(exc):
+            raise InfeasibleKVCapacity(str(exc)) from exc
+        raise
     if tokens is None:
         raise InfeasibleKVCapacity(
             f"no KV budget for backend={backend}, shape={shape}, "

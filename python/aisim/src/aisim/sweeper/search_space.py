@@ -408,6 +408,15 @@ def _runner_supports_parallel_config(
     )
 
 
+def _speculation_payload(search_space):
+    """Role speculation as a mapping ``resolve_ngram_async_scheduling`` can read."""
+    spec = getattr(search_space, "speculation", None)
+    if spec is None:
+        return None
+    dump = getattr(spec, "model_dump", None)
+    return dump(mode="json") if callable(dump) else spec
+
+
 def _engine_memory_kwargs(search_space):
     model_controls = {
         name: getattr(search_space, name)
@@ -523,6 +532,7 @@ def _heterogeneous_disagg_configs(
                     else None
                 ),
                 role_kv_block_size={"agg": _configured_block_size(search_space, role)},
+                speculation=_speculation_payload(search_space),
                 **_engine_memory_kwargs(search_space),
                 **_estimator_root_kwargs(search_space, role),
                 **(
@@ -771,6 +781,7 @@ def _legal_parallel_configs(search_space, deployment_mode, backend, max_seq_len,
         role_runtime=_runtime_by_role(search_space, backend, deployment_mode),
         role_max_seq_len=_context_by_role(search_space, deployment_mode, max_seq_len),
         role_kv_block_size=_block_size_by_role(search_space, deployment_mode),
+        speculation=_speculation_payload(search_space),
         **_engine_memory_kwargs(search_space),
         **_estimator_root_kwargs(search_space, role),
         **(
@@ -925,6 +936,7 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
                 if legacy_role != "agg"
                 else None,
                 role_kv_block_size={"agg": _configured_block_size(ss, legacy_role)},
+                speculation=_speculation_payload(ss),
                 **_engine_memory_kwargs(ss),
                 **_estimator_root_kwargs(ss, legacy_role),
                 **({"candidate_configs": pinned} if pinned else {}),
