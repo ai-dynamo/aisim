@@ -36,13 +36,14 @@ pub(crate) struct OpMemo {
     /// Each op's field by list and index, computed once from the lists.
     fields: [Box<[Option<MemoField>]>; 2],
     global_sensitive: [Box<[bool]>; 2],
+    eager_lane_sensitive: [Box<[bool]>; 2],
     /// One row per (batch size, token count) shape, addressed by op index.
     decode_rows: Memo<(u32, u32), DecodeRow>,
-    /// Keyed by list, index, field value and any global token count.
-    results: Memo<(u64, Option<u32>), PerformanceResult>,
+    /// Keyed by list, index, field value, any global token count, and its eager lane.
+    results: Memo<(u64, Option<u32>, bool), PerformanceResult>,
     /// A generation stage's children that read only the token count, in
     /// child order with `None` for the others; keyed like `results`.
-    stage_children: Memo<(u64, Option<u32>), Arc<[Option<PerformanceResult>]>>,
+    stage_children: Memo<(u64, Option<u32>, bool), Arc<[Option<PerformanceResult>]>>,
 }
 
 type DecodeRow = Arc<[Option<MemoSlot<PerformanceResult>>]>;
@@ -53,11 +54,17 @@ impl OpMemo {
     pub(crate) fn new(capacity: usize, context_ops: &[Op], generation_ops: &[Op]) -> Self {
         let fields = |ops: &[Op]| ops.iter().map(Op::memo_field).collect();
         let global_sensitive = |ops: &[Op]| ops.iter().map(Op::uses_global_num_tokens).collect();
+        let eager_lane_sensitive =
+            |ops: &[Op]| ops.iter().map(Op::uses_eager_decode_lane).collect();
         Self {
             fields: [fields(context_ops), fields(generation_ops)],
             global_sensitive: [
                 global_sensitive(context_ops),
                 global_sensitive(generation_ops),
+            ],
+            eager_lane_sensitive: [
+                eager_lane_sensitive(context_ops),
+                eager_lane_sensitive(generation_ops),
             ],
             results: Memo::flat(capacity).verifying_hits(),
             // One row per decode batch size up to the default `max_sequences`, about 136 B per op.
@@ -108,8 +115,12 @@ impl OpMemo {
         let global = self.global_sensitive[list as usize][index]
             .then_some(ctx.global_num_tokens)
             .flatten();
-        self.results
-            .get_or_price(db, (Self::key(list, index, field.of(ctx)), global), query)
+        let eager = self.eager_lane_sensitive[list as usize][index] && ctx.eager_decode;
+        self.results.get_or_price(
+            db,
+            (Self::key(list, index, field.of(ctx)), global, eager),
+            query,
+        )
     }
 
     /// [`Dsv41StageOp::query`] of the generation stage at `index` of `list`,
@@ -126,6 +137,7 @@ impl OpMemo {
         let key = (
             Self::key(list, index, ctx.num_tokens),
             ctx.global_num_tokens,
+            self.eager_lane_sensitive[list as usize][index] && ctx.eager_decode,
         );
         // A child that fails is left out and queried again below, so the
         // stage still reports its first failing child.
@@ -491,6 +503,7 @@ pub(crate) fn context_op_runtime(
         prefix,
         num_tokens: x,
         global_num_tokens: None,
+        eager_decode: false,
         seq_imbalance_correction_scale,
         gen_seq_imbalance_correction_scale: 1.0,
         num_image_tokens: 0,
@@ -608,6 +621,7 @@ pub(crate) fn run_generation_ops_step_planned<'a>(
         .filter(|_| {
             !only_generation_attention
                 && ctx.global_num_tokens.is_none()
+                && !ctx.eager_decode
                 && plan.is_some_and(|p| p.query_slots() == 0)
         })
         .map(|memo| memo.decode_row(ctx));
@@ -675,6 +689,7 @@ pub(crate) fn generation_op_runtime(
         prefix,
         num_tokens: x_override.unwrap_or(batch_size.saturating_mul(beam_width.max(1))),
         global_num_tokens: None,
+        eager_decode: false,
         seq_imbalance_correction_scale: 1.0,
         gen_seq_imbalance_correction_scale,
         num_image_tokens: 0,
@@ -690,13 +705,13 @@ pub(crate) fn generation_op_runtime(
 ///
 /// Algorithm (mirrors Python):
 /// 1. Combined non-attention pass: iterate `context_ops`, **skip**
-///    context-attention ops, with `batch=1`, `isl=ctx_tokens+gen_tokens`,
-///    `prefix=combined_prefix`.
-/// 2. Context attention contribution: re-run only context-attention ops with
-///    the prefill batch shape (`batch = prefill_batch` requests of
-///    `new_tokens_per_prefill_req` tokens).
+///    context-attention and draft ops, with `batch=1`,
+///    `isl=ctx_tokens+gen_tokens`, `prefix=combined_prefix`.
+/// 2. Context attention contribution: re-run context-attention and context
+///    draft ops with the prefill batch shape (`batch = prefill_batch` requests
+///    of `new_tokens_per_prefill_req` tokens).
 /// 3. Decode attention contribution: iterate `generation_ops`, only
-///    generation-attention ops, with the decode batch shape.
+///    generation-attention and generation draft ops, with the decode batch shape.
 ///
 /// `on_op` observes each queried op: whether it runs in a context pass
 /// (passes 1 and 2) or the decode pass, its index in its op list, the op,
@@ -744,7 +759,7 @@ pub(crate) fn get_mix_step_ops<'a>(
     let mut total = 0.0_f64;
     let mut memo = QueryMemo::new(context_plan, context_ops);
     for (index, op) in context_ops.iter().enumerate() {
-        if op.is_context_attention() {
+        if op.is_context_attention() || op.name().starts_with("draft_") {
             continue;
         }
         let x = if op.is_logits_gemm() {
@@ -759,6 +774,7 @@ pub(crate) fn get_mix_step_ops<'a>(
             prefix: combined_prefix,
             num_tokens: x,
             global_num_tokens,
+            eager_decode: false,
             seq_imbalance_correction_scale: 1.0,
             gen_seq_imbalance_correction_scale: 1.0,
             num_image_tokens: 0,
@@ -789,7 +805,7 @@ pub(crate) fn get_mix_step_ops<'a>(
     let scale_factor = ((isl_eff_pass2 + ctx_tokens - 1) / ctx_tokens.max(1)).max(1) as f64;
     let mut memo = QueryMemo::new(context_plan, context_ops);
     for (index, op) in context_ops.iter().enumerate() {
-        if !op.is_context_attention() {
+        if !(op.is_context_attention() || op.name().starts_with("draft_")) {
             continue;
         }
         let ctx = RuntimeContext {
@@ -797,8 +813,13 @@ pub(crate) fn get_mix_step_ops<'a>(
             beam_width: 1,
             s: isl_eff_pass2,
             prefix: prefix_per_req,
-            num_tokens: ctx_tokens,
+            num_tokens: if op.is_logits_gemm() {
+                ctx_attn_batch
+            } else {
+                ctx_tokens
+            },
             global_num_tokens,
+            eager_decode: false,
             seq_imbalance_correction_scale: 1.0,
             gen_seq_imbalance_correction_scale: 1.0,
             num_image_tokens: 0,
@@ -820,7 +841,7 @@ pub(crate) fn get_mix_step_ops<'a>(
     if decode_batch > 0 {
         let mut memo = QueryMemo::new(generation_plan, generation_ops);
         for (index, op) in generation_ops.iter().enumerate() {
-            if !op.is_generation_attention() {
+            if !(op.is_generation_attention() || op.name().starts_with("draft_")) {
                 continue;
             }
             let ctx = RuntimeContext {
@@ -830,6 +851,7 @@ pub(crate) fn get_mix_step_ops<'a>(
                 prefix: 0,
                 num_tokens: decode_batch,
                 global_num_tokens,
+                eager_decode: false,
                 seq_imbalance_correction_scale: 1.0,
                 gen_seq_imbalance_correction_scale: 1.0,
                 num_image_tokens: 0,
@@ -954,6 +976,7 @@ mod tests {
                 let key = (
                     OpMemo::key(OpList::Generation, 0, ctx.num_tokens),
                     ctx.global_num_tokens,
+                    false,
                 );
                 let (stored, _) = memo.stage_children.peek(&key).unwrap();
                 assert_eq!(stored.len(), stage.children.len());

@@ -678,6 +678,7 @@ enum RankObserver<'a> {
 struct RaggedGlobalTokens {
     full: Option<u32>,
     bounded: Option<(u32, u32)>,
+    eager_decode: bool,
 }
 
 impl RaggedGlobalTokens {
@@ -739,10 +740,10 @@ const SHARED_NAME_LISTS: usize = 16;
 struct MixStepPlan {
     names: Arc<[String]>,
     /// Slot of each context operation, which runs in the shared or the
-    /// context-attention pass.
+    /// context-attention/draft pass.
     context_slot: Vec<usize>,
-    /// Slot of each generation-attention operation; the decode-attention
-    /// pass runs no other generation operation.
+    /// Slot of each generation-attention/draft operation; that pass runs no
+    /// other generation operation.
     generation_slot: Vec<Option<usize>>,
 }
 
@@ -758,17 +759,20 @@ impl MixStepPlan {
             })
         };
         let mut context_slot = vec![0; context.len()];
-        // Pass 1 skips context attention, which pass 2 runs alone.
+        // Pass 1 skips context attention and draft work, which the later passes run.
         for attention in [false, true] {
             for (index, op) in context.iter().enumerate() {
-                if op.is_context_attention() == attention {
+                if (op.is_context_attention() || op.name().starts_with("draft_")) == attention {
                     context_slot[index] = slot_of(op);
                 }
             }
         }
         let generation_slot = generation
             .iter()
-            .map(|op| op.is_generation_attention().then(|| slot_of(op)))
+            .map(|op| {
+                (op.is_generation_attention() || op.name().starts_with("draft_"))
+                    .then(|| slot_of(op))
+            })
             .collect();
         Self {
             names: names.into(),
@@ -1293,6 +1297,12 @@ pub struct Engine {
     op_memo: OnceLock<OpMemo>,
     /// Name lists of walks without name slots, shared across ranks.
     shared_names: Mutex<Vec<Arc<[String]>>>,
+    /// Shared window of bounded DeepSeek-V4.1 decoder-replay stages.
+    dsv41_bounded_window: Option<u32>,
+    /// Whether any op reads an iteration-wide token total.
+    uses_global_tokens: bool,
+    /// Whether any op has an eager decode lane distinct from CUDA-graph execution.
+    uses_eager_decode_lane: bool,
 }
 
 impl std::fmt::Debug for Engine {
@@ -1464,6 +1474,34 @@ impl Engine {
                 ));
             }
         }
+        let mut dsv41_bounded_window = None;
+        for op in spec.context_ops.iter().chain(&spec.generation_ops) {
+            if let Op::Dsv41Stage(stage) = op
+                && stage.decoder_replay
+                && stage.bounded
+            {
+                match dsv41_bounded_window {
+                    None => dsv41_bounded_window = Some(stage.window_size),
+                    Some(window) if window != stage.window_size => {
+                        return Err(AicError::InvalidEngineConfig(
+                            "bounded DeepSeek-V4.1 decoder-replay stages must share one window_size"
+                                .into(),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        let uses_global_tokens = spec
+            .context_ops
+            .iter()
+            .chain(&spec.generation_ops)
+            .any(Op::uses_global_num_tokens);
+        let uses_eager_decode_lane = spec
+            .context_ops
+            .iter()
+            .chain(&spec.generation_ops)
+            .any(Op::uses_eager_decode_lane);
         let spec_sha256 = spec.content_sha256()?;
         Ok(Engine {
             legacy_profile: spec.engine.extra.contains_key("execution_profile_phase")
@@ -1527,6 +1565,9 @@ impl Engine {
             fpm_execution_profile,
             vision: spec.vision,
             tp_size: spec.engine.parallel.tp_size,
+            dsv41_bounded_window,
+            uses_global_tokens,
+            uses_eager_decode_lane,
         })
     }
 
@@ -1550,11 +1591,13 @@ impl Engine {
             spec: &EngineSpec,
             nextn: u32,
             silicon_mode: bool,
+            has_offload_nvsa: &mut bool,
         ) -> Result<(), AicError> {
             match op {
                 Op::NvsaContext(nvsa) | Op::NvsaGeneration(nvsa) => {
                     nvsa.validate_offload_controls()?;
                     if nvsa.sparse_kv_offload {
+                        *has_offload_nvsa = true;
                         if spec.engine.backend != crate::perfmodel::config::BackendKind::Trtllm
                             || nextn > 0
                         {
@@ -1590,32 +1633,41 @@ impl Engine {
                 }
                 Op::Overlap(o) => {
                     for child in o.group_a.iter().chain(&o.group_b) {
-                        check_op(child, spec, nextn, silicon_mode)?;
+                        check_op(child, spec, nextn, silicon_mode, has_offload_nvsa)?;
                     }
                 }
                 Op::Fallback(f) => {
-                    check_op(&f.primary, spec, nextn, silicon_mode)?;
+                    check_op(&f.primary, spec, nextn, silicon_mode, has_offload_nvsa)?;
                     for child in &f.fallback {
-                        check_op(child, spec, nextn, silicon_mode)?;
+                        check_op(child, spec, nextn, silicon_mode, has_offload_nvsa)?;
                     }
                 }
-                Op::TokenScale(ts) => check_op(&ts.op, spec, nextn, silicon_mode)?,
+                Op::TokenScale(ts) => {
+                    check_op(&ts.op, spec, nextn, silicon_mode, has_offload_nvsa)?
+                }
                 Op::Dsv41Stage(stage) => {
                     for child in &stage.children {
-                        check_op(child, spec, nextn, silicon_mode)?;
+                        check_op(child, spec, nextn, silicon_mode, has_offload_nvsa)?;
                     }
                 }
                 Op::FpmForward(fpm) => {
                     for child in &fpm.sol_ops {
-                        check_op(child, spec, nextn, silicon_mode)?;
+                        check_op(child, spec, nextn, silicon_mode, has_offload_nvsa)?;
                     }
                 }
                 _ => {}
             }
             Ok(())
         }
+        let mut has_offload_nvsa = false;
         for op in spec.context_ops.iter().chain(&spec.generation_ops) {
-            check_op(op, spec, nextn, silicon_mode)?;
+            check_op(op, spec, nextn, silicon_mode, &mut has_offload_nvsa)?;
+        }
+        if spec.engine.sparse_kv_offload.is_some() && !has_offload_nvsa {
+            return Err(AicError::InvalidEngineConfig(
+                "engine.sparse_kv_offload requires at least one NVSA op with sparse_kv_offload enabled"
+                    .into(),
+            ));
         }
         Ok(())
     }
@@ -3094,6 +3146,7 @@ impl Engine {
                     };
                     let runtime = RuntimeContext {
                         global_num_tokens: global_tokens.for_stage(bounded_window),
+                        eager_decode: global_tokens.eager_decode,
                         ..base_runtime
                     };
                     for child in children {
@@ -3185,6 +3238,7 @@ impl Engine {
             let mut memo = StageQueryMemo::new(decode_attention, 1);
             let runtime = RuntimeContext {
                 global_num_tokens: global_tokens.full,
+                eager_decode: global_tokens.eager_decode,
                 ..generation_op_runtime(decode_batch, 1, decode_kv, generation_scale, 0, None)
             };
             let attention = stage_children(&self.generation_ops)
@@ -4355,31 +4409,17 @@ impl Engine {
         Ok(NativeIteration { latency_ms, ranks })
     }
 
-    fn dsv41_bounded_window(&self) -> Option<u32> {
-        let mut window = None;
-        for op in self.context_ops.iter().chain(&self.generation_ops) {
-            if let Op::Dsv41Stage(stage) = op
-                && stage.decoder_replay
-                && stage.bounded
-            {
-                match window {
-                    None => window = Some(stage.window_size),
-                    Some(prev) if prev != stage.window_size => return None,
-                    Some(_) => {}
-                }
-            }
-        }
-        window
-    }
-
     fn iteration_global_tokens(
         &self,
         metrics_by_rank: &[ForwardPassMetrics],
         eager_decode: bool,
     ) -> RaggedGlobalTokens {
-        let full = Self::ragged_global_tokens(metrics_by_rank, eager_decode);
+        let full = self
+            .uses_global_tokens
+            .then(|| Self::ragged_global_tokens(metrics_by_rank, eager_decode))
+            .flatten();
         let bounded = full.and_then(|_| {
-            let window = self.dsv41_bounded_window()?;
+            let window = self.dsv41_bounded_window?;
             if metrics_by_rank.iter().any(|m| {
                 m.scheduled_requests.sum_prefill_tokens > 0
                     && m.scheduled_requests.num_prefill_requests > 1
@@ -4392,7 +4432,12 @@ impl Engine {
             });
             Some((window, sum))
         });
-        RaggedGlobalTokens { full, bounded }
+        let eager_decode = self.uses_eager_decode_lane && eager_decode;
+        RaggedGlobalTokens {
+            full,
+            bounded,
+            eager_decode,
+        }
     }
 
     fn ragged_global_tokens(
@@ -4899,6 +4944,7 @@ impl Engine {
             let kv_per_req = sched.sum_decode_kv_tokens / n_decode;
             let runtime = RuntimeContext {
                 global_num_tokens,
+                eager_decode: global_tokens.eager_decode,
                 ..generation_op_runtime(n_decode, 1, kv_per_req, 1.0, 0, None)
             };
             operations.begin(Some(self.generation_plan.slot_names()));
@@ -7307,6 +7353,18 @@ pub(crate) mod tests {
             miss_rate: 0.25,
             fetch_overlap: 0.5,
         });
+        // A top-level offload configuration without any offloading NVSA op is rejected.
+        let Op::NvsaGeneration(mut nvsa_dense) = nvsa_offload.clone() else {
+            unreachable!()
+        };
+        nvsa_dense.sparse_kv_offload = false;
+        assert!(matches!(
+            Engine::build(
+                EngineSpec::new(cfg.clone(), vec![], vec![Op::NvsaGeneration(nvsa_dense)]),
+                Arc::clone(&db_sol),
+            ),
+            Err(AicError::InvalidEngineConfig(_))
+        ));
         Engine::build(EngineSpec::new(cfg, vec![], vec![nvsa_offload]), db_sol).unwrap();
     }
 
@@ -7380,6 +7438,289 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(result.ranks[0].latency_ms, expected(66));
         assert_eq!(result.ranks[1].latency_ms, expected(66));
+    }
+
+    #[test]
+    fn mismatched_bounded_dsv41_windows_fail_engine_build() {
+        use crate::operators::Dsv41StageOp;
+
+        let stage = |name: &str, is_context: bool, window_size| {
+            Op::Dsv41Stage(Dsv41StageOp {
+                name: name.into(),
+                is_context,
+                decoder_replay: true,
+                bounded: true,
+                window_size,
+                children: vec![],
+            })
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        crate::perf_database::energy_test_fixtures::write_energy_systems_root(tmp.path());
+        let db = Arc::new(
+            PerfDatabase::load(tmp.path(), "testsys", "vllm", "1.0")
+                .unwrap()
+                .with_mode(DatabaseMode::Sol, TransferPolicy::default()),
+        );
+        let mut cfg = fixture_engine_config(None);
+        cfg.system_name = "testsys".into();
+        cfg.backend_version = Some("1.0".into());
+        cfg.database_mode = DatabaseMode::Sol;
+        let result = Engine::build(
+            EngineSpec::new(
+                cfg,
+                vec![stage("context_stage", true, 64)],
+                vec![stage("generation_stage", false, 128)],
+            ),
+            db,
+        );
+        assert!(matches!(result, Err(AicError::InvalidEngineConfig(_))));
+    }
+
+    #[test]
+    fn dense_multi_rank_iteration_normalizes_unused_global_tokens() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::perf_database::energy_test_fixtures::write_energy_systems_root(tmp.path());
+        let db = Arc::new(
+            PerfDatabase::load(tmp.path(), "testsys", "vllm", "1.0")
+                .unwrap()
+                .with_mode(DatabaseMode::Sol, TransferPolicy::default()),
+        );
+        let mut cfg = fixture_engine_config(None);
+        cfg.system_name = "testsys".into();
+        cfg.backend_version = Some("1.0".into());
+        cfg.database_mode = DatabaseMode::Sol;
+        let engine =
+            Engine::build(EngineSpec::new(cfg, context_ops(), generation_ops()), db).unwrap();
+        let ranks = [rank_fpm(1, 128, 0, 4, 4096), rank_fpm(1, 256, 0, 4, 4096)];
+        assert_eq!(
+            engine.iteration_global_tokens(&ranks, false),
+            RaggedGlobalTokens::default()
+        );
+    }
+
+    #[test]
+    fn single_rank_eager_decode_uses_masked_moe_eager_lane_without_memo_collision() {
+        use crate::common::enums::MoeQuantMode;
+        use crate::operators::MoeOp;
+        use crate::perf_database::energy_test_fixtures::{
+            Col, write_energy_systems_root, write_parquet,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        write_energy_systems_root(tmp.path());
+        let data = tmp.path().join("data").join("trtllm").join("1.0");
+        std::fs::create_dir_all(&data).unwrap();
+        let tokens = [1_i64, 4, 5, 1, 4, 5];
+        write_parquet(
+            &data.join("moe_perf.parquet"),
+            &[
+                Col::Str("moe_dtype", vec!["nvfp4"; 6]),
+                Col::I64("num_tokens", tokens.to_vec()),
+                Col::I64("hidden_size", vec![64; 6]),
+                Col::I64("inter_size", vec![64; 6]),
+                Col::I64("topk", vec![2; 6]),
+                Col::I64("num_experts", vec![4; 6]),
+                Col::I64("moe_tp_size", vec![1; 6]),
+                Col::I64("moe_ep_size", vec![1; 6]),
+                Col::Str("distribution", vec!["uniform"; 6]),
+                Col::Str(
+                    "kernel_source",
+                    vec![
+                        "flashinfer_masked_nvfp4_graph",
+                        "flashinfer_masked_nvfp4_graph",
+                        "flashinfer_masked_nvfp4_graph",
+                        "flashinfer_masked_nvfp4_eager",
+                        "flashinfer_masked_nvfp4_eager",
+                        "flashinfer_masked_nvfp4_eager",
+                    ],
+                ),
+                Col::F64("latency", vec![10.0, 10.0, 10.0, 20.0, 20.0, 20.0]),
+            ],
+        );
+        let db = Arc::new(
+            PerfDatabase::load(tmp.path(), "testsys", "trtllm", "1.0")
+                .unwrap()
+                .with_mode(DatabaseMode::Silicon, TransferPolicy::default()),
+        );
+        let mut cfg = fixture_engine_config(None);
+        cfg.system_name = "testsys".into();
+        cfg.backend = BackendKind::Trtllm;
+        cfg.backend_version = Some("1.0".into());
+        cfg.database_mode = DatabaseMode::Silicon;
+        cfg.parallel.tp_size = 1;
+        cfg.parallel.attention_dp_size = Some(1);
+        cfg.parallel.moe_tp_size = Some(1);
+        cfg.parallel.moe_ep_size = Some(1);
+        cfg.cuda_graph_batch_sizes = vec![1, 4];
+        let mut moe = MoeOp::new(
+            "moe_experts",
+            64,
+            64,
+            2,
+            4,
+            1,
+            1,
+            MoeQuantMode::Nvfp4,
+            "uniform",
+        );
+        moe.moe_kernel_source = Some("flashinfer_masked_nvfp4_graph".into());
+        let op = Op::Moe(moe);
+        let engine = Engine::build(
+            EngineSpec::new(cfg, vec![], vec![op.clone()]),
+            Arc::clone(&db),
+        )
+        .unwrap();
+
+        // At one token count, the memo must keep the graph and eager lanes apart.
+        let memo = crate::perfmodel::session::OpMemo::new(8, &[], std::slice::from_ref(&op));
+        for eager in [false, true, false, true] {
+            let ctx = RuntimeContext {
+                batch_size: 4,
+                num_tokens: 4,
+                eager_decode: eager,
+                ..Default::default()
+            };
+            let result = memo
+                .query(&db, OpList::Generation, 0, &ctx, || op.query(&db, &ctx))
+                .unwrap();
+            assert_eq!(result.latency_ms, if eager { 20.0 } else { 10.0 });
+        }
+        assert_eq!(memo.len(), 2);
+
+        let decode = |batch| rank_fpm(0, 0, 0, batch, batch * 512);
+        for _ in 0..2 {
+            assert_eq!(engine.forward_pass_time_ms(&[decode(4)]).unwrap(), 10.0);
+            assert_eq!(engine.forward_pass_time_ms(&[decode(5)]).unwrap(), 20.0);
+        }
+    }
+
+    #[test]
+    fn mixed_rank_mtp_draft_ops_run_in_phase_passes() {
+        use crate::common::enums::MoeQuantMode;
+        use crate::operators::op::TokenScaleOp;
+        use crate::operators::{MoeOp, NvsaModuleOp};
+
+        let tmp = tempfile::tempdir().unwrap();
+        crate::perf_database::energy_test_fixtures::write_energy_systems_root(tmp.path());
+        let db = Arc::new(
+            PerfDatabase::load(tmp.path(), "testsys", "vllm", "1.0")
+                .unwrap()
+                .with_mode(DatabaseMode::Sol, TransferPolicy::default()),
+        );
+        let mut config = fixture_engine_config(Some(3));
+        config.system_name = "testsys".into();
+        config.backend_version = Some("1.0".into());
+        config.database_mode = DatabaseMode::Sol;
+        let nvsa = |name: &str| NvsaModuleOp {
+            name: name.into(),
+            scale_factor: 1.0,
+            architecture: "Nemotron4ForConditionalGeneration".into(),
+            num_heads: 32,
+            num_kv_heads: 1,
+            head_dim: 256,
+            index_n_heads: 1,
+            index_kv_heads: 1,
+            index_head_dim: 128,
+            index_topk: 2048,
+            kv_cache_dtype: KvCacheQuantMode::Nvfp4,
+            fmha_quant_mode: FmhaQuantMode::Bfloat16,
+            verify_width: 1,
+            sparse_kv_offload: false,
+            sparse_kv_miss_rate: 0.0,
+            sparse_kv_fetch_overlap: 0.0,
+        };
+        let gemm = |name: &str| Op::Gemm(GemmOp::new(name, 4096, 4096, GemmQuantMode::Bfloat16));
+        let moe = |name: &str| {
+            Op::Moe(MoeOp::new(
+                name,
+                4096,
+                1024,
+                2,
+                8,
+                1,
+                8,
+                MoeQuantMode::Bfloat16,
+                "uniform",
+            ))
+        };
+        let scale = |op| {
+            Op::TokenScale(TokenScaleOp {
+                op: Box::new(op),
+                numerator: 1,
+                denominator: 4,
+            })
+        };
+        let ctx_draft = vec![
+            gemm("draft_context_gemm"),
+            moe("draft_context_moe"),
+            Op::NvsaContext(nvsa("draft_context_nvsa")),
+        ];
+        let gen_draft = vec![
+            gemm("draft_generation_gemm"),
+            scale(gemm("draft_generation_next_gemm")),
+            scale(moe("draft_generation_next_moe")),
+            scale(Op::NvsaGeneration(nvsa("draft_generation_next_nvsa"))),
+        ];
+        let mut ctx_ops = context_ops();
+        ctx_ops.extend(ctx_draft.iter().cloned());
+        let mut gen_ops = generation_ops();
+        gen_ops.extend(gen_draft.iter().cloned());
+        let engine = Engine::build(EngineSpec::new(config, ctx_ops, gen_ops), db).unwrap();
+
+        let metrics = rank_fpm(1, 1024, 0, 8, 8 * 512);
+        let detailed = engine
+            .forward_pass_estimate(std::slice::from_ref(&metrics), true, None)
+            .unwrap();
+        let operations = &detailed.ranks[0].operations;
+        let row = |name: &str| {
+            operations
+                .iter()
+                .find(|op| op.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+                .latency_ms
+        };
+
+        let ctx_runtime = RuntimeContext {
+            batch_size: 1,
+            beam_width: 1,
+            s: 1024,
+            prefix: 0,
+            num_tokens: 1024,
+            global_num_tokens: None,
+            eager_decode: false,
+            seq_imbalance_correction_scale: 1.0,
+            gen_seq_imbalance_correction_scale: 1.0,
+            num_image_tokens: 0,
+        };
+        for op in &ctx_draft {
+            let expected = op
+                .query_with_decode_history(&engine.db, &ctx_runtime, 1024)
+                .unwrap()
+                .latency_ms;
+            assert!(expected > 0.0, "{}", op.name());
+            assert!((row(op.name()) - expected).abs() < 1e-10, "{}", op.name());
+        }
+        let gen_runtime = RuntimeContext {
+            batch_size: 8,
+            beam_width: 1,
+            s: 512,
+            prefix: 0,
+            num_tokens: 8,
+            global_num_tokens: None,
+            eager_decode: false,
+            seq_imbalance_correction_scale: 1.0,
+            gen_seq_imbalance_correction_scale: 1.0,
+            num_image_tokens: 0,
+        };
+        for op in &gen_draft {
+            let expected = op
+                .query_with_decode_history(&engine.db, &gen_runtime, 512)
+                .unwrap()
+                .latency_ms;
+            assert!(expected > 0.0, "{}", op.name());
+            assert!((row(op.name()) - expected).abs() < 1e-10, "{}", op.name());
+        }
+        assert!(detailed.ranks[0].latency_ms > 0.0);
     }
 
     /// Every rank's operations sum to its latency, and observing them does not
@@ -7993,6 +8334,7 @@ pub(crate) mod tests {
                     RaggedGlobalTokens {
                         full: Some(1028),
                         bounded: None,
+                        eager_decode: false,
                     },
                 ))
                 .unwrap();
@@ -8014,6 +8356,7 @@ pub(crate) mod tests {
             prefix: 100,
             num_tokens: 512,
             global_num_tokens: None,
+            eager_decode: false,
             seq_imbalance_correction_scale: 1.0,
             gen_seq_imbalance_correction_scale: 1.0,
             num_image_tokens: 0,
@@ -8027,6 +8370,7 @@ pub(crate) mod tests {
                 prefix: 0,
                 num_tokens: 512,
                 global_num_tokens: None,
+                eager_decode: false,
                 seq_imbalance_correction_scale: 1.25,
                 gen_seq_imbalance_correction_scale: 1.5,
                 num_image_tokens: 3,
@@ -8038,6 +8382,7 @@ pub(crate) mod tests {
                 prefix: 0,
                 num_tokens: 4096,
                 global_num_tokens: None,
+                eager_decode: false,
                 seq_imbalance_correction_scale: 1.25,
                 gen_seq_imbalance_correction_scale: 1.5,
                 num_image_tokens: 3,

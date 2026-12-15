@@ -271,11 +271,18 @@ fn trtllm_hybrid_rejects_empty_prompt_and_duplicate_deferred_free_uuid() {
 
 #[test]
 fn trtllm_hybrid_sparse_arena_does_not_evict_host_load_prefix() {
-    // Tight G1 pool (4 blocks) where 1 block stays in G1 prefix, 2 blocks are
-    // restored from G2, and 1 block is reserved for the sparse KV arena.
+    // Tight G1 pool (5 blocks): 1 block stays in G1 prefix, 2 blocks are
+    // restored from G2, the boundary's last block recomputes, and 1 block is
+    // reserved for the sparse KV arena.
     // Reserving the arena before `start_load` would evict the 1-block G1 prefix
     // and panic `reserve_exact_prefix`.
-    let mut args = trtllm_hybrid_args(4, 4);
+    let mut args = trtllm_hybrid_args(5, 8);
+    // Snapshot every block so the three-block lookup boundary has its state;
+    // the default eight-token interval would stop the restore at block 1.
+    args.trtllm_hybrid_snapshots
+        .as_mut()
+        .unwrap()
+        .periodic_snapshot_interval = Some(4);
     args.native_host_offload = Some(
         crate::engine::NativeHostOffloadConfig::new(32)
             .with_connector(crate::engine::G2Connector::TrtllmKvcmV2)
@@ -286,6 +293,24 @@ fn trtllm_hybrid_sparse_arena_does_not_evict_host_load_prefix() {
         arena_blocks_per_request: 1,
     });
     let mut core = VllmCore::new(args);
+
+    #[derive(Default)]
+    struct LoadCapture(std::sync::Mutex<Vec<(Uuid, Vec<crate::engine::HostBlockKey>)>>);
+    impl crate::engine::HostOffloadObserver for LoadCapture {
+        fn record(&self, observation: crate::engine::HostOffloadObservation<'_>) {
+            if let crate::engine::HostOffloadObservationData::LoadQueued { blocks, .. } =
+                observation.event
+            {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((observation.request_id, blocks.to_vec()));
+            }
+        }
+    }
+    let loads = std::sync::Arc::new(LoadCapture::default());
+    core.set_host_offload_observer(loads.clone());
+
     let mut now_ms = 0.0;
     let mut step = |core: &mut VllmCore| {
         let result = core.try_execute_hidden_pass(now_ms).unwrap();
@@ -293,7 +318,8 @@ fn trtllm_hybrid_sparse_arena_does_not_evict_host_load_prefix() {
         core.complete_engine_boundary(now_ms);
         result
     };
-    let seed = hybrid_submit(&mut core, 820_092, (0..12).collect(), 0);
+    let seed_tokens = (0..16).collect::<Vec<_>>();
+    let seed = hybrid_submit(&mut core, 820_092, seed_tokens.clone(), 0);
     for _ in 0..8 {
         if !core.state.requests.contains_key(&seed) {
             break;
@@ -301,21 +327,56 @@ fn trtllm_hybrid_sparse_arena_does_not_evict_host_load_prefix() {
         step(&mut core);
     }
     // Evict blocks 1..3 of seed from G1 while keeping block 0 in G1.
-    let filler = hybrid_submit(&mut core, 820_093, (100..112).collect(), 0);
+    let filler_tokens = (0..4).chain(100..112).collect::<Vec<_>>();
+    let filler = hybrid_submit(&mut core, 820_093, filler_tokens, 0);
     for _ in 0..8 {
         if !core.state.requests.contains_key(&filler) {
             break;
         }
         step(&mut core);
     }
-    // Follow-up shares seed's prefix (block 0 in G1, blocks 1..2 in G2).
-    let follow = hybrid_submit(&mut core, 820_094, (0..12).collect(), 0);
+    // A 16-token follow-up has a `(16 - 1) / 4 == 3`-block lookup boundary:
+    // block 0 comes from G1 and exactly blocks 1..2 are restored from G2.
+    let follow = hybrid_submit(&mut core, 820_094, seed_tokens.clone(), 0);
+    let mut admission = None;
     for _ in 0..12 {
+        let pass = step(&mut core);
+        if let Some(found) = pass.admissions.into_iter().find(|a| a.uuid == follow) {
+            admission = Some(found);
+        }
         if !core.state.requests.contains_key(&follow) {
             break;
         }
-        step(&mut core);
     }
+    let admission = admission.expect("follow-up admitted with host reuse");
+    assert_eq!(admission.reused_input_tokens, 12);
+    let attribution = admission.cache_tier_attribution.unwrap();
+    assert_eq!(attribution.g1_reused_input_tokens, 4);
+    assert_eq!(attribution.host_reused_input_tokens, 8);
+
+    let sequence_hashes = compute_seq_hash_for_block(&compute_block_hash_for_seq(&seed_tokens, 4));
+    let loaded = &loads.0.lock().unwrap();
+    let load = loaded
+        .iter()
+        .find(|(uuid, _)| *uuid == follow)
+        .expect("follow-up queued a host load");
+    let restored = sequence_hashes[1..3]
+        .iter()
+        .filter(|hash| load.1.iter().any(|key| key.sequence_hash() == **hash))
+        .count();
+    assert_eq!(restored, 2);
+    assert!(
+        !load
+            .1
+            .iter()
+            .any(|key| key.sequence_hash() == sequence_hashes[0])
+    );
+    assert!(
+        !load
+            .1
+            .iter()
+            .any(|key| key.sequence_hash() == sequence_hashes[3])
+    );
     assert!(!core.state.requests.contains_key(&follow));
 }
 

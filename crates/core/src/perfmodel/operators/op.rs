@@ -74,6 +74,8 @@ pub struct RuntimeContext {
     pub num_tokens: u32,
     /// Total scheduled tokens across attention-DP ranks for ragged iterations.
     pub global_num_tokens: Option<u32>,
+    /// Decode executes outside a CUDA graph above the captured batch sizes.
+    pub eager_decode: bool,
     /// Sequence-imbalance correction multiplier for context attention.
     pub seq_imbalance_correction_scale: f64,
     /// Sequence-imbalance correction multiplier for generation attention.
@@ -90,6 +92,7 @@ impl Default for RuntimeContext {
             prefix: 0,
             num_tokens: 1,
             global_num_tokens: None,
+            eager_decode: false,
             seq_imbalance_correction_scale: 1.0,
             gen_seq_imbalance_correction_scale: 1.0,
             num_image_tokens: 0,
@@ -759,6 +762,7 @@ impl Op {
         match self {
             Op::Moe(op) => op.attention_dp_size > 1,
             Op::MoeExpertCompute(op) => op.attention_dp_size > 1,
+            Op::Dsv41Stage(stage) => stage.children.iter().any(Op::uses_global_num_tokens),
             Op::TokenScale(op) => op.op.uses_global_num_tokens(),
             Op::Overlap(op) => op
                 .group_a
@@ -769,6 +773,26 @@ impl Op {
                 op.primary.uses_global_num_tokens()
                     || op.fallback.iter().any(Op::uses_global_num_tokens)
             }
+            _ => false,
+        }
+    }
+
+    /// True if this op has a masked-MoE CUDA-graph lane that must switch to
+    /// eager execution for an uncaptured decode batch.
+    pub(crate) fn uses_eager_decode_lane(&self) -> bool {
+        match self {
+            Op::Moe(op) => op.moe_kernel_source.as_deref() == Some("flashinfer_masked_nvfp4_graph"),
+            Op::TokenScale(op) => op.op.uses_eager_decode_lane(),
+            Op::Overlap(op) => op
+                .group_a
+                .iter()
+                .chain(&op.group_b)
+                .any(Op::uses_eager_decode_lane),
+            Op::Fallback(op) => {
+                op.primary.uses_eager_decode_lane()
+                    || op.fallback.iter().any(Op::uses_eager_decode_lane)
+            }
+            Op::Dsv41Stage(stage) => stage.children.iter().any(Op::uses_eager_decode_lane),
             _ => false,
         }
     }
@@ -861,7 +885,12 @@ impl Op {
             // op's per-request count, which is `batch_size`). Pass
             // `ctx.batch_size`, not `ctx.num_tokens`.
             Op::MlaBmm(op) => op.query(db, ctx.batch_size),
-            Op::Moe(op) => op.query_with_global_tokens(db, ctx.num_tokens, ctx.global_num_tokens),
+            Op::Moe(op) => op.query_with_execution_lane(
+                db,
+                ctx.num_tokens,
+                ctx.global_num_tokens,
+                ctx.eager_decode,
+            ),
             Op::MoeDispatch(op) => op.query(db, ctx.num_tokens),
             Op::CustomAllReduce(op) => op.query(db, ctx.num_tokens),
             Op::Nccl(op) => op.query(db, ctx.num_tokens),

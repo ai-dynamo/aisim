@@ -4491,6 +4491,11 @@ impl VllmCore {
                     KvcmAdmission::Reject => {
                         rejected_uuids.push(uuid);
                         self.drop_request_at(uuid, Some(now_ms), Some(now_ms));
+                        self.update_pass_prefill_reservation(
+                            &mut pass_prefill_reserved_blocks,
+                            uuid,
+                            request_reservation_before,
+                        );
                         continue;
                     }
                     KvcmAdmission::Admit => {}

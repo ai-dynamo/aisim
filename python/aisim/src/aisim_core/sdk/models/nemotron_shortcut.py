@@ -154,6 +154,8 @@ class NemotronShortcutModel(BaseModel):
         if cfg.vision_config is not None:
             self.encoder_config = cfg.vision_config
             if not self.config.language_only:
+                # TRT-LLM ShortcutVisionFrontend (nemotron_shortcut/vision.py:162-163) keeps the vision tower
+                # whole/replicated on every rank; supports_mm_encoder_data_parallel stays False (no TP shard/DP gather).
                 self.encoder_ops = build_encoder_ops(cfg.vision_config, 1, projector_activation_indices=(1,))
 
     def _init_vllm(self, raw_config: dict) -> None:
@@ -228,7 +230,7 @@ class NemotronShortcutModel(BaseModel):
         matches = {
             path: algo
             for path, algo in self._targets.items()
-            if (path == marker or path.endswith("." + marker)) and ".mtp." not in path
+            if (path == marker or path.endswith("." + marker)) and ".mtp." not in path and not path.startswith("mtp.")
         }
         algos = set(matches.values())
         modes = {_mixed_precision_algo_gemm_mode(algo, self._quant_dynamic) for algo in algos}
@@ -258,7 +260,9 @@ class NemotronShortcutModel(BaseModel):
             return common.MoEQuantMode.bfloat16
         if self._allow_moe_checkpoint_split and self._targets_only:
             matches = {
-                path: algo for path, algo in self._targets.items() if ".moe.experts" in path and ".mtp." not in path
+                path: algo
+                for path, algo in self._targets.items()
+                if ".moe.experts" in path and ".mtp." not in path and not path.startswith("mtp.")
             }
             modes = set()
             for algo in matches.values():

@@ -1223,6 +1223,21 @@ def test_logits_gemm_naming_and_flat_causallm_nvsa_arch(checkpoint, tmp_path):
     assert _op(model, "generation_attn_nvsa", True)._architecture == ARCHITECTURE
 
 
+def test_index_state_memory_without_context_length_uses_sequence_budget(checkpoint):
+    from types import SimpleNamespace
+
+    from aisim_core.sdk.backends.factory import get_backend
+
+    model = _trtllm_model(checkpoint, nextn=2)
+    model._context_length = None
+    backend = get_backend("trtllm")
+    db = SimpleNamespace(system_spec={"misc": {"nccl_mem": {1: 0}, "other_mem": 0}})
+    usage = backend._get_memory_usage(
+        model, db, batch_size=4, beam_width=1, isl=4096, osl=8, num_tokens=1024, mtp_activation_scaling=False
+    )
+    assert usage["activations"] > 0
+
+
 def test_index_state_buffer_scales_with_batch_size_not_tokens(checkpoint):
     from types import SimpleNamespace
 

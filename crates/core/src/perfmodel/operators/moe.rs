@@ -334,14 +334,23 @@ impl MoeOp {
         num_tokens: u32,
         global_num_tokens: Option<u32>,
     ) -> Result<PerformanceResult, AicError> {
-        if global_num_tokens.is_some()
-            && self.attention_dp_size > 1
+        self.query_with_execution_lane(db, num_tokens, global_num_tokens, false)
+    }
+
+    pub fn query_with_execution_lane(
+        &self,
+        db: &PerfDatabase,
+        num_tokens: u32,
+        global_num_tokens: Option<u32>,
+        eager_decode: bool,
+    ) -> Result<PerformanceResult, AicError> {
+        if (eager_decode || (global_num_tokens.is_some() && self.attention_dp_size > 1))
             && self.moe_kernel_source.as_deref() == Some("flashinfer_masked_nvfp4_graph")
         {
             // TODO(trtllm-tolist-fix): remove the masked-MoE lane override with the fused kernel.
             let mut eager = self.clone();
             eager.moe_kernel_source = Some("flashinfer_masked_nvfp4_eager".into());
-            return eager.query_with_global_tokens(db, num_tokens, global_num_tokens);
+            return eager.query_with_execution_lane(db, num_tokens, global_num_tokens, false);
         }
         // Attention-DP gathers the global tokens into one expert pool.
         // Without an iteration-wide count, assume uniform ranks.
