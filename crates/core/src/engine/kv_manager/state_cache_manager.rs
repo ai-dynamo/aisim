@@ -648,6 +648,39 @@ impl StateCacheManager {
             .map(|block| target.saturating_sub(1) / block)
     }
 
+    /// Align mode without speculative states, an internal prefill checkpoint
+    /// or a sliding window.
+    fn plain_align(&self) -> Option<usize> {
+        self.align_block_size.filter(|_| {
+            self.sliding_window.is_none()
+                && !self.mtp_enabled
+                && self.speculative_blocks == 0
+                && !self.prefill_checkpoint
+        })
+    }
+
+    /// A partial hit whose chunk crosses into a later slot needs a copy of the
+    /// hit slot besides the new working state, as vLLM v0.29.0
+    /// `MambaManager.allocate_new_blocks` copies a partial hit on write. The
+    /// copy stays with the prior slot.
+    pub(super) fn partial_restore_blocks(
+        &self,
+        state: Option<&StateRequest>,
+        cached: usize,
+        target: usize,
+    ) -> usize {
+        match self.plain_align() {
+            Some(block)
+                if state.is_none_or(|state| state.blocks.working.is_empty())
+                    && !cached.is_multiple_of(block)
+                    && target.div_ceil(block) > cached.div_ceil(block) =>
+            {
+                self.blocks_per_state
+            }
+            _ => 0,
+        }
+    }
+
     pub(super) fn plan(
         &self,
         pool: &VllmBlockPool,
@@ -700,8 +733,10 @@ impl StateCacheManager {
             });
         let initial = self.plan(pool, None, known, checkpoint);
         let fresh = self.fresh_blocks(&initial);
+        let partial_restore = self.partial_restore_blocks(state, cached, known);
         let total = fresh
             .saturating_add(if cached > 0 { self.blocks_per_state } else { 0 })
+            .saturating_add(partial_restore)
             .saturating_add(usize::from(!cached.is_multiple_of(token_block)));
         if known == 0 || known.div_ceil(token_block).saturating_add(total) > pool.capacity() {
             return None;
@@ -722,7 +757,12 @@ impl StateCacheManager {
                 .sum()
         });
         let held_scratch = state.map_or(0, |state| state.speculative.len());
-        Some(fresh.saturating_sub(held_scratch).saturating_add(inactive))
+        Some(
+            fresh
+                .saturating_sub(held_scratch)
+                .saturating_add(inactive)
+                .saturating_add(partial_restore),
+        )
     }
 
     pub(super) fn write_blocks(

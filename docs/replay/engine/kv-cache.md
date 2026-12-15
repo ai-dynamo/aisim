@@ -1037,10 +1037,17 @@ Kimi K3's recurrent state resumes only from a stored snapshot, so it does not
 land on every matching token. With `block_size: 1536` and `prefix_match_unit: 128`, a cold
 24,300-token prompt keeps snapshots at 23,040 and 24,192 tokens. A later request
 sharing 23,700 tokens resumes at 23,040. This follows vLLM v0.29.0 align mode.
+Without MTP, a prefill chunk stops at the last full block of the request's
+known tokens, as in vLLM, also when a preempted request computes its output
+tokens again. A hit inside a block whose first chunk runs into a later block
+takes one more state: vLLM copies the hit's state into the hit's own block and
+writes the new state in a later block, and frees the copy like a previous
+state.
 Two differences are known for the default switches. The first is at the end of
-a prompt: when a prompt ends on a block boundary, replay also keeps the state
-one block earlier (two under the EAGLE block drop), so an identical resend
-resumes there. vLLM keeps a state there only if a prefill chunk ended there.
+a prompt with MTP: when a prompt ends on a block boundary, replay also keeps
+the state one block earlier (two under the EAGLE block drop), so an identical
+resend resumes there. vLLM keeps a state there only if a prefill chunk ended
+there.
 
 The second difference is with async scheduling: replay then holds some state
 copies for one scheduler step less than vLLM. With `prefix_match_unit` set, a

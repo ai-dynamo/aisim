@@ -1649,6 +1649,11 @@ impl VllmKvManager {
             lease.prefill_checkpoint,
         );
         let state_blocks = manager.fresh_blocks(&state_plan);
+        let partial_restore_blocks = manager.partial_restore_blocks(
+            lease.state.as_deref(),
+            reusable_tokens,
+            cumulative_tokens,
+        );
         let reused_tokens = reusable_prefix_blocks.saturating_sub(previous);
         assert!(reused_tokens <= new_tokens);
         let mut keys = lease.entries[previous..previous + reused_tokens]
@@ -1670,7 +1675,7 @@ impl VllmKvManager {
             );
             keys.extend(manager.restore_keys(&self.pool, hit));
         }
-        let fresh = state_blocks + new_tokens - reused_tokens;
+        let fresh = state_blocks + partial_restore_blocks + new_tokens - reused_tokens;
         let total = keys
             .len()
             .checked_add(fresh)
@@ -1696,6 +1701,12 @@ impl VllmKvManager {
         }
         let state = lease.state.get_or_insert_with(Default::default);
         let manager = self.state_cache.as_mut().expect("state cache enabled");
+        // The hit slot's copy is held through the next allocation, like a
+        // previous working state.
+        for _ in 0..partial_restore_blocks {
+            let copy = self.pool.allocate_private(&mut outcome.reservation);
+            manager.hold_previous(state, copy);
+        }
         manager.apply(
             &mut self.pool,
             state,
@@ -1720,7 +1731,7 @@ impl VllmKvManager {
         lease.allocated_tokens = lease.allocated_tokens.max(cumulative_tokens);
         self.publish_removed(outcome.removed);
         NativeAllocation::Ready {
-            value: state_blocks + new_tokens,
+            value: state_blocks + partial_restore_blocks + new_tokens,
             // A rank whose host tier stores state holds its store sources, so
             // this capacity has no pending reader.
             dependencies: Vec::new(),

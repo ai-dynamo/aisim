@@ -5687,7 +5687,15 @@ impl VllmCore {
             .args
             .state_cache
             .is_some_and(|state| state.prefill_checkpoint);
+        let known_stop = self.args.aic_nextn.is_none()
+            && !native_mtp
+            && !prefill_checkpoint
+            && self
+                .args
+                .state_cache
+                .is_some_and(|state| state.sliding_window.is_none());
         StateAlignRules::state_cache(self.args.block_size, unit, prefill_checkpoint, native_mtp)
+            .stop_at_known_block(known_stop)
             .split(
                 start,
                 prompt,
@@ -7606,7 +7614,7 @@ mod state_cache_tests {
     }
 
     #[test]
-    fn aligned_prompt_retains_a_reusable_state_after_long_decode() {
+    fn aligned_prompt_does_not_force_a_sparse_replay_checkpoint() {
         let mut config = args(64, true, None);
         config.prefix_match_unit = Some(4);
         let mut core = VllmCore::new(config);
@@ -7620,13 +7628,15 @@ mod state_cache_tests {
         assert!(core.state.requests.is_empty());
         let second = submit(&mut core, 93_031, 16, 1);
         let pass = step(&mut core);
+        // Sparse retention permits token 12, but vLLM's known-length split
+        // runs the prompt through token 16 without materializing that state.
         assert_eq!(
             pass.admissions
                 .iter()
                 .find(|admission| admission.uuid == second)
                 .unwrap()
                 .reused_input_tokens,
-            12
+            0
         );
     }
 
@@ -7821,6 +7831,10 @@ mod state_cache_tests {
         assert_eq!(core.align_state_prefill(18, 24, 24, 6, None).0, 6); // exact prompt boundary
         assert_eq!(core.align_state_prefill(24, 25, 25, 1, None).0, 1); // residual tail
         assert_eq!(core.align_state_prefill(25, 25, 26, 1, None).0, 1); // decode
+        // vLLM v0.29.0 _mamba_block_aligned_split: the known sequence's last
+        // full block, not the block before the prompt's last token.
+        assert_eq!(core.align_state_prefill(12, 24, 24, 12, None).0, 12);
+        assert_eq!(core.align_state_prefill(24, 24, 38, 14, None).0, 12);
         core.args.max_num_batched_tokens = Some(4);
         assert_eq!(core.align_state_prefill(0, 25, 25, 4, None).0, 4); // block > total budget
         assert_eq!(core.align_state_prefill(4, 25, 25, 4, None).0, 2);

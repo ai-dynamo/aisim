@@ -90,6 +90,58 @@ fn clear_reclaimable_and_assert_empty(manager: &mut VllmKvManager) {
 }
 
 #[test]
+fn partial_restore_crossing_reserves_and_retires_both_state_slots() {
+    // vLLM v0.29.0 MambaManager partial-hit CoW: six cached sources
+    // (one full token page, one partial page, four states), two new token
+    // pages, and two private states per group require sixteen blocks.
+    for capacity in [15, 16] {
+        let mut manager = manager(capacity, 4, 4, true);
+        manager.configure_prefix_match_unit(Some(2));
+        let (sequence, mut lease) = request(Uuid::from_u128(700), 12, 4, true, 1);
+        lease.configure_prefix_hashes(&(0..12).collect::<Vec<_>>(), 2);
+        let prefix = lease.state_hash(6, 4).unwrap();
+        seed_key(
+            &mut manager,
+            CacheKey::Token(lease.sequence_hash(0).unwrap()),
+        );
+        seed_key(&mut manager, CacheKey::Token(prefix));
+        for slot in 0..4 {
+            seed_key(&mut manager, CacheKey::State { prefix, slot });
+        }
+        let cost = manager.get_lease_prefill_cost(&sequence, &lease);
+        assert_eq!(cost.cached_tokens, 6);
+        assert_eq!(
+            manager.admission_requirement(&lease, 9, &cost, 0),
+            if capacity == 15 {
+                AllocationRequirement::Impossible
+            } else {
+                AllocationRequirement::Blocks(16)
+            },
+        );
+        let before = (manager.num_active_blocks(), manager.num_inactive_blocks());
+        let result = manager.allocate_lease(lease.owner(), &mut lease, 9, 3);
+        if capacity == 15 {
+            assert!(matches!(result, NativeAllocation::CapacityExhausted));
+            assert_eq!(
+                (manager.num_active_blocks(), manager.num_inactive_blocks()),
+                before
+            );
+            assert_eq!(lease.allocated_tokens(), 0);
+            assert!(lease.state.is_none());
+        } else {
+            assert_eq!(allocated(result), 11); // Three token refs, eight private states.
+            assert_eq!(manager.num_active_blocks(), 16);
+            manager.begin_step();
+            assert_eq!(manager.num_active_blocks(), 11); // Copy sources retire.
+            allocated(manager.allocate_lease(lease.owner(), &mut lease, 10, 0));
+            assert_eq!(manager.num_active_blocks(), 7); // Prior-slot CoWs retire.
+        }
+        manager.finish_lease(lease.owner(), lease);
+        clear_reclaimable_and_assert_empty(&mut manager);
+    }
+}
+
+#[test]
 fn eight_block_budget_fits_two_requests_then_reuses_released_capacity() {
     // Manual fixture: 64 tokens * 16 bytes = 1024 bytes/block;
     // 1500 state bytes round to two blocks; 8192 bytes provide eight blocks.
