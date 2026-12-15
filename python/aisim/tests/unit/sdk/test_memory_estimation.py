@@ -817,6 +817,31 @@ _RAW_UNSUPPORTED = {
 }
 
 
+def _synthetic_gemma4_config(**routing):
+    """Two-layer geometry with no external checkpoint dependency."""
+    return {
+        "architectures": ["Gemma4ForConditionalGeneration"],
+        "text_config": {
+            "model_type": "gemma4_text",
+            "num_hidden_layers": 2,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "global_head_dim": 8,
+            "vocab_size": 128,
+            "max_position_embeddings": 1024,
+            "torch_dtype": "bfloat16",
+            "layer_types": ["sliding_attention", "full_attention"],
+            "sliding_window": 128,
+            "enable_moe_block": False,
+            "use_second_mlp_block": False,
+            **routing,
+        },
+    }
+
+
 def test_naive_fallback_mla_fixture():
     # `deepseek-ai/DeepSeek-V3` is cached in model_configs (DefaultHFModels), so
     # `NaiveKVCacheEstimator._load_config` loads it without a download; the
@@ -7945,7 +7970,7 @@ def test_estimate_kv_cache_infers_an_omitted_moe_dimension():
     assert out["source"] == "native"
 
 
-def test_estimate_kv_cache_rejects_an_ambiguous_omitted_moe_pair(monkeypatch):
+def test_estimate_kv_cache_rejects_an_ambiguous_omitted_moe_pair(monkeypatch, tmp_path):
     # At `tp_size=4` an omitted pair has several possible layouts, and
     # `ModelConfig.resolve_moe_parallelism` refuses to invent one, so the
     # estimator must not price one either: the caller would silently get an
@@ -7967,7 +7992,7 @@ def test_estimate_kv_cache_rejects_an_ambiguous_omitted_moe_pair(monkeypatch):
         InvalidEngineConfigurationError, match="At least one of moe_tp_size or moe_ep_size must be set for MoE models"
     ):
         memory.estimate_kv_cache(
-            "deepseek-ai/DeepSeek-V3",
+            _write_config(tmp_path, _synthetic_gemma4_config(num_experts=8, top_k_experts=2, enable_moe_block=True)),
             "h200_sxm",
             "vllm",
             max_num_tokens=8192,
@@ -8406,9 +8431,15 @@ def _fallback_without_database(monkeypatch):
 
 
 @pytest.mark.parametrize("allow_naive_fallback", [False, True])
-def test_kv_preflight_respects_offline_checkpoint_policy(monkeypatch, allow_naive_fallback):
-    from aisim_core.sdk import perf_database
+@pytest.mark.parametrize("model_path", ["offline-policy/unbundled-checkpoint", "Qwen/Qwen3-0.6B"])
+def test_kv_preflight_respects_offline_checkpoint_policy(monkeypatch, tmp_path, allow_naive_fallback, model_path):
+    from aisim_core.sdk import hf_model_files, perf_database, utils
     from aisim_core.sdk.memory import kv_cache
+    from aisim_core.sdk.models import helpers as model_helpers
+
+    model_helpers._get_model_info.cache_clear()
+    utils.get_model_config_from_model_path.cache_clear()
+    utils._load_model_config_from_model_path.cache_clear()
 
     events = []
     sessions = []
@@ -8428,10 +8459,15 @@ def test_kv_preflight_respects_offline_checkpoint_policy(monkeypatch, allow_naiv
 
     monkeypatch.setattr(perf_database, "get_database", _missing_database)
     monkeypatch.setattr(kv_cache, "_download_hf_config", _download)
+    # Roster membership does not mean a config ships with AISim. Exercise a
+    # cold supported ID with the environment otherwise permitting downloads.
+    monkeypatch.setenv("AICONFIGURATOR_MODEL_CONFIGS_PATH", str(tmp_path / "empty-configs"))
+    monkeypatch.delenv("AISIM_DATA_OFFLINE", raising=False)
+    monkeypatch.setattr(hf_model_files, "make_transport", lambda: pytest.fail("download opt-out opened a transport"))
     message = "HF download is disabled" if allow_naive_fallback else "perf DB not available"
     with pytest.raises(ValueError, match=message):
         memory.estimate_kv_cache(
-            "offline-policy/unbundled-checkpoint",
+            model_path,
             "h200_sxm",
             "vllm",
             max_num_tokens=8192,
@@ -8447,6 +8483,64 @@ def test_kv_preflight_respects_offline_checkpoint_policy(monkeypatch, allow_naiv
         assert sessions == [True]
     else:
         assert events == ["database"]
+    assert hf_model_files.ModelFileCache().repos() == []
+
+
+@pytest.mark.parametrize(
+    ("routing", "message"),
+    [
+        ({"num_experts": 0, "top_k_experts": 8}, "inconsistent expert metadata"),
+        ({"num_experts": 8, "top_k_experts": 0}, "inconsistent expert metadata"),
+        ({"num_experts": 4, "top_k_experts": 8}, "inconsistent expert metadata"),
+        ({"num_experts": False, "top_k_experts": 0}, "inconsistent expert metadata"),
+        ({"use_second_mlp_block": True}, "use_second_mlp_block"),
+        ({"enable_moe_block": True}, "enable_moe_block"),
+        ({"num_experts": 0, "top_k_experts": 0}, None),
+        ({"num_experts": 8, "top_k_experts": 2, "enable_moe_block": True}, None),
+    ],
+)
+def test_kv_offline_fallback_validates_the_cached_gemma4_document(monkeypatch, routing, message):
+    from aisim_core.sdk import hf_model_files
+
+    _fallback_without_database(monkeypatch)
+    monkeypatch.delenv("AISIM_DATA_OFFLINE", raising=False)
+    monkeypatch.setattr(hf_model_files, "make_transport", lambda: pytest.fail("cached fallback opened a transport"))
+    raw = _synthetic_gemma4_config(**routing)
+    model_path = "offline-policy/cached-gemma4"
+    cache = hf_model_files.ModelFileCache()
+    sha = "a" * 40
+    cache.write(model_path, sha, "config.json", json.dumps(raw).encode())
+    cache.pin(model_path, "main", sha)
+    opts = dict(
+        max_num_tokens=128,
+        max_batch_size=1,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        gpu_memory_capacity_bytes_override=_GIB,
+        allow_naive_fallback=True,
+        allow_hf_config_download=False,
+    )
+    args = (model_path, "unavailable_gemma4_cache_regression", "vllm", "0.31.0")
+    if message is not None:
+        with pytest.raises(InvalidEngineConfigurationError, match=message):
+            memory.estimate_kv_cache(*args, **opts)
+    else:
+        result = memory.estimate_kv_cache(*args, **opts)
+        assert result["source"] == "naive_fallback"
+        assert result["total_kv_size_tokens"] > 0
+        # Both attention layers keep K and V for two 8-wide heads in BF16:
+        # 2 layers * 2 (K,V) * 2 heads * 8 elements * 2 bytes = 128 bytes/token.
+        assert result["kv_size_per_token_bytes"] == 128
+        if routing["num_experts"]:
+            inferred = memory.estimate_kv_cache(*args, **opts, tp_size=2, moe_tp_size=1)
+            explicit = memory.estimate_kv_cache(*args, **opts, tp_size=2, moe_tp_size=1, moe_ep_size=2)
+            assert inferred["total_kv_size_tokens"] == explicit["total_kv_size_tokens"]
+            with pytest.raises(InvalidEngineConfigurationError, match="At least one of"):
+                memory.estimate_kv_cache(*args, **opts, tp_size=2)
+        else:
+            with pytest.raises(InvalidEngineConfigurationError, match="dense Gemma 4 variants require moe_ep_size=1"):
+                memory.estimate_kv_cache(*args, **opts, moe_ep_size=2)
+    assert cache.pinned(model_path, "main") == sha
 
 
 def test_kv_fallback_downloads_checkpoint_metadata_when_enabled(monkeypatch):
@@ -8521,6 +8615,7 @@ def test_kv_native_remote_checkpoint_loading_stays_after_database(monkeypatch):
 @pytest.mark.parametrize("corrupt_experts", [False, True])
 def test_kv_checkpoint_policy_preserves_gemma4_validation(monkeypatch, tmp_path, local_config, corrupt_experts):
     from aisim_core.sdk import perf_database, utils
+    from aisim_core.sdk.memory import kv_cache
 
     require_model_config("nvidia/Gemma-4-31B-IT-NVFP4")
     raw = utils._load_pre_downloaded_hf_config("nvidia/Gemma-4-31B-IT-NVFP4")
@@ -8540,6 +8635,10 @@ def test_kv_checkpoint_policy_preserves_gemma4_validation(monkeypatch, tmp_path,
     monkeypatch.setattr(perf_database, "get_database", _missing_database)
     monkeypatch.setattr(utils, "_download_hf_config", _download)
     monkeypatch.setattr(utils, "_download_hf_json", lambda *args, **kwargs: None)
+    # The fallback's policy-aware loader binds both names in ``kv_cache``, so
+    # patch the module that calls them; ``utils`` alone never sees the request.
+    monkeypatch.setattr(kv_cache, "_download_hf_config", _download)
+    monkeypatch.setattr(kv_cache, "_download_hf_json", lambda *args, **kwargs: None)
     if local_config:
         (tmp_path / "config.json").write_text(json.dumps(raw))
         model_path = str(tmp_path)
@@ -8591,7 +8690,7 @@ def test_estimate_kv_cache_naive_fallback_infers_a_single_omitted_moe_dimension(
     assert inferred["total_kv_size_tokens"] == explicit["total_kv_size_tokens"]
 
 
-def test_estimate_kv_cache_rejects_a_moe_width_mismatch_before_the_database(monkeypatch):
+def test_estimate_kv_cache_rejects_a_moe_width_mismatch_before_the_database(monkeypatch, tmp_path):
     # A routed layout whose width contradicts the attention width must raise
     # before the perf-DB lookup. Otherwise an unavailable database plus
     # allow_naive_fallback=True would price a topology the engine rejects.
@@ -8608,7 +8707,7 @@ def test_estimate_kv_cache_rejects_a_moe_width_mismatch_before_the_database(monk
     )
     with pytest.raises(InvalidEngineConfigurationError, match="Parallelism width mismatch"):
         memory.estimate_kv_cache(
-            "deepseek-ai/DeepSeek-V3",
+            _write_config(tmp_path, _synthetic_gemma4_config(num_experts=8, top_k_experts=2, enable_moe_block=True)),
             "h200_sxm",
             "vllm",
             max_num_tokens=8192,
@@ -8649,7 +8748,7 @@ def test_estimate_kv_cache_rejects_a_moe_width_mismatch_on_the_fallback_path(mon
     assert out["source"] == "naive_fallback"
 
 
-def test_estimate_kv_cache_rejects_dense_gemma4_moe_ep_before_the_database(monkeypatch):
+def test_estimate_kv_cache_rejects_dense_gemma4_moe_ep_before_the_database(monkeypatch, tmp_path):
     # Gemma4MixModel rejects an explicit moe_ep_size>1 for a dense checkpoint,
     # but that build runs after the perf-DB lookup. Without a pre-database
     # check, a missing database plus allow_naive_fallback=True would let the
@@ -8667,7 +8766,7 @@ def test_estimate_kv_cache_rejects_dense_gemma4_moe_ep_before_the_database(monke
     )
     with pytest.raises(InvalidEngineConfigurationError, match="dense Gemma 4 variants require moe_ep_size=1, got 2"):
         memory.estimate_kv_cache(
-            "nvidia/Gemma-4-31B-IT-NVFP4",
+            _write_config(tmp_path, _synthetic_gemma4_config()),
             "h200_sxm",
             "vllm",
             max_num_tokens=8192,
@@ -8680,11 +8779,11 @@ def test_estimate_kv_cache_rejects_dense_gemma4_moe_ep_before_the_database(monke
         )
 
 
-def test_estimate_kv_cache_rechecks_the_dense_gemma4_rule_on_the_fallback_path(monkeypatch):
+def test_estimate_kv_cache_rechecks_the_dense_gemma4_rule_on_the_fallback_path(monkeypatch, tmp_path):
     # A transient metadata read can let the pre-database preflight in
     # `from_request` pass, and the missing database then routes to the naive
-    # fallback. A later successful read must still reject explicit expert
-    # parallelism instead of pricing it.
+    # fallback. Its loaded document must still reject explicit expert
+    # parallelism before weight pricing, without another native metadata probe.
     from aisim_core.sdk.memory import kv_cache as kv_cache_module
 
     real_validate = kv_cache_module.validate_dense_gemma4_moe_ep
@@ -8700,12 +8799,12 @@ def test_estimate_kv_cache_rechecks_the_dense_gemma4_rule_on_the_fallback_path(m
     _fallback_without_database(monkeypatch)
     monkeypatch.setattr(
         memory.NaiveKVCacheEstimator,
-        "from_model_path",
-        classmethod(lambda *args, **kwargs: pytest.fail("naive fallback must not price a dense ep>1 config")),
+        "weight_bytes",
+        lambda *args, **kwargs: pytest.fail("naive fallback must not price a dense ep>1 config"),
     )
     with pytest.raises(InvalidEngineConfigurationError, match="dense Gemma 4 variants require moe_ep_size=1, got 2"):
         memory.estimate_kv_cache(
-            "nvidia/Gemma-4-31B-IT-NVFP4",
+            _write_config(tmp_path, _synthetic_gemma4_config()),
             "h200_sxm",
             "vllm",
             max_num_tokens=8192,
@@ -8716,7 +8815,8 @@ def test_estimate_kv_cache_rechecks_the_dense_gemma4_rule_on_the_fallback_path(m
             moe_ep_size=2,
             allow_naive_fallback=True,
         )
-    assert calls["count"] == 2
+    # The fallback validates its loaded document without a second native probe.
+    assert calls["count"] == 1
 
 
 def test_estimate_kv_cache_rejects_dense_gemma4_ep_against_the_priced_geometry(monkeypatch):

@@ -82,7 +82,6 @@ from aisim_core.sdk.common import (
     MULTIMODAL_TEXT_CONFIG_KEY,
     CommQuantMode,
     DeepSeekV4Config,
-    DefaultHFModels,
     FMHAQuantMode,
     Gemma4MixConfig,
     GEMMQuantMode,
@@ -1491,14 +1490,9 @@ def _classify_checkpoint_moe(
         return _raw_config_declares_routed_experts(model_path, backend=backend, backend_version=backend_version), False
 
 
-def _model_is_moe(model_path: str, *, backend: str = "vllm", backend_version: str | None = None) -> bool:
-    """Whether a checkpoint routes experts, including outside the model registry."""
-    return _classify_checkpoint_moe(model_path, backend=backend, backend_version=backend_version)[0]
-
-
 def _checkpoint_config_is_local(model_path: str) -> bool:
-    """Whether checkpoint metadata can be read without a Hugging Face download."""
-    return os.path.isdir(model_path) or model_path in DefaultHFModels
+    """Whether the native metadata loader reads local files without an HF session."""
+    return os.path.isdir(model_path) or _has_pre_downloaded_hf_config(model_path)
 
 
 def _resolve_moe_dimensions(
@@ -1701,7 +1695,7 @@ class KVCacheEstimator:
         # Preserve the native path's database-before-download ordering for
         # unbundled HF IDs. If the database is unavailable, only the fallback's
         # policy-aware loader may decide whether to download checkpoint metadata.
-        # Local/bundled configs still get the validation-before-database gates.
+        # Local/restored configs still get the validation-before-database gates.
         database = None if _checkpoint_config_is_local(model_path) else load_database()
         # Preflight local Gemma 4 classification and dense expert parallelism
         # before the perf-DB lookup. Otherwise a failing database could hide the
@@ -2285,6 +2279,8 @@ class NaiveKVCacheEstimator:
             hf_config = {**hf_config, "architectures": [architecture]}
         try:
             parsed = _parse_hf_config_json(hf_config, include_vision=include_vision)
+        except InvalidEngineConfigurationError:
+            raise
         except Exception as error:
             if architecture in ARCHITECTURE_TO_MODEL_FAMILY:
                 raise ValueError(
@@ -2503,6 +2499,12 @@ class NaiveKVCacheEstimator:
                 decoder._set_checkpoint_cache_precision(decoder._selected_decoder, backend, backend_version, hf_config)
                 decoder.architecture = decoder.architecture or architecture
                 return decoder
+        if parsed is not None and ARCHITECTURE_TO_MODEL_FAMILY.get(parsed["architecture"]) == "GEMMA4MIX":
+            # Validate the document the policy-aware loader actually returned.
+            # Geometry drops topk, so inconsistent routing would otherwise be
+            # priced as dense (or as an invalid routed model). No extra read or
+            # download is needed to apply the native classifier's contract.
+            check_is_moe(parsed["architecture"], model_info=parsed)
         if deepseek_v4:
             if architecture != "DeepseekV4ForCausalLM" or model_type not in (
                 None,
@@ -4516,35 +4518,10 @@ def estimate_kv_cache(
                 f"unsupported model/backend/GPU for KV-cache estimation: "
                 f"model={model_path}, backend={backend}, gpu_sku={system}: {exc}"
             ) from exc
-        # A transient metadata read can let the pre-database preflight in
-        # ``from_request`` pass. Apply the dense rule again before pricing so a
-        # later successful read cannot return a naive capacity for a dense
-        # checkpoint with explicit expert parallelism. Metadata that stays
-        # unreadable keeps the historical fallback path, as it did before the
-        # gate existed.
-        can_read_config = allow_hf_config_download or _checkpoint_config_is_local(model_path)
-        if can_read_config:
-            try:
-                validate_dense_gemma4_moe_ep(model_path, moe_ep_size)
-            except InvalidEngineConfigurationError:
-                raise
-            except Exception:
-                pass
         version = _config_only_backend_version(system, backend, backend_version, systems_path)
-        # Price the layout the native build would have resolved. The fallback
-        # shards expert weights by moe_tp_size * moe_ep_size and never sees
-        # ModelConfig, so leaving the raw values here would shard an omitted
-        # width by 1 and disagree with a native build of the same request.
-        fallback_moe_tp, fallback_moe_ep = _resolve_moe_dimensions(
-            # With no offline config, from_model_path below reports the missing
-            # metadata. Do not download it just to classify the fallback layout.
-            is_moe=(_model_is_moe(model_path, backend=backend, backend_version=version) if can_read_config else False),
-            tp_size=int(tp_size),
-            attention_dp_size=int(attention_dp_size),
-            cp_size=int(cp_size),
-            moe_tp_size=moe_tp_size,
-            moe_ep_size=moe_ep_size,
-        )
+        # Load and validate once under the fallback's download policy. Resolve
+        # omitted MoE widths from this estimator's geometry below, before any
+        # weight pricing, instead of probing through the online native loader.
         naive = NaiveKVCacheEstimator.from_model_path(
             model_path,
             tp_size=int(tp_size),
@@ -4554,8 +4531,8 @@ def estimate_kv_cache(
             backend_version=version,
             system=system,
             systems_paths=systems_path,
-            moe_ep_size=fallback_moe_ep,
-            moe_tp_size=fallback_moe_tp,
+            moe_ep_size=1 if moe_ep_size is None else moe_ep_size,
+            moe_tp_size=1 if moe_tp_size is None else moe_tp_size,
         )
         naive._require_scalar_capacity()
         if naive._selected_decoder is not None and nextn:
@@ -4596,8 +4573,8 @@ def estimate_kv_cache(
                 or (naive._selected_decoder or {}).get("model_type") == "gemma4_text"
             )
         ):
-            # The metadata the fallback just priced is authoritative. Both
-            # earlier ``validate_dense_gemma4_moe_ep`` reads may have failed
+            # The metadata the fallback just loaded is authoritative. The
+            # earlier ``validate_dense_gemma4_moe_ep`` read may have failed
             # transiently, so apply the rule to the loaded geometry as well.
             raise dense_gemma4_moe_ep_error(moe_ep_size) from exc
         if experts and (moe_tp_size is not None or moe_ep_size is not None):
