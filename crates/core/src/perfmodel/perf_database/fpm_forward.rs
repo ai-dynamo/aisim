@@ -3956,6 +3956,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[ignore = "requires the schema-8 pair emitted by test_sglang_power_fixture_publishes_schema_eight"]
+    fn schema_eight_loads_sglang_collector_fixture() {
+        let path = std::env::var_os("AISIM_SGLANG_FIXTURE_PARQUET")
+            .expect("set AISIM_SGLANG_FIXTURE_PARQUET to the collector-published fixture");
+        let pair = load_pair(Path::new(&path), "h200_sxm", "sglang", "0.5.23", true)
+            .unwrap()
+            .unwrap();
+        let [cell] = pair.cells.as_slice() else {
+            panic!("expected one fixture cell")
+        };
+        let prefill = leaves(&cell.prefill);
+        assert_eq!(
+            prefill[&vec![4, 8192, 0]],
+            LeafValue::with_power(4.0, 310.0)
+        );
+        let unavailable = prefill[&vec![4, 257, 0]];
+        assert_eq!(unavailable.latency, 4.0);
+        assert!(unavailable.power.is_nan());
+    }
+
+    #[test]
     fn schema_eight_requires_a_matching_policy_on_every_row() {
         let tmp = tempfile::tempdir().unwrap();
         let mut rows = powered_rows();

@@ -570,27 +570,36 @@ def test_sglang_plans_renders_and_aggregates_the_eager_tp2_power_points(tmp_path
             ],
         },
     )
+    config = {"points_source": "manifest"}
+    producer = {
+        **LAUNCHER_PRODUCER,
+        **POD_KV_CACHE[prefill.kv_cache_dtype],
+        "points_file": {"name": points.name, "sha256": plan.options.benchmark_points_sha256},
+        "tp_size": 2,
+        "attn_dp_size": 1,
+        "moe": None,
+    }
     (payload,) = _rank_artifacts(
         "prefill",
         [point],
         measure_power=True,
         measurements=[artifact.build_measurement(point, {0: fpm})],
-        config={"points_source": "manifest"},
-        producer={
-            **LAUNCHER_PRODUCER,
-            **POD_KV_CACHE[prefill.kv_cache_dtype],
-            "points_file": {"name": points.name, "sha256": plan.options.benchmark_points_sha256},
-            "tp_size": 2,
-            "attn_dp_size": 1,
-            "moe": None,
-        },
+        config=config,
+        producer=producer,
     )
-    artifact.atomic_write_json(str(pod / "benchmark.json"), payload)
+    benchmark_path = str(pod / "benchmark.json")
+    artifact.atomic_write_json(benchmark_path, payload)
     resolved = pod / "resolved-config-sglang.json"
     resolved.write_text(json.dumps({"config": {"server_args": {"disable_cuda_graph": True}}}))
 
     (row,) = aggregate_cell(plan, prefill, cell_dir, expected_attempt_id="attempt")
     assert row["power_w"] == 310.0
+
+    (latency_only,) = _rank_artifacts("prefill", [point], config=config, producer=producer)
+    artifact.atomic_write_json(benchmark_path, latency_only)
+    with pytest.raises(ValueError, match="did not write schema-3 artifacts for its SGLang power plan"):
+        aggregate_cell(plan, prefill, cell_dir, expected_attempt_id="attempt")
+    artifact.atomic_write_json(benchmark_path, payload)
 
     resolved.write_text(json.dumps({"config": {"server_args": {"disable_cuda_graph": False}}}))
     with pytest.raises(ValueError, match=r"backend marker mismatch.*config\.server_args\.disable_cuda_graph"):
