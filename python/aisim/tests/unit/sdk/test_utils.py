@@ -2379,7 +2379,7 @@ class TestEnumerateParallelConfigSGLangMoE:
     """Test enumerate_parallel_config for SGLang MoE scenarios."""
 
     def test_sglang_non_wideep_moe_includes_moe_ep_gt_1(self):
-        """Test that SGLang + enable_wideep=False includes configs with moe_ep > 1."""
+        """Test that SGLang with no MoE backend named includes configs with moe_ep > 1."""
         configs = enumerate_parallel_config(
             num_gpu_list=[1, 2, 4, 8],
             tp_list=[1, 2, 4, 8],
@@ -2389,7 +2389,6 @@ class TestEnumerateParallelConfigSGLangMoE:
             moe_ep_list=[1, 2, 4, 8],
             is_moe=True,
             backend=common.BackendName.sglang,
-            enable_wideep=False,
         )
         assert len(configs) > 0, "Should generate at least one config"
         moe_ep_values = [c[4] for c in configs]
@@ -2399,8 +2398,7 @@ class TestEnumerateParallelConfigSGLangMoE:
 
     def test_sglang_megamoe_excludes_moe_tp_gt_1(self):
         """MegaMoE is the only SGLang MoE backend that is still EP-only in the
-        enumerator: large EP is decided per config from data coverage now, so
-        the deprecated enable_wideep flag no longer narrows the search space."""
+        enumerator: large EP is decided per config from data coverage."""
         configs = enumerate_parallel_config(
             num_gpu_list=[8, 16, 32],
             tp_list=[1, 2, 4, 8],
@@ -2417,9 +2415,9 @@ class TestEnumerateParallelConfigSGLangMoE:
         for c in configs:
             assert c[3] == 1, f"MegaMoE config should have moe_tp=1, got {c}"
 
-    def test_sglang_enable_wideep_is_inert(self):
-        """The deprecated flag is accepted and ignored: the same lists enumerate
-        the same configs with and without it (coverage decides large EP)."""
+    def test_sglang_removed_enable_wideep_keyword_is_rejected(self):
+        """Coverage decides large EP. The enumerator takes no ``enable_wideep`` switch,
+        and lists that reach past one node keep their MoE-TP configs."""
         lists = dict(
             num_gpu_list=[8, 16, 32],
             tp_list=[1, 2, 4, 8],
@@ -2430,13 +2428,12 @@ class TestEnumerateParallelConfigSGLangMoE:
             is_moe=True,
             backend=common.BackendName.sglang,
         )
-        assert enumerate_parallel_config(**lists, enable_wideep=True) == enumerate_parallel_config(
-            **lists, enable_wideep=False
-        )
-        assert any(c[3] > 1 for c in enumerate_parallel_config(**lists, enable_wideep=True))
+        with pytest.raises(TypeError, match="enable_wideep"):
+            enumerate_parallel_config(**lists, enable_wideep=True)
+        assert any(c[3] > 1 for c in enumerate_parallel_config(**lists))
 
     def test_sglang_non_wideep_moe_allows_mixed_tp_ep(self):
-        """Test that SGLang + enable_wideep=False allows configs with both moe_tp > 1 and moe_ep > 1."""
+        """Test that SGLang with no MoE backend named allows configs with both moe_tp > 1 and moe_ep > 1."""
         configs = enumerate_parallel_config(
             num_gpu_list=[1, 2, 4, 8],
             tp_list=[1, 2, 4, 8],
@@ -2446,7 +2443,6 @@ class TestEnumerateParallelConfigSGLangMoE:
             moe_ep_list=[1, 2, 4, 8],
             is_moe=True,
             backend=common.BackendName.sglang,
-            enable_wideep=False,
         )
         # Should include configs with moe_ep == 1 (pure TP)
         has_pure_tp = any(c[4] == 1 and c[3] > 1 for c in configs)
