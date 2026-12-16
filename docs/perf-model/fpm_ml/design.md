@@ -91,7 +91,8 @@ scheduled request, the pair
 - `extend_lengths[i]` counts the tokens computed for request *i* in this step.
   A prefill request uses its chunk size and a plain decode request uses 1 token.
   At speculative depth `k`, SGLang NEXTN uses exactly `k + 1` tokens per decode
-  request and fixed-depth vLLM MTP uses 1 through `k + 1` tokens inclusive.
+  request and steady-state vLLM MTP verification uses 1 through `k + 1` tokens
+  inclusive.
 - `past_kv_lengths[i]`: KV tokens already present for request *i* before this step
   (prefix-cache hit plus earlier chunks for prefill; the context so far for decode).
 
@@ -144,7 +145,11 @@ base, the two lists are added at runtime inside the engine process by
    `num_scheduled_tokens[req_id]` is the extend, the request's `num_computed_tokens`
    the past (for newly scheduled requests from the request object, for cached
    requests from `scheduled_cached_reqs.num_computed_tokens`). For fixed MTP depth
-   `k`, the scheduled decode width can range from 1 to `k + 1` tokens inclusive.
+   `k`, steady-state verification uses 1 through `k + 1` tokens per decode request.
+   After preemption, vLLM can recompute a larger chunk of the KV cache. If a
+   resumed request already has output tokens and appears in `scheduled_cached_reqs`,
+   Dynamo counts the chunk as decode. The hook records the full chunk size in
+   `extend_lengths`. In decode-only steps the trainer rejects widths above `k + 1`.
 5. **Reaching every process.** Engines fork scheduler subprocesses that do not run the
    parent's Python code. `fpm_hooks/sitecustomize.py` calls `install()` at interpreter
    start, so putting the package directory on `PYTHONPATH`
