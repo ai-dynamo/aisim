@@ -193,6 +193,11 @@ and where its time went, which the measured-SD-round and SD-approximation compar
 in [whole-forward.md](../methods/whole-forward.md) needs. Records without the source
 data keep the SGLang defaults (zero or empty). The Dynamo vLLM hook also
 reports speculation when its scheduler exposes a fixed MTP configuration.
+If the scheduler lacks per-request details, the vLLM hook omits both
+`extend_lengths` and `past_kv_lengths` and keeps the aggregate counts and
+available depth fields. The SGLang-only scorer
+`scripts/fpm_accuracy/score_sglang_steps.py` expects an exact verify width.
+Use the learned FPM trainer for vLLM captures with a width limit.
 
 | Field | Meaning |
 | --- | --- |

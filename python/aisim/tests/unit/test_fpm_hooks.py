@@ -460,23 +460,55 @@ def test_vllm_mtp_capture_trains_at_configured_depth(dynamo_scheduler):
         training_nextn(rows + [[_vllm_decode(dynamo_scheduler, 3)]])
 
 
-def test_vllm_capture_distinguishes_missing_depth_from_disabled(dynamo_scheduler):
+def test_vllm_mtp_without_scheduled_tokens_keeps_aggregate_metrics(dynamo_scheduler):
     from aisim_core.sdk.fpm_learned import training_nextn
 
-    for config in (
+    spec = types.SimpleNamespace(method="mtp", num_speculative_tokens=1)
+    dynamo_scheduler.vllm_config = types.SimpleNamespace(speculative_config=spec)
+    output = types.SimpleNamespace(
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=types.SimpleNamespace(req_ids=["a"], num_computed_tokens=[100]),
+    )
+    metrics = dynamo_scheduler._extract_scheduled(output)
+    scheduled = msgspec.msgpack.decode(msgspec.msgpack.encode(metrics))
+    assert (scheduled["num_decode_requests"], scheduled["sum_decode_kv_tokens"]) == (1, 100)
+    assert "extend_lengths" not in scheduled and "past_kv_lengths" not in scheduled
+    assert (scheduled["spec_num_steps"], scheduled["spec_num_draft_tokens"]) == (1, 2)
+    assert scheduled["spec_verify_width_is_limit"] is True
+    assert training_nextn([[{"scheduled_requests": scheduled}]]) == 1
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
         None,
+        types.SimpleNamespace(),
+        types.SimpleNamespace(speculative_config=types.SimpleNamespace(method="eagle", num_speculative_tokens=1)),
         types.SimpleNamespace(speculative_config=types.SimpleNamespace(method="mtp")),
         types.SimpleNamespace(
             speculative_config=types.SimpleNamespace(
                 method="mtp", num_speculative_tokens=2, num_speculative_tokens_per_batch_size=[(1, 8, 1)]
             )
         ),
-    ):
-        dynamo_scheduler.vllm_config = config
-        row = _vllm_decode(dynamo_scheduler, 2)
-        assert "spec_num_steps" not in row["scheduled_requests"]
-        assert "spec_num_draft_tokens" not in row["scheduled_requests"]
-        assert training_nextn([[row]], nextn=1) == 1
+        *[
+            types.SimpleNamespace(speculative_config=types.SimpleNamespace(method="mtp", num_speculative_tokens=depth))
+            for depth in (0, -1, True, 1.0)
+        ],
+    ],
+)
+def test_vllm_capture_omits_unavailable_depth(dynamo_scheduler, config):
+    from aisim_core.sdk.fpm_learned import training_nextn
+
+    dynamo_scheduler.vllm_config = config
+    row = _vllm_decode(dynamo_scheduler, 2)
+    assert "spec_num_steps" not in row["scheduled_requests"]
+    assert "spec_num_draft_tokens" not in row["scheduled_requests"]
+    assert training_nextn([[row]], nextn=1) == 1
+
+
+def test_vllm_capture_records_disabled_speculation(dynamo_scheduler):
+    from aisim_core.sdk.fpm_learned import training_nextn
+
     dynamo_scheduler.vllm_config = types.SimpleNamespace(speculative_config=None)
     row = _vllm_decode(dynamo_scheduler, 1)
     assert row["scheduled_requests"]["spec_num_steps"] == row["scheduled_requests"]["spec_num_draft_tokens"] == 0

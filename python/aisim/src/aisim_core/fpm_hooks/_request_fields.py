@@ -47,11 +47,12 @@ def extend_struct(base: type, *, vllm: bool = False) -> type:
     """Return a frozen subclass of ``base`` with the request lists and the step diagnostics."""
     import msgspec
 
-    annotations: dict[str, Any] = {"extend_lengths": list[int], "past_kv_lengths": list[int]}
-    namespace: dict[str, Any] = {
-        "extend_lengths": msgspec.field(default_factory=list),
-        "past_kv_lengths": msgspec.field(default_factory=list),
-    }
+    annotations: dict[str, Any] = {}
+    namespace: dict[str, Any] = {}
+    for name in REQUEST_FIELDS:
+        # For an active aggregate-only step, two empty lists would contradict the request count.
+        annotations[name] = list[int] | msgspec.UnsetType if vllm else list[int]
+        namespace[name] = msgspec.UNSET if vllm else msgspec.field(default_factory=list)
     for name, (annotation, default) in STEP_FIELDS.items():
         if vllm and name in ("spec_num_steps", "spec_num_draft_tokens"):
             annotation, default = int | msgspec.UnsetType, msgspec.UNSET
@@ -72,7 +73,7 @@ def extend_struct(base: type, *, vllm: bool = False) -> type:
 def with_pairs(
     extended: type,
     base_instance: Any,
-    pairs: Sequence[tuple[int, int]],
+    pairs: Sequence[tuple[int, int]] | None,
     step: Mapping[str, Any] | None = None,
 ) -> Any:
     """Copy ``base_instance`` into ``extended`` adding the (extend, past) pairs and step fields."""
@@ -82,6 +83,8 @@ def with_pairs(
     for name in (*REQUEST_FIELDS, *STEP_FIELDS):
         values.pop(name, None)
     extra = {name: value for name, value in (step or {}).items() if name in STEP_FIELDS}
+    if pairs is None:
+        return extended(**values, **extra)
     return extended(
         **values,
         **extra,

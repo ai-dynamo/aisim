@@ -1059,11 +1059,11 @@ def _require_verify_widths(iterations: Sequence[Sequence[dict[str, Any]]], depth
             low = depth + 1 if full and sched.get("spec_verify_width_is_limit") is not True else 1
             expected = f"{depth + 1}" if low == depth + 1 else f"1 to {depth + 1}"
             widths = [extend for extend, _ in pairs]
-            allowed = [width for width in widths if low <= width <= depth + 1]
             if int(sched.get("num_prefill_requests", 0)):
-                if len(allowed) < decodes:
+                allowed = sum(low <= width <= depth + 1 for width in widths)
+                if allowed < decodes:
                     raise ValueError(
-                        f"iteration {index}: only {len(allowed)} of the extend lengths {widths} fit MTP depth "
+                        f"iteration {index}: only {allowed} of the extend lengths {widths} fit MTP depth "
                         f"{depth}'s verify width {expected}, but the step schedules {decodes} decode requests; "
                         "record or pass the depth the steps ran at"
                     )
@@ -1075,7 +1075,7 @@ def _require_verify_widths(iterations: Sequence[Sequence[dict[str, Any]]], depth
                         f"{depth + 1} tokens per request; record or pass the depth the steps ran at"
                     )
                 continue
-            if bad := [width for width in widths if width not in allowed]:
+            if bad := [width for width in widths if not low <= width <= depth + 1]:
                 raise ValueError(
                     f"iteration {index}: decode request extend lengths {bad} contradict MTP depth {depth}, which "
                     f"replay queries at verify width {expected}; record or pass the depth the steps ran at"

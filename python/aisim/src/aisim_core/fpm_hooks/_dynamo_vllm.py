@@ -78,7 +78,7 @@ def patch_dynamo_vllm_instrumented_scheduler(module: ModuleType) -> bool:
     def wrapped(self, output):
         metrics = extract(self, output)
         pairs = request_pairs(self, output)
-        return with_pairs(extended, metrics, pairs or (), _speculative_step(self))
+        return with_pairs(extended, metrics, pairs, _speculative_step(self))
 
     setattr(wrapped, _PATCHED, True)
     wrapped.__wrapped__ = extract  # type: ignore[attr-defined]
