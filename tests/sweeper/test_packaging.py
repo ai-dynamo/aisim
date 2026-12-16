@@ -76,10 +76,8 @@ def test_aisim_exposes_only_the_unified_console_scripts():
     distribution = importlib.metadata.distribution("aisim")
 
     scripts = {entry.name: entry.value for entry in distribution.entry_points if entry.group == "console_scripts"}
-    assert scripts == {
-        "aisim": "aisim.supervision:main",
-        "aisimulate": "aisim.supervision:main",
-    }
+    # AISim 0.15.0 is the last release that ships the `aisimulate` command.
+    assert scripts == {"aisim": "aisim.supervision:main"}
 
 
 def test_ai_dynamo_has_no_aisim_extra():

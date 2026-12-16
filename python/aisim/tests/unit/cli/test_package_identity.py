@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""CLI identity, version, and command parity across canonical and legacy launchers."""
+"""Name and version that the `aisim` command reports, however it is started."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 import aisim
-from aisim import package_identity, supervision
+from aisim import supervision
 from aisim.cli_args import build_parser
 
 pytestmark = pytest.mark.unit
@@ -32,46 +32,29 @@ def _parsers(parser, path=()):
 COMMAND_PATHS = tuple(path for path, _ in _parsers(build_parser()))
 
 
+# AISim 0.15.0 is the last release that ships the `aisimulate` command. Every other way to reach
+# the parser, such as a supervised worker whose argv[0] is a module path, reports `aisim`.
 @pytest.mark.parametrize(
-    ("argv0", "expected"),
+    "argv0",
     [
-        ("/venv/bin/aisim", "aisim"),
-        ("/venv/bin/aisimulate", "aisimulate"),
-        ("/venv/Scripts/aisim.exe", "aisim"),
-        (r"C:\venv\Scripts\aisimulate.exe", "aisimulate"),
-        ("/venv/bin/aisim-script.py", "aisim"),
-        ("/site-packages/aisim/__main__.py", "aisim"),
-        ("", "aisim"),
+        "/venv/bin/aisim",
+        "/venv/Scripts/aisim.exe",
+        "/venv/bin/aisim-script.py",
+        "/site-packages/aisim/__main__.py",
+        "/site-packages/aisim/resource_worker.py",
+        "/venv/bin/aisimulate",
+        "",
     ],
 )
-def test_program_name_follows_the_invoked_command(monkeypatch, argv0, expected):
-    monkeypatch.delenv(package_identity.PROGRAM_ENVIRONMENT, raising=False)
-    assert package_identity.program_name(argv0) == expected
+def test_parser_names_aisim_whatever_started_the_process(monkeypatch, argv0):
+    monkeypatch.setattr(sys, "argv", [argv0])
+    programs = {path: parser.prog for path, parser in _parsers(build_parser())}
+    assert {(), ("predict",), ("recommend",), ("onboard",), ("perf-model",)} <= programs.keys()
+    assert programs == {path: " ".join(("aisim", *path)) for path in programs}
 
 
-def test_module_execution_names_the_package_despite_an_inherited_command(monkeypatch):
-    monkeypatch.setattr(sys.modules["__main__"], "__spec__", SimpleNamespace(name="aisim.__main__"))
-    monkeypatch.setenv(package_identity.PROGRAM_ENVIRONMENT, "aisimulate")
-    assert package_identity.program_name("/site-packages/aisim/__main__.py") == "aisim"
-
-
-def test_worker_processes_inherit_the_invoked_command(monkeypatch):
-    worker = "/site-packages/aisim/resource_worker.py"
-    for command in package_identity.COMMANDS:
-        monkeypatch.setenv(package_identity.PROGRAM_ENVIRONMENT, command)
-        assert package_identity.program_name(worker) == command
-    monkeypatch.setenv(package_identity.PROGRAM_ENVIRONMENT, "something-else")
-    assert package_identity.program_name(worker) == "aisim"
-
-
-@pytest.mark.parametrize("command", ["aisim", "aisimulate"])
-@pytest.mark.parametrize("inherited", [None, "opposite"], ids=["unset", "conflicting"])
-def test_supervisor_passes_the_actual_command_name_to_its_worker(monkeypatch, tmp_path, command, inherited):
-    if inherited is None:
-        monkeypatch.delenv(package_identity.PROGRAM_ENVIRONMENT, raising=False)
-    else:
-        monkeypatch.setenv(package_identity.PROGRAM_ENVIRONMENT, "aisimulate" if command == "aisim" else "aisim")
-    monkeypatch.setattr(sys, "argv", [f"/venv/bin/{command}"])
+def test_supervised_worker_reports_parser_errors_as_aisim(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "argv", ["/venv/bin/aisim"])
     monkeypatch.setattr(supervision, "discover_host", lambda: SimpleNamespace(process_memory_bytes=0))
     monkeypatch.setattr(supervision, "resolve_budget", lambda _policy, _host: {"memory_limit_bytes": 1})
     seen = {}
@@ -82,7 +65,6 @@ def test_supervisor_passes_the_actual_command_name_to_its_worker(monkeypatch, tm
 
     def popen(command, *, env, start_new_session, pass_fds=()):
         del pass_fds
-        seen.update(env)
         # Execute the actual parser in a child with the supervisor's environment
         # and the worker's argv[0], before substituting resource enforcement.
         with monkeypatch.context() as child:
@@ -108,80 +90,44 @@ def test_supervisor_passes_the_actual_command_name_to_its_worker(monkeypatch, tm
         supervision._run_process(
             ["worker"], policy=supervision.ResourceConfig(), timeout=None, events_output=None, directory=tmp_path
         )
-    assert seen[package_identity.PROGRAM_ENVIRONMENT] == command
-    assert seen["worker_error"].startswith(f"usage: {command} ")
-    assert f"{command}: error:" in seen["worker_error"]
-
-
-def test_every_command_and_option_is_available_under_both_names(monkeypatch):
-    signatures = []
-    for command in package_identity.COMMANDS:
-        monkeypatch.setattr(sys, "argv", [command])
-        signatures.append(
-            {
-                path: [
-                    (
-                        tuple(a.option_strings),
-                        a.dest,
-                        a.nargs,
-                        a.required,
-                        tuple(a.choices) if a.choices is not None else None,
-                        a.default,
-                    )
-                    for a in parser._actions
-                ]
-                for path, parser in _parsers(build_parser())
-            }
-        )
-    assert signatures[0] == signatures[1]
-    assert {(), ("predict",), ("recommend",), ("onboard",), ("perf-model",)} <= signatures[0].keys()
+    assert seen["worker_error"].startswith("usage: aisim ")
+    assert "aisim: error:" in seen["worker_error"]
 
 
 @pytest.mark.parametrize("path", COMMAND_PATHS, ids=lambda p: " ".join(p) or "root")
-@pytest.mark.parametrize("command", ["aisim", "aisimulate"])
-def test_help_is_available_for_every_command(monkeypatch, capsys, command, path):
-    monkeypatch.setattr(sys, "argv", [command])
+def test_help_is_available_for_every_command(capsys, path):
     with pytest.raises(SystemExit) as exited:
         supervision.main([*path, "--help"])
     assert exited.value.code == 0
     captured = capsys.readouterr()
-    assert captured.out.startswith(f"usage: {' '.join((command, *path))} ")
+    assert captured.out.startswith(f"usage: {' '.join(('aisim', *path))} ")
     assert captured.err == ""
 
 
-@pytest.mark.parametrize("command", ["aisim", "aisimulate"])
-def test_argument_errors_name_the_invoked_command(monkeypatch, capsys, command):
-    monkeypatch.setattr(sys, "argv", [command])
+def test_argument_errors_name_the_command(capsys):
     with pytest.raises(SystemExit) as exited:
         supervision.main(["unknown-command"])
     assert exited.value.code == 2
-    assert f"{command}: error:" in capsys.readouterr().err
+    assert "aisim: error:" in capsys.readouterr().err
 
 
-def _launch(command, mode, arguments, tmp_path):
+def _launch(mode, arguments, tmp_path):
     if mode == "console":
-        executable = Path(sys.executable).parent / command
-        argv = [str(executable), *arguments]
+        argv = [str(Path(sys.executable).parent / "aisim"), *arguments]
     else:
-        argv = [sys.executable, "-m", command, *arguments]
+        argv = [sys.executable, "-m", "aisim", *arguments]
     env = dict(os.environ)
-    env.pop(package_identity.PROGRAM_ENVIRONMENT, None)
     # Exercise this checkout in local runs and the exact installed wheel in CI.
     env["PYTHONPATH"] = str(Path(aisim.__file__).resolve().parent.parent)
     return subprocess.run(argv, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
 
 
-# Only the canonical package runs as a module: AISim 0.15.0 is the last release with `python -m aisimulate`.
-launchers = pytest.mark.parametrize(
-    ("command", "mode"),
-    [("aisim", "console"), ("aisim", "module"), ("aisimulate", "console")],
-    ids=["console-aisim", "module-aisim", "console-aisimulate"],
-)
+launchers = pytest.mark.parametrize("mode", ["console", "module"], ids=["console-aisim", "module-aisim"])
 
 
 @launchers
-def test_real_launchers_report_the_distribution_version(command, mode, tmp_path):
-    result = _launch(command, mode, ["--version"], tmp_path)
+def test_real_launchers_report_the_distribution_version(mode, tmp_path):
+    result = _launch(mode, ["--version"], tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout == f"aisim {aisim.__version__}\n"
     assert result.stderr == ""
@@ -193,8 +139,8 @@ def test_real_launchers_report_the_distribution_version(command, mode, tmp_path)
     ids=["root", "predict", "recommend", "onboard", "perf-model"],
 )
 @launchers
-def test_real_launchers_preserve_command_identity(command, mode, path, tmp_path):
-    result = _launch(command, mode, [*path, "--help"], tmp_path)
+def test_real_launchers_preserve_command_identity(mode, path, tmp_path):
+    result = _launch(mode, [*path, "--help"], tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.startswith(f"usage: {' '.join((command, *path))} ")
+    assert result.stdout.startswith(f"usage: {' '.join(('aisim', *path))} ")
     assert result.stderr == ""

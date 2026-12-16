@@ -33,8 +33,8 @@ nightly consumption, see the [installation guide](../getting-started/installatio
 version in a manifest does not establish publication on an index.
 
 The current distribution names are `aisim` (Python) and `aisim-core` (Rust).
-Python imports use `aisim` and `aisim_core`; `aisim` and `aisimulate` invoke the same CLI. Current release tooling also validates and qualifies historical `aisimulate` / `aisimulate-core` sources by their committed
-manifest identities. Nightly GitLab triggers select the project from the built
+Python imports use `aisim` and `aisim_core`, and the command is `aisim`; AISim 0.15.0 is the last release that ships the `aisimulate` command. Current release tooling also validates and qualifies historical `aisimulate` / `aisimulate-core` sources by their committed
+manifest identities, and expects the `aisimulate` command only from a release root whose committed manifest declares it. Nightly GitLab triggers select the project from the built
 wheel identity; renamed builds require release-automation MR !84 before cutover.
 
 ## Distribution migration

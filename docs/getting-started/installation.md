@@ -55,7 +55,7 @@ an internal nightly automatically.
 When replacing standalone AIConfigurator, first follow the
 [package migration instructions](../../README.md#upgrade-from-standalone-aiconfigurator)
 in the environment you intend to use. The `aisim` wheel installs the `aisim`
-and `aisimulate` commands and no `aiconfigurator` command. Python imports use
+command and no `aisimulate` or `aiconfigurator` command. Python imports use
 `aisim` and `aisim_core`; see
 [Python source migration](../aic-backward-compatibility/migration.md#python-imports-and-resources) for the breaking import change.
 
@@ -81,7 +81,7 @@ python -m pip download --no-deps --only-binary=:all: \
 This checks only AISim's wheel, not all transitive dependencies. A missing
 wheel on an unlisted host does not establish source-build support there.
 
-Current `aisim` wheels provide both `aisim --version` and `aisimulate --version`; these report the installed distribution as `aisim VERSION`. The two launchers expose the same `predict`, `recommend`, and `onboard` commands and options. Help and parser errors retain the invoked command name, including `python -m aisim` and supervised workers.
+Current `aisim` wheels provide `aisim --version`, which reports the installed distribution as `aisim VERSION`. Help and parser errors name the command `aisim`, also under `python -m aisim` and in supervised workers.
 
 ## Migrate to the renamed distribution
 
@@ -99,8 +99,7 @@ selected new wheel (or `aisim==<published-version>`):
 python -m pip uninstall -y aisimulate && \
 python -m pip install /absolute/path/to/aisim-VERSION-PLATFORM.whl && \
 python -m pip check && \
-aisim --help && \
-aisimulate --help
+aisim --help
 ```
 
 AISim checks distribution metadata during import and CLI startup. If both `aisim` and `aisimulate` are installed, it raises an `ImportError` with repair commands before loading the native runtime. This check does not prevent pip from installing or overwriting shared files, and code imported from the old distribution's own `aisimulate` package does not run it.
@@ -115,19 +114,20 @@ python -m pip check
 
 If pip or uv cannot uninstall the legacy distribution because its file records are missing, create a fresh environment and install the selected `aisim` wheel there. The in-place repair requires successful removal of the old distribution.
 
-Uninstalling the old distribution can remove files listed in both RECORDs. Both CLI names remain available after migration.
+Uninstalling the old distribution can remove files listed in both RECORDs. After the migration only the `aisim` command is installed.
 
 ### The `aisimulate` names
 
-AISim 0.15.0 is the last release that ships the `aisimulate` and `aisimulate_core` import aliases; import `aisim` and `aisim_core`. Module paths below the package are unchanged:
+AISim 0.15.0 is the last release that ships the `aisimulate` command and the `aisimulate` and `aisimulate_core` import aliases; run `aisim` and import `aisim` and `aisim_core`. Subcommands, options and module paths below the package are unchanged:
 
 | Former name | Use instead |
 |---|---|
+| `aisimulate predict ...`, `aisimulate --version` | `aisim predict ...`, `aisim --version` |
 | `import aisimulate`, `from aisimulate.runner import ...` | `import aisim`, `from aisim.runner import ...` |
 | `import aisimulate_core`, `from aisimulate_core.sdk import ...` | `import aisim_core`, `from aisim_core.sdk import ...` |
 | `python -m aisimulate` | `python -m aisim` |
 
-A pickle that names a class under `aisimulate` or `aisimulate_core` no longer loads. Plugin entry points registered under the `aisimulate.*` groups are still discovered next to `aisim.*`, and saved files keep the `aisimulate` identifiers in their schema names.
+A pickle that names a class under `aisimulate` or `aisimulate_core` no longer loads. Plugin entry points registered under the `aisimulate.*` groups are still discovered next to `aisim.*`, and saved files keep the `aisimulate` identifiers in their schema names. An onboarding plan saved before the rename lists `aisimulate` commands in its `commands.json`; run them with `aisim`.
 
 Dynamo and other consumers must declare the **distribution dependency**
 `aisim` before sharing the new environment. Use the matching Dynamo release

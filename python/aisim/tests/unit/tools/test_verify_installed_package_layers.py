@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from importlib.metadata import PackagePath
+from importlib.metadata import EntryPoint, PackagePath
 from types import SimpleNamespace
 
 import pytest
@@ -37,3 +37,21 @@ def test_installed_verifier_rejects_an_importable_alias_namespace(monkeypatch, t
 
     with pytest.raises(RuntimeError, match=f"removed legacy import namespace is still installed: {package}$"):
         verifier._verify_imports()
+
+
+@pytest.mark.parametrize("scripts,rejected", [(["aisim"], False), (["aisim", "aisimulate"], True)])
+def test_installed_verifier_rejects_the_removed_aisimulate_command(monkeypatch, scripts, rejected):
+    # AISim 0.15.0 is the last release that ships the `aisimulate` command.
+    entries = [EntryPoint(name, "aisim.supervision:main", "console_scripts") for name in scripts]
+    # A plugin registered under a legacy `aisimulate.*` group is not a command.
+    entries.append(EntryPoint("aisimulate", "example:plugin", "aisimulate.runner_factories"))
+    distribution = SimpleNamespace(files=[PackagePath("aisim/__init__.py")], entry_points=entries)
+    monkeypatch.setattr(verifier, "_require_distribution_files", lambda name, required: None)
+    monkeypatch.setattr(verifier.importlib.metadata, "distribution", lambda name: distribution)
+
+    if rejected:
+        with pytest.raises(RuntimeError, match=r"declares removed console scripts: \['aisimulate'\]$"):
+            verifier._verify_payload()
+    else:
+        # The rest of the payload check reads the installed wheel's resources.
+        verifier._forbid_console_scripts("aisim", ("aisimulate",))

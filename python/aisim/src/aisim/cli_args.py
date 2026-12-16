@@ -17,7 +17,6 @@ from aisim._legacy import plugin_entry_points
 from . import __version__
 from .data_parser import add_data_parser
 from .detail import parse_detail_sections
-from .package_identity import DISTRIBUTION, program_name
 from .perf_model_cli import add_perf_model_parser
 from .support.cli import add_support_parser
 
@@ -42,10 +41,11 @@ def _positive_finite_float(value: str) -> float:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog=program_name(),
+        # One name for the console script, `python -m aisim` and supervised workers, whatever argv[0] is.
+        prog="aisim",
         description="Predict or recommend an LLM serving configuration.",
     )
-    parser.add_argument("--version", action="version", version=f"{DISTRIBUTION} {__version__}")
+    parser.add_argument("--version", action="version", version=f"aisim {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
     for command in ("predict", "recommend"):
         child = subparsers.add_parser(command)
