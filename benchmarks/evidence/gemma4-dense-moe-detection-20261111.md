@@ -43,9 +43,9 @@ the feasible/infeasible status are meaningful.
 
 | Parsed pair | Result |
 | --- | --- |
-| both absent or `0` | dense |
+| both absent (`None`, `None`), both `0` (`0`, `0`), or one absent and the other `0` (`None`, `0` / `0`, `None`) | dense |
 | both positive, `1 <= topk <= num_experts` | routed |
-| one absent, a non-integer (booleans included), `topk > num_experts`, or any value `< 1` | `InvalidEngineConfigurationError` ("inconsistent expert metadata") |
+| any non-integer value (booleans, `0.0`, `""`, `[]` included), a negative integer, exactly one of the pair positive, or `topk > num_experts` | `InvalidEngineConfigurationError` ("inconsistent expert metadata") |
 
 The typed error is deliberate: `check_is_moe` is also the pre-database gate the
 KV estimator uses, and `InvalidEngineConfigurationError` is terminal for the
@@ -308,15 +308,16 @@ runtime accuracy claim is made for any of them.
 The numbers below were measured on this branch's tree, with base `9727d8045`
 for the before/after figures and `origin/main` `ce058468d` merged in; the rows
 that predate the merge say so. The download-policy finding near
-`kv_cache.py:4326`
-is addressed by the native preflight: it checks real
-local metadata availability (`_has_pre_downloaded_hf_config`) instead of
-treating the supported-ID roster as locally readable, loads the checkpoint once
-under the fallback's download policy, and validates Gemma 4 routing on that
-document before geometry drops `topk`. `test_kv_checkpoint_policy_preserves_gemma4_validation`
-covers a cached dense and a cached invalid configuration with downloads both
-allowed and refused, and `test_kv_fallback_downloads_checkpoint_metadata_when_enabled`
-pins the opt-in download path.
+`kv_cache.py:4326` is addressed by `allow_hf_config_download` on
+`KVCacheEstimator.from_request`: with downloads disabled the preflight runs only
+when the checkpoint config is readable offline (a local directory, a bundled
+`model_configs` copy, or the pinned data cache), so it cannot contact Hugging
+Face ahead of the database lookup the base path performs first. When it is
+skipped the widths stay unresolved, which a dense build ignores and a routed
+build still rejects. `test_kv_preflight_respects_offline_checkpoint_policy`
+pins that the preflight entry points never run and no transport opens, and
+`test_kv_preflight_rejects_dense_gemma4_expert_parallelism_without_downloads`
+pins that bundled metadata still rejects dense `moe_ep_size=2`.
 
 The native extension was rebuilt from this tree with `maturin develop`
 (`extension-module,jemalloc` features). The interpreter and extension agree on
@@ -389,9 +390,10 @@ admission remains with the maintainer.
 
 ## Support-matrix artifacts
 
-No support-matrix row is regenerated in this branch. The checked-in CLI and
-op-level FPE rows that recorded the pre-fix rejection are historical records,
-and none of the CLI rows is a current support statement:
+No support-matrix row is regenerated in this branch; three retained FPE rows
+are restatused as `NON_CURRENT`. The checked-in CLI and op-level FPE rows that
+recorded the pre-fix rejection are historical records, and none of the CLI rows
+is a current support statement:
 
 - Twelve CLI `FAIL` rows name `trtllm 1.3.0rc20` or `vllm 0.24.0` on
   `b200_sxm`, `b300_sxm`, `gb200`, `gb300` and `rtx_pro_6000_server` (agg and
@@ -401,14 +403,16 @@ and none of the CLI rows is a current support statement:
   current dense Gemma 4 CLI rows are six `a100_sxm` rows and two `b60` rows
   (`vllm` 0.26.0), all `HW_INCOMPATIBLE` (the checkpoint is NVFP4), so none
   records a rejection.
-- 103 op-level FPE `FAIL` rows across ten `systems/fpe_support_matrix/*.csv`
-  files carry the dense rejection text: `a100_sxm` 7, `b200_sxm` 9,
+- 103 op-level FPE rows across ten `systems/fpe_support_matrix/*.csv` files
+  carry the dense rejection text: `a100_sxm` 7, `b200_sxm` 9,
   `b300_sxm` 8, `b60` 2, `gb200` 10, `gb300` 9, `h100_sxm` 16, `h200_sxm` 17,
   `l40s` 13, `rtx_pro_6000_server` 12. Three of them are still enumerated by
   the current matrix (`a100_sxm` with `sglang` 0.5.10, `trtllm` 1.0.0 and
-  `vllm` 0.14.0); the `trtllm` and `vllm` rows carry the dense text and the
-  `sglang` row reports `BUILD_FAILED`. The other 100 belong to combinations the
-  generator no longer offers.
+  `vllm` 0.14.0), and all three carry the dense rejection text; none reports
+  `BUILD_FAILED`. This branch marks exactly those three rows `NON_CURRENT`, so
+  the page no longer presents their rejection as a current result. The
+  remaining 100 belong to combinations the generator no longer offers and stay
+  `FAIL` pending the campaign refresh.
 
 The whole CLI matrix, not only the Gemma 4 rows, is on versions the database no
 longer serves (`vllm` 0.24.0, `trtllm` 1.3.0rc20/rc23, `sglang` 0.5.14/0.5.16
@@ -423,12 +427,18 @@ sibling rows carry, and both kinds carry the same campaign `SourceSHA`, so both
 need the same re-run.
 
 
-`VALID_STATUSES` in `tools/support_matrix/support_matrix.py` has no
-retired/non-current status, and `scripts/pages/prepare_fpe_pages.py` rejects
-unknown FPE statuses, so introducing one is a separate lifecycle change rather
-than a Gemma-only status. The campaign that replaces the rows is tracked as
-[issue #1006](https://github.com/ai-dynamo/aisim/issues/1006). This branch
-documents the disagreement instead of claiming the matrices are current.
+The aggregate FPE schema now owns a `NON_CURRENT` status:
+`build_fpe_support_matrix.py::WEB_STATUSES` declares it,
+`scripts/pages/prepare_fpe_pages.py` accepts it, and the page renders it as a
+retained, non-current row that never contributes `PASS`. The checked-in rows
+carry the status until their shard is regenerated, at which point the producer
+writes the new probe result. The qualification status set remains `VALID_STATUSES`
+in `tools/support_matrix/fpe_support_matrix.py`; `NON_CURRENT` is aggregate-row
+lifecycle, not a probe outcome, so it is not added there. The campaign that
+replaces the rows is tracked as
+[issue #1006](https://github.com/ai-dynamo/aisim/issues/1006). This branch marks
+the three current rows and documents the remaining disagreement instead of
+claiming the matrices are current.
 
 ### Guards
 
@@ -452,9 +462,15 @@ documents the disagreement instead of claiming the matrices are current.
    the generator offers at least one topology, that no enumerated choice has
    `moe_ep_size > 1`, and that no probe plan carries an expert-parallel topology
    or records the dense diagnostic. It inspects the generator's plans, not the
-   checked-in `ErrMsg`. Two negative cases feed it a synthetic
-   `moe_ep_size=2` plan and a synthetic dense rejection, so it cannot pass by
-   inspecting nothing.
+   checked-in `ErrMsg`. Two artifact checks accompany it:
+   `test_fpe_matrix_marks_retired_dense_gemma4_rows_non_current` fails when a
+   currently enumerated row reports the dense rejection without
+   `NON_CURRENT`, and
+   `test_fpe_matrix_marks_every_current_dense_gemma4_row_non_current` pins that
+   exactly the three current `a100_sxm` combinations are marked, so the first
+   check cannot pass vacuously. Two negative cases feed the generator check a
+   synthetic `moe_ep_size=2` plan and a synthetic dense rejection, so it cannot
+   pass by inspecting nothing.
 3. `dense_gemma4_expert_parallelism_is_not_fallback_safe` in
    `crates/core/src/perfmodel/fpm/model.rs` pins that `best_available` does not
    treat the dense rejection as fallback-safe.
@@ -517,7 +533,7 @@ documents the disagreement instead of claiming the matrices are current.
 | `test_dense_variant_rejects_moe_ep_gt_1` | the dense guard raises `InvalidEngineConfigurationError`, not `AssertionError` |
 | `test_dense_gemma4_rejects_moe_controls_before_database_or_capacity` / `test_routed_gemma4_still_accepts_the_same_moe_controls` | `moe_backend`/`enable_eplb`/`wideep_num_slots`/`moe_kernel_source` are rejected for the dense checkpoint and stay valid for the routed one, before database or capacity fallback |
 | `test_estimate_kv_cache_rejects_dense_gemma4_moe_ep_before_the_database` | dense `moe_ep_size=2` is rejected before the perf-DB lookup and never priced naively |
-| `test_estimate_kv_cache_keeps_the_naive_fallback_for_a_valid_dense_gemma4_checkpoint` | a well-formed dense checkpoint with a missing database still takes the documented fallback |
+| `test_estimate_kv_cache_keeps_the_naive_fallback_for_a_valid_dense_gemma4_checkpoint` | a well-formed dense checkpoint, priced from its reviewed `nvidia/Gemma-4-31B-IT-NVFP4` document with downloads refused and the database missing, still takes the documented fallback |
 | `test_estimate_kv_cache_does_not_naive_fallback_on_a_non_gemma_configuration_error` | outside Gemma 4, a `DeepSeek-V3` width mismatch raises instead of returning a naive capacity |
 | `test_estimate_kv_cache_infers_an_omitted_moe_dimension` | `tp_size=4`, `moe_tp_size=2`, no `moe_ep_size` is resolved by the config contract and estimated natively |
 | `test_estimate_kv_cache_rejects_an_ambiguous_omitted_moe_pair` / `test_from_request_rejects_an_omitted_moe_pair` | an omitted pair at `tp_size=4` raises before the perf DB and before the naive fallback, through both entry points |
@@ -530,7 +546,8 @@ documents the disagreement instead of claiming the matrices are current.
 | `test_from_request_rejects_a_non_integer_moe_width_before_inference` | a fractional width cannot be truncated into an inferred layout |
 | `test_estimate_kv_cache_prices_a_dense_fallback_with_a_leftover_expert_key` | the fallback's decoder selection decides the raw probe, so a dropped leftover expert key prices as dense |
 | `test_estimate_kv_cache_rechecks_the_dense_gemma4_rule_on_the_fallback_path` / `..._against_the_priced_geometry` | a transient metadata read cannot let dense `moe_ep_size>1` reach the naive estimator |
-| `test_kv_preflight_respects_offline_checkpoint_policy` / `test_kv_fallback_downloads_checkpoint_metadata_when_enabled` / `test_kv_native_remote_checkpoint_loading_stays_after_database` / `test_kv_checkpoint_policy_preserves_gemma4_validation` | the classification reads keep the database-before-download ordering, an offline caller reaches the offline error without a network read, and an opted-in caller keeps remote loading |
+| `test_kv_preflight_respects_offline_checkpoint_policy` / `test_kv_preflight_rejects_dense_gemma4_expert_parallelism_without_downloads` / `test_kv_fallback_downloads_checkpoint_metadata_when_enabled` / `test_kv_native_remote_checkpoint_loading_stays_after_database` / `test_kv_checkpoint_policy_preserves_gemma4_validation` | the preflight never reads metadata or opens a transport when downloads are disabled and no offline copy exists, bundled metadata still rejects dense expert parallelism, and an opted-in caller keeps remote loading |
+| `test_raw_routed_probe_reduces_a_deepseek_v3_decoder_to_its_routed_layers` / `test_raw_routed_probe_keeps_routed_for_malformed_layer_routing` | the raw probe applies the fallback's per-layer DeepSeek V3 routing reduction, and keeps the conservative routed answer when the routing declaration is not the integer stride it reads |
 | `test_dense_gemma4_producer_configs_are_expert_parallel_free` / `test_routed_gemma4_producer_configs_keep_expert_parallel_shapes` | the generator producer path enumerates pure TP/DP shapes for the dense checkpoint and keeps the routed branch |
 | `test_generator_model_facts_follow_the_classification` | the rule-engine input is `False` dense / `True` routed |
 | `test_gemma4_hardware_facts_follow_the_expert_configuration` | real `resolve_model_hardware` on the `gb300` spec: dense is `is_moe=False, mla=False, enable_wideep=False, num_experts=0`; routed is `True, True, False, 128` |
@@ -539,6 +556,8 @@ documents the disagreement instead of claiming the matrices are current.
 | `test_dense_gemma4_recommendation_excludes_expert_parallel_shapes` | `parallel_configs_for` offers no `moe_ep>1` shape and still offers a pure-TP shape above `tp=1` |
 | `test_no_current_cli_matrix_row_records_the_dense_gemma4_rejection` and its two companions | the CLI artifact guard, its non-vacuity check and its Gemma 4 specificity |
 | `test_fpe_generator_plans_no_expert_parallelism_for_a_dense_gemma4` and its two negative controls | the FPE artifact guard and its negative controls |
+| `test_fpe_matrix_marks_retired_dense_gemma4_rows_non_current` and `test_fpe_matrix_marks_every_current_dense_gemma4_row_non_current` | current FPE rows never present the rejection as current; the three retained combinations are pinned |
+| `test_web_status_contract_matches_the_aggregate_producer` and `test_non_current_row_status_is_accepted` | the pages consumer accepts exactly the aggregate schema's statuses, including `NON_CURRENT` |
 | `dense_gemma4_expert_parallelism_is_not_fallback_safe` (Rust) | the bridge's `InvalidEngineConfig` mapping is not fallback-safe |
 | `routed_gemma4_omitted_moe_pair_maps_to_bad_config` (Rust) | an omitted routed pair maps to terminal `BadConfig` |
 
@@ -551,7 +570,8 @@ documents the disagreement instead of claiming the matrices are current.
   candidate counts for a real cluster.
 - Recommendation scores come from constant offline metrics. This document makes
   no accuracy claim and does not compare against a GPU serving run.
-- The 103 FPE rows and 22 CLI rows that record the pre-fix rejection are
-  unchanged by this branch and are described as non-current; they are not
-  evidence for the classification.
+- 103 FPE rows record the pre-fix rejection. The three rows the current matrix
+  still enumerates are marked `NON_CURRENT` in this branch; the other 100 belong
+  to retired combinations and stay `FAIL` until #1006 re-collects their shards.
+  None is evidence for the classification.
 - Local verification only. Full CI admission is the maintainer's.
