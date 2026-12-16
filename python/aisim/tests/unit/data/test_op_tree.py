@@ -135,6 +135,30 @@ def _isolate_profile(published, *, conflicting_spec=False):
     return profile, spec
 
 
+def test_default_cache_records_manifest_paths_and_hashes_for_isolated_profiles(published, tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from aisim_core.data import default_systems
+    from aisim_core.data.op_tree import read_entry_manifest
+
+    _, out = published
+    _isolate_profile(published)
+    monkeypatch.setenv(default_systems.LOCAL_ENV, str(out))
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cache"))
+    root = Path(default_systems.default_systems_path())
+    hashes = json.loads((root / default_systems.MARKER).read_bytes())["profile_sha256"]
+    expected = {
+        artifact.runtime_path: artifact.sha256
+        for entry in op_latency_entries(out)
+        for artifact in read_entry_manifest(out, entry).artifacts
+        if artifact.runtime_path
+    }
+    assert hashes == expected
+    prefix = "op-profiles/example/tp2/full/data/h200_sxm/gemm/vllm/1.0/"
+    for name in ("gemm_perf.parquet", "collection_meta.yaml"):
+        assert hashes[prefix + name] == hashlib.sha256((root / prefix / name).read_bytes()).hexdigest()
+
+
 def test_dataset_cannot_overwrite_packaged_profile_spec(published, tmp_path):
     systems, out = published
     _isolate_profile(published, conflicting_spec=True)
@@ -154,9 +178,6 @@ def test_isolated_profile_gets_its_own_hardware_spec_and_rechecks_it(published, 
     assert (result.root / spec.name).read_bytes() == (systems / spec.name).read_bytes()
     assert not (result.root / "data").exists()
     manifests = [read_entry_manifest(out, e) for e in op_latency_entries(out)]
-    assert dict(result.profile_sha256) == {
-        a.runtime_path: a.sha256 for manifest in manifests for a in manifest.artifacts if a.runtime_path
-    }
     assert composed_root_matches(result.root, out, manifests, systems)
     (isolated / spec.name).write_text("changed")
     assert not composed_root_matches(result.root, out, manifests, systems)

@@ -156,8 +156,11 @@ the equivalent compiler and linker tools. The workspace uses Rust edition
 toolchain choices and [DEVELOPMENT.md](../../DEVELOPMENT.md) for validation.
 
 AISim fetches [measured operator tables](../reference/cli.md#default-operation-data)
-from the pinned Hugging Face dataset on first use. Run `aisim init --all`
-while connected to prepare for offline use. Git LFS is needed only for
+from the pinned Hugging Face dataset on first use. After an upgrade,
+`aisim init --all` can reuse a previously saved dataset revision. To cache
+the current release's DeepSeek V4.1 profiles before going offline, follow the
+[profile warm-up instructions](../../DEVELOPMENT.md#operation-data-for-offline-python-tests)
+while connected. Git LFS is needed only for
 retained legacy text assets and tests that use them. Re-run `uv sync` after
 changes to Rust or packaging, and verify the imported paths shown above point
 to the intended environment.
