@@ -982,14 +982,16 @@ def training_nextn(
 ) -> int:
     """MTP draft depth of the training steps, recorded as artifact ``metadata.nextn``.
 
-    The SGLang step-capture hook records ``spec_num_steps`` (draft depth) and
-    ``spec_num_draft_tokens`` (verify width, ``spec_num_steps + 1`` for the
-    chain drafts replay prices) on every step; a step with only the width
-    records depth ``width - 1``. Steps must agree on one depth.
-    ``nextn`` declares the depth for telemetry without these fields and must
-    match a recorded depth. Without either, the steps ran without speculative
-    decoding (depth 0). With ``worker_type``, only iterations that role trains
-    on count, as :func:`train` skips the others.
+    The hooks record ``spec_num_steps`` (draft depth) and ``spec_num_draft_tokens``
+    (verify width). For chain drafts, the width is depth + 1. SGLang records
+    the exact width. For fixed MTP, vLLM sets ``spec_verify_width_is_limit``
+    to true to mark the width as an upper bound. It omits both counts when
+    the depth is dynamic or unavailable.
+
+    Active steps must agree on one depth. A width alone implies depth
+    ``max(width - 1, 0)``. An explicit ``nextn`` must match any recorded depth.
+    With neither recorded counts nor ``nextn``, the trainer defaults to zero.
+    With ``worker_type``, only iterations that role trains on count.
     """
     if worker_type is not None:
         iterations = [it for it in iterations if _role_eligible(it, worker_type)]
