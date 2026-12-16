@@ -133,16 +133,17 @@ impl StateGroup {
         lease: &GroupStateLease,
         computed: usize,
         tokens: usize,
+        prefill_end: usize,
         prompt: usize,
     ) -> usize {
         let new = tokens
             .div_ceil(self.block)
             .saturating_sub(computed.div_ceil(self.block));
-        // The versioned checkpoint rule, as allocation applies it: vLLM main
-        // also exports from a query that allocates one new block.
+        // The checkpoint that allocation reserves: vLLM main selects the
+        // original prompt's, also from a query of one new block.
         let checkpoint = self
             .align
-            .checkpoint(computed, tokens, prompt, tokens)
+            .allocation_checkpoint(computed, tokens, prefill_end, prompt)
             .is_some();
         new.min(1) + usize::from(checkpoint) + usize::from(lease.partial_hash.is_some())
     }

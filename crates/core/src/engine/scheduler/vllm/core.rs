@@ -98,6 +98,9 @@ pub(crate) struct VllmRequestState {
     /// `launch`: when the request reached the engine. vLLM decides a pass
     /// with the requests that arrived before that decision.
     arrival_ms: f64,
+    /// The request was queued when vLLM read its input at `arrival_ms`, so a
+    /// pass decided at that instant includes it.
+    queued_at_poll: bool,
     is_decode_handoff: bool,
     /// Completion blocks an activated handoff has yet to allocate. Set at
     /// activation: no-evict admission, the one reader, never preempts, so the
@@ -905,6 +908,9 @@ pub(crate) struct VllmCore {
     kv_connector_in_process: bool,
     /// The newest pass left a connector step that blocks the engine thread.
     engine_blocked_by_connector_step: bool,
+    /// The driver submits the requests that vLLM finds queued when it reads
+    /// its input, before the outputs and completions of the same instant.
+    input_poll: bool,
     /// The scheduled pass awaiting its forward time.
     unpriced: Option<UnpricedPass>,
     /// `launch`, load poll: CPU-tier loads whose copy completed but which
@@ -1488,6 +1494,7 @@ impl VllmCore {
             kv_connector: None,
             kv_connector_in_process: false,
             engine_blocked_by_connector_step: false,
+            input_poll: false,
             unpriced: None,
             pending_activations: Vec::new(),
             load_clock: FxHashMap::default(),
@@ -1524,6 +1531,12 @@ impl VllmCore {
         if let Some(sampler) = &mut self.speculative_sampler {
             sampler.finish_group_pass(any_rank_ran_model);
         }
+    }
+
+    /// Open or close vLLM's input poll: requests submitted while it is open
+    /// were queued when vLLM read its input.
+    pub(crate) fn set_input_poll(&mut self, open: bool) {
+        self.input_poll = open;
     }
 
     /// The rank's group is about to schedule step `wave_step` of its wave.
@@ -2378,6 +2391,7 @@ impl VllmCore {
         let mut request = self.make_request_state(request, RequestStatus::Waiting, waiting_order);
         request.admissible_from_pass = admissible_from_pass;
         request.arrival_ms = arrival_ms;
+        request.queued_at_poll = self.input_poll;
         self.state.insert_waiting(uuid, request);
         if let Some(request) = self.state.requests.get(&uuid) {
             request.debug_assert_progress(uuid);
@@ -2468,6 +2482,7 @@ impl VllmCore {
             waiting_order,
             admissible_from_pass: 0,
             arrival_ms: 0.0,
+            queued_at_poll: false,
             is_decode_handoff: false,
             handoff_tail_blocks: 0,
             num_computed_tokens: 0,
@@ -4071,7 +4086,13 @@ impl VllmCore {
                 .as_ref()
                 .map(|_| self.request_prefill_reservation_blocks(uuid))
                 .unwrap_or_default();
-            let (reject_before_admission, admission_stage, admissible_from_pass, arrival_ms) = {
+            let (
+                reject_before_admission,
+                admission_stage,
+                admissible_from_pass,
+                arrival_ms,
+                queued_at_poll,
+            ) = {
                 let request = self
                     .state
                     .requests
@@ -4093,18 +4114,22 @@ impl VllmCore {
                     },
                     request.admissible_from_pass,
                     request.arrival_ms,
+                    request.queued_at_poll,
                 )
             };
             // vLLM committed this pass before the request arrived; FCFS keeps
             // later arrivals behind it. With `launch`, vLLM decided this pass
             // at `next_decision_ms` if it followed the previous one back to
-            // back, and a request arriving at that instant is too late. A
+            // back. A request arriving at that instant is too late unless it
+            // was queued when vLLM read its input before deciding. A
             // committed batch without other work runs no forward, so the
             // arrivals then run at once. While a pass is in flight, that empty
             // step processes it first, so this pass stays empty and replay
             // decides again at the same instant.
             let arrived_after_decision = if self.args.launch.is_some() {
-                previous_in_flight && arrival_ms >= self.next_decision_ms
+                previous_in_flight
+                    && (arrival_ms > self.next_decision_ms
+                        || (arrival_ms == self.next_decision_ms && !queued_at_poll))
             } else {
                 admissible_from_pass > self.passes_executed
             };

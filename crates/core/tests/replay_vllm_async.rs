@@ -286,15 +286,13 @@ fn an_arrival_joins_the_first_pass_decided_after_it() {
         admitted(&run(launch(engine(64), [0.0; 3], 0.0), &requests)),
         admitted(&run(engine(64), &requests))
     );
-    // `launch` decides a pass at a time, and an arrival at that instant is
-    // too late for it, whether or not it reacts to the outputs that leave
-    // then. Without `launch`, an independent arrival as a pass ends is read
-    // before vLLM commits its next batch, so C at 110 joins B.
+    // vLLM reads its input before it decides a pass, so C, an independent
+    // arrival at 110 as a pass ends, joins B with or without `launch`.
     let requests = [(1, 8, 10, 0.0), (2, 8, 1, 105.0), (3, 8, 1, 110.0)];
     assert_eq!(admitted(&run(engine(64), &requests)), [120.0, 120.0]);
     assert_eq!(
         admitted(&run(launch(engine(64), [0.0; 3], 0.0), &requests)),
-        [120.0, 230.0]
+        [120.0, 120.0]
     );
 }
 
@@ -912,8 +910,10 @@ fn simple_cpu_restore_waits_for_the_store_that_held_its_gpu_destination() {
     assert_eq!(run(40.0, 12.0, 605.0), (Some(830.0), Some(940.0)));
     // Here request 2's store ended at 519. An unrelated store ends at 727,
     // but the selected blocks are ready when the launch ends at 722. Their
-    // copy ends at 728 and the poll at 732 sees it.
-    assert_eq!(run(17.0, 3.0, 710.0), (Some(760.0), Some(870.0)));
+    // copy ends at 728 and the poll at 732 sees it. Request 5 arrives at
+    // 710, the instant vLLM decides a pass, and was queued when vLLM read its
+    // input before deciding, so its restore starts in that pass.
+    assert_eq!(run(17.0, 3.0, 710.0), (Some(750.0), Some(860.0)));
 }
 
 #[test]
@@ -961,4 +961,101 @@ fn an_independent_arrival_as_a_pass_ends_keeps_the_prefill_cadence_step() {
     for pass_end in [120.0, 130.0, 140.0] {
         assert_eq!(admitted(pass_end), admitted(pass_end - 0.001), "{pass_end}");
     }
+}
+
+/// Sends the held-output case's two requests, asks to be polled at 230, and
+/// records what it has seen of request 1 at each poll there.
+struct WatchHeldOutputs {
+    pending: VecDeque<DirectRequest>,
+    tokens: usize,
+    finished: bool,
+    polls_at_230: std::rc::Rc<std::cell::RefCell<Vec<(usize, bool)>>>,
+}
+
+impl aisim_core::replay::ReplayWorkloadSource for WatchHeldOutputs {
+    fn next_wakeup_ms(&mut self) -> Option<f64> {
+        match self.pending.front() {
+            Some(request) => request.arrival_timestamp_ms,
+            None => self.polls_at_230.borrow().is_empty().then_some(230.0),
+        }
+    }
+
+    fn pop_ready(&mut self, now_ms: f64, _in_flight: usize) -> anyhow::Result<Vec<DirectRequest>> {
+        if now_ms == 230.0 {
+            self.polls_at_230
+                .borrow_mut()
+                .push((self.tokens, self.finished));
+        }
+        let mut ready = Vec::new();
+        while self
+            .pending
+            .front()
+            .is_some_and(|request| request.arrival_timestamp_ms <= Some(now_ms))
+        {
+            ready.extend(self.pending.pop_front());
+        }
+        Ok(ready)
+    }
+
+    fn on_output_token(
+        &mut self,
+        request_id: Uuid,
+        _token: u32,
+        _now_ms: f64,
+    ) -> anyhow::Result<()> {
+        self.tokens += usize::from(request_id == Uuid::from_u128(1));
+        Ok(())
+    }
+
+    fn on_causal_terminal(
+        &mut self,
+        request_id: Uuid,
+        _now_ms: f64,
+        _status: aisim_core::replay::ReplayTerminalStatus,
+    ) -> anyhow::Result<()> {
+        self.finished |= request_id == Uuid::from_u128(1);
+        Ok(())
+    }
+
+    fn is_drained(&self) -> bool {
+        self.pending.is_empty() && !self.polls_at_230.borrow().is_empty()
+    }
+}
+
+#[test]
+fn a_source_polled_as_held_outputs_leave_sees_them_with_their_terminal() {
+    // In the held-output case, request 1's third token, held since 120, its
+    // last token and its terminal all reach the client at 230. A source
+    // polled for its own arrivals at 230 is polled before those outputs, as
+    // vLLM reads its input first, and again after the terminal settles. It
+    // never sees the third token without the terminal that follows it.
+    let polls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let source = WatchHeldOutputs {
+        pending: [(1, 8, 4, 0.0), (2, 32, 1, 105.0)]
+            .iter()
+            .map(request)
+            .collect(),
+        tokens: 0,
+        finished: false,
+        polls_at_230: polls.clone(),
+    };
+    let report = Replayer::new(
+        spec(ReplayEngineConfig {
+            rank: launch(engine(64), [2.0, 20.0, 150.0], 0.0),
+            ..Default::default()
+        }),
+        ReplayEngineFactory::new(),
+    )
+    .unwrap()
+    .run_with_source(Box::new(source))
+    .unwrap();
+    assert_eq!(record(&report, 1).last_token_ms, Some(230.0));
+    let polls = polls.borrow();
+    assert_eq!(polls.first(), Some(&(2, false)), "{polls:?}");
+    assert!(
+        polls
+            .iter()
+            .all(|&(tokens, finished)| tokens < 3 || finished),
+        "{polls:?}"
+    );
 }

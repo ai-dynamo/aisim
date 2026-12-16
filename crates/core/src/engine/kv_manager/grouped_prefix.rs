@@ -1869,8 +1869,9 @@ impl GroupedPrefixCoordinator {
     }
 
     /// Add to `overlay` the keys of group `g` that `tier` holds and G1 lacks,
-    /// from the block of the local hit end `local` (from 0 for a window) up
-    /// to `top`: each block's own key and the keys listed inside it. With
+    /// from the block of the local hit end `local` (for a window, from the
+    /// block a window below it) up to `top`: each block's own key and the
+    /// keys listed inside it. With
     /// `stop_at_miss`, stop at the first block that both tiers miss and lower
     /// `top` to its end. Returns the leading blocks that G1 or the tier holds.
     #[allow(clippy::too_many_arguments)]
@@ -1893,8 +1894,9 @@ impl GroupedPrefixCoordinator {
                 .is_some()
         };
         let mut b = match rule.kind {
-            // A window reaches below the local hit.
-            GroupRuleKind::SlidingWindow { .. } => 0,
+            // A hit past the local hit needs a window's blocks below its end,
+            // which starts past `local - window`.
+            GroupRuleKind::SlidingWindow { window } => local.saturating_sub(window) / block,
             _ => local / block,
         };
         while b <= *top / block {
@@ -2190,6 +2192,20 @@ impl GroupedPrefixCoordinator {
                         aggregate_step,
                         releases,
                     );
+                    // vLLM main retires the resume state that a newer boundary
+                    // supersedes before it allocates
+                    // (`MambaManager.remove_skipped_blocks`), so the
+                    // reservation does not count it.
+                    if self.rules.version == VllmRuleVersion::Main5a6706eb
+                        && computed_before > 0
+                        && computed_before.is_multiple_of(self.rules.scheduler_block)
+                        && computed_before / group.block > prompt / group.block
+                        && let Some((old, at)) = state.resume
+                        && at < computed_before
+                    {
+                        releases.push(old);
+                        state.resume = None;
+                    }
                     let state_plan =
                         group.plan(state, first, computed_before, target, prefill_end, prompt);
                     fresh += state_plan.fresh_states();
@@ -2245,6 +2261,20 @@ impl GroupedPrefixCoordinator {
         computed: usize,
         tokens: usize,
     ) -> usize {
+        self.remaining_blocks_of(lease, prompt, prompt, computed, tokens)
+    }
+
+    /// [`Self::remaining_blocks`] with the prefill end `prefill_end` of a
+    /// request whose original prompt has `prompt` tokens, such as a P/D
+    /// rank's running recompute.
+    pub(crate) fn remaining_blocks_of(
+        &self,
+        lease: &GroupedBlockLease,
+        prefill_end: usize,
+        prompt: usize,
+        computed: usize,
+        tokens: usize,
+    ) -> usize {
         let rules = &self.rules;
         rules
             .groups
@@ -2281,10 +2311,10 @@ impl GroupedPrefixCoordinator {
                         let group = self.state.group(rule_index);
                         if lease.pending_local_hit && state.hit.is_some() {
                             group
-                                .plan(state, true, computed, tokens, prompt, prompt)
+                                .plan(state, true, computed, tokens, prefill_end, prompt)
                                 .fresh_states()
                         } else {
-                            group.remaining_blocks(state, computed, tokens, prompt)
+                            group.remaining_blocks(state, computed, tokens, prefill_end, prompt)
                         }
                     }
                     (GroupRuleKind::Ring, GroupLease::Ring { copy }) => usize::from(copy.is_none()),

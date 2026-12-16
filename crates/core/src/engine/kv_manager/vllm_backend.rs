@@ -2466,10 +2466,11 @@ impl VllmKvManager {
         };
         match &self.grouped_prefix {
             Some(coordinator) => grouped_lease.block_lease.as_ref().map_or(0, |block_lease| {
-                coordinator.remaining_blocks(
+                coordinator.remaining_blocks_of(
                     block_lease,
                     // vLLM's prefill end (V32 `sched:3075`).
                     lease.prompt_tokens.max(tokens.saturating_sub(1)),
+                    lease.prompt_tokens,
                     lease.allocated_tokens,
                     tokens,
                 ) as u64
@@ -3216,6 +3217,12 @@ impl VllmKvManager {
     /// Whether G1 published keys since the last take.
     pub(crate) fn has_grouped_publications(&self) -> bool {
         self.grouped_block_pool().pool.grouped_publication_count() > 0
+    }
+
+    /// The count and fingerprint of the grouped keys that G1 shows, which
+    /// change whenever one appears or leaves.
+    pub(crate) fn grouped_keys(&self) -> (usize, u64) {
+        self.grouped_block_pool().pool.grouped_keys()
     }
 
     /// Whether G1 shows `key`.

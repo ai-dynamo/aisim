@@ -408,6 +408,13 @@ impl SchedulerRank {
     }
 }
 
+impl SchedulerRank {
+    /// Open or close vLLM's input poll for the requests submitted next.
+    pub(crate) fn set_input_poll(&mut self, open: bool) {
+        self.core.set_input_poll(open);
+    }
+}
+
 impl RankEngine for SchedulerRank {
     type Config = EngineConfig;
     type Command = Command;

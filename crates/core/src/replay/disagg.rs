@@ -2768,6 +2768,42 @@ where
 
     /// Release every admission made ready by the shared admission queue. With an
     /// encoder pool the language workers see a request once its embeddings arrive.
+    /// See the aggregated replay's `poll_scheduled_arrivals`: on vLLM prefill
+    /// rows, the arrivals already scheduled for now reach the prefill workers
+    /// before any output, completion or feedback of this instant.
+    fn poll_scheduled_arrivals(&mut self) -> Result<bool> {
+        if !self.prefill_engine.polls_input_first() || !self.arrivals_due() {
+            return Ok(false);
+        }
+        let mut changed = self.apply_worker_ready_events()?;
+        self.prefill_engine.set_input_poll(true);
+        let released = (|| -> Result<bool> {
+            Ok(self.release_encoded_arrivals()?
+                | self.release_ready_arrivals()?
+                | self.release_tokenized()?
+                | self.drive_pending_actions()?)
+        })();
+        self.prefill_engine.set_input_poll(false);
+        changed |= released?;
+        Ok(changed)
+    }
+
+    /// Whether an arrival that the traffic, tokenization or encoder stages
+    /// scheduled is due now.
+    fn arrivals_due(&mut self) -> bool {
+        let now_ms = self.now_ms;
+        let due = |at: Option<f64>| at.is_some_and(|at| at <= now_ms);
+        due(CoreAdmissionSource::next_ready_time_ms(&mut self.admission))
+            || due(self
+                .tokenization
+                .as_ref()
+                .and_then(TokenizationStage::next_release_ms))
+            || due(self
+                .encoder
+                .as_ref()
+                .and_then(EncoderPool::next_deadline_ms))
+    }
+
     fn release_ready_arrivals(&mut self) -> Result<bool> {
         let mut released_any = false;
         let cluster_in_flight = self.cluster_in_flight();
@@ -3187,6 +3223,7 @@ where
             self.stats.semantic_drain_count += 1;
         }
         let mut consecutive_internal_steps = 0usize;
+        let mut first_iteration = true;
         loop {
             let now_ms = self.now_ms;
             let mut settle = |runtime: &mut Self| {
@@ -3203,14 +3240,9 @@ where
             changed |= !prefill.is_empty() || !decode.is_empty();
             self.dispatch_prefill_placements(prefill)?;
             self.dispatch_decode_placements(decode)?;
-            // vLLM reads the requests that have arrived before it processes a
-            // pass's outputs and commits its next batch, so an independent
-            // arrival due as a pass ends counts as arriving while it ran.
-            // Requests that react to the outputs are released below.
-            changed |= self.release_encoded_arrivals()?;
-            changed |= self.release_ready_arrivals()?;
-            changed |= self.release_tokenized()?;
-            changed |= self.drive_pending_actions()?;
+            if std::mem::take(&mut first_iteration) {
+                changed |= self.poll_scheduled_arrivals()?;
+            }
             let completed = self.apply_worker_completions()?;
             changed |= completed;
             if completed {

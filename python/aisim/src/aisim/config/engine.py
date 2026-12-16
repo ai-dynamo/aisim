@@ -2226,6 +2226,10 @@ def grouped_pd_transfer_evidence(groups, *, derive_bytes: bool = False) -> None:
         group.prefix_cacheable is None or (group.transfer_bytes_per_block is None and not derive_bytes)
         for group in groups
     ):
+        if derive_bytes:
+            raise GroupedTransferEvidenceError(
+                "grouped FPM cache P/D requires every cache group to declare prefix_cacheable"
+            )
         raise GroupedTransferEvidenceError(
             "grouped FPM cache P/D requires every cache group to declare prefix_cacheable and "
             "transfer_bytes_per_block; set both on each cache group of the profile, with the transfer_bytes_per_block "

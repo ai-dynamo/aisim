@@ -5,12 +5,15 @@
 //! need every cacheable group, and a pool shared by two ranks.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use uuid::Uuid;
 
 use crate::engine::NativeHostOffloadConfig;
 use crate::engine::common::protocols::{DirectRequest, MockEngineArgs};
-use crate::engine::host_offload::G2Binding;
+use crate::engine::host_offload::{
+    G2Binding, HostClient, HostOffloadObservation, HostOffloadObservationData, HostOffloadObserver,
+};
 use crate::perfmodel::{FpmCacheGroup, FpmCacheKind};
 
 use super::core::VllmCore;
@@ -798,4 +801,105 @@ fn grouped_g2_offers_a_retry_before_a_later_request_fresh_store() {
         (10, 0)
     );
     assert!(g2.has_retry(b));
+}
+
+#[test]
+fn grouped_g2_offers_an_oversized_store_again_after_the_pool_grows() {
+    // Rank 0 joins a shared pool that grows by 6 pages per rank, and its
+    // prompt publishes 10 pages: more than the pool holds even empty. When
+    // rank 1 joins, the pool holds 12 pages, and the request's next pass
+    // stores them.
+    let binding = G2Binding {
+        registry: Arc::default(),
+        tensor_parallel_size: 1,
+    };
+    let host = NativeHostOffloadConfig::new(0)
+        .with_capacity_gb_per_gpu(0.006)
+        .cluster_shared("hybrid")
+        .with_bandwidths(1.0, 1.0);
+    let rank = |dp_rank| {
+        VllmCore::new_with_worker_rank(
+            args(16, Some(host.clone())),
+            0,
+            dp_rank,
+            0,
+            false,
+            Some(&binding),
+        )
+        .unwrap()
+    };
+    let mut first = rank(0);
+    let owner = Uuid::from_u128(1);
+    submit_with_output(&mut first, 1, prompt(1, 120), 40);
+    let mut now_ms = 0.0;
+    let mut step = |core: &mut VllmCore| {
+        let pass = core.try_execute_hidden_pass(now_ms).unwrap();
+        now_ms = now_ms.max(pass.end_ms) + 1.0;
+        core.complete_engine_boundary(now_ms);
+    };
+    for _ in 0..3 {
+        step(&mut first);
+    }
+    let stored = |core: &VllmCore| core.grouped_g2.as_ref().unwrap().stored_pages(Some(owner));
+    assert_eq!(binding.registry.occupancy().unwrap().0, 6);
+    assert!(first.grouped_g2.as_ref().unwrap().has_retry(owner));
+    assert_eq!(stored(&first), 0);
+    let _second = rank(1);
+    assert_eq!(binding.registry.occupancy().unwrap().0, 12);
+    step(&mut first);
+    assert_eq!(stored(&first), 10);
+}
+
+#[test]
+fn grouped_g2_does_not_retry_an_oversized_store_when_unrelated_g1_keys_change() {
+    #[derive(Default)]
+    struct OversizedStores(AtomicUsize);
+
+    impl HostOffloadObserver for OversizedStores {
+        fn record(&self, observation: HostOffloadObservation<'_>) {
+            if matches!(
+                observation.event,
+                HostOffloadObservationData::CapacityRetry {
+                    structurally_unfittable: true,
+                    ..
+                }
+            ) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let binding = G2Binding {
+        registry: Arc::default(),
+        tensor_parallel_size: 1,
+    };
+    let host = NativeHostOffloadConfig::new(6).cluster_shared("hybrid");
+    let observer = Arc::new(OversizedStores::default());
+    let client = HostClient::new(&host, 1, PAGE as usize, Some(&binding)).unwrap();
+    client.lock().set_observer(observer.clone());
+    let mut core =
+        VllmCore::new_with_worker_rank(args(32, Some(host)), 0, 0, 0, false, Some(&binding))
+            .unwrap();
+    let owner = Uuid::from_u128(1);
+    submit_with_output(&mut core, 1, prompt(1, 120), 40);
+    let mut now_ms = 0.0;
+    let mut step = |core: &mut VllmCore| {
+        let pass = core.try_execute_hidden_pass(now_ms).unwrap();
+        now_ms = now_ms.max(pass.end_ms) + 1.0;
+        core.complete_engine_boundary(now_ms);
+    };
+    for _ in 0..5 {
+        step(&mut core);
+    }
+
+    let attempts = observer.0.load(Ordering::Relaxed);
+    assert!(attempts > 0);
+    assert!(core.grouped_g2.as_ref().unwrap().has_retry(owner));
+    let keys = core.kv_manager.grouped_keys();
+    submit(&mut core, 2, prompt(2, 48));
+    step(&mut core);
+
+    assert_ne!(core.kv_manager.grouped_keys(), keys);
+    assert!(core.grouped_g2.as_ref().unwrap().has_retry(owner));
+    assert_eq!(observer.0.load(Ordering::Relaxed), attempts);
 }

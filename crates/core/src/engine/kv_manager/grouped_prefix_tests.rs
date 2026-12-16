@@ -7244,3 +7244,60 @@ fn main_row_one_slot_admission_needs_no_checkpoint_behind_the_hit() {
     let fresh = need(&lease(1100, 16), pool);
     assert_eq!(resumed + 1, fresh);
 }
+
+#[test]
+fn main_row_retires_the_superseded_resume_state_before_reserving() {
+    // A 500-token prompt with 512-token blocks and no checkpoint slot
+    // decodes on a pool of five blocks. At 1,024 it holds three attention
+    // blocks, its running state and the resume state at 512. vLLM main
+    // retires the state at 512 when the step from 1,024 pins the state there,
+    // before it reserves, so the step fits.
+    let groups = [attention("full", 512, None), state("s", 512, true, false)];
+    let rules = GroupedPrefixRules::new(&groups, 16, VllmRuleVersion::Main5a6706eb).unwrap();
+    let mut coordinator = with_limits(rules);
+    let mut kv = kv_pool(&groups, 5);
+    let pool = kv.block_pool_mut().unwrap();
+    let request = resumed_lease(500, 1030, 16);
+    let hit = coordinator.find_longest_hit(pool, &request, 500);
+    let mut block_lease = coordinator.new_lease();
+    let mut before = 0;
+    for target in std::iter::once(500).chain(501..=1030) {
+        coordinator.begin_step();
+        assert!(
+            coordinator.allocate_with_prompt(
+                pool,
+                &mut block_lease,
+                500,
+                500,
+                before,
+                target,
+                before,
+                None
+            ),
+            "{before} -> {target}"
+        );
+        coordinator.finalize(pool, &mut block_lease, &request, 500, target, &hit, None);
+        before = target;
+    }
+    assert_eq!(
+        state_lease(&block_lease, 1).resume.map(|(_, pos)| pos),
+        Some(1024)
+    );
+}
+
+#[test]
+fn main_row_one_slot_running_recompute_counts_no_checkpoint_behind_it() {
+    // A P/D rank recomputes a 500-token prompt resumed with 1,100 known
+    // tokens and has computed 512. Its prompt checkpoint 496 lies behind, so
+    // the rest needs two attention blocks and the state's running block,
+    // without a checkpoint at 1,088.
+    let (mut coordinator, mut kv) = one_slot_main();
+    let pool = kv.block_pool_mut().unwrap();
+    let mut block_lease = coordinator.new_lease();
+    coordinator.begin_step();
+    assert!(coordinator.allocate_with_prompt(pool, &mut block_lease, 500, 1099, 0, 512, 0, None));
+    assert_eq!(
+        coordinator.remaining_blocks_of(&block_lease, 1099, 500, 512, 1100),
+        3
+    );
+}

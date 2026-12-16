@@ -38,6 +38,14 @@ use crate::engine::kv_manager::{
     BlockRequestLease, G1Manager, GroupedRestore, GroupedTierView, RestoreSearch, RestoreStart,
 };
 
+/// What a store too large for G2 depended on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Oversized {
+    capacity: usize,
+    len: usize,
+    keys: (usize, u64),
+}
+
 /// Whether G2 took a store.
 enum Stored {
     Yes,
@@ -120,9 +128,10 @@ pub(super) struct GroupedG2 {
     landed: FxHashMap<Uuid, GroupedRestore>,
     /// The publications of each request that G2 had no room to store yet.
     retries: FxHashMap<Uuid, Vec<GroupedPublication>>,
-    /// The size of each retry that G2 cannot hold even when empty. It is
-    /// offered again only once its publications change.
-    oversized: FxHashMap<Uuid, usize>,
+    /// Each retry that G2 could not hold even when empty, with what that
+    /// depended on: the pool's capacity, the retry's size and the grouped
+    /// keys that G1 shows. It is offered again only once one of them changes.
+    oversized: FxHashMap<Uuid, Oversized>,
     /// The pages that G2 admitted for each request.
     #[cfg(test)]
     stored_pages: FxHashMap<Option<Uuid>, usize>,
@@ -197,10 +206,9 @@ impl GroupedG2 {
         let restore =
             match kv.start_grouped_restore(lease, known, &view, self.reserved, search, &loading) {
                 None => return Probe::Proceed,
-                Some(RestoreStart::Busy) => {
-                    self.searches.remove(&uuid);
-                    return Probe::Wait;
-                }
+                // The stamped search stays: a retry reuses it until G1 or G2
+                // changes.
+                Some(RestoreStart::Busy) => return Probe::Wait,
                 Some(RestoreStart::Started(restore)) => restore,
             };
         self.searches.remove(&uuid);
@@ -286,11 +294,28 @@ impl GroupedG2 {
         }
         for owner in publishers {
             if let Some(publications) = fresh.remove(&owner) {
+                self.oversized.remove(&owner);
                 cohorts.push((Some(owner), publications));
             }
         }
         cohorts.extend(unowned);
+        let capacity = self.host.read().capacity_blocks();
+        let keys = kv.grouped_keys();
         for (owner, publications) in cohorts {
+            // A cohort larger than G2 waits, without another scan or store
+            // attempt, until the pool grows, its publications change or G1's
+            // keys change.
+            if let Some(owner) = owner
+                && self.oversized.get(&owner)
+                    == Some(&Oversized {
+                        capacity,
+                        len: publications.len(),
+                        keys,
+                    })
+            {
+                self.retries.insert(owner, publications);
+                continue;
+            }
             let publications: Vec<GroupedPublication> = publications
                 .into_iter()
                 .filter(|publication| {
@@ -306,11 +331,15 @@ impl GroupedG2 {
                 }
                 continue;
             }
-            // A cohort larger than G2 waits, without another store attempt,
-            // until its publications change.
+            // Unrelated G1 changes can invalidate the fast path. Without
+            // new publications, filtering can only remove keys, so an
+            // unchanged length still describes the same oversized store.
             if let Some(owner) = owner
-                && self.oversized.get(&owner) == Some(&publications.len())
+                && let Some(previous) = self.oversized.get_mut(&owner)
+                && previous.capacity == capacity
+                && previous.len == publications.len()
             {
+                previous.keys = kv.grouped_keys();
                 self.retries.insert(owner, publications);
                 continue;
             }
@@ -323,7 +352,16 @@ impl GroupedG2 {
                 Stored::NoRoom { oversized } => {
                     if let Some(owner) = owner {
                         if oversized {
-                            self.oversized.insert(owner, publications.len());
+                            self.oversized.insert(
+                                owner,
+                                Oversized {
+                                    capacity,
+                                    len: publications.len(),
+                                    keys: kv.grouped_keys(),
+                                },
+                            );
+                        } else {
+                            self.oversized.remove(&owner);
                         }
                         self.retries.insert(owner, publications);
                     }

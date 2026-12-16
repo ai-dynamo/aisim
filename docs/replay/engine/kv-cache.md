@@ -589,8 +589,9 @@ kv_cache:
   the copy ends. A copy that G2 has no room for stays with its request: its
   next pass offers the blocks again, with those that G1 still holds, ahead of
   the request's new blocks and in the same scheduler order. A copy larger than
-  G2 is offered again only after its blocks change. The blocks of a request
-  that leaves first are not stored.
+  G2 is offered again when the pool capacity changes or the set of blocks
+  still held in G1 for that copy changes. The blocks of a request that
+  leaves first are not stored.
 - A waiting request looks G2 up after its G1 lookup. Replay runs the G1 hit
   rules over the keys of both tiers: every prefix-cacheable group must hold
   the hit end, so a hit needs the KV and indexer blocks and a state at that

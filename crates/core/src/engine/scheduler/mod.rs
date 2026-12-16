@@ -482,6 +482,14 @@ fn ensure_consistent_work(work: &RankWork) -> anyhow::Result<()> {
 }
 
 impl EngineCore {
+    /// See [`vllm::core::VllmCore::set_input_poll`]; other engines read their
+    /// input in arrival order.
+    pub(crate) fn set_input_poll(&mut self, open: bool) {
+        if let Self::Vllm(core) = self {
+            core.set_input_poll(open);
+        }
+    }
+
     pub(crate) fn prepare_group_pass(&mut self, wave_step: u64) {
         match self {
             Self::Sglang(core) => core.prepare_group_pass(wave_step),

@@ -492,14 +492,19 @@ budget or KV capacity can delay it further:
 - A request that arrives while a pass runs skips the pass already queued and
   joins the one after it.
 - vLLM reads the requests that have arrived before it processes a pass's
-  outputs and commits its next batch. An independent arrival that lands
-  exactly as a pass ends, such as an open-loop arrival, therefore joins like
-  one that arrived while the pass ran.
+  outputs and commits its next batch. Replay submits the arrivals already
+  scheduled for an instant first, before that instant's outputs, completions
+  and client feedback, and after the workers that become ready then. An
+  independent arrival that lands exactly as a pass ends, such as an open-loop
+  arrival, therefore joins like one that arrived while the pass ran. With
+  [`launch`](#vllm-pass-launch), such an arrival at the instant vLLM decides a
+  pass joins that pass.
 - A request that reacts to a pass's outputs, such as a closed-loop client's
   next request or an agentic follow-up, arrives after vLLM commits the batch
-  at that boundary, and skips it too. With [`launch`](#vllm-pass-launch), an
-  arrival at the instant vLLM decides a pass is too late for it, whether or
-  not it reacts to outputs.
+  at that boundary, and skips it too. With `launch`, a reaction at the instant
+  vLLM decides a pass is too late for it.
+- Other backends keep their routing and admission order: replay applies this
+  input poll on vLLM workers only.
 - An idle engine admits an arrival at the next pass. So does an engine whose
   queued pass has no other work, because vLLM runs that empty batch at once.
 - With [`engine.kv_connector`](README.md#kv-connector) on a worker with one

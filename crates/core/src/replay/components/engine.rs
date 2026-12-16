@@ -1111,6 +1111,21 @@ where
         Ok(())
     }
 
+    /// Whether the ranks follow vLLM, which reads the requests that arrived
+    /// before it processes a pass's outputs and commits its next batch.
+    pub(crate) fn polls_input_first(&self) -> bool {
+        self.factory.backend() == crate::engine::Backend::Vllm
+    }
+
+    /// Open or close vLLM's input poll on every rank.
+    pub(crate) fn set_input_poll(&mut self, open: bool) {
+        for worker in self.workers.iter_mut().flatten() {
+            for rank in worker.engine.ranks_mut() {
+                rank.set_input_poll(open);
+            }
+        }
+    }
+
     pub(crate) fn apply_command(
         &mut self,
         scheduler_id: usize,

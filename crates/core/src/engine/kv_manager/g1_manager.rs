@@ -543,6 +543,10 @@ impl G1Manager {
         self.inner.take_grouped_publications()
     }
 
+    pub(crate) fn grouped_keys(&self) -> (usize, u64) {
+        self.inner.grouped_keys()
+    }
+
     pub(crate) fn has_grouped_publications(&self) -> bool {
         self.inner.has_grouped_publications()
     }

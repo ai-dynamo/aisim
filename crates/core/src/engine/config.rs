@@ -2036,7 +2036,12 @@ impl EngineConfig {
                 group.prefix_cacheable.is_some()
                     && (derive_bytes || group.transfer_bytes_per_block.is_some())
             }),
-            "kv_cache_groups with worker_type=prefill or decode require every group to declare prefix_cacheable and transfer_bytes_per_block; supply connector transfer bytes for each group from evidence for this vLLM version"
+            "{}",
+            if derive_bytes {
+                "kv_cache_groups with worker_type=prefill or decode require every group to declare prefix_cacheable"
+            } else {
+                "kv_cache_groups with worker_type=prefill or decode require every group to declare prefix_cacheable and transfer_bytes_per_block; supply connector transfer bytes for each group from evidence for this vLLM version"
+            }
         );
         // A sliding-window attention group that opts out of prefix caching
         // is a bounded replay window (`SlidingWindowMLASpec`, V31
@@ -2314,7 +2319,7 @@ impl EngineConfig {
                 && state_cache.sliding_window.is_some()
             {
                 // A checkpoint is one G2 entry of the state's rows.
-                let host_blocks = host.host_blocks(self.block_size * bytes_per_token)?;
+                let host_blocks = host.host_blocks(self.host_block_bytes()?)?;
                 ensure!(
                     host_blocks > state_blocks,
                     "native_host_offload capacity ({host_blocks} blocks) must exceed one state checkpoint ({state_blocks} blocks)"
@@ -4654,6 +4659,12 @@ mod tests {
             pd["max_model_len"] = 131_072.into();
             pd["kv_cache_groups"] = glm_groups_wire(Some(0));
             validates(pd.clone());
+            let mut unmarked = pd.clone();
+            unmarked["kv_cache_groups"][0]["prefix_cacheable"] = serde_json::Value::Null;
+            assert_eq!(
+                validation_error(unmarked),
+                "kv_cache_groups with worker_type=prefill or decode require every group to declare prefix_cacheable"
+            );
             pd["vllm_version"] = "0.33.0".into();
             assert!(
                 validation_error(pd).contains("transfer_bytes_per_block"),

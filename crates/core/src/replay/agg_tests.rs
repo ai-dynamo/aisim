@@ -1086,3 +1086,48 @@ fn native_replay_retracts_readmits_and_finishes_deterministically() {
         assert_eq!(run(), run());
     }
 }
+
+#[test]
+fn an_arrival_tied_with_a_worker_activation_is_routed_with_that_worker() {
+    // Worker 0 prefills request 1 from 0 to 10. A scale-up at 0 starts
+    // worker 1, ready at 5, when request 2 arrives. Round-robin placement
+    // sends the second request to worker 1, which is ready at that instant,
+    // so it is admitted at once rather than behind worker 0's pass.
+    struct ScaleUpAtZero;
+
+    impl ReplayScalingPolicy for ScaleUpAtZero {
+        fn initial_tick_ms(&mut self) -> anyhow::Result<f64> {
+            Ok(0.0)
+        }
+
+        fn on_tick(
+            &mut self,
+            snapshot: ReplayScalingSnapshot,
+        ) -> anyhow::Result<ReplayScalingDecision> {
+            assert_eq!(snapshot.now_ms, 0.0);
+            Ok(ReplayScalingDecision {
+                target_decode: Some(2),
+                ..Default::default()
+            })
+        }
+    }
+
+    let mut stepped = runtime_with_timing(
+        VecDeque::from([request(1, 0.0), request(2, 5.0)]),
+        Some(5.0),
+        10.0,
+    )
+    .with_scaling_policy(Box::new(ScaleUpAtZero));
+    while let ReplayStepOutcome::Settled { now_ms } = stepped.step().unwrap() {
+        if now_ms >= 5.0 {
+            break;
+        }
+    }
+    let admitted = |id: u128| {
+        stepped
+            .collector
+            .request_admission(Uuid::from_u128(id))
+            .map(|(at_ms, _)| at_ms)
+    };
+    assert_eq!((admitted(1), admitted(2)), (Some(0.0), Some(5.0)));
+}

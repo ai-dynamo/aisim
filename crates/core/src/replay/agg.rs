@@ -912,6 +912,45 @@ where
 
     /// Release every admission made ready by the shared admission queue. With an
     /// encoder pool the language workers see a request once its embeddings arrive.
+    /// vLLM reads the requests that have arrived before it processes a pass's
+    /// outputs and commits its next batch (`engine/core.py`). On vLLM rows,
+    /// the arrivals already scheduled for now go first, before any output,
+    /// completion or feedback of this instant, as queued at that input poll.
+    /// Workers that become ready now take part in their routing. Requests
+    /// that react to this instant's outputs become ready later in the drain
+    /// and keep their place after them.
+    fn poll_scheduled_arrivals(&mut self) -> anyhow::Result<bool> {
+        if !self.engine.polls_input_first() || !self.arrivals_due() {
+            return Ok(false);
+        }
+        let mut changed = self.apply_worker_ready_events()?;
+        self.engine.set_input_poll(true);
+        let released = (|| -> anyhow::Result<bool> {
+            Ok(self.release_encoded_arrivals()?
+                | self.release_ready_arrivals()?
+                | self.release_tokenized()?)
+        })();
+        self.engine.set_input_poll(false);
+        changed |= released?;
+        Ok(changed)
+    }
+
+    /// Whether an arrival that the traffic, tokenization or encoder stages
+    /// scheduled is due now.
+    fn arrivals_due(&mut self) -> bool {
+        let now_ms = self.now_ms;
+        let due = |at: Option<f64>| at.is_some_and(|at| at <= now_ms);
+        due(CoreAdmissionSource::next_ready_time_ms(&mut self.admission))
+            || due(self
+                .tokenization
+                .as_ref()
+                .and_then(TokenizationStage::next_release_ms))
+            || due(self
+                .encoder
+                .as_ref()
+                .and_then(EncoderPool::next_deadline_ms))
+    }
+
     fn release_ready_arrivals(&mut self) -> anyhow::Result<bool> {
         let mut released_any = false;
         let cluster_in_flight = self.cluster_in_flight();
@@ -1247,6 +1286,7 @@ where
             self.stats.semantic_drain_count += 1;
         }
         let mut consecutive_internal_steps = 0usize;
+        let mut first_iteration = true;
         loop {
             let mut changed = false;
             // Settle idle deadlines first: a completion below may release a
@@ -1255,17 +1295,12 @@ where
             let released = self.placement.advance_clock(self.now_ms)?;
             changed |= !released.is_empty();
             self.dispatch_placements(released)?;
+            if std::mem::take(&mut first_iteration) {
+                changed |= self.poll_scheduled_arrivals()?;
+            }
             // Outputs held from an earlier pass leave before those of a pass
             // that completes now.
             changed |= self.apply_due_emissions()?;
-            // vLLM reads the requests that have arrived before it processes a
-            // pass's outputs and commits its next batch (`engine/core.py`), so
-            // an independent arrival due as a pass ends counts as arriving
-            // while the pass ran. Requests that react to the pass's outputs
-            // become ready while it completes and are released below, after it.
-            changed |= self.release_encoded_arrivals()?;
-            changed |= self.release_ready_arrivals()?;
-            changed |= self.release_tokenized()?;
             let completed = self.apply_worker_completions()?;
             changed |= completed;
             if completed {
