@@ -88,8 +88,10 @@ the same `sum_prefill_tokens`. The attention work Σ eᵢ·pᵢ, the extremes an
 are not recoverable from sums and variances. The learned model therefore needs, per
 scheduled request, the pair
 
-- `extend_lengths[i]`: tokens computed for request *i* in this step (chunk size for a
-  prefill request, 1 for a plain decode request, `1 + k` with speculative drafts);
+- `extend_lengths[i]` counts the tokens computed for request *i* in this step.
+  A prefill request uses its chunk size and a plain decode request uses 1 token.
+  At speculative depth `k`, SGLang NEXTN uses exactly `k + 1` tokens per decode
+  request and fixed-depth vLLM MTP uses 1 through `k + 1` tokens inclusive.
 - `past_kv_lengths[i]`: KV tokens already present for request *i* before this step
   (prefix-cache hit plus earlier chunks for prefill; the context so far for decode).
 
