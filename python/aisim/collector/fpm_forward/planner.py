@@ -33,6 +33,8 @@ from .capabilities import (
 from .config import (
     FPM_MAX_PREFILL_ISL,
     PARALLEL_AXES,
+    PREFILL_CONTENT_ENV,
+    TEXT_PREFILL_CONTENT,
     VLLM_AUTO_FIT_MAX_MODEL_LEN,
     FPMCollectionOptions,
     semantic_generator_overrides,
@@ -1413,7 +1415,8 @@ def build_collection_plan(
         )
     # Freeze resolved warm-up defaults as well as explicit deployment inputs;
     # changing the default must not resume a campaign under its old plan hash.
-    generator_config_sha256 = _canonical_hash(semantic_generator_overrides(generator_overrides or {}))
+    generator_config = semantic_generator_overrides(generator_overrides or {})
+    generator_config_sha256 = _canonical_hash(generator_config)
     capability = resolve_model_capability(
         backend=backend,
         model_path=model_path,
@@ -1432,6 +1435,12 @@ def build_collection_plan(
     if capability.template_id == GENERIC_RUNTIME_TEMPLATE_ID:
         _require_real_prefix_seeding(capability, generator_overrides)
     options = options.resolve_model_execution(capability.architecture)
+    if backend == "vllm" and capability.is_moe:
+        k8s = generator_config["K8sConfig"]
+        pod_spec = k8s.get("worker_extra_pod_spec") or {}
+        pod_env = (pod_spec.get("mainContainer") or {}).get("env") or []
+        if not any(item["name"] == PREFILL_CONTENT_ENV for item in (*k8s["extra_env"], *pod_env)):
+            options = replace(options, default_prefill_content=TEXT_PREFILL_CONTENT)
     execution = execution_identity(
         capability.model_config.payload,
         decoder_replay=options.decoder_replay,
