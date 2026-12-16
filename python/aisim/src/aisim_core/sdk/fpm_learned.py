@@ -1044,10 +1044,9 @@ def _require_verify_widths(iterations: Sequence[Sequence[dict[str, Any]]], depth
     a shorter width near token or context limits, so other MTP captures may list 1 to ``depth + 1`` but need at
     least one decode-only request wider than 1; the stock SGLang decode hook lists 1 for every request. A
     decode-only step's every listed width must be allowed. A mixed step's lists do not mark which requests
-    decode (vLLM sorts them by KV), so at least ``num_decode_requests`` of its widths must be allowed, and the
-    tokens beyond ``sum_prefill_tokens`` cannot exceed that many decode requests at the full width. Only this
-    upper bound is checked: SGLang's reporter can page-round ``sum_prefill_tokens`` above the logical lengths
-    the lists carry, which only lowers the remainder.
+    decode (vLLM sorts them by KV). For N decode requests, the list must contain at least N allowed widths.
+    The N largest allowed widths must cover the tokens beyond ``sum_prefill_tokens``.
+    SGLang can page-round ``sum_prefill_tokens`` above the logical lengths, so the remainder may be smaller.
     Aggregate-only captures carry no widths.
     """
     widest = None
@@ -1062,19 +1061,30 @@ def _require_verify_widths(iterations: Sequence[Sequence[dict[str, Any]]], depth
             expected = f"{depth + 1}" if low == depth + 1 else f"1 to {depth + 1}"
             widths = [extend for extend, _ in pairs]
             if int(sched.get("num_prefill_requests", 0)):
-                allowed = sum(low <= width <= depth + 1 for width in widths)
+                # Count the few possible decode widths to select the largest without sorting the batch.
+                counts = [0] * (depth + 2)
+                for width in widths:
+                    if low <= width <= depth + 1:
+                        counts[width] += 1
+                allowed = sum(counts)
                 if allowed < decodes:
                     raise ValueError(
                         f"iteration {index}: only {allowed} of the extend lengths {widths} fit MTP depth "
                         f"{depth}'s verify width {expected}, but the step schedules {decodes} decode requests; "
                         "record or pass the depth the steps ran at"
                     )
+                remaining = decodes
+                max_decode_tokens = 0
+                for width in range(depth + 1, low - 1, -1):
+                    take = min(remaining, counts[width])
+                    max_decode_tokens += take * width
+                    remaining -= take
                 decode_tokens = sum(widths) - int(sched.get("sum_prefill_tokens", 0))
-                if decode_tokens > decodes * (depth + 1):
+                if decode_tokens > max_decode_tokens:
                     raise ValueError(
                         f"iteration {index}: the extend lengths {widths} leave {decode_tokens} tokens beyond "
-                        f"sum_prefill_tokens for {decodes} decode requests, but MTP depth {depth} verifies at most "
-                        f"{depth + 1} tokens per request; record or pass the depth the steps ran at"
+                        f"sum_prefill_tokens for {decodes} decode requests, but the listed widths at MTP depth "
+                        f"{depth} can cover at most {max_decode_tokens} tokens. Check the depth and request lengths."
                     )
                 continue
             if bad := [width for width in widths if not low <= width <= depth + 1]:
