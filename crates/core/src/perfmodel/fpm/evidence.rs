@@ -153,6 +153,11 @@ mod tests {
                 4,
             ),
             (FpmQueryResolution::TgpInterpolation, "tgp_interpolation", 5),
+            (
+                FpmQueryResolution::BatchBracketInterpolation,
+                "batch_bracket_interpolation",
+                6,
+            ),
         ] {
             let json = serde_json::to_string(&resolution).unwrap();
             assert_eq!(json, format!("\"{name}\""));
