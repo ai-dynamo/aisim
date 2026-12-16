@@ -18,6 +18,7 @@ scripts that run before the native extension is built can use it.
 from __future__ import annotations
 
 import os
+import threading
 import warnings
 from collections.abc import MutableMapping
 
@@ -25,6 +26,7 @@ SYSTEMS_PATH_ENV = "AISIM_SYSTEMS_PATH"
 DEPRECATED_SYSTEMS_PATH_ENV = "AICONFIGURATOR_SYSTEMS_PATH"
 
 _warned = False
+_warning_lock = threading.Lock()
 
 
 class ConflictingSystemsPathError(ValueError):
@@ -55,14 +57,17 @@ def warn_deprecated_name() -> None:
     global _warned
     if _warned:
         return
-    # A filter that turns the warning into an error raises here, so every read fails, not only the first.
-    warnings.warn(
-        f"{DEPRECATED_SYSTEMS_PATH_ENV} is deprecated: AISim 0.16 is the last release that reads it; "
-        f"set {SYSTEMS_PATH_ENV} instead",
-        FutureWarning,
-        stacklevel=3,
-    )
-    _warned = True
+    with _warning_lock:
+        if _warned:
+            return
+        # A filter that turns the warning into an error raises here, so every read fails, not only the first.
+        warnings.warn(
+            f"{DEPRECATED_SYSTEMS_PATH_ENV} is deprecated: AISim 0.16 is the last release that reads it; "
+            f"set {SYSTEMS_PATH_ENV} instead",
+            FutureWarning,
+            stacklevel=3,
+        )
+        _warned = True
 
 
 def set_systems_path(environment: MutableMapping[str, str], root: str | os.PathLike[str]) -> None:

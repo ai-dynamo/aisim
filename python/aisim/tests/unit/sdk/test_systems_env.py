@@ -13,8 +13,10 @@ import os
 import re
 import sys
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -122,6 +124,39 @@ def test_a_filter_that_makes_the_warning_an_error_fails_every_read(monkeypatch):
                 systems_path_from_env()
 
 
+def test_concurrent_first_reads_warn_once(monkeypatch):
+    monkeypatch.setenv(DEPRECATED_SYSTEMS_PATH_ENV, "/old")
+    showing_first, release_first, second_started = Event(), Event(), Event()
+    shown = []
+
+    def showwarning(*args, **kwargs):
+        shown.append(args)
+        if len(shown) == 1:
+            showing_first.set()
+            assert release_first.wait(5)
+
+    def second_read():
+        second_started.set()
+        return systems_path_from_env()
+
+    with warnings.catch_warnings(), ThreadPoolExecutor(max_workers=2) as pool:
+        warnings.simplefilter("always", FutureWarning)
+        monkeypatch.setattr(warnings, "showwarning", showwarning)
+        first = pool.submit(systems_path_from_env)
+        try:
+            assert showing_first.wait(5)
+            second = pool.submit(second_read)
+            assert second_started.wait(5)
+            # The first warning stays inside showwarning while another reader tries to emit one.
+            second_done = Event()
+            second.add_done_callback(lambda _: second_done.set())
+            second_done.wait(0.1)
+        finally:
+            release_first.set()
+        assert first.result(timeout=5) == second.result(timeout=5) == "/old"
+    assert len(shown) == 1
+
+
 def test_two_names_that_disagree_are_an_error_that_names_both(monkeypatch, tmp_path):
     new, old = _disagree(monkeypatch, tmp_path)
     with _warnings() as caught, _refuses(new, old) as error:
@@ -226,6 +261,91 @@ def test_expanded_default_consults_environment_but_literal_default_does_not(monk
     assert res._resolve_forward_pass_systems_paths(("default",)) == [root]
     with _refuses(new, old):
         res._resolve_forward_pass_systems_paths((root,))
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+@pytest.mark.parametrize("version", ["0.32.0", "current"])
+@pytest.mark.parametrize("scope", ["engine", "role"])
+def test_prediction_compiler_preserves_literal_default(monkeypatch, tmp_path, conflict, version, scope):
+    from dataclasses import replace
+
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.config import CorePredictionConfig
+    from aisim.runner import EngineReplayRunnerFactory, _materialize_engine_role
+    from aisim_core.data import default_systems
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    # SOL needs no measured tables. A local default stand-in includes hardware and version-discovery directories.
+    systems = tmp_path / "default-systems"
+    systems.mkdir()
+    (systems / f"{SYSTEM}.yaml").write_bytes((PACKAGED_SYSTEMS_DIR / f"{SYSTEM}.yaml").read_bytes())
+    (systems / "query_versions.yaml").write_text("schema_version: 1\ndefaults:\n  vllm: {current: '0.32.0'}\n")
+    (systems / f"data/{SYSTEM}/gemm/{BACKEND}/0.32.0").mkdir(parents=True)
+    root = str(systems)
+    monkeypatch.setattr(default_systems, "default_systems_path", lambda: root)
+    monkeypatch.setattr(default_systems, "resolved_default_systems_path", lambda: root)
+    for name in ("AISIM_DATASET", "AISIM_DATA_LOCAL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "data-cache"))
+    model = Path(__file__).resolve().parents[5] / "tests/e2e/configs/unified_cli/fixtures/tiny-model"
+    worker = {"kv_cache": {"capacity": {"type": "fixed", "blocks": 128}}}
+    engine = {
+        "model": str(model),
+        "hardware": SYSTEM,
+        "backend": BACKEND,
+        "backend_version": version,
+        "context_length": 1024,
+        "database_mode": "SOL",
+        "estimation_mode": "op_level",
+        "workers": {"aggregated": worker},
+    }
+    if scope == "role":
+        worker["timing"] = {"systems_paths": ["default"]}
+        engine["systems_paths"] = [str(tmp_path)]
+    else:
+        engine["systems_paths"] = ["default"]
+    config = CorePredictionConfig.model_validate(
+        {
+            "engine": engine,
+            "traffic": {
+                "source": {"type": "synthetic", "input_tokens": 8, "output_tokens": 2},
+                "load": {"type": "concurrency", "concurrency": 1},
+                "stop": {"requests": 1},
+            },
+        }
+    )
+    expected = prediction_to_replay_spec(config)
+    deployment = expected.backend_deployment
+    materialized = _materialize_engine_role(
+        BACKEND, deployment.backend_version, {}, deployment.agg_engine_args, "aggregated"
+    )
+    nested_args = {key: materialized[key] for key in ("rank", "dp_size", "tensor_parallel_size")}
+    nested_args["rank"]["timing_model"]["config"]["systems_paths"] = ["default"]
+    nested = replace(expected, backend_deployment=replace(deployment, agg_engine_args=nested_args))
+    monkeypatch.setenv(SYSTEMS_PATH_ENV, str(tmp_path))
+    if conflict:
+        monkeypatch.setenv(DEPRECATED_SYSTEMS_PATH_ENV, str(tmp_path / "other"))
+    actual = prediction_to_replay_spec(config)
+    assert actual.backend_deployment == expected.backend_deployment
+    timing = actual.backend_deployment.agg_engine_args["timing_model"]["config"]
+    assert timing["systems_paths"] == ["default"]
+    actual_deployment = actual.backend_deployment
+    resolved = _materialize_engine_role(
+        BACKEND, actual_deployment.backend_version, {}, actual_deployment.agg_engine_args, "aggregated"
+    )
+    assert resolved["rank"]["timing_model"]["config"]["systems_paths"] == [root]
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        baseline = runner.run(expected)
+        replay = runner.run(actual)
+        nested_replay = runner.run(nested)
+    finally:
+        runner.close()
+    assert replay.metrics["completed_requests"] == 1
+    assert baseline.metrics["mean_e2e_latency_ms"] > 0
+    assert replay.metrics["mean_e2e_latency_ms"] == baseline.metrics["mean_e2e_latency_ms"]
+    assert nested_replay.metrics["completed_requests"] == 1
+    assert nested_replay.metrics["mean_e2e_latency_ms"] == baseline.metrics["mean_e2e_latency_ms"]
 
 
 @pytest.mark.parametrize("reader", ["forward-pass roots", "deployment roots", "data tools"])

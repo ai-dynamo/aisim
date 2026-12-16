@@ -19,19 +19,52 @@ fn in_tree() -> PathBuf {
 /// `relative` is `""` (the systems root), `data/...` (operation tables) or a top-level spec file.
 pub(crate) fn path(relative: &str) -> PathBuf {
     let is_data = relative.is_empty() || relative == "data" || relative.starts_with("data/");
-    let root = match systems_env::systems_path_from_env().unwrap_or_else(|error| panic!("{error}"))
-    {
-        Some(found) if is_data => {
-            if found.deprecated_name {
-                systems_env::warn_deprecated_name_on_stderr();
+    let root = if is_data {
+        match systems_env::systems_path_from_env().unwrap_or_else(|error| panic!("{error}")) {
+            Some(found) => {
+                if found.deprecated_name {
+                    systems_env::warn_deprecated_name_on_stderr();
+                }
+                PathBuf::from(found.root)
             }
-            PathBuf::from(found.root)
+            None => in_tree(),
         }
-        _ => in_tree(),
+    } else {
+        in_tree()
     };
     if relative.is_empty() {
         root
     } else {
         root.join(relative)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packaged_specs_ignore_conflicting_environment() {
+        const CHILD: &str = "AISIM_TEST_SYSTEMS_PATH_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(path("b200_sxm.yaml"), in_tree().join("b200_sxm.yaml"));
+            for relative in ["", "data", "data/example.parquet"] {
+                assert!(std::panic::catch_unwind(|| path(relative)).is_err());
+            }
+            return;
+        }
+        // Isolate environment mutation from every other test in this process.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "test_systems::tests::packaged_specs_ignore_conflicting_environment",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env(systems_env::SYSTEMS_PATH_ENV, "/new-root")
+            .env(systems_env::DEPRECATED_SYSTEMS_PATH_ENV, "/old-root")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
     }
 }

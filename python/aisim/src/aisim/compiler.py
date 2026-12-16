@@ -209,6 +209,9 @@ def _pin_estimator_version_aliases(
         if diagnostics["readiness"] != "ready":
             raise ValueError(unready_estimator_message(diagnostics))
         resolved = diagnostics["provenance"]["config"]
+        if "default" in config.get("systems_paths", []):
+            # Replay still materializes capacity. Keep the explicit choice until its final native input is built.
+            resolved = {**resolved, "systems_paths": config["systems_paths"]}
         # A regression or learned identity may not know its version; it then
         # neither resolves the alias nor conflicts with a role that does.
         if resolved["backend_version"] != UNKNOWN_IDENTITY:
@@ -1355,9 +1358,13 @@ def _worker_engine_args(
         # With a dataset pinned (AISIM_DATASET, AISIM_DATA_LOCAL or `aisim init`), select it from the request roots
         # here, as construction would: expanding them first would freeze the packaged default, and native replay of a
         # role that skips capacity materialization (an explicit state cache) builds from the compiled roots. Without
-        # a pin both resolve to the same roots, so keep the expanded form existing consumers read.
+        # a pin keep an explicit default token until replay materialization, so repeated resolution cannot mistake
+        # it for the expansion of an unset root. Other unpinned roots retain their expanded form.
         dataset_pinned = pin_from_environment() is not None
-        roots_for = request_systems_paths if dataset_pinned else resolve_systems_paths
+        requested_roots = timing.systems_paths or engine.systems_paths
+        roots_for = (
+            request_systems_paths if dataset_pinned or "default" in (requested_roots or []) else resolve_systems_paths
+        )
         canonical = ForwardPassPerfModelConfig(
             model=engine.model,
             fpm_profile=engine.fpm_profile.model_dump(mode="json") if engine.fpm_profile is not None else None,
@@ -1391,11 +1398,13 @@ def _worker_engine_args(
             estimator_config=estimator_config,
             database_mode=timing.database_mode or engine.database_mode,
             transfer_policy=timing.transfer_policy if timing.transfer_policy is not None else engine.transfer_policy,
-            systems_paths=roots_for(timing.systems_paths or engine.systems_paths, require_directories=not snapshot),
+            systems_paths=roots_for(requested_roots, require_directories=not snapshot),
             # A rank hosting the vision tower prices encoder calls through the same estimator.
             encoder_parallel=vision.encoder_parallel if vision is not None else None,
         )
-        timing_config = omit_inactive_moe_controls(canonical.to_dict(resolve_systems_paths=not dataset_pinned))
+        # roots_for already validated concrete paths and retained explicit default tokens. Leave them intact for
+        # dataset selection and replay materialization rather than resolving an explicit choice prematurely.
+        timing_config = omit_inactive_moe_controls(canonical.to_dict(resolve_systems_paths=False))
         if saved:
             # Restoration compares the saved identity exactly, including how
             # it spells unset context parallelism, MoE and model controls.
