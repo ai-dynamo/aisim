@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
+
 from aisim.sweeper.parallel_enum import (
     ParallelShape,
     enumerate_disagg_configs,
@@ -60,25 +62,30 @@ def test_allow_moe_pure_tp_threads_through_configs():
     assert any(c.shape.moe_tp > 1 for c in agg_default)
 
 
-def test_sglang_wideep_keeps_moe_tp():
-    # wideEP no longer forces EP-only: sglang keeps MoE pure expert-TP (4,1,4,1)
-    # alongside TEP/DEP, matching real GLM-5 multinode deployments (InferenceX EP=1).
-    shapes = enumerate_worker_shapes(is_moe=True, backend="sglang", gpus_per_worker=4, enable_wideep=True)
+def test_sglang_keeps_moe_tp():
+    # sglang keeps MoE pure expert-TP (4,1,4,1) alongside TEP/DEP, matching real
+    # GLM-5 multinode deployments (InferenceX EP=1). Only the explicit EP-only MoE
+    # kernels drop it (test_sglang_moe_backend_filters).
+    shapes = enumerate_worker_shapes(is_moe=True, backend="sglang", gpus_per_worker=4)
     assert _tuples(shapes) == {(4, 1, 1, 4), (1, 4, 1, 4), (4, 1, 4, 1), (1, 4, 4, 1)}
-    # The explicit EP-only MoE kernels still drop MoE-TP (both attention modes), even under wideep.
-    for moe_backend in ("deepep_moe", "megamoe"):
-        ep_only = enumerate_worker_shapes(
-            is_moe=True,
-            backend="sglang",
-            gpus_per_worker=4,
-            enable_wideep=True,
-            moe_backend=moe_backend,
-        )
-        assert _tuples(ep_only) == {(4, 1, 1, 4), (1, 4, 1, 4)}, moe_backend
+
+
+@pytest.mark.parametrize(
+    ("enumerate_fn", "size"),
+    [
+        (enumerate_worker_shapes, {"gpus_per_worker": 4}),
+        (enumerate_parallel_configs, {"gpu_budget": 8}),
+        (enumerate_disagg_configs, {"gpu_budget": 8}),
+    ],
+)
+def test_removed_enable_wideep_keyword_is_rejected(enumerate_fn, size):
+    # The enumerators ignored the flag before it was removed; passing it is an error now.
+    with pytest.raises(TypeError, match="enable_wideep"):
+        enumerate_fn(is_moe=True, backend="sglang", enable_wideep=True, **size)
 
 
 def test_sglang_moe_backend_filters():
-    # moe_backend in {deepep_moe, megamoe} is EP-only -> pure expert-TP dropped (same as wideep).
+    # moe_backend in {deepep_moe, megamoe} is EP-only -> pure expert-TP dropped.
     for moe_backend in ("deepep_moe", "megamoe"):
         shapes = enumerate_worker_shapes(is_moe=True, backend="sglang", gpus_per_worker=4, moe_backend=moe_backend)
         assert _tuples(shapes) == {(4, 1, 1, 4), (1, 4, 1, 4)}, moe_backend

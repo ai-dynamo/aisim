@@ -1981,7 +1981,6 @@ def test_engine_config_json_identity_includes_database_policy():
             comm_quant_mode=None,
             moe_backend=None,
             attention_backend=None,
-            enable_wideep=False,
             enable_eplb=False,
             wideep_num_slots=None,
             cp_style=None,
@@ -2507,7 +2506,6 @@ def test_default_config_wideep_mla_spec_survives_the_real_bincode_decode():
         fmha_quant_mode=common.FMHAQuantMode.fp8_block,
         moe_tp_size=1,
         moe_ep_size=8,
-        enable_wideep=True,
     )
     assert cfg.attention_backend is None, "the regression under test needs the no-override default"
 

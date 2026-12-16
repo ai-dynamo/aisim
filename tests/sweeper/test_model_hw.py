@@ -27,9 +27,9 @@ GLM53_FLASH = "zai-org/GLM-5.3-Flash"  # attention TP 1/2/4/8 only, no data-para
 
 
 @pytest.mark.model(DEEPSEEK)
-def test_resolve_deepseek_is_moe_mla_wideep():
+def test_resolve_deepseek_is_moe_mla():
     mh = resolve_model_hardware(DEEPSEEK, "h200_sxm", backend="trtllm")
-    assert mh.is_moe and mh.mla and mh.enable_wideep
+    assert mh.is_moe and mh.mla
     assert mh.weight_bytes > 0
     assert mh.max_context == 163840  # DeepSeek-V3 max context
 
@@ -39,7 +39,6 @@ def test_resolve_dense_qwen():
     mh = resolve_model_hardware(QWEN, "h200_sxm", backend="trtllm")
     assert not mh.is_moe
     assert not mh.mla
-    assert not mh.enable_wideep  # dense models never enable wideEP
     assert mh.max_context == 40960  # Qwen3-32B max context
 
 
@@ -94,7 +93,6 @@ def test_role_runtime_preserves_legacy_three_tuple_contract(monkeypatch):
             backend="vllm",
             is_moe=False,
             mla=False,
-            enable_wideep=False,
             weight_bytes=1,
             vram_per_gpu=80,
             gpus_per_node=8,
@@ -183,7 +181,6 @@ def test_none_role_max_seq_len_falls_back_to_default_context(monkeypatch):
             backend="vllm",
             is_moe=False,
             mla=False,
-            enable_wideep=False,
             weight_bytes=1,
             vram_per_gpu=80,
             gpus_per_node=8,
@@ -382,7 +379,6 @@ def test_refused_pin_raises_even_with_estimable_sibling(monkeypatch, refused_fir
             backend="sglang",
             is_moe=True,
             mla=True,
-            enable_wideep=False,
             weight_bytes=1,
             vram_per_gpu=80,
             gpus_per_node=8,
@@ -439,7 +435,6 @@ def test_explicit_dense_pin_requires_positive_width_with_fixed_kv(monkeypatch, t
             backend="vllm",
             is_moe=False,
             mla=False,
-            enable_wideep=False,
             weight_bytes=1,
             vram_per_gpu=80,
             gpus_per_node=8,
@@ -471,7 +466,6 @@ def test_pinned_roles_prepare_memory_only_for_authored_shapes(monkeypatch):
         backend="sglang",
         is_moe=False,
         mla=False,
-        enable_wideep=False,
         weight_bytes=1,
         vram_per_gpu=80,
         gpus_per_node=8,

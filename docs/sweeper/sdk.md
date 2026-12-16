@@ -385,8 +385,8 @@ replay. Their downstream schemas and synthetic-input bindings require separate
 qualification.
 
 Use `context_length` for the sequence limit and each role's existing memory
-fraction controls for KV sizing. The deprecated `enable_wideep` switch is not
-exposed; current topology selects the MoE execution regime.
+fraction controls for KV sizing. There is no `enable_wideep` switch; current
+topology selects the MoE execution regime.
 
 ## Workload fields
 
