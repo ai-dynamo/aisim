@@ -9,6 +9,7 @@ import yaml
 
 from aisim_core.data.default_systems import default_systems_path
 from aisim_core.data.ensure import MissingDataError
+from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
 _TABLES = {
     "comm/nccl": "nccl_perf",
@@ -29,12 +30,17 @@ def dsv41_systems_path(*, tp_size: int = 4, decoder_replay: bool = False) -> Pat
         raise ValueError("DeepSeek-V4.1 SILICON profiles support TP2 and TP4")
     profile = ("tp2/" if tp_size == 2 else "") + ("decoder_bounded" if decoder_replay else "full")
     root = Path(default_systems_path()) / "op-profiles" / "dsv41" / profile
+    packaged = PACKAGED_SYSTEMS_DIR / "profiles" / "dsv41" / profile
     systems = ("b300_sxm",) if tp_size == 2 else ("b300_sxm", "gb300")
     for system in systems:
-        if not (root / f"{system}.yaml").is_file():
-            raise MissingDataError(f"Missing DeepSeek-V4.1 TP{tp_size} {profile} profile for {system} in {root}")
-        # The default loader verifies manifests when composing a root. On reuse
-        # also reject partial profiles and tables damaged since composition.
+        # The runtime follows data_dir in the cached spec. It must still
+        # point at the tables verified below when a composed root is reused.
+        spec = root / f"{system}.yaml"
+        try:
+            if spec.is_symlink() or spec.read_bytes() != (packaged / spec.name).read_bytes():
+                raise MissingDataError(f"DeepSeek-V4.1 hardware spec mismatch: {spec}")
+        except OSError as exc:
+            raise MissingDataError(f"Missing or unreadable DeepSeek-V4.1 TP{tp_size} hardware spec: {spec}") from exc
         for family, name in _TABLES.items():
             directory = root / "data" / system / family
             tables = list(directory.glob(f"*/{name}.parquet"))

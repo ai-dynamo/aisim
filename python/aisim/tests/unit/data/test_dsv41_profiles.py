@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import hashlib
+import shutil
 
 import pytest
 import yaml
@@ -21,7 +22,8 @@ def test_selects_only_matching_complete_profile(tmp_path, monkeypatch, tp, repla
     root = tmp_path / "op-profiles/dsv41" / profile
     root.mkdir(parents=True)
     for system in ["b300_sxm", "gb300"] if tp == 4 else ["b300_sxm"]:
-        (root / f"{system}.yaml").write_text(f"data_dir: data/{system}")
+        spec = dsv41.PACKAGED_SYSTEMS_DIR / "profiles/dsv41" / profile / f"{system}.yaml"
+        shutil.copyfile(spec, root / spec.name)
         for family, name in dsv41._TABLES.items():
             folder = root / "data" / system / family / "v1"
             folder.mkdir(parents=True)
@@ -32,6 +34,12 @@ def test_selects_only_matching_complete_profile(tmp_path, monkeypatch, tp, repla
     assert dsv41.dsv41_systems_path(tp_size=tp, decoder_replay=replay) == root
     with pytest.raises(MissingDataError, match="Missing"):
         dsv41.dsv41_systems_path(tp_size=tp, decoder_replay=not replay)
+    cached = root / "b300_sxm.yaml"
+    original = cached.read_bytes()
+    cached.write_bytes(original.replace(b"data/b300_sxm", b"data/other"))
+    with pytest.raises(MissingDataError, match="hardware spec mismatch"):
+        dsv41.dsv41_systems_path(tp_size=tp, decoder_replay=replay)
+    cached.write_bytes(original)
     table = root / "data/b300_sxm/dsv41/sglang/v1/dsv41_module_perf.parquet"
     table.write_bytes(b"corrupt")
     with pytest.raises(MissingDataError, match="checksum mismatch"):
