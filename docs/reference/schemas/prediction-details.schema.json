@@ -1431,7 +1431,8 @@
             "cross_kv_interpolation",
             "cross_batch_interpolation",
             "kv_first_interpolation",
-            "tgp_interpolation"
+            "tgp_interpolation",
+            "batch_bracket_interpolation"
           ]
         },
         "requested_tgp_cap_w": {

@@ -409,6 +409,18 @@ only as a positive integer that fits in a 32-bit unsigned value. A present null
 or any other value is rejected before either published file changes. Profiles
 that omit the field keep their existing lookup behavior.
 
+<a id="direct-prefill-batch-bracket"></a>
+A prefill batch count without rows of its own in the selected cell uses a batch bracket. Dynamo's prefill sweep measures powers of two only, so replay can ask for batch 3, 5, 6 or 7. Direct prefill takes the nearest measured batch counts `b_lo < b < b_hi` of the cell. It resolves each one through the two orders above, at the query's total new tokens and total KV. Then it blends the two results linearly in batch:
+
+```text
+w = (b - b_lo) / (b_hi - b_lo)
+latency(b) = (1 - w) * latency(b_lo) + w * latency(b_hi)
+```
+
+Each supporting measurement keeps its own weight times `1 - w` or `w`, so power blends with the same weights. For example, batch 3 between measured batches 2 and 4 takes `w = 0.5`. If the two sides give 31 ms and 41 ms, the result is 36 ms. The query fails when the cell has no measured batch count on one side, when either side cannot cover the tokens and KV, or when the query has fewer total tokens than `b_hi`, because batch `b_hi` cannot hold fewer tokens than sequences. A batch count that has rows never uses the bracket, even when those rows cannot cover the query. Detailed evidence reports `batch_bracket_interpolation`.
+
+The blend assumes that latency is linear in batch at fixed total tokens and KV between two measured batch counts. Replay has not validated this against measured intermediate batch counts. It adds query coverage, not accuracy evidence.
+
 Readiness is phase-specific: prefill needs real prefill rows, decode needs real
 decode rows, and aggregated needs both. A ready table still can lack an individual
 query's measured domain. Missing timing and pending [resource memory](../memory.md)
@@ -469,8 +481,11 @@ and `FpmQueryPurpose`.
 
 A snapshot has cumulative `queries`, `prefill`, `decode` and
 `mixed_decode_baseline` counts, each with `measured`, `interpolated` and
-`unsupported`. Classification comes from the native lookup that supplied or
-rejected the timing, including mixed-pass decode-floor lookups. Counts describe
+`unsupported`. `batch_bracket`, present only when nonzero, counts the
+interpolated lookups that used a
+[prefill batch bracket](#direct-prefill-batch-bracket). Classification comes from
+the native lookup that supplied or rejected the timing, including mixed-pass
+decode-floor lookups. Counts describe
 `native_lookup_resolutions`; they are not request or replay-iteration counts,
 and an external timing-cache hit adds no lookup. The snapshot retains up to 128
 distinct gaps with phase, purpose, model/cell identity, query coordinates, reason
