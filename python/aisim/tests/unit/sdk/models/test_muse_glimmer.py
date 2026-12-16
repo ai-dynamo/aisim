@@ -3,6 +3,7 @@
 
 """Muse Glimmer dense hybrid sliding-window/global-attention contracts."""
 
+import dataclasses
 from collections import Counter
 
 import pytest
@@ -241,6 +242,34 @@ def test_vllm_swa_batch_capacity_and_fallbacks():
     non_vllm.config.max_model_len = 4096
     non_vllm.config.max_num_batched_tokens = 8192
     assert non_vllm.get_kvcache_batch_capacity(budget, max_batch) == non_vllm.get_kvcache_max_tokens(budget)
+
+
+def test_muse_pool_capacity_sequence_charge_can_exceed_the_budget():
+    """Window 16, 16 batched tokens, context 1024, both rates 64, budget 4096.
+
+    The pool count is not a sequence length. ``get_kvcache_max_tokens`` is the
+    length whose ``get_kvcache_bytes_per_sequence`` stays inside the budget.
+    """
+    model = _build()
+    model._backend_name = "vllm"
+    model._backend_version = None
+    model.config.async_scheduling = False
+    model.config.max_model_len = 1024
+    model.config.max_num_batched_tokens = 16
+    model.config.kv_block_size = 16
+    model._num_kv_heads = 1
+    model._head_size = 16
+    model._muse_glimmer_config = dataclasses.replace(model._muse_glimmer_config, sliding_window_size=16)
+    model._count_layer_types = lambda: {"swa": 1, "global": 1}
+
+    budget = 4096.0
+    pool = model.get_kvcache_batch_capacity(budget, 1)
+    assert pool == 61
+    assert model.get_kvcache_bytes_per_sequence(pool) == 4928
+    assert model.get_kvcache_bytes_per_sequence(pool) > budget
+    fit = model.get_kvcache_max_tokens(budget)
+    assert fit == 48
+    assert model.get_kvcache_bytes_per_sequence(fit) <= budget
 
 
 def test_context_parallelism_emits_one_uniform_gather_and_splits_allreduces():

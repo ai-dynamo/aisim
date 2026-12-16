@@ -160,6 +160,26 @@ The PP=1 reservation is unchanged. The grouped FPM pool bound later
 in this page still prices `2 * max_num_tokens` inside its own page count. That
 bound and this token-capacity formula are separate calculations.
 
+`capacity_tokens` is the hybrid pool size, not the longest sequence that fits.
+`get_kvcache_bytes_per_sequence` charges sliding layers only up to the window
+and global layers for the whole sequence. Those two charges diverge. With
+window 16, `max_num_batched_tokens` 16, `max_model_len` 1024, both per-token
+rates 64, block size 16, and a 4096-byte budget, the pool count is 61 tokens
+and one sequence of that length costs 4928 bytes. The longest sequence that
+stays inside the budget is 48 tokens (`get_kvcache_max_tokens`). Gemma 4,
+gpt-oss, Muse Glimmer, and Step-3.7 all take the pool count from this helper.
+
+Step-3.7 has 33 sliding layers and 12 global layers. vLLM 0.32 uniform-page
+grouping (`_get_kv_cache_groups_uniform_page_size` at
+`5df63a7203cdb9328d824a27b682e77c7b9928be`) uses group size 12, because 33 is
+not below 1.5 times 12. The stride split is three sliding groups of 11 and
+one global group of 12, so the shared block is 12 layers wide. Each
+sliding group is one layer short of that width, and vLLM logs those 3 as
+padding. It does not add phantom layers to the groups. Step-3.7's
+SlidingWindowSpec rates stay
+the real 33 and 12 layers. The config-only cold-request bound prices four
+groups of width 12 for that same pair.
+
 Rust `KvCacheEstimateRequest` forwards optional `context_length`, optional
 `async_scheduling` when it is set, and, when `engine.kv_block_size` is set,
 both `scheduler_block_size` and `kv_block_size`. An omitted `async_scheduling`

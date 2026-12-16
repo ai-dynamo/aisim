@@ -13,6 +13,7 @@ Covers the three things this model adds on top of HybridMoEModel:
 """
 
 import json
+import math
 
 import pytest
 
@@ -23,6 +24,26 @@ from aisim.sdk.models.step3p7 import Step3p7Model
 from aisim.sdk.utils import _parse_hf_config_json
 
 pytestmark = pytest.mark.unit
+
+
+def _uniform_page_group_widths(num_swa: int, num_global: int, version: str) -> tuple[int, ...]:
+    """vLLM uniform-page group width for one release.
+
+    0.31.0 through 0.33.0 use the larger count when it is under 1.5 times the
+    smaller count, and the smaller count otherwise. v0.14.0 uses 1.25.
+    """
+    smaller, larger = sorted((num_swa, num_global))
+    if version in {"0.31.0", "0.32.0", "0.33.0"}:
+        return (larger if 2 * larger < 3 * smaller else smaller,)
+    if version == "0.14.0":
+        return (larger if 4 * larger < 5 * smaller else smaller,)
+    raise ValueError(version)
+
+
+def _uniform_page_group_sizes(count: int, group_size: int) -> tuple[int, ...]:
+    """Real layers per group after ``layers[i::num_groups]``. No padding names."""
+    n_groups = math.ceil(count / group_size)
+    return tuple(len(range(i, count, n_groups)) for i in range(n_groups))
 
 
 def _step37_hf_config():
@@ -138,6 +159,37 @@ class TestStep3p7KVCache:
         return model
 
     def test_swa_global_counts(self):
+        model = self._make_model()
+        assert model._swa_global_counts() == (33, 12)
+
+    def test_vllm_032_groups_33_swa_and_12_global_without_phantom_layers(self):
+        """vLLM 0.32 stride-splits this pair; SlidingWindowSpec keeps the real counts.
+
+        Group size is 12 because 33 is not below 1.5 * 12. The split is three
+        sliding groups of 11 and one global group of 12. The shared block is
+        12 layers wide, so each sliding group is one layer short of that width.
+        vLLM logs those 3 layers as padding and does not append them. The
+        config-only cold-request bound still prices four groups of width 12.
+        """
+        widths = _uniform_page_group_widths(33, 12, "0.32.0")
+        assert widths == (12,)
+        swa_groups = _uniform_page_group_sizes(33, widths[0])
+        global_groups = _uniform_page_group_sizes(12, widths[0])
+        assert swa_groups == (11, 11, 11)
+        assert global_groups == (12,)
+        assert sum(swa_groups) == 33
+        assert sum(global_groups) == 12
+        assert max(swa_groups + global_groups) == 12
+        assert widths[0] - (33 % widths[0]) == 3
+        assert _uniform_page_group_widths(33, 12, "0.14.0") == (12,)
+        # Gemma 4 is 50 and 10; Muse Glimmer is 39 and 13. Both divide evenly.
+        assert _uniform_page_group_widths(50, 10, "0.32.0") == (10,)
+        assert _uniform_page_group_sizes(50, 10) == (10, 10, 10, 10, 10)
+        assert _uniform_page_group_sizes(10, 10) == (10,)
+        assert _uniform_page_group_widths(39, 13, "0.32.0") == (13,)
+        assert _uniform_page_group_sizes(39, 13) == (13, 13, 13)
+        assert _uniform_page_group_sizes(13, 13) == (13,)
+
         model = self._make_model()
         assert model._swa_global_counts() == (33, 12)
 

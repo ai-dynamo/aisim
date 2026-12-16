@@ -20,6 +20,13 @@ _VLLM_V026_IN_FLIGHT_COMMIT = "568afb3a13806beb53bb2e6bd518269357b237c0"
 _REPO_ROOT = Path(__file__).resolve().parents[6]
 
 
+def _sequence_kv_bytes(tokens: int, window_size: int, global_per_token: float, swa_per_token: float) -> float:
+    """One sequence: sliding layers stop at the window, global layers do not."""
+    length = max(0, int(tokens))
+    swa_span = min(length, window_size) if window_size > 0 else length
+    return float(global_per_token) * length + float(swa_per_token) * swa_span
+
+
 @pytest.mark.parametrize(
     ("max_model_len", "block_size", "field"),
     [
@@ -228,3 +235,23 @@ def test_pp1_reservation_is_unchanged_and_larger_pp_is_rejected():
             swa_per_token=5.0,
             global_per_token=1.0,
         )
+
+
+def test_pool_capacity_is_not_the_sequence_that_fits_the_budget():
+    """Gemma 4, gpt-oss, Muse Glimmer, and Step-3.7 share this helper.
+
+    The pool token count spreads one sliding-window reservation across
+    ``max_model_len``. Charging that count as one sequence can exceed the
+    budget. The sequence that fits is the inverse of that window-capped charge.
+    """
+    window, max_batched, max_model_len, rate, budget, block = 16, 16, 1024, 64.0, 4096.0, 16
+    pool = calc_vllm_swa_batch_cap(window, max_batched, max_model_len, rate, rate, block, budget)
+    assert pool == 61
+    assert _sequence_kv_bytes(pool, window, rate, rate) == 4928
+    assert _sequence_kv_bytes(pool, window, rate, rate) > budget
+
+    fit = pool
+    while fit > 0 and _sequence_kv_bytes(fit, window, rate, rate) > budget:
+        fit -= 1
+    assert fit == 48
+    assert _sequence_kv_bytes(fit, window, rate, rate) == budget
