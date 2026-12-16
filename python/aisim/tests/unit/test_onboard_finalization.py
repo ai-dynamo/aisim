@@ -110,6 +110,12 @@ def _memory(provenance, phase, model, revision):
         "sliding_window": None,
         "dtype": "torch.bfloat16",
     }
+    version = provenance["runtime"]["backend_version"]
+    if version == "0.35.0":
+        group.update(
+            spec_type="vllm.v1.kv_cache_interface.AttentionSpec",
+            manager_type="vllm.v1.core.single_type_kv_cache_manager.FullAttentionManager",
+        )
     settings = {
         "model_config": {
             "model": model,
@@ -152,7 +158,7 @@ def _memory(provenance, phase, model, revision):
         "schema_name": "aisimulate_fpm_runtime_memory",
         "schema_version": 1,
         "collector_provenance": provenance,
-        "backend_version": "0.27.0",
+        "backend_version": version,
         "status": "resolved",
         "dp_rank": 0,
         "resolved_config": settings,
@@ -287,7 +293,11 @@ def _prepare_collection(
 
 
 def build_completed_collection(
-    tmp_path: Path, *, extra_init_args: tuple[str, ...] = (), plan_changes: dict | None = None
+    tmp_path: Path,
+    *,
+    extra_init_args: tuple[str, ...] = (),
+    plan_changes: dict | None = None,
+    framework_version: str = "0.27.0",
 ) -> tuple[SupportRequest, Path]:
     """Reusable CPU-only fixture for source and installed-wheel CLI checks.
 
@@ -300,7 +310,7 @@ def build_completed_collection(
     from collector.fpm_forward.planner import build_collection_plan
     from collector.fpm_forward.runner import CHECKPOINT_SCHEMA
 
-    request, root = _prepare_collection(tmp_path, extra_init_args)
+    request, root = _prepare_collection(tmp_path, extra_init_args, framework_version)
     source = tmp_path / "config.json"
     manifest = json.loads((root / "support-plan.json").read_text())
     args = collector_cli._parser().parse_args(manifest["fpm"]["plan_command"][3:])
@@ -328,7 +338,7 @@ def build_completed_collection(
             "cell_id": cell.cell_id,
             "plan_sha256": plan.sha256,
             "attempt_id": f"attempt-{cell.workload_kind}",
-            "runtime": {"backend": "vllm", "backend_version": "0.27.0"},
+            "runtime": {"backend": "vllm", "backend_version": framework_version},
         }
         _write(raw / "collector-provenance.json", provenance)
         _write(raw / "benchmark.json", _native(cell.workload_kind))
@@ -768,10 +778,11 @@ def test_public_finalize_checks_positive_immutable_revision_evidence(tmp_path, c
         assert not target.exists()
 
 
-def test_public_finalize_preserves_collection_and_resolves_ordinary_configs(tmp_path, capsys):
+@pytest.mark.parametrize("version", ["0.27.0", "0.35.0"])
+def test_public_finalize_preserves_collection_and_resolves_ordinary_configs(tmp_path, capsys, version):
     from aisim_core.sdk.memory import estimate_kv_cache
 
-    request, root = build_completed_collection(tmp_path)
+    request, root = build_completed_collection(tmp_path, framework_version=version)
     checkpoint = tmp_path / "session.json"
     state, _ = save_checkpoint(
         checkpoint,
@@ -830,7 +841,7 @@ def test_public_finalize_preserves_collection_and_resolves_ordinary_configs(tmp_
         resolved.identity.model,
         "h200_sxm",
         "vllm",
-        backend_version="0.27.0",
+        backend_version=version,
         tp_size=1,
         pp_size=1,
         attention_dp_size=1,

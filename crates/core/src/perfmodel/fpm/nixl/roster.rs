@@ -1331,6 +1331,8 @@ fn stock_cache_normalizer(record: &Value) -> bool {
                 | "5ebe41da804861bb90ff4a27169c2b2e45f23098e26c188270ef0f5e99aba17b"
                 // The same revision preserves cache_groups, worker_memory and scheduler_memory.
                 | "e913d8402728d9202c3547f32234378a0d0c37154079305a1925e0a422d0c1dd"
+                // The 0.35.0 collection adapter keeps the 0.33.0 probe's native spec mapping.
+                | "abd6d5c8eef17d01822b704ba2b22fd93f993a7195017c16827bc8d0581de171"
         )
     )
 }
