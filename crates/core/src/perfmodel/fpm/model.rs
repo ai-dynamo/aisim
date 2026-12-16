@@ -550,7 +550,7 @@ impl ForwardPassPerfModel {
         };
         if already_speculative || !native_is_stp_fpm {
             return Err(AicError::InvalidEngineConfig(
-                "draft_length scaling requires an ordinary STP FPM estimator; op-level, hybrid and measured SD-round models cannot be scaled".into(),
+                "draft_length scaling requires an ordinary STP FPM estimator; op-level, speculative and measured SD-round models cannot be scaled".into(),
             ));
         }
         Ok(())
