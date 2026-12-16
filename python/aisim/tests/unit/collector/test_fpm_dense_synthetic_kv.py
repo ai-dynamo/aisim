@@ -191,6 +191,17 @@ def test_new_dense_spec_requires_exact_035(tmp_path, version):
     assert _regimes(_dense_035(tmp_path, _FULL_035, version=version)) == {"fake_fallback"}
 
 
+def _set_dense_model(case, **fields):
+    plan, cell, _directory, path = case
+    capability = plan.capability
+    source = capability.model_config.payload
+    source.update(fields)
+    capability.model_config = ResolvedModelConfig(source, source_kind="explicit", source_reference="test")
+    payload = json.loads(path.read_text())
+    payload["engine"]["model"] = _engine(plan, cell)["model"]
+    path.write_text(json.dumps(payload))
+
+
 @pytest.mark.parametrize(
     "field,value",
     [
@@ -198,17 +209,52 @@ def test_new_dense_spec_requires_exact_035(tmp_path, version):
         ("attention_chunk_size", 16),
         ("is_causal", False),
         ("layer_types", ["full_attention", "sliding_attention"]),
-        ("architectures", ["LlamaForSequenceClassification"]),
         ("text_config", {"use_sliding_window": True}),
     ],
 )
 def test_dense_035_full_retention_does_not_prove_full_attention(tmp_path, field, value):
     case = _dense_035(tmp_path, _FULL_035)
-    capability = case[0].capability
-    source = capability.model_config.payload
-    source[field] = value
-    capability.model_config = ResolvedModelConfig(source, source_kind="explicit", source_reference="test")
+    _set_dense_model(case, **{field: value})
     assert _regimes(case) == {"fake_fallback"}
+
+
+@pytest.mark.parametrize(
+    "model_type,architecture,eligible",
+    [
+        ("llama", "LlamaForCausalLM", True),
+        ("qwen3", "Qwen3ForCausalLM", True),
+        ("gemma2", "Gemma2ForCausalLM", False),
+        ("other", "OtherForCausalLM", False),
+        ("llama", "OtherForCausalLM", False),
+    ],
+)
+def test_dense_035_omitted_layer_types_require_known_defaults(tmp_path, model_type, architecture, eligible):
+    case = _dense_035(tmp_path, _FULL_035)
+    _set_dense_model(case, model_type=model_type, architectures=[architecture])
+    assert _regimes(case) == {"skip:dense_model_content_insensitive" if eligible else "fake_fallback"}
+
+
+@pytest.mark.parametrize(
+    "changes,eligible",
+    [
+        ({}, True),
+        ({"architectures": ["OtherForSequenceClassification"]}, False),
+        ({"is_causal": None}, False),
+        ({"num_hidden_layers": 3}, False),
+        ({"layer_types": ["full_attention", "sliding_attention"]}, False),
+    ],
+)
+def test_dense_035_explicit_compute_evidence(tmp_path, changes, eligible):
+    case = _dense_035(tmp_path, _FULL_035)
+    config = {
+        "model_type": "other",
+        "architectures": ["OtherForCausalLM"],
+        "num_hidden_layers": 2,
+        "layer_types": ["full_attention", "full_attention"],
+        "is_causal": True,
+    }
+    _set_dense_model(case, **{**config, **changes})
+    assert _regimes(case) == {"skip:dense_model_content_insensitive" if eligible else "fake_fallback"}
 
 
 @pytest.mark.parametrize(

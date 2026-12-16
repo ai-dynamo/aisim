@@ -191,6 +191,37 @@ def _causal_full_attention(config: dict) -> bool:
     )
 
 
+def _full_attention_model_035(source: dict, decoder: object) -> bool:
+    # Full cache retention can hide windowed compute. A checkpoint may omit defaults,
+    # e.g. Gemma2 alternates sliding and full layers when layer_types is absent.
+    # https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/v1/core/kv_cache_planning.py#L606-L651
+    # https://github.com/huggingface/transformers/blob/v5.16.1/src/transformers/models/gemma2/configuration_gemma2.py#L88-L99
+    architectures = source["architectures"]
+    if len(architectures) != 1 or not isinstance(architectures[0], str) or not architectures[0].endswith("ForCausalLM"):
+        return False
+    if not _causal_full_attention(source) or decoder is not None:
+        return False
+    # Only these flat decoder configurations have verified full-attention defaults.
+    # https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/model_executor/models/llama.py#L185-L204
+    # https://github.com/huggingface/transformers/blob/v5.16.1/src/transformers/models/qwen3/configuration_qwen3.py#L77-L98
+    known_defaults = (source["model_type"], architectures[0]) in {
+        ("llama", "LlamaForCausalLM"),
+        ("qwen3", "Qwen3ForCausalLM"),
+    }
+    layer_types = source.get("layer_types")
+    if layer_types is None:
+        return known_defaults
+    layers = source.get("num_hidden_layers")
+    return (
+        (known_defaults or source.get("is_causal") is True)
+        and type(layers) is int
+        and layers > 0
+        and isinstance(layer_types, list)
+        and len(layer_types) == layers
+        and all(t == "full_attention" for t in layer_types)
+    )
+
+
 def _full_attention_group_035(group: object) -> bool:
     # Dynamo 1.8.0 RC6 emits one spec directly or wraps distinct specs in a SimpleNamespace.
     # Retention belongs to the group in both cases.
@@ -255,23 +286,8 @@ def _dense_synthetic_kv_eligible(
         return False
     full_group = _full_attention_group
     if collection.backend_version == "0.35.0":
-        # Local-attention layers can be promoted to a full cache without changing their computation.
-        # https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/v1/core/kv_cache_planning.py#L606-L651
-        if not all(isinstance(name, str) and name.endswith("ForCausalLM") for name in architectures):
+        if not _full_attention_model_035(source, decoder):
             return False
-        for config in (source, decoder):
-            if not isinstance(config, dict):
-                continue
-            layer_types = config.get("layer_types")
-            if not _causal_full_attention(config) or (
-                layer_types is not None
-                and (
-                    not isinstance(layer_types, list)
-                    or not layer_types
-                    or any(t != "full_attention" for t in layer_types)
-                )
-            ):
-                return False
         full_group = _full_attention_group_035
     expected_parallel = {
         "tensor_parallel_size": cell.topology.tp,
