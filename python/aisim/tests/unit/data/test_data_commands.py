@@ -14,8 +14,7 @@ import pytest
 from aisim import data_cli
 from aisim.cli_args import build_parser
 from aisim.main import main
-from aisim_core import _external_materials
-from aisim_core.data import Identity, configuration_id
+from aisim_core.data import Identity, _external_materials, configuration_id
 from aisim_core.data.config import InitConfig, config_path, load_config, resolve_source, save_config, shipped_pin
 from aisim_core.data.ensure import DataPin, _command, pin_from_environment
 from aisim_core.data.fetch import Selection

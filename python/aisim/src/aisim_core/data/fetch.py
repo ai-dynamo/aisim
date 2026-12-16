@@ -39,7 +39,6 @@ from typing import Any, Protocol
 import pyarrow.parquet as pq
 from pydantic import ValidationError
 
-from aisim_core._external_materials import show_external_materials_notice
 from aisim_core.data import (
     Artifact,
     Category,
@@ -50,6 +49,7 @@ from aisim_core.data import (
     _relative,
     configuration_id,
 )
+from aisim_core.data._external_materials import show_external_materials_notice
 from aisim_core.data.fpm_layout import storage_path
 from aisim_core.data.parquet import SCHEMA_METADATA_KEY
 from aisim_core.data.repos import resolve_ref

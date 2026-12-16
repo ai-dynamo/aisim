@@ -23,7 +23,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from aisim_core._external_materials import show_external_materials_notice
+from aisim_core.data._external_materials import show_external_materials_notice
 from aisim_core.data.repos import retired_repo_hint
 
 

@@ -49,7 +49,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
-from aisim_core._external_materials import show_external_materials_notice
+from aisim_core.data._external_materials import show_external_materials_notice
 from aisim_core.data.e2e import (
     INFERENCEX_CONFIG_FIELDS,
     E2eConfigurationData,

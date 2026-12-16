@@ -30,7 +30,6 @@ from urllib.parse import quote
 import yaml
 from packaging.version import Version
 
-from aisim_core._external_materials import show_external_materials_notice
 from aisim_core.decoder_config import layout_integer, resolve_model_context_length_from_config
 from aisim_core.sdk import common
 from aisim_core.sdk.common import (
@@ -455,6 +454,8 @@ def _revision_for_resolved_source(model: str, revision: str) -> str:
     if offline_requested():
         # The commit a prefetch of this alias recorded; without one, the typed missing-data error and no request.
         return ModelFiles(model, revision).sha
+    from aisim_core.data._external_materials import show_external_materials_notice
+
     url = f"https://huggingface.co/api/models/{model}/revision/{quote(revision, safe='')}"
     try:
         request = urllib.request.Request(url, headers=_get_hf_auth_headers())

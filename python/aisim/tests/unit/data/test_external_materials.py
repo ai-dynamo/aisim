@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from aisim_core import _external_materials as notice
+from aisim_core.data import _external_materials as notice
 from aisim_core.data.fetch import HfTransport
 from aisim_core.sdk import hf_model_files, utils
 
