@@ -17,6 +17,8 @@ from aisim_core.fpm_hooks import _dynamo_vllm as dynamo_vllm
 from aisim_core.fpm_hooks import _request_fields as request_fields
 from aisim_core.fpm_hooks import _sglang as sglang
 
+from .sdk.fpm_training_support import isolate_training_dependencies as isolate_training_dependencies
+
 
 def _stock_fpm_module(name: str) -> types.ModuleType:
     """A module shaped like the producers' forward_pass_metrics: frozen aggregate-only struct + codec."""
