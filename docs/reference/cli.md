@@ -329,8 +329,11 @@ The root holds the packaged specs and support files plus copies of the verified
 profiles under `op-profiles/` and records their paths and SHA-256 digests in
 the cache marker for verification on reuse.
 
-For a DeepSeek V4.1 SILICON prediction, print the root for the required TP
-size and replay mode. For example, this selects TP4 full calibration.
+For a DeepSeek V4.1 SILICON prediction, unset `AISIM_DATASET` and
+`AISIM_DATA_LOCAL` before selecting an explicit profile. An operation data pin
+from either variable takes precedence over the selected `engine.systems_paths`
+during prediction. Print the root for the required TP size and replay mode.
+For example, this selects TP4 full calibration.
 
 ```bash
 python -c "from aisim_core.data.dsv41 import dsv41_systems_path; print(dsv41_systems_path(tp_size=4, decoder_replay=False))"
@@ -340,9 +343,6 @@ Use the printed path as the sole entry in `engine.systems_paths` in the
 prediction YAML, or pass its string value as `systems_path` in Python. Match TP,
 `decoder_replay` and the [system's backend version](../../python/aisim/src/aisim_core/systems/profiles/dsv41/README.md).
 Changing `decoder_replay` alone does not select the corresponding database.
-Unset `AISIM_DATASET` and `AISIM_DATA_LOCAL` when using this explicit profile.
-An operation data pin from either variable takes precedence over the selected
-`engine.systems_paths` during prediction.
 
 | Consumer | Preparation |
 |---|---|

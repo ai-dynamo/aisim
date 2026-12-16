@@ -25,7 +25,9 @@ tree free of symlinks. AISim rejects undeclared Parquet files anywhere under
 The provenance records here describe the [original collection files](https://github.com/ai-dynamo/aisim/tree/0ad86d84c5e071b3637d7c550246f034393ef4f6/python/aisim/src/aisim_core/systems/profiles/dsv41).
 The dataset adds the AISim Parquet schema, updates sidecar hashes and
 omits container identifiers. Its manifests link the original file hashes
-to the published tables. All measurement rows are unchanged.
+to the published tables. All 6,444 measurement rows are unchanged.
+The [migration summary](../../../../../tests/unit/data/dsv41_migration.json)
+records keys, table shapes and latency checks for all six system and profile combinations.
 End-to-end ground truth, raw experiment logs, and prediction reports remain in
 external verification archives.
 

@@ -171,8 +171,16 @@ def test_v41_text_graph_full_profile_all_backends(backend):
     assert roles == {"swa": 2, "full": 4, "reindex": 4, "reuse": 30}
 
 
+@pytest.mark.parametrize(
+    "system,tp,version",
+    [
+        ("b300_sxm", 2, "dev-c4ca651192e5-tp267c0e788b4b2"),
+        ("b300_sxm", 4, "dev-c4ca651192e5"),
+        ("gb300", 4, "dev-800cc9adea5b"),
+    ],
+)
 @pytest.mark.parametrize("replay", [False, True], ids=["full", "decoder_bounded"])
-def test_model_geometries_hit_pinned_silicon_measurements(replay, monkeypatch):
+def test_model_geometries_hit_pinned_silicon_measurements(system, tp, version, replay, monkeypatch):
     import json
 
     import pyarrow.parquet as pq
@@ -185,14 +193,13 @@ def test_model_geometries_hit_pinned_silicon_measurements(replay, monkeypatch):
 
     model = get_model(
         MODEL_PATH,
-        ModelConfig(tp_size=4, moe_tp_size=4, moe_ep_size=1, decoder_replay=replay),
+        ModelConfig(tp_size=tp, moe_tp_size=tp, moe_ep_size=1, decoder_replay=replay),
         "sglang",
     )
     profile = "decoder_bounded" if replay else "full"
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
-    systems = dsv41_systems_path(decoder_replay=replay)
-    version = "dev-c4ca651192e5"
-    rows = pq.read_table(systems / "data/b300_sxm/dsv41/sglang" / version / "dsv41_module_perf.parquet").to_pylist()
+    systems = dsv41_systems_path(tp_size=tp, decoder_replay=replay)
+    rows = pq.read_table(systems / "data" / system / "dsv41/sglang" / version / "dsv41_module_perf.parquet").to_pylist()
     points = {}
     for row in rows:
         points.setdefault((row["component"], row["geometry"]), row)
@@ -223,7 +230,7 @@ def test_model_geometries_hit_pinned_silicon_measurements(replay, monkeypatch):
     assert {component for component, _ in emitted} == set(components.values())
 
     db = get_database_view(
-        "b300_sxm",
+        system,
         "sglang",
         version,
         systems_paths=str(systems),
