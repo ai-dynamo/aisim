@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the wheel op-data size report."""
 
+import subprocess
 import sys
+import tomllib
 import zipfile
 from pathlib import Path
 
@@ -73,9 +75,15 @@ def test_nested_profile_tables_fail_the_wheel_gate_but_metadata_is_allowed(tmp_p
     assert m.main(["--wheel", str(wheel), "--max-wheel-mib", "1"]) == 1
 
 
-def test_no_operation_tables_in_package_source():
-    # The include-list estimate cannot see files picked up by the package walk.
-    assert not list((m.PACKAGE / "src/aisim_core/systems").rglob("*.parquet"))
+def test_operation_tables_are_neither_tracked_nor_packaged():
+    # A local checkout may have untracked tables. Maturin must exclude them too.
+    maturin = tomllib.loads((m.PACKAGE / "pyproject.toml").read_text())["tool"]["maturin"]
+    assert "**/aisim_core/systems/**/*.parquet" in maturin["exclude"]
+    if (m.ROOT / ".git").exists():
+        tracked = subprocess.check_output(
+            ["git", "ls-files", "--", ":(glob)src/aisim_core/systems/**/*.parquet"], cwd=m.PACKAGE, text=True
+        )
+        assert not tracked, tracked
 
 
 def test_limit_requires_a_wheel():

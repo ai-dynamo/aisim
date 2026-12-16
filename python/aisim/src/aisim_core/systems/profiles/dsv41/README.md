@@ -33,10 +33,12 @@ full calibration is also available in the separate `tp2/full/` systems root desc
 | B300 | `full/` | `false` | 985 | 46 / 23 / 46 |
 | B300 | `decoder_bounded/` | `true` | 1029 | 46 / 23 / 46 |
 
-Each root contains `gb300.yaml`, `b300_sxm.yaml` and the standard
+The TP4 roots (`full/` and `decoder_bounded/`) contain both `gb300.yaml` and
+`b300_sxm.yaml`. The TP2 roots (`tp2/full/` and `tp2/decoder_bounded/`) contain
+only `b300_sxm.yaml`. All four roots use the standard
 `data/<system>/<family>/<backend>/<version>/` layout, with a collection sidecar
-and SHA-256 for each Parquet file. Latencies are in milliseconds. These are
-physical operator points, not independent workload counts.
+and SHA-256 for each Parquet file. Latencies are in milliseconds. Row counts
+represent physical operator points, which can share a workload.
 
 ## Selecting a database
 

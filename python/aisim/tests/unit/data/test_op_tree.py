@@ -110,9 +110,7 @@ def _support_declaration(root, change):
     dataset_path.write_text(json.dumps(dataset))
 
 
-def test_isolated_profile_gets_its_own_hardware_spec_and_rechecks_it(published, tmp_path):
-    from aisim_core.data.op_tree import composed_root_matches, read_entry_manifest
-
+def _isolate_profile(published, *, conflicting_spec=False):
     systems, out = published
     profile = "example/tp2/full"
     spec = systems / "profiles" / profile / "h200_sxm.yaml"
@@ -126,12 +124,30 @@ def test_isolated_profile_gets_its_own_hardware_spec_and_rechecks_it(published, 
             path = out / ref["path"]
             manifest = json.loads(path.read_bytes())
             for artifact in manifest["artifacts"]:
-                if artifact.get("runtime_path"):
-                    artifact["runtime_path"] = f"op-profiles/{profile}/" + artifact["runtime_path"]
+                if runtime_path := artifact.get("runtime_path"):
+                    if conflicting_spec and runtime_path.endswith("/collection_meta.yaml"):
+                        runtime_path = spec.name
+                    artifact["runtime_path"] = f"op-profiles/{profile}/{runtime_path}"
             path.write_text(json.dumps(manifest))
             ref.update(sha256=hashlib.sha256(path.read_bytes()).hexdigest(), bytes=path.stat().st_size)
 
     _support_declaration(out, isolate)
+    return profile, spec
+
+
+def test_dataset_cannot_overwrite_packaged_profile_spec(published, tmp_path):
+    systems, out = published
+    _isolate_profile(published, conflicting_spec=True)
+    with pytest.raises(LoaderError, match="conflicts with packaged profile spec"):
+        load_op_latency_tree(out, tmp_path / "root", packaged_systems=systems)
+    assert not (tmp_path / "root").exists()
+
+
+def test_isolated_profile_gets_its_own_hardware_spec_and_rechecks_it(published, tmp_path):
+    from aisim_core.data.op_tree import composed_root_matches, read_entry_manifest
+
+    systems, out = published
+    profile, spec = _isolate_profile(published)
     result = load_op_latency_tree(out, tmp_path / "root", packaged_systems=systems)
     isolated = result.root / "op-profiles" / profile
     assert (isolated / spec.name).read_bytes() == spec.read_bytes()
