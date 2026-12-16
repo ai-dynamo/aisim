@@ -39,6 +39,7 @@ from typing import Any, Protocol
 import pyarrow.parquet as pq
 from pydantic import ValidationError
 
+from aisim_core._external_materials import show_external_materials_notice
 from aisim_core.data import (
     Artifact,
     Category,
@@ -185,12 +186,14 @@ class HfTransport:
     def resolve_revision(self, repo: str, revision: str) -> str:
         from huggingface_hub import HfApi
 
+        show_external_materials_notice()
         return HfApi(token=self._token).repo_info(repo, repo_type="dataset", revision=revision).sha
 
     def file_size(self, repo: str, sha: str, path: str) -> int | None:
         """Size of ``path`` at ``sha`` from the Hub's metadata, before any bytes move; ``None`` when it is unknown."""
         from huggingface_hub import HfApi
 
+        show_external_materials_notice()
         try:
             (info,) = HfApi(token=self._token).get_paths_info(repo, [path], repo_type="dataset", revision=sha)
         except Exception:  # a failed probe only loses the early check; the transfer checks run as before
@@ -204,6 +207,7 @@ class HfTransport:
         # hf_hub_download handles auth, retries and resumable transfer; the
         # temporary copy is streamed into our own cache and removed.
         with tempfile.TemporaryDirectory(prefix="aisim-hf-") as scratch:
+            show_external_materials_notice()
             local = hf_hub_download(
                 repo_id=repo,
                 filename=path,

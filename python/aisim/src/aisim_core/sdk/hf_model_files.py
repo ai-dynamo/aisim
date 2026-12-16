@@ -42,6 +42,8 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import quote
 
+from aisim_core._external_materials import show_external_materials_notice
+
 logger = logging.getLogger(__name__)
 
 HF_ENDPOINT = "https://huggingface.co"
@@ -220,6 +222,7 @@ class UrllibTransport:
             raise
 
     def _get(self, url: str, what: str) -> bytes:
+        show_external_materials_notice()
         for attempt in range(1, self.retry.attempts + 1):
             try:
                 request = urllib.request.Request(url, headers=self._headers())
