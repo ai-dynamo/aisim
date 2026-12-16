@@ -110,6 +110,28 @@ def _support_declaration(root, change):
     dataset_path.write_text(json.dumps(dataset))
 
 
+@pytest.mark.parametrize("complete", [None, False, True])
+@pytest.mark.parametrize("dimension,degree", [("moe_tp", 1), ("tp", 1), ("tp", 2)])
+def test_profile_rejects_explicit_tp_conflicts_before_normalization(published, complete, dimension, degree):
+    from aisim_core.data import Identity
+
+    _, out = published
+    identity = op_latency_entries(out)[0].identity.model_dump()
+    dims = {"tp": 4, "moe_tp": 4}
+    dims[dimension] = degree
+    identity.update(
+        effective_settings={"operator_profile": "dsv41", "tp_size": 4},
+        parallelism={"aggregated": dims},
+        parallelism_complete=complete,
+    )
+    with pytest.raises(ValueError, match="profile identity"):
+        Identity.model_validate(identity)
+    # Other categories keep their versioned identity hash and normal degree-one normalization.
+    identity["effective_settings"] = {}
+    normalized = Identity.model_validate(identity)
+    assert normalized.parallelism["aggregated"] == {name: value for name, value in dims.items() if value != 1}
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -119,8 +141,7 @@ def _support_declaration(root, change):
         "wrong_system",
         "wrong_sidecar",
         "missing_identity",
-        "conflicting_tp",
-        "degree_one",
+        "complete_missing_degree",
     ],
 )
 def test_profile_destinations_must_match_identity_even_with_valid_digests(published, tmp_path, change):
@@ -147,11 +168,9 @@ def test_profile_destinations_must_match_identity_even_with_valid_digests(publis
             }
             if change == "missing_identity":
                 del identity["effective_settings"]["operator_profile"]
-            if change == "conflicting_tp":
-                identity["parallelism"] = {"aggregated": {"tp": 2}}
-            if change == "degree_one":
+            if change == "complete_missing_degree":
                 identity["parallelism_complete"] = True
-                identity["parallelism"] = {"aggregated": {"tp": 4, "moe_tp": 1}}
+                identity["parallelism"] = {"aggregated": {"tp": 4}}
             entry["identity"] = identity
             entry["configuration_id"] = manifest["configuration_id"] = configuration_id(
                 "op-latency", entry["purpose"], Identity.model_validate(identity)

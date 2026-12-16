@@ -164,13 +164,12 @@ def _check_profile_destinations(manifest: Manifest) -> None:
         profile = settings.get("execution_profile")
         version = settings.get("runtime_version")
         parallelism = (identity.parallelism or {}).get("aggregated", {})
-        # A complete identity normalizes degree-one dimensions away. Otherwise an omitted degree is unknown.
-        omitted = 1 if identity.parallelism_complete else tp
+        # Identity checked explicit degrees before normalization. In a complete identity omission means one.
         if (
             not declared
             or not isinstance(tp, int)
             or tp not in (2, 4)
-            or any(parallelism.get(key, omitted) != tp for key in ("tp", "moe_tp"))
+            or (identity.parallelism_complete and any(key not in parallelism for key in ("tp", "moe_tp")))
             or profile not in ("full", "decoder_bounded")
             or not isinstance(version, str)
             or not version
