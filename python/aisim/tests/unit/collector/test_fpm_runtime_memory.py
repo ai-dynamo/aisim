@@ -2063,8 +2063,14 @@ def test_worker_and_scheduler_wrappers_delegate_before_observation(monkeypatch, 
     ]
 
     with monkeypatch.context() as patch:
-        result = SimpleNamespace(num_kv_blocks=100)
+        # vLLM 0.35.0 gpu_worker.py:1298-1316 leaves num_kv_blocks unset for a fixed cache.
+        result = SimpleNamespace(num_kv_blocks=None)
         patch.setattr(Worker, "compile_or_warm_up_model", lambda self: result)
+        before = len(events)
+        assert worker.compile_or_warm_up_model() is result
+        assert [event[0] for event in events[before:]] == ["observe_cpu", "observe_execution", "observe"]
+
+        result = SimpleNamespace(num_kv_blocks=100)
         before = len(events)
         assert worker.compile_or_warm_up_model() is result
         assert [event[0] for event in events[before:]] == ["observe_cpu", "observe_execution"]
