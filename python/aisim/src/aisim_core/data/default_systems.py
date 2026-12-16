@@ -120,8 +120,8 @@ def clear_default_systems_cache() -> None:
 
 
 def _specs_fingerprint() -> str:
-    # Recompose roots created before the marker recorded isolated profile digests.
-    digest = hashlib.sha256(b"profile-sha256-v1\0")
+    # Recompose roots created before profile destinations were checked against the manifest identity.
+    digest = hashlib.sha256(b"profile-sha256-v2\0")
     for path in sorted(PACKAGED_SYSTEMS_DIR.rglob("*")):
         if path.is_file() and path.relative_to(PACKAGED_SYSTEMS_DIR).parts[0] != "data":
             stat = path.stat()

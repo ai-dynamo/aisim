@@ -47,7 +47,8 @@ def dsv41_systems_path(*, tp_size: int = 4, decoder_replay: bool = False) -> Pat
         raise MissingDataError(f"Invalid profile digests in {systems_root}")
     packaged = PACKAGED_SYSTEMS_DIR / "profiles" / "dsv41" / profile
     systems = ("b300_sxm",) if tp_size == 2 else ("b300_sxm", "gb300")
-    verified_tables = set()
+    verified_files = set()
+    version_dirs = set()
     for system in systems:
         # The runtime follows data_dir in the cached spec. It must still
         # point at the tables verified below when a composed root is reused.
@@ -83,11 +84,15 @@ def dsv41_systems_path(*, tp_size: int = 4, decoder_replay: bool = False) -> Pat
                 raise MissingDataError(f"DeepSeek-V4.1 table checksum mismatch: {table}")
             if hashlib.sha256(raw).hexdigest() != hashes.get(metadata.relative_to(systems_root).as_posix()):
                 raise MissingDataError(f"DeepSeek-V4.1 sidecar checksum mismatch: {metadata}")
-            verified_tables.add(table)
+            verified_files.update((table, metadata))
+            version_dirs.add(table.parent)
     # Native lookup searches sibling families by filename and also supports the
     # legacy backend-first layout. Extra tables must not bypass the verified set.
     # rglob does not descend into symlinked directories, but native lookup can.
     for path in (root / "data").rglob("*"):
-        if path.is_symlink() or (path.suffix.lower() == ".parquet" and path not in verified_tables):
+        if path.is_symlink() or (path.suffix.lower() == ".parquet" and path not in verified_files):
             raise MissingDataError(f"Unexpected DeepSeek-V4.1 table or symlink in {root}: {path}")
+        # Strict provenance also inspects non-table files next to a measurement.
+        if path.parent in version_dirs and path.is_file() and path not in verified_files:
+            raise MissingDataError(f"Unexpected DeepSeek-V4.1 file in a verified version directory: {path}")
     return root

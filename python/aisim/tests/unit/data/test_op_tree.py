@@ -110,6 +110,79 @@ def _support_declaration(root, change):
     dataset_path.write_text(json.dumps(dataset))
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        "valid",
+        "swap_profiles",
+        "wrong_tp",
+        "wrong_system",
+        "wrong_sidecar",
+        "missing_identity",
+        "conflicting_tp",
+        "degree_one",
+    ],
+)
+def test_profile_destinations_must_match_identity_even_with_valid_digests(published, tmp_path, change):
+    from copy import deepcopy
+
+    from aisim_core.data import Identity, configuration_id
+
+    _, out = published
+
+    def publish_profiles(index):
+        template = next(e for e in index["entries"] if e["identity"]["operation_family"] == "gemm")
+        index["entries"] = []
+        for profile, other in (("full", "decoder_bounded"), ("decoder_bounded", "full")):
+            entry = deepcopy(template)
+            ref = entry["manifest"]
+            manifest = json.loads((out / ref["path"]).read_bytes())
+            identity = manifest["identity"]
+            identity["framework_version"] = f"1.0-dsv41-tp4-{profile.replace('_', '-')}"
+            identity["effective_settings"] = {
+                "operator_profile": "dsv41",
+                "execution_profile": profile,
+                "tp_size": 4,
+                "runtime_version": "1.0",
+            }
+            if change == "missing_identity":
+                del identity["effective_settings"]["operator_profile"]
+            if change == "conflicting_tp":
+                identity["parallelism"] = {"aggregated": {"tp": 2}}
+            if change == "degree_one":
+                identity["parallelism_complete"] = True
+                identity["parallelism"] = {"aggregated": {"tp": 4, "moe_tp": 1}}
+            entry["identity"] = identity
+            entry["configuration_id"] = manifest["configuration_id"] = configuration_id(
+                "op-latency", entry["purpose"], Identity.model_validate(identity)
+            )
+            for artifact in manifest["artifacts"]:
+                if not (relative := artifact.get("runtime_path")):
+                    continue
+                target = profile
+                if change == "swap_profiles" or (change == "wrong_sidecar" and relative.endswith(".yaml")):
+                    target = other
+                if change == "wrong_tp":
+                    target = f"tp2/{profile}"
+                if change == "wrong_system":
+                    relative = relative.replace("h200_sxm", "b300_sxm")
+                artifact["runtime_path"] = f"op-profiles/dsv41/{target}/{relative}"
+            ref["path"] = f"{profile}.json"
+            path = out / ref["path"]
+            path.write_text(json.dumps(manifest))
+            ref.update(sha256=hashlib.sha256(path.read_bytes()).hexdigest(), bytes=path.stat().st_size)
+            index["entries"].append(entry)
+
+    _support_declaration(out, publish_profiles)
+    if change == "valid":
+        result = load_op_latency_tree(out, tmp_path / "root", packaged_systems=None)
+        assert len(result.profile_sha256) == 4
+        return
+    with pytest.raises(LoaderError, match="profile identity"):
+        load_op_latency_tree(out, tmp_path / "root", packaged_systems=None)
+    assert not (tmp_path / "root").exists()
+
+
 def _isolate_profile(published, *, conflicting_spec=False):
     systems, out = published
     profile = "example/tp2/full"

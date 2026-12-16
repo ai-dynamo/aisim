@@ -345,7 +345,7 @@ Changing `decoder_replay` alone does not select the corresponding database.
 |---|---|
 | Python predict/recommend/replay | Automatic on first use (above). |
 | Sweeper, planner, Python embedding of the Rust engine | Automatic through `get_systems_paths()`, or pass `systems_paths` / `AICONFIGURATOR_SYSTEMS_PATH`. |
-| Rust `perf_database` crate users | Same root as `systems_paths`/`DataRoots`; no Python at run time. |
+| Rust callers | Prepare the root in advance and pass it explicitly. The Python selector chooses the profile. Rust callers must supply the matching path themselves. |
 | Rust tests | `export AICONFIGURATOR_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"` before `cargo test`; tests locate data through `crate::test_systems::path`. |
 | Air-gapped hosts | Prefetch once, copy the cache, run with `AISIM_DATA_OFFLINE=1`. |
 

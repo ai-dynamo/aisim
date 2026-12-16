@@ -115,6 +115,16 @@ def test_rejects_unexpected_tables_in_native_lookup_directories(tmp_path, monkey
     assert dsv41.dsv41_systems_path() == root
 
 
+def test_rejects_extra_regular_file_beside_verified_table(tmp_path, monkeypatch):
+    root = _profile_cache(tmp_path, monkeypatch, 4, "full")
+    extra = root / "data/b300_sxm/dsv41/sglang/dev-c4ca651192e5/README.txt"
+    extra.write_text("local note")
+    with pytest.raises(MissingDataError, match=r"README\.txt"):
+        dsv41.dsv41_systems_path()
+    extra.unlink()
+    assert dsv41.dsv41_systems_path() == root
+
+
 def test_rejects_symlinked_sibling_family(tmp_path, monkeypatch):
     root = _profile_cache(tmp_path, monkeypatch, 4, "full")
     system = root / "data/b300_sxm"
