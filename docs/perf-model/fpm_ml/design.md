@@ -129,8 +129,8 @@ base, the two lists are added at runtime inside the engine process by
      per decode request in its consistency bound), and the trees see the same
      convention at training and inference time;
    - speculative decode batches: `(spec_num_draft_tokens, batch.seq_lens_cpu[i])`, so
-     the extend is the verify width `1 + k`, as on the vLLM path. The width is uniform,
-     which is exact for NEXTN. A DSPARK forward with compact verification can verify
+     the extend is the uniform verify width `1 + k` for SGLang NEXTN.
+     A DSPARK forward with compact verification can verify
      fewer tokens in some rows than the padded width; when the result carries per-row
      verify lengths (`cap_lens`) already on the CPU the hook uses them, otherwise the
      padded width overstates extend-based features for those rows.
@@ -141,7 +141,8 @@ base, the two lists are added at runtime inside the engine process by
    is wrapped; the pairs come from the `SchedulerOutput` the scheduler just produced:
    `num_scheduled_tokens[req_id]` is the extend, the request's `num_computed_tokens`
    the past (for newly scheduled requests from the request object, for cached
-   requests from `scheduled_cached_reqs.num_computed_tokens`).
+   requests from `scheduled_cached_reqs.num_computed_tokens`). For fixed MTP depth
+   `k`, the scheduled decode width can range from 1 to `k + 1` tokens inclusive.
 5. **Reaching every process.** Engines fork scheduler subprocesses that do not run the
    parent's Python code. `fpm_hooks/sitecustomize.py` calls `install()` at interpreter
    start, so putting the package directory on `PYTHONPATH`

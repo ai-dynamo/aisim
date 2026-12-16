@@ -220,19 +220,19 @@ python -m aisim_core.sdk.fpm_learned train \
   trainer reads it from the step fields `spec_num_steps` and
   `spec_num_draft_tokens`, which must agree on one chain depth
   (`spec_num_draft_tokens = spec_num_steps + 1`) across active speculative steps.
-  The SGLang hook records the verify width. The Dynamo vLLM hook records the
-  resolved static MTP depth and marks its verify width as an upper bound with
-  `spec_verify_width_is_limit: true`. Individual vLLM requests can be shorter.
+  For MTP, the SGLang hook records an exact decode width of `nextn + 1`.
+  The Dynamo vLLM hook records the resolved static MTP depth and sets
+  `spec_verify_width_is_limit: true`. A vLLM decode request can extend by
+  1 through `nextn + 1` tokens inclusive. If a vLLM MTP capture lists individual
+  requests in decode-only steps, at least one must extend by more than 1 token.
   A confirmed non-speculative vLLM configuration records zeros. When the
   fixed depth is unavailable, the hook omits both counts.
   These fields describe the draft chain's shape,
   which other chain-draft schemes such as EAGLE share, so they do not prove
   the steps ran MTP: train only on captures from an MTP deployment. For
-  telemetry without these fields, declare the depth with `--nextn N`; the
-  default is 0 (no speculative decoding). The depth must be 0 to 5, the range
-  a configuration accepts. Train one artifact per depth. Per-request extend
-  lengths must match the verify width replay queries at that depth (see the
-  linked section).
+  telemetry without these fields, declare the depth with `--nextn N`.
+  The trainer defaults to 0 and accepts depths from 0 to 5.
+  Train one artifact per depth.
   Older vLLM hook captures may contain false zeros. Recollect with the updated
   hook when a known MTP deployment reports zero. An explicit `--nextn` must
   still agree with any recorded depth.
