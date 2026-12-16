@@ -515,18 +515,22 @@ def _plan_documents(
     if request.identity.framework_version is None:
         return _pending_version_documents(request, root, legacy_cli=legacy_cli)
     if old_estimator_fields is None:
-        old_estimator_fields = planner <= _PlannerVersion.BEFORE_AIS_PERF_MODEL
+        old_estimator_fields = planner <= _PlannerVersion.BEFORE_AIS_PERF_MODEL and not refresh_validation
     replay_planner = _PlannerVersion.CURRENT if refresh_validation else planner
-    configs, grouped_cold = _planner_configs(
-        request, root, replay_planner, old_estimator_fields=old_estimator_fields and not refresh_validation
-    )
+    configs, grouped_cold = _planner_configs(request, root, replay_planner, old_estimator_fields=old_estimator_fields)
     prediction, recommendations, presets, reason = configs
     validation_changed = (
         refresh_validation
         and planner != _PlannerVersion.CURRENT
         and request.fpm_profile is not None
         and request.profile_deployment().resources.cache_layout == "grouped"
-        and configs != _planner_configs(request, root, planner, old_estimator_fields=old_estimator_fields)[0]
+        # Compare with the original planner's layout, including when an overwrite
+        # refreshed only estimator placement. Explicit layout selection above must
+        # also reconstruct pre-migration overwrites with refreshed validation.
+        and configs
+        != _planner_configs(
+            request, root, planner, old_estimator_fields=planner <= _PlannerVersion.BEFORE_AIS_PERF_MODEL
+        )[0]
     )
     commands = _commands(
         request,

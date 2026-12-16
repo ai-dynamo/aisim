@@ -823,6 +823,66 @@ def test_historical_estimator_and_hardware_plan_verifies_until_overwrite(tmp_pat
     check_plan(request, root)
 
 
+def test_historical_refreshed_grouped_plan_verifies_and_overwrites(tmp_path, monkeypatch, capsys):
+    from aisim import main as cli
+    from aisim.config.ais_perf_model_migrate import without_old_fields
+
+    # The pre-migration writer actually ran create_plan(overwrite=True), keeping
+    # historical collection admission while upgrading cold pilots to warm ones.
+    fixtures = Path(__file__).parents[1] / "fixtures/legacy_onboarding"
+    frozen = json.loads((fixtures / "estimator-fields-v2.json").read_text())
+    metadata = tmp_path / "historical-checkpoint/config.json"
+    metadata.parent.mkdir()
+    metadata.write_text(json.dumps(frozen["model_metadata"]["grouped_refreshed"]))
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "collection"
+    request = _frozen_plan(root, "grouped_refreshed", "estimator-fields-v2.json")
+    _seed_verified_plan_archive(root, request)
+    before = _file_contents(root)
+    manifest = root / "support-plan.json"
+    prior = json.loads(manifest.read_bytes())
+    assert prior["validation_planner"] == "current"
+    for name in ("predict", "recommend"):
+        pilot = yaml.safe_load(before[f"{name}/pilot.yaml"])
+        assert written_old_keys(pilot, name)
+        assert pilot["engine"]["workers"]["aggregated"]["kv_cache"]["prefix_caching"] is True
+
+    check_plan(request, root)
+    check_plan(request, root, for_collection=True)
+    assert _file_contents(root) == before
+
+    # Even a rehashed mix of the two layouts cannot qualify as a saved plan.
+    relative = "predict/pilot.yaml"
+    pilot = root / relative
+    pilot.write_text(
+        yaml.safe_dump(
+            without_old_fields(yaml.safe_load(before[relative]), "predict", config_dir=root / "predict"),
+            sort_keys=False,
+        )
+    )
+    mixed = json.loads(manifest.read_bytes())
+    mixed["generated_files_sha256"][relative] = hashlib.sha256(pilot.read_bytes()).hexdigest()
+    manifest.write_text(json.dumps(mixed))
+    edited = _file_contents(root)
+    for verify in (lambda: check_plan(request, root), lambda: create_plan(request, root, overwrite=True)):
+        with pytest.raises(ValueError, match="support-plan.json.*modified"):
+            verify()
+        # The lock is the sole file created by the refused overwrite.
+        assert {name: data for name, data in _file_contents(root).items() if name != ".support.lock"} == edited
+    pilot.write_bytes(before[relative])
+    manifest.write_bytes(before["support-plan.json"])
+
+    for _ in range(2):
+        assert (
+            cli.main(["onboard", "plan", "-c", str(root / "request.yaml"), "--output-dir", str(root), "--overwrite"])
+            == 0
+        )
+        capsys.readouterr()
+        after = {name: data for name, data in _file_contents(root).items() if name != ".support.lock"}
+        _assert_estimator_refresh(root, before, after)
+        check_plan(request, root, for_collection=True)
+
+
 def test_memory_observation_versions_mirror_the_collector_observer():
     # The onboarding route keeps its own copy of the list because it must not import collector.
     from collector.fpm_forward.runtime.fpm_memory_observer import MEMORY_SUPPORTED_VERSIONS

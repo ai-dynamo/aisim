@@ -49,6 +49,24 @@ Each capture uses `fpm_cli_args` from `support/fpm.py` at the same source
 revision as `support/plan.py`, preserving the historical command defaults.
 Tests verify the stored fixture hashes before relocating any paths.
 
+The `grouped_refreshed` case in that file was saved by the actual
+`create_plan(..., overwrite=True)` implementation at
+`77aef4402f85d27b69e51c6cdf58f735c5122788`, with `fpm_cli_args` from the same
+revision. Its input derives from the synthetic request in
+`grouped-warm-state/`, with FP8 attention matching the collector's FP8 KV-cache
+dispatch. The complete synthetic checkpoint metadata, including dynamic FP8
+quantization and four experts, is stored in `model_metadata` in the JSON fixture.
+The historical writer first rendered
+`BEFORE_GROUPED_PREFIX_CACHING`; a CPU-planned collector archive and an empty
+collector checkpoint retained that collection during overwrite. The overwrite
+kept collection admission and commands, enabled prefix caching in the pilots,
+and saved `validation_planner: current` alongside the old estimator fields.
+The original writer verified the result with `check_plan(for_collection=True)`.
+Only the output root and its generated-file hashes were normalized for storage.
+Tests relocate those paths, verify without rewriting, reject a rehashed mix of
+estimator layouts, and explicitly overwrite twice while retaining collection
+artifacts. These are synthetic compatibility inputs, not measurements.
+
 `hardware-override-plan.json` was emitted by the plan and command writers at
 pre-PR commit `582e54b5f85f628c25a6406e76ed1d139f8b76b5`. It uses the synthetic
 aggregated request above retargeted to B200, with an SDK hardware root declaring
