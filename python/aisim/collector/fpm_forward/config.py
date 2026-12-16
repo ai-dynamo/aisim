@@ -591,6 +591,19 @@ class FPMCollectionOptions:
             return self
         return replace(self, enforce_eager=True)
 
+    def resolve_prefill_content(
+        self, *, backend: str, is_moe: bool, generator_overrides: dict[str, Any]
+    ) -> FPMCollectionOptions:
+        if backend != "vllm" or not is_moe:
+            return self
+        k8s = generator_overrides.get("K8sConfig", {})
+        extra_env = k8s.get("extra_env") or []
+        pod_spec = k8s.get("worker_extra_pod_spec") or {}
+        pod_env = (pod_spec.get("mainContainer") or {}).get("env") or []
+        if any(item["name"] == PREFILL_CONTENT_ENV for item in (*extra_env, *pod_env)):
+            return self
+        return replace(self, default_prefill_content=TEXT_PREFILL_CONTENT)
+
     def __post_init__(self) -> None:
         collection_phases(self.worker_type)
         if self.default_prefill_content not in (None, TEXT_PREFILL_CONTENT):

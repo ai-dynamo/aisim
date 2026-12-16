@@ -18,7 +18,6 @@ from types import SimpleNamespace
 
 import pytest
 from collector.fpm_forward import capabilities
-from collector.fpm_forward import planner as fpm_planner
 from collector.fpm_forward.capabilities import GENERIC_RUNTIME_TEMPLATE_ID, resolve_model_capability
 from collector.fpm_forward.config import (
     FPMCollectionOptions,
@@ -2652,7 +2651,7 @@ def test_prefill_content_default(monkeypatch, tmp_path, backend, is_moe, declara
         )
 
     # Rebuild with the same inputs and the previous default to isolate its effect on plan identity.
-    monkeypatch.setattr(fpm_planner, "TEXT_PREFILL_CONTENT", None)
+    monkeypatch.setattr(FPMCollectionOptions, "resolve_prefill_content", lambda self, **kwargs: self)
     previous = build_collection_plan(**common)
     assert "default_prefill_content" not in previous.to_dict()["options"]
     assert (plan.sha256 != previous.sha256) is (default_content is not None)

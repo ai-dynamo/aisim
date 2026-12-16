@@ -344,8 +344,11 @@ attempts; a no-op resume writes no historical attempts.
 
 ### Prompt content
 
-`DYN_BENCH_PREFILL_CONTENT` selects the benchmark prompt content. Seeded
-random token IDs can distribute tokens across experts differently from text.
+`DYN_BENCH_PREFILL_CONTENT` selects prompts for Dynamo's standard vLLM
+benchmark and the SGLang launcher. Seeded random token IDs can distribute
+tokens across experts differently from text. Dedicated producers supply
+their own prompts. GLM-5.3-Flash uses a fixed seeded token stream, and
+DeepSeek V4.1 uses a fixed text corpus.
 
 | Value | [Dynamo vLLM self-benchmark][dynamo-bench-content] | SGLang |
 |---|---|---|
