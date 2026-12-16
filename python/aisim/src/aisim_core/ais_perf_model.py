@@ -27,22 +27,18 @@ import os
 import pathlib
 import shutil
 import uuid
-import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 __all__ = [
-    "DEPRECATION_PREFIX",
     "ESTIMATOR_KEYS",
     "WORKER_TYPES",
-    "AisPerfModelDeprecationWarning",
     "AisPerfModelDocument",
     "AisPerfModelError",
     "expand_template",
     "load",
     "resolve",
-    "warn_deprecated",
 ]
 
 WORKER_TYPES = ("prefill", "decode", "aggregated")
@@ -55,7 +51,6 @@ ESTIMATOR_KEYS = (
     "transfer_policy",
     "fpm_profile",
 )
-DEPRECATION_PREFIX = "ais-perf-model: "
 
 # Path fields under ``estimator_config``. Relative values start at the base folder.
 _ESTIMATOR_PATH_FIELDS = (
@@ -91,31 +86,6 @@ class AisPerfModelError(ValueError):
         super().__init__(
             *(arg.encode("utf-8", "backslashreplace").decode("utf-8") if isinstance(arg, str) else arg for arg in args)
         )
-
-
-class AisPerfModelDeprecationWarning(FutureWarning):
-    """An old performance-model field was used. Callers can filter on this category."""
-
-
-def warn_deprecated(old: str | Sequence[str], new: str, *, stacklevel: int = 2) -> None:
-    """Warn that ``old`` is deprecated and name its replacement ``new``.
-
-    ``old`` is one field name or several; one warning names all of them.
-
-    This is the only place that emits ``AisPerfModelDeprecationWarning``.
-    ``stacklevel`` counts as it does for ``warnings.warn`` called in place of
-    this function: 1 is the line that calls ``warn_deprecated``, 2 is the
-    caller of that function.
-    """
-    names = [old] if isinstance(old, str) else list(old)
-    if not names:
-        raise ValueError("warn_deprecated needs at least one old field name")
-    subject = f"{', '.join(names)} {'is' if len(names) == 1 else 'are'}"
-    warnings.warn(
-        f"{DEPRECATION_PREFIX}{subject} deprecated and will be removed in the next release; use {new}",
-        AisPerfModelDeprecationWarning,
-        stacklevel=stacklevel + 1,
-    )
 
 
 @dataclass(frozen=True)

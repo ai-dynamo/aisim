@@ -3,10 +3,12 @@
 
 """``ais_perf_model`` inside a search space.
 
-``search_space.ais_perf_model`` is another spelling of the estimator fields a
-search space already has. ``lower_search_space`` rewrites the raw mapping so
-those fields carry the meaning: the search keeps reading the existing fields,
-and a dump never contains the key.
+``search_space.ais_perf_model`` is how a search file states the estimator.
+The validated space stores it in the estimator fields a search space already
+has: ``lower_search_space`` rewrites the raw mapping so those fields carry the
+meaning, the search keeps reading the existing fields, and a dump never
+contains the key. A search file that states one of those fields itself is
+rejected where it is read; Python data may state them, as a dump does.
 
 The rules shared with predict and recommend configs live in
 ``aisim.config.ais_perf_model``. This module adds what only a search

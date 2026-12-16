@@ -314,12 +314,12 @@ and [G2 scope](../replay/engine/kv-cache.md#g2-scope).
 
 | AIC / saved input | Current input | Boundary |
 | --- | --- | --- |
-| `--forward-model fpm` | Per-role `timing.estimation_mode: fpm_interpolation` | Requires matching whole-forward profiles and default timing. |
-| `--database-mode` | `engine.database_mode` | Preserve the selected data policy; `SOL` uses theoretical estimates. |
-| `--transfer-policy` | `engine.transfer_policy` | Controls performance-data transfer, not serving KV bandwidth. |
-| `--systems-paths` | `engine.systems_paths` | Ordered roots; `default` includes bundled system data. |
-| Regression/correction options | `engine.estimator_config` | Canonical nested estimator configuration; see [estimator controls](../perf-model/configuration.md). |
-| Saved `timing.forward_model` | `timing.estimation_mode` | Preserve the old explicit selection and strict fallback behavior. |
+| `--forward-model fpm` | `estimation_mode: fpm_interpolation` in the role's entry of `engine.ais_perf_model` | Requires matching whole-forward profiles and default timing. |
+| `--database-mode` | `engine.ais_perf_model.database_mode` | Preserve the selected data policy; `SOL` uses theoretical estimates. |
+| `--transfer-policy` | `engine.ais_perf_model.transfer_policy` | Controls performance-data transfer, not serving KV bandwidth. |
+| `--systems-paths` | `engine.ais_perf_model.systems_paths` | Ordered roots; `default` includes bundled system data. |
+| Regression/correction options | `engine.ais_perf_model.estimator_config` | Canonical nested estimator configuration; see [estimator controls](../perf-model/configuration.md). |
+| Saved `timing.forward_model` | `estimation_mode` in the role's entry of `engine.ais_perf_model` | `aisim perf-model migrate` converts the file and preserves the old explicit selection and strict fallback behavior. |
 
 The default selection is `auto` with fallback `deny`. Auto checks
 `op_level`, `fpm_interpolation`, then `fpm_regression` during construction, even
@@ -446,8 +446,9 @@ engine:
   hardware: h200_sxm
   backend: vllm
   context_length: 4096
-  estimation_mode: op_level
-  fallback_policy: deny
+  ais_perf_model:
+    estimation_mode: op_level
+    fallback_policy: deny
   kvcache_quant_mode: fp8
   enable_chunked_prefill: true
   workers:

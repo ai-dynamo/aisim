@@ -132,7 +132,7 @@ else:
 
 
 def _add_old_transfer_policy(engine: dict, case: str) -> str:
-    """Write the key and an old ``transfer_policy`` into an engine; return the error to expect, or no text."""
+    """Write the key and an old ``transfer_policy`` into an engine; return the error to expect."""
     del engine["ais_perf_model"]
     repeated = case.startswith("repeated")
     old = {"transfer_policy": ["xshape"] if repeated else ["xquant"]}
@@ -147,7 +147,10 @@ def _add_old_transfer_policy(engine: dict, case: str) -> str:
         engine.update(old)
         engine["ais_perf_model"] = {"transfer_policy": "xshape"}
         path = "engine.transfer_policy"
-    return "" if repeated else f"old estimator fields that say something else: {path}. Remove the old fields."
+    if repeated:
+        # A file may not state an old field, even one that only repeats the key.
+        return f"{path} is an old estimator field and is no longer accepted; use engine.ais_perf_model"
+    return f"old estimator fields that say something else: {path}. Remove the old fields."
 
 
 @pytest.mark.parametrize("command", ["predict", "recommend"])
@@ -201,7 +204,7 @@ def test_supervised_profile_validation_is_runtime_free(command: str, case: str, 
         if command == "recommend":
             error = "estimaton_mode cannot be checked in a recommend config"
     elif case.endswith("transfer-policy"):
-        # Comparing an old transfer_policy with the key must not load the perf model to read the policy.
+        # Comparing an old transfer_policy with the key, and rejecting it, must not load the perf model.
         error = _add_old_transfer_policy(raw["engine"], case)
     config = tmp_path / "config.json"
     config.write_text(json.dumps(raw))
