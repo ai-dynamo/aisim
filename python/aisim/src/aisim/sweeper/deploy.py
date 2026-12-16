@@ -206,7 +206,16 @@ def _engine_args_payload(
     if sample.get("nextn_accepted") is not None:
         payload["aic_nextn_accepted"] = sample["nextn_accepted"]
     host_offload = sample.get(f"{role}_native_host_offload")
-    if host_offload is not None:
+    # A grouped rank's G2 block is one page of its cache groups.
+    grouped = (
+        host_offload is not None
+        and sample.get("fpm_profile") is not None
+        and _profile_deployment(
+            sample, role, backend_version=backend_version, profile=fpm_profile()
+        ).resources.cache_layout
+        == "grouped"
+    )
+    if host_offload is not None and not grouped:
         configured_bytes = sample[f"{role}_kv_bytes_per_token"]
         payload["kv_cache_bytes_per_token"] = (
             estimate_kv_bytes_per_token(

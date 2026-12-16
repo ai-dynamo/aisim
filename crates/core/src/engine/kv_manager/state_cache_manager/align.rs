@@ -84,9 +84,9 @@ impl StateAlignRules {
 
     pub(crate) fn partial_tail(self, prompt: usize) -> usize {
         let tokens = match self.layout {
-            Layout::Grouped(VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0) => {
-                prompt.saturating_sub(1)
-            }
+            Layout::Grouped(
+                VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 | VllmRuleVersion::Main5a6706eb,
+            ) => prompt.saturating_sub(1),
             _ => prompt,
         };
         let tail = tokens / self.hash * self.hash;
@@ -123,6 +123,12 @@ impl StateAlignRules {
         tokens == self.replay_boundary(prompt, block)
             || (matches!(self.layout, Layout::StateCache { .. })
                 && tokens == self.last_cacheable_stop(prompt))
+            // vLLM main also keeps the state at the prompt's end, a reachable
+            // boundary of a later turn (`kv_cache_coordinator.py`
+            // `replay_boundaries`, `MambaManager.reachable_block_mask`). It
+            // differs from the replay boundary only on a block boundary.
+            || (matches!(self.layout, Layout::Grouped(VllmRuleVersion::Main5a6706eb))
+                && tokens == self.block_floor(prompt, block))
             || self.retains_partial(prompt, tokens, block)
             || junction.is_some_and(|pos| {
                 tokens
@@ -150,12 +156,18 @@ impl StateAlignRules {
     }
 
     pub(crate) fn checkpoint_valid(self, start: usize, end: usize, pos: usize) -> bool {
-        self.checkpoint_alignment.is_some_and(|alignment| {
-            start.is_multiple_of(self.hash)
-                && end
+        // vLLM main exports a checkpoint inside a query that allocates a
+        // single new block (`is_mamba_prefill_checkpoint_valid`, used by both
+        // `_mamba_block_aligned_split` and `_select_prefill_checkpoint`).
+        let spans_new_blocks =
+            matches!(self.layout, Layout::Grouped(VllmRuleVersion::Main5a6706eb))
+                || end
                     .div_ceil(self.block)
                     .saturating_sub(start.div_ceil(self.block))
-                    > 1
+                    > 1;
+        self.checkpoint_alignment.is_some_and(|alignment| {
+            start.is_multiple_of(self.hash)
+                && spans_new_blocks
                 && pos.saturating_sub(start) >= self.hash
                 && pos < end
                 && (pos - start).is_multiple_of(alignment)
@@ -175,6 +187,52 @@ impl StateAlignRules {
             return None;
         }
         let pos = self.checkpoint_position(position_tokens);
+        self.checkpoint_valid(start, end, pos).then_some(pos)
+    }
+
+    /// The prefill checkpoint that an allocation of the chunk to `end`
+    /// reserves. vLLM main selects the checkpoint of the request's
+    /// `prompt` (`_select_prefill_checkpoint`), also when a resumed request
+    /// recomputes past it; earlier rows select the chunk end's.
+    pub(crate) fn allocation_checkpoint(
+        self,
+        start: usize,
+        end: usize,
+        prefill_end: usize,
+        prompt: usize,
+    ) -> Option<usize> {
+        if !matches!(self.layout, Layout::Grouped(VllmRuleVersion::Main5a6706eb)) {
+            return self.checkpoint(start, end, prefill_end, end);
+        }
+        // `_is_prefill_chunk`: any multi-token chunk before the prefill end,
+        // not only the last one, exports the checkpoint that it contains.
+        let prefill_chunk = end > start + 1
+            && start < prefill_end
+            && !(start + 1 == prompt && prompt == prefill_end);
+        let pos = self.checkpoint_position(prompt);
+        (prefill_chunk && self.checkpoint_valid(start, end, pos)).then_some(pos)
+    }
+
+    /// The checkpoint that vLLM main's split tests at the last chunk
+    /// (`_mamba_block_aligned_split`): the prompt's, when it lies past the
+    /// chunk start, or else the last whole block of the known tokens.
+    fn main_split_checkpoint(
+        self,
+        start: usize,
+        end: usize,
+        prefill_end: usize,
+        prompt: usize,
+        known: usize,
+    ) -> Option<usize> {
+        if end < prefill_end {
+            return None;
+        }
+        let prompt_checkpoint = self.checkpoint_position(prompt);
+        let pos = if prompt_checkpoint > start {
+            prompt_checkpoint
+        } else {
+            known.saturating_sub(1) / self.block * self.block
+        };
         self.checkpoint_valid(start, end, pos).then_some(pos)
     }
 
@@ -206,9 +264,14 @@ impl StateAlignRules {
             Layout::Grouped(_) => (desired.min(known.saturating_sub(start)), known),
         };
         let mut end = start + desired;
-        let exports = self
-            .checkpoint(start, end, prefill_end, prefill_end)
-            .is_some();
+        let main = matches!(self.layout, Layout::Grouped(VllmRuleVersion::Main5a6706eb));
+        let exports = if main {
+            self.main_split_checkpoint(start, end, prefill_end, prompt, known)
+                .is_some()
+        } else {
+            self.checkpoint(start, end, prefill_end, prefill_end)
+                .is_some()
+        };
         if end < prefill_end {
             let aligned = end / self.block * self.block;
             if aligned > start || self.block <= budget {
@@ -228,9 +291,16 @@ impl StateAlignRules {
             (self.alignment == self.hash && self.hash < self.block && last < tail && tail < prompt)
                 .then_some(tail),
         ];
-        let junction = junction
-            .filter(|&pos| start < pos && pos < end)
-            .map(|pos| start + (pos - start) / self.block * self.block);
+        // vLLM main floors the junction to the block grid
+        // (`_mamba_block_aligned_split`), so that a chunk that starts at a
+        // partial hit still stops on the junction's block boundary.
+        let junction =
+            junction
+                .filter(|&pos| start < pos && pos < end)
+                .map(|pos| match self.layout {
+                    Layout::Grouped(VllmRuleVersion::Main5a6706eb) => pos / self.block * self.block,
+                    _ => start + (pos - start) / self.block * self.block,
+                });
         for stop in stops
             .into_iter()
             .filter(|_| !exports)
@@ -241,9 +311,73 @@ impl StateAlignRules {
                 end = stop;
             }
         }
-        (
-            end.saturating_sub(start),
-            self.checkpoint(start, end, prefill_end, end),
-        )
+        let checkpoint = if main {
+            self.allocation_checkpoint(start, end, prefill_end, prompt)
+        } else {
+            self.checkpoint(start, end, prefill_end, end)
+        };
+        (end.saturating_sub(start), checkpoint)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn main_row_exports_a_single_block_prefill_checkpoint_in_one_pass() {
+        let main = |alignment, checkpoint| {
+            StateAlignRules::grouped(
+                VllmRuleVersion::Main5a6706eb,
+                512,
+                16,
+                alignment,
+                checkpoint,
+            )
+        };
+        // With a checkpoint slot, a fresh 500-token prompt runs in one pass
+        // and exports its 16-token-aligned prompt checkpoint at 496.
+        assert_eq!(
+            main(16, Some(16)).split(0, 500, 500, 500, None, 8192),
+            (500, Some(496))
+        );
+        // Without a checkpoint slot, a 4096-token prompt stops at the last
+        // cacheable block boundary, 3584, then at its partial tail.
+        let no_checkpoint = main(16, None);
+        assert_eq!(
+            no_checkpoint.split(0, 4096, 4096, 4096, None, 8192),
+            (3584, None)
+        );
+        assert_eq!(
+            no_checkpoint.split(3584, 4096, 4096, 512, None, 8192),
+            (496, None)
+        );
+        // Earlier rows keep exporting only from a query that spans two new
+        // blocks, and split at the partial tail instead.
+        let older = StateAlignRules::grouped(VllmRuleVersion::V0_33_0, 512, 16, 16, Some(16));
+        assert_eq!(older.split(0, 500, 500, 500, None, 8192), (496, None));
+    }
+
+    #[test]
+    fn main_row_stops_a_chunk_from_a_partial_hit_at_the_junction_block_floor() {
+        // A one-slot profile resumes at 496 with an attention junction at
+        // 1,024. vLLM main floors the junction itself to the block grid, so
+        // the chunk stops at 1,024, where a sibling reuses the shared prefix.
+        // Flooring relative to the hit would stop at 1,008.
+        let main = StateAlignRules::grouped(VllmRuleVersion::Main5a6706eb, 512, 16, 16, Some(16));
+        assert_eq!(
+            main.split(496, 2000, 2000, 1504, Some(1024), 8192),
+            (528, None)
+        );
+    }
+
+    #[test]
+    fn main_row_split_falls_back_to_the_last_whole_block_behind_the_prompt_checkpoint() {
+        // A resumed request of a 500-token prompt hits 496 with 513 known
+        // tokens. Its prompt checkpoint does not lie ahead of the hit, so
+        // vLLM main's split tests the last whole block, 512, exports it inside
+        // the query and runs the 17 tokens in one pass, not 16 and 1.
+        let main = StateAlignRules::grouped(VllmRuleVersion::Main5a6706eb, 512, 16, 16, Some(16));
+        assert_eq!(main.split(496, 500, 513, 17, None, 8192), (17, None));
     }
 }

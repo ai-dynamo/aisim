@@ -56,7 +56,7 @@ engine:
 | `workers.<role>.scheduler.max_batched_tokens` | `8192` | Prefill and aggregated: `{choices: [8192, 16384, 32768]}`; decode: fixed | Positive. Token budget for one scheduler pass: per attention-DP rank on vLLM, the worker's launch value on SGLang. Also the per-rank SGLang prefill ceiling when an explicit chunk is set. See [SGLang note](#batch-limits). |
 | `workers.<role>.scheduler.chunked_prefill_size` | Unset (backend default) | Fixed, choices, or integer range | SGLang only. Positive worker-wide prefill chunk budget, divided by `attention_data` inside replay. See [Batch limits](#batch-limits). |
 | `workers.<role>.scheduler.max_sequences` | `256`; `1` for `prefill` | Prefill: `{choices: [1, 2, 4, 8, 16, 32, 64, 128, 256]}`; others: `{choices: [256, 512, 1024]}` | Positive. Maximum running requests on one attention-DP rank. |
-| `workers.<role>.scheduler.prefill_schedule_interval` | `1` | `{choices: [1, 8]}` for aggregated attention DP > 1 | vLLM only. See [vLLM prefill schedule interval](#vllm-prefill-schedule-interval). |
+| `workers.<role>.scheduler.prefill_schedule_interval` | `1` | `{choices: [1, 4, 8]}` for aggregated attention DP > 1 | vLLM only. See [vLLM prefill schedule interval](#vllm-prefill-schedule-interval). |
 | `workers.<role>.scheduler.prefill_decode_interval` | `0` | `{choices: [0, 8]}` for aggregated attention DP > 1 | SGLang only. See [SGLang prefill/decode interval](#sglang-prefilldecode-interval). |
 | `workers.<role>.scheduler.scheduler_select_time_ms` | `0` | predict only | A positive cost requires the built-in engine, `backend: sglang`, `host_loop: false`, and no AFD on the worker. See [SGLang batch-selection cost](#sglang-batch-selection-cost). |
 | `workers.decode.scheduler.load_balance_method` | `round_robin` | predict only | SGLang PD decode only (`--load-balance-method`). `total_tokens` places a request on the attention-DP rank with the smallest scheduler token budget; `round_robin` takes ranks in turn. |
@@ -419,23 +419,28 @@ release, so waiting sources may be blocked even when no prefill is running.
 ### vLLM prefill schedule interval
 
 For `recommend`, set `workers.aggregated.scheduler.prefill_schedule_interval` to a
-positive integer or a list under `choices`. Only aggregated vLLM candidates with
-`attention_data > 1` use this domain. DP1 and disaggregated candidates use 1.
+positive integer or a list under `choices`, for example `{choices: [1, 4, 8]}`.
+Only aggregated vLLM candidates with `attention_data > 1` use this domain, also
+with a grouped FPM cache and its G2. DP1 and disaggregated candidates use 1.
 
 `prefill_schedule_interval: N` admits prefill work only on every `N`-th pass of
 an attention-DP group. It mirrors vLLM's `prefill_schedule_interval`, which
-keeps decode steps balanced across DP ranks. It has an effect only when
-`attention_data` is above 1. vLLM 0.33.0 also applies the interval without
+keeps decode steps balanced across DP ranks. Except on a grouped rank of vLLM
+0.33.0 (below), it has an effect only when `attention_data` is above 1. vLLM
+0.33.0 also applies the interval without
 data parallelism, and it gives a dense DP rank its own cadence; see vLLM
 v0.33.0 [`scheduler.py:396-425`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L396-L425)
 and [`:780-791`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L780-L791).
-Replay does not model that. A grouped FPM cache on vLLM 0.33.0 refuses an
-interval above 1 with prefix caching. A grouped prefill or decode rank on vLLM
-0.33.0 refuses it with prefix caching on or off. Both refusals also apply with
-`attention_data` above 1, where vLLM 0.33.0 leaves the cadence of a MoE model
-to its DP engine core, as replay models it. The validation of a rank does not
-see the attention DP size. Where replay accepts the interval, it applies it
-only for `attention_data` above 1.
+A rank with a [grouped FPM cache](kv-cache.md#other-cache-modes) on vLLM
+0.33.0 or [vLLM main 5a6706eb](kv-cache.md#vllm-main-5a6706eb) models that too: at `attention_data` 1 it holds prefills off the
+cadence of its own steps, with prefix caching on or off. Like vLLM's
+`num_executed_steps`, the count holds every pass that scheduled tokens since
+the rank started, and an idle period does not reset it. A drained rank runs
+no decode, which the cadence needs to hold a prefill. Other ranks apply the
+interval only for
+`attention_data` above 1. A dense model's DP ranks keep their own cadence in
+vLLM 0.33.0; replay steps them as one group. The cadence holds a prefill whose
+blocks a [G2 restore](kv-cache.md#grouped-g2) loaded too, but not the load.
 
 ```yaml
 engine:
@@ -486,10 +491,15 @@ budget or KV capacity can delay it further:
 
 - A request that arrives while a pass runs skips the pass already queued and
   joins the one after it.
-- A request that arrives as a pass ends counts as a reaction to that pass's
-  outputs, such as a closed-loop client's next request, and also skips the
-  pass committed at that boundary. An open-loop arrival that lands exactly on
-  a pass end is therefore admitted one pass late.
+- vLLM reads the requests that have arrived before it processes a pass's
+  outputs and commits its next batch. An independent arrival that lands
+  exactly as a pass ends, such as an open-loop arrival, therefore joins like
+  one that arrived while the pass ran.
+- A request that reacts to a pass's outputs, such as a closed-loop client's
+  next request or an agentic follow-up, arrives after vLLM commits the batch
+  at that boundary, and skips it too. With [`launch`](#vllm-pass-launch), an
+  arrival at the instant vLLM decides a pass is too late for it, whether or
+  not it reacts to outputs.
 - An idle engine admits an arrival at the next pass. So does an engine whose
   queued pass has no other work, because vLLM runs that empty batch at once.
 - With [`engine.kv_connector`](README.md#kv-connector) on a worker with one

@@ -223,14 +223,17 @@ pub trait Scheduler: Send + Sync {
 
 /// vLLM's DP prefill balancing: whether step `wave_step` of an attention-DP
 /// group's wave is off the prefill cadence, so its ranks defer new prefills.
+/// `without_dp` applies the cadence to a group of one rank too, as vLLM
+/// 0.33.0 does (v0.33 `engine/core.py` `_should_throttle_prefills`).
 pub(crate) fn throttles_prefills(
     wave_step: u64,
     dp_size: u32,
     prefill_schedule_interval: usize,
+    without_dp: bool,
 ) -> bool {
     let interval =
         u64::try_from(prefill_schedule_interval).expect("prefill schedule interval fits in u64");
-    dp_size > 1 && !wave_step.is_multiple_of(interval)
+    (dp_size > 1 || without_dp) && !wave_step.is_multiple_of(interval)
 }
 
 /// Route one scheduler command to the method of `scheduler` that owns it.

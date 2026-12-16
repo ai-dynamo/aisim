@@ -9,6 +9,7 @@
 //! - <https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/single_type_kv_cache_manager.py>
 //! - <https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/single_type_kv_cache_manager.py>
 //! - <https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/single_type_kv_cache_manager.py>
+//! - vLLM main: <https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/v1/core/single_type_kv_cache_manager.py>
 
 use super::{
     PreviousRelease, StateAlignRules, StateCacheManager, StateLease, StatePlan, StateWrite,
@@ -31,6 +32,9 @@ pub(crate) struct GroupStateLease {
     pub(in crate::engine::kv_manager) checkpoint_position: usize,
     /// Replacing a published partial block hides its key for this pass.
     pub(in crate::engine::kv_manager) partial_hash: Option<SequenceHash>,
+    /// vLLM main: the state at the latest block boundary that a decode step
+    /// crossed, held until the request is freed (`_decode_resume_blocks`).
+    pub(in crate::engine::kv_manager) resume: Option<(BlockCopyId, usize)>,
 }
 
 impl GroupStateLease {
@@ -40,6 +44,7 @@ impl GroupStateLease {
             + usize::from(self.blocks.checkpoint.is_some())
             + usize::from(self.hit.is_some())
             + usize::from(self.copy.is_some())
+            + usize::from(self.resume.is_some())
     }
 
     pub(in crate::engine::kv_manager) fn quiet_until(
@@ -47,7 +52,10 @@ impl GroupStateLease {
         computed: usize,
         block: usize,
     ) -> usize {
-        if self.live_copies() == 1 && self.blocks.working.is_some() && !self.blocks.working_cached {
+        // The held resume state stays put until a decode step reaches the next
+        // boundary, which ends the quiet span: it does not disable the span.
+        let moving = self.live_copies() - usize::from(self.resume.is_some());
+        if moving == 1 && self.blocks.working.is_some() && !self.blocks.working_cached {
             computed.div_ceil(block) * block + 1
         } else {
             0
@@ -72,6 +80,7 @@ impl GroupStateLease {
         releases.extend(self.blocks.previous.drain(..).rev().map(|(id, _)| id));
         releases.extend(self.hit.take().map(|(id, _)| id));
         releases.extend(self.copy.take().map(|(id, _)| id));
+        releases.extend(self.resume.take().map(|(id, _)| id));
         self.blocks.working_cached = false;
         self.partial_hash = None;
     }
@@ -97,6 +106,7 @@ impl StateGroup {
         computed: usize,
         target: usize,
         prefill_end: usize,
+        prompt: usize,
     ) -> usize {
         let inactive =
             hit.is_some_and(|(key, _)| pool.key_hit(key).is_some_and(|hit| !hit.is_active));
@@ -113,6 +123,7 @@ impl StateGroup {
                     computed,
                     target,
                     prefill_end,
+                    prompt,
                 )
                 .fresh_states()
     }
@@ -127,11 +138,12 @@ impl StateGroup {
         let new = tokens
             .div_ceil(self.block)
             .saturating_sub(computed.div_ceil(self.block));
-        let checkpoint = new >= 2
-            && self
-                .align
-                .checkpoint(computed, tokens, prompt, tokens)
-                .is_some();
+        // The versioned checkpoint rule, as allocation applies it: vLLM main
+        // also exports from a query that allocates one new block.
+        let checkpoint = self
+            .align
+            .checkpoint(computed, tokens, prompt, tokens)
+            .is_some();
         new.min(1) + usize::from(checkpoint) + usize::from(lease.partial_hash.is_some())
     }
 
@@ -200,6 +212,7 @@ impl StateGroup {
         computed: usize,
         target: usize,
         prefill_end: usize,
+        prompt: usize,
     ) -> StatePlan {
         self.plan_chunk(
             Some(lease),
@@ -208,6 +221,7 @@ impl StateGroup {
             computed,
             target,
             prefill_end,
+            prompt,
         )
     }
 
@@ -219,6 +233,7 @@ impl StateGroup {
         computed: usize,
         target: usize,
         prefill_end: usize,
+        prompt: usize,
     ) -> StatePlan {
         let crossing = target.div_ceil(self.block) > covered.div_ceil(self.block);
         let partial_hit = local_hit.is_some_and(|hit| !hit.is_multiple_of(self.block));
@@ -237,7 +252,9 @@ impl StateGroup {
             write,
             copy_pinned_hit: partial_hit,
             separate_copy: partial_hit && crossing,
-            checkpoint: self.align.checkpoint(computed, target, prefill_end, target),
+            checkpoint: self
+                .align
+                .allocation_checkpoint(computed, target, prefill_end, prompt),
         }
     }
 }
@@ -317,6 +334,7 @@ impl StateCacheManager {
         plan: StatePlan,
         computed: usize,
         aggregate_step: Option<u64>,
+        resume: bool,
         reservation: &mut BlockReservation,
     ) {
         if plan.copy_pinned_hit {
@@ -342,6 +360,17 @@ impl StateCacheManager {
                 self.retain_copy(group.id, id);
             }
             lease.blocks.rotate(pool, reservation, 1, until);
+            // A decode step that crosses a boundary holds the state there in
+            // place of the one it held before, which goes as the previous
+            // block would (`MambaManager.remove_skipped_blocks`).
+            if resume
+                && plan.write == StateWrite::Rotate
+                && let Some(until) = until
+                && let Some((id, _)) = lease.blocks.previous.pop()
+                && let Some((old, _)) = lease.resume.replace((id, computed))
+            {
+                lease.blocks.previous.push((old, until));
+            }
         }
         if plan.separate_copy {
             lease.copy = Some((

@@ -2242,7 +2242,7 @@ mod tests {
             StartLoad::CapacityBlocked
         ));
 
-        manager.finish_native(source_id, source_lease);
+        manager.finish_native(source_id, source_lease, 0);
         let HostLookup::Hit(hit) = adapter.lookup(
             &mut destination_host,
             &destination_sequence,
@@ -2354,7 +2354,7 @@ mod tests {
             &mut seed_sequence,
             &mut seed_lease,
         );
-        manager.finish_native(seed_owner, seed_lease);
+        manager.finish_native(seed_owner, seed_lease, 0);
 
         let StoreOutcome::Prepared { transfer_id, .. } =
             adapter
@@ -2614,7 +2614,7 @@ mod tests {
             HostLookup::Deferred
         ));
 
-        manager.finish_native(source_id, source_lease);
+        manager.finish_native(source_id, source_lease, 0);
         assert_eq!(manager.num_active_blocks(), 0);
         let destination_id = Uuid::from_u128(7);
         let (mut destination_sequence, mut destination_lease, _) =
@@ -2679,7 +2679,7 @@ mod tests {
         );
         peer.complete_engine_boundary(&mut peer_manager, 0.5);
 
-        manager.finish_native(source_id, source_lease);
+        manager.finish_native(source_id, source_lease, 0);
         assert_eq!(manager.num_active_blocks(), 1, "the D2H still holds G1");
         let destination_id = Uuid::from_u128(8);
         let (_, mut destination_lease, _) = request(destination_id, vec![9, 10, 11, 12]);

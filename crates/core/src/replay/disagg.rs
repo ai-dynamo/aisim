@@ -3203,6 +3203,14 @@ where
             changed |= !prefill.is_empty() || !decode.is_empty();
             self.dispatch_prefill_placements(prefill)?;
             self.dispatch_decode_placements(decode)?;
+            // vLLM reads the requests that have arrived before it processes a
+            // pass's outputs and commits its next batch, so an independent
+            // arrival due as a pass ends counts as arriving while it ran.
+            // Requests that react to the outputs are released below.
+            changed |= self.release_encoded_arrivals()?;
+            changed |= self.release_ready_arrivals()?;
+            changed |= self.release_tokenized()?;
+            changed |= self.drive_pending_actions()?;
             let completed = self.apply_worker_completions()?;
             changed |= completed;
             if completed {

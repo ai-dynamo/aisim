@@ -59,7 +59,7 @@ All paths below are under `engine.workers.<role>.kv_cache`.
 | `g3_offload` | Unset (off) | Rejected | G3 block; see [G3 offload](#g3-offload). |
 | `kvcr` | Unset (off) | Rejected | KVCR block; see [KVCR peer fetch](#kvcr-peer-fetch). |
 | `state_cache` | Unset (off; a Kimi K3 prediction [estimates it](#default-estimate-for-kimi-k3)) | MTP depth search | Recurrent-state block; see [state cache](#state-cache). |
-| `prefix_match_unit` | Unset | Fixed with an MTP depth search and state cache | Prefix-matching granularity with `state_cache`. For a grouped FPM cache with prefix caching, it is the profile's `hash_block_size_tokens`: unset uses it, and a set value must equal it. See [grouped caches](#other-cache-modes). |
+| `prefix_match_unit` | Unset | Fixed with an MTP depth search and state cache | Prefix-matching granularity with `state_cache`. For a grouped FPM cache with prefix caching, it is the profile's `hash_block_size_tokens`: unset uses it, and a set value must equal it. G2 of a grouped cache matches at it too. See [grouped caches](#other-cache-modes). |
 
 The block-size defaults above are simulation defaults. When a Sweeper candidate's
 role block size is absent or `null`, the deployment generator omits `--block-size`
@@ -415,7 +415,8 @@ aisim predict --stack engine --config host-offload-prediction.yaml --capture-per
 
 | Knob (under `host_offload`) | Default | Rules |
 |---|---|---|
-| `num_host_blocks` | Required | Positive. Per DP rank with `dp_rank_local`; total pool size with `cluster_shared`. |
+| `num_host_blocks` | Required unless `capacity_gb_per_gpu` | Positive. Per DP rank with `dp_rank_local`; total pool size with `cluster_shared`. |
+| `capacity_gb_per_gpu` | Unset | Host memory per GPU in decimal GB, instead of `num_host_blocks`. Each DP rank holds `floor(capacity_gb_per_gpu × 1e9 / block bytes)` blocks; a `cluster_shared` pool grows by that count for each DP rank that joins it. A rank that replaces a retired rank takes over its blocks. |
 | `scope` | `dp_rank_local` | `dp_rank_local` or `cluster_shared`; see [scope](#g2-scope). |
 | `d2h_bandwidth_gbps` | `32.0` | GPU→host bandwidth per DP rank, decimal GB/s. `0` means unlimited. |
 | `h2d_bandwidth_gbps` | `32.0` | Host→GPU bandwidth per DP rank, decimal GB/s. `0` means unlimited. |
@@ -425,6 +426,10 @@ aisim predict --stack engine --config host-offload-prediction.yaml --capture-per
 | `connector` | `offloading_v0_24` | vLLM connector whose rules G2 follows: `offloading_v0_24`, `offloading_v0_32` or `simple_cpu_v0_32`. The last two need the aggregated worker, `dp_rank_local` and no `g3_offload` or `kvcr`, except that a sliding-window [state cache](#state-cache) takes `offloading_v0_32` on prefill and decode workers too; see [connector profiles](#g2-connector-profiles). |
 
 `recommend` keeps `host_offload` fixed; its size and bandwidth are not searched.
+With `capacity_gb_per_gpu`, each candidate keeps the same host memory per GPU,
+whatever its block bytes and DP rank count: for example
+`capacity_gb_per_gpu: 200` gives every DP rank 200 GB of blocks, and a
+`cluster_shared` pool of 8 DP ranks 1,600 GB in all.
 
 ### How G2 behaves
 
@@ -504,6 +509,113 @@ needs `prefix_match_unit` equal to `block_size`.
   the copied blocks' reuse instead, and replay does not fence state blocks.
   Replay then frees them tail first, as vLLM frees a finished request's blocks.
 
+<a id="vllm-main-5a6706eb"></a>
+
+### vLLM main 5a6706eb
+
+`backend_version: 0.36.0rc1.dev97+g5a6706eb7` selects a row of its own for
+vLLM main at commit `5a6706eb7264f6906bc32e39863abf7625d59605`. This row
+requires that exact build. It supports grouped prefix caching and any
+[`prefill_schedule_interval`](workers.md#vllm-prefill-schedule-interval) on
+aggregated, prefill and decode workers, G2 on aggregated and prefill workers,
+and P/D with the [connector rules of this build](kv-transfer.md#vllm-main-5a6706eb-transfers).
+Read from the vLLM source at that commit (`kv_cache_coordinator.py`,
+`single_type_kv_cache_manager.py`, `sched/scheduler.py`,
+`engine/core.py`), it keeps the rules of vLLM 0.33.0 for the cases that
+replay models, with these differences:
+
+- A Mamba group also keeps its state at the end of a prompt that ends on a
+  block boundary, a reachable boundary of a later turn
+  (`replay_boundaries`, `MambaManager.reachable_block_mask`). vLLM 0.33.0
+  keeps the partial tail there instead, a hash block earlier.
+- With the default `prefix_cache_retention_interval` of 0, a Mamba group holds
+  the state at the latest scheduler-block boundary that decode crossed past
+  the block of the prompt's end, in place of the one held before, and caches
+  it when the request leaves (`_decode_resume_block_idx`,
+  `cache_blocks_on_free`). A next turn that repeats the output resumes there.
+  The state is cached in G1 only: the offloading connector stores prompt
+  blocks, so G2 receives no decode state. vLLM 0.33.0 keeps no state at
+  decode positions. With blocks of one size, vLLM's startup count stays
+  2 blocks per Mamba group.
+- The prefill split of `_mamba_block_aligned_split` is the same rule as in
+  0.33.0: a chunk stops at the last block boundary before the end of the
+  known tokens, then at the prompt's partial tail. A fresh 4,096-token prompt
+  at 512-token blocks and a 16-token hash block runs chunks of 3,584, 496
+  and 16 tokens. With a
+  prefill checkpoint slot, vLLM exports the prompt's checkpoint inside the
+  query instead (`is_mamba_prefill_checkpoint_valid`), also when the query
+  allocates a single new block: a fresh 500-token prompt then runs in one
+  pass and keeps its state at 496. The earlier rows export only from a query
+  that allocates two new blocks or more. A
+  [`prefill_schedule_interval`](workers.md#vllm-prefill-schedule-interval)
+  holds each of these chunks to a cadence step.
+- The prefill cadence also holds prefills at `attention_data` 1, as in
+  0.33.0.
+
+Not modeled: `enable_mamba_shared_prefix_checkpoint` (off by default, so a
+junction state is kept at its block floor as in 0.33.0), the tip chains that
+`_deprioritize_superseded_state` moves to the front of the eviction order, and
+the extensible KV cache, whose committed pool the profile records.
+
+<a id="grouped-g2"></a>
+
+### Grouped caches
+
+A [grouped FPM cache](#other-cache-modes) with prefix caching on can add
+`host_offload` on aggregated and prefill workers, with either
+[scope](#g2-scope). It models vLLM's offloading connector for hybrid models
+(vLLM main, `distributed/kv_transfer/kv_connector/v1/offloading/`), for
+example a model with a KV group, an indexer group and recurrent state groups
+behind a cluster-shared Mooncake-like store:
+
+```yaml
+kv_cache:
+  prefix_caching: true          # grouped, from the FPM profile
+  host_offload:
+    scope: cluster_shared
+    capacity_gb_per_gpu: 200
+    h2d_bandwidth_gbps: 50
+```
+
+- One G2 block is one G1 page of one group; all groups of a prefix-cacheable
+  grouped cache have one page size. A KV or indexer block takes one page per
+  block of its group, a state group one page per checkpoint.
+- G2 stores what G1 publishes for a prompt: the KV and indexer blocks, the
+  prompt's partial tail at the last hash boundary before its end, and the
+  states that align mode keeps (the last block boundary before the end of the
+  prompt, and the partial tail). As vLLM does by default (`offload_prompt_only`),
+  a decode pass stores nothing. Each request's blocks of a pass go to G2 as
+  one copy, request by request in scheduler order, and G1 keeps them until
+  the copy ends. A copy that G2 has no room for stays with its request: its
+  next pass offers the blocks again, with those that G1 still holds, ahead of
+  the request's new blocks and in the same scheduler order. A copy larger than
+  G2 is offered again only after its blocks change. The blocks of a request
+  that leaves first are not stored.
+- A waiting request looks G2 up after its G1 lookup. Replay runs the G1 hit
+  rules over the keys of both tiers: every prefix-cacheable group must hold
+  the hit end, so a hit needs the KV and indexer blocks and a state at that
+  end, as vLLM's connector requires a state chunk at the hit end. The hit lands
+  on a block boundary, or on a `prefix_match_unit` boundary inside a block
+  where G1 published a partial tail, as vLLM's partial-tail lookup does. A
+  state resumes only at a stored checkpoint. A key whose store is still in
+  flight counts toward the hit; a request whose restore selects it waits
+  until the store lands.
+- The request holds G1 blocks for the pages that G1 lacks, waits for their
+  host-to-device copy (`pages × page_size_bytes` at `h2d_bandwidth_gbps`, under
+  the shared limits of a shared pool), and is then admitted through its G1
+  lookup, which finds the restored blocks. A request whose restore another
+  request is loading waits for that load. G1 must take the whole prompt
+  beside the blocks that the other restores still need. Otherwise replay
+  starts no restore, and the request goes on to its G1 admission without
+  it. A request with a landed restore goes before a waiting request that
+  holds no G1.
+- In a `cluster_shared` pool every rank finds the keys any rank stored,
+  partial tails included.
+
+Replay differs from vLLM here: the connector name is not used, and a store
+holds its G1 blocks rather than fencing their reuse. vLLM can also load a
+restore before the whole prompt fits.
+
 <a id="g2-scope"></a>
 <a id="g2-ownership"></a>
 
@@ -538,9 +650,9 @@ G2 supports vLLM aggregated and disaggregated workers with prefix
 caching and any `attention_data`. It also keeps the states of a
 [state cache](#state-cache): a recurrent state on a v0.32.0 profile, see
 [hybrid models](#hybrid-g2), and a sliding-window state under either offloading
-connector name. G2
-is rejected with SGLang, TensorRT-LLM, ngram speculation, Belady eviction
-and a [grouped FPM cache](#other-cache-modes).
+connector name, and the groups of a [grouped FPM cache](#grouped-g2) on
+aggregated and prefill workers. G2
+is rejected with SGLang, TensorRT-LLM, ngram speculation and Belady eviction.
 
 Canonical `engine.speculation.kind: mtp` can combine with G2 on aggregated and
 disaggregated vLLM workers, with any `attention_data`, either
@@ -1299,10 +1411,11 @@ full-state scratch count.
 - **Grouped caches.** Some whole-forward (FPM) profiles describe several KV
   groups, such as sliding-window and full attention, sharing one byte budget.
   Replay then allocates each group separately. A `state` group holds a fixed
-  number of blocks for each running request. Grouped caches require vLLM, no
-  offload and default capacity. They run cold with `prefix_caching: false`. No
-  offload means no `host_offload`, `g3_offload` or `kvcr` on an aggregated,
-  prefill or decode rank, with prefix caching on or off. A `sliding_window`
+  number of blocks for each running request. Grouped caches require vLLM and
+  default capacity. They run cold with `prefix_caching: false`. With prefix
+  caching on, an aggregated or prefill rank can add `host_offload`; see
+  [grouped caches in G2](#grouped-g2). No rank takes `g3_offload` or `kvcr`,
+  and a decode rank takes no `host_offload`. A `sliding_window`
   group or a `state` group of a grouped cache is not the sliding-window
   [state cache](#state-cache) whose checkpoints [G2](#host-offload-g2) keeps.
   See
@@ -1336,7 +1449,9 @@ full-state scratch count.
   Grouped caches run with prefix caching on only under these conditions,
   which prediction, recommendation and planning check. Planning tests the
   vLLM version of the evidence, as the next paragraph says. The profile
-  deployment's `backend_version` is `0.31.0`, `0.32.0` or `0.33.0`, and its
+  deployment's `backend_version` is `0.31.0`, `0.32.0`, `0.33.0` or
+  `0.36.0rc1.dev97+g5a6706eb7` (vLLM main, see
+  [vLLM main 5a6706eb](#vllm-main-5a6706eb)), and its
   runtime memory records `enable_prefix_caching: true` and
   `hash_block_size_tokens`.
   Every group declares `prefix_cacheable`. A `convolution` group has
@@ -1351,12 +1466,10 @@ full-state scratch count.
   runtime memory records `runtime_framework_version`, the vLLM version of its
   evidence, that version equals the `backend_version`. A set
   `prefix_match_unit` equals `hash_block_size_tokens`. For GLM-5.3-Flash, the
-  hash block and `max_batched_tokens` are multiples of 4. On vLLM 0.33.0,
-  `scheduler.prefill_schedule_interval` is 1. vLLM 0.33.0 holds prefills at
-  attention DP size 1 too, and replay does not model that; see
+  hash block and `max_batched_tokens` are multiples of 4. Any
+  `scheduler.prefill_schedule_interval` is accepted; on vLLM 0.33.0 it also
+  holds prefills at attention DP size 1, see
   [vLLM prefill schedule interval](workers.md#vllm-prefill-schedule-interval).
-  A recommendation and an onboarding plan run with 1. A prediction or a native
-  rank that you write by hand and that sets another value is refused.
 
   The runtime probe import takes prefix-caching evidence only from a vLLM
   0.33.0 record, and it records that version as
@@ -1429,8 +1542,7 @@ full-state scratch count.
   `prefill_checkpoint_blocks`, and all of them record one count, 0 or 1. With
   a count of 1 they record one `prefill_checkpoint_alignment`, and each of
   them has the smallest block of the prefix-cacheable groups. With a count of
-  0 no group has an alignment. On
-  vLLM 0.33.0 `prefill_schedule_interval` is 1. On every modeled version no
+  0 no group has an alignment. On every modeled version no
   `state` group with `prefix_cacheable: false` has a positive
   `prefill_checkpoint_blocks`. `max_model_len` is set, and the pool holds one prompt of
   `max_model_len` plus the state blocks of one request. `preemption_mode` is
@@ -1473,7 +1585,8 @@ full-state scratch count.
 
   Replay then follows the rules of the vLLM version in
   `engine.backend_version`. For the cases that replay models, vLLM 0.33.0 has
-  the rules of vLLM 0.32.0:
+  the rules of vLLM 0.32.0, and vLLM main 5a6706eb those of 0.33.0 with the
+  [differences below](#vllm-main-5a6706eb):
 
   - Replay hashes prompts in blocks of the profile's `hash_block_size_tokens`.
     vLLM allows hits inside a block under two conditions. A prefix-cacheable
@@ -1775,21 +1888,26 @@ full-state scratch count.
   [v0.32.0](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py#L185-L202)
   and [v0.33.0](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py#L186-L203).
   A missing initialized model dtype in an older worker leaves that comparison unresolved.
-  `engine.backend_version` must be `0.31.0`, `0.32.0` or `0.33.0`. On
-  `0.33.0`, a prefill or decode rank refuses a `scheduler.prefill_schedule_interval` above 1, with prefix caching
-  on or off, also with `attention_data` above 1. See
+  `engine.backend_version` must be `0.31.0`, `0.32.0`, `0.33.0` or
+  `0.36.0rc1.dev97+g5a6706eb7` ([vLLM main 5a6706eb](#vllm-main-5a6706eb)). Both roles take any
+  `scheduler.prefill_schedule_interval`; see
   [vLLM prefill schedule interval](workers.md#vllm-prefill-schedule-interval).
-  Every group must declare `prefix_cacheable` and
-  `transfer_bytes_per_block`. A rank with prefix caching off compares the
+  Every group must declare `prefix_cacheable`. On 0.31.0, 0.32.0 and 0.33.0
+  every group must also declare `transfer_bytes_per_block`. On vLLM main
+  5a6706eb a group without it moves its `page_size_bytes` per block, as
+  [the transfer rules of that build](kv-transfer.md#vllm-main-5a6706eb-transfers)
+  describe. A rank with prefix caching off compares the
   release part of its observed `runtime_framework_version` with the deployment's
   `backend_version`. For example, `0.32.0+cu130` matches `0.32.0`. A rank
-  with prefix caching on requires an exact match. If both ranks have an
+  with prefix caching on requires an exact match. A `backend_version` that
+  names its build after `+`, such as `0.36.0rc1.dev97+g5a6706eb7`, requires
+  an exact match on both ranks. If both ranks have an
   observed version, the two observed strings must also match, including their build suffixes.
   Set `transfer_bytes_per_block` only from evidence that identifies the
   bytes of that group for that vLLM version, as
   [memory accounting](../../perf-model/memory.md#fpm-profile-cache-groups-and-byte-budgets)
-  describes. So a model with several state groups can run P/D only with such
-  evidence for each of these groups. Their combined transfer size does not
+  describes. So on 0.31.0, 0.32.0 and 0.33.0 a model with several state
+  groups can run P/D only with such evidence for each of these groups. Their combined transfer size does not
   give the value of one group. On a prefill or decode rank, the full-attention
   groups also share one `block_size_tokens`, and native replay refuses the rank
   otherwise. Grouped P/D refuses a bounded replay window, an attention group

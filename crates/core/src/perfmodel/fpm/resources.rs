@@ -431,7 +431,9 @@ impl FpmRuntimeMemoryConfig {
         modeled: &str,
         prefix_caching: bool,
     ) -> bool {
-        let version = if prefix_caching {
+        // A label with a local part, such as a build of vLLM main named by
+        // its commit, compares whole.
+        let version = if prefix_caching || modeled.contains('+') {
             installed
         } else {
             Self::modeled_release(installed)

@@ -279,12 +279,22 @@ fn an_arrival_joins_the_first_pass_decided_after_it() {
         [100.0, 210.0]
     );
     // With no launch cost vLLM decides each pass when the one before it
-    // starts, so the rule counts passes as before: B, arriving mid-pass at
-    // 105, skips one pass; C, arriving as a pass ends at 110, skips two.
-    let requests = [(1, 8, 10, 0.0), (2, 8, 1, 105.0), (3, 8, 1, 110.0)];
+    // starts, so the rule counts passes as before: B and C, arriving mid-pass
+    // at 105 and 109, skip the pass already queued.
+    let requests = [(1, 8, 10, 0.0), (2, 8, 1, 105.0), (3, 8, 1, 109.0)];
     assert_eq!(
         admitted(&run(launch(engine(64), [0.0; 3], 0.0), &requests)),
         admitted(&run(engine(64), &requests))
+    );
+    // `launch` decides a pass at a time, and an arrival at that instant is
+    // too late for it, whether or not it reacts to the outputs that leave
+    // then. Without `launch`, an independent arrival as a pass ends is read
+    // before vLLM commits its next batch, so C at 110 joins B.
+    let requests = [(1, 8, 10, 0.0), (2, 8, 1, 105.0), (3, 8, 1, 110.0)];
+    assert_eq!(admitted(&run(engine(64), &requests)), [120.0, 120.0]);
+    assert_eq!(
+        admitted(&run(launch(engine(64), [0.0; 3], 0.0), &requests)),
+        [120.0, 230.0]
     );
 }
 
@@ -904,4 +914,51 @@ fn simple_cpu_restore_waits_for_the_store_that_held_its_gpu_destination() {
     // but the selected blocks are ready when the launch ends at 722. Their
     // copy ends at 728 and the poll at 732 sees it.
     assert_eq!(run(17.0, 3.0, 710.0), (Some(760.0), Some(870.0)));
+}
+
+#[test]
+fn an_independent_arrival_as_a_pass_ends_joins_like_one_during_the_pass() {
+    // A prefills from 0 to 100 and decodes in 10 ms passes. vLLM reads its
+    // input before it commits a batch, so B, arriving as the pass from 110
+    // ends at 120, joins the batch committed then, like B arriving just
+    // before: the pass from 130, after the one already queued. Only a
+    // request that reacts to the pass's outputs skips that batch too.
+    let admitted = |arrival_ms: f64| {
+        let report = run(engine(64), &[(1, 8, 20, 0.0), (2, 8, 1, arrival_ms)]);
+        record(&report, 2).first_admit_ms.unwrap()
+    };
+    assert_eq!(admitted(119.999), 130.0);
+    assert_eq!(admitted(120.0), 130.0);
+}
+
+#[test]
+fn an_independent_arrival_as_a_pass_ends_keeps_the_prefill_cadence_step() {
+    // A grouped vLLM 0.33.0 rank holds prefills to every fourth step. B,
+    // arriving as a pass ends, is read before vLLM commits its next batch,
+    // so it reaches the same cadence step as B arriving just before.
+    let mut config = engine(64);
+    config.prefill_schedule_interval = 4;
+    config.vllm_version = Some("0.33.0".into());
+    config.kv_cache_capacity_bytes = Some(64_000);
+    config.enable_prefix_caching = false;
+    config.kv_cache_groups = vec![aisim_core::perfmodel::FpmCacheGroup {
+        name: "kv".into(),
+        kind: aisim_core::perfmodel::FpmCacheKind::Attention,
+        num_layers: 1,
+        block_size_tokens: 4,
+        page_size_bytes: 1_000,
+        sliding_window: None,
+        blocks_per_request: None,
+        prefix_cacheable: Some(true),
+        transfer_bytes_per_block: None,
+        prefill_checkpoint_blocks: None,
+        prefill_checkpoint_alignment: None,
+    }];
+    let admitted = |arrival_ms: f64| {
+        let report = run(config.clone(), &[(1, 8, 40, 0.0), (2, 8, 1, arrival_ms)]);
+        record(&report, 2).first_admit_ms.unwrap()
+    };
+    for pass_end in [120.0, 130.0, 140.0] {
+        assert_eq!(admitted(pass_end), admitted(pass_end - 0.001), "{pass_end}");
+    }
 }

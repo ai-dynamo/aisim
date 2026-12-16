@@ -52,11 +52,15 @@ pub(crate) use g1_manager::{
 #[cfg(test)]
 pub(crate) use grouped::GroupedBlockPool;
 pub(crate) use grouped::{GroupedKvPool, GroupedPoolState};
-pub(crate) use grouped_prefix::{AdmissionLimits, GroupedPrefixRules, VllmRuleVersion};
+#[cfg(test)]
+pub(crate) use grouped_prefix::VLLM_MAIN_5A6706EB;
+pub(crate) use grouped_prefix::{
+    AdmissionLimits, GroupedPrefixRules, GroupedTierView, RestoreSearch, VllmRuleVersion,
+};
 pub(crate) use grouped_transfer::GroupedTransferRules;
 pub(crate) use sglang_backend::SglangKvManager;
 pub(crate) use state_cache_manager::StateAlignRules;
-pub(crate) use vllm_backend::{BlockRequestLease, PrefixHashMemo};
+pub(crate) use vllm_backend::{BlockRequestLease, GroupedRestore, PrefixHashMemo, RestoreStart};
 
 #[cfg(test)]
 pub(crate) use vllm_backend::{apply_mtp_prefix_recompute, apply_prefix_recompute};

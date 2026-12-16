@@ -98,6 +98,13 @@
 //! the group blocks), `cache_config.block_size`, the hash block and the
 //! alignment are all 2,176 tokens.
 //!
+//! vLLM main at `5a6706eb7264f6906bc32e39863abf7625d59605` counts the same
+//! blocks (`nixl/base_scheduler.py` `_prefill_backoff`,
+//! `get_exchange_clipped_blocks`, `nixl/pull_scheduler.py`), and its worker
+//! reads a group's block in the regions of that group's layers only
+//! (`nixl/base_worker.py` `register_kv_caches`, `_tp_byte_ranges`), so its row
+//! can derive a group's bytes from its page (see `GroupedTransferRules::new`).
+//!
 //! Paths: `nixl/` is `vllm/distributed/kv_transfer/kv_connector/v1/nixl/`,
 //! `kvi` is `vllm/v1/kv_cache_interface.py` and `utils.py` is
 //! `vllm/distributed/kv_transfer/kv_connector/utils.py`.
@@ -167,14 +174,28 @@ impl GroupedTransferRules {
     /// when a group lacks `prefix_cacheable` or `transfer_bytes_per_block`,
     /// when a state group uses more than one steady-state block, or when two
     /// full-attention groups differ in block, because the timing has one unit.
-    pub(crate) fn new(groups: &[FpmCacheGroup]) -> anyhow::Result<Self> {
+    /// With `derive_bytes` (vLLM main), a group without
+    /// `transfer_bytes_per_block` moves its `page_size_bytes` per block: vLLM
+    /// main's connector makes one region per layer and reads a block of a
+    /// group only in the regions of that group's layers (`nixl/base_worker.py`
+    /// `register_kv_caches`, `_tp_byte_ranges`). That is exact for the group
+    /// whose layers fill the page, and an upper bound for a group whose
+    /// layers leave padding, such as TP-sharded Mamba state, whose padding
+    /// does not move.
+    pub(crate) fn new(groups: &[FpmCacheGroup], derive_bytes: bool) -> anyhow::Result<Self> {
         // A zero block would divide by zero in `full_blocks` and `fixed_bytes`.
         for group in groups {
             group.validate()?;
         }
         let Some(bytes) = groups
             .iter()
-            .map(|group| group.prefix_cacheable.and(group.transfer_bytes_per_block))
+            .map(|group| {
+                group.prefix_cacheable.and(
+                    group
+                        .transfer_bytes_per_block
+                        .or(derive_bytes.then_some(group.page_size_bytes)),
+                )
+            })
             .collect::<Option<Vec<u64>>>()
         else {
             bail!("every group must declare prefix_cacheable and transfer_bytes_per_block");
@@ -478,11 +499,13 @@ mod tests {
     }
 
     fn rules(groups: &[FpmCacheGroup]) -> GroupedTransferRules {
-        GroupedTransferRules::new(groups).unwrap()
+        GroupedTransferRules::new(groups, false).unwrap()
     }
 
     fn refusal(groups: &[FpmCacheGroup]) -> String {
-        GroupedTransferRules::new(groups).unwrap_err().to_string()
+        GroupedTransferRules::new(groups, false)
+            .unwrap_err()
+            .to_string()
     }
 
     fn close(delay: Option<f64>, expected: f64) -> bool {

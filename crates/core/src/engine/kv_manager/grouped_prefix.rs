@@ -45,6 +45,7 @@ use super::state_cache_manager::{
 };
 use super::vllm_backend::BlockRequestLease;
 use crate::engine::cache::vllm_block_pool::{BlockCopyId, CacheKey, KeyInBlock};
+use crate::engine::common::hashing::SequenceHash;
 use crate::perfmodel::{FpmCacheGroup, FpmCacheKind};
 use anyhow::{bail, ensure};
 
@@ -54,7 +55,16 @@ pub(crate) enum VllmRuleVersion {
     V0_31_0,
     V0_32_0,
     V0_33_0,
+    /// vLLM main at `5a6706eb7264f6906bc32e39863abf7625d59605`, the wheel
+    /// `0.36.0rc1.dev97+g5a6706eb7`. It has the rules of 0.33.0 for the cases
+    /// that replay models, and two more: a Mamba group keeps its state at a
+    /// prompt end on a block boundary, and the latest decode state on a
+    /// scheduler block boundary past the prompt when the request is freed.
+    Main5a6706eb,
 }
+
+/// The version label of [`VllmRuleVersion::Main5a6706eb`].
+pub(crate) const VLLM_MAIN_5A6706EB: &str = "0.36.0rc1.dev97+g5a6706eb7";
 
 impl VllmRuleVersion {
     pub(crate) fn parse(text: &str) -> Option<Self> {
@@ -62,6 +72,7 @@ impl VllmRuleVersion {
             "0.31.0" => Some(Self::V0_31_0),
             "0.32.0" => Some(Self::V0_32_0),
             "0.33.0" => Some(Self::V0_33_0),
+            VLLM_MAIN_5A6706EB => Some(Self::Main5a6706eb),
             _ => None,
         }
     }
@@ -71,6 +82,7 @@ impl VllmRuleVersion {
             Self::V0_31_0 => "0.31.0",
             Self::V0_32_0 => "0.32.0",
             Self::V0_33_0 => "0.33.0",
+            Self::Main5a6706eb => VLLM_MAIN_5A6706EB,
         }
     }
 }
@@ -339,7 +351,7 @@ impl GroupedPrefixRules {
                 );
                 None
             }
-            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 => {
+            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 | VllmRuleVersion::Main5a6706eb => {
                 ensure!(
                     checkpoints.iter().all(|(blocks, _)| blocks.is_some()),
                     "kv_cache_groups with vllm_version={} require prefill_checkpoint_blocks on every prefix-cacheable state group; set the field (0 or 1) on each such group",
@@ -527,9 +539,16 @@ impl GroupedPrefixRules {
                     }
                     end
                 }
-                (GroupRuleKind::State, GroupLease::State(state)) => {
-                    state.quiet_until(computed_after, block)
-                }
+                // vLLM main moves the resume state on each scheduler-block
+                // boundary, which the span must not pass.
+                (GroupRuleKind::State, GroupLease::State(state)) => state.quiet_until(
+                    computed_after,
+                    if self.version == VllmRuleVersion::Main5a6706eb {
+                        block.min(self.scheduler_block)
+                    } else {
+                        block
+                    },
+                ),
                 // An allocated lease holds its ring block until its release.
                 (GroupRuleKind::Ring, GroupLease::Ring { .. }) => usize::MAX,
                 (kind, group) => unreachable!("rule {kind:?} with lease {group:?}"),
@@ -676,6 +695,27 @@ impl StoredGroupedHit {
     pub(crate) fn drop_stamp(&mut self) {
         self.stamp = None;
     }
+}
+
+/// The keys of a host tier, as a G2 lookup of a grouped cache reads them.
+pub(crate) trait GroupedTierView {
+    /// Whether the tier holds the key of `group` at the prefix `hash`.
+    fn resident(&self, group: u16, hash: SequenceHash) -> bool;
+    /// The offsets, ascending, of the keys of `group` that the tier keeps
+    /// inside the block whose first hash is `first`, each with its key count.
+    fn offsets(&self, group: u16, first: SequenceHash) -> &[(u32, usize)];
+    /// Moves whenever a key appears in the tier or leaves it, so that equal
+    /// epochs give equal answers to the other queries.
+    fn epoch(&self) -> u64;
+}
+
+/// The last restore search of a waiting request (see
+/// [`GroupedPrefixCoordinator::plan_restore`]).
+#[derive(Debug, Default)]
+pub(crate) struct RestoreSearch {
+    /// The G1 hit stamp, the tier epoch and the local hit of the search.
+    stamp: Option<(GroupedHitStamp, u64, usize)>,
+    found: Option<(super::grouped::GroupedOverlay, GroupedHit)>,
 }
 
 /// Reconciles spec-group hits and reserves all groups in profile order.
@@ -1353,13 +1393,29 @@ impl GroupedPrefixCoordinator {
         spec: &SpecGroup,
         max: usize,
     ) -> (Vec<usize>, usize) {
+        self.full_attention_hit_from(pool, lease, spec, max, 0)
+    }
+
+    /// [`Self::full_attention_hit`] when the first `known` blocks are known to
+    /// hit, which it does not probe again.
+    fn full_attention_hit_from(
+        &self,
+        pool: &GroupedBlockPool,
+        lease: &BlockRequestLease,
+        spec: &SpecGroup,
+        max: usize,
+        known: usize,
+    ) -> (Vec<usize>, usize) {
         let block = spec.block;
         let alignment = self.rules.alignment;
         let hits = |tokens: usize| Self::spec_resident(pool, lease, spec, tokens);
-        let mut ends: Vec<usize> = (1..=max / block)
-            .map(|i| i * block)
-            .take_while(|&end| hits(end))
-            .collect();
+        let known = known.min(max / block);
+        let mut ends: Vec<usize> = (1..=known).map(|i| i * block).collect();
+        ends.extend(
+            (known + 1..=max / block)
+                .map(|i| i * block)
+                .take_while(|&end| hits(end)),
+        );
         let mut tokens = ends.len() * block;
         if alignment < block {
             let top = (tokens + block - alignment).min(max / alignment * alignment);
@@ -1445,7 +1501,28 @@ impl GroupedPrefixCoordinator {
         hit: &GroupedHit,
         prompt_tokens: usize,
     ) -> usize {
-        self.blocks_to_allocate(pool, hit, hit.tokens, prompt_tokens, prompt_tokens, true)
+        self.admission_blocks_of(pool, hit, prompt_tokens, prompt_tokens)
+    }
+
+    /// [`Self::admission_blocks`] for `known_tokens` of a request whose
+    /// original prompt has `prompt` tokens. vLLM main selects the prefill
+    /// checkpoint from the original prompt, also for a resumed request.
+    pub(crate) fn admission_blocks_of(
+        &self,
+        pool: &GroupedBlockPool,
+        hit: &GroupedHit,
+        known_tokens: usize,
+        prompt: usize,
+    ) -> usize {
+        self.blocks_to_allocate(
+            pool,
+            hit,
+            hit.tokens,
+            known_tokens,
+            known_tokens,
+            prompt,
+            true,
+        )
     }
 
     /// `admission_blocks` of a decode rank that loads a P/D handoff on top of
@@ -1460,7 +1537,15 @@ impl GroupedPrefixCoordinator {
         loaded_tokens: usize,
         prompt_tokens: usize,
     ) -> usize {
-        self.blocks_to_allocate(pool, hit, loaded_tokens, prompt_tokens, prompt_tokens, true)
+        self.blocks_to_allocate(
+            pool,
+            hit,
+            loaded_tokens,
+            prompt_tokens,
+            prompt_tokens,
+            prompt_tokens,
+            true,
+        )
     }
 
     /// The blocks of vLLM's second test in `allocate_slots` for the tokens of
@@ -1480,6 +1565,7 @@ impl GroupedPrefixCoordinator {
             hit,
             loaded_tokens,
             loaded_tokens,
+            prompt_tokens,
             prompt_tokens,
             false,
         )
@@ -1518,6 +1604,7 @@ impl GroupedPrefixCoordinator {
     /// up to `target`, counting inactive hit blocks again: vLLM's second test
     /// in `allocate_slots`, on the chunk and without the admission cap of a
     /// sliding window (`mgr:558-576`). `prefill_end` is that of `allocate`.
+    #[cfg(test)]
     pub(crate) fn first_allocation_blocks(
         &self,
         pool: &GroupedBlockPool,
@@ -1525,7 +1612,20 @@ impl GroupedPrefixCoordinator {
         prefill_end: usize,
         target: usize,
     ) -> usize {
-        self.blocks_to_allocate(pool, hit, hit.tokens, target, prefill_end, false)
+        self.first_allocation_blocks_of(pool, hit, prefill_end, target, prefill_end)
+    }
+
+    /// [`Self::first_allocation_blocks`] for a request of `prompt` tokens,
+    /// whose prefill checkpoint vLLM main selects from the prompt.
+    pub(crate) fn first_allocation_blocks_of(
+        &self,
+        pool: &GroupedBlockPool,
+        hit: &GroupedHit,
+        prefill_end: usize,
+        target: usize,
+        prompt: usize,
+    ) -> usize {
+        self.blocks_to_allocate(pool, hit, hit.tokens, target, prefill_end, prompt, false)
     }
 
     /// vLLM's `get_num_blocks_to_allocate` for the first `tokens` tokens of a
@@ -1540,6 +1640,7 @@ impl GroupedPrefixCoordinator {
         computed: usize,
         tokens: usize,
         prefill_end: usize,
+        prompt: usize,
         admission_cap: bool,
     ) -> usize {
         let rules = &self.rules;
@@ -1597,12 +1698,242 @@ impl GroupedPrefixCoordinator {
                         computed,
                         tokens,
                         prefill_end,
+                        prompt,
                     )
                 }
                 GroupRuleKind::Ring => 1,
             };
         }
         total
+    }
+
+    /// The keys of every block that `hit` holds, in group order.
+    fn hit_keys(hit: &GroupedHit) -> Vec<CacheKey> {
+        Self::hit_key_iter(hit).collect()
+    }
+
+    /// [`Self::hit_keys`] without collecting them.
+    fn hit_key_iter(hit: &GroupedHit) -> impl Iterator<Item = CacheKey> + '_ {
+        hit.per_group.iter().flat_map(|blocks| {
+            let (keys, state): (&[Option<CacheKey>], Option<CacheKey>) = match blocks {
+                GroupHitBlocks::Attention(keys) | GroupHitBlocks::Window { keys, .. } => {
+                    (keys, None)
+                }
+                GroupHitBlocks::State(key) => (&[], *key),
+                // A decode rank drops this block without holding it.
+                GroupHitBlocks::DroppedState { .. } | GroupHitBlocks::None => (&[], None),
+            };
+            keys.iter().flatten().copied().chain(state)
+        })
+    }
+
+    /// The restore that a host tier `tier` offers a waiting request whose
+    /// local hit ends at `local` of its `known` tokens: the hit over the keys
+    /// of G1 and the tier together, found by the rules of a G1 hit, as vLLM's
+    /// offloading connector looks up every group at the hit end
+    /// (`offloading/scheduler.py` `_lookup_complete_chunks`,
+    /// `_lookup_partial_tail_hit`). Returns the hit's tokens, the keys of its
+    /// blocks that G1 holds and those that the tier holds alone, and the blocks of
+    /// the whole prompt, or `None` when the tier extends no hit or G1 cannot
+    /// take the whole prompt with the restored blocks, as vLLM's whole-prompt
+    /// test refuses it. `reserved` blocks of free G1 are already promised to
+    /// other restores. The pool is unchanged.
+    ///
+    /// `search` keeps the hit of the last call for the request. While the
+    /// keys of G1 and the tier and the request's tokens stay the same, a
+    /// call reuses it and only counts the blocks again, which the activity of
+    /// G1's blocks can change.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_restore(
+        &self,
+        pool: &mut GroupedBlockPool,
+        lease: &BlockRequestLease,
+        known: usize,
+        local: usize,
+        tier: &dyn GroupedTierView,
+        reserved: usize,
+        search: &mut RestoreSearch,
+    ) -> Option<(usize, Vec<CacheKey>, Vec<CacheKey>, usize)> {
+        match self.plan_restore_with(pool, lease, known, local, tier, reserved, search, &|_| {
+            false
+        })? {
+            RestorePlan::Ready {
+                hit_tokens,
+                resident,
+                restored,
+                need,
+            } => Some((hit_tokens, resident, restored, need)),
+            RestorePlan::Busy => unreachable!("no key is loading"),
+        }
+    }
+
+    /// [`Self::plan_restore`], which waits when a key that it would restore
+    /// is `loading`. It checks that before it collects any key.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_restore_with(
+        &self,
+        pool: &mut GroupedBlockPool,
+        lease: &BlockRequestLease,
+        known: usize,
+        local: usize,
+        tier: &dyn GroupedTierView,
+        reserved: usize,
+        search: &mut RestoreSearch,
+        loading: &dyn Fn(CacheKey) -> bool,
+    ) -> Option<RestorePlan> {
+        let stamp = (self.hit_stamp(pool, known), tier.epoch(), local);
+        if search.stamp != Some(stamp) {
+            search.found = self.search_restore(pool, lease, known, local, tier);
+            search.stamp = Some(stamp);
+        }
+        let (overlay, hit) = search.found.as_mut()?;
+        let rules = &self.rules;
+        pool.overlay = Some(std::mem::take(overlay));
+        // An overlay state block lands in a block of its own. Count them
+        // without collecting keys: a plan refused for capacity takes none.
+        let restored_states = hit
+            .per_group
+            .iter()
+            .zip(&rules.groups)
+            .filter(|&(blocks, rule)| {
+                rule.kind == GroupRuleKind::State
+                    && matches!(blocks, GroupHitBlocks::State(Some(key)) if pool.pool.key_hit(*key).is_none())
+            })
+            .count();
+        let need =
+            self.admission_blocks_of(pool, hit, known, lease.prompt_tokens) + restored_states;
+        *overlay = pool.overlay.take().expect("installed above");
+        let free = pool.capacity_blocks() - pool.active_blocks();
+        if need + reserved > free {
+            return None;
+        }
+        if Self::hit_key_iter(hit).any(|key| pool.pool.key_hit(key).is_none() && loading(key)) {
+            return Some(RestorePlan::Busy);
+        }
+        let (resident, restored): (Vec<_>, Vec<_>) =
+            Self::hit_key_iter(hit).partition(|key| pool.pool.key_hit(*key).is_some());
+        Some(RestorePlan::Ready {
+            hit_tokens: hit.tokens,
+            resident,
+            restored,
+            need,
+        })
+    }
+
+    /// The search of [`Self::plan_restore`]: the keys that the tier adds to
+    /// G1 and the hit over both, when it extends the local hit.
+    fn search_restore(
+        &self,
+        pool: &mut GroupedBlockPool,
+        lease: &BlockRequestLease,
+        known: usize,
+        local: usize,
+        tier: &dyn GroupedTierView,
+    ) -> Option<(super::grouped::GroupedOverlay, GroupedHit)> {
+        let rules = &self.rules;
+        let mut top = known.checked_sub(1)?;
+        let mut overlay = super::grouped::GroupedOverlay::default();
+        // No hit passes the first block that a full-attention group misses in
+        // both tiers. Walk those groups first, each to its miss, to bound the
+        // others, and keep how many leading blocks each holds.
+        let mut held_blocks = vec![usize::MAX; rules.groups.len()];
+        for (g, rule) in rules.groups.iter().enumerate() {
+            if rule.cacheable && rule.kind == GroupRuleKind::FullAttention {
+                held_blocks[g] =
+                    self.overlay_group(pool, lease, tier, g, local, true, &mut top, &mut overlay);
+            }
+        }
+        for (g, rule) in rules.groups.iter().enumerate() {
+            if rule.cacheable && rule.kind != GroupRuleKind::FullAttention {
+                self.overlay_group(pool, lease, tier, g, local, false, &mut top, &mut overlay);
+            }
+        }
+        if overlay.keys.is_empty() {
+            return None;
+        }
+        pool.overlay = Some(overlay);
+        // The hit search starts past the blocks that the walk found held.
+        let first_full = rules
+            .specs
+            .first()
+            .filter(|spec| spec.kind == GroupRuleKind::FullAttention)
+            .map(|spec| {
+                let held = spec.groups.iter().map(|&g| held_blocks[g]).min();
+                let max = (known - 1) / rules.alignment * rules.alignment;
+                self.full_attention_hit_from(pool, lease, spec, max, held.unwrap_or(0))
+            });
+        let hit = self.common_hit(pool, lease, known, first_full, None);
+        let overlay = pool.overlay.take().expect("installed above");
+        (hit.tokens > local).then_some((overlay, hit))
+    }
+
+    /// Add to `overlay` the keys of group `g` that `tier` holds and G1 lacks,
+    /// from the block of the local hit end `local` (from 0 for a window) up
+    /// to `top`: each block's own key and the keys listed inside it. With
+    /// `stop_at_miss`, stop at the first block that both tiers miss and lower
+    /// `top` to its end. Returns the leading blocks that G1 or the tier holds.
+    #[allow(clippy::too_many_arguments)]
+    fn overlay_group(
+        &self,
+        pool: &GroupedBlockPool,
+        lease: &BlockRequestLease,
+        tier: &dyn GroupedTierView,
+        g: usize,
+        local: usize,
+        stop_at_miss: bool,
+        top: &mut usize,
+        overlay: &mut super::grouped::GroupedOverlay,
+    ) -> usize {
+        let rule = &self.rules.groups[g];
+        let (group, block) = (key_group(g), rule.block);
+        let in_g1 = |hash| {
+            pool.pool
+                .key_hit(CacheKey::Grouped { group, hash })
+                .is_some()
+        };
+        let mut b = match rule.kind {
+            // A window reaches below the local hit.
+            GroupRuleKind::SlidingWindow { .. } => 0,
+            _ => local / block,
+        };
+        while b <= *top / block {
+            let start = b * block;
+            let mut held = false;
+            if let Some(hash) = lease
+                .prefix_hash_at(start + block)
+                .filter(|_| start + block <= *top)
+            {
+                held = in_g1(hash);
+                if !held && tier.resident(group, hash) {
+                    overlay.keys.insert((group, hash));
+                    held = true;
+                }
+            }
+            if let Some(first) = lease.prefix_hash_at(start + self.rules.hash_block) {
+                for &(offset, _) in tier.offsets(group, first) {
+                    let at = start + offset as usize;
+                    if at <= *top
+                        && let Some(hash) = lease.prefix_hash_at(at)
+                        && !in_g1(hash)
+                        && tier.resident(group, hash)
+                    {
+                        overlay.keys.insert((group, hash));
+                        overlay
+                            .in_block
+                            .entry((group, first))
+                            .or_default()
+                            .push(offset);
+                    }
+                }
+            }
+            if stop_at_miss && !held {
+                *top = (*top).min(start + block);
+                return b;
+            }
+            b += 1;
+        }
+        b
     }
 
     /// Pin every hit block before any allocation (`coord:265-282`,
@@ -1614,18 +1945,7 @@ impl GroupedPrefixCoordinator {
         hit: &GroupedHit,
     ) -> Result<(), ()> {
         debug_assert!(!lease.allocated, "a hit is pinned before any allocation");
-        let keys: Vec<CacheKey> = hit
-            .per_group
-            .iter()
-            .flat_map(|blocks| match blocks {
-                GroupHitBlocks::Attention(keys) | GroupHitBlocks::Window { keys, .. } => {
-                    keys.iter().flatten().copied().collect()
-                }
-                GroupHitBlocks::State(key) => key.iter().copied().collect(),
-                // A decode rank drops this block without holding it.
-                GroupHitBlocks::DroppedState { .. } | GroupHitBlocks::None => Vec::new(),
-            })
-            .collect();
+        let keys = Self::hit_keys(hit);
         if keys.is_empty() {
             return Ok(());
         }
@@ -1692,6 +2012,7 @@ impl GroupedPrefixCoordinator {
     /// the window blocks go (v0.31 `mgr:549-556`, v0.32 `mgr:552-559`, v0.33
     /// `mgr:561-568`). An aggregate worker supplies its scheduler step for
     /// state retention. P/D workers retire state on the processed count.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn allocate(
         &mut self,
@@ -1703,10 +2024,48 @@ impl GroupedPrefixCoordinator {
         processed: usize,
         aggregate_step: Option<u64>,
     ) -> bool {
+        self.allocate_with_prompt(
+            pool,
+            lease,
+            prefill_end,
+            prefill_end,
+            computed_before,
+            target,
+            processed,
+            aggregate_step,
+        )
+    }
+
+    /// [`Self::allocate`] for a request of `prompt` tokens. A decode step
+    /// from a scheduler-block boundary pins a state group's block there only
+    /// when the free-time rule can cache it: the boundary lies past the
+    /// group's block of the prompt's end (see [`Self::cache_decode_resume`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn allocate_with_prompt(
+        &mut self,
+        pool: &mut GroupedBlockPool,
+        lease: &mut GroupedBlockLease,
+        prompt: usize,
+        prefill_end: usize,
+        computed_before: usize,
+        target: usize,
+        processed: usize,
+        aggregate_step: Option<u64>,
+    ) -> bool {
         // The blocks can change here, so the step's `finalize` has to run.
         lease.quiet_until = 0;
+        // vLLM main holds the state that a step leaves on a boundary of the
+        // scheduler block past the block of the original prompt's end
+        // (`MambaManager._decode_resume_block_idx`), also while a resumed
+        // request recomputes toward its prefill end. Each state group applies
+        // the prompt-block test below.
+        let resume_at = (self.rules.version == VllmRuleVersion::Main5a6706eb
+            && computed_before > 0
+            && computed_before.is_multiple_of(self.rules.scheduler_block))
+        .then_some(computed_before);
         let fresh = self.plan_allocation(
             lease,
+            prompt,
             prefill_end,
             computed_before,
             target,
@@ -1731,6 +2090,7 @@ impl GroupedPrefixCoordinator {
                 }
                 (Plan::HoldHit, GroupLease::State(_)) => {}
                 (Plan::State(plan), GroupLease::State(state)) => {
+                    let block = self.rules.groups[g].block;
                     self.state.apply_group(
                         &mut pool.pool,
                         self.state.group(g),
@@ -1738,6 +2098,7 @@ impl GroupedPrefixCoordinator {
                         plan,
                         computed_before,
                         aggregate_step,
+                        resume_at.is_some_and(|at| at / block > prompt / block),
                         &mut reservation,
                     );
                 }
@@ -1759,9 +2120,11 @@ impl GroupedPrefixCoordinator {
     /// that vLLM frees before it allocates into `releases`, and the fresh
     /// blocks in all as the result. The plan changes the lease but not the
     /// pool.
+    #[allow(clippy::too_many_arguments)]
     fn plan_allocation(
         &mut self,
         lease: &mut GroupedBlockLease,
+        prompt: usize,
         prefill_end: usize,
         computed_before: usize,
         target: usize,
@@ -1827,7 +2190,8 @@ impl GroupedPrefixCoordinator {
                         aggregate_step,
                         releases,
                     );
-                    let state_plan = group.plan(state, first, computed_before, target, prefill_end);
+                    let state_plan =
+                        group.plan(state, first, computed_before, target, prefill_end, prompt);
                     fresh += state_plan.fresh_states();
                     Plan::State(state_plan)
                 }
@@ -1917,7 +2281,7 @@ impl GroupedPrefixCoordinator {
                         let group = self.state.group(rule_index);
                         if lease.pending_local_hit && state.hit.is_some() {
                             group
-                                .plan(state, true, computed, tokens, prompt)
+                                .plan(state, true, computed, tokens, prompt, prompt)
                                 .fresh_states()
                         } else {
                             group.remaining_blocks(state, computed, tokens, prompt)
@@ -2088,6 +2452,49 @@ impl GroupedPrefixCoordinator {
             rules.quiet_until(lease, prompt.max(junction.unwrap_or(0)), computed_after);
     }
 
+    /// vLLM main caches the decode state of each Mamba group at the latest
+    /// scheduler-block boundary of the `processed` tokens when it frees a
+    /// request, when the state lies past the block of the prompt's end and
+    /// the request's hashes cover it (`MambaManager.cache_blocks_on_free`,
+    /// `_decode_resume_block_idx`). The state is the one held at a crossed
+    /// boundary, or the running block when the last step ended on the
+    /// boundary and no later step crossed it. Call before `release_request`.
+    pub(crate) fn cache_decode_resume(
+        &mut self,
+        pool: &mut GroupedBlockPool,
+        lease: &mut GroupedBlockLease,
+        request: &BlockRequestLease,
+        prompt: usize,
+        processed: usize,
+    ) {
+        if self.rules.version != VllmRuleVersion::Main5a6706eb {
+            return;
+        }
+        let boundary = processed / self.rules.scheduler_block * self.rules.scheduler_block;
+        // A decode state is published in G1 only: vLLM's offloading connector
+        // stores prompt blocks, so G2 receives no store for it.
+        let mark = pool.pool.grouped_publication_count();
+        for (g, group) in lease.groups.iter_mut().enumerate() {
+            let GroupLease::State(state) = group else {
+                continue;
+            };
+            let block = self.rules.groups[g].block;
+            let id = match state.resume {
+                Some((id, pos)) if pos == boundary => Some(id),
+                _ if processed == boundary => state.blocks.working,
+                _ => None,
+            };
+            if boundary / block > prompt / block
+                && let Some(id) = id
+                && pool.is_private(id)
+                && let Some(key) = grouped_key(g, request.prefix_hash_at(boundary))
+            {
+                pool.cache(id, key);
+            }
+        }
+        pool.pool.forget_grouped_publications_after(mark);
+    }
+
     /// Release every block in group order, each group tail first, as vLLM
     /// frees its managers in group order (`coord:387-395`, `single:581-589`,
     /// `pool:777-808`). A cached copy stays in the inactive LRU.
@@ -2117,6 +2524,21 @@ impl GroupedPrefixCoordinator {
         lease.pending_local_hit = false;
         lease.quiet_until = 0;
     }
+}
+
+/// What [`GroupedPrefixCoordinator::plan_restore_with`] offers.
+pub(crate) enum RestorePlan {
+    /// The hit's tokens, the keys that G1 holds and those that the tier
+    /// restores, and the blocks of the whole prompt.
+    Ready {
+        #[cfg_attr(not(test), allow(dead_code))]
+        hit_tokens: usize,
+        resident: Vec<CacheKey>,
+        restored: Vec<CacheKey>,
+        need: usize,
+    },
+    /// A key that it would restore is loading.
+    Busy,
 }
 
 #[derive(Debug)]

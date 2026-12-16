@@ -255,10 +255,13 @@ class HiCacheConfig(StrictModel):
 
 class HostOffloadConfig(StrictModel):
     """Native G2. ``dp_rank_local`` gives each DP rank its own cache; ``cluster_shared``
-    is one deployment-wide pool whose ``num_host_blocks`` is the pool total."""
+    is one deployment-wide pool whose ``num_host_blocks`` is the pool total.
+    ``capacity_gb_per_gpu`` sizes it from host memory per GPU instead: Rust resolves the
+    blocks of each DP rank, and each rank that joins a shared pool adds its share."""
 
     scope: Literal["dp_rank_local", "cluster_shared"] = "dp_rank_local"
-    num_host_blocks: PositiveInt
+    num_host_blocks: PositiveInt | None = None
+    capacity_gb_per_gpu: PositiveFloat | None = None
     d2h_bandwidth_gbps: NonNegativeFloat = 32.0
     h2d_bandwidth_gbps: NonNegativeFloat = 32.0
     shared_d2h_bandwidth_gbps: NonNegativeFloat = 80.0
@@ -278,6 +281,8 @@ class HostOffloadConfig(StrictModel):
 
     @model_validator(mode="after")
     def _validate_connector(self) -> HostOffloadConfig:
+        if (self.num_host_blocks is None) == (self.capacity_gb_per_gpu is None):
+            raise ValueError("host_offload requires exactly one of num_host_blocks and capacity_gb_per_gpu")
         if self.connector != "offloading_v0_24" and self.scope != "dp_rank_local":
             raise ValueError("host_offload.connector other than offloading_v0_24 requires scope dp_rank_local")
         return self
@@ -286,6 +291,9 @@ class HostOffloadConfig(StrictModel):
     def _omit_default_scope_controls(self, handler: Any) -> dict[str, Any]:
         # Keep the pre-scope descriptor shape unless these controls are used.
         payload = handler(self)
+        for name in ("num_host_blocks", "capacity_gb_per_gpu"):
+            if payload.get(name) is None:
+                payload.pop(name, None)
         for name in (
             "scope",
             "shared_d2h_bandwidth_gbps",
@@ -1914,16 +1922,6 @@ def _validate_fpm_profile(engine, modes: set[str], backends: set[str]) -> None:
                 if engine.nextn or engine.speculation is not None:
                     raise ValueError("grouped FPM cache supports only vLLM without speculative decoding")
                 cache = worker.kv_cache
-                # vLLM 0.33.0 holds prefills at attention DP size 1 too, with prefix caching on or off. A prefill or
-                # decode rank gets the P/D text first, as the Rust gate gives it, whose remedy holds with prefix
-                # caching off too.
-                if (
-                    pd_pair
-                    and role != "aggregated"
-                    and backend_version == "0.33.0"
-                    and worker.scheduler.prefill_schedule_interval != 1
-                ):
-                    raise ValueError(GROUPED_PD_INTERVAL_TEXT)
                 if cache.prefix_caching:
                     grouped_prefix_caching_requirements(
                         deployment,
@@ -1933,13 +1931,18 @@ def _validate_fpm_profile(engine, modes: set[str], backends: set[str]) -> None:
                         max_batched_tokens=worker.scheduler.max_batched_tokens,
                         pd_rank=pd_pair and role != "aggregated",
                     )
-                    if backend_version == "0.33.0" and worker.scheduler.prefill_schedule_interval != 1:
+                if cache.g3_offload is not None or cache.kvcr is not None:
+                    raise ValueError("grouped FPM cache supports host_offload, not g3_offload or kvcr")
+                if cache.host_offload is not None:
+                    if not cache.prefix_caching:
+                        raise ValueError("grouped FPM cache host_offload requires prefix_caching: true")
+                    if role == "decode":
+                        raise ValueError("grouped FPM cache host_offload supports aggregated and prefill workers only")
+                    if cache.host_offload.connector != "offloading_v0_24":
                         raise ValueError(
-                            "grouped prefix caching on vLLM 0.33.0 requires prefill_schedule_interval=1; vLLM 0.33.0 "
-                            "holds prefills at attention DP size 1 too, and replay does not model that"
+                            "grouped FPM cache host_offload follows the grouped offloading rules; "
+                            "leave host_offload.connector unset"
                         )
-                if cache.host_offload is not None or cache.g3_offload is not None:
-                    raise ValueError("grouped FPM cache supports only HBM; host and G3 offload are unsupported")
                 if cache.capacity.type == "fixed" or cache.bytes_per_token != "auto":
                     raise ValueError(
                         "grouped FPM cache uses profile groups and a byte budget, not fixed blocks or bytes_per_token"
@@ -1977,15 +1980,19 @@ def require_runtime_version(memory, *, backend_version: str | None, feature: str
     grouped feature in the message.
     """
     recorded = None if memory is None else memory.runtime_framework_version
-    if recorded is not None and (recorded.partition("+")[0] if feature == "P/D" else recorded) != backend_version:
+    # P/D compares the release, except for a label that names its build after `+`, such as vLLM main.
+    release_only = feature == "P/D" and "+" not in (backend_version or "")
+    if recorded is not None and (recorded.partition("+")[0] if release_only else recorded) != backend_version:
         raise ValueError(
             f"grouped FPM cache {feature} requires runtime_memory.runtime_framework_version ({recorded}) to equal "
             f"the deployment's backend_version ({backend_version})"
         )
 
 
+# The vLLM main build 5a6706eb, a row of its own in the Rust rule table.
+VLLM_MAIN_5A6706EB = "0.36.0rc1.dev97+g5a6706eb7"
 # The vLLM versions whose grouped prefix-caching rules the Rust rule table holds.
-GROUPED_PREFIX_CACHING_VERSIONS = ("0.31.0", "0.32.0", "0.33.0")
+GROUPED_PREFIX_CACHING_VERSIONS = ("0.31.0", "0.32.0", "0.33.0", VLLM_MAIN_5A6706EB)
 
 
 class GroupedTransferUnsupported(ValueError):
@@ -2038,7 +2045,9 @@ def grouped_prefix_caching_requirements(
     if memory is None or memory.enable_prefix_caching is not True or memory.hash_block_size_tokens is None:
         raise GroupedPrefixEvidenceError(f"grouped FPM cache requires {field}=false for cold replay")
     if backend_version not in GROUPED_PREFIX_CACHING_VERSIONS:
-        raise ValueError("grouped FPM cache prefix caching is modeled for vLLM 0.31.0, 0.32.0 and 0.33.0 only")
+        raise ValueError(
+            f"grouped FPM cache prefix caching is modeled for vLLM 0.31.0, 0.32.0, 0.33.0 and {VLLM_MAIN_5A6706EB} only"
+        )
     if any(group.prefix_cacheable is None for group in groups):
         raise GroupedPrefixEvidenceError(
             "grouped FPM cache prefix caching requires every cache group to declare prefix_cacheable; "
@@ -2096,11 +2105,9 @@ def grouped_prefix_caching_requirements(
     return hash_block
 
 
-GROUPED_PD_VERSIONS = ("0.31.0", "0.32.0", "0.33.0")
-GROUPED_PD_VERSION_TEXT = "grouped FPM cache P/D is modeled for vLLM 0.31.0, 0.32.0 and 0.33.0 only"
-GROUPED_PD_INTERVAL_TEXT = (
-    "grouped FPM cache P/D on vLLM 0.33.0 requires prefill_schedule_interval=1; vLLM 0.33.0 holds prefills at "
-    "attention DP size 1 too, and replay does not model that"
+GROUPED_PD_VERSIONS = ("0.31.0", "0.32.0", "0.33.0", VLLM_MAIN_5A6706EB)
+GROUPED_PD_VERSION_TEXT = (
+    f"grouped FPM cache P/D is modeled for vLLM 0.31.0, 0.32.0, 0.33.0 and {VLLM_MAIN_5A6706EB} only"
 )
 GROUPED_PD_REPLAY_WINDOW_TEXT = (
     "kv_cache_groups with worker_type=prefill or decode do not model a sliding-window attention group with "
@@ -2153,6 +2160,8 @@ def grouped_pd_pair_requirement(
         or prefill_deployment.tp != decode_deployment.tp
         or prefill.cache_groups != decode.cache_groups
     ):
+        # vLLM main's NIXL pull reshards across TP and block sizes, but replay prices a handoff with one cache
+        # geometry on both sides; attention DP may differ.
         return "equal tensor parallelism and identical cache groups"
     if requirement := sender.requirement(receiver):
         return requirement
@@ -2207,9 +2216,16 @@ def require_grouped_transfer_auto(kv_transfer) -> None:
         raise ValueError("grouped FPM cache derives kv_transfer.bytes_per_token from its cache groups; set it to auto")
 
 
-def grouped_pd_transfer_evidence(groups) -> None:
-    """Require the declared per-group transfer sizes of a P/D pair."""
-    if any(group.prefix_cacheable is None or group.transfer_bytes_per_block is None for group in groups):
+def grouped_pd_transfer_evidence(groups, *, derive_bytes: bool = False) -> None:
+    """Require the declared per-group transfer sizes of a P/D pair.
+
+    With ``derive_bytes`` (vLLM main 5a6706eb), a group without ``transfer_bytes_per_block`` moves its page; the Rust
+    transfer rules derive it.
+    """
+    if any(
+        group.prefix_cacheable is None or (group.transfer_bytes_per_block is None and not derive_bytes)
+        for group in groups
+    ):
         raise GroupedTransferEvidenceError(
             "grouped FPM cache P/D requires every cache group to declare prefix_cacheable and "
             "transfer_bytes_per_block; set both on each cache group of the profile, with the transfer_bytes_per_block "
@@ -2252,7 +2268,7 @@ def grouped_pd_transfer_geometry(deployment, *, backend_version: str | None) -> 
         raise ValueError(GROUPED_PD_VERSION_TEXT)
     require_runtime_version(deployment.resources.runtime_memory, backend_version=backend_version, feature="P/D")
     groups = deployment.resources.cache_groups
-    grouped_pd_transfer_evidence(groups)
+    grouped_pd_transfer_evidence(groups, derive_bytes=backend_version == VLLM_MAIN_5A6706EB)
 
 
 def _validate_prediction_prefix_match_unit(engine: EnginePredictionConfig) -> None:
@@ -2692,7 +2708,12 @@ def _validate_recommendation_host_offload(engine: EngineRecommendationConfig) ->
                 f"prefill={prefill.timing.type!r}, decode={decode.timing.type!r}"
             )
         # The pool's capacity and shared links are single deployment values.
-        for field in ("num_host_blocks", "shared_d2h_bandwidth_gbps", "shared_h2d_bandwidth_gbps"):
+        for field in (
+            "num_host_blocks",
+            "capacity_gb_per_gpu",
+            "shared_d2h_bandwidth_gbps",
+            "shared_h2d_bandwidth_gbps",
+        ):
             prefill_value = getattr(prefill.kv_cache.host_offload, field)
             decode_value = getattr(decode.kv_cache.host_offload, field)
             if prefill_value != decode_value:

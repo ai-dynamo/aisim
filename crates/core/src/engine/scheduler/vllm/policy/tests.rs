@@ -175,7 +175,7 @@ mod vllm {
             &mut request.sequence,
             &mut request.lease,
         );
-        manager.preempt_native(owner, &mut request.lease);
+        manager.preempt_native(owner, &mut request.lease, 0);
 
         let raw = manager.get_native_prefill_cost(&request.sequence, &request.lease);
         assert_eq!(raw.cached_tokens, 8);
@@ -381,7 +381,7 @@ mod vllm {
         let mut cached = native_sequence(cached_owner, 0..8, 1, true);
         allocate_and_finalize(&mut manager, cached_owner, &mut cached, 8);
         let RequestKvState { lease, .. } = cached;
-        manager.finish_native(cached_owner, lease);
+        manager.finish_native(cached_owner, lease, 0);
 
         let active_owner = Uuid::from_u128(771);
         let mut active = native_sequence(active_owner, 100..104, 1, true);

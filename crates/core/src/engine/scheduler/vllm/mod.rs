@@ -8,6 +8,7 @@
 
 mod core;
 mod g3_offload;
+mod grouped_g2;
 mod host_offload;
 mod interface;
 mod kvcr;
@@ -25,6 +26,12 @@ mod tests;
 
 #[cfg(test)]
 mod grouped_tests;
+
+#[cfg(test)]
+mod grouped_g2_tests;
+
+#[cfg(test)]
+mod grouped_main_tests;
 
 #[cfg(test)]
 mod mtp_offload_tests;

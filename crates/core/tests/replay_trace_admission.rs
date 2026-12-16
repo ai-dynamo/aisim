@@ -168,7 +168,7 @@ fn handoff_conformance_rejects_malformed_trace_arrivals() {
 #[case(true, 24, 10.0, 20.0, 0.0)]
 #[case(true, 24, 10.001, 20.0, 0.0)]
 #[case(true, 40, 9.999, 20.0, 0.0)]
-#[case(true, 40, 10.0, 30.0, 0.0)]
+#[case(true, 40, 10.0, 20.0, 0.0)]
 #[case(false, 24, 10.0, 10.0, 5.0)]
 fn disaggregated_prefill_admits_arrivals_at_the_next_eligible_pass(
     #[case] async_scheduling: bool,

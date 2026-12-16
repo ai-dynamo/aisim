@@ -26,7 +26,8 @@ YAML above always resolves the bytes. A rank with `kv_cache_groups` is the
 exception. It takes the bytes from its groups, and it refuses
 `kv_transfer_bytes_per_token`. The YAML leaves that field out for such a rank.
 A native ReplaySpec with grouped caches needs identical `kv_cache_groups`,
-the same `vllm_version`, equal resolved `tensor_parallel_size`, and
+the same `vllm_version` (0.31.0, 0.32.0, 0.33.0 or
+`0.36.0rc1.dev97+g5a6706eb7`), equal resolved `tensor_parallel_size`, and
 `prefill_context_parallel_size: 1` on both roles. Grouped handoffs do not reshard KV between TP sizes;
 linear pairs may still use different TP sizes.
 
@@ -223,6 +224,34 @@ vLLM v0.32.0
 [`input_processor.py:565-566`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/engine/input_processor.py#L565-L566)
 and vLLM v0.33.0
 [`input_processor.py:565-566`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/engine/input_processor.py#L565-L566).
+
+<a id="vllm-main-5a6706eb-transfers"></a>
+
+On [vLLM main 5a6706eb](kv-cache.md#vllm-main-5a6706eb)
+(`0.36.0rc1.dev97+g5a6706eb7`) the NIXL connector counts the blocks of a
+handoff as vLLM 0.33.0 does: the prefill rank stops one prompt token short
+when a Mamba group caches prefixes, each full-attention group moves the blocks
+of the transferred tokens (a partly filled last block whole), each Mamba group
+moves its running state block, and the decode rank pulls only the blocks that
+its own prefix cache lacks (`nixl/base_scheduler.py`
+`_prefill_backoff`, `get_exchange_clipped_blocks`, `nixl/pull_scheduler.py`
+`get_num_new_matched_tokens`, `kv_cache_manager.py`
+`get_computed_blocks_for_connector`). Its worker makes one region per layer
+and reads a block of a group in the regions of that group's layers only
+(`nixl/base_worker.py` `register_kv_caches`, `_tp_byte_ranges`). So a group
+without `transfer_bytes_per_block` uses its `page_size_bytes` per block.
+This gives the exact payload when the group's layers fill the page. For
+TP-sharded Mamba state, the page size is an upper bound because the connector
+skips padding. Set `transfer_bytes_per_block` to the sum of the bytes that
+the connector transfers for one block of that group's layers on one TP rank.
+vLLM main pulls
+across different TP sizes and block sizes; replay prices a handoff with one
+cache geometry on both roles, so a grouped pair keeps equal TP and identical
+cache groups. Attention DP may differ between the roles. A pair with different
+TP is refused, because a different TP changes the block size that vLLM picks and
+the bytes of each rank. The opt-in `mamba_checkpoint_backoff` connector setting
+is not modeled: the prefill rank always stops one token short.
+
 `transfer_bytes_per_block` is the bytes that vLLM's NIXL connector
 reads for one block of the group on one TP rank, on vLLM 0.31.0, 0.32.0 or
 0.33.0. So the result is the bytes that the connector reads for the request on

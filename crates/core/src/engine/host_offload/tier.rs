@@ -406,6 +406,11 @@ struct Client {
 /// advances the pool. Completions are delivered only to the owning client.
 pub(crate) struct HostTier {
     config: HostTierConfig,
+    /// The blocks each participant of a growing shared pool contributes.
+    shares: FxHashMap<u64, usize>,
+    /// Blocks that retired participants contributed, which the next
+    /// participants take before the pool grows.
+    spare_blocks: usize,
     entries: FxHashMap<HostBlockKey, Entry>,
     /// Includes pinned residents; pending destinations count only in `used_blocks`.
     resident_blocks: usize,
@@ -437,6 +442,9 @@ pub(crate) struct HostTier {
     /// Installed only by detailed replay artifacts; ordinary runs retain no
     /// host-event buffer and allocate no observation payloads.
     observer: Option<Arc<dyn HostOffloadObserver>>,
+    /// The keys removed since the last [`Self::take_removed`], kept only
+    /// once [`Self::record_removals`] asks for them.
+    removed: Option<Vec<HostBlockKey>>,
 }
 
 impl HostTier {
@@ -471,6 +479,8 @@ impl HostTier {
         };
         Ok(Self {
             config,
+            shares: FxHashMap::default(),
+            spare_blocks: 0,
             entries: FxHashMap::default(),
             resident_blocks: 0,
             admitted_blocks: 0,
@@ -487,7 +497,35 @@ impl HostTier {
             current_time_ms: 0.0,
             warned_structurally_unfittable: false,
             observer: None,
+            removed: None,
         })
+    }
+
+    /// Record that `client` contributes `blocks` to a shared pool. The pool
+    /// grows only by what the blocks of retired participants do not cover,
+    /// so that a replacement rank takes its predecessor's memory. With
+    /// `grow` false, the pool already holds the blocks (its first
+    /// participant).
+    pub(crate) fn contribute(&mut self, client: u64, blocks: usize, grow: bool) {
+        if grow {
+            let reused = self.spare_blocks.min(blocks);
+            self.spare_blocks -= reused;
+            self.config.capacity_blocks += blocks - reused;
+        }
+        self.shares.insert(client, blocks);
+    }
+
+    /// Keep the keys that leave the tier, for [`Self::take_removed`].
+    pub(crate) fn record_removals(&mut self) {
+        self.removed.get_or_insert_with(Vec::new);
+    }
+
+    /// The keys that left the tier since the last call.
+    pub(crate) fn take_removed(&mut self) -> Vec<HostBlockKey> {
+        self.removed
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     pub(crate) fn is_shared(&self) -> bool {
@@ -650,6 +688,7 @@ impl HostTier {
             }
         }
         let state = self.clients.remove(&client).unwrap();
+        self.spare_blocks += self.shares.remove(&client).unwrap_or(0);
         for (_, done) in state.done {
             if let CompletedTransfer::Store { blocks, .. } = done
                 && state.holds_completed_sources
@@ -933,6 +972,9 @@ impl HostTier {
             self.resident_blocks -= entry.weight as usize;
             self.used_blocks -= entry.weight as usize;
             self.lru.remove(&mut entry.lru_slot);
+            if let Some(removed) = &mut self.removed {
+                removed.push(*victim);
+            }
             self.observe(HostOffloadObservation {
                 request_id,
                 event: HostOffloadObservationData::Evicted {
@@ -1265,6 +1307,9 @@ impl HostTier {
             self.used_blocks -= entry.weight as usize;
             self.lru.remove(&mut entry.lru_slot);
             self.meta.remove(&key);
+            if let Some(removed) = &mut self.removed {
+                removed.push(key);
+            }
         }
         if let Some(client) = self.clients.get_mut(&transfer.client) {
             client.prepared_stores.retain(|prepared| *prepared != id);
@@ -1918,6 +1963,14 @@ impl HostTier {
     pub(crate) fn last_transfer_end_ms(&self, client: u64) -> Option<f64> {
         self.last_deadline(client)
             .or(self.clients[&client].last_completed_ms)
+    }
+
+    /// The blocks that a transfer copies.
+    #[cfg(test)]
+    pub(crate) fn transfer_blocks(&self, transfer_id: TransferId) -> Option<usize> {
+        self.transfers
+            .get(&transfer_id)
+            .map(|transfer| transfer.blocks.len())
     }
 
     pub(crate) fn has_transfer(&self, transfer_id: TransferId) -> bool {

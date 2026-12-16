@@ -1258,6 +1258,14 @@ where
             // Outputs held from an earlier pass leave before those of a pass
             // that completes now.
             changed |= self.apply_due_emissions()?;
+            // vLLM reads the requests that have arrived before it processes a
+            // pass's outputs and commits its next batch (`engine/core.py`), so
+            // an independent arrival due as a pass ends counts as arriving
+            // while the pass ran. Requests that react to the pass's outputs
+            // become ready while it completes and are released below, after it.
+            changed |= self.release_encoded_arrivals()?;
+            changed |= self.release_ready_arrivals()?;
+            changed |= self.release_tokenized()?;
             let completed = self.apply_worker_completions()?;
             changed |= completed;
             if completed {

@@ -3656,6 +3656,41 @@ Upstream license: https://github.com/vllm-project/vllm/blob/418af607309d819bf091
 Modified by NVIDIA to describe the configuration and resident weights without
 building layers; no GPU implementation or measured timing is copied.
 
+## vLLM offloading connector for hybrid grouped caches
+
+Repository-root `crates/core/src/engine/scheduler/vllm/grouped_g2.rs`,
+`crates/core/src/engine/kv_manager/grouped_prefix.rs` (`plan_restore`),
+`crates/core/src/engine/kv_manager/vllm_backend.rs` (grouped restores, the
+prompt-only store filter and the decode resume state),
+`crates/core/src/engine/kv_manager/state_cache_manager/{align,grouped}.rs`
+(the prompt-end and decode resume states of the vLLM main row),
+`crates/core/src/engine/kv_manager/grouped_transfer.rs` (the derived connector
+bytes of the vLLM main row),
+`crates/core/src/engine/scheduler/rank.rs` (the prefill cadence without data
+parallelism), `crates/core/src/engine/scheduler/vllm/grouped_main_tests.rs`
+and `docs/replay/engine/kv-cache.md` (grouped caches in G2, vLLM main
+5a6706eb) adapt and modify rules of vLLM main at commit
+`5a6706eb7264f6906bc32e39863abf7625d59605`: the per-group complete-chunk and
+partial-tail lookups, the prompt-only stores and the aligned state hand-offs
+of the offloading connector, the NIXL handoff block counts and per-group
+regions, the Mamba reachable boundaries and decode resume state, the Mamba block-aligned prefill split, and the engine core's prefill
+throttle. AISim models them over its own grouped G1 and host tier; no source
+is copied.
+
+- https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
+- https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py
+- https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/on_handoff.py
+- https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/v1/engine/core.py
+- https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/v1/core/kv_cache_coordinator.py
+- https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/v1/core/single_type_kv_cache_manager.py
+- https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/v1/core/sched/scheduler.py
+- https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py
+- https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py
+- https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py
+
+Copyright contributors to the vLLM project. Licensed under Apache-2.0.
+The full license text is reproduced in `LICENSE`.
+
 <!-- BEGIN native wheel notices -->
 ## Native wheel dependencies
 

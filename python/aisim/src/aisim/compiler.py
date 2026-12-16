@@ -1268,19 +1268,15 @@ def _worker_engine_args(
         payload["max_model_len"] = effective_context_length
     if cache.prefix_match_unit is not None:
         payload["prefix_match_unit"] = cache.prefix_match_unit
-    deployment = (
-        fpm_profile_deployment(engine, worker, role)
-        if engine.fpm_profile is not None and (cache.prefix_caching or role != "aggregated")
-        else None
-    )
+    deployment = fpm_profile_deployment(engine, worker, role) if engine.fpm_profile is not None else None
     if deployment is not None and deployment.resources.cache_layout == "grouped":
         if cache.prefix_caching:
             # The rank hashes at the profile's hash_block_size_tokens.
             payload["prefix_match_unit"] = (
                 cache.prefix_match_unit or deployment.resources.runtime_memory.hash_block_size_tokens
             )
-        # The rank follows the grouped rules of the deployment's backend_version: the prefix-caching rules, and on a
-        # prefill or decode rank also the transfer rules.
+        # The rank follows the grouped rules of the deployment's backend_version: the prefix-caching rules, on a
+        # prefill or decode rank also the transfer rules, and with prefix caching off still the prefill cadence.
         payload["vllm_version"] = deployment.backend_version
     if cache.state_cache is not None:
         payload["state_cache"] = {"bytes_per_request": cache.state_cache.bytes_per_request}
@@ -1446,7 +1442,9 @@ def _worker_engine_args(
         if engine.nextn_acceptance_sampling != "independent":
             payload["nextn_acceptance_sampling"] = engine.nextn_acceptance_sampling
     host_offload = cache.host_offload
-    if host_offload is not None or cache.hicache is not None:
+    grouped = deployment is not None and deployment.resources.cache_layout == "grouped"
+    # A grouped rank's G2 block is one page of its cache groups.
+    if (host_offload is not None and not grouped) or cache.hicache is not None:
         payload["kv_cache_bytes_per_token"] = _resolve_kv_bytes_per_token(
             engine,
             worker,

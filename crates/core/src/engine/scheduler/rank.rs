@@ -89,8 +89,14 @@ pub struct SchedulerRank {
     forward_batch: Option<RankForwardBatch>,
     /// Steps between the prefill cadence steps of an attention-DP group.
     prefill_schedule_interval: usize,
+    /// Whether the cadence also holds prefills without data parallelism.
+    throttles_without_dp: bool,
     /// Whether the prepared group step defers new prefills.
     throttle_prefills: bool,
+    /// The passes that scheduled tokens since the rank started. Without data
+    /// parallelism vLLM's cadence counts these (`num_executed_steps`), which
+    /// an idle engine does not reset, unlike a DP wave.
+    executed_steps: u64,
     /// vLLM `launch`: outputs the engine loop has not returned yet.
     held_outputs: Option<HeldOutputs>,
     afd_request_kv_capacity: Option<(usize, WorkerType)>,
@@ -318,7 +324,9 @@ impl SchedulerRank {
             capture_forward_batches: false,
             forward_batch: None,
             prefill_schedule_interval,
+            throttles_without_dp: throttles_without_dp(config),
             throttle_prefills: false,
+            executed_steps: 0,
             held_outputs: config.launch.map(|_| HeldOutputs::default()),
             afd_request_kv_capacity: None,
         })
@@ -348,7 +356,9 @@ impl SchedulerRank {
             capture_forward_batches: false,
             forward_batch: None,
             prefill_schedule_interval: config.prefill_schedule_interval,
+            throttles_without_dp: throttles_without_dp(config),
             throttle_prefills: false,
+            executed_steps: 0,
             held_outputs: None,
             afd_request_kv_capacity: None,
         })
@@ -556,10 +566,16 @@ impl RankEngine for SchedulerRank {
     }
 
     fn prepare_group_pass(&mut self, wave_step: u64, dp_size: std::num::NonZeroU32) {
+        let step = if dp_size.get() == 1 {
+            self.executed_steps
+        } else {
+            wave_step
+        };
         self.throttle_prefills = super::interface::throttles_prefills(
-            wave_step,
+            step,
             dp_size.get(),
             self.prefill_schedule_interval,
+            self.throttles_without_dp,
         );
         self.core.prepare_group_pass(wave_step);
     }
@@ -573,6 +589,7 @@ impl RankEngine for SchedulerRank {
     }
 
     fn finish_group_pass(&mut self, any_rank_prefilled: bool, any_rank_ran_model: bool) {
+        self.executed_steps += u64::from(self.core.model_work_in_pass());
         self.core
             .finish_group_pass(any_rank_prefilled, any_rank_ran_model);
     }
@@ -942,6 +959,25 @@ fn handoff_tracking_update(command: &Command) -> HandoffTrackingUpdate {
     }
 }
 
+/// vLLM 0.33.0 throttles prefills on the cadence also without data
+/// parallelism, where its engine core counts its executed steps (v0.33
+/// `sched/scheduler.py:396-425`, `:780-791`). Only a grouped rank names its
+/// vLLM version. Its cadence counts executed steps across idle periods.
+/// A drained rank has no decode work, so the cadence does not hold its prefill.
+fn throttles_without_dp(config: &EngineConfig) -> bool {
+    use crate::engine::kv_manager::VllmRuleVersion;
+    config
+        .vllm_version
+        .as_deref()
+        .and_then(VllmRuleVersion::parse)
+        .is_some_and(|version| {
+            matches!(
+                version,
+                VllmRuleVersion::V0_33_0 | VllmRuleVersion::Main5a6706eb
+            )
+        })
+}
+
 fn core_args(config: &EngineConfig, timing: Arc<dyn TimingModel>) -> MockEngineArgs {
     MockEngineArgs {
         engine_type: match config.backend {
@@ -1259,6 +1295,21 @@ mod tests {
     };
 
     #[test]
+    fn vllm_0330_grouped_ranks_hold_prefills_on_the_cadence_without_attention_dp() {
+        use crate::engine::scheduler::interface::throttles_prefills;
+        assert!(!throttles_prefills(1, 1, 4, false));
+        assert!(throttles_prefills(1, 1, 4, true));
+        assert!(!throttles_prefills(8, 1, 4, true));
+        assert!(throttles_prefills(1, 2, 4, false));
+        let mut config = EngineConfig::for_backend(Backend::Vllm);
+        assert!(!throttles_without_dp(&config));
+        config.vllm_version = Some("0.32.0".into());
+        assert!(!throttles_without_dp(&config));
+        config.vllm_version = Some("0.33.0".into());
+        assert!(throttles_without_dp(&config));
+    }
+
+    #[test]
     fn attention_dp_prefill_cadence_reaches_the_vllm_scheduler() {
         let config = EngineConfig {
             num_gpu_blocks: 64,
@@ -1311,6 +1362,88 @@ mod tests {
             assert_eq!(prefills_at(&mut rank, wave_step), (0, 1), "{wave_step}");
         }
         assert_eq!(prefills_at(&mut rank, 8), (1, 0));
+    }
+
+    #[test]
+    fn dp1_prefill_cadence_counts_executed_steps_across_idle_periods() {
+        // vLLM's engine core without data parallelism holds prefills on
+        // `num_executed_steps`, the passes that scheduled tokens, which an
+        // idle engine keeps. A first request runs two passes and drains, and
+        // the group's wave restarts at 0. A second request prefills alone at
+        // lifetime step 2 and decodes. A third request then prefills on the
+        // first cadence step that it reaches, lifetime step 8, which is wave
+        // step 6. A wave count would admit it at wave step 4.
+        let config = EngineConfig {
+            num_gpu_blocks: 64,
+            block_size: 4,
+            prefill_schedule_interval: 4,
+            vllm_version: Some("0.33.0".into()),
+            kv_cache_groups: vec![crate::perfmodel::FpmCacheGroup {
+                name: "kv".into(),
+                kind: crate::perfmodel::FpmCacheKind::Attention,
+                num_layers: 1,
+                block_size_tokens: 4,
+                page_size_bytes: 1_000,
+                sliding_window: None,
+                blocks_per_request: None,
+                prefix_cacheable: Some(true),
+                transfer_bytes_per_block: None,
+                prefill_checkpoint_blocks: None,
+                prefill_checkpoint_alignment: None,
+            }],
+            kv_cache_capacity_bytes: Some(64_000),
+            enable_prefix_caching: false,
+            ..EngineConfig::for_backend(Backend::Vllm)
+        };
+        let dp_size = NonZeroU32::new(1).unwrap();
+        let mut rank = SchedulerRank::new(
+            RankIdentity {
+                worker_id: 0,
+                dp_rank: 0,
+                dp_size,
+            },
+            &config,
+        )
+        .unwrap();
+        let mut now_ms = 0.0;
+        let submit = |rank: &mut SchedulerRank, id: u128, outputs: usize, now_ms: f64| {
+            let request: Request = serde_json::from_value(serde_json::json!({
+                "request_id": Uuid::from_u128(id),
+                "tokens": vec![id as u32; 4],
+                "max_output_tokens": outputs,
+            }))
+            .unwrap();
+            let context = CommandContext {
+                now_ms,
+                pass_in_flight: false,
+            };
+            rank.apply_command_effects(Command::Submit(request), context, None)
+                .unwrap();
+        };
+        // (prefills scheduled, prefills left waiting) in the pass of a step.
+        let mut prefills_at = |rank: &mut SchedulerRank, wave_step: u64| {
+            rank.prepare_group_pass(wave_step, dp_size);
+            let pass = rank.execute_pass(now_ms).unwrap();
+            let ran = rank.model_work_in_pass();
+            rank.finish_group_pass(rank.prefill_in_pass(), ran);
+            let effects = rank.complete_pass(pass.pending, pass.end_ms).unwrap();
+            now_ms = pass.end_ms;
+            let metrics = effects.forward_pass_metrics;
+            (metrics.num_prefill_requests, metrics.num_queued_prefill)
+        };
+        submit(&mut rank, 1, 2, 0.0);
+        for wave_step in 0..2 {
+            prefills_at(&mut rank, wave_step);
+        }
+        assert!(rank.is_drained());
+        submit(&mut rank, 2, 50, 0.0);
+        assert_eq!(prefills_at(&mut rank, 0), (1, 0));
+        submit(&mut rank, 3, 50, 0.0);
+        let admitted = (1..16).find_map(|wave_step| {
+            let lifetime = rank.executed_steps;
+            (prefills_at(&mut rank, wave_step).0 == 1).then_some((wave_step, lifetime))
+        });
+        assert_eq!(admitted, Some((6, 8)));
     }
 
     #[test]

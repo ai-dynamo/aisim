@@ -995,7 +995,7 @@ fn grouped_destination_pins_and_prices_the_cached_suffix_of_a_window() {
     ];
     groups[0].transfer_bytes_per_block = Some(64);
     groups[1].transfer_bytes_per_block = Some(96);
-    let transfer = crate::engine::kv_manager::GroupedTransferRules::new(&groups).unwrap();
+    let transfer = crate::engine::kv_manager::GroupedTransferRules::new(&groups, false).unwrap();
     for warm in [false, true] {
         let mut coordinator = with_limits(rules(&groups, 16));
         let mut kv = kv_pool(&groups, 16);
@@ -3469,7 +3469,8 @@ fn the_plan_of_an_allocation_counts_the_producer_copy() {
             state_lease(&block_lease, 1).partial_hash.is_some(),
             "{version:?}"
         );
-        let planned = coordinator.plan_allocation(&mut block_lease.clone(), 50, 48, 50, 48, None);
+        let planned =
+            coordinator.plan_allocation(&mut block_lease.clone(), 50, 50, 48, 50, 48, None);
         assert_eq!(planned, 1, "{version:?}");
         let active = pool.active_blocks();
         coordinator.begin_step();
@@ -5922,7 +5923,9 @@ fn block_with_the_key_of_the_prompt_tail_takes_its_full_key_when_a_later_chunk_f
         // and v0.33.0, and g1{16 .. 128} on all three.
         let wide_keys = match version {
             VllmRuleVersion::V0_31_0 => vec![64, 128],
-            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 => vec![64, 112, 128],
+            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 | VllmRuleVersion::Main5a6706eb => {
+                vec![64, 112, 128]
+            }
         };
         // A computes 120 and 8 at a budget of 120, and 128 at a budget of
         // 512.
@@ -6249,7 +6252,9 @@ fn full_attention_keys_of_several_groups_wait_for_the_scheduler_block() {
         coordinator.finalize(pool, &mut a, &request, 128, 128, &cold, None);
         let wide = match version {
             VllmRuleVersion::V0_31_0 => vec![64, 128],
-            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 => vec![64, 112, 128],
+            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 | VllmRuleVersion::Main5a6706eb => {
+                vec![64, 112, 128]
+            }
         };
         assert_eq!(
             cached_positions(pool, 0, &request, hash, 128),
@@ -6564,7 +6569,9 @@ fn convolution_group_keeps_one_block_before_the_replay_boundary() {
         assert_eq!(ends, [32, 64], "{version:?}");
         let full_keys = match version {
             VllmRuleVersion::V0_31_0 => vec![16, 32, 48, 64],
-            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 => vec![16, 32, 48, 60, 64],
+            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 | VllmRuleVersion::Main5a6706eb => {
+                vec![16, 32, 48, 60, 64]
+            }
         };
         assert_eq!(
             cached_positions(pool, 0, &request, hash, 64),
@@ -6854,4 +6861,386 @@ fn divergent_no_read_keeps_the_common_prefix_before_connector_alignment() {
     // 32-token local state or associate that state's key with token zero.
     assert_eq!((hit.tokens, matched, resume), (32, 32, true));
     assert_eq!(hit.per_group[1], GroupHitBlocks::State(Some(key(1, 8, 32))));
+}
+
+/// A host tier as a set of keys and the offsets listed under each block.
+#[derive(Default)]
+struct FakeTier {
+    epoch: u64,
+    probes: std::cell::Cell<usize>,
+    keys: rustc_hash::FxHashSet<(u16, SequenceHash)>,
+    in_block: rustc_hash::FxHashMap<(u16, SequenceHash), Vec<(u32, usize)>>,
+}
+
+impl GroupedTierView for FakeTier {
+    fn resident(&self, group: u16, hash: SequenceHash) -> bool {
+        self.probes.set(self.probes.get() + 1);
+        self.keys.contains(&(group, hash))
+    }
+
+    fn offsets(&self, group: u16, first: SequenceHash) -> &[(u32, usize)] {
+        self.in_block
+            .get(&(group, first))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
+#[test]
+fn a_g2_restore_needs_every_cacheable_group_at_its_end() {
+    // KV and indexer blocks of 32 tokens and a recurrent state checkpointed
+    // in align mode, hashed every 16 tokens.
+    let groups = vec![
+        attention("kv", 32, None),
+        attention("indexer", 32, None),
+        state("state", 32, true, false),
+    ];
+    let coordinator =
+        with_limits(GroupedPrefixRules::new(&groups, 16, VllmRuleVersion::V0_33_0).unwrap());
+    let mut kv = kv_pool(&groups, 64);
+    let pool = kv.block_pool_mut().unwrap();
+    let request = lease(140, 16);
+    // G1 keeps the first block of both attention groups and no state.
+    seed_many(pool, 0, 16, &[32]);
+    seed_many(pool, 1, 16, &[32]);
+    let mut tier = FakeTier::default();
+    for group in [0, 1] {
+        for end in [64, 96] {
+            tier.keys.insert((group, hash_at(16, end)));
+        }
+    }
+    // Attention blocks without a state at their end restore nothing.
+    assert!(
+        coordinator
+            .plan_restore(
+                pool,
+                &request,
+                140,
+                0,
+                &tier,
+                0,
+                &mut RestoreSearch::default()
+            )
+            .is_none()
+    );
+    tier.keys.insert((2, hash_at(16, 64)));
+    let (hit, resident, restored, _) = coordinator
+        .plan_restore(
+            pool,
+            &request,
+            140,
+            0,
+            &tier,
+            0,
+            &mut RestoreSearch::default(),
+        )
+        .unwrap();
+    assert_eq!((hit, resident.len(), restored.len()), (64, 2, 3));
+    // The state at 96 extends the hit over both attention groups' blocks.
+    tier.keys.insert((2, hash_at(16, 96)));
+    let (hit, resident, restored, _) = coordinator
+        .plan_restore(
+            pool,
+            &request,
+            140,
+            0,
+            &tier,
+            0,
+            &mut RestoreSearch::default(),
+        )
+        .unwrap();
+    assert_eq!((hit, resident.len(), restored.len()), (96, 2, 5));
+    assert!(restored.contains(&key(2, 16, 96)) && !restored.contains(&key(2, 16, 64)));
+    // A partial tail at 112 needs the KV, indexer and state keys there, each
+    // listed inside its block, as G1 lists the tail it published.
+    let first = hash_at(16, 112);
+    for group in [0, 2] {
+        tier.keys.insert((group, first));
+        tier.in_block.insert((group, first), vec![(16, 1)]);
+    }
+    assert_eq!(
+        coordinator
+            .plan_restore(
+                pool,
+                &request,
+                140,
+                0,
+                &tier,
+                0,
+                &mut RestoreSearch::default()
+            )
+            .unwrap()
+            .0,
+        96
+    );
+    tier.keys.insert((1, first));
+    tier.in_block.insert((1, first), vec![(16, 1)]);
+    let (hit, _, restored, _) = coordinator
+        .plan_restore(
+            pool,
+            &request,
+            140,
+            0,
+            &tier,
+            0,
+            &mut RestoreSearch::default(),
+        )
+        .unwrap();
+    // Two blocks and the tail of each attention group, and the state at 112.
+    assert_eq!((hit, restored.len()), (112, 7));
+    // The plan leaves the pool as it was, and a local hit at the plan's end
+    // has nothing to restore.
+    assert!(pool.overlay.is_none());
+    assert!(
+        coordinator
+            .plan_restore(
+                pool,
+                &request,
+                140,
+                112,
+                &tier,
+                0,
+                &mut RestoreSearch::default()
+            )
+            .is_none()
+    );
+    // A G1 that cannot take the whole prompt with the restored blocks
+    // restores nothing.
+    let mut small = kv_pool(&groups, 12);
+    let small = small.block_pool_mut().unwrap();
+    assert!(
+        coordinator
+            .plan_restore(
+                small,
+                &request,
+                140,
+                0,
+                &tier,
+                0,
+                &mut RestoreSearch::default()
+            )
+            .is_none()
+    );
+}
+
+#[test]
+fn a_g2_restore_of_a_long_prefix_searches_g1_past_the_walked_blocks_only() {
+    // The tier holds every KV block and the state at the end of a long
+    // prefix. The walk that bounds the restore already finds the held
+    // blocks, so the hit search probes the KV group only from its miss. Each
+    // more block adds one probe only: the admission count of its inactive
+    // block.
+    let groups = vec![attention("kv", 32, None), state("state", 32, true, false)];
+    let coordinator =
+        with_limits(GroupedPrefixRules::new(&groups, 16, VllmRuleVersion::V0_33_0).unwrap());
+    let probes = |blocks: usize| {
+        let mut kv = kv_pool(&groups, 4 * blocks as u64);
+        let pool = kv.block_pool_mut().unwrap();
+        let end = 32 * blocks;
+        let request = lease(end + 20, 16);
+        let mut tier = FakeTier::default();
+        for b in 1..=blocks {
+            tier.keys.insert((0, hash_at(16, 32 * b)));
+        }
+        tier.keys.insert((1, hash_at(16, end)));
+        pool.key_probes.store(0, Ordering::Relaxed);
+        let (hit, ..) = coordinator
+            .plan_restore(
+                pool,
+                &request,
+                end + 20,
+                0,
+                &tier,
+                0,
+                &mut RestoreSearch::default(),
+            )
+            .unwrap();
+        assert_eq!(hit, end);
+        pool.key_probes.load(Ordering::Relaxed)
+    };
+    assert_eq!(probes(256) - probes(16), 240);
+}
+
+#[test]
+fn an_unchanged_retry_of_a_g2_restore_reuses_its_search() {
+    // The tier holds every KV block and the state at the end of a 256-block
+    // prefix, and G1 has room for 300 blocks. A retry while neither tier
+    // changes reads the tier no more and only checks capacity again.
+    let groups = vec![attention("kv", 32, None), state("state", 32, true, false)];
+    let coordinator =
+        with_limits(GroupedPrefixRules::new(&groups, 16, VllmRuleVersion::V0_33_0).unwrap());
+    let mut kv = kv_pool(&groups, 300);
+    let pool = kv.block_pool_mut().unwrap();
+    let end = 32 * 256;
+    let request = lease(end + 20, 16);
+    let mut tier = FakeTier::default();
+    for b in 1..=256 {
+        tier.keys.insert((0, hash_at(16, 32 * b)));
+    }
+    tier.keys.insert((1, hash_at(16, end)));
+    let mut search = RestoreSearch::default();
+    let mut plan = |pool: &mut GroupedBlockPool, tier: &FakeTier, reserved| {
+        tier.probes.set(0);
+        let plan =
+            coordinator.plan_restore(pool, &request, end + 20, 0, tier, reserved, &mut search);
+        (
+            plan.map(|(hit, _, restored, need)| (hit, restored.len(), need)),
+            tier.probes.get(),
+        )
+    };
+    let (first, probes) = plan(pool, &tier, 0);
+    assert_eq!(first, Some((end, 257, 259)));
+    assert!(probes > 256, "{probes}");
+    // Refused for capacity, then granted again, without reading the tier.
+    assert_eq!(plan(pool, &tier, 100), (None, 0));
+    assert_eq!(plan(pool, &tier, 0), (first, 0));
+    // A change of the tier searches again.
+    tier.epoch += 1;
+    assert_eq!(plan(pool, &tier, 0).0, first);
+    assert!(tier.probes.get() > 256);
+}
+
+/// A main-row coordinator over 512-token attention and state blocks, the
+/// state with one prefill checkpoint slot at a 16-token alignment.
+fn one_slot_main() -> (GroupedPrefixCoordinator, GroupedKvPool) {
+    let groups = [attention("full", 512, None), state("s", 512, true, true)];
+    let rules = GroupedPrefixRules::new(&groups, 16, VllmRuleVersion::Main5a6706eb).unwrap();
+    (with_limits(rules), kv_pool(&groups, 16))
+}
+
+#[test]
+fn main_row_one_slot_recompute_reserves_the_prompt_checkpoint() {
+    // vLLM main selects the prompt's checkpoint (`_select_prefill_checkpoint`).
+    // A 500-token prompt that decoded to 1,100 known tokens recomputes 1,099
+    // tokens in one pass: it reserves the checkpoint at 496, which the next
+    // identical prompt reuses, not one at 1,088 past the prompt.
+    let (mut coordinator, mut kv) = one_slot_main();
+    let pool = kv.block_pool_mut().unwrap();
+    let mut block_lease = coordinator.new_lease();
+    coordinator.begin_step();
+    assert!(coordinator.allocate_with_prompt(pool, &mut block_lease, 500, 1099, 0, 1099, 0, None));
+    assert_eq!(
+        state_lease(&block_lease, 1)
+            .checkpoint()
+            .map(|(_, pos)| pos),
+        Some(496)
+    );
+}
+
+#[test]
+fn main_row_one_slot_reservation_counts_a_single_block_checkpoint() {
+    // A decode-rank recompute at 512 of a 900-token prompt allocates one new
+    // block per group, and vLLM main also reserves the state checkpoint at
+    // 896 there. The remaining need counts the attention block, the state's
+    // working block and its checkpoint.
+    let (mut coordinator, mut kv) = one_slot_main();
+    let pool = kv.block_pool_mut().unwrap();
+    let mut block_lease = coordinator.new_lease();
+    coordinator.begin_step();
+    assert!(coordinator.allocate_with_prompt(pool, &mut block_lease, 900, 900, 0, 512, 0, None));
+    assert_eq!(coordinator.remaining_blocks(&block_lease, 900, 512, 900), 3);
+}
+
+#[test]
+fn main_row_recompute_keeps_the_latest_boundary_past_the_original_prompt() {
+    // A 600-token prompt resumes with 1,100 known tokens and no checkpoint
+    // slot, and recomputes in 512-token chunks to its prefill end 1,099.
+    // vLLM main holds the state at 1,024, the latest boundary past the
+    // prompt's block, so that freeing the request off a boundary still
+    // caches it for a follow-up.
+    let groups = [attention("full", 512, None), state("s", 512, true, false)];
+    let rules = GroupedPrefixRules::new(&groups, 16, VllmRuleVersion::Main5a6706eb).unwrap();
+    let mut coordinator = with_limits(rules);
+    let mut kv = kv_pool(&groups, 16);
+    let pool = kv.block_pool_mut().unwrap();
+    let request = lease(1100, 16);
+    let hit = coordinator.find_longest_hit(pool, &request, 1100);
+    let mut block_lease = coordinator.new_lease();
+    let mut before = 0;
+    for target in [512, 1024, 1099] {
+        coordinator.begin_step();
+        assert!(coordinator.allocate_with_prompt(
+            pool,
+            &mut block_lease,
+            600,
+            1099,
+            before,
+            target,
+            before,
+            None
+        ));
+        coordinator.finalize(pool, &mut block_lease, &request, 600, target, &hit, None);
+        before = target;
+    }
+    assert_eq!(
+        state_lease(&block_lease, 1).resume.map(|(_, pos)| pos),
+        Some(1024)
+    );
+}
+
+/// A lease of a request whose `prompt` tokens were followed by output tokens
+/// up to `known` tokens: hashes of `0..known`, with a prompt of `prompt`.
+fn resumed_lease(prompt: usize, known: usize, hash_block: usize) -> BlockRequestLease {
+    let tokens: Vec<u32> = (0..known as u32).collect();
+    let mut lease = BlockRequestLease::new(Uuid::nil(), Vec::new());
+    lease.configure_prefix_hashes(&tokens[..prompt], hash_block);
+    lease.hash_output_tokens(&tokens[..prompt]);
+    for &token in &tokens[prompt..] {
+        lease.push_output_token(token);
+    }
+    lease
+}
+
+#[test]
+fn main_row_one_slot_chunked_recompute_exports_the_prompt_checkpoint() {
+    // A 500-token prompt resumes with 1,100 known tokens and recomputes in
+    // 512-token chunks. vLLM main exports the prompt's checkpoint 496 in the
+    // chunk that contains it (`_is_prefill_chunk`), not only in the last one,
+    // which starts past it.
+    let (mut coordinator, mut kv) = one_slot_main();
+    let pool = kv.block_pool_mut().unwrap();
+    let mut block_lease = coordinator.new_lease();
+    coordinator.begin_step();
+    assert!(coordinator.allocate_with_prompt(pool, &mut block_lease, 500, 1099, 0, 512, 0, None));
+    assert_eq!(
+        state_lease(&block_lease, 1)
+            .checkpoint()
+            .map(|(_, pos)| pos),
+        Some(496)
+    );
+}
+
+#[test]
+fn main_row_one_slot_admission_needs_no_checkpoint_behind_the_hit() {
+    // A resumed request of a 500-token prompt with 1,100 known tokens
+    // restores a 512-token hit. Its prompt checkpoint 496 lies behind the
+    // hit, so vLLM main reserves no checkpoint block. A request whose prompt
+    // has all 1,100 tokens needs its checkpoint at 1,088 too.
+    let (coordinator, mut kv) = one_slot_main();
+    let pool = kv.block_pool_mut().unwrap();
+    let mut tier = FakeTier::default();
+    for group in [0, 1] {
+        tier.keys.insert((group, hash_at(16, 512)));
+    }
+    let need = |request: &BlockRequestLease, pool: &mut GroupedBlockPool| {
+        let (hit, _, _, need) = coordinator
+            .plan_restore(
+                pool,
+                request,
+                1100,
+                0,
+                &tier,
+                0,
+                &mut RestoreSearch::default(),
+            )
+            .unwrap();
+        assert_eq!(hit, 512);
+        need
+    };
+    let resumed = need(&resumed_lease(500, 1100, 16), pool);
+    let fresh = need(&lease(1100, 16), pool);
+    assert_eq!(resumed + 1, fresh);
 }

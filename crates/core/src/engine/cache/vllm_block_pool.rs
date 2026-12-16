@@ -534,6 +534,17 @@ pub(crate) struct VllmBlockPool {
     hold_sources: bool,
     source_release: SourceReleaseOrder,
     belady: Option<Box<BeladyCandidates>>,
+    /// The grouped keys that became visible, in order, while a host tier
+    /// records them for its stores. `None` keeps no record.
+    grouped_publications: Option<Vec<GroupedPublication>>,
+}
+
+/// A grouped key that became visible, with its place inside its block.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GroupedPublication {
+    pub(crate) group: u16,
+    pub(crate) hash: SequenceHash,
+    pub(crate) at: Option<KeyInBlock>,
 }
 
 impl VllmBlockPool {
@@ -558,6 +569,7 @@ impl VllmBlockPool {
             source_reuse: None,
             hold_sources: false,
             source_release: SourceReleaseOrder::TailFirst,
+            grouped_publications: None,
             belady: None,
         }
     }
@@ -1038,6 +1050,9 @@ impl VllmBlockPool {
                 self.grouped_key_generation += u64::from(became_visible);
                 if became_visible {
                     index.fingerprint ^= grouped_key_mix(group, hash);
+                    if let Some(log) = &mut self.grouped_publications {
+                        log.push(GroupedPublication { group, hash, at });
+                    }
                 }
                 (became_visible, became_redundant)
             }
@@ -1124,8 +1139,35 @@ impl VllmBlockPool {
         self.grouped_key_generation += u64::from(became_visible);
         if became_visible {
             index.fingerprint ^= grouped_key_mix(group, hash);
+            if let Some(log) = &mut self.grouped_publications {
+                log.push(GroupedPublication { group, hash, at });
+            }
         }
         became_visible
+    }
+
+    /// Record the grouped keys that become visible from now on.
+    pub(crate) fn record_grouped_publications(&mut self) {
+        self.grouped_publications.get_or_insert_with(Vec::new);
+    }
+
+    /// The number of recorded publications, a mark for
+    /// [`Self::forget_grouped_publications_after`].
+    pub(crate) fn grouped_publication_count(&self) -> usize {
+        self.grouped_publications.as_ref().map_or(0, Vec::len)
+    }
+
+    pub(crate) fn forget_grouped_publications_after(&mut self, mark: usize) {
+        if let Some(log) = &mut self.grouped_publications {
+            log.truncate(mark);
+        }
+    }
+
+    pub(crate) fn take_grouped_publications(&mut self) -> Vec<GroupedPublication> {
+        self.grouped_publications
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     fn is_grouped_alias(&self, id: BlockCopyId, hash: SequenceHash) -> bool {

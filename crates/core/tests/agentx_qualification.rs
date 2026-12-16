@@ -755,26 +755,29 @@ fn snapshot_warmup_and_profile_reports_are_pinned() {
     // A three-domain-only before/after comparison recovered every old pin;
     // complete per-request records and lifecycle event streams were identical.
     // See benchmarks/evidence/pr796-rename/agentx-domain-comparison.json.
+    // The profile pins moved when replay began reading an independent arrival
+    // due as a pass ends before that pass's outputs, as vLLM reads its input
+    // before it commits the next batch; request counts are unchanged.
     let expected = [
         "g2 snapshot agg: 5 6cbb612c534c4835",
         "g2 snapshot disagg: 5 223e5df120da3b73",
         "g2 warmup agg: 5 4a868a5c33ea746b",
         "g2 warmup disagg: 5 727e03e2b6458069",
-        "g2 profile agg: 168 3836acf6cc08fea7",
+        "g2 profile agg: 168 a1818e5ec7ecc6f0",
         "g2 profile disagg: 151 5a87dfb36cf47921",
-        "g2 profile-cold agg: 168 4d3fe50afc4f2048",
+        "g2 profile-cold agg: 168 3a7a0f02312c1006",
         "g2 profile-cold disagg: 151 e2916a8f8909348f",
         "two-plays snapshot agg: 3 f32d45662c04076b",
         "two-plays snapshot disagg: 3 46193e1206325680",
         "two-plays warmup agg: 3 8a40174c1b270569",
         "two-plays warmup disagg: 3 35307eb4e477fbd3",
-        "two-plays profile agg: 821 b4ee47cad4b96929",
-        "two-plays profile disagg: 667 b25bb6287a94ebd6",
-        "two-plays profile-cold agg: 820 1c2fdbee5fa71dcf",
+        "two-plays profile agg: 821 ad2ea7c1f9ebe005",
+        "two-plays profile disagg: 667 493144bb74d3e9a8",
+        "two-plays profile-cold agg: 820 1af1cf636ca5659e",
         // Same-timestamp arrivals now join the synchronous prefill pass: the
         // first affected recycled request admits at 13 ms instead of 15 ms,
         // allowing 667 requests to issue before the 1 s profiling cutoff.
-        "two-plays profile-cold disagg: 667 03b6b577866b0ec4",
+        "two-plays profile-cold disagg: 667 77ac942c3d26a862",
     ];
     assert_eq!(actual, expected);
 }

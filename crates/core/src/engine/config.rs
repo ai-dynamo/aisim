@@ -1151,6 +1151,10 @@ fn is_zero(value: &f64) -> bool {
     *value == 0.0
 }
 
+fn is_zero_blocks(value: &usize) -> bool {
+    *value == 0
+}
+
 /// Controls for framework-native G1-to-host offload.
 ///
 /// Besides capacity and transfer parameters, `connector` selects which vLLM
@@ -1166,8 +1170,17 @@ pub struct NativeHostOffloadConfig {
     /// [`G2Scope::DpRankLocal`] and the pool total for [`G2Scope::ClusterShared`].
     #[serde(default, skip_serializing_if = "G2Scope::is_default")]
     pub scope: G2Scope,
-    /// Physical host-cache capacity in KV blocks.
+    /// Physical host-cache capacity in KV blocks. Zero when
+    /// `capacity_gb_per_gpu` sets the capacity.
+    #[serde(default, skip_serializing_if = "is_zero_blocks")]
     pub num_host_blocks: usize,
+    /// Host memory per GPU in decimal GB, instead of `num_host_blocks`. A DP
+    /// rank holds `floor(capacity_gb_per_gpu * 1e9 / block bytes)` blocks: a
+    /// block holds one TP shard per GPU. A cluster-shared pool grows by that
+    /// count for each DP rank that joins it, as each host adds its memory to
+    /// a Mooncake-like store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_gb_per_gpu: Option<f64>,
     /// Per-DP-rank device-to-host bandwidth in decimal GB/s. Zero is unlimited.
     #[serde(default = "default_host_offload_bandwidth_gbps")]
     pub d2h_bandwidth_gbps: f64,
@@ -1203,6 +1216,7 @@ impl NativeHostOffloadConfig {
         Self {
             scope: G2Scope::DpRankLocal,
             num_host_blocks,
+            capacity_gb_per_gpu: None,
             d2h_bandwidth_gbps: DEFAULT_HOST_OFFLOAD_BANDWIDTH_GBPS,
             h2d_bandwidth_gbps: DEFAULT_HOST_OFFLOAD_BANDWIDTH_GBPS,
             shared_d2h_bandwidth_gbps: DEFAULT_SHARED_HOST_OFFLOAD_BANDWIDTH_GBPS,
@@ -1231,11 +1245,39 @@ impl NativeHostOffloadConfig {
         self
     }
 
-    fn validate(&self) -> Result<()> {
+    /// Size the capacity from host memory per GPU instead of blocks.
+    pub const fn with_capacity_gb_per_gpu(mut self, gb: f64) -> Self {
+        self.num_host_blocks = 0;
+        self.capacity_gb_per_gpu = Some(gb);
+        self
+    }
+
+    /// The blocks of one DP rank's share of host memory, for blocks of
+    /// `block_bytes`: `num_host_blocks`, or the blocks that
+    /// `capacity_gb_per_gpu` holds.
+    pub(crate) fn host_blocks(&self, block_bytes: usize) -> Result<usize> {
+        let Some(gb) = self.capacity_gb_per_gpu else {
+            return Ok(self.num_host_blocks);
+        };
+        let blocks = (gb * 1e9 / block_bytes as f64).floor();
         ensure!(
-            self.num_host_blocks > 0,
-            "native_host_offload.num_host_blocks must be positive"
+            blocks >= 1.0 && blocks <= usize::MAX as f64,
+            "native_host_offload.capacity_gb_per_gpu ({gb} GB) must hold at least one {block_bytes}-byte block"
         );
+        Ok(blocks as usize)
+    }
+
+    fn validate(&self) -> Result<()> {
+        match self.capacity_gb_per_gpu {
+            None => ensure!(
+                self.num_host_blocks > 0,
+                "native_host_offload.num_host_blocks must be positive"
+            ),
+            Some(gb) => ensure!(
+                self.num_host_blocks == 0 && gb.is_finite() && gb > 0.0,
+                "native_host_offload.capacity_gb_per_gpu must be positive and finite, without num_host_blocks"
+            ),
+        }
         for (name, value) in [
             ("d2h_bandwidth_gbps", self.d2h_bandwidth_gbps),
             ("h2d_bandwidth_gbps", self.h2d_bandwidth_gbps),
@@ -1909,6 +1951,28 @@ impl EngineConfig {
         (self.state_cache.as_ref()).is_some_and(|cache| cache.sliding_window.is_none())
     }
 
+    /// The bytes of one G2 block: one G1 page of a grouped cache, else
+    /// `block_size * kv_cache_bytes_per_token`.
+    pub(crate) fn host_block_bytes(&self) -> Result<usize> {
+        if let Some(group) = self.kv_cache_groups.first() {
+            return usize::try_from(group.page_size_bytes)
+                .map_err(|_| anyhow::anyhow!("grouped page size overflows the host block size"));
+        }
+        let kv_bytes_per_token = self.kv_cache_bytes_per_token.ok_or_else(|| {
+            anyhow::anyhow!(
+                "native_host_offload requires kv_cache_bytes_per_token to derive the physical host block size"
+            )
+        })?;
+        self.block_size
+            .checked_mul(kv_bytes_per_token)
+            .filter(|bytes| *bytes > 0)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "native_host_offload requires block_size * kv_cache_bytes_per_token to produce a positive, representable block size"
+                )
+            })
+    }
+
     /// The G2 this rank runs. vLLM has sliding-window groups from v0.32 on,
     /// so a rank-local pool that keeps their checkpoints follows that
     /// version's `OffloadingConnector` under either of its names. A
@@ -1960,24 +2024,17 @@ impl EngineConfig {
             .as_deref()
             .and_then(VllmRuleVersion::parse);
         ensure!(
-            matches!(
-                version,
-                Some(
-                    VllmRuleVersion::V0_31_0 | VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0
-                )
-            ),
-            "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0 or 0.33.0"
+            version.is_some(),
+            "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0, 0.33.0 or 0.36.0rc1.dev97+g5a6706eb7"
         );
-        // vLLM 0.33.0 applies the interval without data parallelism (v0.33
-        // `sched/scheduler.py:396-425`, `:780-791`), with prefix caching on
-        // or off. Replay applies it only for an attention DP size above 1.
-        ensure!(
-            version != Some(VllmRuleVersion::V0_33_0) || self.prefill_schedule_interval == 1,
-            "kv_cache_groups with worker_type=prefill or decode on vLLM 0.33.0 require prefill_schedule_interval=1; vLLM 0.33.0 holds prefills at attention DP size 1 too, and replay does not model that"
-        );
+        // vLLM main counts the blocks of a handoff as 0.33.0 does, and its
+        // connector reads a group's block in that group's own regions, so a
+        // group without measured bytes moves its page.
+        let derive_bytes = version == Some(VllmRuleVersion::Main5a6706eb);
         ensure!(
             self.kv_cache_groups.iter().all(|group| {
-                group.prefix_cacheable.is_some() && group.transfer_bytes_per_block.is_some()
+                group.prefix_cacheable.is_some()
+                    && (derive_bytes || group.transfer_bytes_per_block.is_some())
             }),
             "kv_cache_groups with worker_type=prefill or decode require every group to declare prefix_cacheable and transfer_bytes_per_block; supply connector transfer bytes for each group from evidence for this vLLM version"
         );
@@ -1997,7 +2054,7 @@ impl EngineConfig {
             }),
             "kv_cache_groups with worker_type=prefill or decode do not model a sliding-window attention group with prefix_cacheable=false; describe a ring buffer as a state group with blocks_per_request: 1 and prefix_cacheable: false, and replay a bounded replay window on an aggregated rank with prefix caching off"
         );
-        let rules = GroupedTransferRules::new(&self.kv_cache_groups)?;
+        let rules = GroupedTransferRules::new(&self.kv_cache_groups, derive_bytes)?;
         if self.worker_type == WorkerType::Prefill
             && let Some(rate) = self.kv_transfer_bandwidth.filter(|&rate| rate > 0.0)
         {
@@ -2055,16 +2112,9 @@ impl EngineConfig {
             .and_then(VllmRuleVersion::parse)
         else {
             bail!(
-                "kv_cache_groups with enable_prefix_caching=true require vllm_version 0.31.0, 0.32.0 or 0.33.0"
+                "kv_cache_groups with enable_prefix_caching=true require vllm_version 0.31.0, 0.32.0, 0.33.0 or 0.36.0rc1.dev97+g5a6706eb7"
             );
         };
-        // vLLM 0.33.0 applies the interval without data parallelism (v0.33
-        // `sched/scheduler.py:396-425`, `:780-791`). Replay applies it only
-        // for an attention DP size above 1.
-        ensure!(
-            version != VllmRuleVersion::V0_33_0 || self.prefill_schedule_interval == 1,
-            "grouped prefix caching on vLLM 0.33.0 requires prefill_schedule_interval=1; vLLM 0.33.0 holds prefills at attention DP size 1 too, and replay does not model that"
-        );
         let rules = GroupedPrefixRules::new(groups, unit, version)?;
         // vLLM always sizes the pool with a model length.
         let Some(max_model_len) = self.max_model_len else {
@@ -2264,10 +2314,10 @@ impl EngineConfig {
                 && state_cache.sliding_window.is_some()
             {
                 // A checkpoint is one G2 entry of the state's rows.
+                let host_blocks = host.host_blocks(self.block_size * bytes_per_token)?;
                 ensure!(
-                    host.num_host_blocks > state_blocks,
-                    "native_host_offload.num_host_blocks ({}) must exceed one state checkpoint ({state_blocks} blocks)",
-                    host.num_host_blocks
+                    host_blocks > state_blocks,
+                    "native_host_offload capacity ({host_blocks} blocks) must exceed one state checkpoint ({state_blocks} blocks)"
                 );
             }
             if let Some(depth) = state_cache.num_speculative_states {
@@ -2568,9 +2618,25 @@ impl EngineConfig {
                 "kv_cache_groups currently require backend=vllm"
             );
             ensure!(
-                self.native_host_offload.is_none() && self.g3_offload.is_none(),
-                "kv_cache_groups currently support only HBM without host or G3 offload"
+                self.g3_offload.is_none() && self.kvcr.is_none(),
+                "kv_cache_groups support host_offload but not g3_offload or kvcr"
             );
+            if let Some(host) = &self.native_host_offload {
+                // G2 keeps the blocks that the grouped prefix cache keys.
+                ensure!(
+                    self.enable_prefix_caching,
+                    "kv_cache_groups with host_offload require enable_prefix_caching=true"
+                );
+                // A decode rank starts from the transferred prefix.
+                ensure!(
+                    self.worker_type != WorkerType::Decode,
+                    "kv_cache_groups with host_offload support aggregated and prefill workers only"
+                );
+                ensure!(
+                    host.connector.is_default(),
+                    "kv_cache_groups with host_offload follow the offloading connector of a grouped cache; leave host_offload.connector unset"
+                );
+            }
             ensure!(
                 self.aic_nextn.is_none(),
                 "kv_cache_groups currently do not support speculative decoding"
@@ -2725,22 +2791,9 @@ impl EngineConfig {
                     "native_host_offload with aic_nextn requires a scalar uniform FullAttention KV pool"
                 );
             }
-            let kv_bytes_per_token = self.kv_cache_bytes_per_token.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "native_host_offload requires kv_cache_bytes_per_token to derive the physical host block size"
-                )
-            })?;
-            let block_bytes = self
-                .block_size
-                .checked_mul(kv_bytes_per_token)
-                .filter(|bytes| *bytes > 0)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "native_host_offload requires block_size * kv_cache_bytes_per_token to produce a positive, representable block size"
-                    )
-                })?;
+            let block_bytes = self.host_block_bytes()?;
             let capacity_bytes = host_offload
-                .num_host_blocks
+                .host_blocks(block_bytes)?
                 .checked_mul(block_bytes)
                 .ok_or_else(|| {
                     anyhow::anyhow!("native_host_offload capacity in bytes overflowed")
@@ -3726,7 +3779,7 @@ mod tests {
             (
                 "worker_type",
                 serde_json::json!("decode"),
-                "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0 or 0.33.0",
+                "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0, 0.33.0 or 0.36.0rc1.dev97+g5a6706eb7",
             ),
             (
                 "enable_prefix_caching",
@@ -3748,7 +3801,7 @@ mod tests {
             (
                 "native_host_offload",
                 serde_json::json!({"num_host_blocks": 1}),
-                "only HBM",
+                "require enable_prefix_caching=true",
             ),
         ] {
             let mut unsupported = wire.clone();
@@ -3939,12 +3992,14 @@ mod tests {
 
         // The version rules.
         assert!(
-            validation_error(glm_prefix_wire(None, None))
-                .contains("require vllm_version 0.31.0, 0.32.0 or 0.33.0")
+            validation_error(glm_prefix_wire(None, None)).contains(
+                "require vllm_version 0.31.0, 0.32.0, 0.33.0 or 0.36.0rc1.dev97+g5a6706eb7"
+            )
         );
         assert!(
-            validation_error(glm_prefix_wire(Some("0.30.0"), None))
-                .contains("require vllm_version 0.31.0, 0.32.0 or 0.33.0")
+            validation_error(glm_prefix_wire(Some("0.30.0"), None)).contains(
+                "require vllm_version 0.31.0, 0.32.0, 0.33.0 or 0.36.0rc1.dev97+g5a6706eb7"
+            )
         );
         // The 0.33.0 row needs the checkpoint field, as the 0.32.0 row does.
         validates(glm_prefix_wire(Some("0.33.0"), Some(0)));
@@ -3955,8 +4010,9 @@ mod tests {
         );
         // The gate compares the exact version text.
         assert!(
-            validation_error(glm_prefix_wire(Some("0.33.1"), Some(0)))
-                .contains("require vllm_version 0.31.0, 0.32.0 or 0.33.0")
+            validation_error(glm_prefix_wire(Some("0.33.1"), Some(0))).contains(
+                "require vllm_version 0.31.0, 0.32.0, 0.33.0 or 0.36.0rc1.dev97+g5a6706eb7"
+            )
         );
         validates(glm_prefix_wire(Some("0.32.0"), Some(0)));
         assert!(
@@ -4026,22 +4082,25 @@ mod tests {
                 .contains("cannot use linear cache or KV transfer byte geometry")
         );
 
-        // Host offload stays refused with prefix caching on, under every
-        // connector name and pool scope. Only a sliding-window state_cache
-        // of a linear pool offloads its checkpoints.
+        // Host offload with prefix caching on takes either pool scope under
+        // the default connector name, whose grouped rules G2 follows.
         for version in ["0.31.0", "0.32.0", "0.33.0"] {
             for host in [
                 serde_json::json!({"num_host_blocks": 64}),
-                serde_json::json!({"num_host_blocks": 64, "connector": "offloading_v0_32"}),
-                serde_json::json!({"num_host_blocks": 64, "connector": "simple_cpu_v0_32"}),
                 serde_json::json!({
                     "num_host_blocks": 64, "scope": "cluster_shared", "kv_layout_id": "tp4"
                 }),
             ] {
                 let mut offloaded = glm_prefix_wire(Some(version), Some(0));
                 offloaded["native_host_offload"] = host;
+                validates(offloaded);
+            }
+            for connector in ["offloading_v0_32", "simple_cpu_v0_32"] {
+                let mut offloaded = glm_prefix_wire(Some(version), Some(0));
+                offloaded["native_host_offload"] =
+                    serde_json::json!({"num_host_blocks": 64, "connector": connector});
                 assert!(
-                    validation_error(offloaded).contains("only HBM without host or G3 offload"),
+                    validation_error(offloaded).contains("leave host_offload.connector unset"),
                     "{version}"
                 );
             }
@@ -4101,13 +4160,13 @@ mod tests {
             wire["vllm_version"] = "0.30.0".into();
             assert_eq!(
                 validation_error(wire),
-                "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0 or 0.33.0",
+                "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0, 0.33.0 or 0.36.0rc1.dev97+g5a6706eb7",
                 "{role}"
             );
         }
         assert_eq!(
             validation_error(glm_prefix_wire(Some("0.30.0"), None)),
-            "kv_cache_groups with enable_prefix_caching=true require vllm_version 0.31.0, 0.32.0 or 0.33.0"
+            "kv_cache_groups with enable_prefix_caching=true require vllm_version 0.31.0, 0.32.0, 0.33.0 or 0.36.0rc1.dev97+g5a6706eb7"
         );
     }
 
@@ -4333,7 +4392,7 @@ mod tests {
 
     #[test]
     fn grouped_pd_configuration_validates_its_transfer_geometry() {
-        let version = "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0 or 0.33.0";
+        let version = "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0, 0.33.0 or 0.36.0rc1.dev97+g5a6706eb7";
         let declare = "kv_cache_groups with worker_type=prefill or decode require every group to declare prefix_cacheable and transfer_bytes_per_block; supply connector transfer bytes for each group from evidence for this vLLM version";
         let one_block = "kv_cache_groups with worker_type=prefill or decode require one block_size_tokens across full-attention groups";
         let byte_geometry = "kv_cache_groups cannot use linear cache or KV transfer byte geometry";
@@ -4453,14 +4512,14 @@ mod tests {
                 "kv_cache_groups currently require backend=vllm",
             ),
             // The rank checks of every worker type refuse speculative decoding
-            // and host offload on a grouped rank.
+            // on a grouped rank, and host offload without prefix caching.
             (
                 |wire| wire["aic_nextn"] = 1.into(),
                 "kv_cache_groups currently do not support speculative decoding",
             ),
             (
                 |wire| wire["native_host_offload"] = serde_json::json!({"num_host_blocks": 1}),
-                "kv_cache_groups currently support only HBM without host or G3 offload",
+                "kv_cache_groups with host_offload require enable_prefix_caching=true",
             ),
         ];
         for role in ["prefill", "decode"] {
@@ -4548,73 +4607,110 @@ mod tests {
     }
 
     #[test]
-    fn grouped_prefix_caching_on_vllm_0330_refuses_a_prefill_schedule_interval_above_one() {
-        // vLLM 0.33.0 applies the interval without data parallelism (v0.33
-        // sched:396-425, :780-791). Replay applies it only for an attention
-        // DP size above 1.
-        let mut wire = glm_prefix_wire(Some("0.33.0"), Some(1));
-        wire["prefill_schedule_interval"] = 2.into();
-        assert_eq!(
-            validation_error(wire.clone()),
-            "grouped prefix caching on vLLM 0.33.0 requires prefill_schedule_interval=1; vLLM 0.33.0 holds prefills at attention DP size 1 too, and replay does not model that"
-        );
-        wire["prefill_schedule_interval"] = 1.into();
-        validates(wire);
-        // The rows of 0.31.0 and 0.32.0 keep the interval.
-        for version in ["0.31.0", "0.32.0"] {
-            let mut wire = glm_prefix_wire(Some(version), Some(0));
-            wire["prefill_schedule_interval"] = 2.into();
-            validates(wire);
+    fn grouped_caches_take_a_prefill_schedule_interval_on_every_modeled_version() {
+        // vLLM 0.33.0 also throttles prefills without data parallelism (v0.33
+        // sched:396-425, :780-791), which the rank models (see
+        // `SchedulerRank::throttles_without_dp`).
+        for version in ["0.31.0", "0.32.0", "0.33.0"] {
+            for interval in [4, 8] {
+                let mut wire = glm_prefix_wire(Some(version), Some(u32::from(version != "0.31.0")));
+                wire["prefill_schedule_interval"] = interval.into();
+                validates(wire);
+                for role in ["prefill", "decode"] {
+                    let mut wire = glm_pd_wire(role);
+                    wire["vllm_version"] = version.into();
+                    wire["kv_cache_groups"] = glm_transfer_groups_wire(version);
+                    if version == "0.33.0" {
+                        wire["enable_prefix_caching"] = true.into();
+                        wire["prefix_match_unit"] = 2176.into();
+                        wire["max_model_len"] = 131_072.into();
+                    }
+                    wire["prefill_schedule_interval"] = interval.into();
+                    validates(wire);
+                }
+            }
         }
-        // A grouped aggregated rank with prefix caching off has no rule that
-        // depends on the version.
-        let mut off = glm_prefix_wire(Some("0.33.0"), Some(1));
-        off["enable_prefix_caching"] = false.into();
-        off.as_object_mut().unwrap().remove("prefix_match_unit");
-        off["prefill_schedule_interval"] = 2.into();
-        validates(off);
     }
 
     #[test]
-    fn grouped_pd_rank_on_vllm_0330_refuses_a_prefill_schedule_interval_above_one() {
-        // vLLM 0.33.0 applies the interval without data parallelism (v0.33
-        // sched:396-425, :780-791), with prefix caching on or off. Replay
-        // applies it only for an attention DP size above 1.
-        let interval = "kv_cache_groups with worker_type=prefill or decode on vLLM 0.33.0 require prefill_schedule_interval=1; vLLM 0.33.0 holds prefills at attention DP size 1 too, and replay does not model that";
+    fn grouped_prefix_caching_takes_the_vllm_main_5a6706eb_row() {
+        let main = crate::engine::kv_manager::VLLM_MAIN_5A6706EB;
+        let mut wire = glm_prefix_wire(Some(main), Some(0));
+        validates(wire.clone());
+        wire["prefill_schedule_interval"] = 4.into();
+        wire["native_host_offload"] = serde_json::json!({"capacity_gb_per_gpu": 200.0, "scope": "cluster_shared", "kv_layout_id": "tp4"});
+        validates(wire);
+        // Another build of vLLM main has no row.
+        assert!(
+            validation_error(glm_prefix_wire(Some("0.36.0rc1.dev98+g0000000"), Some(0)))
+                .contains("require vllm_version")
+        );
+        // P/D: a group without measured connector bytes moves its page.
         for role in ["prefill", "decode"] {
-            for prefix_caching in [false, true] {
-                let mut wire = glm_pd_wire(role);
-                wire["vllm_version"] = "0.33.0".into();
-                wire["kv_cache_groups"] = glm_transfer_groups_wire("0.33.0");
-                if prefix_caching {
-                    wire["enable_prefix_caching"] = true.into();
-                    wire["prefix_match_unit"] = 2176.into();
-                    wire["max_model_len"] = 131_072.into();
-                }
-                wire["prefill_schedule_interval"] = 2.into();
-                assert_eq!(
-                    validation_error(wire.clone()),
-                    interval,
-                    "{role} {prefix_caching}"
-                );
-                wire["prefill_schedule_interval"] = 1.into();
-                validates(wire);
-            }
-            // The interval comes before the markers.
-            let mut unmarked = glm_pd_wire(role);
-            unmarked["vllm_version"] = "0.33.0".into();
-            unmarked["kv_cache_groups"] = glm_groups_wire(Some(1));
-            unmarked["prefill_schedule_interval"] = 2.into();
-            assert_eq!(validation_error(unmarked), interval, "{role}");
-            // The rows of 0.31.0 and 0.32.0 keep the interval.
-            for version in ["0.31.0", "0.32.0"] {
-                let mut wire = glm_pd_wire(role);
-                wire["vllm_version"] = version.into();
-                wire["kv_cache_groups"] = glm_transfer_groups_wire(version);
-                wire["prefill_schedule_interval"] = 2.into();
-                validates(wire);
-            }
+            let mut pd = glm_pd_wire(role);
+            pd["vllm_version"] = main.into();
+            pd["enable_prefix_caching"] = true.into();
+            pd["prefix_match_unit"] = 2176.into();
+            pd["max_model_len"] = 131_072.into();
+            pd["kv_cache_groups"] = glm_groups_wire(Some(0));
+            validates(pd.clone());
+            pd["vllm_version"] = "0.33.0".into();
+            assert!(
+                validation_error(pd).contains("transfer_bytes_per_block"),
+                "{role}"
+            );
         }
+        let mut other = glm_pd_wire("prefill");
+        other["vllm_version"] = "0.36.0rc1.dev98+g0000000".into();
+        assert_eq!(
+            validation_error(other),
+            "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0, 0.33.0 or 0.36.0rc1.dev97+g5a6706eb7"
+        );
+    }
+
+    #[test]
+    fn grouped_host_offload_needs_prefix_caching_and_no_decode_role_g3_or_connector() {
+        let host = serde_json::json!({"num_host_blocks": 64});
+        let mut wire = glm_prefix_wire(Some("0.33.0"), Some(1));
+        wire["native_host_offload"] = host.clone();
+        validates(wire.clone());
+        wire["native_host_offload"] = serde_json::json!({"capacity_gb_per_gpu": 200.0});
+        validates(wire.clone());
+        wire["native_host_offload"] = serde_json::json!({"capacity_gb_per_gpu": 200.0, "scope": "cluster_shared", "kv_layout_id": "tp1"});
+        validates(wire.clone());
+        wire["native_host_offload"] =
+            serde_json::json!({"num_host_blocks": 64, "capacity_gb_per_gpu": 1.0});
+        assert_eq!(
+            validation_error(wire.clone()),
+            "native_host_offload.capacity_gb_per_gpu must be positive and finite, without num_host_blocks"
+        );
+        wire["native_host_offload"] =
+            serde_json::json!({"num_host_blocks": 64, "connector": "offloading_v0_32"});
+        assert_eq!(
+            validation_error(wire),
+            "kv_cache_groups with host_offload follow the offloading connector of a grouped cache; leave host_offload.connector unset"
+        );
+        let mut decode = glm_pd_wire("decode");
+        decode["vllm_version"] = "0.33.0".into();
+        decode["kv_cache_groups"] = glm_transfer_groups_wire("0.33.0");
+        decode["enable_prefix_caching"] = true.into();
+        decode["prefix_match_unit"] = 2176.into();
+        decode["max_model_len"] = 131_072.into();
+        decode["native_host_offload"] = host.clone();
+        assert_eq!(
+            validation_error(decode.clone()),
+            "kv_cache_groups with host_offload support aggregated and prefill workers only"
+        );
+        decode["worker_type"] = "prefill".into();
+        validates(decode);
+        let mut off = glm_prefix_wire(Some("0.33.0"), Some(1));
+        off["enable_prefix_caching"] = false.into();
+        off.as_object_mut().unwrap().remove("prefix_match_unit");
+        off["native_host_offload"] = host;
+        assert_eq!(
+            validation_error(off),
+            "kv_cache_groups with host_offload require enable_prefix_caching=true"
+        );
     }
 
     #[test]
@@ -4670,6 +4766,8 @@ mod tests {
         let missing_capacity = serde_json::from_value::<EngineConfig>(serde_json::json!({
             "native_host_offload": {}
         }))
+        .unwrap()
+        .validate()
         .unwrap_err();
         assert!(missing_capacity.to_string().contains("num_host_blocks"));
 

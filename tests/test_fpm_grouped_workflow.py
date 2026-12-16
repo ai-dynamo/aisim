@@ -304,7 +304,7 @@ def _with_prefix_evidence(profile, *, hash_block=64, version="0.31.0"):
             group.update(block_size_tokens=hash_block, page_size_bytes=64, prefix_cacheable=True)
             if group["kind"] == "state":
                 group["blocks_per_request"] = 1
-                if version in ("0.32.0", "0.33.0"):
+                if version in ("0.32.0", "0.33.0", "0.36.0rc1.dev97+g5a6706eb7"):
                     group["prefill_checkpoint_blocks"] = 0
     return profile
 
@@ -339,11 +339,7 @@ _PD_MARKERS = (
     "set both on each cache group of the profile, with the transfer_bytes_per_block from evidence for each group, "
     "for the deployment's vLLM version"
 )
-_PD_VERSION = "grouped FPM cache P/D is modeled for vLLM 0.31.0, 0.32.0 and 0.33.0 only"
-_PD_INTERVAL = (
-    "grouped FPM cache P/D on vLLM 0.33.0 requires prefill_schedule_interval=1; vLLM 0.33.0 holds prefills at "
-    "attention DP size 1 too, and replay does not model that"
-)
+_PD_VERSION = "grouped FPM cache P/D is modeled for vLLM 0.31.0, 0.32.0, 0.33.0 and"
 _PD_TRANSFER = "grouped FPM cache derives kv_transfer.bytes_per_token from its cache groups; set it to auto"
 _PD_REPLAY_WINDOW = (
     "kv_cache_groups with worker_type=prefill or decode do not model a sliding-window attention group with "
@@ -1315,7 +1311,10 @@ def test_mixed_search_keeps_both_layouts_when_grouped_settings_are_supported(
     "update,error",
     [
         ({}, "prefix_caching=false"),
-        ({"agg_enable_prefix_caching": False, "agg_native_host_offload": {"num_host_blocks": 64}}, "only HBM"),
+        (
+            {"agg_enable_prefix_caching": False, "agg_native_host_offload": {"num_host_blocks": 64}},
+            "host_offload requires prefix caching",
+        ),
         ({"agg_enable_prefix_caching": False, "agg_num_gpu_blocks": 64}, "not scalar capacity"),
         ({"agg_enable_prefix_caching": False, "agg_kv_bytes_per_token": 1}, "not scalar capacity"),
         (
@@ -1335,7 +1334,7 @@ def test_mixed_search_keeps_both_layouts_when_grouped_settings_are_supported(
                 "prefill_enable_prefix_caching": False,
                 "decode_native_host_offload": {"num_host_blocks": 64},
             },
-            "only HBM",
+            "host_offload requires prefix caching",
         ),
         (
             {
@@ -2067,7 +2066,7 @@ def test_grouped_state_group_adds_fixed_bytes_per_request(grouped_case):
         ({"prefix_caching": True}, "prefix_caching=false"),
         ({"capacity": {"type": "fixed", "blocks": 1024}}, "byte budget"),
         ({"bytes_per_token": 8}, "byte budget"),
-        ({"host_offload": {"num_host_blocks": 64}}, "only HBM"),
+        ({"host_offload": {"num_host_blocks": 64}}, "host_offload requires prefix_caching: true"),
     ],
 )
 def test_grouped_incompatible_cache_settings_fail_before_replay(grouped_case, update, error):
@@ -2306,9 +2305,8 @@ def test_native_grouped_pd_checks_the_entire_build_when_prefix_caching_is_enable
 
 
 @pytest.mark.parametrize("prefix_caching", [False, True])
-def test_grouped_pd_rank_on_vllm_0330_refuses_a_prefill_schedule_interval_above_one(grouped_case, prefix_caching):
-    # vLLM 0.33.0 applies the interval without data parallelism, with prefix caching on or off, and replay does not
-    # model that. A prefill or decode rank gets the P/D text first, whose remedy holds with prefix caching off too.
+def test_grouped_pd_rank_takes_a_prefill_schedule_interval_on_every_modeled_version(grouped_case, prefix_caching):
+    # vLLM 0.33.0 applies the interval without data parallelism too, which the native rank models.
     profile, root = grouped_case
 
     def prediction(version, role, interval):
@@ -2322,31 +2320,9 @@ def test_grouped_pd_rank_on_vllm_0330_refuses_a_prefill_schedule_interval_above_
         return raw
 
     for role in ("prefill", "decode"):
-        with pytest.raises(ValidationError, match=re.escape(_PD_INTERVAL)):
-            CorePredictionConfig.model_validate(prediction("0.33.0", role, 2))
-        CorePredictionConfig.model_validate(prediction("0.33.0", role, 1))
-        # The interval comes before the markers.
-        unmarked = prediction("0.33.0", role, 2)
-        for deployment in unmarked["engine"]["fpm_profile"]["deployments"]:
-            for group in deployment["resources"]["cache_groups"]:
-                del group["transfer_bytes_per_block"]
-        with pytest.raises(ValidationError, match=re.escape(_PD_INTERVAL)):
-            CorePredictionConfig.model_validate(unmarked)
-        # The rows of 0.31.0 and 0.32.0 keep the interval.
-        for version in ("0.31.0", "0.32.0"):
-            CorePredictionConfig.model_validate(prediction(version, role, 2))
-    if not prefix_caching:
-        # A prefill worker beside the aggregated worker of an aggregated prediction is no P/D rank. It fails on its
-        # role, not on the P/D text.
-        raw = _prediction(_with_prefix_evidence(_with_state_group(profile), version="0.33.0"), root)
-        raw["engine"].update(mode="aggregated", backend_version="0.33.0")
-        workers = raw["engine"]["workers"]
-        workers["prefill"] = deepcopy(workers["aggregated"])
-        workers["prefill"]["kv_cache"]["prefix_caching"] = False
-        workers["prefill"]["scheduler"]["prefill_schedule_interval"] = 2
-        with pytest.raises(ValidationError, match="aggregated mode rejects prefill/decode workers") as refused:
-            CorePredictionConfig.model_validate(raw)
-        assert _PD_INTERVAL not in str(refused.value)
+        for version in ("0.31.0", "0.32.0", "0.33.0"):
+            for interval in (1, 4, 8):
+                CorePredictionConfig.model_validate(prediction(version, role, interval))
 
 
 def test_grouped_pd_refuses_roles_whose_evidence_records_two_vllm_versions(grouped_case):
@@ -2652,6 +2628,40 @@ def test_grouped_pd_prediction_replays_one_p_one_d(grouped_case, tmp_path, versi
     output = tmp_path / "prediction"
     assert cli.main(["predict", "-c", str(path), "--output-dir", str(output)]) == 0
     assert json.loads((output / "prediction.json").read_text())["completed_requests"] == 2
+
+
+def test_grouped_pd_on_vllm_main_derives_transfer_bytes_and_keeps_g2_on_the_prefill_rank(grouped_case, tmp_path):
+    version = "0.36.0rc1.dev97+g5a6706eb7"
+    profile, root = grouped_case
+    profile = _with_prefix_evidence(_with_state_group(profile), version=version)
+    profile = _with_transfer_markers(profile, version=version)
+    # vLLM main moves the page of a group without measured connector bytes.
+    for deployment in profile["deployments"]:
+        for group in deployment["resources"]["cache_groups"]:
+            del group["transfer_bytes_per_block"]
+    _write_timings(root, profile, version=version)
+    raw = _pd_prediction(profile, root, bandwidth=1.0)
+    aggregated = _prefix_caching_prediction(profile, root, version)
+    raw["engine"]["context_length"] = aggregated["engine"]["context_length"]
+    raw["traffic"] = aggregated["traffic"]
+    workers = raw["engine"]["workers"]
+    for worker in workers.values():
+        worker["kv_cache"]["prefix_caching"] = True
+        worker["scheduler"]["prefill_schedule_interval"] = 4
+    workers["prefill"]["kv_cache"]["host_offload"] = {"capacity_gb_per_gpu": 200.0, "scope": "cluster_shared"}
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw)).backend_deployment
+    assert "native_host_offload" in deployment.prefill_engine_args
+    path = tmp_path / "predict.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    output = tmp_path / "prediction"
+    assert cli.main(["predict", "-c", str(path), "--output-dir", str(output), "--capture-per-request"]) == 0
+    report = json.loads((output / "prediction.json").read_text())
+    assert report["completed_requests"] == 2
+    assert [row["reused_input_tokens"] for row in report["per_request"]] == [0, 512]
+    # G2 on a decode rank is refused: it starts from the transferred prefix.
+    workers["decode"]["kv_cache"]["host_offload"] = {"num_host_blocks": 64}
+    with pytest.raises(ValidationError, match="aggregated and prefill workers only"):
+        CorePredictionConfig.model_validate(raw)
 
 
 @pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
@@ -5736,7 +5746,7 @@ def _prefix_search(profile, root, version):
         ),
         ("vllm_0320", None),
         ("vllm_0330", None),
-        ("vllm_0300", "is modeled for vLLM 0.31.0, 0.32.0 and 0.33.0 only"),
+        ("vllm_0300", "is modeled for vLLM 0.31.0, 0.32.0, 0.33.0 and"),
         ("unequal_pages", "requires equal page_size_bytes across cache groups"),
         (
             "other_unit",
@@ -5814,6 +5824,21 @@ def test_grouped_cold_replay_text_names_the_field_of_each_gate(grouped_case):
 
 
 @pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
+def test_grouped_aggregate_without_prefix_caching_keeps_its_vllm_rules(grouped_case, version):
+    # The rank follows the deployment's vLLM rules with prefix caching off too, such as the prefill cadence that
+    # vLLM 0.33.0 applies without attention DP. Only the hash block depends on prefix caching.
+    profile, root = grouped_case
+    profile = _with_prefix_evidence(_with_state_group(profile), version=version)
+    _write_timings(root, profile, version=version)
+    raw = _prefix_caching_prediction(profile, root, version)
+    raw["engine"]["workers"]["aggregated"]["kv_cache"]["prefix_caching"] = False
+    raw["engine"]["workers"]["aggregated"]["kv_cache"].pop("prefix_match_unit", None)
+    args = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw)).backend_deployment.agg_engine_args
+    assert (args["enable_prefix_caching"], args["vllm_version"]) == (False, version)
+    assert "prefix_match_unit" not in args
+
+
+@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
 def test_grouped_prefix_caching_replays_with_reuse(grouped_case, tmp_path, version):
     profile, root = grouped_case
     profile = _with_prefix_evidence(_with_state_group(profile), version=version)
@@ -5848,6 +5873,33 @@ def test_grouped_prefix_caching_replays_with_reuse(grouped_case, tmp_path, versi
     assert [row["reused_input_tokens"] for row in report["per_request"]] == [0, 512]
 
 
+@pytest.mark.parametrize(
+    "host",
+    [{"num_host_blocks": 64}, {"capacity_gb_per_gpu": 200.0, "scope": "cluster_shared"}],
+)
+@pytest.mark.parametrize("version", ["0.33.0", "0.36.0rc1.dev97+g5a6706eb7"])
+def test_grouped_prefix_caching_replays_with_host_offload(grouped_case, tmp_path, host, version):
+    profile, root = grouped_case
+    profile = _with_prefix_evidence(_with_state_group(profile), version=version)
+    _write_timings(root, profile, version=version)
+    raw = _prefix_caching_prediction(profile, root, version)
+    worker = raw["engine"]["workers"]["aggregated"]
+    worker["kv_cache"]["host_offload"] = host
+    worker["scheduler"]["prefill_schedule_interval"] = 4
+    args = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw)).backend_deployment.agg_engine_args
+    # A grouped rank's G2 block is one page of its groups, not a linear token geometry.
+    assert "kv_cache_bytes_per_token" not in args
+    assert {key: args["native_host_offload"][key] for key in host} == host
+    path = tmp_path / "predict.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    output = tmp_path / "prediction"
+    assert cli.main(["predict", "-c", str(path), "--output-dir", str(output), "--capture-per-request"]) == 0
+    report = json.loads((output / "prediction.json").read_text())
+    assert report["completed_requests"] == 2
+    # G1 still holds the prefix, so the second request reuses it from G1.
+    assert [row["reused_input_tokens"] for row in report["per_request"]] == [0, 512]
+
+
 @pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
 @pytest.mark.parametrize(
     "host",
@@ -5855,14 +5907,18 @@ def test_grouped_prefix_caching_replays_with_reuse(grouped_case, tmp_path, versi
         {"num_host_blocks": 64},
         {"num_host_blocks": 64, "connector": "offloading_v0_32"},
         {"num_host_blocks": 64, "scope": "cluster_shared"},
+        {"capacity_gb_per_gpu": 200.0, "scope": "cluster_shared"},
     ],
 )
-def test_grouped_prefix_caching_refuses_host_offload(grouped_case, version, host):
+def test_grouped_prefix_caching_takes_host_offload_under_the_default_connector(grouped_case, version, host):
     profile, root = grouped_case
     raw = _prefix_caching_prediction(_with_prefix_evidence(profile, version=version), root, version)
     CorePredictionConfig.model_validate(raw)
     raw["engine"]["workers"]["aggregated"]["kv_cache"]["host_offload"] = host
-    with pytest.raises(ValidationError, match="only HBM"):
+    if "connector" not in host:
+        CorePredictionConfig.model_validate(raw)
+        return
+    with pytest.raises(ValidationError, match="leave host_offload.connector unset"):
         CorePredictionConfig.model_validate(raw)
 
 
@@ -5883,7 +5939,10 @@ def test_grouped_prefix_caching_rank_takes_the_probe_hash_block(grouped_case):
         implicit["max_model_len"],
     ) == (64, "0.31.0", 1024)
     raw["engine"]["workers"]["aggregated"]["kv_cache"] = {"prefix_caching": False}
-    assert not {"prefix_match_unit", "vllm_version"} & engine_args().keys()
+    # Without prefix caching the rank has no hash block, but keeps the deployment's vLLM rules.
+    uncached = engine_args()
+    assert "prefix_match_unit" not in uncached
+    assert uncached["vllm_version"] == "0.31.0"
 
 
 def test_grouped_rank_without_prefix_caching_refuses_prefix_match_unit(grouped_case):
@@ -6138,6 +6197,38 @@ def test_grouped_prefix_caching_recommendation_replays_every_candidate(grouped_c
     assert all(candidate.status is CandidateStatus.FEASIBLE for candidate in result.candidates)
     exported = CorePredictionConfig.from_yaml(output / "recommendations/0001.yaml")
     assert exported.engine.workers.aggregated.kv_cache.prefix_caching is True
+
+
+@reads_saved_config
+def test_grouped_recommendation_with_shared_g2_and_prefill_intervals_replays_every_candidate(
+    grouped_case, tmp_path, monkeypatch
+):
+    from aisim.recommend import _run_recommendation
+    from aisim.sweeper import SweepResult
+    from aisim.sweeper.result import CandidateStatus
+
+    monkeypatch.setattr("aisim.recommend.run_recommendation", _run_recommendation)
+    profile, root = grouped_case
+    profile = _with_prefix_evidence(_with_state_group(profile), version="0.33.0")
+    _write_timings(root, profile, version="0.33.0")
+    raw = _prefix_caching_prediction(profile, root, "0.33.0")
+    worker = raw["engine"]["workers"]["aggregated"]
+    worker["parallelism"] = {"preset": "default"}
+    worker["kv_cache"]["host_offload"] = {"scope": "cluster_shared", "capacity_gb_per_gpu": 200.0}
+    worker["scheduler"]["prefill_schedule_interval"] = {"choices": [1, 4, 8]}
+    raw["optimization"] = {"constraints": {"max_candidate_gpus": 2}}
+    raw["optimizer"] = {"algorithm": "random", "max_trials": 4, "parallelism": 1}
+    path = tmp_path / "recommend.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    output = tmp_path / "recommendation"
+    assert cli.main(["recommend", "-c", str(path), "--output-dir", str(output)]) == 0
+    result = SweepResult.from_json((output / "recommendation.json").read_text())
+    assert result.candidates
+    assert all(candidate.status is CandidateStatus.FEASIBLE for candidate in result.candidates)
+    exported = CorePredictionConfig.from_yaml(output / "recommendations/0001.yaml")
+    host = exported.engine.workers.aggregated.kv_cache.host_offload
+    assert (host.scope, host.capacity_gb_per_gpu, host.num_host_blocks) == ("cluster_shared", 200.0, None)
+    assert exported.engine.workers.aggregated.scheduler.prefill_schedule_interval in (1, 4, 8)
 
 
 def test_grouped_sweeper_checks_each_candidate_budget_before_replay(grouped_case):
@@ -7620,30 +7711,13 @@ def test_grouped_prefix_caching_refuses_evidence_of_another_vllm_version(grouped
     CorePredictionConfig.model_validate(cold)
 
 
-_INTERVAL_TEXT = (
-    "grouped prefix caching on vLLM 0.33.0 requires prefill_schedule_interval=1; vLLM 0.33.0 holds prefills at "
-    "attention DP size 1 too, and replay does not model that"
-)
-
-
-@pytest.mark.parametrize(
-    "version,interval,refused",
-    [("0.33.0", 1, False), ("0.33.0", 2, True), ("0.32.0", 2, False)],
-)
-def test_grouped_prefix_caching_on_vllm_0330_refuses_a_prefill_schedule_interval_above_one(
-    grouped_case, version, interval, refused
-):
+@pytest.mark.parametrize("version", ["0.32.0", "0.33.0"])
+@pytest.mark.parametrize("interval", [1, 4, 8])
+def test_grouped_prefix_caching_takes_a_prefill_schedule_interval(grouped_case, version, interval):
     profile, root = grouped_case
     profile = _with_prefix_evidence(_with_state_group(profile), version=version)
     raw = _prefix_caching_prediction(profile, root, version)
     raw["engine"]["workers"]["aggregated"]["scheduler"]["prefill_schedule_interval"] = interval
-    if not refused:
-        CorePredictionConfig.model_validate(raw)
-        return
-    with pytest.raises(ValidationError, match=_INTERVAL_TEXT):
-        CorePredictionConfig.model_validate(raw)
-    # With prefix caching off the rank does not read the version, so the cold replay keeps the interval.
-    raw["engine"]["workers"]["aggregated"]["kv_cache"] = {"prefix_caching": False}
     CorePredictionConfig.model_validate(raw)
 
 
