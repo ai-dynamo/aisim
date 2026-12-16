@@ -10,8 +10,9 @@ guard in ``test_support_matrix_dense_gemma4.py`` at the generator boundary.
 
 The checked-in op-level FPE rows are one campaign's output under a single source
 identity (``SourceSHA``), so a row that predates the classifier fix stays until
-that campaign is re-run; issue #1006 tracks the stale rows. This check covers
-the combinations the FPE matrix still enumerates.
+that campaign is re-run; issue #1006 tracks the stale rows. The combinations the
+FPE matrix still enumerates are marked ``NON_CURRENT`` so the page never
+presents their rejection as a current result.
 """
 
 from __future__ import annotations
@@ -104,6 +105,51 @@ def test_fpe_generator_plans_no_expert_parallelism_for_a_dense_gemma4():
         "The FPE generator contradicts the dense Gemma 4 classifier; the checkpoint must not be planned with "
         "expert parallelism.\n" + "\n".join(offenders)
     )
+
+
+def test_fpe_matrix_marks_retired_dense_gemma4_rows_non_current():
+    """No retained row may present the dense rejection as a current result.
+
+    A row from an earlier source identity stays until its whole shard is
+    re-collected under the current generator; ``NON_CURRENT`` records that
+    lifecycle the same way the page does not advertise it.
+    """
+    from tools.support_matrix.build_fpe_support_matrix import STATUS_NON_CURRENT
+
+    current = _current_dense_combinations(DENSE_CHECKPOINT)
+    offenders = [
+        f"{path} {row['System']}/{row['Backend']}/{row['Version']}: {row['Status']}"
+        for path, row in _fpe_rows()
+        if (row["HuggingFaceID"], row["System"], row["Backend"], row["Version"]) in current
+        and DENSE_REJECTION in (row.get("ErrMsg") or "")
+        and row.get("Status") != STATUS_NON_CURRENT
+    ]
+    assert not offenders, (
+        "A dense Gemma 4 row still reports the rejection as a current result; mark it NON_CURRENT or "
+        "re-collect its shard.\n" + "\n".join(offenders)
+    )
+
+
+def test_fpe_matrix_marks_every_current_dense_gemma4_row_non_current():
+    """Pin the retained rows so the guard above cannot pass vacuously.
+
+    Regenerating the ``a100_sxm`` shard under a current source identity makes
+    these rows current again; the containing change then removes the marks and
+    updates this expectation.
+    """
+    from tools.support_matrix.build_fpe_support_matrix import STATUS_NON_CURRENT
+
+    marked = {
+        (row["HuggingFaceID"], row["System"], row["Backend"], row["Version"])
+        for _path, row in _fpe_rows()
+        if row["HuggingFaceID"] == DENSE_CHECKPOINT and row.get("Status") == STATUS_NON_CURRENT
+    }
+    assert marked == {
+        (DENSE_CHECKPOINT, "a100_sxm", "sglang", "0.5.10"),
+        (DENSE_CHECKPOINT, "a100_sxm", "trtllm", "1.0.0"),
+        (DENSE_CHECKPOINT, "a100_sxm", "vllm", "0.14.0"),
+    }
+    assert marked == _current_dense_combinations(DENSE_CHECKPOINT)
 
 
 def test_fpe_dense_gemma4_check_flags_a_planned_expert_parallel_topology(monkeypatch):
