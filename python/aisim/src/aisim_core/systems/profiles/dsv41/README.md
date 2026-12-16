@@ -9,9 +9,10 @@ The wheel supplies hardware definitions. The [pinned dataset](../../../data/op_l
 supplies the measured tables and collection sidecars. On first use AISim
 verifies and caches the operation data, pairing each profile's tables
 with the matching hardware definitions under `op-profiles/dsv41/`.
-Call `dsv41_systems_path` to select a profile. For offline use, run the
-example once while connected, then set `AISIM_DATA_OFFLINE=1` with the same
-`AISIM_DATA_CACHE`. A dataset override must include the selected profile
+Call `dsv41_systems_path` to select a profile. For offline use, run a prediction
+with the target model and profile once while connected. This caches the model
+configuration as well as the operation tables. Then set `AISIM_DATA_OFFLINE=1`
+with the same `AISIM_DATA_CACHE`. A dataset override must include the selected profile
 with the NCCL version from its packaged hardware definition and the SGLang
 version documented below for that system and TP size.
 

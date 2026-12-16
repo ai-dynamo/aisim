@@ -83,8 +83,8 @@ aisim --help
 > installed package must use `--systems-paths`, `AICONFIGURATOR_SYSTEMS_PATH` or a
 > composed root instead.
 
-The first prediction downloads about 235 MB and needs network access; later runs
-reuse the cache. Use a [Hugging Face token](#hugging-face-token) to avoid rate
+The first prediction downloads about 241 MiB of operation data and needs network
+access. Later runs reuse the cache. Use a [Hugging Face token](#hugging-face-token) to avoid rate
 limits. Choose when the data arrives:
 
 | Command | Effect |

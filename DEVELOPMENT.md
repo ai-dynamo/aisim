@@ -46,14 +46,20 @@ source python/aisim/.venv/bin/activate
 
 ### Operation data for offline Python tests
 
-The DeepSeek V4.1 SILICON geometry tests run offline. Before running them
-standalone, populate the [operation cache](docs/reference/cli.md#default-operation-data)
-once while connected. Use the same `AISIM_DATA_CACHE` for both commands.
+The DeepSeek V4.1 SILICON geometry tests run offline. They require the
+`deepseek-ai/DeepSeek-V4.1-Flash` test configuration and skip if it is absent.
+Full CI restores it automatically. For a standalone run, use a
+[test payload matching this checkout](docs/ci/release.md#tests-read-a-private-copy-from-an-actions-secret)
+in place of `PAYLOAD`. The compose script populates only the
+[operation cache](docs/reference/cli.md#default-operation-data). Run it while
+connected and keep the same `AISIM_DATA_CACHE` for pytest.
 
 ```bash
+python scripts/ci/private_test_configs.py restore --payload-file PAYLOAD
 python scripts/ci/compose_systems_root.py
 python -m pytest python/aisim/tests/unit/sdk/models/test_deepseek_v41.py \
   -k test_model_geometries_hit_pinned_silicon_measurements
+python scripts/ci/private_test_configs.py clean
 ```
 
 ### Operation data for Rust tests
@@ -188,7 +194,7 @@ reporter dialog. Keep the timeout enabled when running CI.
 
 ## Data Collection (Advanced)
 
-Data collection is typically not required for development. The repository includes pre-collected performance databases for supported systems.
+The pinned dataset provides measurements for supported systems, so most development requires no data collection.
 
 If you need to collect new data for a new GPU type or framework version, refer
 to the [Collector README](python/aisim/collector/README.md).
