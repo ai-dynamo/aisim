@@ -278,6 +278,20 @@ def _state_capacity_resolver(
     rank-local sizing at the same TP/PP widths.
     """
     engine = config.engine
+    # These overrides are resolved only when compiling a candidate's inferred state cache. The
+    # token-only block count and the default state geometry are not capacity bounds for them.
+    # Defer their capacity check rather than discard a viable topology before it can be compiled.
+    deferred_roles = {
+        role
+        for role in ("aggregated", "prefill", "decode")
+        if smart.search_space.estimate_request_state
+        and (worker := getattr(engine.workers, role)) is not None
+        and (
+            worker.kv_cache.capacity.type == "fixed"
+            or worker.kv_cache.block_size is not None
+            or worker.kv_cache.bytes_per_token != "auto"
+        )
+    }
     workers = {
         role: worker
         for role in ("aggregated", "prefill", "decode")
@@ -285,14 +299,17 @@ def _state_capacity_resolver(
         and not is_afd_worker(worker)
         and worker.kv_cache.state_cache is not None
     }
-    if not workers:
+    if not workers and not deferred_roles:
         return None
-    assert isinstance(engine.speculation, MtpDepthSearch)
+    if workers:
+        assert isinstance(engine.speculation, MtpDepthSearch)
 
     @cache
     def capacity(backend: str, role: str, tp: int, pp: int) -> int | float | None:
         from .capacity import estimate_state_cache
 
+        if role in deferred_roles and estimates_request_state(engine.model, backend):
+            return math.inf
         if role not in workers:
             return None
         worker = workers[role]

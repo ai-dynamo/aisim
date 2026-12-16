@@ -864,7 +864,7 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
         if "rank" in raw:
             raise InvalidRunnerError(f"AFD {role} requires flat role arguments, not a nested rank descriptor")
         return _materialize_afd_engine_role(deployment, spec, role)
-    return _materialize_engine_role(
+    result = _materialize_engine_role(
         deployment.backend,
         deployment.backend_version,
         deployment.parallel_config,
@@ -872,6 +872,18 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
         role,
         memory_diagnostics=memory_diagnostics,
     )
+    metadata = deployment.performance_model_metadata.get(role)
+    compiled_memory = metadata.get("memory_diagnostics") if isinstance(metadata, Mapping) else None
+    if memory_diagnostics is not None and compiled_memory:
+        memory_diagnostics[role] = {
+            **compiled_memory,
+            "scope": "capacity_estimate_per_rank",
+            "stage": "before_native_capacity_adjustments",
+            "status": "available",
+            "estimated_num_gpu_blocks": compiled_memory["num_gpu_blocks"],
+        }
+        memory_diagnostics[role].pop("num_gpu_blocks")
+    return result
 
 
 def _materialize_engine_execution_spec(

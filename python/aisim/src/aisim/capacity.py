@@ -374,7 +374,7 @@ _STATE_POOL_FIELDS = frozenset(
 )
 
 
-def default_kv_pool_bytes(engine_args: dict[str, Any]) -> int:
+def default_kv_pool_bytes(engine_args: dict[str, Any], *, memory_diagnostics: dict[str, Any] | None = None) -> int:
     """Per-rank KV-cache bytes that default capacity sizes from GPU memory for ``engine_args``.
 
     The arguments carry a memory fraction and no fixed capacity, exactly as a token-only worker's do, so the
@@ -392,6 +392,8 @@ def default_kv_pool_bytes(engine_args: dict[str, Any]) -> int:
             "state_cache requires fixed capacity (blocks or bytes): the default GPU-memory estimate gives this "
             "worker no single byte budget"
         )
+    if memory_diagnostics is not None:
+        memory_diagnostics.update(diagnostics)
     return int(diagnostics["total_kv_size_bytes"])
 
 

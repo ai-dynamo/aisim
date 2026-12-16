@@ -6,6 +6,7 @@
 import dataclasses
 import logging
 import re
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,7 @@ from aisim.state_size import DEFAULT_STATE_ESTIMATE_ARCHITECTURES, STATE_CACHE_A
 from aisim.sweeper.kv_estimate import estimate_kv_tokens, resolve_backend_version
 from aisim.sweeper.model_hw import NoViableParallelConfig, parallel_configs_for
 from aisim.sweeper.parallel_enum import ParallelShape
+from aisim.sweeper.replay import ReplayOutputRequirements
 from aisim.sweeper.result import CandidateStatus
 
 pytestmark = [pytest.mark.unit, pytest.mark.pre_merge, pytest.mark.gpu_0]
@@ -195,6 +197,103 @@ def test_fixed_pool_search_does_not_announce_a_gpu_memory_pool(caplog):
         assert _estimates_request_state(_kimi_recommendation(worker=worker), ["vllm"], EngineReplayRunnerFactory())
     (notice,) = [record.getMessage() for record in caplog.records if _STATE_WARNING in record.getMessage()]
     assert "Every vLLM candidate estimates that state. No measurement" in notice
+
+
+@pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
+@pytest.mark.parametrize(
+    "cache, context, free_tokens",
+    [
+        ({"block_size": 64, "capacity": {"type": "fixed", "blocks": 128}}, 16_384, 48_000),
+        ({"bytes_per_token": 13_824, "capacity": {"memory_fraction": 0.59}}, 262_144, 449_280),
+    ],
+    ids=["fixed-blocks", "gpu-memory-byte-override"],
+)
+def test_state_geometry_overrides_survive_pruning_and_native_replay(
+    mode, cache, context, free_tokens, monkeypatch, supervised_child_budget
+):
+    # These are legal user inputs. Token-only pruning used 8192 slots for the fixed pool and the
+    # default byte rate for the memory pool, discarding both before compiling the resolved geometry.
+    parallel = {"replicas": 1, "tensor": 16, "pipeline": 1, "attention_data": 1, "moe_tensor": 1, "moe_expert": 16}
+    config = _kimi_recommendation(
+        mode=mode,
+        context_length=context,
+        worker={
+            "parallelism": {"preset": [parallel]},
+            "scheduler": {"max_batched_tokens": 8192, "max_sequences": 256},
+            "kv_cache": cache,
+        },
+    )
+    monkeypatch.setenv("_AISIM_SUPERVISED_BUDGET", supervised_child_budget)
+    factory = EngineReplayRunnerFactory(determinism="canonical_v1")
+    result = run_recommendation(config, stack="engine", runner_factory=factory, show_progress=False)
+    assert result.candidates
+    for candidate in result.candidates:
+        assert candidate.status == CandidateStatus.FEASIBLE, candidate.reason
+    # Check the saved public configuration through the final consumer too.
+    saved = CorePredictionConfig.model_validate(result.candidates[0].prediction_config)
+    with pytest.warns(UserWarning, match="keeps a recurrent state"):
+        prediction = run_prediction(saved, stack="engine", runner_factory=factory)
+    assert prediction.summary["completed_requests"] == 4
+    deployment = prediction.replay_spec.backend_deployment
+    roles = ("aggregated",) if mode == "aggregated" else ("prefill", "decode")
+    for role in roles:
+        args = getattr(deployment, {"aggregated": "agg_engine_args"}.get(role, f"{role}_engine_args"))
+        state = deployment.performance_model_metadata[role]["state_cache"]
+        # State is 30,523,392 B/rank. Fixed pages hold 384*27648 B (three state pages);
+        # the byte override resolves 768*13824 B pages (three state pages) in the same byte budget.
+        assert (args["num_gpu_blocks"] - state["state_blocks"]) * args["block_size"] == free_tokens > context
+
+
+@pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
+@pytest.mark.parametrize("authored_state", [False, True], ids=["inferred-state", "authored-state"])
+def test_gpu_memory_state_pool_preserves_breakdown_and_precision(
+    mode, authored_state, monkeypatch, supervised_child_budget
+):
+    config = _kimi_recommendation(
+        mode=mode,
+        kvcache_quant_mode="fp8",
+        worker={
+            "scheduler": {"max_batched_tokens": 8192, "max_sequences": 256},
+        },
+    )
+    raw = config.model_dump(mode="json", exclude_none=True)
+    roles = ("aggregated",) if mode == "aggregated" else ("prefill", "decode")
+    for role in roles:
+        raw["engine"]["workers"][role]["parallelism"] = {"tensor": 16, "moe_tensor": 1, "moe_expert": 16}
+        if authored_state:
+            raw["engine"]["workers"][role]["kv_cache"]["state_cache"] = {}
+    prediction_config = CorePredictionConfig.model_validate({"engine": raw["engine"], "traffic": raw["traffic"]})
+    monkeypatch.setenv("_AISIM_SUPERVISED_BUDGET", supervised_child_budget)
+
+    def unexpected_capacity_estimate(*args, **kwargs):
+        pytest.fail("runner must reuse the compiler's state pool and memory breakdown")
+
+    monkeypatch.setattr("aisim.runner.materialize_aic_num_gpu_blocks", unexpected_capacity_estimate)
+    factory = EngineReplayRunnerFactory(determinism="canonical_v1")
+    with (
+        pytest.warns(UserWarning, match="comes from the default GPU-memory estimate")
+        if not authored_state
+        else nullcontext()
+    ):
+        prediction = run_prediction(
+            prediction_config,
+            stack="engine",
+            runner_factory=factory,
+            output_requirements=ReplayOutputRequirements(include_raw_report=True, capture_memory_diagnostics=True),
+        )
+    assert prediction.summary["completed_requests"] == 4
+    deployment = prediction.replay_spec.backend_deployment
+    for role in roles:
+        memory = prediction.native["memory_diagnostics"][role]
+        assert memory["status"] == "available"
+        assert "unavailable_reason" not in memory
+        assert memory["memory_breakdown"]["weights_bytes"] > 0
+        assert memory["total_kv_size_bytes"] > 0
+        assert memory["kvcache_quant_mode"] == "fp8"
+        assert prediction.summary["kv_cache_precision"][role] == {"dtype": "fp8", "source": "user_override"}
+        args = getattr(deployment, {"aggregated": "agg_engine_args"}.get(role, f"{role}_engine_args"))
+        assert memory["estimated_num_gpu_blocks"] == args["num_gpu_blocks"]
+        assert memory["total_kv_size_tokens"] == args["num_gpu_blocks"] * args["block_size"]
 
 
 def test_recommendation_reports_a_gpu_budget_below_the_model_weights(monkeypatch, supervised_child_budget):

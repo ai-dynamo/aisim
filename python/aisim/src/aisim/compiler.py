@@ -475,12 +475,21 @@ def _deployment(
         worker, state_size = _resolve_state_cache(
             engine, worker, "aggregated", default_estimate="aggregated" in estimated_roles
         )
+        memory_diagnostics = {}
+        args = _worker_engine_args(
+            engine,
+            worker,
+            "aggregated",
+            transfer_bytes_per_token=None,
+            vision=vision,
+            memory_diagnostics=memory_diagnostics,
+        )
         return BackendDeploymentSpec(
             parallel_config=parallel,
-            performance_model_metadata={"aggregated": {**_state_metadata(engine, worker, state_size), **vl_metadata}},
-            agg_engine_args=_worker_engine_args(
-                engine, worker, "aggregated", transfer_bytes_per_token=None, vision=vision
-            ),
+            performance_model_metadata={
+                "aggregated": {**_state_metadata(engine, worker, state_size, memory_diagnostics), **vl_metadata}
+            },
+            agg_engine_args=args,
             num_workers=worker.parallelism.replicas,
             **common,
         )
@@ -513,18 +522,30 @@ def _deployment(
         **_parallel_mapping(prefill, prefix="prefill_"),
         **_parallel_mapping(decode, prefix="decode_"),
     }
+    prefill_memory, decode_memory = {}, {}
+    prefill_args = _worker_engine_args(
+        engine,
+        prefill,
+        "prefill",
+        transfer_bytes_per_token=transfer_bytes_per_token,
+        vision=vision,
+        memory_diagnostics=prefill_memory,
+    )
+    decode_args = _worker_engine_args(
+        engine,
+        decode,
+        "decode",
+        transfer_bytes_per_token=transfer_bytes_per_token,
+        memory_diagnostics=decode_memory,
+    )
     return BackendDeploymentSpec(
         parallel_config=parallel,
         performance_model_metadata={
-            "prefill": {**_state_metadata(engine, prefill, prefill_state), **vl_metadata},
-            "decode": _state_metadata(engine, decode, decode_state),
+            "prefill": {**_state_metadata(engine, prefill, prefill_state, prefill_memory), **vl_metadata},
+            "decode": _state_metadata(engine, decode, decode_state, decode_memory),
         },
-        prefill_engine_args=_worker_engine_args(
-            engine, prefill, "prefill", transfer_bytes_per_token=transfer_bytes_per_token, vision=vision
-        ),
-        decode_engine_args=_worker_engine_args(
-            engine, decode, "decode", transfer_bytes_per_token=transfer_bytes_per_token
-        ),
+        prefill_engine_args=prefill_args,
+        decode_engine_args=decode_args,
         num_prefill_workers=prefill.parallelism.replicas,
         num_decode_workers=decode.parallelism.replicas,
         **common,
@@ -708,11 +729,16 @@ def _resolve_state_cache(
 
 
 def _state_metadata(
-    engine: EnginePredictionConfig, worker: WorkerPredictionConfig, state_size: dict[str, Any] | None
+    engine: EnginePredictionConfig,
+    worker: WorkerPredictionConfig,
+    state_size: dict[str, Any] | None,
+    memory_diagnostics: dict[str, Any],
 ) -> dict[str, Any]:
     metadata = _worker_performance_model_metadata(engine, worker)
     if state_size is not None:
         metadata["state_cache"] = state_size
+    if memory_diagnostics:
+        metadata["memory_diagnostics"] = memory_diagnostics
     return metadata
 
 
@@ -1183,6 +1209,7 @@ def _worker_engine_args(
     *,
     transfer_bytes_per_token: int | None,
     vision: VisionPredictionConfig | None = None,
+    memory_diagnostics: dict[str, Any] | None = None,
 ) -> dict[str, JSONValue]:
     backend = engine.backend
     parallel = worker.parallelism
@@ -1466,7 +1493,8 @@ def _worker_engine_args(
                         "trtllm": "free_gpu_memory_fraction",
                     }[backend]: memory_fraction,
                     "cuda_graph_reserved_bytes": capacity.cuda_graph_reserved_bytes,
-                }
+                },
+                memory_diagnostics=memory_diagnostics,
             )
             blocks = pool_bytes // (block_size * cache.bytes_per_token)
             if blocks < cache.state_cache.state_blocks(block_size, cache.bytes_per_token) + 1:
@@ -1475,6 +1503,13 @@ def _worker_engine_args(
                     f"estimate leaves {pool_bytes} bytes per rank for workers.{role}"
                 )
             payload["num_gpu_blocks"] = blocks
+            if memory_diagnostics is not None:
+                # Retain the byte-budget breakdown, but report the state worker's resolved pages.
+                memory_diagnostics.update(
+                    num_gpu_blocks=blocks,
+                    total_kv_size_tokens=blocks * block_size,
+                    kv_size_per_token_bytes=cache.bytes_per_token,
+                )
     if engine.enable_chunked_prefill is not None and role != "decode":
         payload["enable_chunked_prefill"] = engine.enable_chunked_prefill
     if engine.nextn:
