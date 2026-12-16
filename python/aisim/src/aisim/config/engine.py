@@ -255,10 +255,13 @@ class HiCacheConfig(StrictModel):
 
 class HostOffloadConfig(StrictModel):
     """Native G2. ``dp_rank_local`` gives each DP rank its own cache; ``cluster_shared``
-    is one deployment-wide pool whose ``num_host_blocks`` is the pool total."""
+    is one deployment-wide pool whose ``num_host_blocks`` is the pool total.
+    ``capacity_gb_per_gpu`` sizes it from host memory per GPU instead: Rust resolves the
+    blocks of each DP rank, and each rank that joins a shared pool adds its share."""
 
     scope: Literal["dp_rank_local", "cluster_shared"] = "dp_rank_local"
-    num_host_blocks: PositiveInt
+    num_host_blocks: PositiveInt | None = None
+    capacity_gb_per_gpu: PositiveFloat | None = Field(default=None, allow_inf_nan=False)
     d2h_bandwidth_gbps: NonNegativeFloat = 32.0
     h2d_bandwidth_gbps: NonNegativeFloat = 32.0
     shared_d2h_bandwidth_gbps: NonNegativeFloat = 80.0
@@ -278,6 +281,8 @@ class HostOffloadConfig(StrictModel):
 
     @model_validator(mode="after")
     def _validate_connector(self) -> HostOffloadConfig:
+        if (self.num_host_blocks is None) == (self.capacity_gb_per_gpu is None):
+            raise ValueError("host_offload requires exactly one of num_host_blocks and capacity_gb_per_gpu")
         if self.connector != "offloading_v0_24" and self.scope != "dp_rank_local":
             raise ValueError("host_offload.connector other than offloading_v0_24 requires scope dp_rank_local")
         return self
@@ -286,6 +291,9 @@ class HostOffloadConfig(StrictModel):
     def _omit_default_scope_controls(self, handler: Any) -> dict[str, Any]:
         # Keep the pre-scope descriptor shape unless these controls are used.
         payload = handler(self)
+        for name in ("num_host_blocks", "capacity_gb_per_gpu"):
+            if payload.get(name) is None:
+                payload.pop(name, None)
         for name in (
             "scope",
             "shared_d2h_bandwidth_gbps",
@@ -1936,8 +1944,20 @@ def _validate_fpm_profile(engine, modes: set[str], backends: set[str]) -> None:
                             f"vLLM {backend_version} holds prefills at attention DP size 1 too, "
                             "and replay does not model that"
                         )
-                if cache.host_offload is not None or cache.g3_offload is not None:
-                    raise ValueError("grouped FPM cache supports only HBM; host and G3 offload are unsupported")
+                if cache.g3_offload is not None or cache.kvcr is not None:
+                    raise ValueError("grouped FPM cache does not support g3_offload or kvcr")
+                if cache.host_offload is not None:
+                    if not cache.prefix_caching:
+                        raise ValueError("grouped FPM cache host_offload requires prefix_caching: true")
+                    if role == "decode":
+                        raise ValueError("grouped FPM cache host_offload supports aggregated and prefill workers only")
+                    if backend_version != "0.35.0":
+                        raise ValueError("grouped FPM cache host_offload requires vLLM 0.35.0")
+                    if cache.host_offload.connector != "offloading_v0_24":
+                        raise ValueError(
+                            "grouped FPM cache host_offload follows the grouped offloading rules. "
+                            "Leave host_offload.connector unset."
+                        )
                 if cache.capacity.type == "fixed" or cache.bytes_per_token != "auto":
                     raise ValueError(
                         "grouped FPM cache uses profile groups and a byte budget, not fixed blocks or bytes_per_token"
@@ -2691,7 +2711,12 @@ def _validate_recommendation_host_offload(engine: EngineRecommendationConfig) ->
                 f"prefill={prefill.timing.type!r}, decode={decode.timing.type!r}"
             )
         # The pool's capacity and shared links are single deployment values.
-        for field in ("num_host_blocks", "shared_d2h_bandwidth_gbps", "shared_h2d_bandwidth_gbps"):
+        for field in (
+            "num_host_blocks",
+            "capacity_gb_per_gpu",
+            "shared_d2h_bandwidth_gbps",
+            "shared_h2d_bandwidth_gbps",
+        ):
             prefill_value = getattr(prefill.kv_cache.host_offload, field)
             decode_value = getattr(decode.kv_cache.host_offload, field)
             if prefill_value != decode_value:

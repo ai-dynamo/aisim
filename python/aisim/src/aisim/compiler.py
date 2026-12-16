@@ -1446,7 +1446,9 @@ def _worker_engine_args(
         if engine.nextn_acceptance_sampling != "independent":
             payload["nextn_acceptance_sampling"] = engine.nextn_acceptance_sampling
     host_offload = cache.host_offload
-    if host_offload is not None or cache.hicache is not None:
+    grouped = deployment is not None and deployment.resources.cache_layout == "grouped"
+    # A grouped rank's G2 block is one page of its cache groups.
+    if (host_offload is not None and not grouped) or cache.hicache is not None:
         payload["kv_cache_bytes_per_token"] = _resolve_kv_bytes_per_token(
             engine,
             worker,

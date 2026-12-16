@@ -51,6 +51,7 @@ use crate::engine::kv_manager::{
 };
 use crate::engine::kv_manager::{DestinationReservation, G1Acquire, NativeAllocation};
 use crate::engine::scheduler::queue_metrics::{QueueStats, QueuedLength};
+use crate::engine::scheduler::vllm::grouped_g2::{GroupedG2, Probe as GroupedG2Probe};
 use crate::engine::scheduler::vllm::host_offload::{
     CompletedLoad, HostLookup, HostLookupHit, HostTransferProgress, LoadTiming, StartLoad,
     StateKind, VllmHostOffloadAdapter, VllmHostRequestState,
@@ -869,6 +870,8 @@ pub(crate) struct VllmCore {
     /// hashed twice, under prefix caching.
     prefix_hash_memo: Option<PrefixHashMemo>,
     native_host_offload: Option<VllmHostOffloadAdapter>,
+    /// G2 of a grouped prefix cache, in place of `native_host_offload`.
+    pub(super) grouped_g2: Option<GroupedG2>,
     /// A host transfer completed while destinations were deferred.
     destination_retry_ready: bool,
     /// Whether the next pass defers new prefills for attention-DP balancing.
@@ -1121,10 +1124,14 @@ impl VllmCore {
     }
 
     pub(crate) fn per_rank_host_cache_metrics(&self) -> Option<crate::engine::HostCacheMetrics> {
-        let mut metrics = self
-            .native_host_offload
-            .as_ref()?
-            .per_rank_cache_metrics()?;
+        let mut metrics = match &self.grouped_g2 {
+            Some(g2) if g2.is_shared() => return None,
+            Some(g2) => g2.per_rank_cache_metrics(),
+            None => self
+                .native_host_offload
+                .as_ref()?
+                .per_rank_cache_metrics()?,
+        };
         metrics.dp_rank = Some(self.dp_rank);
         Some(metrics)
     }
@@ -1279,6 +1286,7 @@ impl VllmCore {
         let mut native_host_offload = args
             .native_host_offload
             .as_ref()
+            .filter(|_| args.kv_cache_groups.is_empty())
             .map(|config| {
                 VllmHostOffloadAdapter::new(
                     config,
@@ -1351,6 +1359,15 @@ impl VllmCore {
                 );
             }
         }
+        let grouped_g2 = args
+            .native_host_offload
+            .as_ref()
+            .filter(|_| !args.kv_cache_groups.is_empty())
+            .map(|config| {
+                kv_manager.record_grouped_publications();
+                GroupedG2::new(config, &args, g2_binding)
+            })
+            .transpose()?;
         let mut kv_manager = kv_manager
             .with_prefix_match_unit(args.prefix_match_unit.filter(|_| state_slots.is_none()));
         let blocks_per_state = if state_slots.is_some() && native_host_offload.is_some() {
@@ -1454,6 +1471,7 @@ impl VllmCore {
             emit_token_ids,
             prefix_hash_memo,
             native_host_offload,
+            grouped_g2,
             destination_retry_ready: false,
             throttle_prefills: false,
             prefill_capacity_bound: false,
@@ -2522,6 +2540,9 @@ impl VllmCore {
         // vLLM drops a finished request from its prefills in flight (V31
         // `sched:2657`, V32 `sched:2721`).
         self.grouped_local_prefills.remove(&uuid);
+        if let Some(g2) = self.grouped_g2.as_mut() {
+            g2.forget(uuid, &mut self.kv_manager, None, None);
+        }
         // vLLM frees a finished request's blocks when it processes the pass's
         // outputs; with async scheduling that comes after it has formed the
         // next pass (V31 `engine/core.py:697`, `:740-755`, V32
@@ -2710,6 +2731,20 @@ impl VllmCore {
     /// Offer this pass's state hand-offs, then its computed blocks, to G2:
     /// vLLM stores a step's boundary hand-offs before its blocks.
     fn store_pass_blocks(&mut self, scheduled: &FxHashMap<Uuid, ScheduledWork>, now_ms: f64) {
+        if let Some(g2) = self
+            .grouped_g2
+            .as_mut()
+            .filter(|g2| g2.has_retries() || self.kv_manager.has_grouped_publications())
+        {
+            let order: Vec<Uuid> = self
+                .state
+                .running
+                .iter()
+                .filter(|uuid| scheduled.contains_key(uuid))
+                .copied()
+                .collect();
+            g2.store(&mut self.kv_manager, &order, now_ms);
+        }
         let Some(adapter) = self.native_host_offload.as_mut() else {
             return;
         };
@@ -2869,6 +2904,7 @@ impl VllmCore {
         self.native_host_offload
             .as_ref()
             .is_none_or(|adapter| !adapter.has_work())
+            && self.grouped_g2.as_ref().is_none_or(|g2| !g2.has_work())
     }
 
     pub(crate) fn waiting_for_external_command(&self) -> bool {
@@ -2890,7 +2926,8 @@ impl VllmCore {
         let adapter = self
             .native_host_offload
             .as_ref()
-            .and_then(VllmHostOffloadAdapter::next_deadline);
+            .and_then(VllmHostOffloadAdapter::next_deadline)
+            .or_else(|| self.grouped_g2.as_ref()?.next_deadline());
         match (adapter, idle_load) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -2898,6 +2935,7 @@ impl VllmCore {
     }
 
     pub(crate) fn process_internal_work(&mut self, now_ms: f64) {
+        self.advance_grouped_g2(now_ms, false);
         let Some(adapter) = self.native_host_offload.as_mut() else {
             return;
         };
@@ -2909,6 +2947,7 @@ impl VllmCore {
 
     pub(crate) fn complete_engine_boundary(&mut self, now_ms: f64) {
         self.last_pass_end_ms = std::mem::take(&mut self.pass_ran_work).then_some(now_ms);
+        self.advance_grouped_g2(now_ms, true);
         if let Some(adapter) = self.native_host_offload.as_mut() {
             let progress = adapter.complete_engine_boundary(&mut self.kv_manager, now_ms);
             self.apply_host_progress(progress);
@@ -2932,6 +2971,32 @@ impl VllmCore {
         if !due_restore {
             let finished = std::mem::take(&mut self.finished_in_flight);
             self.free_finished(finished);
+        }
+    }
+
+    /// Complete the G2 transfers of a grouped cache due by `now_ms`, and at an
+    /// engine boundary submit the stores of the pass. A landed restore wakes
+    /// its request, which holds G1 for it.
+    fn advance_grouped_g2(&mut self, now_ms: f64, boundary: bool) {
+        let Some(g2) = self.grouped_g2.as_mut() else {
+            return;
+        };
+        let (mut landed, mut any) = g2.advance(&mut self.kv_manager, now_ms);
+        if boundary {
+            g2.submit_stores(now_ms);
+            let (more, settled) = g2.advance(&mut self.kv_manager, now_ms);
+            landed.extend(more);
+            any |= settled;
+        }
+        // A restore can land after a peer's progress woke its request, which
+        // then retried and slept again: the local delivery wakes it too.
+        let wake = any || !landed.is_empty();
+        for uuid in landed {
+            self.state.mark_materialized_waiting(uuid);
+        }
+        if wake {
+            self.state.wake_connector_deadline_waiters();
+            self.bump_capacity_generation();
         }
     }
 
@@ -3905,6 +3970,9 @@ impl VllmCore {
         } else {
             (0, false)
         };
+        // A landed grouped restore holds G1 too.
+        let load_landed =
+            load_landed || self.grouped_g2.as_ref().is_some_and(GroupedG2::has_landed);
         let mut admit_queued_arrivals = false;
         let mut stopped_at_queued_arrival = false;
         // Set once a waiter that holds no G1 waits for room: the rest of the
@@ -3916,7 +3984,9 @@ impl VllmCore {
             && self.state.running.len() < max_num_running
             // vLLM does not call connector lookup after the current batch has
             // consumed its scheduling budget; lookup itself mutates G2 LRU.
-            && ((self.native_host_offload.is_none() && self.kv_connector.is_none())
+            && ((self.native_host_offload.is_none()
+                && self.grouped_g2.is_none()
+                && self.kv_connector.is_none())
                 || token_budget > 0)
         {
             // A decode worker's activated handoffs already own their KV; a
@@ -3939,7 +4009,8 @@ impl VllmCore {
                 || (self.args.worker_type == WorkerType::Decode
                     && policy::allows_preemption(scheduling_policy)
                     && self.state.has_materialized_waiting());
-            let prioritize_connector_waiting = self.native_host_offload.is_some();
+            let prioritize_connector_waiting =
+                self.native_host_offload.is_some() || self.grouped_g2.is_some();
             // A connector waiter that holds no G1 can queue ahead of one that
             // already holds reserved G1 for its load; serve that owner first
             // so the head cannot block the space it waits for. Any head
@@ -3957,7 +4028,7 @@ impl VllmCore {
                 self.state.connector_waiting.iter().copied().find(|uuid| {
                     self.state.connector_waiting_members.contains(uuid)
                         && !self.state.connector_deadline_waiting_members.contains(uuid)
-                        && self
+                        && (self
                             .state
                             .requests
                             .get(uuid)
@@ -3968,6 +4039,10 @@ impl VllmCore {
                                 true => h.reserved_blocks() > 0,
                                 false => h.has_activated_load(),
                             })
+                            || self
+                                .grouped_g2
+                                .as_ref()
+                                .is_some_and(|g2| g2.is_landed(uuid)))
                 })
             } else {
                 None
@@ -4152,6 +4227,22 @@ impl VllmCore {
                         cost.cached_tokens,
                     );
                     request.sequence.lease.set_junction(junction);
+                }
+                // vLLM asks its connector after the local lookup. A request
+                // whose G2 load is in flight is skipped until it lands.
+                if let Some(g2) = self.grouped_g2.as_mut()
+                    && request.sequence.sequence.enable_prefix_caching()
+                    && g2.probe(
+                        uuid,
+                        &mut self.kv_manager,
+                        &request.sequence.lease,
+                        request.sequence.len(),
+                        now_ms,
+                    ) == GroupedG2Probe::Wait
+                {
+                    self.state
+                        .skip_connector_request(uuid, true, &mut host_step_skipped);
+                    continue;
                 }
                 if let (Some(adapter), Some(host)) = (
                     self.native_host_offload.as_mut(),
@@ -4407,6 +4498,10 @@ impl VllmCore {
                             .host_offload
                             .as_deref()
                             .is_some_and(VllmHostRequestState::has_activated_load)
+                        && !self
+                            .grouped_g2
+                            .as_ref()
+                            .is_some_and(|g2| g2.is_landed(&uuid))
                     {
                         g1_owners_only = true;
                         continue;
@@ -4653,6 +4748,9 @@ impl VllmCore {
         // the step can take them (vllm/v1/core/sched/scheduler.py v0.31.0
         // 1434-1442, v0.32.0 1474-1482, v0.33.0 1698-1706). Replay releases
         // them here, once per pass.
+        if let Some(g2) = self.grouped_g2.as_mut() {
+            g2.release_admitted(&mut self.kv_manager, |uuid| scheduled.contains_key(uuid));
+        }
         self.kv_manager.release_grouped_copy_sources();
 
         if !defer_prefills && !preempted_any {
@@ -5002,6 +5100,10 @@ impl VllmCore {
                     observed_at_ms,
                 );
             }
+        }
+        if let Some(g2) = self.grouped_g2.as_mut() {
+            cancelled_host_load |=
+                g2.forget(uuid, &mut self.kv_manager, mutation_now_ms, observed_at_ms);
         }
         if cancelled_host_load {
             self.state.wake_connector_deadline_waiters();

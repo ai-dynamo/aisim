@@ -25,14 +25,14 @@ use uuid::Uuid;
 use super::AllocationRequirement;
 use super::grouped::{GroupedBlockPool, GroupedKvPool, GroupedLease};
 use super::grouped_prefix::{
-    AdmissionLimits, GroupedHit, GroupedPrefixCoordinator, GroupedPrefixRules, StoredGroupedHit,
-    destination_admission_bytes, remaining_bytes,
+    AdmissionLimits, GroupedHit, GroupedPrefixCoordinator, GroupedPrefixRules, GroupedTierView,
+    RestoreSearch, StoredGroupedHit, destination_admission_bytes, remaining_bytes,
 };
 use super::grouped_transfer::GroupedTransferRules;
 use super::state_cache_manager::{StateAlignRules, StateCacheManager, StateRequest, StateRestore};
 use crate::engine::belady::BeladyOracle;
 use crate::engine::cache::vllm_block_pool::{
-    BlockCopyId, BlockReservation, CacheKey, ReserveOutcome, VllmBlockPool,
+    BlockCopyId, BlockReservation, CacheKey, GroupedPublication, ReserveOutcome, VllmBlockPool,
 };
 pub(crate) use crate::engine::cache::vllm_block_pool::{SourceReleaseOrder, SourceReuseDependency};
 use crate::engine::common::hashing::{
@@ -43,6 +43,27 @@ use crate::engine::common::kv_cache_trace;
 use crate::engine::common::protocols::{KvEventPublishers, PrefillCost, SchedulingPolicy};
 use crate::engine::common::sequence::{BlockIdentity, RequestSequence};
 use crate::engine::{KvBlock, KvEvent, KvEventData, KvEventDomain, KvEventTier, StoredBlocks};
+
+/// How a G2 restore starts.
+#[derive(Debug)]
+pub(crate) enum RestoreStart {
+    Started(GroupedRestore),
+    /// Another restore is loading one of its keys: it waits, holding nothing.
+    Busy,
+}
+
+/// A G2 restore of a grouped cache: the keys that the tier restores and
+/// their fresh G1 blocks, and every G1 block it holds, the fresh ones
+/// included.
+#[derive(Debug)]
+pub(crate) struct GroupedRestore {
+    pub(crate) keys: Vec<CacheKey>,
+    fresh: Vec<BlockCopyId>,
+    pub(crate) held: Vec<BlockCopyId>,
+    /// The blocks that the request's whole prompt still needs beyond those
+    /// the restore holds, which G1 keeps free for it.
+    pub(crate) remaining: usize,
+}
 
 /// Apply vLLM's EAGLE/MTP prefix-cache rule.
 ///
@@ -766,6 +787,11 @@ pub(crate) struct VllmKvManager {
     grouped: Option<GroupedKvPool>,
     /// The prefix cache rules of a grouped cache in block mode.
     grouped_prefix: Option<GroupedPrefixCoordinator>,
+    /// The ends of the grouped publication segments recorded since the last
+    /// [`Self::take_grouped_publications`], each with the request whose step
+    /// published it, so that a host tier stores per request in scheduler
+    /// order. A segment without a request comes from a restore landing.
+    grouped_publication_owners: Vec<(usize, Option<Uuid>)>,
     /// The P/D transfer rules of a grouped cache on a prefill or decode rank.
     grouped_transfer: Option<GroupedTransferRules>,
     /// The limits of the sliding-window admission cap, set for every grouped
@@ -926,6 +952,7 @@ impl VllmKvManager {
             next_event_id: 0,
             grouped: None,
             grouped_prefix: None,
+            grouped_publication_owners: Vec::new(),
             grouped_transfer: None,
             grouped_limits: None,
             state_cache: None,
@@ -2110,6 +2137,8 @@ impl VllmKvManager {
                     ));
                     before
                 });
+                let published = pool.pool.grouped_publication_count();
+                mark_publications(&mut self.grouped_publication_owners, published, None);
                 coordinator.finalize(
                     pool,
                     &mut block_lease,
@@ -2118,6 +2147,16 @@ impl VllmKvManager {
                     computed_after,
                     hit,
                     self.grouped_transfer.is_none().then_some(self.step),
+                );
+                // A host tier stores prompt blocks only, as vLLM's CPU
+                // connector does by default (it stores the prompt only).
+                if computed_before >= sequence.num_input_tokens() {
+                    pool.pool.forget_grouped_publications_after(published);
+                }
+                mark_publications(
+                    &mut self.grouped_publication_owners,
+                    pool.pool.grouped_publication_count(),
+                    Some(owner),
                 );
                 #[cfg(debug_assertions)]
                 if let Some(before) = quiet {
@@ -3091,6 +3130,180 @@ impl VllmKvManager {
             .map(StoredGroupedHit::hit)
             .expect("the hit was just set");
         self.grouped_hit_cost(hit, known_tokens)
+    }
+
+    /// Record the grouped keys that G1 publishes, for a host tier.
+    pub(crate) fn record_grouped_publications(&mut self) {
+        self.grouped_block_pool_mut()
+            .pool
+            .record_grouped_publications();
+    }
+
+    /// The grouped keys published since the last call, in segments, each
+    /// with the request whose step published it, in scheduler order.
+    pub(crate) fn take_grouped_publications(
+        &mut self,
+    ) -> Vec<(Option<Uuid>, Vec<GroupedPublication>)> {
+        let mut all = self
+            .grouped_block_pool_mut()
+            .pool
+            .take_grouped_publications()
+            .into_iter();
+        let len = all.len();
+        let mut segments = Vec::new();
+        let mut start = 0;
+        for (end, owner) in std::mem::take(&mut self.grouped_publication_owners) {
+            let end = end.min(len);
+            if end > start {
+                segments.push((owner, all.by_ref().take(end - start).collect()));
+                start = end;
+            }
+        }
+        if start < len {
+            segments.push((None, all.collect()));
+        }
+        segments
+    }
+
+    /// Whether G1 published keys since the last take.
+    pub(crate) fn has_grouped_publications(&self) -> bool {
+        self.grouped_block_pool().pool.grouped_publication_count() > 0
+    }
+
+    /// The count and fingerprint of the grouped keys that G1 shows, which
+    /// change whenever one appears or leaves.
+    pub(crate) fn grouped_keys(&self) -> (usize, u64) {
+        self.grouped_block_pool().pool.grouped_keys()
+    }
+
+    /// Whether G1 shows `key`.
+    pub(crate) fn has_grouped_key(&self, key: CacheKey) -> bool {
+        self.grouped_block_pool().pool.key_hit(key).is_some()
+    }
+
+    /// Hold the resident blocks of `keys` until [`Self::release_grouped_blocks`],
+    /// as a host store holds its sources. Holds nothing when G1 has no room
+    /// to pin an inactive one.
+    pub(crate) fn hold_grouped_keys(&mut self, keys: &[CacheKey]) -> Vec<BlockCopyId> {
+        let pool = self.grouped_block_pool_mut();
+        let keys: Vec<CacheKey> = keys
+            .iter()
+            .copied()
+            .filter(|key| pool.pool.key_hit(*key).is_some())
+            .collect();
+        let Some(mut reservation) = pool.reserve(&keys, 0) else {
+            return Vec::new();
+        };
+        let copies = pool.activate(&mut reservation);
+        pool.cancel(reservation);
+        copies
+    }
+
+    pub(crate) fn release_grouped_blocks(&mut self, ids: Vec<BlockCopyId>) {
+        self.grouped_block_pool_mut().release_all(ids);
+    }
+
+    /// Start a G2 restore of a waiting request whose lookup stored its local
+    /// hit (see [`GroupedPrefixCoordinator::plan_restore`]). Pins the G1
+    /// blocks of the extended hit and takes a private block for each key that
+    /// the tier restores, so that G1 holds the restore's room during the copy,
+    /// as vLLM allocates the slots of a connector load before it starts.
+    /// The whole prompt has to fit beside the `reserved` blocks that the
+    /// other restores still need, so that restores cannot hold G1 in turns
+    /// that none of them can be admitted from.
+    pub(crate) fn start_grouped_restore(
+        &mut self,
+        lease: &BlockRequestLease,
+        known: usize,
+        tier: &dyn GroupedTierView,
+        reserved: usize,
+        search: &mut RestoreSearch,
+        loading: &dyn Fn(CacheKey) -> bool,
+    ) -> Option<RestoreStart> {
+        if !self.enable_prefix_caching {
+            return None;
+        }
+        let local = lease.grouped_hit.as_ref()?.hit().tokens;
+        let coordinator = self.grouped_prefix.as_ref()?;
+        let pool = self
+            .grouped
+            .as_mut()
+            .and_then(GroupedKvPool::block_pool_mut)?;
+        // A key that another restore is loading defers this one before it
+        // reserves G1, which can evict unrelated inactive pages.
+        let super::grouped_prefix::RestorePlan::Ready {
+            resident,
+            restored,
+            need,
+            ..
+        } = coordinator
+            .plan_restore_with(pool, lease, known, local, tier, reserved, search, loading)?
+        else {
+            return Some(RestoreStart::Busy);
+        };
+        let active_before = pool.active_blocks();
+        let mut reservation = pool.reserve(&resident, restored.len())?;
+        let mut held = pool.activate(&mut reservation);
+        let fresh: Vec<BlockCopyId> = restored
+            .iter()
+            .map(|_| pool.take_private(&mut reservation))
+            .collect();
+        pool.cancel(reservation);
+        held.extend(&fresh);
+        let remaining = need.saturating_sub(pool.active_blocks() - active_before);
+        Some(RestoreStart::Started(GroupedRestore {
+            keys: restored,
+            fresh,
+            held,
+            remaining,
+        }))
+    }
+
+    /// Publish the restored blocks of a completed G2 load in G1. The request
+    /// keeps holding them until it is admitted.
+    /// A key that G1 gained during the copy, from a request that computed
+    /// it, keeps that visible copy: the restore holds it in place of its own
+    /// block, so that the request's lookup finds the blocks it holds.
+    pub(crate) fn land_grouped_restore(
+        &mut self,
+        restore: &mut GroupedRestore,
+        places: &[Option<crate::engine::cache::vllm_block_pool::KeyInBlock>],
+    ) {
+        let pool = self.grouped_block_pool_mut();
+        // The fresh blocks are the ordered tail of `held`: rebuild that tail
+        // in one pass, so that landing stays linear in the restored pages.
+        let base = restore.held.len() - restore.fresh.len();
+        assert_eq!(
+            restore.held[base..],
+            restore.fresh[..],
+            "a restore holds its fresh blocks"
+        );
+        let mut tail = Vec::with_capacity(restore.fresh.len());
+        for ((&id, &key), &at) in restore.fresh.iter().zip(&restore.keys).zip(places) {
+            if pool.pool.key_hit(key).is_none() {
+                pool.cache_at(id, key, at);
+                tail.push(id);
+                continue;
+            }
+            pool.release(id);
+            let pinned = pool.reserve(&[key], 0).map(|mut reservation| {
+                let copies = pool.activate(&mut reservation);
+                pool.cancel(reservation);
+                copies
+            });
+            if let Some(&[copy]) = pinned.as_deref() {
+                tail.push(copy);
+            }
+        }
+        restore.held.truncate(base);
+        restore.held.extend(tail);
+    }
+
+    fn grouped_block_pool_mut(&mut self) -> &mut GroupedBlockPool {
+        self.grouped
+            .as_mut()
+            .and_then(GroupedKvPool::block_pool_mut)
+            .expect("block mode")
     }
 
     fn grouped_block_pool(&self) -> &GroupedBlockPool {
@@ -4441,5 +4654,13 @@ mod tests {
             assert_eq!(memo.spans.len(), recorded);
             assert_eq!(memo.hashes.len(), kept * PREFIX_MEMO_SPAN_UNITS);
         }
+    }
+}
+
+/// End a publication segment of `owner` at `end`, when publications grew
+/// since the last segment.
+fn mark_publications(owners: &mut Vec<(usize, Option<Uuid>)>, end: usize, owner: Option<Uuid>) {
+    if end > owners.last().map_or(0, |&(last, _)| last) {
+        owners.push((end, owner));
     }
 }

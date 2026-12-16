@@ -6862,3 +6862,243 @@ fn divergent_no_read_keeps_the_common_prefix_before_connector_alignment() {
     assert_eq!((hit.tokens, matched, resume), (32, 32, true));
     assert_eq!(hit.per_group[1], GroupHitBlocks::State(Some(key(1, 8, 32))));
 }
+
+/// A host tier as a set of keys and the offsets listed under each block.
+#[derive(Default)]
+struct FakeTier {
+    epoch: u64,
+    probes: std::cell::Cell<usize>,
+    keys: rustc_hash::FxHashSet<(u16, SequenceHash)>,
+    in_block: rustc_hash::FxHashMap<(u16, SequenceHash), Vec<(u32, usize)>>,
+}
+
+impl GroupedTierView for FakeTier {
+    fn resident(&self, group: u16, hash: SequenceHash) -> bool {
+        self.probes.set(self.probes.get() + 1);
+        self.keys.contains(&(group, hash))
+    }
+
+    fn offsets(&self, group: u16, first: SequenceHash) -> &[(u32, usize)] {
+        self.in_block
+            .get(&(group, first))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
+#[test]
+fn a_g2_restore_needs_every_cacheable_group_at_its_end() {
+    // KV and indexer blocks of 32 tokens and a recurrent state checkpointed
+    // in align mode, hashed every 16 tokens.
+    let groups = vec![
+        attention("kv", 32, None),
+        attention("indexer", 32, None),
+        state("state", 32, true, false),
+    ];
+    let coordinator =
+        with_limits(GroupedPrefixRules::new(&groups, 16, VllmRuleVersion::V0_35_0).unwrap());
+    let mut kv = kv_pool(&groups, 64);
+    let pool = kv.block_pool_mut().unwrap();
+    let request = lease(140, 16);
+    // G1 keeps the first block of both attention groups and no state.
+    seed_many(pool, 0, 16, &[32]);
+    seed_many(pool, 1, 16, &[32]);
+    let mut tier = FakeTier::default();
+    for group in [0, 1] {
+        for end in [64, 96] {
+            tier.keys.insert((group, hash_at(16, end)));
+        }
+    }
+    // Attention blocks without a state at their end restore nothing.
+    assert!(
+        coordinator
+            .plan_restore(
+                pool,
+                &request,
+                140,
+                0,
+                &tier,
+                0,
+                &mut RestoreSearch::default()
+            )
+            .is_none()
+    );
+    tier.keys.insert((2, hash_at(16, 64)));
+    let (hit, resident, restored, _) = coordinator
+        .plan_restore(
+            pool,
+            &request,
+            140,
+            0,
+            &tier,
+            0,
+            &mut RestoreSearch::default(),
+        )
+        .unwrap();
+    assert_eq!((hit, resident.len(), restored.len()), (64, 2, 3));
+    // The state at 96 extends the hit over both attention groups' blocks.
+    tier.keys.insert((2, hash_at(16, 96)));
+    let (hit, resident, restored, _) = coordinator
+        .plan_restore(
+            pool,
+            &request,
+            140,
+            0,
+            &tier,
+            0,
+            &mut RestoreSearch::default(),
+        )
+        .unwrap();
+    assert_eq!((hit, resident.len(), restored.len()), (96, 2, 5));
+    assert!(restored.contains(&key(2, 16, 96)) && !restored.contains(&key(2, 16, 64)));
+    // A partial tail at 112 needs the KV, indexer and state keys there, each
+    // listed inside its block, as G1 lists the tail it published.
+    let first = hash_at(16, 112);
+    for group in [0, 2] {
+        tier.keys.insert((group, first));
+        tier.in_block.insert((group, first), vec![(16, 1)]);
+    }
+    assert_eq!(
+        coordinator
+            .plan_restore(
+                pool,
+                &request,
+                140,
+                0,
+                &tier,
+                0,
+                &mut RestoreSearch::default()
+            )
+            .unwrap()
+            .0,
+        96
+    );
+    tier.keys.insert((1, first));
+    tier.in_block.insert((1, first), vec![(16, 1)]);
+    let (hit, _, restored, _) = coordinator
+        .plan_restore(
+            pool,
+            &request,
+            140,
+            0,
+            &tier,
+            0,
+            &mut RestoreSearch::default(),
+        )
+        .unwrap();
+    // Two blocks and the tail of each attention group, and the state at 112.
+    assert_eq!((hit, restored.len()), (112, 7));
+    // The plan leaves the pool as it was, and a local hit at the plan's end
+    // has nothing to restore.
+    assert!(pool.overlay.is_none());
+    assert!(
+        coordinator
+            .plan_restore(
+                pool,
+                &request,
+                140,
+                112,
+                &tier,
+                0,
+                &mut RestoreSearch::default()
+            )
+            .is_none()
+    );
+    // A G1 that cannot take the whole prompt with the restored blocks
+    // restores nothing.
+    let mut small = kv_pool(&groups, 12);
+    let small = small.block_pool_mut().unwrap();
+    assert!(
+        coordinator
+            .plan_restore(
+                small,
+                &request,
+                140,
+                0,
+                &tier,
+                0,
+                &mut RestoreSearch::default()
+            )
+            .is_none()
+    );
+}
+
+#[test]
+fn a_g2_restore_of_a_long_prefix_searches_g1_past_the_walked_blocks_only() {
+    // The tier holds every KV block and the state at the end of a long
+    // prefix. The walk that bounds the restore already finds the held
+    // blocks, so the hit search probes the KV group only from its miss. Each
+    // more block adds one probe only: the admission count of its inactive
+    // block.
+    let groups = vec![attention("kv", 32, None), state("state", 32, true, false)];
+    let coordinator =
+        with_limits(GroupedPrefixRules::new(&groups, 16, VllmRuleVersion::V0_35_0).unwrap());
+    let probes = |blocks: usize| {
+        let mut kv = kv_pool(&groups, 4 * blocks as u64);
+        let pool = kv.block_pool_mut().unwrap();
+        let end = 32 * blocks;
+        let request = lease(end + 20, 16);
+        let mut tier = FakeTier::default();
+        for b in 1..=blocks {
+            tier.keys.insert((0, hash_at(16, 32 * b)));
+        }
+        tier.keys.insert((1, hash_at(16, end)));
+        pool.key_probes.store(0, Ordering::Relaxed);
+        let (hit, ..) = coordinator
+            .plan_restore(
+                pool,
+                &request,
+                end + 20,
+                0,
+                &tier,
+                0,
+                &mut RestoreSearch::default(),
+            )
+            .unwrap();
+        assert_eq!(hit, end);
+        pool.key_probes.load(Ordering::Relaxed)
+    };
+    assert_eq!(probes(256) - probes(16), 240);
+}
+
+#[test]
+fn an_unchanged_retry_of_a_g2_restore_reuses_its_search() {
+    // The tier holds every KV block and the state at the end of a 256-block
+    // prefix, and G1 has room for 300 blocks. A retry while neither tier
+    // changes reads the tier no more and only checks capacity again.
+    let groups = vec![attention("kv", 32, None), state("state", 32, true, false)];
+    let coordinator =
+        with_limits(GroupedPrefixRules::new(&groups, 16, VllmRuleVersion::V0_35_0).unwrap());
+    let mut kv = kv_pool(&groups, 300);
+    let pool = kv.block_pool_mut().unwrap();
+    let end = 32 * 256;
+    let request = lease(end + 20, 16);
+    let mut tier = FakeTier::default();
+    for b in 1..=256 {
+        tier.keys.insert((0, hash_at(16, 32 * b)));
+    }
+    tier.keys.insert((1, hash_at(16, end)));
+    let mut search = RestoreSearch::default();
+    let mut plan = |pool: &mut GroupedBlockPool, tier: &FakeTier, reserved| {
+        tier.probes.set(0);
+        let plan =
+            coordinator.plan_restore(pool, &request, end + 20, 0, tier, reserved, &mut search);
+        (
+            plan.map(|(hit, _, restored, need)| (hit, restored.len(), need)),
+            tier.probes.get(),
+        )
+    };
+    let (first, probes) = plan(pool, &tier, 0);
+    assert_eq!(first, Some((end, 257, 259)));
+    assert!(probes > 256, "{probes}");
+    // Refused for capacity, then granted again, without reading the tier.
+    assert_eq!(plan(pool, &tier, 100), (None, 0));
+    assert_eq!(plan(pool, &tier, 0), (first, 0));
+    // A change of the tier searches again.
+    tier.epoch += 1;
+    assert_eq!(plan(pool, &tier, 0).0, first);
+    assert!(tier.probes.get() > 256);
+}

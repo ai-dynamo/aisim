@@ -415,7 +415,8 @@ aisim predict --stack engine --config host-offload-prediction.yaml --capture-per
 
 | Knob (under `host_offload`) | Default | Rules |
 |---|---|---|
-| `num_host_blocks` | Required | Positive. Per DP rank with `dp_rank_local`; total pool size with `cluster_shared`. |
+| `num_host_blocks` | Unset | Positive block count per local DP rank or for the whole shared pool. Set exactly one capacity field. |
+| `capacity_gb_per_gpu` | Unset | Positive capacity in decimal GB per GPU. Set exactly one capacity field. |
 | `scope` | `dp_rank_local` | `dp_rank_local` or `cluster_shared`; see [scope](#g2-scope). |
 | `d2h_bandwidth_gbps` | `32.0` | GPU→host bandwidth per DP rank, decimal GB/s. `0` means unlimited. |
 | `h2d_bandwidth_gbps` | `32.0` | Host→GPU bandwidth per DP rank, decimal GB/s. `0` means unlimited. |
@@ -504,6 +505,45 @@ needs `prefix_match_unit` equal to `block_size`.
   the copied blocks' reuse instead, and replay does not fence state blocks.
   Replay then frees them tail first, as vLLM frees a finished request's blocks.
 
+### Grouped G2
+
+Use `host_offload` with a vLLM 0.35.0 [grouped FPM profile](#other-cache-modes)
+on an aggregated or prefill worker. Enable prefix caching. Leave `host_offload.connector` unset.
+
+```yaml
+kv_cache:
+  prefix_caching: true
+  host_offload:
+    scope: cluster_shared
+    capacity_gb_per_gpu: 200
+```
+
+One G2 entry is one page of a cache group. All cacheable groups use the same
+page size. During a prefill step, replay offers the pages and checkpoints
+published for each request as one store. G1 holds the source pages until the
+copy completes. Stores that run out of room can retry while the request runs
+and still has the pages in G1.
+
+Replay looks up the prefix in G1 and G2. Each prefix-cacheable group must
+cover the end of the hit. Replay restores only the pages missing from G1.
+If a peer still has a required store in flight, the restore waits for it.
+Replay starts a restore if G1 can reserve the whole prompt alongside other
+restores. The request can run after the restore completes.
+
+In [vLLM 0.35.0](https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/docs/features/mooncake_store_connector_usage.md),
+`MooncakeStoreConnector` uses `MooncakeDistributedStore` for reusable prefixes.
+In embedded mode, each GPU rank contributes `global_segment_size` to the pool.
+The store supports grouped prefix lookup and saves prompt data by default
+(`save_decode_cache: false`). `MooncakeConnector` provides direct
+prefill-to-decode transfer. Configure that path separately in replay.
+
+Replay models the embedded store's shared CPU capacity and prompt reuse.
+It uses AISim's grouped lookup, cohort eviction, and existing bandwidth
+model. The peer-store wait and G1 reservation are replay rules. The model
+does not simulate Mooncake's wire protocol, lookup and lease service, disk
+tier, heterogeneous tensor parallelism, or optional decode saves. Grouped G2 reuse appears in the total reused
+input tokens after the restored pages land in G1.
+
 <a id="g2-scope"></a>
 <a id="g2-ownership"></a>
 
@@ -524,9 +564,18 @@ ranks: with one rank running nine transfers and another running one, both at
 32 GB/s, each rank moves 32 GB/s in total. Under a 20 GB/s pool the same ten
 transfers each get 2 GB/s, so the busier rank moves 18 GB/s.
 
-`cluster_shared` models a deployment-wide host cache such as Mooncake Store or
-LMCache. vLLM's native offload has no equivalent, so it has no native parity
-reference. All roles in one shared pool must use the same model, backend,
+With `capacity_gb_per_gpu`, a DP rank contributes
+`floor(capacity_gb_per_gpu * 1e9 / block_bytes)` blocks. Each block stores one
+shard per GPU, so the calculation uses per-GPU bytes. For grouped caches,
+`block_bytes` is the common page size. For example, 200 GB per GPU holds
+200,000 pages of 1,000,000 bytes per DP rank. Four DP ranks share 800,000 pages
+in `cluster_shared` scope. A fixed `num_host_blocks` still sets the total
+capacity of a shared pool. When a rank leaves, replay keeps its capacity and
+assigns it to a replacement rank. Replay does not model capacity loss from
+a departing embedded store rank.
+
+`cluster_shared` models a deployment-wide host cache such as Mooncake Store
+or LMCache. All roles in one shared pool must use the same model, backend,
 parallel shape, KV precision and block geometry, plus the same pool capacity
 and shared bandwidths; otherwise the run is rejected. In `recommend` with
 `cluster_shared` on both P/D roles, pin each role's `tensor` and `pipeline` with
@@ -538,9 +587,9 @@ G2 supports vLLM aggregated and disaggregated workers with prefix
 caching and any `attention_data`. It also keeps the states of a
 [state cache](#state-cache): a recurrent state on a v0.32.0 profile, see
 [hybrid models](#hybrid-g2), and a sliding-window state under either offloading
-connector name. G2
-is rejected with SGLang, TensorRT-LLM, ngram speculation, Belady eviction
-and a [grouped FPM cache](#other-cache-modes).
+connector name. [Grouped G2](#grouped-g2) supports aggregated and prefill
+workers. Native G2 is unavailable with SGLang, TensorRT-LLM, ngram speculation,
+or Belady eviction.
 
 Canonical `engine.speculation.kind: mtp` can combine with G2 on aggregated and
 disaggregated vLLM workers, with any `attention_data`, either
@@ -1305,10 +1354,11 @@ full-state scratch count.
 - **Grouped caches.** Some whole-forward (FPM) profiles describe several KV
   groups, such as sliding-window and full attention, sharing one byte budget.
   Replay then allocates each group separately. A `state` group holds a fixed
-  number of blocks for each running request. Grouped caches require vLLM, no
-  offload and default capacity. They run cold with `prefix_caching: false`. No
-  offload means no `host_offload`, `g3_offload` or `kvcr` on an aggregated,
-  prefill or decode rank, with prefix caching on or off. A `sliding_window`
+  number of blocks for each running request. Grouped caches require vLLM and
+  default device capacity. They run cold with `prefix_caching: false`.
+  With prefix caching, aggregated and prefill workers can use
+  [grouped G2](#grouped-g2). Grouped caches exclude `g3_offload` and `kvcr`.
+  A `sliding_window`
   group or a `state` group of a grouped cache is not the sliding-window
   [state cache](#state-cache) whose checkpoints [G2](#host-offload-g2) keeps.
   See

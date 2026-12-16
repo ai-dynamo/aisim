@@ -45,6 +45,7 @@ use super::state_cache_manager::{
 };
 use super::vllm_backend::BlockRequestLease;
 use crate::engine::cache::vllm_block_pool::{BlockCopyId, CacheKey, KeyInBlock};
+use crate::engine::common::hashing::SequenceHash;
 use crate::perfmodel::{FpmCacheGroup, FpmCacheKind};
 use anyhow::{bail, ensure};
 
@@ -683,6 +684,27 @@ impl StoredGroupedHit {
     pub(crate) fn drop_stamp(&mut self) {
         self.stamp = None;
     }
+}
+
+/// The keys of a host tier, as a G2 lookup of a grouped cache reads them.
+pub(crate) trait GroupedTierView {
+    /// Whether the tier holds the key of `group` at the prefix `hash`.
+    fn resident(&self, group: u16, hash: SequenceHash) -> bool;
+    /// The offsets, ascending, of the keys of `group` that the tier keeps
+    /// inside the block whose first hash is `first`, each with its key count.
+    fn offsets(&self, group: u16, first: SequenceHash) -> &[(u32, usize)];
+    /// Moves whenever a key appears in the tier or leaves it, so that equal
+    /// epochs give equal answers to the other queries.
+    fn epoch(&self) -> u64;
+}
+
+/// The last restore search of a waiting request (see
+/// [`GroupedPrefixCoordinator::plan_restore`]).
+#[derive(Debug, Default)]
+pub(crate) struct RestoreSearch {
+    /// The G1 hit stamp, the tier epoch and the local hit of the search.
+    stamp: Option<(GroupedHitStamp, u64, usize)>,
+    found: Option<(super::grouped::GroupedOverlay, GroupedHit)>,
 }
 
 /// Reconciles spec-group hits and reserves all groups in profile order.
@@ -1360,13 +1382,29 @@ impl GroupedPrefixCoordinator {
         spec: &SpecGroup,
         max: usize,
     ) -> (Vec<usize>, usize) {
+        self.full_attention_hit_from(pool, lease, spec, max, 0)
+    }
+
+    /// [`Self::full_attention_hit`] when the first `known` blocks are known to
+    /// hit, which it does not probe again.
+    fn full_attention_hit_from(
+        &self,
+        pool: &GroupedBlockPool,
+        lease: &BlockRequestLease,
+        spec: &SpecGroup,
+        max: usize,
+        known: usize,
+    ) -> (Vec<usize>, usize) {
         let block = spec.block;
         let alignment = self.rules.alignment;
         let hits = |tokens: usize| Self::spec_resident(pool, lease, spec, tokens);
-        let mut ends: Vec<usize> = (1..=max / block)
-            .map(|i| i * block)
-            .take_while(|&end| hits(end))
-            .collect();
+        let known = known.min(max / block);
+        let mut ends: Vec<usize> = (1..=known).map(|i| i * block).collect();
+        ends.extend(
+            (known + 1..=max / block)
+                .map(|i| i * block)
+                .take_while(|&end| hits(end)),
+        );
         let mut tokens = ends.len() * block;
         if alignment < block {
             let top = (tokens + block - alignment).min(max / alignment * alignment);
@@ -1612,6 +1650,237 @@ impl GroupedPrefixCoordinator {
         total
     }
 
+    /// The keys of every block that `hit` holds, in group order.
+    fn hit_keys(hit: &GroupedHit) -> Vec<CacheKey> {
+        Self::hit_key_iter(hit).collect()
+    }
+
+    /// [`Self::hit_keys`] without collecting them.
+    fn hit_key_iter(hit: &GroupedHit) -> impl Iterator<Item = CacheKey> + '_ {
+        hit.per_group.iter().flat_map(|blocks| {
+            let (keys, state): (&[Option<CacheKey>], Option<CacheKey>) = match blocks {
+                GroupHitBlocks::Attention(keys) | GroupHitBlocks::Window { keys, .. } => {
+                    (keys, None)
+                }
+                GroupHitBlocks::State(key) => (&[], *key),
+                // A decode rank drops this block without holding it.
+                GroupHitBlocks::DroppedState { .. } | GroupHitBlocks::None => (&[], None),
+            };
+            keys.iter().flatten().copied().chain(state)
+        })
+    }
+
+    /// The restore that a host tier `tier` offers a waiting request whose
+    /// local hit ends at `local` of its `known` tokens: the hit over the keys
+    /// of G1 and the tier together, found by the rules of a G1 hit, as vLLM's
+    /// offloading connector looks up every group at the hit end
+    /// (`offloading/scheduler.py` `_lookup_complete_chunks`,
+    /// `_lookup_partial_tail_hit`). Returns the hit's tokens, the keys of its
+    /// blocks that G1 holds and those that the tier holds alone, and the blocks of
+    /// the whole prompt, or `None` when the tier extends no hit or G1 cannot
+    /// take the whole prompt with the restored blocks, as vLLM's whole-prompt
+    /// test refuses it. `reserved` blocks of free G1 are already promised to
+    /// other restores. The pool is unchanged.
+    ///
+    /// `search` keeps the hit of the last call for the request. While the
+    /// keys of G1 and the tier and the request's tokens stay the same, a
+    /// call reuses it and only counts the blocks again, which the activity of
+    /// G1's blocks can change.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_restore(
+        &self,
+        pool: &mut GroupedBlockPool,
+        lease: &BlockRequestLease,
+        known: usize,
+        local: usize,
+        tier: &dyn GroupedTierView,
+        reserved: usize,
+        search: &mut RestoreSearch,
+    ) -> Option<(usize, Vec<CacheKey>, Vec<CacheKey>, usize)> {
+        match self.plan_restore_with(pool, lease, known, local, tier, reserved, search, &|_| {
+            false
+        })? {
+            RestorePlan::Ready {
+                hit_tokens,
+                resident,
+                restored,
+                need,
+            } => Some((hit_tokens, resident, restored, need)),
+            RestorePlan::Busy => unreachable!("no key is loading"),
+        }
+    }
+
+    /// [`Self::plan_restore`], which waits when a key that it would restore
+    /// is `loading`. It checks that before it collects any key.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_restore_with(
+        &self,
+        pool: &mut GroupedBlockPool,
+        lease: &BlockRequestLease,
+        known: usize,
+        local: usize,
+        tier: &dyn GroupedTierView,
+        reserved: usize,
+        search: &mut RestoreSearch,
+        loading: &dyn Fn(CacheKey) -> bool,
+    ) -> Option<RestorePlan> {
+        let stamp = (self.hit_stamp(pool, known), tier.epoch(), local);
+        if search.stamp != Some(stamp) {
+            search.found = self.search_restore(pool, lease, known, local, tier);
+            search.stamp = Some(stamp);
+        }
+        let (overlay, hit) = search.found.as_mut()?;
+        let rules = &self.rules;
+        pool.overlay = Some(std::mem::take(overlay));
+        // An overlay state block lands in a block of its own. Count them
+        // without collecting keys: a plan refused for capacity takes none.
+        let restored_states = hit
+            .per_group
+            .iter()
+            .zip(&rules.groups)
+            .filter(|&(blocks, rule)| {
+                rule.kind == GroupRuleKind::State
+                    && matches!(blocks, GroupHitBlocks::State(Some(key)) if pool.pool.key_hit(*key).is_none())
+            })
+            .count();
+        let need = self.admission_blocks(pool, hit, known) + restored_states;
+        *overlay = pool.overlay.take().expect("installed above");
+        let free = pool.capacity_blocks() - pool.active_blocks();
+        if need + reserved > free {
+            return None;
+        }
+        if Self::hit_key_iter(hit).any(|key| pool.pool.key_hit(key).is_none() && loading(key)) {
+            return Some(RestorePlan::Busy);
+        }
+        let (resident, restored): (Vec<_>, Vec<_>) =
+            Self::hit_key_iter(hit).partition(|key| pool.pool.key_hit(*key).is_some());
+        Some(RestorePlan::Ready {
+            #[cfg(test)]
+            hit_tokens: hit.tokens,
+            resident,
+            restored,
+            need,
+        })
+    }
+
+    /// The search of [`Self::plan_restore`]: the keys that the tier adds to
+    /// G1 and the hit over both, when it extends the local hit.
+    fn search_restore(
+        &self,
+        pool: &mut GroupedBlockPool,
+        lease: &BlockRequestLease,
+        known: usize,
+        local: usize,
+        tier: &dyn GroupedTierView,
+    ) -> Option<(super::grouped::GroupedOverlay, GroupedHit)> {
+        let rules = &self.rules;
+        let mut top = known.checked_sub(1)?;
+        let mut overlay = super::grouped::GroupedOverlay::default();
+        // No hit passes the first block that a full-attention group misses in
+        // both tiers. Walk those groups first, each to its miss, to bound the
+        // others, and keep how many leading blocks each holds.
+        let mut held_blocks = vec![usize::MAX; rules.groups.len()];
+        for (g, rule) in rules.groups.iter().enumerate() {
+            if rule.cacheable && rule.kind == GroupRuleKind::FullAttention {
+                held_blocks[g] =
+                    self.overlay_group(pool, lease, tier, g, local, true, &mut top, &mut overlay);
+            }
+        }
+        for (g, rule) in rules.groups.iter().enumerate() {
+            if rule.cacheable && rule.kind != GroupRuleKind::FullAttention {
+                self.overlay_group(pool, lease, tier, g, local, false, &mut top, &mut overlay);
+            }
+        }
+        if overlay.keys.is_empty() {
+            return None;
+        }
+        pool.overlay = Some(overlay);
+        // The hit search starts past the blocks that the walk found held.
+        let first_full = rules
+            .specs
+            .first()
+            .filter(|spec| spec.kind == GroupRuleKind::FullAttention)
+            .map(|spec| {
+                let held = spec.groups.iter().map(|&g| held_blocks[g]).min();
+                let max = (known - 1) / rules.alignment * rules.alignment;
+                self.full_attention_hit_from(pool, lease, spec, max, held.unwrap_or(0))
+            });
+        let hit = self.common_hit(pool, lease, known, first_full, None);
+        let overlay = pool.overlay.take().expect("installed above");
+        (hit.tokens > local).then_some((overlay, hit))
+    }
+
+    /// Add to `overlay` the keys of group `g` that `tier` holds and G1 lacks,
+    /// from the block of the local hit end `local` (for a window, from the
+    /// block a window below it) up to `top`: each block's own key and the
+    /// keys listed inside it. With
+    /// `stop_at_miss`, stop at the first block that both tiers miss and lower
+    /// `top` to its end. Returns the leading blocks that G1 or the tier holds.
+    #[allow(clippy::too_many_arguments)]
+    fn overlay_group(
+        &self,
+        pool: &GroupedBlockPool,
+        lease: &BlockRequestLease,
+        tier: &dyn GroupedTierView,
+        g: usize,
+        local: usize,
+        stop_at_miss: bool,
+        top: &mut usize,
+        overlay: &mut super::grouped::GroupedOverlay,
+    ) -> usize {
+        let rule = &self.rules.groups[g];
+        let (group, block) = (key_group(g), rule.block);
+        let in_g1 = |hash| {
+            pool.pool
+                .key_hit(CacheKey::Grouped { group, hash })
+                .is_some()
+        };
+        let mut b = match rule.kind {
+            // A hit past the local hit needs a window's blocks below its end,
+            // which starts past `local - window`.
+            GroupRuleKind::SlidingWindow { window } => local.saturating_sub(window) / block,
+            _ => local / block,
+        };
+        while b <= *top / block {
+            let start = b * block;
+            let mut held = false;
+            if let Some(hash) = lease
+                .prefix_hash_at(start + block)
+                .filter(|_| start + block <= *top)
+            {
+                held = in_g1(hash);
+                if !held && tier.resident(group, hash) {
+                    overlay.keys.insert((group, hash));
+                    held = true;
+                }
+            }
+            if let Some(first) = lease.prefix_hash_at(start + self.rules.hash_block) {
+                for &(offset, _) in tier.offsets(group, first) {
+                    let at = start + offset as usize;
+                    if at <= *top
+                        && let Some(hash) = lease.prefix_hash_at(at)
+                        && !in_g1(hash)
+                        && tier.resident(group, hash)
+                    {
+                        overlay.keys.insert((group, hash));
+                        overlay
+                            .in_block
+                            .entry((group, first))
+                            .or_default()
+                            .push(offset);
+                    }
+                }
+            }
+            if stop_at_miss && !held {
+                *top = (*top).min(start + block);
+                return b;
+            }
+            b += 1;
+        }
+        b
+    }
+
     /// Pin every hit block before any allocation (`coord:265-282`,
     /// `single:270-327`). Failure leaves the pool and the lease unchanged.
     pub(crate) fn pin_hit(
@@ -1621,18 +1890,7 @@ impl GroupedPrefixCoordinator {
         hit: &GroupedHit,
     ) -> Result<(), ()> {
         debug_assert!(!lease.allocated, "a hit is pinned before any allocation");
-        let keys: Vec<CacheKey> = hit
-            .per_group
-            .iter()
-            .flat_map(|blocks| match blocks {
-                GroupHitBlocks::Attention(keys) | GroupHitBlocks::Window { keys, .. } => {
-                    keys.iter().flatten().copied().collect()
-                }
-                GroupHitBlocks::State(key) => key.iter().copied().collect(),
-                // A decode rank drops this block without holding it.
-                GroupHitBlocks::DroppedState { .. } | GroupHitBlocks::None => Vec::new(),
-            })
-            .collect();
+        let keys = Self::hit_keys(hit);
         if keys.is_empty() {
             return Ok(());
         }
@@ -2124,6 +2382,21 @@ impl GroupedPrefixCoordinator {
         lease.pending_local_hit = false;
         lease.quiet_until = 0;
     }
+}
+
+/// What [`GroupedPrefixCoordinator::plan_restore_with`] offers.
+pub(crate) enum RestorePlan {
+    /// The hit's tokens, the keys that G1 holds and those that the tier
+    /// restores, and the blocks of the whole prompt.
+    Ready {
+        #[cfg(test)]
+        hit_tokens: usize,
+        resident: Vec<CacheKey>,
+        restored: Vec<CacheKey>,
+        need: usize,
+    },
+    /// A key that it would restore is loading.
+    Busy,
 }
 
 #[derive(Debug)]
