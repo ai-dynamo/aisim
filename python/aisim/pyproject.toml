@@ -146,7 +146,8 @@ exclude = [
     # AISim distributes no model configuration. Full CI restores reviewed copies into this directory for the
     # tests (scripts/ci/private_test_configs.py); a wheel built from such a tree must not pick them up.
     "**/aisim_core/model_configs/**",
-    # Maturin also walks the Python packages. Exclude tables even in a locally populated tree.
+    # Maturin also walks the Python packages. Exclude operation data even in a locally populated tree.
+    "**/aisim_core/systems/data/**",
     "**/aisim_core/systems/**/*.parquet",
 ]
 include = [

@@ -201,6 +201,25 @@ def test_release_verifier_accepts_a_wheel_with_the_pin_and_no_operation_data(ver
     assert "aisim_core/data/op_latency_pin.json" in verifier._verify_wheel(wheel, set())
 
 
+def test_release_verifier_ignores_local_operation_data_but_requires_profile_specs(verifier, monkeypatch, tmp_path):
+    monkeypatch.setattr(verifier, "PACKAGE_ROOT", tmp_path)
+    profile = "aisim_core/systems/profiles/dsv41/full/"
+    spec = profile + "b300_sxm.yaml"
+    table = profile + "data/b300_sxm/gemm/sglang/dev/gemm_perf.parquet"
+    for name in (spec, table, "aisim_core/systems/data/meta.yaml"):
+        path = tmp_path / "src" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+
+    expected = verifier._source_payloads()
+    collector = ["collector/__init__.py", "collector/model_cases.py", "collector/skips.py"]
+    wheel = _release_wheel(tmp_path, verifier, extra=[spec, *collector])
+    assert spec in verifier._verify_wheel(wheel, expected)
+    wheel = _release_wheel(tmp_path, verifier, extra=collector)
+    with pytest.raises(RuntimeError, match="missing source-tree payload.*b300_sxm"):
+        verifier._verify_wheel(wheel, expected)
+
+
 @pytest.mark.parametrize(
     "retired",
     [

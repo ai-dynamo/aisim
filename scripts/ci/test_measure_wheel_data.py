@@ -39,6 +39,21 @@ def test_tree_estimate_has_no_packaged_data():
     assert "systems-other" in out["buckets"]
 
 
+def test_tree_estimate_honors_operation_data_exclusions(tmp_path):
+    systems = tmp_path / "src/aisim_core/systems"
+    (systems / "data").mkdir(parents=True)
+    (systems / "profiles").mkdir()
+    (systems / "data/local.csv").touch()
+    (systems / "profiles/local.parquet").touch()
+    (systems / "spec.yaml").touch()
+    config = tmp_path / "pyproject.toml"
+    includes = '[tool.maturin]\ninclude = ["src/aisim_core/systems/**/*"]\n'
+    config.write_text(includes)
+    assert m.summarize(m.tree_members(tmp_path))["packaged_op_data"]["files"] == 2
+    config.write_text(includes + 'exclude = ["**/aisim_core/systems/data/**", "**/aisim_core/systems/**/*.parquet"]\n')
+    assert [name for name, _, _ in m.tree_members(tmp_path)] == ["aisim_core/systems/spec.yaml"]
+
+
 def _wheel(tmp_path, members):
     wheel = tmp_path / "w.whl"
     with zipfile.ZipFile(wheel, "w", zipfile.ZIP_STORED) as z:
@@ -78,6 +93,7 @@ def test_nested_profile_tables_fail_the_wheel_gate_but_metadata_is_allowed(tmp_p
 def test_operation_tables_are_neither_tracked_nor_packaged():
     # A local checkout may have untracked tables. Maturin must exclude them too.
     maturin = tomllib.loads((m.PACKAGE / "pyproject.toml").read_text())["tool"]["maturin"]
+    assert "**/aisim_core/systems/data/**" in maturin["exclude"]
     assert "**/aisim_core/systems/**/*.parquet" in maturin["exclude"]
     if (m.ROOT / ".git").exists():
         tracked = subprocess.check_output(
