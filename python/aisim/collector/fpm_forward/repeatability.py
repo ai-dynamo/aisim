@@ -163,6 +163,7 @@ def load_repeatability_source(
         max_prefill_batch_size=sampling["max_batch_size"],
         max_prefill_cudagraph_size=sampling["max_cudagraph_capture_size"],
         prefill_cudagraph_policy=sampling.get("cudagraph_policy", "explicit"),
+        prefill_kv_read_sample_policy=sampling.get("kv_read_sample_policy", "legacy"),
     )
     if selfbench is not None:
         # What the operator asked of the self-benchmark request is saved under the names of the request's
