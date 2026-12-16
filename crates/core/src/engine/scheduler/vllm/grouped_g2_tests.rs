@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::engine::NativeHostOffloadConfig;
 use crate::engine::common::protocols::{DirectRequest, MockEngineArgs};
 use crate::engine::host_offload::{
-    G2Binding, HostClient, HostOffloadObservation, HostOffloadObservationData, HostOffloadObserver,
+    G2Binding, HostOffloadObservation, HostOffloadObservationData, HostOffloadObserver,
 };
 use crate::perfmodel::{FpmCacheGroup, FpmCacheKind};
 
@@ -867,11 +867,13 @@ fn grouped_g2_does_not_retry_an_oversized_store_when_unrelated_g1_keys_change() 
     };
     let host = NativeHostOffloadConfig::new(6).cluster_shared("hybrid");
     let observer = Arc::new(OversizedStores::default());
-    let client = HostClient::new(&host, 1, PAGE as usize, Some(&binding)).unwrap();
-    client.lock().set_observer(observer.clone());
     let mut core =
         VllmCore::new_with_worker_rank(args(32, Some(host)), 0, 0, 0, false, Some(&binding))
             .unwrap();
+    core.grouped_g2
+        .as_ref()
+        .unwrap()
+        .set_observer(observer.clone());
     let owner = Uuid::from_u128(1);
     submit_with_output(&mut core, 1, prompt(1, 120), 40);
     let mut now_ms = 0.0;

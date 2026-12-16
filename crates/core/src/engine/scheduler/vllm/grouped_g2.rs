@@ -561,6 +561,14 @@ impl GroupedG2 {
         !self.landed.is_empty()
     }
 
+    #[cfg(test)]
+    pub(super) fn set_observer(
+        &self,
+        observer: Arc<dyn crate::engine::host_offload::HostOffloadObserver>,
+    ) {
+        self.host.lock().set_observer(observer);
+    }
+
     /// The pages that G2 admitted for the request `owner`.
     #[cfg(test)]
     pub(super) fn stored_pages(&self, owner: Option<Uuid>) -> usize {
