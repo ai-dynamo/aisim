@@ -91,6 +91,30 @@ def test_rejects_consistent_table_and_sidecar_outside_their_manifest(tmp_path, m
         dsv41.dsv41_systems_path()
 
 
+@pytest.mark.parametrize(
+    "extra_path",
+    [
+        "other/sglang/dev-c4ca651192e5/dsv41_module_perf.parquet",
+        "gemm/sglang/dev-c4ca651192e5/dsv41_module_perf.parquet",
+        "sglang/dev-c4ca651192e5/dsv41_module_perf.parquet",
+    ],
+)
+def test_rejects_unexpected_tables_in_native_lookup_directories(tmp_path, monkeypatch, extra_path):
+    root = _profile_cache(tmp_path, monkeypatch, 4, "full")
+    assert dsv41.dsv41_systems_path() == root
+    source = root / "data/b300_sxm/dsv41/sglang/dev-c4ca651192e5"
+    table = root / "data/b300_sxm" / extra_path
+    table.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source / table.name, table)
+    sidecar = table.with_name("collection_meta.yaml")
+    if not sidecar.exists():
+        shutil.copyfile(source / "collection_meta.yaml", sidecar)
+    with pytest.raises(MissingDataError, match="Unexpected DeepSeek-V4.1 table"):
+        dsv41.dsv41_systems_path()
+    table.unlink()
+    assert dsv41.dsv41_systems_path() == root
+
+
 @pytest.mark.parametrize("marker", ["{}", "invalid", '{"profile_sha256": null}'])
 def test_rejects_missing_or_invalid_profile_digests(tmp_path, monkeypatch, marker):
     _profile_cache(tmp_path, monkeypatch, 4, "full")
