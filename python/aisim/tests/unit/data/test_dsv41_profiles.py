@@ -115,6 +115,22 @@ def test_rejects_unexpected_tables_in_native_lookup_directories(tmp_path, monkey
     assert dsv41.dsv41_systems_path() == root
 
 
+def test_rejects_symlinked_sibling_family(tmp_path, monkeypatch):
+    root = _profile_cache(tmp_path, monkeypatch, 4, "full")
+    system = root / "data/b300_sxm"
+    sibling = system / "extra"
+    try:
+        sibling.symlink_to(system / "gemm", target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Creating symlinks requires Windows developer mode or symlink privileges")
+        raise
+    with pytest.raises(MissingDataError, match="symlink"):
+        dsv41.dsv41_systems_path()
+    sibling.unlink()
+    assert dsv41.dsv41_systems_path() == root
+
+
 @pytest.mark.parametrize("marker", ["{}", "invalid", '{"profile_sha256": null}'])
 def test_rejects_missing_or_invalid_profile_digests(tmp_path, monkeypatch, marker):
     _profile_cache(tmp_path, monkeypatch, 4, "full")

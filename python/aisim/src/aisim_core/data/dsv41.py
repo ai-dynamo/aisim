@@ -86,7 +86,8 @@ def dsv41_systems_path(*, tp_size: int = 4, decoder_replay: bool = False) -> Pat
             verified_tables.add(table)
     # Native lookup searches sibling families by filename and also supports the
     # legacy backend-first layout. Extra tables must not bypass the verified set.
-    unexpected = set((root / "data").rglob("*.parquet")) - verified_tables
-    if unexpected:
-        raise MissingDataError(f"Unexpected DeepSeek-V4.1 tables in {root}: {sorted(unexpected)}")
+    # rglob does not descend into symlinked directories, but native lookup can.
+    for path in (root / "data").rglob("*"):
+        if path.is_symlink() or (path.suffix.lower() == ".parquet" and path not in verified_tables):
+            raise MissingDataError(f"Unexpected DeepSeek-V4.1 table or symlink in {root}: {path}")
     return root
