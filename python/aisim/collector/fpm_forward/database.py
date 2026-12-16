@@ -178,6 +178,49 @@ def _full_attention_group(group: object) -> bool:
     return False
 
 
+def _causal_full_attention(config: dict) -> bool:
+    """A full-history manager alone cannot rule out windowed or chunked compute."""
+    return (
+        config.get("sliding_window") is None
+        and config.get("attention_chunk_size") is None
+        and config.get("use_sliding_window", False) is False
+        and config.get("non_causal", False) is False
+        and config.get("is_causal", True) is True
+        and config.get("is_encoder_decoder", False) is False
+        and config.get("use_bidirectional_attention", False) is False
+    )
+
+
+def _full_attention_group_035(group: object) -> bool:
+    # Dynamo 1.8.0 RC6 emits one spec directly or wraps distinct specs in a SimpleNamespace.
+    # Retention belongs to the group in both cases.
+    # https://github.com/ai-dynamo/dynamo/blob/8fe97173f1399e5e0ec28372d0298fe59a35b023/components/src/dynamo/vllm/instrumented_scheduler.py#L387-L455
+    if (
+        not isinstance(group, dict)
+        or group.get("manager") != "FullAttentionManager"
+        or group.get("manager_params") != {}
+        or type(group.get("sliding_window_reach")) is not int
+        or group["sliding_window_reach"] != 0
+        or not _causal_full_attention(group)
+    ):
+        return False
+    if group.get("type") == "AttentionSpec":
+        return "specs" not in group
+    specs = group.get("specs")
+    return (
+        group.get("type") == "SimpleNamespace"
+        and isinstance(specs, list)
+        and len(specs) > 1
+        and all(
+            isinstance(spec, dict)
+            and spec.get("type") == "AttentionSpec"
+            and not {"specs", "manager", "manager_params", "sliding_window_reach"}.intersection(spec)
+            and _causal_full_attention(spec)
+            for spec in specs
+        )
+    )
+
+
 def _dense_synthetic_kv_eligible(
     plan: FPMCollectionPlan, cell: FPMCell, raw_root: Path, collection: NativeCollection
 ) -> bool:
@@ -210,6 +253,26 @@ def _dense_synthetic_kv_eligible(
     model_type, architectures = source.get("model_type"), source.get("architectures")
     if not isinstance(model_type, str) or not model_type or not isinstance(architectures, list) or not architectures:
         return False
+    full_group = _full_attention_group
+    if collection.backend_version == "0.35.0":
+        # Local-attention layers can be promoted to a full cache without changing their computation.
+        # https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/v1/core/kv_cache_planning.py#L606-L651
+        if not all(isinstance(name, str) and name.endswith("ForCausalLM") for name in architectures):
+            return False
+        for config in (source, decoder):
+            if not isinstance(config, dict):
+                continue
+            layer_types = config.get("layer_types")
+            if not _causal_full_attention(config) or (
+                layer_types is not None
+                and (
+                    not isinstance(layer_types, list)
+                    or not layer_types
+                    or any(t != "full_attention" for t in layer_types)
+                )
+            ):
+                return False
+        full_group = _full_attention_group_035
     expected_parallel = {
         "tensor_parallel_size": cell.topology.tp,
         "pipeline_parallel_size": cell.topology.pp,
@@ -250,7 +313,7 @@ def _dense_synthetic_kv_eligible(
         # Initialized group evidence, including vLLM's uniform-spec wrapper:
         # https://github.com/ai-dynamo/dynamo/blob/92cf45e2e6707ac32b1fee275f949270fdd61200/components/src/dynamo/vllm/instrumented_scheduler.py#L291
         groups = cache.get("groups")
-        if not isinstance(groups, list) or not groups or not all(_full_attention_group(group) for group in groups):
+        if not isinstance(groups, list) or not groups or not all(full_group(group) for group in groups):
             return False
     return bool(artifacts)
 
