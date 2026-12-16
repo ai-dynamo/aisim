@@ -1271,7 +1271,13 @@ def _worker_config_record(configuration_id: str, manifest: Mapping[str, Any]) ->
     moe_ep = _required_positive_int(manifest, "moe_ep", configuration_id) if "moe_ep" in manifest else 1
     moe_tp = _required_positive_int(manifest, "moe_tp", configuration_id) if "moe_tp" in manifest else 1
     dcp = _required_positive_int(manifest, "dcp", configuration_id) if "dcp" in manifest else 1
-    model_kind = "moe" if moe_ep > 1 or moe_tp > 1 else None
+    # Dense TP profiles use moe_tp=tp in the native lookup identity too.
+    # The collector's strategy distinguishes that identity from expert sharding.
+    strategy = manifest.get("parallel_strategy")
+    if strategy == "tp":
+        model_kind = "dense"
+    else:
+        model_kind = "moe" if moe_ep > 1 or moe_tp > 1 else None
     engine = {
         "schema_version": 1,
         "model_name": manifest.get("model_id"),

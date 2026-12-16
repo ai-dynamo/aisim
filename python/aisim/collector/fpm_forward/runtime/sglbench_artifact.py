@@ -783,7 +783,10 @@ def power_window(point, events, headers, batches, leader, run, *, decode_outputs
                 return unavailable_power("latency_drift"), {}
         rank_times[name] = times
 
-    idle = sum(max(0, new["launch_ts"] - old["out_ts"]) for old, new in itertools.pairwise(lead))
+    idle = sum(
+        max(0, min(new["launch_ts"], closed["t0"]) - max(old["out_ts"], opened["t0"]))
+        for old, new in itertools.pairwise(lead)
+    )
     return {
         "status": "measured",
         "unavailable_reason": None,

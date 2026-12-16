@@ -1277,7 +1277,7 @@ class BenchmarkRun:
     # ------------------------------------------------------------------ content
 
     def _first_token_need(self) -> dict[str, int]:
-        """First tokens the whole run takes from the token range, by what takes them.
+        """First tokens reserved for the run's latency calls, by what takes them.
 
         The content plan gives every slot sequence and every zero-cached prompt a first token of its own and
         never gives one back (sglbench_content.py, "First-token capacity"). A slot is taken by a prefill
@@ -1285,6 +1285,7 @@ class BenchmarkRun:
         zero-cached prompt is taken by each request of the warm and of the measured shot of a prefill point
         without cached tokens, by the warm-up and by each free prompt of the self-test. The reserve covers the
         re-stage of the largest such prefill point: two more prompts for each of its requests.
+        Optional power shots may use surplus capacity only, preserving this budget and its re-stage reserve.
 
         In a text run the count is an upper bound. A prefill request of one new token and no cached tokens
         takes no first token there: its one token is text. A later zero-cached prompt passes over a first
@@ -1362,7 +1363,8 @@ class BenchmarkRun:
                 f"[{token_low}, {token_high}) holds {size} ids"
             )
         self._first_tokens = need
-        # What is left for re-stages of zero-cached points beyond the one the reserve covers.
+        # Capacity beyond the planned latency calls, including the re-stage reserve.
+        # Optional power shots may spend only the surplus over that reserve.
         self._spare_first_tokens = size - need["total"] + need["restage_reserve"]
         if self._text_pool is None:
             return content.ContentPlan(self.settings.content_seed, token_low, token_high)
@@ -2165,6 +2167,15 @@ class BenchmarkRun:
                 # The leader opens its window after the third result. Budget the
                 # measurement intervals in addition to those three opening shots.
                 for shot in range(min(2000, repeats + 3)):
+                    # Power is optional. Spend only the surplus over the whole-run
+                    # latency budget, keeping the re-stage reserve available too.
+                    reserve = self._first_tokens["restage_reserve"]
+                    if (
+                        self._spare_first_tokens - reserve < point.batch_size
+                        or self._plan.remaining_zero_cached(0) < point.batch_size
+                    ):
+                        return artifact.unavailable_power("token_range_too_small"), {}
+                    self._spare_first_tokens -= point.batch_size
                     prompts = [self._plan.prefill_prompt(0, slot, 0, point.new_tokens) for slot in range(4)]
                     generate(prompts, f"{run}-{shot}", 1)
                     if any(

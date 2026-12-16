@@ -52,6 +52,7 @@ def _build_dataset(
     include_fpm: bool = True,
     dp: int = 1,
     tp: int = 1,
+    parallel_strategy: str = "single",
     dcp: int | None = None,
     framework: str = "vllm",
     fpm_schema_version: int = 6,
@@ -109,7 +110,7 @@ def _build_dataset(
             "backend_version": "1.0",
             "weight_quantization": "bfloat16",
             "kv_cache_dtype": "bfloat16",
-            "parallel_strategy": "single",
+            "parallel_strategy": parallel_strategy,
             "tp": tp,
             "pp": 1,
             "dp": dp,
@@ -200,7 +201,7 @@ def _build_dataset(
         "framework": framework,
         "framework_version": "1.0",
         "parallelism": "single",
-        "parallel_strategy": "single",
+        "parallel_strategy": parallel_strategy,
         "tp": tp,
         "pp": 1,
         "dp": dp,
@@ -340,6 +341,26 @@ def test_dcp_identity_preserves_legacy_and_explicit_values(tmp_path, dcp):
     dataset = _build_dataset(tmp_path, protocol_id=None, files=[], tp=8, dcp=dcp)
     case = dataset.measurement_case(CONFIGURATION_PATH)
     assert case.configuration.worker_config_record.config.parallelism.decode_context_parallel_size == (dcp or 1)
+
+
+@pytest.mark.parametrize(("strategy", "kind"), [("tp", "dense"), ("pure_tp", "moe"), ("single", "moe")])
+def test_sglang_schema_eight_preserves_model_kind_and_native_tp_identity(tmp_path, strategy, kind):
+    dataset = _build_dataset(
+        tmp_path,
+        protocol_id="forward-pass-record-v1",
+        files=[],
+        framework="sglang",
+        fpm_schema_version=8,
+        tp=2,
+        parallel_strategy=strategy,
+    )
+    case = dataset.measurement_case(CONFIGURATION_PATH)
+    worker = case.configuration.worker_config_record.config
+    assert worker.model.kind == kind
+    assert worker.parallelism.tensor_parallel_size == 2
+    assert worker.aic_engine_config["tp_size"] == worker.aic_engine_config["moe_tp_size"] == 2
+    assert worker.aic_engine_config["moe_ep_size"] == 1
+    assert worker.aic_engine_config["extra"]["parallel_strategy"] == strategy
 
 
 @pytest.mark.parametrize("source", ["selector", "parquet"])
