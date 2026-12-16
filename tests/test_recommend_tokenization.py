@@ -5,14 +5,63 @@ import json
 
 import pytest
 import yaml
+from pydantic import ValidationError
 
 from aisim import EngineReplayRunnerFactory
 from aisim.config import CorePredictionConfig, CoreRecommendationConfig
 from aisim.predict import run_prediction
-from aisim.recommend import run_recommendation
+from aisim.recommend import recommendation_to_sweeper, run_recommendation
+from aisim.sweeper import Sweeper
+from aisim.sweeper.config import SearchSpace, SmartSearchConfig
 from aisim.sweeper.result import CandidateStatus
 
 pytestmark = [pytest.mark.unit, pytest.mark.pre_merge, pytest.mark.gpu_0]
+
+
+def test_recommendation_tokenization_requires_engine_stack(monkeypatch, supervised_child_budget):
+    monkeypatch.setenv("_AISIM_SUPERVISED_BUDGET", supervised_child_budget)
+    config = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                "model": "example/model",
+                "hardware": "h200_sxm",
+                "mode": "aggregated",
+                "workers": {"aggregated": {}},
+                "tokenization": {"base_ms": 1.0},
+            },
+            "optimization": {"target": "throughput"},
+        }
+    )
+    with pytest.raises(ValueError, match="engine.tokenization requires --stack engine"):
+        run_recommendation(config, stack="dynamo", runner_factory=EngineReplayRunnerFactory(), show_progress=False)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"afd_roles": {"aggregated": {"type": "afd", "afd": {"a_batch_size": 1}}}},
+        {"encoder": {}},
+        {"deployment_mode": ["unsupported"]},
+    ],
+    ids=["afd", "encoder", "deployment_mode"],
+)
+def test_sweeper_tokenization_requires_token_replay(settings):
+    with pytest.raises(ValidationError, match="engine.tokenization requires token replay without AFD or encoder pools"):
+        SearchSpace(model_name="example/model", hardware_sku="h200_sxm", tokenization={"base_ms": 1.0}, **settings)
+
+
+@pytest.mark.parametrize(
+    "field", ["agg_frontend", "agg_frontend_by_transport", "prefill_frontend", "prefill_frontend_by_transport"]
+)
+def test_sweeper_tokenization_rejects_sglang_frontend_stages(field):
+    with pytest.raises(ValidationError, match="engine.tokenization cannot be combined with SGLang frontend stages"):
+        SearchSpace(
+            model_name="example/model",
+            hardware_sku="h200_sxm",
+            backend=["sglang"],
+            tokenization={"base_ms": 1.0},
+            **{field: {}},
+        )
 
 
 @pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
@@ -107,3 +156,11 @@ def test_tokenization_affects_agentx_score_sla_and_saved_replay(mode, tmp_path, 
     assert direct.summary["total_output_tokens"] == 16
     for name in ("median_ttft_ms", "output_throughput_tok_s"):
         assert direct.summary[name] == candidate.metrics[name]
+
+    sdk_config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    sdk_path = tmp_path / "sweep.yaml"
+    sdk_path.write_text(yaml.safe_dump(sdk_config.model_dump(mode="json", exclude_defaults=True)), encoding="utf-8")
+    [swept] = Sweeper(runner_factory=factory, show_progress=False).run(SmartSearchConfig.from_yaml(sdk_path)).candidates
+    assert swept.status == CandidateStatus.FEASIBLE, swept.reason
+    assert swept.config["tokenization"] == tokenization
+    assert swept.metrics["median_ttft_ms"] == pytest.approx(expected_ttft)
