@@ -133,8 +133,8 @@ route, the plan has no GPU steps: it reuses published data and existing results 
    packaged support matrices under `python/aisim/src/aisim_core/systems/` record earlier probes:
    `fpe_support_matrix/<system>.csv` with the source SHA each row ran at (`SourceSHA`), and
    `support_matrix/<system>.csv` with no SHA, from the older `aiconfigurator cli default` command
-   rather than engine replay. A passing row is not accuracy; a missing row is unknown, not
-   unsupported.
+   rather than engine replay. That second matrix is frozen and is not updated. A passing row is
+   not accuracy; a missing row is unknown, not unsupported.
 
 ## Decide reuse
 
