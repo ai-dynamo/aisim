@@ -109,7 +109,12 @@ def _one_wheel(dist_dir: Path, pattern: str) -> Path:
 
 def _verify_op_latency_contract(wheel: Path, names: set[str]) -> None:
     """Operation tables come from the pinned dataset: the wheel carries the pin and none of the tables."""
-    packaged = sorted(name for name in names if name.startswith(OP_DATA_PREFIX) and not name.endswith("/"))
+    packaged = sorted(
+        name
+        for name in names
+        if (name.startswith(OP_DATA_PREFIX) and not name.endswith("/"))
+        or (name.startswith("aisim_core/systems/") and name.endswith(".parquet"))
+    )
     if packaged:
         raise RuntimeError(
             f"{wheel.name}: operation data must come from the pinned dataset, not the wheel: {packaged[:5]}"
