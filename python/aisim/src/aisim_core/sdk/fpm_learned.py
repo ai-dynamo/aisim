@@ -1085,8 +1085,9 @@ def _require_verify_widths(iterations: Sequence[Sequence[dict[str, Any]]], depth
             widest = max(widths) if widest is None else max(widest, *widths)
     if depth > 0 and widest == 1:
         raise ValueError(
-            f"MTP depth {depth}: every decode request in the per-request lists has extend length 1, but replay "
-            f"queries decode requests at verify width {depth + 1}; capture with a hook that records verify widths"
+            f"At MTP depth {depth}, every decode request in the per-request lists has extend length 1 "
+            "across all listed decode-only steps. For vLLM, capture decode-only steps that scheduled drafts. "
+            "For SGLang, use a hook that records verify widths."
         )
 
 

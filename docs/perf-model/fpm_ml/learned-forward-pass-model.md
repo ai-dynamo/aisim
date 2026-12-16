@@ -221,16 +221,21 @@ python -m aisim_core.sdk.fpm_learned train \
   `spec_num_draft_tokens`, which must agree on one chain depth
   (`spec_num_draft_tokens = spec_num_steps + 1`) across active speculative steps.
   For MTP, the SGLang hook records an exact decode width of `nextn + 1`.
-  The Dynamo vLLM hook records the resolved static MTP depth and sets
-  `spec_verify_width_is_limit: true`. A vLLM decode request can extend by
-  1 through `nextn + 1` tokens inclusive. If a vLLM MTP capture lists individual
-  requests in decode-only steps, at least one must extend by more than 1 token.
-  A confirmed non-speculative vLLM configuration records zeros. When the
-  fixed depth is unavailable, the hook omits both counts.
-  These fields describe the draft chain's shape,
-  which other chain-draft schemes such as EAGLE share, so they do not prove
-  the steps ran MTP: train only on captures from an MTP deployment. For
-  telemetry without these fields, declare the depth with `--nextn N`.
+  The [Dynamo vLLM hook](design.md#step-diagnostics-dynamo-vllm) sets
+  `spec_verify_width_is_limit` to `true` to mark the recorded verify width
+  as an upper bound. A vLLM decode request can extend
+  by 1 through `nextn + 1` tokens inclusive. If a vLLM MTP capture lists
+  requests in decode-only steps, at least one of those requests must extend
+  by more than 1 token, even when `--nextn` supplies the depth. Mixed steps
+  and steps without request lists do not count toward this check.
+  A confirmed non-speculative vLLM configuration records zeros. When the fixed
+  depth is unavailable, including for batch-dependent MTP, the hook omits both
+  counts. For captures without these fields, pass `--nextn N` only if independent
+  evidence such as the deployment configuration confirms one fixed MTP depth
+  throughout the capture. The maximum observed width cannot establish a fixed
+  depth. A capture that mixes depths can pass the width checks at the maximum
+  depth. Verify the deployment used MTP because other chain-draft schemes
+  such as EAGLE share the same field values.
   The trainer defaults to 0 and accepts depths from 0 to 5.
   Train one artifact per depth.
   Older vLLM hook captures may contain false zeros. Recollect with the updated

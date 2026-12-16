@@ -188,23 +188,32 @@ is still written with `"complete": false` and the error, and the command exits n
 drops on publisher queue overflow leave no gap: zero gaps does not prove that no record
 was lost.
 
-### Step diagnostics (SGLang)
+### Step diagnostics (Dynamo vLLM)
 
-The SGLang hook also writes these optional fields into `scheduled_requests`. They are
-not model features. They describe what a step contained under speculative decoding
-and where its time went, which the measured-SD-round and SD-approximation comparison
-in [whole-forward.md](../methods/whole-forward.md) needs. Records without the source
-data keep the SGLang defaults (zero or empty). The Dynamo vLLM hook also
-reports speculation when its scheduler exposes a fixed MTP configuration.
+The Dynamo vLLM hook always sets `spec_verify_width_is_limit` to `true` in
+`scheduled_requests`. This vLLM-only flag qualifies the recorded counts.
+For fixed MTP depth `k`, `spec_num_steps` is `k` and `spec_num_draft_tokens`
+is the maximum verify width `k + 1`. Each request's scheduled width is in
+`extend_lengths`. Disabled speculation records two zeros. When the fixed depth
+is unavailable, including for batch-dependent MTP, the hook omits both counts.
+The flag remains present but conveys no depth or width limit on its own.
+
 If the scheduler lacks per-request details, the vLLM hook omits both
 `extend_lengths` and `past_kv_lengths` and keeps the aggregate counts and
 available depth fields. The SGLang-only scorer
 `scripts/fpm_accuracy/score_sglang_steps.py` expects an exact verify width.
 Use the learned FPM trainer for vLLM captures with a width limit.
 
+### Step diagnostics (SGLang)
+
+The SGLang hook also writes these optional fields into `scheduled_requests`. They are
+not model features. They describe what a step contained under speculative decoding
+and where its time went, which the measured-SD-round and SD-approximation comparison
+in [whole-forward.md](../methods/whole-forward.md) needs. Records without the source
+data keep the SGLang defaults (zero or empty).
+
 | Field | Meaning |
 | --- | --- |
-| `spec_verify_width_is_limit` | The Dynamo vLLM hook sets this to `true`. A fixed MTP depth of *k* has a maximum verify width of *k* + 1. Each request's scheduled width is in `extend_lengths`. A disabled configuration records two zero counts. If the fixed depth is unavailable, vLLM omits both counts. |
 | `spec_num_steps`, `spec_num_draft_tokens` | Speculative configuration of the step; 0 when speculation is off. When the result carries its verify width (`result.speculative_num_draft_tokens`, SGLang 0.5.23+), both come from that forward (steps = width - 1 for the chain configurations the adaptive controller runs); otherwise from the live `_active_spec_config_snapshot`, which the adaptive controller may already have switched. |
 | `spec_accept_lengths[i]` | Tokens committed by request *i* in a speculative decode step, bonus token included (`result.accept_lens`, or the grammar-retained run). 0 for a row that finished or was retracted while the forward was in flight, which SGLang does not settle. Decode steps only (prefill results can carry placeholder lengths). Read only when already on the CPU, so the hook adds no device synchronization; empty otherwise. |
 | `device_time_s_by_category` | Seconds of device time per DeviceTimer category (`decode`, `extend`, `target_verify`, `eagle_draft`, `eagle_draft_extend`, ...). On SGLang 0.5.23+ the hook sums the intervals of the record's own batch result, so the categories add up to the intervals' device time; `wall_time` is the span of those intervals, so it also includes any gaps between them and can exceed the category sum. Before 0.5.23 it adds one DeviceTimer reporter and drains it at each record, covering the same intervals as `wall_time`. |

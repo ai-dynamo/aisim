@@ -404,8 +404,10 @@ def dynamo_scheduler(monkeypatch):
             return req_id == "bench"
 
         def _extract_scheduled(self, output):
+            counts = getattr(output, "num_scheduled_tokens", {})
             return sched_mod.ScheduledRequestMetrics(
                 num_prefill_requests=len(output.scheduled_new_reqs),
+                sum_prefill_tokens=sum(counts.get(req.req_id, 0) for req in output.scheduled_new_reqs),
                 num_decode_requests=len(output.scheduled_cached_reqs.req_ids),
                 sum_decode_kv_tokens=sum(output.scheduled_cached_reqs.num_computed_tokens),
             )
@@ -436,12 +438,15 @@ def test_dynamo_vllm_hook_adds_sorted_lists(dynamo_scheduler):
     assert request_fields.has_request_fields(type(m))
 
 
-def _vllm_decode(scheduler, width, past=100):
+def _vllm_decode(scheduler, width, past=100, *, prefill=0):
     output = types.SimpleNamespace(
         scheduled_new_reqs=[],
         scheduled_cached_reqs=types.SimpleNamespace(req_ids=["a"], num_computed_tokens=[past]),
         num_scheduled_tokens={"a": width},
     )
+    if prefill:
+        output.scheduled_new_reqs.append(types.SimpleNamespace(req_id="p", num_computed_tokens=0))
+        output.num_scheduled_tokens["p"] = prefill
     metrics = scheduler._extract_scheduled(output)
     return {"wall_time": 0.01, "scheduled_requests": msgspec.msgpack.decode(msgspec.msgpack.encode(metrics))}
 
@@ -460,6 +465,20 @@ def test_vllm_mtp_capture_trains_at_configured_depth(dynamo_scheduler):
         training_nextn(rows, nextn=0)
     with pytest.raises(ValueError, match="contradict"):
         training_nextn(rows + [[_vllm_decode(dynamo_scheduler, 3)]])
+    with pytest.raises(ValueError, match="decode-only steps that scheduled drafts"):
+        training_nextn([[_vllm_decode(dynamo_scheduler, 1)]])
+
+
+def test_vllm_mtp_mixed_steps_allow_shorter_decode_widths(dynamo_scheduler):
+    pytest.importorskip("sklearn")
+    from aisim_core.sdk.fpm_learned import train, training_nextn
+
+    spec = types.SimpleNamespace(method="mtp", num_speculative_tokens=1)
+    dynamo_scheduler.vllm_config = types.SimpleNamespace(speculative_config=spec)
+    rows = [[_vllm_decode(dynamo_scheduler, 2, prefill=1)], [_vllm_decode(dynamo_scheduler, 1, prefill=4)]]
+    assert train(rows, "aggregated", min_store_rows=2, max_iter=2)["metadata"]["nextn"] == 1
+    with pytest.raises(ValueError, match="fit MTP depth 1"):
+        training_nextn([[_vllm_decode(dynamo_scheduler, 3, prefill=4)]])
 
 
 def test_vllm_mtp_without_scheduled_tokens_keeps_aggregate_metrics(dynamo_scheduler):
@@ -503,6 +522,7 @@ def test_vllm_capture_omits_unavailable_depth(dynamo_scheduler, config):
 
     dynamo_scheduler.vllm_config = config
     row = _vllm_decode(dynamo_scheduler, 2)
+    assert row["scheduled_requests"]["spec_verify_width_is_limit"] is True
     assert "spec_num_steps" not in row["scheduled_requests"]
     assert "spec_num_draft_tokens" not in row["scheduled_requests"]
     assert training_nextn([[row]], nextn=1) == 1
