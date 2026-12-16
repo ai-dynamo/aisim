@@ -19,6 +19,13 @@ _TABLES = {
     "moe/sglang": "moe_perf",
 }
 
+# Immutable collection image versions used by the documented SILICON predictions.
+_SGLANG_VERSIONS = {
+    (2, "b300_sxm"): "dev-c4ca651192e5-tp267c0e788b4b2",
+    (4, "b300_sxm"): "dev-c4ca651192e5",
+    (4, "gb300"): "dev-800cc9adea5b",
+}
+
 
 def dsv41_systems_path(*, tp_size: int = 4, decoder_replay: bool = False) -> Path:
     """Return a systems root for B300 TP2, or B300 and GB300 TP4.
@@ -45,9 +52,11 @@ def dsv41_systems_path(*, tp_size: int = 4, decoder_replay: bool = False) -> Pat
         # point at the tables verified below when a composed root is reused.
         spec = root / f"{system}.yaml"
         try:
-            if spec.is_symlink() or spec.read_bytes() != (packaged / spec.name).read_bytes():
+            definition = (packaged / spec.name).read_bytes()
+            if spec.is_symlink() or spec.read_bytes() != definition:
                 raise MissingDataError(f"DeepSeek-V4.1 hardware spec mismatch: {spec}")
-        except OSError as exc:
+            nccl_version = yaml.safe_load(definition)["misc"]["nccl_version"]
+        except (OSError, KeyError, TypeError, yaml.YAMLError) as exc:
             raise MissingDataError(f"Missing or unreadable DeepSeek-V4.1 TP{tp_size} hardware spec: {spec}") from exc
         for family, name in _TABLES.items():
             directory = root / "data" / system / family
@@ -55,6 +64,10 @@ def dsv41_systems_path(*, tp_size: int = 4, decoder_replay: bool = False) -> Pat
             if len(tables) != 1:
                 raise MissingDataError(f"Expected one {name} table in {directory}, found {len(tables)}")
             table = tables[0]
+            # An override can have valid digests under a version the reader never queries.
+            version = nccl_version if family == "comm/nccl" else _SGLANG_VERSIONS[tp_size, system]
+            if table.parent.name != version:
+                raise MissingDataError(f"Expected {name} version {version} in {directory}, found {table.parent.name}")
             metadata = table.with_name("collection_meta.yaml")
             try:
                 raw = metadata.read_bytes()

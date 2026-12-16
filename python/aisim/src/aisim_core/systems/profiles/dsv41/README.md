@@ -11,7 +11,9 @@ verifies and caches the operation data, pairing each profile's tables
 with the matching hardware definitions under `op-profiles/dsv41/`.
 Call `dsv41_systems_path` to select a profile. For offline use, run the
 example once while connected, then set `AISIM_DATA_OFFLINE=1` with the same
-`AISIM_DATA_CACHE`. A dataset override must include the selected profile.
+`AISIM_DATA_CACHE`. A dataset override must include the selected profile
+with the NCCL version from its packaged hardware definition and the SGLang
+version documented below for that system and TP size.
 
 The provenance records here describe the [original collection files](https://github.com/ai-dynamo/aisim/tree/0ad86d84c5e071b3637d7c550246f034393ef4f6/python/aisim/src/aisim_core/systems/profiles/dsv41).
 The dataset adds the AISim Parquet schema, updates sidecar hashes and

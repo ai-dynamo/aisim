@@ -14,7 +14,7 @@ from aisim_core.data.ensure import MissingDataError
 pytestmark = pytest.mark.unit
 
 
-def _profile_cache(tmp_path, monkeypatch, tp, profile):
+def _profile_cache(tmp_path, monkeypatch, tp, profile, *, override_family=None):
     monkeypatch.setattr(dsv41, "default_systems_path", lambda: str(tmp_path))
     root = tmp_path / "op-profiles/dsv41" / profile
     root.mkdir(parents=True)
@@ -22,7 +22,10 @@ def _profile_cache(tmp_path, monkeypatch, tp, profile):
         spec = dsv41.PACKAGED_SYSTEMS_DIR / "profiles/dsv41" / profile / f"{system}.yaml"
         shutil.copyfile(spec, root / spec.name)
         for family, name in dsv41._TABLES.items():
-            folder = root / "data" / system / family / "v1"
+            version = "2.29.7" if family == "comm/nccl" else dsv41._SGLANG_VERSIONS[tp, system]
+            if family == override_family:
+                version = "2.29.8" if family == "comm/nccl" else "dev-other"
+            folder = root / "data" / system / family / version
             folder.mkdir(parents=True)
             content = f"{profile}/{system}/{name}".encode()
             (folder / f"{name}.parquet").write_bytes(content)
@@ -52,7 +55,7 @@ def test_selects_only_matching_complete_profile(tmp_path, monkeypatch, tp, repla
     with pytest.raises(MissingDataError, match="hardware spec mismatch"):
         dsv41.dsv41_systems_path(tp_size=tp, decoder_replay=replay)
     cached.write_bytes(original)
-    table = root / "data/b300_sxm/dsv41/sglang/v1/dsv41_module_perf.parquet"
+    table = root / "data/b300_sxm/dsv41/sglang" / dsv41._SGLANG_VERSIONS[tp, "b300_sxm"] / "dsv41_module_perf.parquet"
     table.write_bytes(b"corrupt")
     with pytest.raises(MissingDataError, match="checksum mismatch"):
         dsv41.dsv41_systems_path(tp_size=tp, decoder_replay=replay)
@@ -61,11 +64,19 @@ def test_selects_only_matching_complete_profile(tmp_path, monkeypatch, tp, repla
         dsv41.dsv41_systems_path(tp_size=tp, decoder_replay=replay)
 
 
+@pytest.mark.parametrize("family", ["comm/nccl", "dsv41/sglang", "gemm/sglang", "moe/sglang"])
+def test_rejects_override_with_verified_files_under_an_incompatible_version(tmp_path, monkeypatch, family):
+    # The marker records the override's actual paths and hashes, including the wrong version.
+    _profile_cache(tmp_path, monkeypatch, 2, "tp2/full", override_family=family)
+    with pytest.raises(MissingDataError, match=r"version (2\.29\.7|dev-c4ca651192e5-tp267c0e788b4b2)"):
+        dsv41.dsv41_systems_path(tp_size=2)
+
+
 @pytest.mark.parametrize("change", ["wrong_version", "other_profile", "edited_sidecar"])
 def test_rejects_consistent_table_and_sidecar_outside_their_manifest(tmp_path, monkeypatch, change):
     root = _profile_cache(tmp_path, monkeypatch, 4, "full")
     assert dsv41.dsv41_systems_path() == root
-    directory = root / "data/b300_sxm/dsv41/sglang/v1"
+    directory = root / "data/b300_sxm/dsv41/sglang/dev-c4ca651192e5"
     sidecar = directory / "collection_meta.yaml"
     if change == "wrong_version":
         directory.rename(directory.with_name("v2"))
@@ -76,7 +87,7 @@ def test_rejects_consistent_table_and_sidecar_outside_their_manifest(tmp_path, m
         sidecar.write_text(yaml.safe_dump(metadata))
     else:
         sidecar.write_text(sidecar.read_text() + "source: changed\n")
-    with pytest.raises(MissingDataError, match="checksum mismatch"):
+    with pytest.raises(MissingDataError, match="version dev-" if change == "wrong_version" else "checksum mismatch"):
         dsv41.dsv41_systems_path()
 
 
