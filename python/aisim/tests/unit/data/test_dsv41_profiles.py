@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import hashlib
+import json
 import shutil
 
 import pytest
@@ -13,11 +14,7 @@ from aisim_core.data.ensure import MissingDataError
 pytestmark = pytest.mark.unit
 
 
-@pytest.mark.parametrize(
-    "tp,replay,profile",
-    [(4, False, "full"), (4, True, "decoder_bounded"), (2, False, "tp2/full"), (2, True, "tp2/decoder_bounded")],
-)
-def test_selects_only_matching_complete_profile(tmp_path, monkeypatch, tp, replay, profile):
+def _profile_cache(tmp_path, monkeypatch, tp, profile):
     monkeypatch.setattr(dsv41, "default_systems_path", lambda: str(tmp_path))
     root = tmp_path / "op-profiles/dsv41" / profile
     root.mkdir(parents=True)
@@ -31,6 +28,21 @@ def test_selects_only_matching_complete_profile(tmp_path, monkeypatch, tp, repla
             (folder / f"{name}.parquet").write_bytes(content)
             metadata = {"tables": {name: {"data_sha256": hashlib.sha256(content).hexdigest()}}}
             (folder / "collection_meta.yaml").write_text(yaml.safe_dump(metadata))
+    hashes = {
+        path.relative_to(tmp_path).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in (root / "data").rglob("*")
+        if path.is_file()
+    }
+    (tmp_path / dsv41.MARKER).write_text(json.dumps({"profile_sha256": hashes}))
+    return root
+
+
+@pytest.mark.parametrize(
+    "tp,replay,profile",
+    [(4, False, "full"), (4, True, "decoder_bounded"), (2, False, "tp2/full"), (2, True, "tp2/decoder_bounded")],
+)
+def test_selects_only_matching_complete_profile(tmp_path, monkeypatch, tp, replay, profile):
+    root = _profile_cache(tmp_path, monkeypatch, tp, profile)
     assert dsv41.dsv41_systems_path(tp_size=tp, decoder_replay=replay) == root
     with pytest.raises(MissingDataError, match="Missing"):
         dsv41.dsv41_systems_path(tp_size=tp, decoder_replay=not replay)
@@ -47,6 +59,33 @@ def test_selects_only_matching_complete_profile(tmp_path, monkeypatch, tp, repla
     table.unlink()
     with pytest.raises(MissingDataError, match="Expected one"):
         dsv41.dsv41_systems_path(tp_size=tp, decoder_replay=replay)
+
+
+@pytest.mark.parametrize("change", ["wrong_version", "other_profile", "edited_sidecar"])
+def test_rejects_consistent_table_and_sidecar_outside_their_manifest(tmp_path, monkeypatch, change):
+    root = _profile_cache(tmp_path, monkeypatch, 4, "full")
+    assert dsv41.dsv41_systems_path() == root
+    directory = root / "data/b300_sxm/dsv41/sglang/v1"
+    sidecar = directory / "collection_meta.yaml"
+    if change == "wrong_version":
+        directory.rename(directory.with_name("v2"))
+    elif change == "other_profile":
+        content = b"decoder_bounded/b300_sxm/dsv41_module_perf"
+        (directory / "dsv41_module_perf.parquet").write_bytes(content)
+        metadata = {"tables": {"dsv41_module_perf": {"data_sha256": hashlib.sha256(content).hexdigest()}}}
+        sidecar.write_text(yaml.safe_dump(metadata))
+    else:
+        sidecar.write_text(sidecar.read_text() + "source: changed\n")
+    with pytest.raises(MissingDataError, match="checksum mismatch"):
+        dsv41.dsv41_systems_path()
+
+
+@pytest.mark.parametrize("marker", ["{}", "invalid", '{"profile_sha256": null}'])
+def test_rejects_missing_or_invalid_profile_digests(tmp_path, monkeypatch, marker):
+    _profile_cache(tmp_path, monkeypatch, 4, "full")
+    (tmp_path / dsv41.MARKER).write_text(marker)
+    with pytest.raises(MissingDataError, match="profile digests"):
+        dsv41.dsv41_systems_path()
 
 
 def test_invalid_tp_does_not_download(monkeypatch):

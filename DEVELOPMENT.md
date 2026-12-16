@@ -18,10 +18,9 @@ git clone https://github.com/ai-dynamo/aisim
 cd aisim
 ```
 
-Current performance profiles are checked-in Parquet files. Git LFS is only
-needed when developing against retained legacy `*.txt` perf assets or running
-their compatibility tests; for that work, install Git LFS and run
-`git lfs pull`.
+AISim loads measured operator tables from the pinned Hugging Face dataset.
+Only the retained legacy `*.txt` performance assets and their compatibility
+tests require Git LFS. For that work, install Git LFS and run `git lfs pull`.
 
 ### 2. Install Development Dependencies
 
@@ -45,11 +44,22 @@ To activate the environment:
 source python/aisim/.venv/bin/activate
 ```
 
+### Operation data for offline Python tests
+
+The DeepSeek V4.1 SILICON geometry tests run offline. Before running them
+standalone, populate the [operation cache](docs/reference/cli.md#default-operation-data)
+once while connected. Use the same `AISIM_DATA_CACHE` for both commands.
+
+```bash
+python scripts/ci/compose_systems_root.py
+python -m pytest python/aisim/tests/unit/sdk/models/test_deepseek_v41.py \
+  -k test_model_geometries_hit_pinned_silicon_measurements
+```
+
 ### Operation data for Rust tests
 
-Operation tables are not in the repository. Python tests fetch the pinned Hugging Face dataset on first use. Rust
-tests read a systems directory instead; compose it once and export it before `cargo test`
-(about 180 MB downloaded to the data cache on the first run):
+Rust tests read the same systems directory. Export its path before `cargo test`.
+The script reuses the cache or downloads the pinned dataset on first use.
 
 ```bash
 export AICONFIGURATOR_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"

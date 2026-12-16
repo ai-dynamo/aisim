@@ -48,6 +48,7 @@ class OpTreeLoad:
     lookup_files: tuple[str, ...]
     runtime_paths: frozenset[str]  # every runtime input the manifests declare, relative to ``root``
     seconds: float
+    profile_sha256: tuple[tuple[str, str], ...] = ()  # verified manifest paths and digests for isolated profiles
 
 
 def _op_latency_index(tree: Path) -> CategoryIndex:
@@ -255,8 +256,16 @@ def load_op_latency_tree(
     except BaseException:
         shutil.rmtree(destination, ignore_errors=True)
         raise
+    profile_sha256 = tuple((path, sha) for path, (sha, _) in declared.items() if path.startswith("op-profiles/"))
     return OpTreeLoad(
-        destination, len(entries), files, size, lookups, frozenset(runtime), time.perf_counter() - started
+        destination,
+        len(entries),
+        files,
+        size,
+        lookups,
+        frozenset(runtime),
+        time.perf_counter() - started,
+        profile_sha256,
     )
 
 

@@ -3,11 +3,12 @@
 """Select a DeepSeek-V4.1 SILICON calibration from the verified op-latency dataset."""
 
 import hashlib
+import json
 from pathlib import Path
 
 import yaml
 
-from aisim_core.data.default_systems import default_systems_path
+from aisim_core.data.default_systems import MARKER, default_systems_path
 from aisim_core.data.ensure import MissingDataError
 from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
@@ -29,7 +30,14 @@ def dsv41_systems_path(*, tp_size: int = 4, decoder_replay: bool = False) -> Pat
     if tp_size not in (2, 4):
         raise ValueError("DeepSeek-V4.1 SILICON profiles support TP2 and TP4")
     profile = ("tp2/" if tp_size == 2 else "") + ("decoder_bounded" if decoder_replay else "full")
-    root = Path(default_systems_path()) / "op-profiles" / "dsv41" / profile
+    systems_root = Path(default_systems_path())
+    root = systems_root / "op-profiles" / "dsv41" / profile
+    try:
+        hashes = json.loads((systems_root / MARKER).read_bytes())["profile_sha256"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise MissingDataError(f"Missing or unreadable profile digests in {systems_root}") from exc
+    if not isinstance(hashes, dict):
+        raise MissingDataError(f"Invalid profile digests in {systems_root}")
     packaged = PACKAGED_SYSTEMS_DIR / "profiles" / "dsv41" / profile
     systems = ("b300_sxm",) if tp_size == 2 else ("b300_sxm", "gb300")
     for system in systems:
@@ -47,12 +55,18 @@ def dsv41_systems_path(*, tp_size: int = 4, decoder_replay: bool = False) -> Pat
             if len(tables) != 1:
                 raise MissingDataError(f"Expected one {name} table in {directory}, found {len(tables)}")
             table = tables[0]
+            metadata = table.with_name("collection_meta.yaml")
             try:
-                sidecar = yaml.safe_load(table.with_name("collection_meta.yaml").read_bytes())
+                raw = metadata.read_bytes()
+                sidecar = yaml.safe_load(raw)
                 expected = sidecar["tables"][name]["data_sha256"]
                 digest = hashlib.sha256(table.read_bytes()).hexdigest()
             except (OSError, KeyError, TypeError, yaml.YAMLError) as exc:
                 raise MissingDataError(f"Cannot verify DeepSeek-V4.1 table {table}") from exc
-            if digest != expected:
+            # The sidecar alone would also accept a table and sidecar moved together
+            # from another profile or version with overlapping measurement keys.
+            if digest != expected or digest != hashes.get(table.relative_to(systems_root).as_posix()):
                 raise MissingDataError(f"DeepSeek-V4.1 table checksum mismatch: {table}")
+            if hashlib.sha256(raw).hexdigest() != hashes.get(metadata.relative_to(systems_root).as_posix()):
+                raise MissingDataError(f"DeepSeek-V4.1 sidecar checksum mismatch: {metadata}")
     return root

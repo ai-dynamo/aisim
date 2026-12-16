@@ -155,7 +155,9 @@ the equivalent compiler and linker tools. The workspace uses Rust edition
 [build action](../../.github/actions/build-platform-wheel/action.yml) for CI's
 toolchain choices and [DEVELOPMENT.md](../../DEVELOPMENT.md) for validation.
 
-Current performance data is checked-in Parquet. Git LFS is needed only for
+AISim fetches [measured operator tables](../reference/cli.md#default-operation-data)
+from the pinned Hugging Face dataset on first use. Run `aisim init --all`
+while connected to prepare for offline use. Git LFS is needed only for
 retained legacy text assets and tests that use them. Re-run `uv sync` after
 changes to Rust or packaging, and verify the imported paths shown above point
 to the intended environment.

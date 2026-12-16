@@ -154,6 +154,9 @@ def test_isolated_profile_gets_its_own_hardware_spec_and_rechecks_it(published, 
     assert (result.root / spec.name).read_bytes() == (systems / spec.name).read_bytes()
     assert not (result.root / "data").exists()
     manifests = [read_entry_manifest(out, e) for e in op_latency_entries(out)]
+    assert dict(result.profile_sha256) == {
+        a.runtime_path: a.sha256 for manifest in manifests for a in manifest.artifacts if a.runtime_path
+    }
     assert composed_root_matches(result.root, out, manifests, systems)
     (isolated / spec.name).write_text("changed")
     assert not composed_root_matches(result.root, out, manifests, systems)
