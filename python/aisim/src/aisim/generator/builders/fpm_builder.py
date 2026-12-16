@@ -32,6 +32,9 @@ from aisim.fpm_contract import (
     FPM_ENV_FILENAME,
     FPM_EXITS_WHEN_DONE_ENV,
     FPM_LAUNCH_ENV_VARS,
+    FPM_K8S_DNS_SUBDOMAIN,
+    FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH,
+    FPM_K8S_LABEL_KEY,
     FPM_MANIFEST_FILENAME,
     FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSIONS,
     FPM_RESOLVED_CONFIG_TEMPLATE,
@@ -1078,7 +1081,11 @@ def _external_claim_template(k8s: dict[str, Any]) -> str | None:
     name = k8s.get("fpm_compute_domain_claim_template")
     if name in (None, ""):
         return None
-    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?", name):
+    if (
+        not isinstance(name, str)
+        or len(name) > FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH
+        or not re.fullmatch(FPM_K8S_DNS_SUBDOMAIN, name)
+    ):
         raise ValueError("K8sConfig.fpm_compute_domain_claim_template must be a Kubernetes resource name")
     return name
 
@@ -1099,6 +1106,10 @@ def _bind_nvlink_domain(pod_spec: dict[str, Any], k8s: dict[str, Any], metadata:
         return
     if not isinstance(clique_label, str):
         raise TypeError("K8sConfig.fpm_nvlink_clique_label must be a node label key")
+    if len(clique_label.rpartition("/")[0]) > FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH or not re.fullmatch(
+        FPM_K8S_LABEL_KEY, clique_label
+    ):
+        raise ValueError("K8sConfig.fpm_nvlink_clique_label must be a Kubernetes label key")
     term = {
         "labelSelector": {
             "matchLabels": {
