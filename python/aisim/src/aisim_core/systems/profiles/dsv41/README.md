@@ -26,7 +26,7 @@ The provenance records here describe the [original collection files](https://git
 The dataset adds the AISim Parquet schema, updates sidecar hashes and
 omits container identifiers. Its manifests link the original file hashes
 to the published tables. All 6,444 measurement rows are unchanged.
-The [migration summary](../../../../../tests/unit/data/dsv41_migration.json)
+The [migration summary](https://github.com/ai-dynamo/aisim/blob/f8afc5ba9b681aeaa2ad04fdf79a6b72fbc553b2/python/aisim/tests/unit/data/dsv41_migration.json)
 records keys, table shapes and latency checks for all six system and profile combinations.
 End-to-end ground truth, raw experiment logs, and prediction reports remain in
 external verification archives.
