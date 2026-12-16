@@ -340,6 +340,9 @@ Use the printed path as the sole entry in `engine.systems_paths` in the
 prediction YAML, or pass its string value as `systems_path` in Python. Match TP,
 `decoder_replay` and the [system's backend version](../../python/aisim/src/aisim_core/systems/profiles/dsv41/README.md).
 Changing `decoder_replay` alone does not select the corresponding database.
+Unset `AISIM_DATASET` and `AISIM_DATA_LOCAL` when using this explicit profile.
+An operation data pin from either variable takes precedence over the selected
+`engine.systems_paths` during prediction.
 
 | Consumer | Preparation |
 |---|---|

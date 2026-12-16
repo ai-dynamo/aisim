@@ -141,6 +141,10 @@ def test_profile_rejects_explicit_tp_conflicts_before_normalization(published, c
         "wrong_system",
         "wrong_sidecar",
         "missing_identity",
+        "unknown_profile",
+        "unsupported_tp",
+        "missing_version",
+        "non_string_version",
         "complete_missing_degree",
     ],
 )
@@ -168,6 +172,14 @@ def test_profile_destinations_must_match_identity_even_with_valid_digests(publis
             }
             if change == "missing_identity":
                 del identity["effective_settings"]["operator_profile"]
+            if change == "unknown_profile":
+                identity["effective_settings"]["execution_profile"] = "unknown"
+            if change == "unsupported_tp":
+                identity["effective_settings"]["tp_size"] = 8
+            if change == "missing_version":
+                del identity["effective_settings"]["runtime_version"]
+            if change == "non_string_version":
+                identity["effective_settings"]["runtime_version"] = 123
             if change == "complete_missing_degree":
                 identity["parallelism_complete"] = True
                 identity["parallelism"] = {"aggregated": {"tp": 4}}

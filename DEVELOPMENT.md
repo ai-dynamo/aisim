@@ -53,6 +53,9 @@ Full CI restores it automatically. For a standalone run, use a
 in place of `PAYLOAD`. The compose script populates only the
 [operation cache](docs/reference/cli.md#default-operation-data). Run it while
 connected and keep the same `AISIM_DATA_CACHE` for pytest.
+Use a clean, disposable checkout for these commands. The restore step can
+overwrite local test configurations, and the clean step removes every
+configuration listed in the private test manifest.
 
 ```bash
 python scripts/ci/private_test_configs.py restore --payload-file PAYLOAD

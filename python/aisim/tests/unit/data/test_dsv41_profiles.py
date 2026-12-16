@@ -125,19 +125,26 @@ def test_rejects_extra_regular_file_beside_verified_table(tmp_path, monkeypatch)
     assert dsv41.dsv41_systems_path() == root
 
 
-def test_rejects_symlinked_sibling_family(tmp_path, monkeypatch):
+@pytest.mark.parametrize("target", ["data", "profile", "sibling"])
+def test_rejects_symlinked_profile_paths(tmp_path, monkeypatch, target):
     root = _profile_cache(tmp_path, monkeypatch, 4, "full")
-    system = root / "data/b300_sxm"
-    sibling = system / "extra"
+    if target == "sibling":
+        link = root / "data/b300_sxm/extra"
+        destination = link.with_name("gemm")
+    else:
+        link = root / "data" if target == "data" else root
+        destination = link.rename(tmp_path / "original")
     try:
-        sibling.symlink_to(system / "gemm", target_is_directory=True)
+        link.symlink_to(destination, target_is_directory=True)
     except OSError as exc:
         if getattr(exc, "winerror", None) == 1314:
             pytest.skip("Creating symlinks requires Windows developer mode or symlink privileges")
         raise
     with pytest.raises(MissingDataError, match="symlink"):
         dsv41.dsv41_systems_path()
-    sibling.unlink()
+    link.unlink()
+    if target != "sibling":
+        destination.rename(link)
     assert dsv41.dsv41_systems_path() == root
 
 

@@ -39,6 +39,13 @@ def dsv41_systems_path(*, tp_size: int = 4, decoder_replay: bool = False) -> Pat
     profile = ("tp2/" if tp_size == 2 else "") + ("decoder_bounded" if decoder_replay else "full")
     systems_root = Path(default_systems_path())
     root = systems_root / "op-profiles" / "dsv41" / profile
+    data = root / "data"
+    # rglob yields descendants only. Check the path to the data tree before following it.
+    current = systems_root
+    for component in data.relative_to(systems_root).parts:
+        current = current / component
+        if current.is_symlink():
+            raise MissingDataError(f"Unexpected DeepSeek-V4.1 profile symlink: {current}")
     try:
         hashes = json.loads((systems_root / MARKER).read_bytes())["profile_sha256"]
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -61,7 +68,7 @@ def dsv41_systems_path(*, tp_size: int = 4, decoder_replay: bool = False) -> Pat
         except (OSError, KeyError, TypeError, yaml.YAMLError) as exc:
             raise MissingDataError(f"Missing or unreadable DeepSeek-V4.1 TP{tp_size} hardware spec: {spec}") from exc
         for family, name in _TABLES.items():
-            directory = root / "data" / system / family
+            directory = data / system / family
             tables = list(directory.glob(f"*/{name}.parquet"))
             if len(tables) != 1:
                 raise MissingDataError(f"Expected one {name} table in {directory}, found {len(tables)}")
@@ -89,7 +96,7 @@ def dsv41_systems_path(*, tp_size: int = 4, decoder_replay: bool = False) -> Pat
     # Native lookup searches sibling families by filename and also supports the
     # legacy backend-first layout. Extra tables must not bypass the verified set.
     # rglob does not descend into symlinked directories, but native lookup can.
-    for path in (root / "data").rglob("*"):
+    for path in data.rglob("*"):
         if path.is_symlink() or (path.suffix.lower() == ".parquet" and path not in verified_files):
             raise MissingDataError(f"Unexpected DeepSeek-V4.1 table or symlink in {root}: {path}")
         # Strict provenance also inspects non-table files next to a measurement.

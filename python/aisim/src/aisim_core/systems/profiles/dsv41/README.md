@@ -18,7 +18,9 @@ version documented below for that system and TP size. Each profile manifest
 must declare `operator_profile: dsv41`, `tp_size`, `execution_profile` (`full` or
 `decoder_bounded`) and `runtime_version` in `effective_settings`. AISim checks
 that each table and sidecar goes to the matching profile, system, operation
-family, backend and version. Keep unrelated files outside the version directories.
+family, backend and version. Keep the profile path and its entire `data/`
+tree free of symlinks. AISim rejects undeclared Parquet files anywhere under
+`data/` and extra files of any kind in a verified version directory.
 
 The provenance records here describe the [original collection files](https://github.com/ai-dynamo/aisim/tree/0ad86d84c5e071b3637d7c550246f034393ef4f6/python/aisim/src/aisim_core/systems/profiles/dsv41).
 The dataset adds the AISim Parquet schema, updates sidecar hashes and
