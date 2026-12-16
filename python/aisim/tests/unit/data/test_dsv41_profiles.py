@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import hashlib
+
+import pytest
+import yaml
+
+from aisim_core.data import dsv41
+from aisim_core.data.ensure import MissingDataError
+
+pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize(
+    "tp,replay,profile",
+    [(4, False, "full"), (4, True, "decoder_bounded"), (2, False, "tp2/full"), (2, True, "tp2/decoder_bounded")],
+)
+def test_selects_only_matching_complete_profile(tmp_path, monkeypatch, tp, replay, profile):
+    monkeypatch.setattr(dsv41, "default_systems_path", lambda: str(tmp_path))
+    root = tmp_path / "op-profiles/dsv41" / profile
+    root.mkdir(parents=True)
+    for system in ["b300_sxm", "gb300"] if tp == 4 else ["b300_sxm"]:
+        (root / f"{system}.yaml").write_text(f"data_dir: data/{system}")
+        for family, name in dsv41._TABLES.items():
+            folder = root / "data" / system / family / "v1"
+            folder.mkdir(parents=True)
+            content = f"{profile}/{system}/{name}".encode()
+            (folder / f"{name}.parquet").write_bytes(content)
+            metadata = {"tables": {name: {"data_sha256": hashlib.sha256(content).hexdigest()}}}
+            (folder / "collection_meta.yaml").write_text(yaml.safe_dump(metadata))
+    assert dsv41.dsv41_systems_path(tp_size=tp, decoder_replay=replay) == root
+    with pytest.raises(MissingDataError, match="Missing"):
+        dsv41.dsv41_systems_path(tp_size=tp, decoder_replay=not replay)
+    table = root / "data/b300_sxm/dsv41/sglang/v1/dsv41_module_perf.parquet"
+    table.write_bytes(b"corrupt")
+    with pytest.raises(MissingDataError, match="checksum mismatch"):
+        dsv41.dsv41_systems_path(tp_size=tp, decoder_replay=replay)
+    table.unlink()
+    with pytest.raises(MissingDataError, match="Expected one"):
+        dsv41.dsv41_systems_path(tp_size=tp, decoder_replay=replay)
+
+
+def test_invalid_tp_does_not_download(monkeypatch):
+    monkeypatch.setattr(dsv41, "default_systems_path", lambda: pytest.fail("unexpected download"))
+    with pytest.raises(ValueError, match="TP2 and TP4"):
+        dsv41.dsv41_systems_path(tp_size=8)

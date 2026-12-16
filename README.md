@@ -538,10 +538,10 @@ After pulling native Rust changes, rebuild the editable installation with
 `uv pip install --reinstall-package aisim -e ./python/aisim`.
 Run the command in the environment that owns your `aisim` executable.
 
-Current performance profiles are checked-in Parquet files, so normal builds
-and usage do not require Git LFS. Install Git LFS and run `git lfs pull` only
-when working with retained legacy `*.txt` performance assets or their
-compatibility tests.
+Normal builds do not require Git LFS. AISim downloads operation tables
+from the pinned Hugging Face dataset on first use, including the
+[DeepSeek-V4.1 SILICON profiles](python/aisim/src/aisim_core/systems/profiles/dsv41/README.md)
+for B300 and GB300. Select the matching profile for each prediction.
 
 ## Accuracy evidence
 

@@ -172,20 +172,25 @@ def test_v41_text_graph_full_profile_all_backends(backend):
 
 
 @pytest.mark.parametrize("replay", [False, True], ids=["full", "decoder_bounded"])
-def test_model_geometries_hit_packaged_silicon_measurements(replay):
+def test_model_geometries_hit_pinned_silicon_measurements(replay, monkeypatch):
     import json
-    from pathlib import Path
 
     import pyarrow.parquet as pq
 
-    import aisim_core
+    from aisim_core.data.dsv41 import dsv41_systems_path
     from aisim_core.sdk.config import ModelConfig
     from aisim_core.sdk.engine import EngineHandle
     from aisim_core.sdk.models import get_model
     from aisim_core.sdk.perf_database import get_database_view
 
+    model = get_model(
+        MODEL_PATH,
+        ModelConfig(tp_size=4, moe_tp_size=4, moe_ep_size=1, decoder_replay=replay),
+        "sglang",
+    )
     profile = "decoder_bounded" if replay else "full"
-    systems = Path(aisim_core.__file__).parent / "systems/profiles/dsv41" / profile
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    systems = dsv41_systems_path(decoder_replay=replay)
     version = "dev-c4ca651192e5"
     rows = pq.read_table(systems / "data/b300_sxm/dsv41/sglang" / version / "dsv41_module_perf.parquet").to_pylist()
     points = {}
@@ -207,11 +212,6 @@ def test_model_geometries_hit_packaged_silicon_measurements(replay):
             elif kind in components:
                 yield kind, body
 
-    model = get_model(
-        MODEL_PATH,
-        ModelConfig(tp_size=4, moe_tp_size=4, moe_ep_size=1, decoder_replay=replay),
-        "sglang",
-    )
     emitted = {}
     for phase in (model.context_ops, model.generation_ops):
         for kind, body in measured_ops([json.loads(op._spec_json()) for op in phase]):
@@ -233,7 +233,7 @@ def test_model_geometries_hit_packaged_silicon_measurements(replay):
     )
     handle = EngineHandle.for_database(db, systems_path=str(systems))
     for key, op in emitted.items():
-        assert key in points, f"Missing packaged {profile} geometry: {key}"
+        assert key in points, f"Missing pinned {profile} geometry: {key}"
         point = points[key]
         body = next(iter(op.values()))
         _, latency, _, source = handle.evaluate_ops_json(

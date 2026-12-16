@@ -9,9 +9,9 @@ Two sources, same report:
 * default: an estimate from the source tree, deflating every file the maturin
   ``include`` list ships from ``systems/`` (what ``maturin build`` would add).
 
-Packaged operation data is ``aisim_core/systems/data/**``; the rest of
-``systems/`` (specs, version tables, profiles) is reported as ``systems-other``.
-Operation data now comes from the pinned Hugging Face dataset, so the wheel must stay small:
+Count the legacy ``systems/data/**`` tree and Parquet tables anywhere in
+``systems/``, including model-specific profile roots. Specs, manifests and
+collection metadata outside the legacy tree remain in ``systems-other``.
 ``--max-wheel-mib N`` fails when the wheel file exceeds N MiB or still packages operation tables.
 """
 
@@ -39,6 +39,8 @@ def bucket(name: str) -> str:
         parts = name[len(DATA_PREFIX) :].split("/")
         return f"data/{parts[0]}" if len(parts) > 1 else "data"
     if name.startswith(SYSTEMS_PREFIX):
+        if name.endswith(".parquet"):
+            return "data/profiles"
         return "systems-other"
     if name.endswith((".so", ".pyd")):
         return "native"

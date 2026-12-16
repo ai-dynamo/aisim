@@ -60,6 +60,24 @@ def test_limit_fails_wheel_that_packages_op_data(tmp_path):
     assert m.main(["--wheel", str(wheel), "--max-wheel-mib", "1"]) == 1
 
 
+def test_nested_profile_tables_fail_the_wheel_gate_but_metadata_is_allowed(tmp_path):
+    root = "aisim_core/systems/profiles/dsv41/tp2/full/data/b300_sxm/dsv41/sglang/dev/"
+    members = {root + "collection_meta.yaml": b"tables: {}", "aisim_core/systems/profiles/fpm/hf_dataset.json": b"{}"}
+    wheel = _wheel(tmp_path, members)
+    assert m.main(["--wheel", str(wheel), "--max-wheel-mib", "1"]) == 0
+    members[root + "dsv41_module_perf.parquet"] = b"table"
+    wheel = _wheel(tmp_path, members)
+    report = m.summarize(m.wheel_members(wheel))
+    assert report["packaged_op_data"]["files"] == 1
+    assert report["packaged_op_data"]["bytes"] == 5
+    assert m.main(["--wheel", str(wheel), "--max-wheel-mib", "1"]) == 1
+
+
+def test_no_operation_tables_in_package_source():
+    # The include-list estimate cannot see files picked up by the package walk.
+    assert not list((m.PACKAGE / "src/aisim_core/systems").rglob("*.parquet"))
+
+
 def test_limit_requires_a_wheel():
     import pytest
 

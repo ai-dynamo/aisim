@@ -110,6 +110,39 @@ def _support_declaration(root, change):
     dataset_path.write_text(json.dumps(dataset))
 
 
+def test_isolated_profile_gets_its_own_hardware_spec_and_rechecks_it(published, tmp_path):
+    from aisim_core.data.op_tree import composed_root_matches, read_entry_manifest
+
+    systems, out = published
+    profile = "example/tp2/full"
+    spec = systems / "profiles" / profile / "h200_sxm.yaml"
+    spec.parent.mkdir(parents=True)
+    spec.write_text("data_dir: data/h200_sxm\n")
+    (systems / spec.name).write_text("data_dir: different\n")
+
+    def isolate(index):
+        for entry in index["entries"]:
+            ref = entry["manifest"]
+            path = out / ref["path"]
+            manifest = json.loads(path.read_bytes())
+            for artifact in manifest["artifacts"]:
+                if artifact.get("runtime_path"):
+                    artifact["runtime_path"] = f"op-profiles/{profile}/" + artifact["runtime_path"]
+            path.write_text(json.dumps(manifest))
+            ref.update(sha256=hashlib.sha256(path.read_bytes()).hexdigest(), bytes=path.stat().st_size)
+
+    _support_declaration(out, isolate)
+    result = load_op_latency_tree(out, tmp_path / "root", packaged_systems=systems)
+    isolated = result.root / "op-profiles" / profile
+    assert (isolated / spec.name).read_bytes() == spec.read_bytes()
+    assert (result.root / spec.name).read_bytes() == (systems / spec.name).read_bytes()
+    assert not (result.root / "data").exists()
+    manifests = [read_entry_manifest(out, e) for e in op_latency_entries(out)]
+    assert composed_root_matches(result.root, out, manifests, systems)
+    (isolated / spec.name).write_text("changed")
+    assert not composed_root_matches(result.root, out, manifests, systems)
+
+
 @pytest.mark.parametrize("name", ["perf_data_reuse_manifest", "query_versions"])
 @pytest.mark.parametrize("declaration", ["empty", "partial"])
 def test_declared_support_rejects_unpinned_lookups_in_validation_and_materialization(
