@@ -126,6 +126,7 @@ from aisim_core.sdk.utils import (
     _download_hf_config,
     _download_hf_json,
     _has_pre_downloaded_hf_config,
+    _load_available_hf_config,
     _load_local_config,
     _load_local_quant_config,
     _load_model_config_from_model_path,
@@ -1457,6 +1458,45 @@ def _raw_config_selects_dense_vllm_decoder(
     return bool(resolved and selected in _VLLM_DENSE_DECODERS)
 
 
+def _raw_decoder_declares_routed_layers(
+    raw_config: dict,
+    decoder: dict,
+    key: str | None,
+    *,
+    backend: str,
+) -> bool:
+    """Whether the fallback's per-layer routing leaves any layer routing experts.
+
+    ``NaiveKVCacheEstimator`` reduces a DeepSeek V2/V3 decoder's experts to
+    ``len(_deepseek_routed_layers(...))`` when the selected decoder is the routed
+    DeepSeek class on vLLM (or on SGLang when the config is the top-level
+    document or one of the text wrappers). A checkpoint whose
+    ``first_k_dense_replace`` covers every layer prices as dense, so the raw
+    probe classifies it the same way. Every other layout, an unreadable layer
+    count, and malformed routing keep the historical routed answer: the width
+    gate must stay conservative rather than guess a layout the fallback may not
+    take.
+    """
+    if backend not in ("vllm", "sglang"):
+        return True
+    if backend == "sglang" and key is not None:
+        architectures = raw_config.get("architectures") or ()
+        architecture = architectures[0] if isinstance(architectures, (list, tuple)) and architectures else None
+        if architecture not in _TEXT_WRAPPERS:
+            return True
+    model_type = decoder.get("model_type")
+    selected = _SELECTED_DECODER_ARCHITECTURES.get(model_type) if isinstance(model_type, str) else None
+    if selected not in ("DeepseekV2ForCausalLM", "DeepseekV3ForCausalLM"):
+        return True
+    layers = NaiveKVCacheEstimator._raw_dimension(decoder, "num_hidden_layers", "n_layer", "num_layers")
+    if layers is None:
+        return True
+    try:
+        return len(_deepseek_routed_layers(decoder, layers)) > 0
+    except (TypeError, ValueError):
+        return True
+
+
 def _raw_config_declares_routed_experts(
     model_path: str, *, backend: str = "vllm", backend_version: str | None = None
 ) -> bool:
@@ -1488,7 +1528,9 @@ def _raw_config_declares_routed_experts(
         raw_config, decoder, nested, backend=backend, backend_version=backend_version
     ):
         return False
-    return _raw_decoder_expert_count(decoder) is not None
+    if _raw_decoder_expert_count(decoder) is None:
+        return False
+    return _raw_decoder_declares_routed_layers(raw_config, decoder, nested, backend=backend)
 
 
 def _classify_checkpoint_moe(
@@ -1531,6 +1573,25 @@ def _classify_checkpoint_moe(
 def _checkpoint_config_is_local(model_path: str) -> bool:
     """Whether the native metadata loader reads local files without an HF session."""
     return os.path.isdir(model_path) or _has_pre_downloaded_hf_config(model_path)
+
+
+def _checkpoint_metadata_readable_offline(model_path: str) -> bool:
+    """Whether the checkpoint's config can be read without opening a Hugging Face session.
+
+    The dense-Gemma 4 and MoE-width preflight must honor the caller's download
+    policy: it may only read metadata the base build would read anyway. A local
+    directory and a bundled ``model_configs`` copy are read from disk; the pinned
+    AISim data cache is the same commit :class:`~aisim_core.sdk.hf_model_files.ModelFiles`
+    reuses without a transport once it holds ``config.json``.
+    """
+    if _checkpoint_config_is_local(model_path):
+        return True
+    try:
+        return _load_available_hf_config(model_path) is not None
+    except Exception:
+        # Unreadable offline metadata is not this probe's concern: the preflight
+        # is skipped and the build/fallback reports the checkpoint itself.
+        return False
 
 
 def _resolve_moe_dimensions(
@@ -1673,6 +1734,7 @@ class KVCacheEstimator:
         wideep_num_slots: int | None = None,
         nextn: int = 0,
         systems_path: str | None = None,
+        allow_hf_config_download: bool = True,
         colocated_encoder: bool = False,
         reserved_bytes: int = 0,
         encoder_parallel: str | None = None,
@@ -1716,6 +1778,13 @@ class KVCacheEstimator:
         metadata producers mean by omitting it. Dense checkpoints never read these
         dimensions, so they keep the caller's explicit value and ``1`` for an omitted
         one, matching direct construction.
+
+        ``allow_hf_config_download`` carries the caller's checkpoint-metadata
+        download policy into the dense-Gemma 4 and MoE-width preflight. When it is
+        false, the preflight only reads metadata that is already available offline
+        (a local directory, a bundled ``model_configs`` copy, or the pinned AISim
+        data cache), so it never contacts Hugging Face ahead of the database
+        lookup the base path performs first.
         """
         validate_moe_controls(
             model_path=model_path,
@@ -1744,26 +1813,37 @@ class KVCacheEstimator:
         # Metadata that cannot be fetched or parsed at all is not
         # this gate's concern: the build path below reports it with its own
         # error type, exactly as it did before this check existed.
-        try:
-            validate_dense_gemma4_moe_ep(model_path, moe_ep_size)
-        except InvalidEngineConfigurationError:
-            raise
-        except Exception:
-            pass
-        # Resolve the MoE widths after the dense diagnostic above: a dense
-        # checkpoint with explicit expert parallelism must hear that rule, not a
-        # width-inference error about dims it never reads.
-        is_moe, architecture_supported = _classify_checkpoint_moe(
-            model_path, backend=backend, backend_version=backend_version, system=system, systems_path=systems_path
-        )
-        resolved_moe_tp, resolved_moe_ep = _resolve_moe_dimensions(
-            is_moe=is_moe,
-            tp_size=tp_size,
-            attention_dp_size=attention_dp_size,
-            cp_size=cp_size,
-            moe_tp_size=moe_tp_size,
-            moe_ep_size=moe_ep_size,
-        )
+        #
+        # Honor the caller's download policy. With downloads disabled, only
+        # metadata already available offline is read here, so this preflight
+        # cannot contact Hugging Face before the database lookup the base path
+        # reaches first. Skipping it leaves the widths unresolved: a dense build
+        # ignores them, and a routed build still raises the native omitted-width
+        # error, matching the fallback's own config-authoritative resolution.
+        if allow_hf_config_download or _checkpoint_metadata_readable_offline(model_path):
+            try:
+                validate_dense_gemma4_moe_ep(model_path, moe_ep_size)
+            except InvalidEngineConfigurationError:
+                raise
+            except Exception:
+                pass
+            # Resolve the MoE widths after the dense diagnostic above: a dense
+            # checkpoint with explicit expert parallelism must hear that rule, not a
+            # width-inference error about dims it never reads.
+            is_moe, architecture_supported = _classify_checkpoint_moe(
+                model_path, backend=backend, backend_version=backend_version, system=system, systems_path=systems_path
+            )
+            resolved_moe_tp, resolved_moe_ep = _resolve_moe_dimensions(
+                is_moe=is_moe,
+                tp_size=tp_size,
+                attention_dp_size=attention_dp_size,
+                cp_size=cp_size,
+                moe_tp_size=moe_tp_size,
+                moe_ep_size=moe_ep_size,
+            )
+        else:
+            is_moe, architecture_supported = False, False
+            resolved_moe_tp, resolved_moe_ep = moe_tp_size, moe_ep_size
         # A hosted tower is sharded unless dp is asked for, as SGLang lays it out.
         encoder_layout = (
             {"enable_encoder_dp": encoder_parallel == "dp"} if encoder_parallel is not None or colocated_encoder else {}
@@ -4518,6 +4598,7 @@ def estimate_kv_cache(
             wideep_num_slots=wideep_num_slots,
             nextn=int(nextn),
             systems_path=systems_path,
+            allow_hf_config_download=allow_hf_config_download,
             colocated_encoder=colocated_encoder,
             reserved_bytes=reserved_bytes,
             encoder_parallel=encoder_parallel,

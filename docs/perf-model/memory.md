@@ -89,7 +89,12 @@ capacity estimation. Dense checkpoints never use these widths, so they keep the
 caller's explicit value and `1` for an omitted one, as direct construction does.
 The one exception is a dense Gemma 4 checkpoint, which reads only
 `moe_ep_size`, and only to reject a value greater than `1`
-(`validate_dense_gemma4_moe_ep`); omit it or pass `1` there.
+(`validate_dense_gemma4_moe_ep`); omit it or pass `1` there. The width inference
+reads the checkpoint's expert declaration: with `allow_hf_config_download=False`
+it runs only when that configuration is already available offline (a local
+directory, a bundled `model_configs` copy, or the pinned data cache), so it never
+opens a transport before the database lookup. The native build and the naive
+fallback then apply the same rules from the metadata they load themselves.
 
 With `allow_naive_fallback=True`, `estimate_kv_cache` still re-raises every
 `InvalidEngineConfigurationError` instead of pricing the request with the naive
@@ -98,7 +103,13 @@ omitted-pair and width-mismatch rejections above: a configuration the native
 build refuses must not become a plausible-looking capacity number. Other
 failures from the native model build (unsupported model/backend, unavailable
 performance data, an HF config fetch failure) remain fallback-eligible when the
-caller allows it. Budget math runs after the model builds, outside the fallback
+caller allows it, but only when no native-only control needs the database. A
+request that sets `enable_eplb`, `wideep_num_slots`, `moe_backend`,
+`moe_kernel_source`, `attention_backend`, `colocated_encoder`, `reserved_bytes` or
+`encoder_parallel` re-raises even with `allow_naive_fallback=True`, because the
+config-only estimator models none of them; `colocated_encoder=True` with an
+unavailable database therefore fails rather than pricing a config-only capacity.
+Budget math runs after the model builds, outside the fallback
 path, so its failures (no KV budget, zero per-token KV size) always propagate.
 Because the typed error is a request-wide configuration defect rather than a
 shape-local builder refusal, the sweeper's KV enumeration propagates it

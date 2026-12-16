@@ -8112,6 +8112,88 @@ def test_raw_routed_probe_applies_the_gpt_oss_expert_default(tmp_path):
     assert kv_cache_module._raw_config_declares_routed_experts(str(checkpoint)) is True
 
 
+def test_kv_preflight_rejects_dense_gemma4_expert_parallelism_without_downloads(monkeypatch):
+    # Bundled metadata is readable offline, so the download opt-out must not
+    # silence the dense rejection. The widths are still validated before the
+    # database lookup, so a failing database cannot hide them.
+    from aisim_core.sdk import hf_model_files
+
+    require_model_config("nvidia/Gemma-4-31B-IT-NVFP4")
+    _fallback_without_database(monkeypatch)
+    monkeypatch.delenv("AISIM_DATA_OFFLINE", raising=False)
+    monkeypatch.setattr(hf_model_files, "make_transport", lambda: pytest.fail("offline metadata opened a transport"))
+    with pytest.raises(InvalidEngineConfigurationError, match="dense Gemma 4 variants require moe_ep_size=1"):
+        memory.estimate_kv_cache(
+            "nvidia/Gemma-4-31B-IT-NVFP4",
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            gpu_memory_capacity_bytes_override=200 * _GIB,
+            moe_ep_size=2,
+            allow_naive_fallback=True,
+            allow_hf_config_download=False,
+        )
+
+
+def test_raw_routed_probe_reduces_a_deepseek_v3_decoder_to_its_routed_layers(tmp_path):
+    # The fallback keeps DeepSeek V3 experts only on
+    # ``range(first_k_dense_replace, layers, moe_layer_freq)``. When
+    # ``first_k_dense_replace`` covers every layer the fallback prices the
+    # checkpoint as dense, so the raw probe must not reject an omitted pair.
+    from aisim_core.sdk.memory import kv_cache as kv_cache_module
+
+    def _config(first_k_dense_replace):
+        return {
+            "model_type": "deepseek_v3",
+            "architectures": ["DeepseekV3ForCausalLM"],
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "hidden_size": 64,
+            "intermediate_size": 256,
+            "moe_intermediate_size": 32,
+            "vocab_size": 100,
+            "n_routed_experts": 8,
+            "first_k_dense_replace": first_k_dense_replace,
+            "moe_layer_freq": 1,
+        }
+
+    (tmp_path / "dense").mkdir()
+    (tmp_path / "dense" / "config.json").write_text(json.dumps(_config(4)))
+    assert kv_cache_module._raw_config_declares_routed_experts(str(tmp_path / "dense")) is False
+
+    (tmp_path / "routed").mkdir()
+    (tmp_path / "routed" / "config.json").write_text(json.dumps(_config(3)))
+    assert kv_cache_module._raw_config_declares_routed_experts(str(tmp_path / "routed")) is True
+
+
+def test_raw_routed_probe_keeps_routed_for_malformed_layer_routing(tmp_path):
+    # A list-valued ``moe_layer_freq`` is not the integer stride the fallback
+    # reads. The probe must keep the conservative routed answer rather than
+    # infer that every layer is dense.
+    from aisim_core.sdk.memory import kv_cache as kv_cache_module
+
+    raw = {
+        "model_type": "deepseek_v3",
+        "architectures": ["DeepseekV3ForCausalLM"],
+        "num_hidden_layers": 4,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "hidden_size": 64,
+        "intermediate_size": 256,
+        "moe_intermediate_size": 32,
+        "vocab_size": 100,
+        "n_routed_experts": 8,
+        "first_k_dense_replace": 4,
+        "moe_layer_freq": [0, 0, 1, 1],
+    }
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    assert kv_cache_module._raw_config_declares_routed_experts(str(tmp_path)) is True
+
+
 @pytest.mark.parametrize("selected", ["LlamaForCausalLM", "Qwen3MoeForCausalLM"])
 @pytest.mark.parametrize("backend_version", ["0.31.0", "current", None])
 def test_kv_fallback_width_gate_uses_the_selected_root_or_child(tmp_path, monkeypatch, selected, backend_version):
@@ -8573,13 +8655,24 @@ def test_estimate_kv_cache_naive_fallback_keeps_one_for_a_dense_omitted_moe_ep_s
 def test_estimate_kv_cache_keeps_the_naive_fallback_for_a_valid_dense_gemma4_checkpoint(monkeypatch):
     # The metadata gate must not turn the documented naive fallback into an
     # error for a well-formed dense checkpoint whose database is unavailable.
-    from aisim_core.sdk import perf_database
+    # Read the checkpoint's own reviewed document so the fallback prices real
+    # dense Gemma 4 metadata rather than a synthetic stand-in.
+    from aisim_core.sdk import perf_database, utils
+
+    require_model_config("nvidia/Gemma-4-31B-IT-NVFP4")
 
     def _missing_database(*args, **kwargs):
         raise RuntimeError("perf DB not available")
 
     monkeypatch.setattr(perf_database, "get_database", _missing_database)
-    monkeypatch.setattr(memory.NaiveKVCacheEstimator, "_load_config", lambda *a, **k: (dict(_RAW_UNSUPPORTED), None))
+    monkeypatch.setattr(
+        memory.NaiveKVCacheEstimator,
+        "_load_config",
+        lambda model_path, allow_hf_config_download: (
+            utils._load_pre_downloaded_hf_config(model_path),
+            None,
+        ),
+    )
 
     out = memory.estimate_kv_cache(
         "nvidia/Gemma-4-31B-IT-NVFP4",
@@ -8591,6 +8684,7 @@ def test_estimate_kv_cache_keeps_the_naive_fallback_for_a_valid_dense_gemma4_che
         memory_fraction_value=0.9,
         gpu_memory_capacity_bytes_override=200 * _GIB,
         allow_naive_fallback=True,
+        allow_hf_config_download=False,
     )
     assert out["source"] == "naive_fallback"
 
@@ -8634,6 +8728,19 @@ def test_kv_preflight_respects_offline_checkpoint_policy(monkeypatch, tmp_path, 
 
     monkeypatch.setattr(perf_database, "get_database", _missing_database)
     monkeypatch.setattr(kv_cache, "_download_hf_config", _download)
+    # The preflight reads checkpoint metadata. With downloads disabled and no
+    # offline copy, it must not run at all: the base path reaches the database
+    # first and the fallback's own loader owns the policy.
+    monkeypatch.setattr(
+        kv_cache,
+        "validate_dense_gemma4_moe_ep",
+        lambda *args, **kwargs: pytest.fail("preflight read metadata without download permission"),
+    )
+    monkeypatch.setattr(
+        kv_cache,
+        "_classify_checkpoint_moe",
+        lambda *args, **kwargs: pytest.fail("preflight classified a checkpoint without download permission"),
+    )
     # Roster membership does not mean a config ships with AISim. Exercise a
     # cold supported ID with the environment otherwise permitting downloads.
     monkeypatch.setenv("AICONFIGURATOR_MODEL_CONFIGS_PATH", str(tmp_path / "empty-configs"))
