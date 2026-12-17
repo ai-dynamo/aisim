@@ -2694,6 +2694,64 @@ def test_sglang_decode_reserve_rejects_aggregated_and_afd_workers(schema, mode, 
         schema.model_validate(config)
 
 
+@pytest.mark.parametrize("afd_role", ["prefill", "decode"])
+def test_sglang_afd_pd_recommendation_defaults_decode_reserve_without_companion_settings(tmp_path, afd_role):
+    from aisim.sweeper.sampler import RandomBranchSampler
+    from aisim.sweeper.search_space import enumerate_branches
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    model_config = {
+        "architectures": ["Qwen3MoeForCausalLM"],
+        "model_type": "qwen3_moe",
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "moe_intermediate_size": 32,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 8,
+        "num_experts": 16,
+        "num_experts_per_tok": 2,
+        "vocab_size": 128,
+        "max_position_embeddings": 2048,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(model_config))
+    batch_size = 12 if afd_role == "prefill" else 18
+    workers = {
+        role: {"type": "afd", "afd": {"tp_a": 1, "a_batch_size": batch_size, "num_microbatches": 3}}
+        if role == afd_role
+        else {}
+        for role in ("prefill", "decode")
+    }
+    config = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                "mode": "disaggregated",
+                "model": str(tmp_path),
+                "hardware": "h200_sxm",
+                "backend": "sglang",
+                "backend_version": "0.5.23",
+                "database_mode": "SOL",
+                "systems_paths": [str(PACKAGED_SYSTEMS_DIR)],
+                "context_length": 2048,
+                "workers": workers,
+            },
+            "optimization": {"constraints": {"max_candidate_gpus": 32}},
+        }
+    )
+    smart = recommendation_to_sweeper(config)
+    assert smart.search_space.decode_reserved_decode_tokens is None
+    (branch,) = enumerate_branches(smart, max_seq_len=2048)
+    suggestion = RandomBranchSampler(branch, seed=7).suggest(1)[0]
+    sample = unroll_sample(
+        search_space=smart.search_space,
+        selection=suggestion.selection,
+        parallel_config=suggestion.parallel_config,
+    )
+    assert "decode_reserved_decode_tokens" not in sample
+    deployment = build_backend_deployment(sample, backend_version="0.5.23")
+    assert "num_reserved_decode_tokens" not in deployment.decode_engine_args.get("sglang", {})
+
+
 @pytest.mark.parametrize(
     ("backend", "prefill", "decode", "needle"),
     [
