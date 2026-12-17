@@ -24,9 +24,10 @@ traffic:
       cancel_drain_seconds: 10
       tree_idle_cap_seconds: 300
       global_idle_cap_seconds: 10
+      burst_phase_starts: false
 ```
 
-All five values have the defaults shown above, so `agentic_profile: {}` enables
+All values have the defaults shown above, so `agentic_profile: {}` enables
 that configuration. Duration and idle caps must be finite and positive. Response
 and cancellation grace periods may be zero. Values whose millisecond deadlines
 overflow are rejected. Do not combine the profile with
@@ -43,8 +44,9 @@ to canonical MTP with prefix caching (see the
 [combined scope](../engine/speculation.md#registered-schemes)), and to MTP on a
 [hybrid G2](../engine/kv-cache.md#hybrid-g2) with
 `engine.speculation.disable_eagle_block_drop`.
-Weka, Agentic Mooncake, and agentic Dynamo traces share this path. Online execution,
-other backends, and Dynamo-owned routing need their own qualified integration.
+Weka, Agentic Mooncake, and agentic Dynamo traces share this path. An online run on the
+engine stack is the same replay paced by the wall clock. Other backends and
+Dynamo-owned routing need their own qualified integration.
 
 ## Lanes and virtual time
 

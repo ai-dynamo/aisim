@@ -54,6 +54,14 @@ extension, and `embed-python` additionally enables PyO3 interpreter
 initialization for standalone Rust applications that call into Python during
 one-time model compilation.
 
+AFD model compilation uses the Python wheel's `aisim.afd_memory` preflight.
+For wheels from before that module's relocation, the standalone crate falls
+back to `aisim.sdk.afd_memory` only when `aisim.afd_memory` itself is absent.
+Missing dependencies and other errors while importing the canonical module
+propagate; they do not select the legacy implementation. Both paths must
+provide `check_afd_memory_fit` and `estimate_afd_kv_budget_bytes` with the
+arguments used by the crate.
+
 ## Scheduler fidelity
 
 The replay engine models vLLM's attention-DP prefill cadence through

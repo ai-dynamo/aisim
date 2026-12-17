@@ -11,21 +11,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from aisim.sdk.common import ARCHITECTURE_TO_MODEL_FAMILY, MULTIMODAL_TEXT_CONFIG_KEY
-from aisim.sdk.memory import NaiveKVCacheEstimator
-from aisim.sdk.utils import (
+from aisim_core.decoder_config import decoder_config_problem, wrapper_key_problem
+from aisim_core.sdk.common import ARCHITECTURE_TO_MODEL_FAMILY, MULTIMODAL_TEXT_CONFIG_KEY
+from aisim_core.sdk.fpm_model_metadata import (
+    attach_quantization_sidecar,
+    decoder_config_key,
+    inherit_decoder_precision,
+)
+from aisim_core.sdk.hf_model_files import ModelFiles
+from aisim_core.sdk.memory import NaiveKVCacheEstimator
+from aisim_core.sdk.utils import (
     HuggingFaceDownloadError,
     _attach_hf_quant_config,
     _attach_inferred_quant_fields,
     _download_hf_json,
     _get_model_config_path,
     _parse_hf_config_json,
-)
-from aisim_core.decoder_config import decoder_config_problem, wrapper_key_problem
-from aisim_core.sdk.fpm_model_metadata import (
-    attach_quantization_sidecar,
-    decoder_config_key,
-    inherit_decoder_precision,
 )
 
 _ATTENTION_SOURCE_OPS = {
@@ -258,8 +259,12 @@ def _load_file_config(path: Path, *, source_kind: str, cached: bool = False) -> 
 
 def _download_model_config(model_path: str) -> ResolvedModelConfig:
     try:
-        payload = _download_hf_json(model_path, "config.json", raise_on_404=True)
-        quant_config = _download_hf_json(model_path, "hf_quant_config.json", raise_on_404=False)
+        # One session reads both files from one commit, even if a concurrent `aisim data fetch --refresh` moves the
+        # cached pin between the reads; otherwise the geometry and the quantization metadata could disagree. A
+        # freshly resolved commit is pinned only once both files are accepted, so a rejected one is resolved again.
+        files = ModelFiles(model_path, defer_pin=True)
+        payload = _download_hf_json(model_path, "config.json", raise_on_404=True, files=files)
+        quant_config = _download_hf_json(model_path, "hf_quant_config.json", raise_on_404=False, files=files)
     except HuggingFaceDownloadError as error:
         raise ValueError(
             f"cannot resolve a real model config for {model_path!r} from local files, "
@@ -275,11 +280,19 @@ def _download_model_config(model_path: str) -> ResolvedModelConfig:
         if not isinstance(quant_config, dict):
             raise TypeError(f"Hugging Face hf_quant_config.json must be a mapping for model {model_path!r}")
         payload = _attach_modelopt_sidecar(payload, quant_config)
-    return ResolvedModelConfig(
+    resolved = ResolvedModelConfig(
         payload,
         source_kind="huggingface",
         source_reference=model_path,
     )
+    try:
+        resolved.parsed_payload()  # the parse a render reads
+    except Exception:
+        # Intake is unchanged and the render reports the error, but the commit stays unpublished, so a retry
+        # resolves the revision again and finds a corrected commit once the repository has one.
+        return resolved
+    files.commit_pin()
+    return resolved
 
 
 def load_model_config(model_path: str, *, explicit_config_path: str | None = None) -> ResolvedModelConfig:

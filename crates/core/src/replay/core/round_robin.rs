@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Token budgets adapt SGLang v0.5.22; see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
+// `trtllm_adp` adapts TensorRT-LLM's DefaultADPRouter at commit
+// 7a44720abe0f72f78f45a9db4cf95d1d443aec77 (Apache-2.0); see THIRD_PARTY_NOTICES.md.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
@@ -121,6 +123,9 @@ pub struct AggregatedRoundRobinPlacement<Events: EngineEventBatch> {
     /// `total_tokens`: tokens and requests each scheduler holds, booked at
     /// placement and released at `request_terminal`.
     token_balance: bool,
+    /// `trtllm_adp`: workers in turn, then TensorRT-LLM's `DefaultADPRouter`
+    /// within the worker, on the same bookings as `total_tokens`.
+    adp_balance: bool,
     loads: FxHashMap<usize, TokenBudget>,
     booked: FxHashMap<Uuid, (usize, usize)>,
 }
@@ -141,9 +146,21 @@ impl<Events: EngineEventBatch> AggregatedRoundRobinPlacement<Events> {
             events: PhantomData,
             session_pins: SessionPins::default(),
             token_balance: false,
+            adp_balance: false,
             loads: FxHashMap::default(),
             booked: FxHashMap::default(),
         }
+    }
+
+    /// Place each unpinned request on the next worker in turn and, within
+    /// it, on the attention-DP rank TensorRT-LLM's `DefaultADPRouter` picks.
+    pub fn with_trtllm_adp_balance(mut self, enabled: bool) -> Self {
+        self.adp_balance = enabled;
+        self
+    }
+
+    fn books_loads(&self) -> bool {
+        self.token_balance || self.adp_balance
     }
 
     /// Pin each session to its first selected scheduler until that worker retires.
@@ -187,6 +204,7 @@ where
         let balanced = (self.token_balance && request.preferred_dp_rank().is_none())
             .then(|| least_loaded(&self.workers, &self.loads))
             .flatten();
+        let adp_balanced = self.adp_balance && request.preferred_dp_rank().is_none();
         let scheduler_id = if let Some(scheduler) = pinned.or(balanced) {
             scheduler
         } else {
@@ -194,17 +212,19 @@ where
                 self.workers.keys().copied(),
                 request.preferred_dp_rank(),
                 |worker_id, rank| {
-                    self.workers
-                        .get(&worker_id)
-                        .and_then(|ranks| ranks.get(rank as usize))
-                        .copied()
+                    let ranks = self.workers.get(&worker_id)?;
+                    if adp_balanced {
+                        trtllm_adp_rank(ranks, &self.loads)
+                    } else {
+                        ranks.get(rank as usize).copied()
+                    }
                 },
             )?
         };
         if pinned.is_none() {
             self.session_pins.insert(session_id, scheduler_id);
         }
-        if self.token_balance {
+        if self.books_loads() {
             let tokens = request.load_tokens();
             self.booked.insert(request_id, (scheduler_id, tokens));
             let budget = self.loads.entry(scheduler_id).or_default();
@@ -298,6 +318,34 @@ struct TokenBudget {
 }
 
 const LOAD_REFRESH_MS: f64 = 20.0;
+
+/// TensorRT-LLM `DefaultADPRouter._balance_requests_across_ranks` for one
+/// request at a time (the router's default, without KV-balanced admission).
+/// A rank is a candidate while its active requests are below the expected
+/// count, `max(ceil((active + 1) / dp), max active)`; the candidates form a
+/// min-heap on (active prompt tokens, active requests, rank).
+/// `RankState.num_active_tokens` sums `py_orig_prompt_len` over the rank's
+/// active requests, as the bookings here do. The router's cap at
+/// `max_num_active_requests` is not applied: a request that finds every rank
+/// full waits in that rank's queue instead of the shared waiting queue.
+/// Adapted from TensorRT-LLM 7a44720abe,
+/// `tensorrt_llm/_torch/pyexecutor/scheduler/adp_router.py:601-623`,
+/// `:695-708`, `:770-892` (Apache-2.0).
+fn trtllm_adp_rank(ranks: &[usize], loads: &FxHashMap<usize, TokenBudget>) -> Option<usize> {
+    let load = |id: &usize| loads.get(id).copied().unwrap_or_default();
+    let active: usize = ranks.iter().map(|id| load(id).requests).sum();
+    let busiest = ranks.iter().map(|id| load(id).requests).max()?;
+    let expected = (active + 1).div_ceil(ranks.len()).max(busiest);
+    ranks
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| load(id).requests < expected)
+        .min_by_key(|(rank, id)| {
+            let load = load(id);
+            (load.tokens, load.requests, *rank)
+        })
+        .map(|(_, id)| *id)
+}
 
 /// SGLang DPBudget: the scheduler with the fewest tokens, then requests, then lowest id.
 fn least_loaded(
@@ -834,6 +882,66 @@ mod tests {
         PlacementPolicy::<DirectRequest>::request_terminal(&mut policy, Uuid::from_u128(21), 0.0)
             .unwrap();
         assert_eq!(policy.loads[&0].tokens, 1_010);
+    }
+
+    #[test]
+    fn trtllm_adp_balances_ranks_within_the_next_worker() {
+        let request = |ordinal: u128, prompt: usize| DirectRequest {
+            uuid: Some(Uuid::from_u128(ordinal)),
+            tokens: vec![0; prompt],
+            max_output_tokens: 10,
+            ..DirectRequest::default()
+        };
+        let worker = |worker_id: usize, scheduler_ids: Vec<usize>| WorkerTopology {
+            worker_id,
+            scheduler_ids,
+            router_hint: false,
+        };
+        let place = |policy: &mut AggregatedRoundRobinPlacement<()>, request: &DirectRequest| {
+            immediate(
+                PlacementPolicy::<DirectRequest>::place(policy, request, (), None, 0.0).unwrap(),
+            )
+            .scheduler_id
+        };
+        let terminal = |policy: &mut AggregatedRoundRobinPlacement<()>, ordinal: u128| {
+            PlacementPolicy::<DirectRequest>::request_terminal(
+                policy,
+                Uuid::from_u128(ordinal),
+                0.0,
+            )
+            .unwrap();
+        };
+
+        // Workers take turns; the router then balances the worker's own ranks.
+        let mut policy = AggregatedRoundRobinPlacement::<()>::new(
+            2,
+            vec![worker(0, vec![0, 1]), worker(1, vec![2, 3])],
+        )
+        .with_trtllm_adp_balance(true);
+        let placed: Vec<usize> = (0..6)
+            .map(|i| place(&mut policy, &request(i, 100)))
+            .collect();
+        assert_eq!(placed, [0, 2, 1, 3, 0, 2]);
+
+        // A closed-loop replacement goes to the rank its finished request
+        // left, where round robin would alternate.
+        let mut policy = AggregatedRoundRobinPlacement::<()>::new(2, vec![worker(0, vec![0, 1])])
+            .with_trtllm_adp_balance(true);
+        assert_eq!(place(&mut policy, &request(10, 100)), 0);
+        assert_eq!(place(&mut policy, &request(11, 100)), 1);
+        terminal(&mut policy, 11);
+        assert_eq!(place(&mut policy, &request(12, 100)), 1);
+
+        // The fewest prompt tokens win only below the expected request count,
+        // max(ceil((active + 1) / dp), busiest rank).
+        let mut policy = AggregatedRoundRobinPlacement::<()>::new(2, vec![worker(0, vec![0, 1])])
+            .with_trtllm_adp_balance(true);
+        assert_eq!(place(&mut policy, &request(20, 1_000)), 0);
+        assert_eq!(place(&mut policy, &request(21, 10)), 1);
+        assert_eq!(place(&mut policy, &request(22, 10)), 1);
+        assert_eq!(place(&mut policy, &request(23, 10)), 0);
+        terminal(&mut policy, 20);
+        assert_eq!(policy.loads[&0].tokens, 10);
     }
 
     #[test]

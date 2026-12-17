@@ -16,6 +16,7 @@ from .kv_estimate import (
     _VLLM_SWA_PP_UNSUPPORTED,
     DEFAULT_MEMORY_FRACTION,
     NoGroupedKVCapacity,
+    QuantizedShardRejection,
     estimate_grouped_cache_budget,
     estimate_kv_tokens,
 )
@@ -92,6 +93,10 @@ def _per_rank_capacity_tokens(
             ),
             **({"model_controls": dict(model_controls)} if model_controls else {}),
         )
+    except QuantizedShardRejection as exc:
+        # Enumeration must distinguish a rejected build from an estimated
+        # capacity. A selected trial still has the historical KV outcome.
+        raise InfeasibleKVCapacity(str(exc)) from exc
     except ValueError as exc:
         if _VLLM_SWA_PP_UNSUPPORTED in str(exc):
             raise InfeasibleKVCapacity(str(exc)) from exc

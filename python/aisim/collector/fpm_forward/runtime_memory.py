@@ -19,8 +19,16 @@ from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDEN
 
 from .model_capability import ResolvedModelConfig, kimi_k31_native_attention_backend
 from .native_artifact import COLLECTOR_PROVENANCE_FILENAME, validate_native_collection
-from .planner import BackendPolicy, CollectionEvidence, FPMCell, GlmProducerDigests, _canonical_hash
+from .planner import (
+    BackendPolicy,
+    CollectionEvidence,
+    FPMCell,
+    GlmProducerDigests,
+    _canonical_hash,
+)
 from .runtime.fpm_memory_observer import (
+    _ATTENTION_SPEC,
+    _FULL_MANAGER,
     _LEGACY_SPECS,
     _MAMBA_SPEC,
     _SPEC_MODULE,
@@ -147,6 +155,12 @@ def cell_from_dict(payload: dict[str, Any]) -> FPMCell:
 
 def validate_saved_plan(payload: dict[str, Any]) -> None:
     """Verify current and historical producer hashes without rewriting identity."""
+    if saved_plan_sha256(payload) != payload.get("sha256"):
+        raise ValueError("saved collection plan SHA-256 does not match its immutable inputs")
+
+
+def saved_plan_sha256(payload: dict[str, Any]) -> str:
+    """Recompute the identity hash of a saved plan from its immutable inputs."""
     if (
         not isinstance(payload, dict)
         or payload.get("schema_name") != "aic_fpm_collection_plan"
@@ -182,6 +196,8 @@ def validate_saved_plan(payload: dict[str, Any]) -> None:
         canonical["topology_memory_admission"] = admissions
         if "fpm_profile" in payload:
             canonical["fpm_profile"] = payload["fpm_profile"]
+        if "system_spec" in payload:
+            canonical["system_spec"] = payload["system_spec"]
         if "runtime_memory_policy" in payload:
             canonical["runtime_memory_policy"] = payload["runtime_memory_policy"]
         if "runtime_backend_version" in payload:
@@ -200,8 +216,7 @@ def validate_saved_plan(payload: dict[str, Any]) -> None:
             raise ValueError("saved collection plan requires unique cells")
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError(f"invalid saved collection plan: {error}") from error
-    if _canonical_hash(canonical) != payload.get("sha256"):
-        raise ValueError("saved collection plan SHA-256 does not match its immutable inputs")
+    return _canonical_hash(canonical)
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +226,8 @@ class _SavedOptions:
     # Saved (and hashed) only when enabled, so plans without the key read False.
     measure_power: bool = False
     worker_type: str | None = None
+    benchmark_points_sha256: str | None = None
+    slurm_container_image: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,6 +286,8 @@ def saved_plan_identity(payload: dict[str, Any]) -> SavedCollectionIdentity:
             warmup_iterations=payload["options"]["global_warmup_iterations"],
             benchmark_points_json=json.dumps(points["payload"]) if points is not None else None,
             measure_power=payload["options"].get("measure_power") is True,
+            benchmark_points_sha256=points["sha256"] if points is not None else None,
+            slurm_container_image=payload["options"].get("slurm_container_image") or "",
         ),
         cells=tuple(cell_from_dict(item) for item in payload["cells"]),
         capability=_SavedCapability(
@@ -689,7 +708,12 @@ def _spec_classes(group: dict[str, Any], names: list[str], hybrid: bool) -> list
 
 
 def _normalized_groups(
-    cache: dict[str, Any], scheduler_cache: dict[str, Any], page_bytes: int, *, context: int | None = None
+    cache: dict[str, Any],
+    scheduler_cache: dict[str, Any],
+    page_bytes: int,
+    *,
+    context: int | None = None,
+    backend_version: str | None = None,
 ) -> list[dict[str, Any]]:
     from .runtime_k31 import LAYOUT, normalize_groups
 
@@ -722,12 +746,19 @@ def _normalized_groups(
         kind, spec = group.get("kind"), group.get("spec_type")
         if kind not in {"attention", "convolution", "state"}:
             raise ValueError(f"runtime cache group kind is unsupported: {kind!r} ({spec})")
-        spec_classes = _spec_classes(group, names, hybrid)
-        # The shared class table gives the kind; Inkling convolution layers use a sliding-window spec.
-        if {SPEC_KINDS[value.removeprefix(_SPEC_MODULE)] for value in spec_classes} != {
-            "attention" if kind == "convolution" else kind
-        }:
-            raise ValueError(f"runtime cache group kind contradicts its spec classes: {kind!r} {spec_classes}")
+        if backend_version == "0.35.0":
+            # AttentionSpec alone no longer identifies retention. Verify the worker and
+            # scheduler agreed on the audited manager before accepting a full-history group.
+            if hybrid or kind != "attention" or spec != _ATTENTION_SPEC or group.get("manager_type") != _FULL_MANAGER:
+                raise ValueError("vLLM 0.35.0 requires full-attention cache manager and spec evidence")
+            spec_classes = [spec]
+        else:
+            spec_classes = _spec_classes(group, names, hybrid)
+            # The shared class table gives the kind; Inkling convolution layers use a sliding-window spec.
+            if {SPEC_KINDS[value.removeprefix(_SPEC_MODULE)] for value in spec_classes} != {
+                "attention" if kind == "convolution" else kind
+            }:
+                raise ValueError(f"runtime cache group kind contradicts its spec classes: {kind!r} {spec_classes}")
         window = group.get("sliding_window")
         if kind == "state":
             if window is not None:
@@ -1039,13 +1070,16 @@ def resolve_runtime_resources(
 
         if cache.get("allocation_layout") == LAYOUT:
             raise ValueError("K3.1 native layouts require the source-bound runtime observation importer")
-        groups = _normalized_groups(cache, scheduled, allocated // count, context=expected_context_length)
+        groups = _normalized_groups(
+            cache, scheduled, allocated // count, context=expected_context_length, backend_version=release
+        )
         # _normalized_groups accepts a state group on any runtime, so this collection path refuses every state group.
         if any(group["kind"] == "state" for group in groups):
             raise ValueError("runtime memory cache kind is unsupported")
-        # This path also refuses every spec class outside the plain-record allow-list: full and sliding attention.
+        # The collection path accepts only the plain spec classes audited for this release.
+        allowed_specs = {_ATTENTION_SPEC} if release == "0.35.0" else _LEGACY_SPECS
         for group in cache["groups"]:
-            if group.get("spec_type") not in _LEGACY_SPECS:
+            if group.get("spec_type") not in allowed_specs:
                 raise ValueError(f"unsupported runtime cache spec: {group.get('spec_type')!r}")
         geometry = [{key: value for key, value in group.items() if key != "layer_classes"} for group in cache["groups"]]
         if canonical_groups is None:

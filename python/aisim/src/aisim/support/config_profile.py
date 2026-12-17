@@ -1215,15 +1215,21 @@ def packaged_hardware_path(system: str) -> Path:
 def _hardware_estimates(request: SupportRequest | None) -> dict[str, tuple[int, str]]:
     if request is None:
         return {}
-    resource = packaged_hardware_path(request.identity.gpu)
-    if not resource.is_file():
-        return {}
-    payload = resource.read_bytes()
+    system = request.identity.gpu
+    if request.system_spec is None:
+        resource = packaged_hardware_path(system)
+        if not resource.is_file():
+            return {}
+        payload = resource.read_bytes()
+        origin = "packaged"
+    else:
+        payload = request.system_spec.encode("utf-8")
+        origin = "caller-supplied"
     spec = yaml.safe_load(payload)
     if not isinstance(spec, dict) or not isinstance(spec.get("misc", {}), dict):
-        raise ValueError(f"invalid packaged hardware metadata for {request.identity.gpu}")
+        raise ValueError(f"invalid {origin} hardware metadata for {system}")
     misc = spec.get("misc", {})
-    source = f"estimate: packaged systems/{request.identity.gpu}.yaml sha256={hashlib.sha256(payload).hexdigest()}"
+    source = f"estimate: {origin} systems/{system}.yaml sha256={hashlib.sha256(payload).hexdigest()}"
     result = {}
     if "other_mem" in misc:
         value = _integer(misc["other_mem"], "system misc.other_mem", minimum=0, maximum=2**53)

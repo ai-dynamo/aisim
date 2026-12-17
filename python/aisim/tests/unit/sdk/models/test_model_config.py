@@ -16,11 +16,11 @@ from unittest.mock import patch
 
 import pytest
 
-import aisim.sdk.operations as ops
-from aisim.sdk import common, config, models
-from aisim.sdk.config_builders import build_model_config
-from aisim.sdk.errors import InvalidEngineConfigurationError
-from aisim.sdk.models import (
+import aisim_core.sdk.operations as ops
+from aisim_core.sdk import common, config, models
+from aisim_core.sdk.config_builders import build_model_config
+from aisim_core.sdk.errors import InvalidEngineConfigurationError
+from aisim_core.sdk.models import (
     LLAMAModel,
     Qwen3VLModel,
     Qwen3VLMoEModel,
@@ -28,9 +28,10 @@ from aisim.sdk.models import (
     get_model,
     get_model_family,
 )
-from aisim.sdk.performance_result import PerformanceResult
-from aisim.sdk.speculation import SpeculationConfig
-from aisim.sdk.utils import get_model_config_from_model_path
+from aisim_core.sdk.performance_result import PerformanceResult
+from aisim_core.sdk.speculation import SpeculationConfig
+from aisim_core.sdk.utils import _get_model_config_path, get_model_config_from_model_path
+from tests.private_configs import available_models
 
 pytestmark = pytest.mark.unit
 
@@ -59,6 +60,10 @@ def test_model_config_rejects_unknown_kernel_backend(field, value):
 def test_model_config_rejects_invalid_swa_capacity_fields(field, value):
     with pytest.raises(ValueError, match=f"{field} must be a positive integer"):
         config.ModelConfig(**{field: value})
+def test_model_config_rejects_a_non_positive_dcp_size():
+    # A malformed decode-CP width is rejected, not defaulted to 1.
+    with pytest.raises(ValueError, match="dcp_size must be positive"):
+        config.ModelConfig(tp_size=1, dcp_size=0)
 
 
 def test_build_model_config_preserves_existing_positional_arguments():
@@ -174,6 +179,8 @@ class TestSupportedModels:
             "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4",
             "Qwen/Qwen3.8-2.4T-A95B",
             "Qwen/Qwen3.8-2.4T-A95B-FP8",
+            "Qwen/Qwen3.8-Flash-Next",
+            "Qwen/Qwen3.8-Flash-Next-FP8",
         ],
     )
     def test_specific_models_are_in_default_list(self, hf_id):
@@ -222,6 +229,9 @@ class TestSupportedModels:
             ("nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-FP8", True),  # Has 'E' in derived pattern
             ("nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4", True),  # Has 'E' in derived pattern
             ("nvidia/Nemotron-H-56B-Base-8K", False),  # No 'E' in pattern (only M, *, -)
+            # Qwen3.8-Flash-Next: 512 experts, top-10 routed + 1 shared.
+            ("Qwen/Qwen3.8-Flash-Next", True),
+            ("Qwen/Qwen3.8-Flash-Next-FP8", True),
         ],
     )
     def test_model_moe_detection(self, hf_id, is_moe_expected):
@@ -249,7 +259,7 @@ class TestMOEParallelismResolution:
 
     def test_minimax_m3_builds_with_msa_and_moe(self):
         """MiniMax-M3 registers as its own family and wires the MSA attention op + MoE."""
-        from aisim.sdk.operations.msa import ContextMSAModule
+        from aisim_core.sdk.operations.msa import ContextMSAModule
 
         model_config = config.ModelConfig(tp_size=1, attention_dp_size=1, moe_tp_size=1, moe_ep_size=1)
         model = get_model("MiniMaxAI/MiniMax-M3", model_config, backend_name="trtllm")
@@ -772,7 +782,7 @@ class TestHFModelSupport:
         """The Blackwell-only guard moved to the compiled engine
         (operators/dsv4.rs); it must still surface as a ValueError through the
         query shim on a real pre-Blackwell (sm90) database."""
-        from aisim.sdk.perf_database import get_database
+        from aisim_core.sdk.perf_database import get_database
 
         op = ops.DeepSeekV4MegaMoEModule(
             "test_megamoe",
@@ -1080,7 +1090,7 @@ class TestGptOssHybridKVCache:
         """
         from types import SimpleNamespace
 
-        from aisim.sdk.backends.factory import get_backend
+        from aisim_core.sdk.backends.factory import get_backend
 
         batch_size, isl, osl = 48, 65_536, 400
         seq_len = isl + osl
@@ -1358,7 +1368,7 @@ class TestMOEModelFP8BlockQuantizationValidation:
             ),
         ],
     )
-    @patch("aisim.sdk.models._get_model_info")
+    @patch("aisim_core.sdk.models._get_model_info")
     @patch("aisim_core.sdk.models.helpers._load_model_config_from_model_path")
     def test_fp8_block_quantization_validation(
         self,
@@ -1759,7 +1769,7 @@ class TestDSAAttentionQuantExclusion:
 
     @staticmethod
     def _excluded(raw):
-        from aisim.sdk.models.deepseek_v32 import (
+        from aisim_core.sdk.models.deepseek_v32 import (
             _dsa_attention_modules_excluded_from_quant,
         )
 
@@ -1976,7 +1986,7 @@ class TestAttentionProjectionExclusions:
 
     @staticmethod
     def _excl(patterns):
-        from aisim.sdk.models.helpers import attention_projection_exclusions
+        from aisim_core.sdk.models.helpers import attention_projection_exclusions
 
         return attention_projection_exclusions({"quantization_config": {"ignore": patterns}})
 
@@ -2015,7 +2025,7 @@ class TestAttentionProjectionExclusions:
     def test_malformed_regex_is_an_actionable_configuration_error(self):
         import re
 
-        from aisim.sdk.errors import is_expected_cli_error
+        from aisim_core.sdk.errors import is_expected_cli_error
 
         with pytest.raises(ValueError) as caught:
             self._excl(["re:["])
@@ -2048,7 +2058,7 @@ class TestAttentionProjectionExclusions:
 
     @staticmethod
     def _dsa_gemm_mode(model_path, backend, phase, **model_config):
-        from aisim.sdk import engine
+        from aisim_core.sdk import engine
 
         model = models.get_model(
             model_path,
@@ -2106,7 +2116,7 @@ class TestBundledModelConfigsOffline:
     """Bundled configs must load without network (P2: DefaultHFModels registration)."""
 
     def test_step3p7_fp8_loads_from_bundle(self, monkeypatch):
-        import aisim.sdk.utils as sdk_utils
+        import aisim_core.sdk.utils as sdk_utils
 
         def _no_network(*a, **k):
             raise AssertionError("network path reached")
@@ -2121,7 +2131,7 @@ class TestBundledModelConfigsOffline:
         sdk_utils._load_model_config_from_model_path.cache_clear()
 
     def test_dsv32_nvfp4_loads_from_bundle(self, monkeypatch):
-        import aisim.sdk.utils as sdk_utils
+        import aisim_core.sdk.utils as sdk_utils
 
         def _no_network(*a, **k):
             raise AssertionError("network path reached")
@@ -2137,7 +2147,7 @@ class TestBundledModelConfigsOffline:
         """nvidia/MiniMax-M3-NVFP4 end-to-end: bundled MIXED_PRECISION metadata
         resolves gemm=fp8_block (MXFP8 approximation, owner decision 2026-08-09),
         moe=nvfp4 (routed experts), kv=bfloat16 (kv_cache_quant_algo null)."""
-        import aisim.sdk.utils as sdk_utils
+        import aisim_core.sdk.utils as sdk_utils
 
         def _no_network(*a, **k):
             raise AssertionError("network path reached")
@@ -2182,7 +2192,7 @@ class TestBundledModelConfigsOffline:
     )
     def test_glm53_bundles_resolve_checkpoint_quant_modes(self, monkeypatch, model_path, gemm, moe, kv):
         """The GLM-5.3 bundles must be the real checkpoint configs, not GLM-5.2 copies."""
-        import aisim.sdk.utils as sdk_utils
+        import aisim_core.sdk.utils as sdk_utils
 
         def _no_network(*a, **k):
             raise AssertionError("network path reached")
@@ -2205,11 +2215,12 @@ class TestBundledModelConfigsOffline:
             assert model_config.kvcache_quant_mode == common.KVCacheQuantMode[kv]
 
     def test_glm53_registered_identifiers_match_the_published_repositories(self):
-        assert "zai-org/GLM-5.3-BF16" in common.DefaultHFModels
-        assert "zai-org/GLM-5.3-FP8" not in common.DefaultHFModels
+        supported = common.DefaultHFModels
+        assert "zai-org/GLM-5.3-BF16" in supported
+        assert "zai-org/GLM-5.3-FP8" not in supported
 
     def test_qwen38max_loads_from_bundle_with_gdn_and_moe_fields(self, monkeypatch):
-        import aisim.sdk.utils as sdk_utils
+        import aisim_core.sdk.utils as sdk_utils
 
         def _no_network(*a, **k):
             raise AssertionError("network path reached")
@@ -2243,7 +2254,7 @@ class TestBundledModelConfigsOffline:
         sdk_utils._load_model_config_from_model_path.cache_clear()
 
     def test_qwen38max_fp8_loads_from_bundle(self, monkeypatch):
-        import aisim.sdk.utils as sdk_utils
+        import aisim_core.sdk.utils as sdk_utils
 
         def _no_network(*a, **k):
             raise AssertionError("network path reached")
@@ -2347,7 +2358,7 @@ class TestDSV4NVFP4QuantResolution:
         sidecar MoE mode must win over the native DeepSeek-V4 ``expert_dtype``
         fallback so the SDK key matches the Collector artifact contract.
         """
-        import aisim.sdk.utils as sdk_utils
+        import aisim_core.sdk.utils as sdk_utils
         from aisim_core.sdk.models.helpers import _get_model_info
 
         def _no_network(*args, **kwargs):
@@ -2395,7 +2406,8 @@ class TestQwen38MaxRegistration:
 
 # ── DSA and MLA activation width (AISIM-2180) ───────────────────────────────────
 
-_CONFIGS = Path(str(files("aisim_core") / "model_configs"))
+# The directory the loader reads: Full CI restores there the configurations AISim does not distribute.
+_CONFIGS = Path(str(_get_model_config_path()))
 
 _RESIDUAL_WIDTH_CONFIGS = {
     "zai-org/GLM-5": 96,
@@ -2440,7 +2452,8 @@ def test_no_packaged_dsa_or_mla_config_is_missing_from_the_width_table():
         if not path.name.endswith("_hf_quant_config.json")
         and set(json.loads(path.read_text()).get("architectures") or []) & architectures
     }
-    assert packaged == set(_RESIDUAL_WIDTH_CONFIGS)
+    # A configuration AISim does not distribute counts only where it was restored.
+    assert available_models(_RESIDUAL_WIDTH_CONFIGS) <= packaged <= set(_RESIDUAL_WIDTH_CONFIGS)
 
 
 @pytest.mark.parametrize("model", ["zai-org/GLM-5", "zai-org/GLM-5.2"])
@@ -2450,3 +2463,32 @@ def test_dsa_model_activation_width_is_the_residual_width(model):
     model_config = config.ModelConfig(tp_size=1, moe_tp_size=1, moe_ep_size=1)
     built = get_model(model, model_config, backend_name="sglang")
     assert built._num_heads * built._head_size == 6144
+
+
+# ── Qwen3.8-Flash-Next (Qwen4ExpForConditionalGeneration) constants ────────────
+
+_QWEN38_FLASH_NEXT_ARCH = "Qwen4ExpForConditionalGeneration"
+
+
+class TestQwen38FlashNextRegistration:
+    """Qwen3.8-Flash-Next registers a dedicated QWEN4EXP family.
+
+    It shares the GDN contract with QWEN35 but adds QSA sparse attention,
+    gated-residual branches and an n-gram PLE table, so it must not reuse the
+    QWEN35 family (whose model class would silently drop those ops).
+    """
+
+    def test_architecture_in_model_family_map(self):
+        assert _QWEN38_FLASH_NEXT_ARCH in common.ARCHITECTURE_TO_MODEL_FAMILY
+
+    def test_architecture_maps_to_qwen4exp_family(self):
+        assert common.ARCHITECTURE_TO_MODEL_FAMILY[_QWEN38_FLASH_NEXT_ARCH] == "QWEN4EXP"
+        assert "QWEN4EXP" in common.ModelFamily
+
+    def test_architecture_is_multimodal(self):
+        """The decoder is nested under text_config, unlike Qwen3.8-Max."""
+        assert common.MULTIMODAL_TEXT_CONFIG_KEY[_QWEN38_FLASH_NEXT_ARCH] == "text_config"
+
+    def test_nvfp4_checkpoint_is_not_a_default_model(self):
+        """NVFP4 is Blackwell-only; registering it would advertise an unservable option."""
+        assert not any("Qwen3.8-Flash-Next-NVFP4" in hf_id for hf_id in common.DefaultHFModels)

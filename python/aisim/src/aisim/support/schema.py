@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
+import yaml
 from pydantic import (
     ConfigDict,
     Field,
@@ -24,6 +26,10 @@ from aisim.fpm_profile import FpmModelProfile
 
 AGENTX_REFERENCE_CONTEXT = 256000
 CUDAGRAPH_MODES = ("NONE", "PIECEWISE", "FULL", "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE")
+EXTERNAL_SYSTEM_COLLECTION = (
+    "Caller-supplied system specs support planning and prediction using existing FPM data. "
+    "Use a separately qualified launcher to collect timings for this system."
+)
 
 
 class SupportIdentity(StrictModel):
@@ -36,6 +42,7 @@ class SupportIdentity(StrictModel):
     gpu: str
     interconnect: str
     sm: PositiveStrictInt | None = None
+    system_device_name: str | None = None
     tokenizer_revision: str | None = None
     chat_template_revision: str | None = None
     aisimulate_revision: str | None = None
@@ -83,7 +90,16 @@ class SupportIdentity(StrictModel):
         values = handler(self)
         if self.runtime_framework_version is None:
             values.pop("runtime_framework_version", None)
+        if self.system_device_name is None:
+            values.pop("system_device_name", None)
         return values
+
+    @field_validator("system_device_name")
+    @classmethod
+    def _device_name(cls, value: str | None) -> str | None:
+        if value is not None and (not value.strip() or any(ord(char) < 32 for char in value)):
+            raise ValueError("system_device_name must be a nonempty single-line CUDA device name")
+        return value.strip() if value is not None else None
 
     @field_validator("gpu")
     @classmethod
@@ -299,6 +315,30 @@ class FPMDeployment(StrictModel):
         return value
 
 
+def normalize_system_spec(system_spec: str, identity: SupportIdentity) -> dict[str, Any]:
+    """Share hardware defaults and identity checks between probes and accepted requests."""
+    from aisim_core.sdk.system_spec import parse_system_spec_yaml
+
+    try:
+        spec = parse_system_spec_yaml(system_spec)
+        json.dumps(spec, allow_nan=False, sort_keys=True)
+    except (yaml.YAMLError, TypeError, ValueError) as exc:
+        raise ValueError("system_spec must contain a finite system YAML mapping") from exc
+    if not isinstance(spec, dict) or any(not isinstance(spec.get(key), dict) for key in ("gpu", "node")):
+        raise ValueError("system_spec requires gpu and node mappings")
+    data_dir = f"data/{identity.gpu}"
+    if spec.setdefault("data_dir", data_dir) != data_dir:
+        raise ValueError(f"system_spec.data_dir must be {data_dir}")
+    for section, key in (("gpu", "sm_version"), ("gpu", "mem_capacity"), ("node", "num_gpus_per_node")):
+        value = spec[section].get(key)
+        if type(value) is not int or value < 1:
+            raise ValueError(f"system_spec.{section}.{key} must be a positive integer")
+    sm = spec["gpu"]["sm_version"]
+    if identity.sm is not None and identity.sm != sm:
+        raise ValueError("--sm differs from system_spec.gpu.sm_version")
+    return spec
+
+
 class SupportRequest(StrictModel):
     # Keep serialized requests and their acceptance/context hashes stable.
     schema_version: Literal["aisimulate-support-request/v2"] = "aisimulate-support-request/v2"
@@ -307,6 +347,8 @@ class SupportRequest(StrictModel):
     search: SearchProfile = Field(default_factory=SearchProfile)
     collection: CollectionSpec = Field(default_factory=CollectionSpec)
     fpm_profile: FpmModelProfile | None = None
+    # Store normalized YAML to preserve numeric YAML keys such as misc.nccl_mem TP sizes.
+    system_spec: str | None = None
     worker_type: Literal["aggregated", "prefill", "decode"] | None = None
 
     @model_serializer(mode="wrap")
@@ -314,7 +356,22 @@ class SupportRequest(StrictModel):
         values = handler(self)
         if self.worker_type is None:
             values.pop("worker_type", None)
+        if self.system_spec is None:
+            values.pop("system_spec", None)
         return values
+
+    @model_validator(mode="after")
+    def _validate_system_spec(self) -> SupportRequest:
+        if self.system_spec is None:
+            if self.identity.system_device_name is not None:
+                raise ValueError("--system-device-name requires --system-spec")
+            return self
+        if self.identity.framework_version is None:
+            raise ValueError("--system-spec requires --framework-version for the existing FPM data")
+        spec = normalize_system_spec(self.system_spec, self.identity)
+        self.system_spec = yaml.safe_dump(spec, sort_keys=True)
+        self.identity = self.identity.model_copy(update={"sm": spec["gpu"]["sm_version"]})
+        return self
 
     @property
     def collection_phases(self) -> tuple[str, ...]:

@@ -42,6 +42,8 @@ class ForwardPassEstimatorSpec:
     config: dict[str, JSONValue]
     options: dict[str, JSONValue] | None = None
     diagnostics: dict[str, JSONValue] = field(default_factory=dict)
+    # Rendering facts frozen when the estimator is resolved. Older ledgers omit them.
+    hardware_facts: dict[str, JSONValue] | None = field(default=None, metadata={OMIT_IF_NONE: True})
 
     @property
     def model_path(self) -> str:
@@ -466,6 +468,8 @@ class RunnerCapabilities:
     supported_engine_model_controls: tuple[str, ...] = ()
     supports_mtp_expected_acceptance: bool = False
     supports_state_cache: bool = False
+    # Accepting explicit geometry does not delegate ownership of missing geometry.
+    uses_compiler_state_cache_estimate: bool = field(default=False, kw_only=True)
     supports_agentic_profile: bool = False
     supports_grouped_kv_cache: bool = False
     supports_native_epd: bool = False
@@ -478,6 +482,9 @@ class RunnerCapabilities:
     supports_scheduler_launch: bool = False
     supports_deferred_encoder_overlay: bool = False
     supports_mtp_host_offload: bool = False
+    supports_kv_connector: bool = field(default=False, kw_only=True)
+    # Replays each session on one worker and rank when scheduler.session_affinity is set.
+    supports_session_affinity: bool = field(default=False, kw_only=True)
 
     supports_agentic_primers_only: bool = False
     supports_weka_chat_template: bool = False
@@ -536,6 +543,12 @@ class RunnerCapabilities:
         if output_requirements.capture_telemetry and not self.supports_telemetry:
             raise ValueError("runner does not support replay telemetry; use --stack engine")
 
+    def require_session_affinity(self, pinned: bool) -> None:
+        """Raise when sessions are pinned but this runner would replay them unpinned."""
+
+        if pinned and not self.supports_session_affinity:
+            raise ValueError("runner does not support scheduler.session_affinity; use --stack engine")
+
     def require_agentic_warmup_policy(self, policy: str) -> None:
         """Raise when the runner does not advertise an agentic warmup policy."""
 
@@ -591,6 +604,9 @@ class RunnerCapabilities:
         ):
             if not isinstance(args, Mapping):
                 continue
+            if args.get("session_affinity") is True and not self.supports_session_affinity:
+                # A pinned spec on this runner would replay its sessions unpinned.
+                raise ValueError(f"runner does not support scheduler.session_affinity ({role}); use --stack engine")
             rank = args.get("rank", args)
             if not isinstance(rank, Mapping):
                 continue
@@ -684,6 +700,14 @@ class RunnerCapabilities:
                 raise ValueError("runner does not support explicit MTP expected acceptance; use --stack engine")
             if "afd" in rank and rank.get("enable_chunked_prefill") is not None:
                 raise ValueError("enable_chunked_prefill is unsupported for AFD")
+            if rank.get("kv_connector") is not None:
+                if not self.supports_kv_connector:
+                    raise ValueError(
+                        "runner does not support engine.kv_connector; select a stack that advertises this capability"
+                    )
+                # Loads and saves take real time, which only a wall-clock run spends.
+                if spec.execution_mode != "online":
+                    raise ValueError("engine.kv_connector requires online execution")
         if not self.supports_state_cache:
             for args in (deployment.agg_engine_args, deployment.prefill_engine_args, deployment.decode_engine_args):
                 if not args:
@@ -709,30 +733,23 @@ class RunnerCapabilities:
                         "runner does not support the SGLang host loop "
                         "(vision, frontend, sglang.host_loop, sglang.vlm_cache_bytes); use --stack engine"
                     )
-        if deployment.tokenization is not None:
-            if not self.supports_tokenization:
-                raise ValueError("runner does not support engine.tokenization; use --stack engine")
-            if spec.execution_mode != "offline":
-                raise ValueError("engine.tokenization requires offline replay")
-        if deployment.extra_cpu_overhead is not None:
-            if not self.supports_tokenization:
-                raise ValueError("runner does not support engine.extra_cpu_overhead; use --stack engine")
-            if spec.execution_mode != "offline":
-                raise ValueError("engine.extra_cpu_overhead requires offline replay")
+        if deployment.tokenization is not None and not self.supports_tokenization:
+            raise ValueError("runner does not support engine.tokenization; use --stack engine")
+        if deployment.extra_cpu_overhead is not None and not self.supports_tokenization:
+            raise ValueError("runner does not support engine.extra_cpu_overhead; use --stack engine")
         if deployment.detokenization is not None:
             if is_afd:
                 raise ValueError("engine.detokenization is unsupported for AFD")
             if not self.supports_detokenization:
                 raise ValueError("runner does not support engine.detokenization; use --stack engine")
-            if spec.execution_mode != "offline":
-                raise ValueError("engine.detokenization requires offline replay")
         agg_rank = (deployment.agg_engine_args or {}).get("rank", deployment.agg_engine_args)
-        if isinstance(agg_rank, Mapping) and agg_rank.get("launch") is not None:
-            # Only offline replay releases the outputs a vLLM rank holds until it returns them.
-            if not self.supports_scheduler_launch:
-                raise ValueError("runner does not support scheduler.launch; use --stack engine")
-            if spec.execution_mode != "offline":
-                raise ValueError("scheduler.launch requires offline replay")
+        if (
+            isinstance(agg_rank, Mapping)
+            and agg_rank.get("launch") is not None
+            # Only the engine stack releases the outputs a vLLM rank holds until it returns them.
+            and not self.supports_scheduler_launch
+        ):
+            raise ValueError("runner does not support scheduler.launch; use --stack engine")
         if deployment.encoder is not None and deployment.deployment_mode not in {"agg", "disagg"}:
             raise ValueError("encoder pools support only agg/disagg language deployments; AFD is unsupported")
         if deployment.encoder is not None:
@@ -844,8 +861,6 @@ class RunnerCapabilities:
                 rank.get("native_host_offload") is not None for rank in ranks
             ):
                 raise ValueError("agentic replay requires HBM-only KV cache; host offload is unsupported")
-            if any(rank.get("g3_offload") is not None for rank in ranks):
-                raise ValueError("agentic replay does not support G3 offload")
             _require_agentic_g2_scope(spec, roles)
             for rank in ranks:
                 timing = rank.get("timing_model")

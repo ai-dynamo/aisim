@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shlex
@@ -505,6 +506,27 @@ def test_execute_retains_all_successful_node_logs(runner, monkeypatch):
             assert (runner.cell_dir / "logs" / f"{unit}.{stream}.log").read_text() == f"{unit} {stream}\n"
 
 
+@contextlib.contextmanager
+def _main_thread_takes(signum):
+    """Let the main thread take ``signum`` through Python's handler, whatever signal state it inherited.
+
+    The tests below interrupt the main thread from another thread. ``os.kill`` of the whole process depended on
+    state that an earlier test or library in the same pytest worker can leave behind: the handler the OS runs
+    for SIGINT (``_sigterm_as_interrupt`` installs only SIGTERM's), the signal mask, and the thread the kernel
+    picks. When the interrupt missed Python's handler, ``execute`` was never cancelled. Here SIGINT gets
+    Python's default handler again, the signal is unblocked in this thread, and the sender targets this thread
+    with ``signal.pthread_kill``.
+    """
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler) if signum == signal.SIGINT else None
+    mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signum})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        if previous is not None:
+            signal.signal(signal.SIGINT, previous)
+
+
 @pytest.mark.parametrize("interrupt", [signal.SIGINT, signal.SIGTERM])
 @pytest.mark.parametrize("child_mode", ["cooperative", "ignore_term", "pipe_descendant"])
 @pytest.mark.skipif(os.name != "posix", reason="POSIX transport process groups")
@@ -553,7 +575,7 @@ def test_execute_interrupt_stops_live_children_before_join(runner, monkeypatch, 
                 children[:] = campaign._ACTIVE_COMMANDS
             if children and readiness.exists() and readiness.read_text():
                 signalled_at.append(time.monotonic())
-                os.kill(os.getpid(), interrupt)
+                signal.pthread_kill(threading.main_thread().ident, interrupt)
                 # Bound the failing regression as well: the broken executor
                 # otherwise waits for the child's entire 30-second lifetime.
                 if not stopped.wait(5):
@@ -565,7 +587,7 @@ def test_execute_interrupt_stops_live_children_before_join(runner, monkeypatch, 
     monkeypatch.setattr(runner, "_exec", live_command)
     interrupter = threading.Thread(target=interrupt_after_spawn)
     try:
-        with pytest.raises(KeyboardInterrupt), campaign._sigterm_as_interrupt():
+        with pytest.raises(KeyboardInterrupt), campaign._sigterm_as_interrupt(), _main_thread_takes(interrupt):
             interrupter.start()
             runner.execute(["node0000"])
     finally:
@@ -640,7 +662,7 @@ def test_execute_closes_concurrent_launch_admission(runner, monkeypatch, backend
                     return
             else:
                 arrived.wait(timeout=5)
-            os.kill(os.getpid(), interrupt)
+            signal.pthread_kill(threading.main_thread().ident, interrupt)
             if not finished.wait(5):
                 released.set()
                 for child in children:
@@ -661,7 +683,7 @@ def test_execute_closes_concurrent_launch_admission(runner, monkeypatch, backend
         monkeypatch.setattr(runner, "_exec", command)
     interrupter = threading.Thread(target=interrupt_workers)
     try:
-        with pytest.raises(KeyboardInterrupt), campaign._sigterm_as_interrupt():
+        with pytest.raises(KeyboardInterrupt), campaign._sigterm_as_interrupt(), _main_thread_takes(interrupt):
             interrupter.start()
             runner.execute(["node0000", "node0001"])
     finally:

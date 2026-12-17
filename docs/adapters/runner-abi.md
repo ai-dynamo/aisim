@@ -70,6 +70,24 @@ AgentX backends/topologies/lanes/snapshots/warmup/profiles, offload/speculation,
 analytical EPD and its deferred overlay, cached-prefix tokens, state/grouped
 cache and model controls.
 Generic flag defaults are not qualification evidence for an optional stack.
+
+`supports_state_cache` declares support for explicitly configured state geometry.
+It does not delegate cache sizing to the compiler. A runner can separately set
+`uses_compiler_state_cache_estimate=True` (default `False`), together with
+`supports_state_cache=True`, to opt into `run_prediction`'s
+[default Kimi K3 estimate](../replay/engine/kv-cache.md#default-estimate-for-kimi-k3).
+The built-in engine opts in. Other runners keep ownership of missing geometry
+unless they opt in; explicit state still passes through capability validation.
+Saved prediction results retain the compiler's geometry and estimate warning,
+including when an opted-in runner reports only metrics.
+When a runner supplies `ReplayReport.metadata["native_report"]["state_cache"]`,
+prediction output preserves its additional top-level and per-role fields if
+the native report is retained through raw-report or detail capture. With both
+disabled, runner-only native fields are omitted; compiler geometry and estimate
+warnings are still retained. Analytical EPD takes its top-level state diagnostics
+from `ReplayReport.metadata["state_cache"]` instead. Compiler-resolved fields take
+precedence within each role; the runner's original report is left unchanged.
+
 `supported_worker_types` defaults to `("monolithic",)`; a runner must explicitly
 include `"afd"` to accept AFD roles. The built-in engine advertises both types.
 Deployment modes are `agg|disagg`, independent of role implementation. Ordinary
@@ -100,6 +118,12 @@ not enable it.
 `supports_kvcr_g3` defaults to `False`; the built-in engine factory advertises
 it. A runner must opt in before accepting a role with `kvcr.g3`, including
 support for serialized `Disk` residency events.
+
+`supports_kv_connector` defaults to `False`; the built-in engine factory sets
+it. A runner must opt in before accepting a role with
+`engine.kv_connector`: its pass driver has to call each rank connector's
+`start_load` before a pass's forward and, when that call returned `true`,
+`wait_for_save` after it, in online execution.
 
 `supports_telemetry` defaults to `False`; the built-in engine factory sets it
 to `True`. `run_prediction` calls `require_output_support(output_requirements)`

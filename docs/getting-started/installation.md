@@ -9,7 +9,19 @@ Use Python **3.11–3.14** in an isolated environment. Simulation runs on the ho
 
 Python 3.14 support requires this source revision or a release that includes the updated Vizier/JAX dependencies; `aisim==0.14.0b1` requires Python 3.11–3.13. The Bayesian sweeper uses an exact `google-vizier-dev` pin because stable Vizier still pins an Equinox version incompatible with the required newer JAX.
 
-Prefer a fresh environment for this upgrade. When reusing an environment, uninstall `google-vizier` before installing the updated AISim wheel: `google-vizier` and `google-vizier-dev` own the same `vizier` package, and the old distribution retains incompatible dependency requirements. Run `python -m pip check` after installation.
+The base install supports prediction and random search without JAX or Vizier.
+The default Bayesian optimizer in `aisim recommend` uses the search extra.
+
+```bash
+python -m pip install 'aisim[search]'
+python -m pip check
+```
+
+For a local build, run `python -m pip install '/path/to/aisim-VERSION-PLATFORM.whl[search]'`
+with your wheel path. The `dev` extra already includes `search`.
+Prefer a fresh environment for Bayesian search. When reusing an environment,
+uninstall `google-vizier` before installing the search extra because
+`google-vizier` and `google-vizier-dev` own the same `vizier` package.
 
 ## Choose a package and matching documentation
 
@@ -54,8 +66,9 @@ an internal nightly automatically.
 
 When replacing standalone AIConfigurator, first follow the
 [package migration instructions](../../README.md#upgrade-from-standalone-aiconfigurator)
-in the environment you intend to use. The `aisim` wheel owns both console
-commands. Python imports use `aisim` and `aisim_core`; see
+in the environment you intend to use. The `aisim` wheel installs the `aisim`
+and `aisimulate` commands and no `aiconfigurator` command. Python imports use
+`aisim` and `aisim_core`; see
 [Python source migration](../aic-backward-compatibility/migration.md#python-imports-and-resources) for the breaking import change.
 
 ## Platform matrix
@@ -154,7 +167,12 @@ the equivalent compiler and linker tools. The workspace uses Rust edition
 [build action](../../.github/actions/build-platform-wheel/action.yml) for CI's
 toolchain choices and [DEVELOPMENT.md](../../DEVELOPMENT.md) for validation.
 
-Current performance data is checked-in Parquet. Git LFS is needed only for
+AISim fetches [measured operator tables](../reference/cli.md#default-operation-data)
+from the pinned Hugging Face dataset on first use. After an upgrade,
+`aisim init --all` can reuse a previously saved dataset revision. To cache
+the current release's DeepSeek V4.1 profiles before going offline, follow the
+[profile warm-up instructions](../../python/aisim/src/aisim_core/systems/profiles/dsv41/README.md)
+while connected. Git LFS is needed only for
 retained legacy text assets and tests that use them. Re-run `uv sync` after
 changes to Rust or packaging, and verify the imported paths shown above point
 to the intended environment.
@@ -162,7 +180,7 @@ to the intended environment.
 ## Use an internal nightly
 
 The [nightly workflow](../../.github/workflows/nightly-ci.yml) produces a wheel
-version such as `0.15.0.devYYYYMMDD`, then stages artifacts to access-controlled
+version such as `0.16.0.devYYYYMMDD`, then stages artifacts to access-controlled
 Artifactory through the protected release environment. The run subsequently
 checks the downloaded wheel and qualifies its FPE support matrix. Use a
 successful completed nightly: a successful build, staging step, or dev suffix
@@ -189,10 +207,9 @@ The [artifact contract](../ci/release.md) describes wheel/crate versioning.
 
 ## Optional Dynamo integration
 
-For `--stack dynamo`, install the AISim 0.14 RC4 and matching Dynamo 1.7 RC
-wheels in a fresh Linux Python 3.12 environment, following the
-[root README](../../README.md#with-dynamo). Keep AISim aligned with Dynamo's
-declared dependency and run `pip check` after installation.
+For `--stack dynamo`, install AISim and Dynamo together in a fresh Linux
+Python 3.12 environment. Pip resolves a compatible AISim release and Dynamo
+runtime. Follow the [installation commands in the root README](../../README.md#with-dynamo).
 
 Planner requires additional dependencies from the same Dynamo revision as the
 installed wheels; see the

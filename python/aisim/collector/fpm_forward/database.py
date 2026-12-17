@@ -27,6 +27,7 @@ from .capabilities import GENERIC_RUNTIME_TEMPLATE_ID
 from .measurement_evidence import GLM_PRODUCER_PROTOCOL, extract_measurement_evidence
 from .native_artifact import (
     GLM_TIMING_BOUNDARY,
+    TRTLLM_RUNTIME_VERSION,
     NativeCollection,
     _rank_artifacts,
     plan_is_moe,
@@ -35,6 +36,7 @@ from .native_artifact import (
     validate_native_collection,
 )
 from .planner import FPMCell, FPMCollectionPlan, backend_identity_columns
+from .runtime_instrumentation import bind_backend_instrumentation
 
 if TYPE_CHECKING:
     from aisim_core.sdk.fpm_profile import FpmDeploymentProfile
@@ -90,6 +92,11 @@ _MEDIAN_PROTOCOLS = {
         sglang_native_fpm.STATE_PROTOCOL,
         sglang_native_fpm.TIMING_BOUNDARY,
     ),
+}
+TRTLLM_POWER_MEASUREMENT_POLICY = "trtllm_observer_single_sample_power_window_v1"
+_POWER_POLICIES = {
+    "vllm": POWER_WINDOW_MEASUREMENT_POLICY,
+    "trtllm": TRTLLM_POWER_MEASUREMENT_POLICY,
 }
 
 
@@ -171,13 +178,88 @@ def _full_attention_group(group: object) -> bool:
     return False
 
 
+def _causal_full_attention(config: dict) -> bool:
+    """A full-history manager alone cannot rule out windowed or chunked compute."""
+    return (
+        config.get("sliding_window") is None
+        and config.get("attention_chunk_size") is None
+        and config.get("use_sliding_window", False) is False
+        and config.get("non_causal", False) is False
+        and config.get("is_causal", True) is True
+        and config.get("is_encoder_decoder", False) is False
+        and config.get("use_bidirectional_attention", False) is False
+    )
+
+
+def _full_attention_model_035(source: dict, decoder: object) -> bool:
+    # Full cache retention can hide windowed compute. A checkpoint may omit defaults,
+    # e.g. Gemma2 alternates sliding and full layers when layer_types is absent.
+    # https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/v1/core/kv_cache_planning.py#L606-L651
+    # https://github.com/huggingface/transformers/blob/v5.16.1/src/transformers/models/gemma2/configuration_gemma2.py#L88-L99
+    architectures = source["architectures"]
+    if len(architectures) != 1 or not isinstance(architectures[0], str) or not architectures[0].endswith("ForCausalLM"):
+        return False
+    if not _causal_full_attention(source) or decoder is not None:
+        return False
+    # Only these flat decoder configurations have verified full-attention defaults.
+    # https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/model_executor/models/llama.py#L185-L204
+    # https://github.com/huggingface/transformers/blob/v5.16.1/src/transformers/models/qwen3/configuration_qwen3.py#L77-L98
+    known_defaults = (source["model_type"], architectures[0]) in {
+        ("llama", "LlamaForCausalLM"),
+        ("qwen3", "Qwen3ForCausalLM"),
+    }
+    layer_types = source.get("layer_types")
+    if layer_types is None:
+        return known_defaults
+    layers = source.get("num_hidden_layers")
+    return (
+        (known_defaults or source.get("is_causal") is True)
+        and type(layers) is int
+        and layers > 0
+        and isinstance(layer_types, list)
+        and len(layer_types) == layers
+        and all(t == "full_attention" for t in layer_types)
+    )
+
+
+def _full_attention_group_035(group: object) -> bool:
+    # Dynamo 1.8.0 RC6 emits one spec directly or wraps distinct specs in a SimpleNamespace.
+    # Retention belongs to the group in both cases.
+    # https://github.com/ai-dynamo/dynamo/blob/8fe97173f1399e5e0ec28372d0298fe59a35b023/components/src/dynamo/vllm/instrumented_scheduler.py#L387-L455
+    if (
+        not isinstance(group, dict)
+        or group.get("manager") != "FullAttentionManager"
+        or group.get("manager_params") != {}
+        or type(group.get("sliding_window_reach")) is not int
+        or group["sliding_window_reach"] != 0
+        or not _causal_full_attention(group)
+    ):
+        return False
+    if group.get("type") == "AttentionSpec":
+        return "specs" not in group
+    specs = group.get("specs")
+    return (
+        group.get("type") == "SimpleNamespace"
+        and isinstance(specs, list)
+        and len(specs) > 1
+        and all(
+            isinstance(spec, dict)
+            and spec.get("type") == "AttentionSpec"
+            and not {"specs", "manager", "manager_params", "sliding_window_reach"}.intersection(spec)
+            and _causal_full_attention(spec)
+            for spec in specs
+        )
+    )
+
+
 def _dense_synthetic_kv_eligible(
     plan: FPMCollectionPlan, cell: FPMCell, raw_root: Path, collection: NativeCollection
 ) -> bool:
     """Corroborate the producer's deliberate dense skip with initialized cache evidence."""
     meta = collection.kvwarm_meta or {}
     if (
-        meta.get("enabled") is not True
+        plan.backend != "vllm"
+        or meta.get("enabled") is not True
         or meta.get("warm_eligible") is not False
         or meta.get("skip_reason") != "dense_model_content_insensitive"
         or plan.capability.is_moe is not False
@@ -202,6 +284,11 @@ def _dense_synthetic_kv_eligible(
     model_type, architectures = source.get("model_type"), source.get("architectures")
     if not isinstance(model_type, str) or not model_type or not isinstance(architectures, list) or not architectures:
         return False
+    full_group = _full_attention_group
+    if collection.backend_version == "0.35.0":
+        if not _full_attention_model_035(source, decoder):
+            return False
+        full_group = _full_attention_group_035
     expected_parallel = {
         "tensor_parallel_size": cell.topology.tp,
         "pipeline_parallel_size": cell.topology.pp,
@@ -242,7 +329,7 @@ def _dense_synthetic_kv_eligible(
         # Initialized group evidence, including vLLM's uniform-spec wrapper:
         # https://github.com/ai-dynamo/dynamo/blob/92cf45e2e6707ac32b1fee275f949270fdd61200/components/src/dynamo/vllm/instrumented_scheduler.py#L291
         groups = cache.get("groups")
-        if not isinstance(groups, list) or not groups or not all(_full_attention_group(group) for group in groups):
+        if not isinstance(groups, list) or not groups or not all(full_group(group) for group in groups):
             return False
     return bool(artifacts)
 
@@ -361,15 +448,26 @@ def aggregate_cell(
         raise ValueError(f"cannot aggregate {cell.cell_id} without an expected Collector attempt identity")
     _validate_backend_markers(cell, cell_dir)
     plan_deployment = plan.deployment_profile(cell) if getattr(plan, "fpm_profile", None) is not None else None
+    attempt_pins: dict[str, str | None] = {}
+    if plan.backend == "trtllm":
+        # The observer bundle must be the plan's TRT-LLM bundle, not just a bundle with a matching digest.
+        attempt_pins = {
+            "expected_bundle_sha256": bind_backend_instrumentation(
+                plan.runtime_instrumentation, "trtllm", TRTLLM_RUNTIME_VERSION
+            ),
+            "expected_container_sha256": plan.container_sha256,
+            "expected_grid_digest": plan.options.benchmark_points_sha256,
+        }
     collection = validate_native_collection(
         cell,
         cell_dir / "raw",
+        expected_backend=plan.backend,
         expected_plan_sha256=plan.sha256,
         expected_attempt_id=expected_attempt_id,
-        expected_backend=plan.backend,
         expected_moe=plan_is_moe(plan),
         expected_points=plan_points_source(plan),
         deployment=deployment or plan_deployment,
+        **attempt_pins,
     )
     require_kda_real_kv(plan, cell, collection)
     if collection.execution_mode == "native_graph_policy":
@@ -410,7 +508,7 @@ def aggregate_cell(
     )
     # Only a validated schema-3 collection selects the power policy (P4).
     powered = collection.artifact_schema_version == FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION
-    if powered and not getattr(plan.options, "measure_power", False):
+    if powered and (plan.backend not in _POWER_POLICIES or not getattr(plan.options, "measure_power", False)):
         # An image-level DYN_BENCHMARK_POWER_WINDOW_S bypasses the plan's identity.
         raise ValueError(f"{cell.cell_id} wrote power-window artifacts under a plan without measure_power")
     if powered and collection.execution_mode == "native_graph_policy":
@@ -440,7 +538,7 @@ def aggregate_cell(
         policy_columns = {
             "warmup_repeats": 0,
             "measurement_repeats": 1,
-            "measurement_policy": POWER_WINDOW_MEASUREMENT_POLICY if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY,
+            "measurement_policy": _POWER_POLICIES[plan.backend] if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY,
         }
 
     def _kv_seed_regime(point: dict[str, Any], phase: str, native_regime: str | None) -> str:
@@ -650,18 +748,17 @@ def _validate_power_schema(metadata: dict[str, Any], schema: Any) -> None:
         return
     import pyarrow as pa
 
-    if metadata.get("measurement_policy") != POWER_WINDOW_MEASUREMENT_POLICY:
+    policy = _POWER_POLICIES.get(metadata.get("backend"))
+    if policy is None or metadata.get("measurement_policy") != policy:
         raise ValueError("schema-8 FPM sidecar measurement_policy must be the power-window policy")
     if not pa.types.is_float64(schema.field("power_w").type):
         raise ValueError("schema-8 FPM power_w must be a nullable Parquet DOUBLE column")
 
 
-def _validate_power_rows(rows: list[dict[str, Any]]) -> None:
+def _validate_power_rows(rows: list[dict[str, Any]], policy: str) -> None:
     for row in rows:
-        if row.get("measurement_policy") != POWER_WINDOW_MEASUREMENT_POLICY:
-            raise ValueError(
-                f"schema-8 FPM database has rows without measurement_policy={POWER_WINDOW_MEASUREMENT_POLICY!r}"
-            )
+        if row.get("measurement_policy") != policy:
+            raise ValueError(f"schema-8 FPM database has rows without measurement_policy={policy!r}")
         power = row.get("power_w")
         if power is not None and (
             isinstance(power, bool) or not isinstance(power, int | float) or not math.isfinite(power) or power <= 0
@@ -737,7 +834,7 @@ def validate_formal_database_commit(
     rows = parquet.read().to_pylist()
     _validate_median_publication(payload, rows, plan.backend)
     if payload["schema_version"] == 8:
-        _validate_power_rows(rows)
+        _validate_power_rows(rows, payload["measurement_policy"])
     _validate_kv_seed_classification(payload, rows)
     identities = _run_identities_by_cell(rows, source="committed")
     grouped: dict[str, list[dict[str, Any]]] = {}
@@ -1022,7 +1119,7 @@ def write_formal_database(
             existing_rows = table.to_pylist()
             _validate_median_publication(committed, existing_rows, plan.backend)
             if committed.get("schema_version") == 8:
-                _validate_power_rows(existing_rows)
+                _validate_power_rows(existing_rows, committed["measurement_policy"])
             _validate_kv_seed_classification(committed, existing_rows)
             if committed.get("schema_version") == 6:
                 for row in existing_rows:
@@ -1058,11 +1155,12 @@ def write_formal_database(
         # Schema 8 binds every row to the power-window policy, so one pair
         # cannot hold power-window and latency-only rows. Refuse the merge
         # before anything is written; the existing pair stays as committed.
-        powered = POWER_WINDOW_MEASUREMENT_POLICY in policies
-        if powered and policies != {POWER_WINDOW_MEASUREMENT_POLICY}:
+        policy = _POWER_POLICIES.get(plan.backend)
+        powered = bool(policies.intersection(_POWER_POLICIES.values()))
+        if powered and (policy is None or policies != {policy}):
             raise ValueError(
                 "cannot mix power-window and latency-only FPM rows in one database: schema 8 requires every "
-                f"row to carry measurement_policy={POWER_WINDOW_MEASUREMENT_POLICY!r}. Publish to a clean "
+                f"row to carry measurement_policy={policy!r}. Publish to a clean "
                 f"destination, or collect every cell with the same --fpm-measure-power setting: {parquet_path}"
             )
         # The loader reads the measurement policy of the sidecar, and the median policy binds every row to it.
@@ -1081,7 +1179,7 @@ def write_formal_database(
         if powered:
             for row in [*merged, *rows]:
                 row.setdefault("power_w", None)
-            _validate_power_rows(rows)
+            _validate_power_rows(rows, _POWER_POLICIES[plan.backend])
         index = {tuple(row[key] for key in _ROW_KEY): row for row in merged}
         if len(index) != len(merged):
             raise ValueError(f"existing FPM database contains duplicate physical keys: {parquet_path}")
@@ -1130,7 +1228,7 @@ def write_formal_database(
                 "schema_version": 8 if powered else 7,
                 "coordinate_system": "iteration_totals_balanced_v1",
                 "measurement_policy": (
-                    median or (POWER_WINDOW_MEASUREMENT_POLICY if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY)
+                    median or (_POWER_POLICIES[plan.backend] if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY)
                 ),
                 "warmup_repeats": GLM_PRODUCER_PROTOCOL["warmup_repeats"] if median else 0,
                 "measurement_repeats": GLM_PRODUCER_PROTOCOL["measurement_repeats"] if median else 1,

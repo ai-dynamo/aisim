@@ -16,7 +16,7 @@
 //! ALL of the work -- fraction + tolerance validation, HF-config parsing, the
 //! AIC backend memory model, the OfFree/OfTotal budget math, the naive heuristic
 //! fallback, AND the tolerance margin -- lives in
-//! `aisim.sdk.memory.estimate_kv_cache`. The Rust side:
+//! `aisim_core.sdk.memory.estimate_kv_cache`. The Rust side:
 //!
 //! 1. crosses into Python once (`attach → import → call estimate_kv_cache →
 //!    extract dict`), forwarding `tolerance_fraction` through;
@@ -25,7 +25,7 @@
 //!
 //! The two budget formulas (TRT-LLM free-fraction vs vLLM/SGLang total-fraction),
 //! the naive fallback, and the tolerance margin all live on the Python side; see
-//! the docstring of `aisim.sdk.memory.estimate_kv_cache`. The
+//! the docstring of `aisim_core.sdk.memory.estimate_kv_cache`. The
 //! [`KvCacheMemoryFraction`] enum still encodes the backend↔fraction XOR so the
 //! request shape is unambiguous; the variant is validated against
 //! `engine.backend` in Python.
@@ -232,7 +232,7 @@ impl std::error::Error for KvCacheEstimateError {}
 /// Estimate KV-cache memory (raw estimate + optional tolerance margin).
 ///
 /// Pure forwarder: crosses into Python once to compute the COMPLETE estimate. The
-/// Python `aisim.sdk.memory.estimate_kv_cache` does the backend↔fraction
+/// Python `aisim_core.sdk.memory.estimate_kv_cache` does the backend↔fraction
 /// and tolerance validation, the native AIC memory breakdown + budget math, the
 /// naive heuristic fallback, AND the tolerance margin (`tolerance_adjusted`); the
 /// Rust side rebuilds a [`KvCacheEstimate`] from the returned dict with no math
@@ -247,13 +247,27 @@ impl std::error::Error for KvCacheEstimateError {}
 pub fn estimate_kv_cache(
     req: KvCacheEstimateRequest,
 ) -> Result<KvCacheEstimate, KvCacheEstimateError> {
+    crate::perfmodel::config::validate_trtllm_op_controls(
+        req.engine.sparse_kv_offload.as_ref(),
+        req.engine.spec_state_mode,
+        &req.engine.backend,
+        req.engine
+            .speculative
+            .as_ref()
+            .and_then(|s| s.nextn)
+            .unwrap_or(0),
+    )
+    .map_err(|error| KvCacheEstimateError::BadConfig {
+        field: "sparse_kv_offload/spec_state_mode".into(),
+        reason: error.to_string(),
+    })?;
     fetch_python_estimate(&req)
 }
 
 /// Cross into Python once to compute the complete estimate.
 ///
 /// Mirrors the `AicEngineBuilder` → `compile_engine` crossing: `attach →
-/// import aisim.sdk.memory → call estimate_kv_cache(...) → extract
+/// import aisim_core.sdk.memory → call estimate_kv_cache(...) → extract
 /// the returned dict`. `tolerance_fraction` is forwarded; the Python fn applies
 /// the tolerance and returns `tolerance_adjusted` in the dict.
 #[cfg(feature = "python")]
@@ -266,7 +280,7 @@ fn fetch_python_estimate(
     let engine = &req.engine;
 
     Python::attach(|py| -> PyResult<KvCacheEstimate> {
-        let engine_mod = py.import("aisim.sdk.memory")?;
+        let engine_mod = py.import("aisim_core.sdk.memory")?;
         let kwargs = estimate_kwargs(py, req)?;
         if engine.extra.contains_key("fpm_profile") {
             for (name, mode) in crate::py::fpm_profile_quantization(py, engine)? {
@@ -306,7 +320,7 @@ fn estimate_kwargs<'py>(
     py: pyo3::Python<'py>,
     req: &KvCacheEstimateRequest,
 ) -> pyo3::PyResult<pyo3::Bound<'py, pyo3::types::PyDict>> {
-    use pyo3::types::{PyDict, PyDictMethods};
+    use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods};
 
     let engine = &req.engine;
     let parallel = &engine.parallel;
@@ -352,6 +366,21 @@ fn estimate_kwargs<'py>(
         kwargs.set_item("async_scheduling", async_scheduling)?;
     }
     kwargs.set_item("moe_kernel_source", engine.moe_kernel_source.as_deref())?;
+    if let Some(offload) = &engine.sparse_kv_offload {
+        let json = serde_json::to_string(offload)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        let value = pyo3::types::PyModule::import(py, "json")?.call_method1("loads", (json,))?;
+        kwargs.set_item("sparse_kv_offload", value)?;
+    }
+    if let Some(mode) = engine.spec_state_mode {
+        kwargs.set_item(
+            "spec_state_mode",
+            match mode {
+                crate::engine::SpecStateMode::IntermediatePromotion => "intermediate_promotion",
+                crate::engine::SpecStateMode::StateReplay => "state_replay",
+            },
+        )?;
+    }
     // EngineConfig's extensible identity carries backend choices that are not
     // typed fields on the legacy Mocker request. Preserve explicit choices:
     // attention backend, in particular, determines the physical MLA KV layout.
@@ -521,7 +550,7 @@ mod tests {
     use super::*;
 
     // Tolerance validation + application and the native/naive budget math now
-    // live entirely in Python (`aisim.sdk.memory.estimate_kv_cache`),
+    // live entirely in Python (`aisim_core.sdk.memory.estimate_kv_cache`),
     // exercised by `tests/unit/sdk/test_memory_estimation.py` and the integration
     // parity test. The Rust side is a pure forwarder; the only pure-Rust unit
     // left here is the memory-fraction wire mapping. The dict round-trip
@@ -685,6 +714,9 @@ mod tests {
                 tolerate_dirless_version: false,
                 database_mode: Default::default(),
                 transfer_policy: None,
+                cuda_graph_batch_sizes: Vec::new(),
+                sparse_kv_offload: None,
+                spec_state_mode: None,
                 extra: BTreeMap::new(),
             },
             max_num_tokens: 8192,
@@ -714,7 +746,6 @@ mod tests {
             ("int8_wo", DataType::Int8, "nvfp4", DataType::Nvfp4),
             ("int4_wo", DataType::Int4, "nvfp4", DataType::Nvfp4),
             ("sq", DataType::Int8, "nvfp4", DataType::Nvfp4),
-            ("fp8_ootb", DataType::Fp8, "nvfp4", DataType::Nvfp4),
             ("nvfp4", DataType::Nvfp4, "int4_wo", DataType::Int4),
         ] {
             let mut req = python_forwarding_request();
@@ -844,6 +875,11 @@ mod tests {
         .expect("absent scalar cache options must stay absent");
         req.engine.parallel.dcp_size = Some(4);
         req.engine.moe_kernel_source = Some("cutlass".into());
+        req.engine.sparse_kv_offload = Some(crate::OpLevelSparseKvOffload {
+            miss_rate: 0.5,
+            fetch_overlap: 0.25,
+        });
+        req.engine.spec_state_mode = Some(crate::engine::SpecStateMode::StateReplay);
         for (name, value) in [
             ("attention_backend", "flashmla"),
             ("moe_backend", "deepep_moe"),
@@ -856,6 +892,21 @@ mod tests {
         Python::attach(|py| -> PyResult<()> {
             let kwargs = estimate_kwargs(py, &req)?;
             assert_eq!(kwargs.get_item("dcp_size")?.unwrap().extract::<u32>()?, 4);
+            assert_eq!(
+                kwargs
+                    .get_item("spec_state_mode")?
+                    .unwrap()
+                    .extract::<String>()?,
+                "state_replay"
+            );
+            assert_eq!(
+                kwargs
+                    .get_item("sparse_kv_offload")?
+                    .unwrap()
+                    .get_item("miss_rate")?
+                    .extract::<f64>()?,
+                0.5
+            );
             assert_eq!(
                 kwargs
                     .get_item("attention_backend")?

@@ -446,6 +446,7 @@ Every `Workload` field:
 | `agentic_profile.cancel_drain_seconds` | `float` | `10.0` when enabled | Nonnegative finite upper bound for cancellation acknowledgements. Supported offline runtimes acknowledge synchronously; server/GPU cleanup is not guaranteed by this budget. |
 | `agentic_profile.tree_idle_cap_seconds` | `float` | `300.0` when enabled | Positive finite idle cap for advancing a play's pending workload timers when that play has no outstanding requests. |
 | `agentic_profile.global_idle_cap_seconds` | `float` | `10.0` when enabled | Positive finite idle cap for advancing pending workload timers when the entire client workload has no outstanding requests. Engine completions and server cleanup keep their actual timestamps. |
+| `agentic_profile.burst_phase_starts` | `bool` | `false` | Start warmup primers together and align the first eligible profiling request of each lane to the phase start. |
 | `replay_concurrency` | `int \| None` | `None` | Closed-loop in-flight cap **for a trace**; when set, trace timestamps are ignored. For synthetic closed-loop use `concurrency` instead. |
 
 Seed-only snapshots retain the existing sampling behavior and serialize as
@@ -460,7 +461,8 @@ shared synthetic knobs carried by `ReplaySpec.workload`.
 Profile controls are concrete workload values, not search dimensions. The built-in Engine runner
 supports profiles on offline aggregated or P/D vLLM/SGLang replay with HBM-only KV cache.
 vLLM also supports local or shared [G2 host offload](../replay/engine/kv-cache.md) on static
-workers of any count and attention DP. G3 remains unsupported;
+workers of any count and attention DP, with optional
+[G3](../replay/engine/kv-cache.md#g3-offload) below it;
 speculative decoding follows the narrower [engine SD constraints](../replay/engine/speculation.md).
 Warmup is optional: `repeated_prefixes` retains the saved snapshot frontier,
 `live_trajectory_v1` advances it, and `primers_only` sends only the primers.
@@ -504,7 +506,18 @@ semantics belong to [Replay](../replay/workloads.md).
 for scalar, strict-SLA and Pareto behavior. With the historical SDK
 `sweep.max_trials: null`, `max_rounds` and `candidates_per_round` define barrier
 rounds. With a total `max_trials`, `algorithm` chooses the seeded Bayesian or
-random sampler. `parallel_evals` bounds replay-worker fan-out;
+random sampler. When a conservative bound on a finite branch's size fits in its
+initial batch allocation and trial budget, `bayesian` uses the random sampler to
+visit every legal point without replacement and then signals exhaustion. Each
+complete configuration may be retried once after a timeout or host-resource
+refusal, within the trial budget. The bound includes
+supported backend/topology pairs, integer and adapter choices, and conditional
+arms. Larger or continuous spaces keep adaptive Bayesian search.
+The first batch uses `candidates_per_round` (or `parallel_evals` when omitted),
+capped by the branch's initial share of `max_trials`. Sampler selection happens
+before any branch runs and stays fixed when unused trials are redistributed,
+even if a later branch's actual first ask can then cover its entire finite space.
+`parallel_evals` bounds replay-worker fan-out;
 `max_eval_seconds` bounds one candidate. Public CLI `optimizer` fields compile
 into this SDK representation and must not be copied verbatim under `sweep`.
 

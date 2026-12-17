@@ -13,8 +13,7 @@ These Pydantic models are the single source of truth for the search inputs. See 
 - :class:`SmartSearchConfig`  — top-level bundle; one YAML maps to this
 - :class:`Candidate`          — one evaluated configuration + its replay metrics
 
-Field names are snake_case to match AIConfigurator's ``Task`` convention so the
-eventual merge into an AIC sweep task is mechanical.
+Field names are snake_case.
 """
 
 from __future__ import annotations
@@ -41,9 +40,13 @@ from ..config.common import (
     requested_backend_version,
 )
 from ..config.engine import (
+    PREFILL_INTERVAL_FIELDS,
+    MtpDepthSearch,
     NgramSpeculationConfig,
     PositiveInt,
+    PrefillIntervalSearch,
     ReplayEstimationMode,
+    TokenizationConfig,
     grouped_prefix_caching_requirements,
 )
 from .ais_perf_model import lower_search_space
@@ -56,11 +59,16 @@ class OptimizationTarget(str, Enum):
     multi-objective mode: the search optimizes the Pareto tradeoff between the scalar
     targets listed in :attr:`OptimizationGoal.pareto_objectives` (default: throughput per
     GPU vs per-user throughput — the InferenceX tok/s/gpu vs tok/s/user frontier).
+
+    ``throughput*`` counts output tokens; ``total_throughput*`` counts input and output
+    tokens, for benchmarks whose throughput axis includes the prompt.
     """
 
     THROUGHPUT = "throughput"  # maximize replay throughput
     THROUGHPUT_PER_GPU = "throughput_per_gpu"  # maximize throughput / avg GPU (tok/s/gpu)
     THROUGHPUT_PER_USER = "throughput_per_user"  # maximize mean per-user output throughput (tok/s/user)
+    TOTAL_THROUGHPUT = "total_throughput"  # maximize input + output token throughput
+    TOTAL_THROUGHPUT_PER_GPU = "total_throughput_per_gpu"  # maximize total throughput / avg GPU (tok/s/gpu)
     TTFT = "ttft"  # minimize mean time to first token
     E2E_LATENCY = "e2e_latency"  # minimize mean end-to-end latency
     GOODPUT = "goodput"  # maximize SLA-satisfying throughput
@@ -112,6 +120,10 @@ class SLATarget(BaseModel):
 # Used to gate their SLA requirement on both the scalar
 # target and the per-objective list under a pareto goal.
 _SLA_TARGETS = frozenset({OptimizationTarget.GOODPUT, OptimizationTarget.GOODPUT_PER_GPU})
+
+# Targets that count input tokens as well as output tokens. Only a replay report carries
+# ``total_throughput_tok_s``; the analytical EPD overlay composes output tokens only.
+_TOTAL_TOKEN_TARGETS = frozenset({OptimizationTarget.TOTAL_THROUGHPUT, OptimizationTarget.TOTAL_THROUGHPUT_PER_GPU})
 
 # Adapters that keep min_gpus well defined. Router placement adds no GPUs and leaves the
 # engine pool static; Planner autoscaling would make the provisioned GPU count time-varying.
@@ -654,7 +666,12 @@ class SearchSpace(BaseModel):
     kvcache_quant_mode: str | None = None
     fmha_quant_mode: str | None = None
     comm_quant_mode: str | None = None
-    speculation: NgramSpeculationConfig | None = None
+    tokenization: TokenizationConfig | None = None
+    # Session pinning (scheduler.session_affinity) of aggregated candidates and of disaggregated pairs. Not searched;
+    # omitted from the serialization when false so default inputs keep their fingerprint.
+    agg_session_affinity: bool = False
+    disagg_session_affinity: bool = False
+    speculation: NgramSpeculationConfig | MtpDepthSearch | None = None
     encoder: EncoderSearch | None = None
 
     # Independent A/F topology domains indexed by public language role.
@@ -697,6 +714,7 @@ class SearchSpace(BaseModel):
     decode_context_length: int | None = Field(default=None, gt=0)
 
     # agg engine (agg branch): scheduler batching capacity
+    agg_prefill_intervals: PrefillIntervalSearch | None = None
     agg_max_num_batched_tokens: list[int] = [8192, 16384, 32768]
     agg_max_num_seqs: list[int] = [256, 512, 1024]
     # pinned
@@ -798,19 +816,46 @@ class SearchSpace(BaseModel):
             if self.systems_paths is not None and self.systems_paths != [self.systems_path]:
                 raise ValueError("systems_path conflicts with systems_paths")
             self.systems_paths = [self.systems_path]
+        if self.tokenization is not None:
+            if self.afd_roles or self.encoder is not None or not set(self.deployment_mode) <= {"agg", "disagg"}:
+                raise ValueError("engine.tokenization requires token replay without AFD or encoder pools")
+            if any(
+                stages is not None
+                for stages in (
+                    self.agg_frontend,
+                    self.agg_frontend_by_transport,
+                    self.prefill_frontend,
+                    self.prefill_frontend_by_transport,
+                )
+            ):
+                raise ValueError("engine.tokenization cannot be combined with SGLang frontend stages")
         if self.speculation is not None:
             if self.aic_nextn is not None:
                 raise ValueError("speculation cannot be combined with aic_nextn")
-            if self.backend != ["vllm"] or any(mode not in {"agg", "disagg"} for mode in self.deployment_mode):
-                raise ValueError("ngram speculation requires vllm aggregated/disaggregated language workers")
+            kind = self.speculation.kind
+            backends = {"vllm"} if kind == "ngram" else {"vllm", "sglang"}
+            if (
+                not set(self.backend) <= backends
+                or self.afd_roles
+                or any(mode not in {"agg", "disagg"} for mode in self.deployment_mode)
+            ):
+                supported = "/".join(sorted(backends))
+                raise ValueError(f"{kind} speculation requires {supported} aggregated/disaggregated language workers")
             if self.encoder is not None:
-                raise ValueError("ngram speculation does not support EPD")
+                raise ValueError(f"{kind} speculation does not support EPD")
             roles = []
             if "agg" in self.deployment_mode:
                 roles.append("agg")
             if "disagg" in self.deployment_mode:
                 roles.extend(("prefill", "decode"))
             for role in roles:
+                if kind == "mtp":
+                    if (
+                        getattr(self, f"{role}_num_gpu_blocks") is None
+                        or getattr(self, f"{role}_timing_model") is not None
+                    ):
+                        raise ValueError("mtp speculation requires fixed KV capacity and default timing")
+                    continue
                 if getattr(self, f"{role}_native_host_offload") is not None:
                     raise ValueError("ngram speculation does not support host_offload")
                 if getattr(self, f"{role}_forward_model") not in (None, "op_level"):
@@ -822,6 +867,12 @@ class SearchSpace(BaseModel):
             for v in values:
                 if v not in allowed:
                     raise ValueError(f"{field_name} has invalid choice {v!r}; allowed: {list(allowed)}")
+        if self.agg_prefill_intervals is not None:
+            if "agg" not in self.deployment_mode:
+                raise ValueError("agg_prefill_intervals requires deployment_mode to include agg")
+            for backend, field_name in PREFILL_INTERVAL_FIELDS.items():
+                if getattr(self.agg_prefill_intervals, field_name) is not None and backend not in self.backend:
+                    raise ValueError(f"agg_prefill_intervals.{field_name} requires backend={backend}")
         for field_name in (
             "prefill_max_num_batched_tokens",
             "prefill_max_num_seqs",
@@ -869,6 +920,9 @@ class SearchSpace(BaseModel):
         if not self._uses_legacy_estimator_provider():
             for role in ("agg", "prefill", "decode"):
                 result.pop(f"{role}_forward_model", None)
+        for name in ("agg_session_affinity", "disagg_session_affinity"):
+            if not result.get(name):
+                result.pop(name, None)
         return result
 
     @model_validator(mode="after")
@@ -901,6 +955,12 @@ class SearchSpace(BaseModel):
 
         return self._state_snapshots.get(role)
 
+    def session_affinity_active(self) -> bool:
+        """Whether a topology selected in deployment_mode pins sessions."""
+        return (self.agg_session_affinity and "agg" in self.deployment_mode) or (
+            self.disagg_session_affinity and "disagg" in self.deployment_mode
+        )
+
     @field_validator("afd_roles", mode="before")
     @classmethod
     def _validate_afd_role_domains(cls, value):
@@ -932,6 +992,13 @@ class SearchSpace(BaseModel):
                 raise ValueError(
                     "AFD modes do not support parallel_configs/parallel_configs_by_mode; use role topology"
                 )
+            # AFD replay places sessions without a pin, so a pinned AFD pool would be scored unpinned.
+            pinned = {"aggregated"} if self.agg_session_affinity else set()
+            if self.disagg_session_affinity:
+                pinned |= {"prefill", "decode"}
+            for role, raw in self.afd_roles.items():
+                if role in pinned or (raw.get("scheduler") or {}).get("session_affinity"):
+                    raise ValueError(f"session affinity is not supported for the AFD {role} role")
         return self
 
     @field_validator("database_mode", mode="before")
@@ -1451,6 +1518,8 @@ class SmartSearchConfig(BaseModel):
             targets = self.goal.resolved_pareto_objectives if self.goal.is_pareto else [self.goal.target]
             if set(targets) & _SLA_TARGETS or (self.goal.sla is not None and not self.goal.requires_aggregate_sla):
                 raise ValueError("analytical EPD supports aggregate strict_sla, not per-request goodput")
+            if set(targets) & _TOTAL_TOKEN_TARGETS:
+                raise ValueError("analytical EPD reports output-token throughput only, not total-token throughput")
             workload.require_fixed_epd()
         elif workload.isl is None or workload.osl is None:
             raise ValueError("native encoder replay requires synthetic traffic with isl and osl, not a trace")

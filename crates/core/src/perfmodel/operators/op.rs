@@ -24,10 +24,10 @@ use crate::operators::{
     AfdCombineOp, AfdFCollectiveOp, AfdTransferOp, ContextAttentionOp, ContextMlaOp,
     CustomAllReduceOp, DsaModuleOp, Dsv4MegaMoeOp, Dsv4ModuleOp, Dsv41AttentionOp, Dsv41EngramOp,
     Dsv41LinearOp, Dsv41MhcOp, Dsv41StageOp, ElementwiseOp, EmbeddingOp, EncoderAttentionOp,
-    FpmForwardOp, GdnOp, GemmOp, GenerationAttentionOp, GenerationMlaOp, KdaOp, Mamba2Op,
-    MhcModuleOp, MlaBmmOp, MlaModuleOp, MoEDispatchOp, MoeAllToAllOp, MoeExpertComputeOp, MoeOp,
-    MsaModuleOp, NcclOp, P2POp, PerformanceResult, Source, VisionEncoderOp, WideEpContextMlaOp,
-    WideEpGenerationMlaOp,
+    FpmForwardOp, GdnOp, GdpOp, GemmOp, GenerationAttentionOp, GenerationMlaOp, HostEmbeddingOp,
+    KdaOp, Mamba2Op, MhcModuleOp, MlaBmmOp, MlaModuleOp, MoEDispatchOp, MoeAllToAllOp,
+    MoeExpertComputeOp, MoeOp, MsaModuleOp, NcclOp, NvsaModuleOp, P2POp, PerformanceResult, Source,
+    VisionEncoderOp, WideEpContextMlaOp, WideEpGenerationMlaOp,
 };
 use crate::perf_database::PerfDatabase;
 
@@ -72,6 +72,10 @@ pub struct RuntimeContext {
     /// `op.query`. For context: `batch_size * effective_isl`. For
     /// generation: `batch_size * beam_width`.
     pub num_tokens: u32,
+    /// Total scheduled tokens across attention-DP ranks for ragged iterations.
+    pub global_num_tokens: Option<u32>,
+    /// Decode executes outside a CUDA graph above the captured batch sizes.
+    pub eager_decode: bool,
     /// Sequence-imbalance correction multiplier for context attention.
     pub seq_imbalance_correction_scale: f64,
     /// Sequence-imbalance correction multiplier for generation attention.
@@ -87,6 +91,8 @@ impl Default for RuntimeContext {
             s: 1,
             prefix: 0,
             num_tokens: 1,
+            global_num_tokens: None,
+            eager_decode: false,
             seq_imbalance_correction_scale: 1.0,
             gen_seq_imbalance_correction_scale: 1.0,
             num_image_tokens: 0,
@@ -147,12 +153,12 @@ pub enum Op {
     /// `WideEPDeepSeekModel` variant.
     WideEpGenerationMla(WideEpGenerationMlaOp),
     /// Two op groups that execute in parallel on different CUDA streams.
-    /// Mirrors Python `aisim.sdk.operations.overlap.OverlapOp`:
+    /// Mirrors Python `aisim_core.sdk.operations.overlap.OverlapOp`:
     /// `latency = max(sum(group_a), sum(group_b))`.
     Overlap(OverlapOp),
     /// Try a primary op; on perf-DB miss, fall back to summing a list of
     /// granular ops. Mirrors Python
-    /// `aisim.sdk.operations.overlap.FallbackOp`: supports the
+    /// `aisim_core.sdk.operations.overlap.FallbackOp`: supports the
     /// transitional state where some systems have module-level profiling
     /// data and others still ship per-kernel granular data.
     Fallback(FallbackOp),
@@ -224,6 +230,24 @@ pub enum Op {
     AfdFReduceScatter(AfdFCollectiveOp),
     /// AFD A-side cross-EP local HBM reduce-add (Python `AFDCombine`).
     AfdCombine(AfdCombineOp),
+    /// Whole-decode exposed communication from a qualified Kimi graph trace.
+    /// Tag 51 preserves existing v32 encodings. Older readers reject this new tag on decode.
+    KimiK31FusedAllReduce(crate::operators::kimi_fused_allreduce::KimiK31FusedAllReduceOp),
+    /// Whole-decode MoE compute from a qualified Kimi graph trace.
+    /// Tag 52 preserves existing v32 encodings. Older v32 readers reject this new tag on decode.
+    KimiK31FusedMoe(crate::operators::kimi_fused_moe::KimiK31FusedMoeOp),
+    /// Pinned-host embedding gather (zero GPU resident weight bytes, priced over host interconnect).
+    /// Appended at tail (tag 53) to preserve existing v33 bincode indices.
+    HostEmbedding(HostEmbeddingOp),
+    /// Gated Delta Product recurrence op (TRT-LLM Nemotron Shortcut).
+    /// Appended at tail (tag 54) to preserve existing v33 bincode indices.
+    Gdp(GdpOp),
+    /// NVSA context-phase token-sparse attention module (TRT-LLM Nemotron Shortcut).
+    /// Appended at tail (tag 55) to preserve existing v33 bincode indices.
+    NvsaContext(NvsaModuleOp),
+    /// NVSA generation-phase token-sparse attention module (TRT-LLM Nemotron Shortcut).
+    /// Appended at tail (tag 56) to preserve existing v33 bincode indices.
+    NvsaGeneration(NvsaModuleOp),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -312,7 +336,21 @@ impl Op {
     /// `_weight_bytes` WITHOUT the scale_factor multiply); every non-zero
     /// family multiplies its own scale_factor inside its `weight_bytes`.
     pub fn weight_bytes(&self) -> f64 {
-        match self {
+        self.weight_bytes_with_coverage().0
+    }
+
+    // A trace-only MoE op needs its component branch to account for resident
+    // weights. Keep the known bytes and whether they cover the entire subtree.
+    fn weight_bytes_with_coverage(&self) -> (f64, bool) {
+        fn sum(ops: &[Op]) -> (f64, bool) {
+            ops.iter()
+                .map(Op::weight_bytes_with_coverage)
+                .fold((0.0, true), |(total, complete), (bytes, covered)| {
+                    (total + bytes, complete && covered)
+                })
+        }
+
+        let bytes = match self {
             Op::Dsv41Attention(o) => o.weight_bytes(),
             Op::Dsv41Mhc(o) => o.weight_bytes(),
             Op::Dsv41Engram(o) => o.weight_bytes(),
@@ -323,10 +361,13 @@ impl Op {
             Op::Glm53Router(o) => o.weight_bytes(),
             Op::Glm53Ffn(o) => o.weight_bytes(),
             Op::MeasuredComposite(o) => o.weight_bytes,
+            Op::KimiK31FusedAllReduce(_) => 0.0,
+            Op::KimiK31FusedMoe(_) => return (0.0, false),
             Op::Glm53Primitive(o) => o.weight_bytes(),
-            Op::TokenScale(o) => o.op.weight_bytes(),
+            Op::TokenScale(o) => return o.op.weight_bytes_with_coverage(),
             Op::Gemm(o) => o.weights_bytes(),
             Op::Embedding(o) => o.weights_bytes(),
+            Op::HostEmbedding(o) => o.weights_bytes(),
             Op::Moe(o) => o.weight_bytes(),
             Op::MoeExpertCompute(o) => o.weight_bytes(),
             Op::Dsv4MegaMoe(o) => o.weight_bytes(),
@@ -334,20 +375,18 @@ impl Op {
             Op::DsaContext(o) | Op::DsaGeneration(o) => o.weight_bytes(),
             Op::Dsv4Context(o) | Op::Dsv4Generation(o) => o.weight_bytes(),
             Op::FpmForward(o) => o.weight_bytes,
-            // Python FallbackOp.get_weights: primary wins when positive,
-            // else the granular fallback chain sums.
             Op::Fallback(o) => {
-                let primary = o.primary.weight_bytes();
-                if primary > 0.0 {
-                    primary
-                } else {
-                    o.fallback.iter().map(Op::weight_bytes).sum()
+                let (primary, complete) = o.primary.weight_bytes_with_coverage();
+                if (complete && primary > 0.0) || (!complete && o.fallback.is_empty()) {
+                    return (primary, complete);
                 }
+                return sum(&o.fallback);
             }
-            // Python OverlapOp.get_weights: both groups sum (unlike latency's max).
+            // Both overlap groups own resident weights, even when their work overlaps.
             Op::Overlap(o) => {
-                o.group_a.iter().map(Op::weight_bytes).sum::<f64>()
-                    + o.group_b.iter().map(Op::weight_bytes).sum::<f64>()
+                let (a, complete_a) = sum(&o.group_a);
+                let (b, complete_b) = sum(&o.group_b);
+                return (a + b, complete_a && complete_b);
             }
             Op::Elementwise(_)
             | Op::ContextAttention(_)
@@ -368,6 +407,9 @@ impl Op {
             | Op::Mamba2(_)
             | Op::Gdn(_)
             | Op::Kda(_)
+            | Op::Gdp(_)
+            | Op::NvsaContext(_)
+            | Op::NvsaGeneration(_)
             | Op::WideEpContextMla(_)
             | Op::WideEpGenerationMla(_)
             // Python AFD comm ops carry `_weights = 0.0` (orchestration ops
@@ -377,6 +419,40 @@ impl Op {
             | Op::AfdFReduceScatter(_)
             | Op::AfdCombine(_)
             | Op::MoeAllToAll(_) => 0.0,
+        };
+        (bytes, true)
+    }
+
+    /// Peel shape-preserving wrappers around a single primary.
+    pub(super) fn without_identity_wrappers(&self) -> &Op {
+        let mut op = self;
+        loop {
+            op = match op {
+                Op::TokenScale(scale)
+                    if scale.numerator != 0 && scale.numerator == scale.denominator =>
+                {
+                    &scale.op
+                }
+                Op::Overlap(group) => match (group.group_a.as_slice(), group.group_b.as_slice()) {
+                    ([only], []) | ([], [only]) => only,
+                    _ => return op,
+                },
+                _ => return op,
+            };
+        }
+    }
+
+    pub(crate) fn child_groups(&self) -> [&[Op]; 2] {
+        match self {
+            Op::Fallback(o) => [std::slice::from_ref(o.primary.as_ref()), &o.fallback],
+            Op::Overlap(o) => [&o.group_a, &o.group_b],
+            Op::TokenScale(o) => [std::slice::from_ref(o.op.as_ref()), &[]],
+            Op::Dsv41Stage(o) => [&o.children, &[]],
+            Op::FpmForward(o) => [&o.sol_ops, &[]],
+            Op::Glm53Attention(o) => [&o.measured, &[]],
+            Op::Glm53Ffn(o) => [&o.children, &o.measured],
+            Op::Glm53Primitive(o) => [&o.children, &o.measured],
+            _ => [&[], &[]],
         }
     }
 
@@ -395,10 +471,13 @@ impl Op {
             Op::Glm53Router(o) => &o.name,
             Op::Glm53Ffn(o) => &o.name,
             Op::MeasuredComposite(o) => &o.name,
+            Op::KimiK31FusedAllReduce(o) => &o.name,
+            Op::KimiK31FusedMoe(o) => &o.name,
             Op::Glm53Primitive(o) => &o.name,
             Op::TokenScale(o) => o.op.name(),
             Op::Gemm(o) => &o.name,
             Op::Embedding(o) => &o.name,
+            Op::HostEmbedding(o) => &o.name,
             Op::Elementwise(o) => &o.name,
             Op::ContextAttention(o) => &o.name,
             Op::GenerationAttention(o) => &o.name,
@@ -430,6 +509,8 @@ impl Op {
             Op::Fallback(o) => &o.name,
             Op::Dsv4MegaMoe(o) => &o.name,
             Op::Kda(o) => &o.name,
+            Op::Gdp(o) => &o.name,
+            Op::NvsaContext(o) | Op::NvsaGeneration(o) => &o.name,
             Op::MoeAllToAll(o) => &o.name,
             Op::MoeExpertCompute(o) => &o.name,
             Op::AfdTransfer(o) => &o.name,
@@ -454,10 +535,13 @@ impl Op {
             Op::Glm53Router(o) => o.name = name,
             Op::Glm53Ffn(o) => o.name = name,
             Op::MeasuredComposite(o) => o.name = name,
+            Op::KimiK31FusedAllReduce(o) => o.name = name,
+            Op::KimiK31FusedMoe(o) => o.name = name,
             Op::Glm53Primitive(o) => o.name = name,
             Op::TokenScale(o) => o.op.set_name(name),
             Op::Gemm(o) => o.name = name,
             Op::Embedding(o) => o.name = name,
+            Op::HostEmbedding(o) => o.name = name,
             Op::Elementwise(o) => o.name = name,
             Op::ContextAttention(o) => o.name = name,
             Op::GenerationAttention(o) => o.name = name,
@@ -489,6 +573,8 @@ impl Op {
             Op::Fallback(o) => o.name = name,
             Op::Dsv4MegaMoe(o) => o.name = name,
             Op::Kda(o) => o.name = name,
+            Op::Gdp(o) => o.name = name,
+            Op::NvsaContext(o) | Op::NvsaGeneration(o) => o.name = name,
             Op::MoeAllToAll(o) => o.name = name,
             Op::MoeExpertCompute(o) => o.name = name,
             Op::AfdTransfer(o) => o.name = name,
@@ -503,8 +589,11 @@ impl Op {
         match self {
             Op::TokenScale(o) => o.op.set_scale_factor(scale_factor),
             Op::MeasuredComposite(o) => o.scale_factor = scale_factor,
+            Op::KimiK31FusedAllReduce(o) => o.scale_factor = scale_factor,
+            Op::KimiK31FusedMoe(o) => o.scale_factor = scale_factor,
             Op::Gemm(o) => o.scale_factor = scale_factor,
             Op::Embedding(o) => o.scale_factor = scale_factor,
+            Op::HostEmbedding(o) => o.scale_factor = scale_factor,
             Op::Elementwise(o) => o.scale_factor = scale_factor,
             Op::ContextAttention(o) => o.scale_factor = scale_factor,
             Op::GenerationAttention(o) => o.scale_factor = scale_factor,
@@ -548,6 +637,8 @@ impl Op {
             | Op::Glm53Primitive(_) => {}
             Op::Dsv4MegaMoe(o) => o.scale_factor = scale_factor,
             Op::Kda(o) => o.scale_factor = scale_factor,
+            Op::Gdp(o) => o.scale_factor = scale_factor,
+            Op::NvsaContext(o) | Op::NvsaGeneration(o) => o.scale_factor = scale_factor,
             Op::MoeAllToAll(o) => o.scale_factor = scale_factor,
             Op::MoeExpertCompute(o) => o.scale_factor = scale_factor,
             Op::AfdTransfer(o) => o.scale_factor = scale_factor,
@@ -566,6 +657,7 @@ impl Op {
             Op::TokenScale(o) => o.op.seq_split(),
             Op::Gemm(o) => o.seq_split,
             Op::Embedding(o) => o.seq_split,
+            Op::HostEmbedding(o) => o.seq_split,
             Op::Elementwise(o) => o.seq_split,
             Op::CustomAllReduce(o) => o.seq_split,
             Op::Nccl(o) => o.seq_split,
@@ -588,14 +680,20 @@ impl Op {
     /// they are classified by their explicit phase instead (see
     /// [`Self::is_glm53_attention`]).
     pub fn is_context_attention(&self) -> bool {
-        self.is_glm53_attention(true) || self.name() == "context_attention"
+        self.is_glm53_attention(true)
+            || matches!(self, Op::NvsaContext(_))
+            || matches!(self, Op::Gdp(o) if o.phase == "context")
+            || self.name() == "context_attention"
     }
 
     /// True if this op's name matches Python's mix-step filter for the
     /// generation-attention bucket (`"generation_attention"`), or it is a
-    /// generation-phase GLM-5.3-Flash attention op.
+    /// generation-phase GLM-5.3-Flash, NVSA, or GDP op.
     pub fn is_generation_attention(&self) -> bool {
-        self.is_glm53_attention(false) || self.name() == "generation_attention"
+        self.is_glm53_attention(false)
+            || matches!(self, Op::NvsaGeneration(_))
+            || matches!(self, Op::Gdp(o) if o.phase != "context")
+            || self.name() == "generation_attention"
     }
 
     /// GLM-5.3-Flash per-layer attention of the given phase. Mixed steps must
@@ -605,19 +703,21 @@ impl Op {
         matches!(self, Op::Glm53Attention(o) if o.is_context == context)
     }
 
-    /// Identifies the logits projection GEMM by name. Python special-cases
-    /// `logits_gemm` in `_run_context_phase` to use `x=batch_size` instead
-    /// of `x=batch_size * effective_isl`.
+    /// Identifies per-request logits ops by name. Context walks price these at
+    /// `x=batch_size` instead of `x=batch_size * effective_isl` because the
+    /// logits projection and its vocab all-gather produce one row per request.
     pub fn is_logits_gemm(&self) -> bool {
         match self {
             Op::TokenScale(o) => o.op.is_logits_gemm(),
-            _ => matches!(self, Op::Gemm(_)) && self.name().contains("logits_gemm"),
+            Op::Gemm(_) => self.name().contains("logits_gemm"),
+            Op::Nccl(_) => self.name().contains("logits_ag"),
+            _ => false,
         }
     }
 
     /// The one runtime field [`Self::query`] reads for this op, when it reads
-    /// only one: its result is then a pure function of that field, so equal
-    /// values price identically whatever the rest of the context holds. A
+    /// only one apart from a possible global token count: its result is a
+    /// pure function of those values. A
     /// composite qualifies when every member reads the same field: an overlap
     /// or fallback queries its members at its own context, and a token scale
     /// queries its op at a scaled one. A token scale that scales up has no
@@ -642,6 +742,7 @@ impl Op {
             | Op::Glm53Router(_)
             | Op::Gemm(_)
             | Op::Embedding(_)
+            | Op::HostEmbedding(_)
             | Op::Elementwise(_)
             | Op::Moe(_)
             | Op::MoeDispatch(_)
@@ -657,6 +758,45 @@ impl Op {
         }
     }
 
+    pub(crate) fn uses_global_num_tokens(&self) -> bool {
+        match self {
+            Op::Moe(op) => op.attention_dp_size > 1,
+            Op::MoeExpertCompute(op) => op.attention_dp_size > 1,
+            Op::Dsv41Stage(stage) => stage.children.iter().any(Op::uses_global_num_tokens),
+            Op::TokenScale(op) => op.op.uses_global_num_tokens(),
+            Op::Overlap(op) => op
+                .group_a
+                .iter()
+                .chain(&op.group_b)
+                .any(Op::uses_global_num_tokens),
+            Op::Fallback(op) => {
+                op.primary.uses_global_num_tokens()
+                    || op.fallback.iter().any(Op::uses_global_num_tokens)
+            }
+            _ => false,
+        }
+    }
+
+    /// True if this op has a masked-MoE CUDA-graph lane that must switch to
+    /// eager execution for an uncaptured decode batch.
+    pub(crate) fn uses_eager_decode_lane(&self) -> bool {
+        match self {
+            Op::Moe(op) => op.moe_kernel_source.as_deref() == Some("flashinfer_masked_nvfp4_graph"),
+            Op::TokenScale(op) => op.op.uses_eager_decode_lane(),
+            Op::Overlap(op) => op
+                .group_a
+                .iter()
+                .chain(&op.group_b)
+                .any(Op::uses_eager_decode_lane),
+            Op::Fallback(op) => {
+                op.primary.uses_eager_decode_lane()
+                    || op.fallback.iter().any(Op::uses_eager_decode_lane)
+            }
+            Op::Dsv41Stage(stage) => stage.children.iter().any(Op::uses_eager_decode_lane),
+            _ => false,
+        }
+    }
+
     /// Query this op with the given runtime. Returns the scaled latency
     /// from the underlying op's `query` method.
     pub fn query(
@@ -664,6 +804,34 @@ impl Op {
         db: &PerfDatabase,
         ctx: &RuntimeContext,
     ) -> Result<PerformanceResult, AicError> {
+        self.query_with_decode_history(db, ctx, ctx.s.saturating_sub(1))
+    }
+
+    /// The Kimi graph is indexed by KV history before the decode token.
+    /// Component operators retain the caller's sequence-length convention.
+    pub(crate) fn query_with_decode_history(
+        &self,
+        db: &PerfDatabase,
+        ctx: &RuntimeContext,
+        past: u32,
+    ) -> Result<PerformanceResult, AicError> {
+        // A validated graph trace has no roofline. Report the miss at the leaf
+        // so compound primaries select their nearest effective component fallback.
+        if db.database_mode == crate::common::enums::DatabaseMode::SolFull
+            && let Some(validation) = match self {
+                Op::KimiK31FusedAllReduce(curve) => {
+                    Some(curve.validate_database(&db.silicon_view()))
+                }
+                Op::KimiK31FusedMoe(curve) => Some(curve.validate_database(&db.silicon_view())),
+                _ => None,
+            }
+        {
+            validation?;
+            return Err(AicError::PerfDatabase(format!(
+                "{} graph calibration has no SOL roofline",
+                self.name()
+            )));
+        }
         match self {
             Op::Dsv41Attention(op) => op.query(db, ctx),
             Op::Dsv41Mhc(op) => op.query(db, ctx.num_tokens),
@@ -675,17 +843,24 @@ impl Op {
             Op::Glm53Router(op) => op.query(db, ctx.num_tokens),
             Op::Glm53Ffn(op) => op.query(db, ctx),
             Op::MeasuredComposite(op) => op.query(db, ctx),
+            Op::KimiK31FusedAllReduce(op) => op.query(db, &RuntimeContext { s: past, ..*ctx }),
+            Op::KimiK31FusedMoe(op) => op.query(db, &RuntimeContext { s: past, ..*ctx }),
             Op::Glm53Primitive(op) => op.query(db, ctx),
             Op::TokenScale(op) => {
                 let scaled = RuntimeContext {
                     batch_size: op.scale_tokens(ctx.batch_size)?,
                     num_tokens: op.scale_tokens(ctx.num_tokens)?,
+                    global_num_tokens: ctx
+                        .global_num_tokens
+                        .map(|n| op.scale_tokens(n))
+                        .transpose()?,
                     ..*ctx
                 };
-                op.op.query(db, &scaled)
+                op.op.query_with_decode_history(db, &scaled, past)
             }
             Op::Gemm(op) => op.query(db, ctx.num_tokens, None),
             Op::Embedding(op) => op.query(db, ctx.num_tokens),
+            Op::HostEmbedding(op) => op.query(db, ctx.num_tokens),
             Op::Elementwise(op) => op.query(db, ctx.num_tokens),
             Op::ContextAttention(op) => op.query(
                 db,
@@ -710,7 +885,12 @@ impl Op {
             // op's per-request count, which is `batch_size`). Pass
             // `ctx.batch_size`, not `ctx.num_tokens`.
             Op::MlaBmm(op) => op.query(db, ctx.batch_size),
-            Op::Moe(op) => op.query(db, ctx.num_tokens),
+            Op::Moe(op) => op.query_with_execution_lane(
+                db,
+                ctx.num_tokens,
+                ctx.global_num_tokens,
+                ctx.eager_decode,
+            ),
             Op::MoeDispatch(op) => op.query(db, ctx.num_tokens),
             Op::CustomAllReduce(op) => op.query(db, ctx.num_tokens),
             Op::Nccl(op) => op.query(db, ctx.num_tokens),
@@ -743,11 +923,11 @@ impl Op {
                 // legs) source-NEUTRAL instead of poisoning the tag to Mixed.
                 let mut total_a = PerformanceResult::new(0.0, Source::Empirical);
                 for inner in &op.group_a {
-                    total_a = total_a.plus(inner.query(db, ctx)?);
+                    total_a = total_a.plus(inner.query_with_decode_history(db, ctx, past)?);
                 }
                 let mut total_b = PerformanceResult::new(0.0, Source::Empirical);
                 for inner in &op.group_b {
-                    total_b = total_b.plus(inner.query(db, ctx)?);
+                    total_b = total_b.plus(inner.query_with_decode_history(db, ctx, past)?);
                 }
                 let latency_ms = total_a.latency_ms.max(total_b.latency_ms);
                 let energy_wms = total_a.energy_wms + total_b.energy_wms;
@@ -780,7 +960,7 @@ impl Op {
                     } else {
                         db
                     };
-                match op.primary.query(primary_db, ctx) {
+                match op.primary.query_with_decode_history(primary_db, ctx, past) {
                     // Primary result passes through verbatim — its energy
                     // rides along (Python returns `self._primary.query(...)`).
                     Ok(r) => Ok(r),
@@ -794,11 +974,16 @@ impl Op {
                         // `plus`'s zero-identity rule.
                         let mut total = PerformanceResult::new(0.0, Source::Empirical);
                         for inner in &op.fallback {
-                            total = total.plus(inner.query(db, ctx)?);
+                            total = total.plus(inner.query_with_decode_history(db, ctx, past)?);
                         }
-                        // `with_energy` (sol: None) keeps the pre-existing
-                        // composed-result behavior: only the SOURCE semantics
-                        // change in this fix, not the SOL decomposition.
+                        // Keep the complete component roofline for the trace's diagnostic.
+                        if db.database_mode == crate::common::enums::DatabaseMode::SolFull
+                            && crate::operators::kimi_fused_allreduce::needs_component_fallback(
+                                &op.primary,
+                            )
+                        {
+                            return Ok(total.clamp_non_negative());
+                        }
                         Ok(PerformanceResult::with_energy(
                             total.latency_ms,
                             total.energy_wms,
@@ -817,13 +1002,18 @@ impl Op {
             // Like Gdn: the op derives its phase coordinates internally
             // (verify divides the (nextn+1)-scaled batch by draft_tokens).
             Op::Kda(op) => op.query(db, ctx.batch_size, ctx.s),
+            Op::Gdp(op) => op.query(db, ctx.batch_size, ctx.s),
+            Op::NvsaContext(op) => op.query(db, true, ctx.batch_size, ctx.s, ctx.prefix),
+            Op::NvsaGeneration(op) => op.query(db, false, ctx.batch_size, ctx.s, 0),
             // Both large-EP ops take Python's `x` (moe_comm.py:657, :1291) —
             // the same per-rank token count every other compute/comm op gets.
             // The per-op token rescaling (`// attention_tp_size` for the comm
             // side, `* attention_dp_size` for the compute side) happens INSIDE
             // each `query`, exactly where Python does it.
             Op::MoeAllToAll(op) => op.query(db, ctx.num_tokens),
-            Op::MoeExpertCompute(op) => op.query(db, ctx.num_tokens),
+            Op::MoeExpertCompute(op) => {
+                op.query_with_global_tokens(db, ctx.num_tokens, ctx.global_num_tokens)
+            }
             // AFD comm ops: `num_tokens` is Python's kwargs `x` — the token
             // count held by a single A-rank (the session/model layer passes
             // `afd_a_batch_tokens`, not a per-rank GEMM token count).

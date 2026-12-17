@@ -39,10 +39,11 @@ from collector.fpm_forward.planner import (
     backend_identity_columns,
     build_collection_plan,
 )
+from collector.fpm_forward.runner import RUNTIME_ENV_FILENAME, _render_cell
 from collector.fpm_forward.topology import enumerate_fpm_topologies
 from collector.fpm_forward.types import ParallelTopology
 
-from aisim.sdk.utils import HuggingFaceDownloadError
+from aisim_core.sdk.utils import HuggingFaceDownloadError
 
 pytestmark = pytest.mark.unit
 
@@ -1651,13 +1652,19 @@ def test_collector_cache_layout_markers_match_config_intake_for_packaged_configs
         else:
             # The rule for unrecognized architectures stays in intake; AIC model families handle them here.
             assert capability.template_id != GENERIC_RUNTIME_TEMPLATE_ID, name
+    # AISim does not distribute the Kimi-K3 and MiniMax-M3 configurations: they count where they were restored.
+    present = {path.name.removesuffix("_config.json") for path in _MODEL_CONFIGS.glob("*_config.json")}
     assert {
         "zai-org--GLM-5.3-Flash",
         "moonshotai--Kimi-K3",
         "nvidia--NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
         "Qwen--Qwen3.5-27B",
-    } <= detected
-    assert {"Qwen--Qwen3-VL-8B-Instruct", "XiaomiMiMo--MiMo-7B-Base", "MiniMaxAI--MiniMax-M3"} <= unrecognized_only
+    } & present <= detected
+    assert {
+        "Qwen--Qwen3-VL-8B-Instruct",
+        "XiaomiMiMo--MiMo-7B-Base",
+        "MiniMaxAI--MiniMax-M3",
+    } & present <= unrecognized_only
 
 
 def _packaged_config(name):
@@ -2049,18 +2056,19 @@ def _gemma4_without_decoder_layers():
     ("document", "problem"),
     [
         (
-            {**_packaged_config("google--gemma-4-26B-A4B"), "vision_config": "x"},
+            lambda: {**_packaged_config("google--gemma-4-26B-A4B"), "vision_config": "x"},
             "Gemma4ForConditionalGeneration: ValueError: Expected 'vision_config' to be a dict for "
             "architecture Gemma4ForConditionalGeneration, got str",
         ),
         (
-            {**_packaged_config("meta-llama--Llama-4-Scout-17B-16E-Instruct"), "vision_config": {}},
+            # Read inside the test: AISim does not distribute this configuration, so it may be absent.
+            lambda: {**_packaged_config("meta-llama--Llama-4-Scout-17B-16E-Instruct"), "vision_config": {}},
             "Llama4ForConditionalGeneration: ValueError: Llama 4 vision_config is missing required fields: "
             "hidden_size, num_hidden_layers, num_attention_heads, num_channels, intermediate_size, image_size, "
             "patch_size, pixel_shuffle_ratio, projector_input_dim, projector_output_dim, vision_output_dim",
         ),
         (
-            _gemma4_without_decoder_layers(),
+            _gemma4_without_decoder_layers,
             "Gemma4ForConditionalGeneration: ValueError: Model config must define 'num_hidden_layers' or "
             "a parseable layer pattern.",
         ),
@@ -2073,7 +2081,7 @@ def test_render_refuses_a_registered_wrapper_that_the_parser_refuses_with_the_pa
     # The parser reads the wrapper with its vision fields. In the two vision cases the decoder alone would parse, or
     # fail for another field; in the third case the decoder alone fails for the same field.
     path = tmp_path / "config.json"
-    path.write_text(json.dumps(document))
+    path.write_text(json.dumps(document()))
     with pytest.raises(ValueError) as error:
         load_model_config(str(path)).parsed_payload()
     assert str(error.value) == f"the config parser refuses the HF config of the supported architecture {problem}"
@@ -2179,7 +2187,7 @@ def test_render_keeps_the_decoder_geometry_of_a_registered_wrapper_whose_decoder
     assert parsed["raw_config"]["linear_attn_config"]
     # Rendering dimensions do not qualify a scalar allocator for its separate
     # token/state pools. Keep that allocation refusal intact.
-    from aisim.sdk.memory import NaiveKVCacheEstimator
+    from aisim_core.sdk.memory import NaiveKVCacheEstimator
 
     with pytest.raises(ValueError, match="token and recurrent-state pools"):
         NaiveKVCacheEstimator.from_hf_config(parsed["raw_config"], tp_size=1, pp_size=1)
@@ -2313,7 +2321,7 @@ def test_explicit_real_config_keeps_unregistered_fp8_moe_bootstrap(monkeypatch, 
 def test_huggingface_config_is_used_when_model_is_not_in_aic_cache(monkeypatch):
     calls = []
 
-    def download(model_path, filename, *, raise_on_404):
+    def download(model_path, filename, *, raise_on_404, files=None):
         calls.append((model_path, filename, raise_on_404))
         if filename == "config.json":
             return _unknown_fp8_moe_config()
@@ -2329,6 +2337,125 @@ def test_huggingface_config_is_used_when_model_is_not_in_aic_cache(monkeypatch):
         ("new-org/New-MoE-Model", "config.json", True),
         ("new-org/New-MoE-Model", "hf_quant_config.json", False),
     ]
+
+
+def test_huggingface_config_and_quant_metadata_come_from_one_commit(monkeypatch, tmp_path):
+    """A refresh that moves the cached pin between the two reads must not pair one commit's geometry with
+    another commit's quantization metadata."""
+    from collector.fpm_forward import model_capability
+
+    from aisim_core.sdk import hf_model_files
+
+    repo, sha_a, sha_b = "new-org/New-MoE-Model", "a" * 40, "b" * 40
+    files = {
+        (sha_a, "config.json"): _unknown_fp8_moe_config(),
+        (sha_a, "hf_quant_config.json"): {"quantization": {"quant_algo": "FP8"}},
+        (sha_b, "config.json"): {**_unknown_fp8_moe_config(), "hidden_size": 1},
+        (sha_b, "hf_quant_config.json"): {"quantization": {"quant_algo": "NVFP4"}},
+    }
+
+    class Hub:
+        def resolve_revision(self, _repo, _revision):
+            return sha_a
+
+        def read_file(self, _repo, sha, filename):
+            data = files.get((sha, filename))
+            return None if data is None else json.dumps(data).encode()
+
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
+    monkeypatch.delenv("AISIM_DATA_OFFLINE", raising=False)
+    monkeypatch.setattr(hf_model_files, "make_transport", Hub)
+    read = model_capability._download_hf_json
+
+    def download_then_refresh(model_path, filename, **kwargs):
+        data = read(model_path, filename, **kwargs)
+        if filename == "config.json":
+            hf_model_files.ModelFileCache().pin(repo, "main", sha_b, replace=True)  # a concurrent refresh
+        return data
+
+    monkeypatch.setattr(model_capability, "_download_hf_json", download_then_refresh)
+
+    resolved = load_model_config(repo)
+
+    assert resolved.payload["hidden_size"] == _unknown_fp8_moe_config()["hidden_size"]
+    assert resolved.payload["hf_quant_config"]["quantization"]["quant_algo"] == "FP8"
+
+
+def test_a_rejected_huggingface_commit_is_not_pinned(monkeypatch, tmp_path):
+    """A commit whose sidecar contradicts its inline quantization is rejected without being pinned, so a retry
+    after main moves to a corrected commit reads that commit."""
+    from aisim_core.sdk import hf_model_files
+
+    repo, sha_a, sha_b = "new-org/New-MoE-Model", "a" * 40, "b" * 40
+    quant = {"quantization": {"quant_algo": "FP8"}}
+    files = {
+        (sha_a, "config.json"): {**_unknown_fp8_moe_config(), "hf_quant_config": {"quantization": {}}},
+        (sha_a, "hf_quant_config.json"): quant,
+        (sha_b, "config.json"): _unknown_fp8_moe_config(),
+        (sha_b, "hf_quant_config.json"): quant,
+    }
+    head = {"main": sha_a}
+
+    class Hub:
+        def resolve_revision(self, _repo, revision):
+            return head[revision]
+
+        def read_file(self, _repo, sha, filename):
+            data = files.get((sha, filename))
+            return None if data is None else json.dumps(data).encode()
+
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
+    monkeypatch.delenv("AISIM_DATA_OFFLINE", raising=False)
+    monkeypatch.setattr(hf_model_files, "make_transport", Hub)
+
+    with pytest.raises(ValueError, match="conflicting inline hf_quant_config"):
+        load_model_config(repo)
+    assert hf_model_files.ModelFileCache().pinned(repo, "main") is None
+
+    head["main"] = sha_b
+    resolved = load_model_config(repo)
+    assert resolved.payload["hf_quant_config"] == quant
+    assert hf_model_files.ModelFileCache().pinned(repo, "main") == sha_b
+
+
+def test_a_huggingface_commit_the_render_parse_rejects_is_not_pinned(monkeypatch, tmp_path):
+    from aisim_core.sdk import hf_model_files
+
+    repo, sha_a, sha_b = "new-org/Llama-Clone", "a" * 40, "b" * 40
+    complete = {
+        "architectures": ["LlamaForCausalLM"],
+        "num_hidden_layers": 2,
+        "num_key_value_heads": 2,
+        "hidden_size": 64,
+        "num_attention_heads": 4,
+        "intermediate_size": 128,
+        "vocab_size": 256,
+        "max_position_embeddings": 512,
+    }
+    files = {(sha_a, "config.json"): {k: v for k, v in complete.items() if k != "num_attention_heads"}}
+    files[(sha_b, "config.json")] = complete
+    head = {"main": sha_a}
+
+    class Hub:
+        def resolve_revision(self, _repo, revision):
+            return head[revision]
+
+        def read_file(self, _repo, sha, filename):
+            data = files.get((sha, filename))
+            return None if data is None else json.dumps(data).encode()
+
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
+    monkeypatch.delenv("AISIM_DATA_OFFLINE", raising=False)
+    monkeypatch.setattr(hf_model_files, "make_transport", Hub)
+
+    rejected = load_model_config(repo)
+    with pytest.raises(ValueError):
+        rejected.parsed_payload()
+    assert hf_model_files.ModelFileCache().pinned(repo, "main") is None
+
+    head["main"] = sha_b
+    assert load_model_config(repo).parsed_payload()["architecture"] == "LlamaForCausalLM"
+    assert hf_model_files.ModelFileCache().pinned(repo, "main") == sha_b
 
 
 def test_unresolvable_model_config_fails_loudly(monkeypatch):
@@ -2372,7 +2499,7 @@ def test_empty_base_config_with_sibling_quant_config_is_rejected(tmp_path):
 
 
 def test_empty_huggingface_config_with_quant_config_is_rejected(monkeypatch):
-    def download(_model_path, filename, *, raise_on_404):
+    def download(_model_path, filename, *, raise_on_404, files=None):
         if filename == "config.json":
             return {}
         return {"quantization": {"quant_algo": "FP8"}}
@@ -2460,6 +2587,74 @@ def test_model_config_content_changes_the_frozen_plan_hash(monkeypatch, tmp_path
     assert first_plan.capability.model_config.sha256 != second_plan.capability.model_config.sha256
     assert first_plan.sha256 != second_plan.sha256
     assert first_plan.sha256 == same_content_plan.sha256
+
+
+@pytest.mark.parametrize(
+    ("backend", "is_moe", "declaration", "expected"),
+    [
+        ("vllm", True, None, "sharegpt_chain"),
+        ("vllm", True, "extra_env", "random"),
+        ("vllm", True, "worker_extra_pod_spec", "random"),
+        ("vllm", False, None, None),
+        ("sglang", True, None, "''"),
+    ],
+)
+def test_prefill_content_default(monkeypatch, tmp_path, backend, is_moe, declaration, expected):
+    config_path = tmp_path / "config.json"
+    config = _unknown_fp8_moe_config()
+    if not is_moe:
+        del config["n_routed_experts"]
+    config_path.write_text(json.dumps(config))
+
+    def unavailable(*_args, **_kwargs):
+        raise RuntimeError("memory estimate intentionally unavailable")
+
+    monkeypatch.setattr(
+        "collector.fpm_forward.memory_admission.KVCacheEstimator.from_request",
+        unavailable,
+    )
+    name = "DYN_BENCH_PREFILL_CONTENT"
+    entries = [{"name": name, "value": "random"}]
+    overrides = {}
+    if declaration == "extra_env":
+        overrides = {"K8sConfig": {"extra_env": entries}}
+    elif declaration == "worker_extra_pod_spec":
+        overrides = {"K8sConfig": {"worker_extra_pod_spec": {"mainContainer": {"env": entries}}}}
+    elif backend == "sglang":
+        overrides = {"K8sConfig": {"k8s_image": "lmsysorg/sglang:v0.5.23"}}
+    common = {
+        "backend": backend,
+        "model_path": "test-org/runtime-only-model",
+        "model_architecture": "NewMoeDsaForCausalLM",
+        "system": "b200_sxm",
+        "selected_ops": {"attention_context", "attention_generation"},
+        "options": FPMCollectionOptions.from_args(_args(backend=backend, fpm_prefill_cudagraph_policy="runtime")),
+        "model_config_path": str(config_path),
+        "generator_overrides": overrides,
+        "collector_config": (
+            {"aic_database_version": "0.5.23", "runtime_backend_version": "0.5.23"}
+            if backend == "sglang"
+            else {"aic_database_version": "0.27.0"}
+        ),
+    }
+    plan = build_collection_plan(**common)
+
+    assert plan.capability.is_moe is is_moe
+    default_content = "sharegpt_chain" if expected == "sharegpt_chain" else None
+    assert plan.to_dict()["options"].get("default_prefill_content") == default_content
+    _render_cell(plan, plan.cells[0], tmp_path, overrides)
+    startup = expected if backend == "vllm" and declaration != "worker_extra_pod_spec" else None
+    for filename, content in ((RUNTIME_ENV_FILENAME, startup), ("run.sh", expected)):
+        exports = (tmp_path / filename).read_text().splitlines()
+        assert [line for line in exports if line.startswith(f"export {name}=")] == (
+            [] if content is None else [f"export {name}={content}"]
+        )
+
+    # Rebuild with the same inputs and the previous default to isolate its effect on plan identity.
+    monkeypatch.setattr(FPMCollectionOptions, "resolve_prefill_content", lambda self, **kwargs: self)
+    previous = build_collection_plan(**common)
+    assert "default_prefill_content" not in previous.to_dict()["options"]
+    assert (plan.sha256 != previous.sha256) is (default_content is not None)
 
 
 def test_unregistered_dense_model_keeps_gqa_bootstrap_template(tmp_path):
@@ -3719,6 +3914,44 @@ def _args_plan():
             prefill_sampling=PrefillSamplingProfile.build(max_isl=8192, max_batch_size=None),
         ),
     )
+
+
+@pytest.mark.parametrize(
+    "architecture,disabled",
+    [("Qwen3_5ForConditionalGeneration", False), ("Qwen3_5ForCausalLM", False), ("LlamaForCausalLM", True)],
+)
+@pytest.mark.parametrize("worker_type", [None, "aggregated", "prefill", "decode"])
+def test_v033_dense_decode_cache_layout(architecture, disabled, worker_type):
+    from dataclasses import replace
+
+    from collector.fpm_forward.config import collection_phases
+    from collector.fpm_forward.runner import _cell_generator_overrides, _configured_sampling_metadata
+
+    plan = _args_plan()
+    plan.capability = SimpleNamespace(architecture=architecture)
+    plan.runtime_backend_version = "0.33.0"
+    plan.options.worker_type = worker_type
+    disabled = disabled or worker_type in ("prefill", "decode")
+    for phase in collection_phases(worker_type):
+        cell = _args_cell(phase, "tp")
+        args = _cell_generator_overrides(plan, cell, {})["params"]["agg"]["extra_cli_args"]
+        assert ("--no-enable-prefix-caching" in args) == (phase == "decode" and disabled)
+        if phase == "decode":
+            assert _configured_sampling_metadata(plan, cell, smoke=False)["decode_prefix_caching"] == (
+                "disabled" if disabled else "enabled"
+            )
+            if worker_type == "decode":
+                policy = {"params": {"agg": {"extra_cli_args": ["--no-enable-prefix-caching"]}}}
+                explicit = replace(cell, backend_policy=BackendPolicy("explicit", policy, {}))
+                assert (
+                    "--no-enable-prefix-caching"
+                    in _cell_generator_overrides(plan, explicit, {})["params"]["agg"]["extra_cli_args"]
+                )
+        if not disabled:
+            policy = {"params": {"agg": {"extra_cli_args": ["--no-enable-prefix-caching"]}}}
+            cell = replace(_args_cell(phase, "tp"), backend_policy=BackendPolicy("explicit", policy, {}))
+            with pytest.raises(ValueError, match="native cache layout"):
+                _cell_generator_overrides(plan, cell, {})
 
 
 def _cell_cli_args(workload_kind: str, parallel_strategy: str = "tep") -> list[str]:

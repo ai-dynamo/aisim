@@ -26,6 +26,88 @@ except m.PackageNotFoundError:
     pass
 print("AISIM_RUNTIME_VERSION=" + json.dumps(result, sort_keys=True))
 """
+# A cold pull of a multi-GB serving image (about 11.5 GB for a vLLM runtime)
+# can take several minutes before the metadata probe even starts.
+PROBE_TIMEOUT_ENV = "AISIM_RUNTIME_PROBE_TIMEOUT_SECONDS"
+_DEFAULT_PROBE_TIMEOUT_SECONDS = 900
+_IMAGE_PULL_FAILURES = {"ErrImagePull", "ImagePullBackOff", "InvalidImageName", "ErrImageNeverPull"}
+_STARTING = {"ContainerCreating", "PodInitializing"}
+_KUBERNETES_ARCH = {"x86_64": "amd64", "amd64": "amd64", "arm64": "arm64", "aarch64": "arm64"}
+# These aliases identify the profile's exact GPU product. Other family aliases
+# can share architecture/tolerations, but cannot share a product node selector.
+_PROBE_PRODUCT_ALIASES = {
+    "h100_sxm": "h100",
+    "h200_sxm": "h200",
+    "h20_3e": "h20",
+    "b200_sxm": "b200",
+    "gb200_sxm": "gb200",
+    "rtx_pro_6000_server": "sm120",
+}
+
+
+def _probe_timeout_seconds() -> int:
+    raw = os.environ.get(PROBE_TIMEOUT_ENV)
+    if raw is None:
+        return _DEFAULT_PROBE_TIMEOUT_SECONDS
+    if not re.fullmatch(r"[1-9][0-9]{0,4}", raw.strip()):
+        raise ValueError(f"{PROBE_TIMEOUT_ENV} must be a positive integer number of seconds")
+    return int(raw)
+
+
+def _probe_scheduling(gpu: str | None) -> tuple[dict[str, str], list[dict]]:
+    """Return the target hardware's node selector and tolerations for the probe Pod.
+
+    The probe must run on a node that can execute the collection image: an
+    arm64-only digest never starts on an amd64 node of a mixed-arch cluster.
+    An exact product selector also pre-pulls the image on the worker nodes.
+    Family aliases retain architecture without selecting a different product.
+    """
+    if not gpu:
+        return {}, []
+    import yaml
+
+    from aisim.generator.facts import request_resolution
+
+    facts = Path(request_resolution.__file__).with_name("hardware.yaml")
+    profiles = (yaml.safe_load(facts.read_text(encoding="utf-8")) or {}).get("profiles") or {}
+    hardware_key = request_resolution.hardware_key_for_system(gpu)
+    profile = profiles.get(hardware_key)
+    if not isinstance(profile, dict):
+        return {}, []
+    selector = {}
+    arch = _KUBERNETES_ARCH.get(str(profile.get("arch") or "").lower())
+    if arch:
+        selector["kubernetes.io/arch"] = arch
+    if _PROBE_PRODUCT_ALIASES.get(gpu, gpu) == hardware_key:
+        selector.update({str(key): str(value) for key, value in (profile.get("node_selector") or {}).items()})
+    tolerations = [dict(item) for item in profile.get("tolerations") or ()]
+    if selector:
+        # This GPU-free Pod does not benefit from admission's GPU-request
+        # toleration, even when its selector places it on a tainted GPU node.
+        gpu_toleration = {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
+        if gpu_toleration not in tolerations:
+            tolerations.append(gpu_toleration)
+    return selector, tolerations
+
+
+def _probe_wait_headline(status: dict, image: str, timeout: int) -> str | None:
+    """Name the startup state that stopped the probe, beyond a generic wait timeout."""
+    containers = status.get("initContainerStatuses", []) + status.get("containerStatuses", [])
+    waiting = {item.get("state", {}).get("waiting", {}).get("reason") for item in containers}
+    if waiting & _IMAGE_PULL_FAILURES:
+        return f"runtime version probe could not pull image {image}"
+    conditions = status.get("conditions", [])
+    if any(item.get("type") == "PodScheduled" and item.get("status") == "False" for item in conditions):
+        return (
+            "runtime version probe Pod could not be scheduled; check that a node matches the target hardware "
+            "node selector and tolerations and the image architecture"
+        )
+    if waiting & _STARTING or (status.get("phase") == "Pending" and not containers):
+        return (
+            f"runtime version probe image {image} was still pulling or starting after {timeout}s; pre-pull the "
+            f"image on the target nodes or raise {PROBE_TIMEOUT_ENV}"
+        )
+    return None
 
 
 def _redact_diagnostic(
@@ -72,7 +154,9 @@ def _run(
     sensitive_names: tuple[str, ...] = (),
 ) -> str:
     try:
-        result = subprocess.run(command, input=payload, text=True, capture_output=True, timeout=300, check=True)
+        result = subprocess.run(
+            command, input=payload, text=True, capture_output=True, timeout=_probe_timeout_seconds() + 60, check=True
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         diagnostic = getattr(exc, "stderr", None) or (
             f"{type(exc).__name__} (returncode={getattr(exc, 'returncode', None)})"
@@ -87,8 +171,12 @@ def _run(
     raise ValueError(f"collection image runtime version detection failed: {diagnostic}") from None
 
 
-def detect_runtime_versions(deployment: FPMDeployment) -> dict[str, str]:
-    """Read package metadata in the target image without loading a model/GPU."""
+def detect_runtime_versions(deployment: FPMDeployment, *, gpu: str | None = None) -> dict[str, str]:
+    """Read package metadata in the target image without loading a model/GPU.
+
+    ``gpu`` is the target system name. On Kubernetes the probe Pod is scheduled
+    with that hardware's node selector (including its architecture) and tolerations.
+    """
     if deployment.image is None:
         raise ValueError("runtime version detection requires --image for the actual collection container")
     private_names = {
@@ -131,13 +219,16 @@ def detect_runtime_versions(deployment: FPMDeployment) -> dict[str, str]:
     else:
         name = "ais-fpm-version-" + uuid.uuid4().hex[:12]
         namespace = deployment.namespace or "default"
+        timeout = _probe_timeout_seconds()
+        # The Pod deadline covers the image pull, the wait and a private-input exec.
+        deadline = timeout + 120
         manifest = {
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": {"name": name, "namespace": namespace},
             "spec": {
                 "restartPolicy": "Never",
-                "activeDeadlineSeconds": 240,
+                "activeDeadlineSeconds": deadline,
                 "containers": [
                     {
                         "name": "probe",
@@ -162,7 +253,7 @@ def detect_runtime_versions(deployment: FPMDeployment) -> dict[str, str]:
         if private_env:
             # Private inputs enter only the exec stream, after scheduling. The
             # deadline also stops a waiting probe if the caller disappears.
-            container["command"] = ["python3", "-c", "import time; time.sleep(240)"]
+            container["command"] = ["python3", "-c", f"import time; time.sleep({deadline})"]
         prefix = ["kubectl", "--namespace", namespace]
         if deployment.model_cache:
             # Collection mounts the entire PVC; the optional third component
@@ -235,6 +326,13 @@ def detect_runtime_versions(deployment: FPMDeployment) -> dict[str, str]:
                     "mountPath": parts[1] if len(parts) > 1 and parts[1] else "/workspace/model_cache",
                 }
             ]
+        node_selector, tolerations = _probe_scheduling(gpu)
+        if node_selector:
+            manifest["spec"]["nodeSelector"] = node_selector
+        for toleration in tolerations:
+            existing = manifest["spec"].setdefault("tolerations", [])
+            if toleration not in existing:
+                existing.append(toleration)
         if deployment.image_pull_secret:
             manifest["spec"]["imagePullSecrets"] = [{"name": deployment.image_pull_secret}]
         created = False
@@ -251,12 +349,14 @@ def detect_runtime_versions(deployment: FPMDeployment) -> dict[str, str]:
                         "--for=condition=Ready"
                         if private_env
                         else "--for=jsonpath={.status.containerStatuses[0].state.terminated.exitCode}",
-                        "--timeout=240s",
+                        f"--timeout={timeout}s",
                     ]
                 )
             except ValueError as wait_error:
+                headline = None
                 try:
                     status = json.loads(run([*prefix, "get", "pod", name, "-o", "json"])).get("status", {})
+                    headline = _probe_wait_headline(status, deployment.image, timeout)
                     containers = status.get("initContainerStatuses", []) + status.get("containerStatuses", [])
                     problems = [item.get("state", {}).get("waiting", {}) for item in containers]
                     problems.extend(item for item in status.get("conditions", []) if item.get("status") == "False")
@@ -267,9 +367,12 @@ def detect_runtime_versions(deployment: FPMDeployment) -> dict[str, str]:
                     )
                 except (AttributeError, TypeError, ValueError):
                     detail = ""
+                lead = f"{headline}: " if headline else ""
                 if detail:
                     detail = _redact_diagnostic(detail, sensitive_values, sensitive_names)
-                    raise ValueError(f"{wait_error}; pod status: {detail}") from wait_error
+                    raise ValueError(f"{lead}{wait_error}; pod status: {detail}") from wait_error
+                if headline:
+                    raise ValueError(f"{lead}{wait_error}") from wait_error
                 raise
             if private_env:
                 # Start a fresh interpreter so PATH, PYTHONPATH and PYTHONUSERBASE
@@ -412,7 +515,7 @@ def resolve_runtime_request(
         # A legacy in-progress campaign cannot acquire new identity silently.
         if any((root / name).exists() and any((root / name).iterdir()) for name in ("fpm-checkpoint", "fpm-artifacts")):
             raise ValueError("existing collection artifacts require their original runtime-bound plan")
-        observed = detect_runtime_versions(deployment)
+        observed = detect_runtime_versions(deployment, gpu=request.identity.gpu)
         actual = observed.get("backend_version")
         if not isinstance(actual, str) or not actual.strip():
             raise ValueError("target runtime backend version detection returned no version")
