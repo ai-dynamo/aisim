@@ -3,20 +3,23 @@
 
 import contextlib
 import importlib.util
+import subprocess
 import sys
 import types
 from pathlib import Path
 
-import pytest
-
 # Real collector modules, imported before the stubs below replace collector.helper.
 import collector.case_generator
 import collector.op_plans  # noqa: F401
+import pytest
 from tests.unit.collector._real_torch import real_torch
 
 # Other collector tests leave a MagicMock torch in sys.modules; borrow the real one.
 with real_torch() as torch:
     pass
+# PyTorch cannot be initialized twice: retain its first import when no module
+# was registered, but leave an inherited mock in place for other collector tests.
+sys.modules.setdefault("torch", torch)
 
 pytestmark = pytest.mark.unit
 
@@ -27,6 +30,39 @@ COLLECTOR_ROOT = Path(__file__).resolve().parents[4] / "collector"
 def _real_torch_in_sys_modules(monkeypatch):
     """collect_moe_xpu imports torch when the test loads it, so pin the real module."""
     monkeypatch.setitem(sys.modules, "torch", torch)
+
+
+@pytest.mark.parametrize("initial_torch", ["missing", "mock"])
+def test_collection_preserves_later_collector_imports(initial_torch):
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from unittest.mock import MagicMock
+
+if sys.argv[1] == "mock":
+    previous = MagicMock()
+    sys.modules["torch"] = previous
+
+import tests.unit.collector.vllm.test_xpu_moe_worker
+import collector.collect
+
+if sys.argv[1] == "mock":
+    assert sys.modules["torch"] is previous
+else:
+    import torch
+    assert torch.arange(3).sum().item() == 3
+""",
+            initial_torch,
+        ],
+        cwd=COLLECTOR_ROOT.parent,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def _noop(*_args, **_kwargs):
