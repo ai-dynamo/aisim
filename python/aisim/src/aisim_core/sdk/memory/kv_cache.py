@@ -1504,10 +1504,10 @@ class KVCacheEstimator:
             model_config.max_model_len = max_model_len
         # Expose per-iteration token budget (max_num_tokens is the caller's
         # max_num_batched_tokens) so the vLLM SWA block reservation can cap
-        # (window - 1 + batched_tokens) at max_model_len.
-        max_num_batched_tokens = int(max_num_tokens)
-        if max_num_batched_tokens > 0:
-            model_config.max_num_batched_tokens = max_num_batched_tokens
+        # (window - 1 + batched_tokens) at max_model_len. Reject bools and
+        # fractional values before int() can coerce them.
+        max_num_tokens = validate_parallel_size("max_num_tokens", max_num_tokens)
+        model_config.max_num_batched_tokens = max_num_tokens
         if kv_block_size is not None:
             _validate_max_model_len(kv_block_size, param_name="kv_block_size")
             model_config.kv_block_size = kv_block_size
@@ -1552,7 +1552,7 @@ class KVCacheEstimator:
             beam_width=1,
             isl=1,
             osl=1,
-            num_tokens=int(max_num_tokens),
+            num_tokens=max_num_tokens,
             prefix=0,
             max_seq_len=1,
             mtp_activation_scaling=False,

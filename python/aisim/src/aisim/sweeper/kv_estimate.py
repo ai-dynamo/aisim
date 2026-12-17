@@ -294,6 +294,7 @@ def feasible_shape_tokens(
     nextn: int = 0,
     kv_block_size: int | None = None,
     speculation: dict[str, Any] | None = None,
+    timing_model: dict[str, Any] | None = None,
     shape_estimates: ShapeTokenEstimates | None = None,
 ) -> dict[ParallelShape, int]:
     """Map each *feasible* shape to its KV-cache token capacity.
@@ -304,7 +305,9 @@ def feasible_shape_tokens(
     are logged with the reason. Estimates are computed
     once per distinct shape, so repeated shapes across replica counts are free.
 
-    ``shape_estimates`` may share raw results across probe groups for one fixed
+    ``timing_model`` is the role timing model. Ngram configured only under
+    ``timing_model.config.speculation`` forces synchronous scheduling, the same
+    rule KV load and the Runner apply. ``shape_estimates`` may share raw results across probe groups for one fixed
     role configuration. The caller must keep model, hardware, backend/version,
     data roots, runtime, context, profile and model controls unchanged throughout
     its lifetime. Refusals are cached too, but each group applies its own policy.
@@ -331,6 +334,9 @@ def feasible_shape_tokens(
     scheduling: dict[str, Any] = {}
     if speculation is not None:
         scheduling["speculation"] = speculation
+    # KV load and the Runner also read ngram from the timing model's config.
+    if timing_model is not None:
+        scheduling["timing_model"] = timing_model
     resolve_ngram_async_scheduling(scheduling)
     resolved_async = scheduling.get("async_scheduling")
     if backend_version is None:

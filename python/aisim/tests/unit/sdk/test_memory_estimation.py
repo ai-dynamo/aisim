@@ -2089,11 +2089,12 @@ def test_gemma4_31b_swa_capacity_pins_measured_log_residuals(
     model._backend_version = "0.24.0"
     model.config.async_scheduling = True
     capacity = model.get_kvcache_batch_capacity(budget_gib * (1 << 30), 256)
-    assert capacity == expected_tokens
-    residual = abs(capacity - measured_tokens)
-    assert residual <= 40, (
-        f"{proxy_note}: capacity={capacity} measured={measured_tokens} residual={residual} "
-        "(NVIDIA packaged geometry; first-row Google log is budget proxy only)"
+    # The log hash and the rounded GiB budget do not pin allocator inputs.
+    # The residual against the log is descriptive; the regression is the
+    # capacity computed from the stated block size, dtype, and one batch.
+    assert capacity == expected_tokens, (
+        f"{proxy_note}: capacity={capacity} measured={measured_tokens} "
+        f"residual={abs(capacity - measured_tokens)}"
     )
 
 
@@ -8021,6 +8022,18 @@ def test_from_request_rejects_invalid_max_model_len_and_kv_block_size(field, val
         memory.KVCacheEstimator.from_request(**kwargs)
 
 
+@pytest.mark.parametrize("value", [0, -1, True, False, 1.5, "8"])
+def test_from_request_rejects_invalid_max_num_tokens(value):
+    with pytest.raises(ValueError, match="max_num_tokens must be a positive integer"):
+        memory.KVCacheEstimator.from_request(
+            model_path="foo/bar",
+            system="h200_sxm",
+            backend="vllm",
+            max_num_tokens=value,
+            max_batch_size=256,
+        )
+
+
 def test_estimate_kv_cache_never_falls_back_after_a_context_parallel_capability_rejection(monkeypatch, tmp_path):
     # get_model rejects dcp/cp>1 for families without the sharded path with
     # NotImplementedError; the naive estimator knows neither knob, so falling
@@ -9285,6 +9298,43 @@ def test_estimate_kv_cache_rejects_vllm_swa_pipeline_parallelism(monkeypatch):
     with pytest.raises(ValueError, match="pipeline parallelism is not supported for vLLM SlidingWindowSpec"):
         memory.estimate_kv_cache(**common, pp_size=2)
     assert memory.estimate_kv_cache(**common, pp_size=1)["total_kv_size_tokens"] > 0
+
+
+def test_all_full_attention_gemma4_pp2_keeps_capacity(tmp_path, monkeypatch):
+    """A Gemma 4 config with no sliding layers has no SlidingWindowSpec reservation at PP=2."""
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+    class _StubBackend:
+        def _get_memory_usage(self, *a, **k):
+            return {"weights": 10.0, "activations": 1.0, "others": 1.0, "nccl": 1.0, "kvcache": 0.0}
+
+    class _StubDB:
+        def __init__(self):
+            self.backend = "vllm"
+            self.version = "0.32.0"
+            self.system_spec = {"gpu": {"mem_capacity": 100 * _GIB}}
+
+    raw = _load_pre_downloaded_hf_config("google/gemma-4-26B-A4B")
+    text = raw["text_config"]
+    text["layer_types"] = ["full_attention"] * text["num_hidden_layers"]
+    assert int(text.get("sliding_window") or 0) > 0
+    model = _write_config(tmp_path, raw)
+    monkeypatch.setattr(memory, "get_backend", lambda backend: _StubBackend())
+    monkeypatch.setattr(memory.perf_database, "get_database", lambda *a, **k: _StubDB())
+    estimate = memory.estimate_kv_cache(
+        model,
+        "h200_sxm",
+        "vllm",
+        backend_version="0.32.0",
+        max_num_tokens=8192,
+        max_batch_size=256,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=1.0,
+        pp_size=2,
+        context_length=4096,
+        allow_naive_fallback=True,
+    )
+    assert estimate["total_kv_size_tokens"] > 0
 
 
 def test_estimate_kv_cache_rejects_vllm_swa_dcp_greater_than_one(monkeypatch):

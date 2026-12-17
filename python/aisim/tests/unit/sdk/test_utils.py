@@ -1193,6 +1193,22 @@ class TestParseHFConfig:
         with pytest.raises(ValueError, match="num_kv_shared_layers"):
             _parse_hf_config_json(hf_config)
 
+    def test_shared_suffix_requires_a_kv_owner_of_the_same_type(self):
+        """A shared suffix type must occur in the owner prefix; same-type sharing is accepted."""
+        sliding = ["sliding_attention"] * 4
+        hf_config = self._gemma4_text_config(sliding)
+        hf_config["text_config"]["num_hidden_layers"] = 4
+        hf_config["text_config"]["num_kv_shared_layers"] = 1
+        with pytest.raises(ValueError, match="no KV owner"):
+            _parse_hf_config_json(hf_config)
+
+        shared = ["full_attention", "sliding_attention", "sliding_attention", "full_attention"]
+        accepted = self._gemma4_text_config(shared)
+        accepted["text_config"]["num_hidden_layers"] = 4
+        accepted["text_config"]["num_kv_shared_layers"] = 1
+        parsed = _parse_hf_config_json(accepted)
+        assert parsed["extra_params"].num_kv_shared_layers == 1
+
     def test_parse_gemma4_vision_config_alongside_text_config(self):
         """Gemma 4 keeps its fixed-budget pooled ViT contract beside the text/MoE config."""
         layer_types = (["sliding_attention"] * 5 + ["full_attention"]) * 5
@@ -1349,7 +1365,9 @@ class TestGemma4MixModelBuilder:
         max_batch = 256
         model = self._make_model(self._make_model_config())
         model._backend_name = "vllm"
-        model.config.max_model_len = 4096
+        model._backend_version = "0.32.0"
+        # Above one in-flight batch so v0.32's two-batch reservation differs.
+        model.config.max_model_len = 32768
         model.config.max_num_batched_tokens = 8192
         model.config.kv_block_size = 16
 
@@ -1360,15 +1378,28 @@ class TestGemma4MixModelBuilder:
         global_kv = (cfg.global_num_kv_heads + tp - 1) // tp
         num_swa = cfg.layer_types.count("sliding_attention")
         num_global = cfg.layer_types.count("full_attention")
+        rates = (
+            num_global * global_kv * cfg.global_head_dim * 2 * bytes_per_elem,
+            num_swa * swa_kv * cfg.swa_head_dim * 2 * bytes_per_elem,
+        )
+        one_batch = calc_vllm_swa_batch_cap(
+            cfg.sliding_window_size,
+            model.config.max_num_batched_tokens,
+            model.config.max_model_len,
+            *rates,
+            model.config.kv_block_size,
+            budget,
+        )
         expected = calc_vllm_swa_batch_cap(
             cfg.sliding_window_size,
             model.config.max_num_batched_tokens,
             model.config.max_model_len,
-            num_global * global_kv * cfg.global_head_dim * 2 * bytes_per_elem,
-            num_swa * swa_kv * cfg.swa_head_dim * 2 * bytes_per_elem,
+            *rates,
             model.config.kv_block_size,
             budget,
+            backend_version=model._backend_version,
         )
+        assert expected != one_batch
         assert model.get_kvcache_batch_capacity(budget, max_batch) == expected
         assert expected != model.get_kvcache_max_tokens(budget)
 
@@ -1386,7 +1417,8 @@ class TestGemma4MixModelBuilder:
 
         model = self._make_model(self._make_model_config())
         model._backend_name = "vllm"
-        model.config.max_model_len = 4096
+        model._backend_version = "0.32.0"
+        model.config.max_model_len = 32768
         model.config.max_num_batched_tokens = 8192
         model.config.kv_block_size = 16
         cfg = model._gemma4_config
@@ -1408,15 +1440,28 @@ class TestGemma4MixModelBuilder:
         tp = model.config.tp_size
         swa_kv = (cfg.swa_num_kv_heads + tp - 1) // tp
         global_kv = (cfg.global_num_kv_heads + tp - 1) // tp
+        rates = (
+            owners.count("full_attention") * global_kv * cfg.global_head_dim * 2 * bytes_per_elem,
+            owners.count("sliding_attention") * swa_kv * cfg.swa_head_dim * 2 * bytes_per_elem,
+        )
+        one_batch = calc_vllm_swa_batch_cap(
+            cfg.sliding_window_size,
+            model.config.max_num_batched_tokens,
+            model.config.max_model_len,
+            *rates,
+            model.config.kv_block_size,
+            1e12,
+        )
         expected = calc_vllm_swa_batch_cap(
             cfg.sliding_window_size,
             model.config.max_num_batched_tokens,
             model.config.max_model_len,
-            owners.count("full_attention") * global_kv * cfg.global_head_dim * 2 * bytes_per_elem,
-            owners.count("sliding_attention") * swa_kv * cfg.swa_head_dim * 2 * bytes_per_elem,
+            *rates,
             model.config.kv_block_size,
             1e12,
+            backend_version=model._backend_version,
         )
+        assert expected != one_batch
         assert model.get_kvcache_batch_capacity(1e12, 256) == expected
 
     @pytest.mark.parametrize("backend", ["trtllm", "sglang"])
@@ -1670,6 +1715,32 @@ class TestGemma4MixModelBuilder:
         object.__setattr__(cfg, "num_kv_shared_layers", bad)
         with pytest.raises(ValueError, match="num_kv_shared_layers"):
             model.set_gemma4_config(cfg)
+
+    def test_set_gemma4_config_rejects_a_shared_type_without_an_owner(self):
+        """Direct construction cannot skip the shared-suffix owner check."""
+        types = ("sliding_attention",) * 3 + ("full_attention",)
+        model = self._make_model(self._make_model_config(), layer_types=types)
+        rejected = common.Gemma4MixConfig(
+            layer_types=types,
+            swa_num_kv_heads=8,
+            swa_head_dim=256,
+            global_num_kv_heads=2,
+            global_head_dim=512,
+            sliding_window_size=1024,
+            num_kv_shared_layers=1,
+        )
+        with pytest.raises(ValueError, match="no KV owner"):
+            model.set_gemma4_config(rejected)
+        accepted = common.Gemma4MixConfig(
+            layer_types=("full_attention", "sliding_attention", "sliding_attention", "full_attention"),
+            swa_num_kv_heads=8,
+            swa_head_dim=256,
+            global_num_kv_heads=2,
+            global_head_dim=512,
+            sliding_window_size=1024,
+            num_kv_shared_layers=1,
+        )
+        model.set_gemma4_config(accepted)
 
     def test_dense_variant_builds_without_moe_ops(self):
         """Dense Gemma 4 variants (e.g. gemma-4-31B-it: topk=0, num_experts=None) have

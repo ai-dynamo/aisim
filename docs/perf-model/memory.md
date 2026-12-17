@@ -212,7 +212,13 @@ value reserves one in-flight batch. Callers that omit `context_length` keep
 the idealized SWA inverse even on vLLM. Sweeper load resolution (`kv_load`), shape
 feasibility (`feasible_shape_tokens` / `model_hw`), and support `plan.py` pass
 `context_length` together with the engine's resolved page size
-(`resolve_block_size`: vLLM **64**, SGLang **1**, TRT-LLM **32**). Callers that
+(`resolve_block_size`: vLLM **64**, SGLang **1**, TRT-LLM **32**). Shape
+feasibility uses the minimum configured `{role}_block_size` when the search
+lists several; that page is the optimistic SlidingWindowSpec capacity, and load
+resolution still prices each sampled page on its own. Support planning uses a
+linear profile's probe-measured block size when that evidence supplies one, and
+keeps the framework default for grouped profiles and for linear profiles
+without a measured block. Callers that
 omit `kv_block_size` / `scheduler_block_size` still fall back to the native
 SWA default of **16** tokens per block.
 

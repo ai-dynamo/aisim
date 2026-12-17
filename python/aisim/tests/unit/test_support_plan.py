@@ -718,6 +718,68 @@ def test_plan_forwards_context_length_and_resolved_block_size(tmp_path, monkeypa
     assert resolve_block_size("sglang", None) == 1
     assert resolve_block_size("trtllm", None) == 32
 
+    measured_block = 16
+    probe = {
+        "schema_version": "aisimulate-onboarding-runtime-probe/v1",
+        "checkpoint": "checkpoint.json",
+        "configuration": "synthetic",
+        "observations_index": "observations.json",
+        "source_artifacts": [],
+        "observed_resources": {
+            "cache_layout": "grouped",
+            "cache_groups": [
+                {
+                    "name": "layers",
+                    "kind": "attention",
+                    "num_layers": 1,
+                    "block_size_tokens": measured_block,
+                    "page_size_bytes": 10 * measured_block,
+                }
+            ],
+        },
+        "model_metadata": {},
+        "user_overrides": {},
+    }
+    measured = json.loads(json.dumps(profile))
+    measured["deployments"][0]["resources"] = {
+        "runtime_memory": {
+            "kv_cache_bytes": 1000,
+            "gpu_memory_utilization": 0.9,
+            "max_model_len": 4096,
+            "provenance": json.dumps(probe),
+        },
+        "kv_bytes_per_token": 10,
+        "cache_layout": "linear",
+        "max_num_tokens": 8192,
+        "max_batch_size": 256,
+        "provenance": "Declared synthetic rank-local bounds.",
+    }
+    measured_request = SupportRequest.model_validate(
+        {
+            "identity": request.identity.model_dump(mode="json"),
+            "search": {"tensor_parallel": 2, "context_length": 4096},
+            "collection": {"max_num_tokens": 8192, "max_batch_size": 256, "gpu_memory_utilization": 0.9},
+            "workload": {"input_tokens": 64, "output_tokens": 3, "request_count": 1},
+            "fpm_profile": measured,
+        }
+    )
+    from aisim.support.runtime import runtime_collection_inputs
+    from aisim.support.schema import FPMDeployment
+
+    def _probe_without_collection_archive(request, deployment=None, **kwargs):
+        # Command flags come from a verified probe archive. This case only
+        # checks that plan creation forwards the measured block to the estimator.
+        from aisim.support.runtime import runtime_probe_manifest
+
+        if runtime_probe_manifest(request) is not None:
+            return [], deployment or FPMDeployment()
+        return runtime_collection_inputs(request, deployment, **kwargs)
+
+    monkeypatch.setattr("aisim.support.runtime.runtime_collection_inputs", _probe_without_collection_archive)
+    captured.clear()
+    create_plan(measured_request, tmp_path / "plan-measured")
+    assert captured["kv_block_size"] == measured_block
+
 
 @pytest.mark.parametrize(
     "updates",

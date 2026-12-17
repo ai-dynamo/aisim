@@ -19,7 +19,7 @@ from aisim_core.sdk.config import validate_parallel_size
 from aisim_core.sdk.models.base import BaseModel, register_model
 from aisim_core.sdk.models.blocks.vit import build_gemma4_vision_encoder_ops
 from aisim_core.sdk.models.helpers import mtp_scale_factor, quant_exclude_patterns
-from aisim_core.sdk.utils import gemma4_cache_shapes
+from aisim_core.sdk.utils import gemma4_cache_shapes, validate_gemma4_shared_kv_owners
 
 # Official release index (first) and its Linux platform manifest digests for the vLLM
 # releases with supported Transformers readers that disagree on a Gemma configuration.
@@ -529,6 +529,7 @@ class Gemma4MixModel(BaseModel):
         # bool is an int subclass; reject it and any non-int before bounds checks.
         if type(shared) is not int or shared < 0 or shared > len(cfg.layer_types):
             raise ValueError(f"num_kv_shared_layers must be an integer in [0, {len(cfg.layer_types)}], got {shared!r}")
+        validate_gemma4_shared_kv_owners(cfg.layer_types, shared)
         self._gemma4_config = cfg
         self._build_context_ops()
         self._build_generation_ops()

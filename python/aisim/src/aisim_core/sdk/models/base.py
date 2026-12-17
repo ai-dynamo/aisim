@@ -32,6 +32,7 @@ Adding a new model:
 from __future__ import annotations
 
 import logging
+import math
 from typing import ClassVar
 
 from aisim_core.sdk import config
@@ -706,7 +707,8 @@ class BaseModel:
         use one copy. v0.26.0 and later, including v0.32.0, use two copies at
         PP=1 when async scheduling is on or omitted (vLLM's default). ``pp_size``
         greater than 1 raises ``NotImplementedError`` rather than using the PP=1
-        count. The model's resolved backend version and
+        count. A zero SWA byte rate has no SlidingWindowSpec reservation, so
+        those parallelism rejections do not apply. The model's resolved backend version and
         ``ModelConfig.async_scheduling`` select that count. Immutable upstream
         source for the block reservation:
 
@@ -728,20 +730,28 @@ class BaseModel:
         if not max_model_len or window_size < 1:
             return None
 
-        # SlidingWindowSpec reserves a per-request window that is not striped
-        # across DCP ranks; refuse rather than silently under-count the pool.
-        dcp = int(getattr(self.config, "dcp_size", 1) or 1)
-        if dcp > 1:
-            raise NotImplementedError(
-                f"vLLM SlidingWindowSpec KV capacity does not account for decode context parallelism (dcp_size={dcp})"
-            )
-        # vLLM's in-flight count at PP>1 is pp_size or pp_size+1, depending on
-        # the scheduler generation. This helper prices PP=1 only.
-        pp = int(getattr(self.config, "pp_size", 1) or 1)
-        if pp > 1:
-            raise NotImplementedError(
-                f"vLLM SlidingWindowSpec KV capacity does not account for pipeline parallelism (pp_size={pp})"
-            )
+        # A zero SWA rate has no SlidingWindowSpec reservation. Invalid rates
+        # fall through so calc_vllm_swa_batch_cap can reject them.
+        swa_rate = swa_per_token
+        swa_needs_reservation = (
+            type(swa_rate) in (int, float) and swa_rate == swa_rate and math.isfinite(swa_rate) and swa_rate > 0
+        )
+        if swa_needs_reservation:
+            # SlidingWindowSpec reserves a per-request window that is not striped
+            # across DCP ranks; refuse rather than silently under-count the pool.
+            dcp = int(getattr(self.config, "dcp_size", 1) or 1)
+            if dcp > 1:
+                raise NotImplementedError(
+                    "vLLM SlidingWindowSpec KV capacity does not account for decode context parallelism "
+                    f"(dcp_size={dcp})"
+                )
+            # vLLM's in-flight count at PP>1 is pp_size or pp_size+1, depending on
+            # the scheduler generation. This helper prices PP=1 only.
+            pp = int(getattr(self.config, "pp_size", 1) or 1)
+            if pp > 1:
+                raise NotImplementedError(
+                    f"vLLM SlidingWindowSpec KV capacity does not account for pipeline parallelism (pp_size={pp})"
+                )
 
         configured_block = getattr(self.config, "kv_block_size", None)
         # Unset -> vLLM's usual 16-token block; never invent a different default.

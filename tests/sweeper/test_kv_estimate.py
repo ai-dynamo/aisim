@@ -636,6 +636,44 @@ def test_ngram_shape_survives_the_two_batch_threshold(monkeypatch):
     assert shape not in plain
 
 
+def test_timing_model_ngram_keeps_the_one_batch_shape(monkeypatch):
+    """Ngram only under timing_model.config.speculation still forces one in-flight batch."""
+    import aisim_core.sdk.memory as memory
+
+    gib = 1 << 30
+
+    class _StubBackend:
+        def _get_memory_usage(self, *a, **k):
+            return {"weights": 0.0, "activations": 0.0, "others": 0.0, "nccl": 0.0, "kvcache": 0.0}
+
+    class _StubDB:
+        def __init__(self):
+            self.backend = "vllm"
+            self.version = "0.32.0"
+            self.system_spec = {"gpu": {"mem_capacity": int(1.5 * gib)}}
+
+    monkeypatch.setattr(memory, "get_backend", lambda backend: _StubBackend())
+    monkeypatch.setattr(memory.perf_database, "get_database", lambda *a, **k: _StubDB())
+
+    shape = ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1)
+    common = dict(
+        model_name="openai/gpt-oss-120b",
+        hardware_sku="h200_sxm",
+        backend="vllm",
+        backend_version="0.32.0",
+        max_num_tokens=8192,
+        max_batch_size=256,
+        memory_fraction=1.0,
+        max_seq_len=32768,
+        kv_block_size=64,
+    )
+    timing_model = {"type": "external", "provider": "aic", "config": {"speculation": {"kind": "ngram"}}}
+    kept = feasible_shape_tokens([shape], timing_model=timing_model, **common)
+    plain = feasible_shape_tokens([shape], **common)
+    assert shape in kept
+    assert shape not in plain
+
+
 def test_pp2_swa_load_keeps_the_pipeline_reason(tmp_path, monkeypatch):
     """A context-bound PP=2 SlidingWindowSpec shape keeps its rejection, not an empty budget."""
     import aisim_core.sdk.memory as memory

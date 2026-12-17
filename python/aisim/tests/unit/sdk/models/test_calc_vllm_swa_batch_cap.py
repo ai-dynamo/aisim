@@ -45,6 +45,12 @@ def test_calc_vllm_swa_batch_cap_rejects_nonpositive_max_model_len_and_block_siz
         calc_vllm_swa_batch_cap(1024, 8192, max_model_len, 100.0, 100.0, block_size, 1e9)
 
 
+@pytest.mark.parametrize("budget", [True, False, float("nan"), float("inf"), float("-inf"), "0"])
+def test_calc_vllm_swa_batch_cap_rejects_boolean_and_nonfinite_budgets(budget):
+    with pytest.raises(ValueError, match="kv_budget_bytes must be a finite number"):
+        calc_vllm_swa_batch_cap(1024, 8192, 4096, 100.0, 100.0, 16, budget)
+
+
 @pytest.mark.parametrize("budget", [0.0, -1.0, -1e6])
 def test_calc_vllm_swa_batch_cap_returns_zero_for_nonpositive_budget(budget):
     assert calc_vllm_swa_batch_cap(1024, 8192, 4096, 100.0, 100.0, 16, budget) == 0

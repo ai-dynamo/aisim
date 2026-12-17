@@ -322,7 +322,11 @@ For native KV sizing of hybrid sliding-window models on vLLM, that same
 `max_model_len` (together with `max_num_batched_tokens`) enables block-aligned
 SlidingWindowSpec capacity via `calc_vllm_swa_batch_cap`. Sweeper load
 resolution, shape feasibility, and support planning forward `context_length`
-with the resolved engine page size (vLLM **64** by default). A bare
+with the resolved engine page size (vLLM **64** by default). Shape feasibility
+uses the minimum configured role block size when the search lists several.
+Support planning uses a linear profile's probe-measured block size when that
+evidence supplies one, and keeps the framework default for grouped profiles.
+A bare
 `estimate_kv_tokens` call that omits `kv_block_size` still uses the native
 **16**-token SWA default. Without a context bound the estimator keeps the
 idealized SWA inverse. A vLLM SlidingWindowSpec shape with pipeline width

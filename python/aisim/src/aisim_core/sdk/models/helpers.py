@@ -1739,7 +1739,13 @@ def calc_vllm_swa_batch_cap(
     batches = vllm_swa_in_flight_batches(backend_version, async_scheduling)
     global_rate = _finite_nonnegative_rate("global_per_token", global_per_token)
     swa_rate = _finite_nonnegative_rate("swa_per_token", swa_per_token)
+    # A boolean would coerce through float(); reject it with non-finite values.
+    # Finite nonpositive budgets still mean there is no room for KV.
+    if isinstance(kv_budget_bytes, bool) or not isinstance(kv_budget_bytes, (int, float)):
+        raise ValueError(f"kv_budget_bytes must be a finite number, got {kv_budget_bytes!r}")
     budget = float(kv_budget_bytes)
+    if not math.isfinite(budget):
+        raise ValueError(f"kv_budget_bytes must be a finite number, got {kv_budget_bytes!r}")
     if budget <= 0.0:
         return 0
 
@@ -1763,4 +1769,6 @@ def calc_vllm_swa_batch_cap(
     if effective_per_token <= 0.0:
         return 0
     return int(budget / effective_per_token)
+
+
 MXFP8_BLOCK_SIZE = 32

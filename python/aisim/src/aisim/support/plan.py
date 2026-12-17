@@ -608,10 +608,17 @@ def _plan_documents(
 
         deployment = request.profile_deployment()
         scheduler = request.scheduler_limits()
-        # Match sweeper load resolution: backend default page size when unset.
-        # Support planning is vLLM-only today (64); resolve_block_size also maps
-        # sglang→1 and trtllm→32 if framework support expands.
-        kv_block_size = resolve_block_size(request.identity.framework, None)
+        # A linear profile's probe records the block replay uses. Grouped
+        # profiles, and linear profiles without that evidence, keep the
+        # framework default. Support planning is vLLM-only today (64);
+        # resolve_block_size also maps sglang→1 and trtllm→32 if framework
+        # support expands.
+        configured_block = None
+        if deployment.resources.cache_layout != "grouped":
+            observed = _probe_observed_resources(request)
+            if observed is not None:
+                configured_block = linear_block_size(observed)
+        kv_block_size = resolve_block_size(request.identity.framework, configured_block)
         capacity = None
         if deployment.resources.memory_ready:
             if memory_system_spec is not None:

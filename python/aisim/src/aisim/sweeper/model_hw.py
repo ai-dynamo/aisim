@@ -159,6 +159,7 @@ def parallel_configs_for(
     nextn: int = 0,
     candidate_configs: list[ReplicaParallelConfig] | list[DisaggParallelConfig] | None = None,
     speculation: dict[str, Any] | None = None,
+    role_timing_model: dict[str, Any] | None = None,
     pinned_shapes_by_role: dict[str, Collection[ParallelShape]] | None = None,
     fixed_capacity_resolver: FixedCapacityResolver | None = None,
     config_filter: Callable[[ReplicaParallelConfig | DisaggParallelConfig], bool] | None = None,
@@ -297,9 +298,12 @@ def parallel_configs_for(
         profile_role = worker_type if role == "agg" else role
         role_tokens, role_batch, role_memory, fixed_tokens = runtime_for(role)
         role_seq_len = resolved_role_seq_len(role)
-        # Same resolved page size kv_load uses for SWA SlidingWindowSpec capacity.
+        # The minimum configured page is the optimistic SlidingWindowSpec
+        # capacity: a larger page reserves more tokens. Load resolution prices
+        # each sampled {role}_block_size on its own. Unset keeps the framework default.
         configured_block = None if role_kv_block_size is None else role_kv_block_size.get(role)
         role_block_size = resolve_block_size(backend, configured_block)
+        role_timing = None if role_timing_model is None else role_timing_model.get(role)
         grouped_shapes = set()
         if profile is not None:
             for shape in dict.fromkeys(shapes):
@@ -377,6 +381,7 @@ def parallel_configs_for(
             memory_fraction=role_memory,
             kv_block_size=role_block_size,
             speculation=speculation,
+            timing_model=role_timing,
             **({"fpm_profile": fpm_profile, "worker_type": profile_role} if fpm_profile is not None else {}),
             **({"model_controls": model_controls} if model_controls else {}),
             **({"nextn": nextn} if nextn else {}),
