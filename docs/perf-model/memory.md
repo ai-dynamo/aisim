@@ -162,12 +162,17 @@ bound and this token-capacity formula are separate calculations.
 
 `capacity_tokens` is the hybrid pool size, not the longest sequence that fits.
 `get_kvcache_bytes_per_sequence` charges sliding layers only up to the window
-and global layers for the whole sequence. Those two charges diverge. With
-window 16, `max_num_batched_tokens` 16, `max_model_len` 1024, both per-token
-rates 64, block size 16, and a 4096-byte budget, the pool count is 61 tokens
-and one sequence of that length costs 4928 bytes. The longest sequence that
-stays inside the budget is 48 tokens (`get_kvcache_max_tokens`). Gemma 4,
-gpt-oss, Muse Glimmer, and Step-3.7 all take the pool count from this helper.
+and global layers for the whole sequence. Those two charges diverge. The
+61-token count below is the one-batch result: `backend_version` is omitted, so
+the helper keeps a single in-flight batch. With window 16,
+`max_num_batched_tokens` 16, `max_model_len` 1024, both per-token rates 64,
+block size 16, and a 4096-byte budget, that pool count is 61 tokens and one
+sequence of that length costs 4928 bytes. vLLM 0.32 with async scheduling uses
+two batches and yields 60 tokens for those same inputs. The longest sequence
+that stays inside the budget is 48 tokens (`get_kvcache_max_tokens`). Gemma 4,
+gpt-oss, Muse Glimmer, and Step-3.7 take this pool count on the vLLM path only
+when `max_model_len` is set and the sliding window is at least 1. Other
+backends, and vLLM without a context limit, keep `get_kvcache_max_tokens`.
 
 Step-3.7 has 33 sliding layers and 12 global layers. vLLM 0.32 uniform-page
 grouping (`_get_kv_cache_groups_uniform_page_size` at
@@ -187,9 +192,14 @@ stays off the keyword dict and keeps Python's default. AIC scalar capacity
 kwargs forward `context_length` from the rank's `max_model_len`,
 `scheduler_block_size`, and `async_scheduling` when the rank sets it
 (`estimate_num_gpu_blocks` rejects a direct `kv_block_size` kwarg and
-re-forwards the scheduler size). The grouped-budget `estimate_kv_cache` path
-sets `kv_block_size` after removing `scheduler_block_size` and keeps
-`async_scheduling`. `aisim.capacity.estimate_num_gpu_blocks` accepts the same
+re-forwards the scheduler size). The grouped FPM branch of `estimate_kv_cache`
+validates `kv_block_size` and `async_scheduling`, then does not pass either
+value to `estimate_cache_budget`. Its window bound always counts two in-flight
+batches (`STARTUP_IN_FLIGHT_BATCHES` in
+`crates/core/src/perfmodel/fpm/resources.rs`) and the profile's own
+`block_size_tokens`. The scalar native path still fills an omitted
+`kv_block_size` from `scheduler_block_size` and forwards `async_scheduling`.
+`aisim.capacity.estimate_num_gpu_blocks` accepts the same
 flag. Python preflight and native rematerialization both pass the rank value,
 including `scheduler.async_scheduling: false` and the synchronous setting an
 ngram draft forces before the estimate. On vLLM 0.26.0 and later that false

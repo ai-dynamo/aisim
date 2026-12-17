@@ -7319,6 +7319,101 @@ def test_estimate_kv_cache_rejects_invalid_async_scheduling_before_fallback_and_
         memory.estimate_kv_cache(**common, fpm_profile={"model": "foo/bar"})
 
 
+def test_grouped_fpm_budget_ignores_async_scheduling_and_kv_block_size(monkeypatch):
+    """The grouped branch validates both inputs and leaves the budget unchanged.
+
+    The window peak still counts two in-flight batches and the profile block
+    size. ``async_scheduling=False`` and a non-default ``kv_block_size`` do not
+    enter ``estimate_cache_budget``.
+    """
+    from aisim_core.sdk import fpm_profile, utils
+    from aisim_core.sdk.models.helpers import _get_model_info
+
+    def clear_config_caches():
+        fpm_profile._load_pinned_checkpoint_config.cache_clear()
+        _get_model_info.cache_clear()
+        utils.get_model_config_from_model_path.cache_clear()
+        utils._load_model_config_from_model_path.cache_clear()
+
+    def download(model, filename, *, revision, raise_on_404=True):
+        assert model == "test/unknown-decoder"
+        assert revision == "a" * 40
+        if filename == "config.json":
+            return {"architectures": ["UnregisteredDecoderForCausalLM"]}
+        return None
+
+    clear_config_caches()
+    monkeypatch.setattr(utils, "_download_hf_json", download)
+    profile = {
+        "schema_version": 1,
+        "model": "test/unknown-decoder",
+        "model_revision": "a" * 40,
+        "architecture": "UnregisteredDecoderForCausalLM",
+        "context_length": 4096,
+        "num_experts": 64,
+        "provenance": "Synthetic metadata for SDK behavior tests; not silicon qualification.",
+        "deployments": [
+            {
+                "system": "test_gpu",
+                "backend": "vllm",
+                "backend_version": "0.25.1",
+                "tp": 2,
+                "dp": 1,
+                "moe_tp": 2,
+                "moe_ep": 1,
+                "gemm_quant_mode": "nvfp4",
+                "moe_quant_mode": "nvfp4",
+                "fmha_quant_mode": "fp8",
+                "comm_quant_mode": "half",
+                "kv_cache_dtype": "fp8",
+                "resources": {
+                    "weights_bytes": 100,
+                    "activations_bytes": 20,
+                    "runtime_overhead_bytes": 30,
+                    "comm_overhead_bytes": 50,
+                    "cache_layout": "grouped",
+                    "max_num_tokens": 8192,
+                    "max_batch_size": 256,
+                    "provenance": "Declared per-rank arithmetic fixture; excludes CUDA graphs.",
+                    "cache_groups": [
+                        {
+                            "name": "local",
+                            "kind": "attention",
+                            "num_layers": 4,
+                            "block_size_tokens": 16,
+                            "page_size_bytes": 16,
+                            "sliding_window": 32,
+                        }
+                    ],
+                },
+            }
+        ],
+    }
+    common = dict(
+        model_path="test/unknown-decoder",
+        system="test_gpu",
+        backend="vllm",
+        backend_version="0.25.1",
+        max_num_tokens=16,
+        max_batch_size=256,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.8,
+        tp_size=2,
+        moe_tp_size=2,
+        fpm_profile=profile,
+        gpu_memory_capacity_bytes_override=1000,
+        context_length=64,
+    )
+    try:
+        baseline = memory.estimate_kv_cache(**common)
+        changed = memory.estimate_kv_cache(**common, async_scheduling=False, kv_block_size=64)
+    finally:
+        clear_config_caches()
+    assert baseline["total_kv_size_bytes"] == 600
+    assert baseline["request_peak_cache_bytes"] == changed["request_peak_cache_bytes"] > 0
+    assert changed == baseline
+
+
 def test_ngram_resolution_forces_one_swa_batch_through_capacity(monkeypatch):
     """An ngram draft forces async scheduling off before the capacity estimate."""
     from aisim.runner import _materialize_engine_role
