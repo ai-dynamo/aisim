@@ -115,7 +115,8 @@
           "p90": 22973.41828001663
         },
         "itl": null
-      }
+      },
+      "itl_unavailable_reason": "The capture retained submission, first and last output times and counts. No per-token timestamps were captured."
     },
     {
       "concurrency": 4,
@@ -215,7 +216,8 @@
           "p90": 23441.35535811074
         },
         "itl": null
-      }
+      },
+      "itl_unavailable_reason": "The capture retained submission, first and last output times and counts. No per-token timestamps were captured."
     },
     {
       "concurrency": 8,
@@ -315,8 +317,322 @@
           "p90": 46159.8402808886
         },
         "itl": null
-      }
+      },
+      "itl_unavailable_reason": "The capture retained submission, first and last output times and counts. No per-token timestamps were captured."
     }
   ],
-  "source_score_sha256": "be6e51e940c3bdb491a336caef466219405058f74b7820a8a8e5e7f341b6acb7"
+  "source_score_sha256": "be6e51e940c3bdb491a336caef466219405058f74b7820a8a8e5e7f341b6acb7",
+  "profile": {
+    "aic_revision": "9727d80456d4a9cc41e8f482fc8b5be99127ddfd",
+    "shape": {
+      "rows": 78,
+      "columns": 51
+    },
+    "cell_key": [
+      "cell_id"
+    ],
+    "coordinate_key_within_profile": [
+      "workload_kind",
+      "batch_size",
+      "total_prefill_tokens",
+      "total_kv_read_tokens"
+    ],
+    "columns": [
+      {
+        "name": "cell_id",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "model_path",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "system",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "backend",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "backend_version",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "runtime_backend_version",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "weight_quantization",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "gemm_quant_mode",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "moe_quant_mode",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "fmha_quant_mode",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "fmha_resolution",
+        "arrow_type": "null",
+        "nullable": true
+      },
+      {
+        "name": "comm_quant_mode",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "kv_cache_dtype",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "parallel_strategy",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "tp",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "pp",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "dp",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "moe_tp",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "moe_ep",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "cp",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "moe_backend",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "attention_backend",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "enable_wideep",
+        "arrow_type": "bool",
+        "nullable": true
+      },
+      {
+        "name": "enable_eplb",
+        "arrow_type": "bool",
+        "nullable": true
+      },
+      {
+        "name": "model_config_sha256",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "execution_profile",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "engram_residency",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "input_modality",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "workload_kind",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "batch_size",
+        "arrow_type": "int64",
+        "nullable": true,
+        "unit": "requests"
+      },
+      {
+        "name": "total_prefill_tokens",
+        "arrow_type": "int64",
+        "nullable": true,
+        "unit": "tokens"
+      },
+      {
+        "name": "total_kv_read_tokens",
+        "arrow_type": "int64",
+        "nullable": true,
+        "unit": "tokens"
+      },
+      {
+        "name": "partition_policy",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "kv_seed_regime",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "latency_ms",
+        "arrow_type": "double",
+        "nullable": true,
+        "unit": "ms"
+      },
+      {
+        "name": "power_w",
+        "arrow_type": "double",
+        "nullable": true,
+        "unit": "W/GPU"
+      },
+      {
+        "name": "global_warmup_iterations",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "warmup_repeats",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "measurement_repeats",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "measurement_policy",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "model_support_level",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "model_template_id",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "model_template_version",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "aic_database_version",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "source_plan_sha256",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "collector_attempt_id",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "runtime_run_id",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "runtime_grid_digest",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "input_text_sha256",
+        "arrow_type": "null",
+        "nullable": true
+      },
+      {
+        "name": "input_token_ids_sha256",
+        "arrow_type": "null",
+        "nullable": true
+      },
+      {
+        "name": "input_tokenizer_revision",
+        "arrow_type": "null",
+        "nullable": true
+      }
+    ],
+    "native_lookup_coverage_fraction": 1.0,
+    "measured_power_coverage_fraction": 1.0,
+    "replay_power_coverage": [
+      {
+        "concurrency": 1,
+        "fraction": 1.0
+      },
+      {
+        "concurrency": 4,
+        "fraction": 1.0
+      },
+      {
+        "concurrency": 8,
+        "fraction": 1.0
+      }
+    ],
+    "anomalies": [
+      {
+        "kind": "decode_cell_reacquisition",
+        "cause": "The original decode window failed latency stability.",
+        "affected_profile_rows": 1,
+        "batch_size": 4,
+        "target_total_kv_read_tokens": 9216,
+        "achieved_total_kv_read_tokens": 9213,
+        "original_replay_power_coverage_c4_c8": 0.5381897347312998,
+        "resolution": "Reacquired the failed decode row and scored concurrency 1, 4 and 8 against the repaired profile."
+      },
+      {
+        "kind": "serving_measurement_bracket",
+        "concurrency": 4,
+        "resolution": "Used only the NVML-bracketed portion of the original scheduler-active serving capture."
+      }
+    ],
+    "source_archive_sha256": "01991e28a3f9435ad422fbee5b8a8540b28554873a3acc48e58bb2981084adbc",
+    "collector_overlay_archive_sha256": "c44dfe9e43acf100e8f1bbc3280f81a898348be4f011425589f077b9bda92c85"
+  }
 }

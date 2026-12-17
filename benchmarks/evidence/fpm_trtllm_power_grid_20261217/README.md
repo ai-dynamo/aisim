@@ -40,8 +40,11 @@ The maximum absolute nominal error was 3.33%.
 - **Runtime and model.** The observed backend was TensorRT-LLM 1.3.0rc29 on
   two GPUs per run. The checkpoint was Qwen/Qwen3-32B-FP8 at
   `aa55da1ecc13d006e8b8e4f54579b1ea8c3db2df`. The profile metadata records
-  the collector revision, including the campaign overlay, and the source plan
-  and runtime grid hashes. GB200 used the ARM64 TensorRT-LLM release image
+  the collector revision and the source plan and runtime grid hashes. H200 and
+  B200 encode the campaign overlay in the revision string. GB200 metadata
+  records base revision `9727d80456d4a9cc41e8f482fc8b5be99127ddfd`. Its verification
+  receipt identifies the source and collector-overlay archives separately. GB200 used
+  the ARM64 TensorRT-LLM release image
   `sha256:e0d013b7bd8ba11fe6360c08179370cbb29b47ca3c9612c688c8bde25f161b56`.
   H200 and B200 used release image
   `sha256:e9dab9fccc550dcc04356962ff152908d692e0e47ba143f57402a24a4ad64b77`.
@@ -60,16 +63,20 @@ The maximum absolute nominal error was 3.33%.
   one-to-one request join. Each capture's normalized arrival offsets and
   original input hashes are in its verification receipt.
 - **Grid collection and measurement.** The persistent collector reused one
-  engine per observer arm while changing points. Both TP ranks agreed on the
-  step and shape. Published latency uses the collector's single sampled
-  iteration and published power is the mean of both GPUs' power over the
+  engine per observer arm while changing points. All three collectors disabled
+  cross-request KV block reuse. Decode kept each active request's own KV
+  history. No forced cache eviction was recorded between points. Both TP ranks
+  agreed on the step and shape. Published latency uses the collector's single
+  sampled iteration. Published power is the mean of both GPUs' power over the
   separate synchronized NVML energy window. Serving power uses cumulative
   NVML energy attributed to the scheduler-active forward region. Setup, model
   load, warmup, teardown and inactive time are outside the serving denominator.
   Replay derives active-forward power from the profile and prices each
   scheduler iteration through the FPM estimator. The receipts include measured
   TTFT, TPOT and end-to-end mean, median and nearest-rank P90 over 64 requests.
-  Per-token ITL percentiles were not retained in these scoring inputs.
+  ITL is unavailable. All nine raw serving captures retained only submission,
+  first and last output timestamps, frame counts, and output token counts per
+  request. The receipts leave ITL mean, median, P90 and sample count unavailable.
 - **GPU time.** Slurm job 7684441 used 7,094 wall seconds (14,188 GPU-seconds)
   and job 7770192 used 7,492 wall seconds (14,984 GPU-seconds), excluding queue
   wait. The allocation totals include the job setup and any in-job scoring.
@@ -106,5 +113,7 @@ with positive latency and power, and every row agreed with the corresponding
 exact native lookup. The reports retain the recorded measurement bounds,
 predicted energy and power, request join count and coverage. Nominal error and
 the two-bound error were independently recomputed from the recorded watts.
-The verification receipts hash the unchanged native and serving inputs.
+Each verification receipt records the Parquet keys, column types, units, row
+and column counts, coverage and anomalies. The receipts hash the unchanged
+native and serving inputs.
 Raw captures and infrastructure identifiers stay in the run archives.

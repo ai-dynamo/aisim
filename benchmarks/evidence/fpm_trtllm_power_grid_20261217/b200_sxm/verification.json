@@ -115,7 +115,8 @@
           "p90": 11549.814475001767
         },
         "itl": null
-      }
+      },
+      "itl_unavailable_reason": "The capture retained submission, first and last output times and counts. No per-token timestamps were captured."
     },
     {
       "concurrency": 4,
@@ -215,7 +216,8 @@
           "p90": 12055.421655008104
         },
         "itl": null
-      }
+      },
+      "itl_unavailable_reason": "The capture retained submission, first and last output times and counts. No per-token timestamps were captured."
     },
     {
       "concurrency": 8,
@@ -315,7 +317,311 @@
           "p90": 24073.806013999274
         },
         "itl": null
-      }
+      },
+      "itl_unavailable_reason": "The capture retained submission, first and last output times and counts. No per-token timestamps were captured."
     }
-  ]
+  ],
+  "profile": {
+    "aic_revision": "582e54b5f85f628c25a6406e76ed1d139f8b76b5-overlay-a3c0ed1c30d3113abaffc8f566d96640d1005a0367ad23e93f0d07696887c4a7-serving-ab92920f71bb4b2c3c808eb17dc038373245a61f7417649226c4622f82535479",
+    "shape": {
+      "rows": 78,
+      "columns": 51
+    },
+    "cell_key": [
+      "cell_id"
+    ],
+    "coordinate_key_within_profile": [
+      "workload_kind",
+      "batch_size",
+      "total_prefill_tokens",
+      "total_kv_read_tokens"
+    ],
+    "columns": [
+      {
+        "name": "cell_id",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "model_path",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "system",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "backend",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "backend_version",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "runtime_backend_version",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "weight_quantization",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "gemm_quant_mode",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "moe_quant_mode",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "fmha_quant_mode",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "fmha_resolution",
+        "arrow_type": "null",
+        "nullable": true
+      },
+      {
+        "name": "comm_quant_mode",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "kv_cache_dtype",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "parallel_strategy",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "tp",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "pp",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "dp",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "moe_tp",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "moe_ep",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "cp",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "moe_backend",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "attention_backend",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "enable_wideep",
+        "arrow_type": "bool",
+        "nullable": true
+      },
+      {
+        "name": "enable_eplb",
+        "arrow_type": "bool",
+        "nullable": true
+      },
+      {
+        "name": "model_config_sha256",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "execution_profile",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "engram_residency",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "input_modality",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "workload_kind",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "batch_size",
+        "arrow_type": "int64",
+        "nullable": true,
+        "unit": "requests"
+      },
+      {
+        "name": "total_prefill_tokens",
+        "arrow_type": "int64",
+        "nullable": true,
+        "unit": "tokens"
+      },
+      {
+        "name": "total_kv_read_tokens",
+        "arrow_type": "int64",
+        "nullable": true,
+        "unit": "tokens"
+      },
+      {
+        "name": "partition_policy",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "kv_seed_regime",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "latency_ms",
+        "arrow_type": "double",
+        "nullable": true,
+        "unit": "ms"
+      },
+      {
+        "name": "power_w",
+        "arrow_type": "double",
+        "nullable": true,
+        "unit": "W/GPU"
+      },
+      {
+        "name": "global_warmup_iterations",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "warmup_repeats",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "measurement_repeats",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "measurement_policy",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "model_support_level",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "model_template_id",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "model_template_version",
+        "arrow_type": "int64",
+        "nullable": true
+      },
+      {
+        "name": "aic_database_version",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "source_plan_sha256",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "collector_attempt_id",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "runtime_run_id",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "runtime_grid_digest",
+        "arrow_type": "string",
+        "nullable": true
+      },
+      {
+        "name": "input_text_sha256",
+        "arrow_type": "null",
+        "nullable": true
+      },
+      {
+        "name": "input_token_ids_sha256",
+        "arrow_type": "null",
+        "nullable": true
+      },
+      {
+        "name": "input_tokenizer_revision",
+        "arrow_type": "null",
+        "nullable": true
+      }
+    ],
+    "native_lookup_coverage_fraction": 1.0,
+    "measured_power_coverage_fraction": 1.0,
+    "replay_power_coverage": [
+      {
+        "concurrency": 1,
+        "fraction": 1.0
+      },
+      {
+        "concurrency": 4,
+        "fraction": 1.0
+      },
+      {
+        "concurrency": 8,
+        "fraction": 1.0
+      }
+    ],
+    "anomalies": [
+      {
+        "kind": "nvml_window_revalidation",
+        "previous_allowance_pct": 3.0,
+        "final_allowance_pct": 3.3,
+        "affected_profile_rows": 3,
+        "resolution": "Requalified three existing prefill measurements and reran Replay for all three captures."
+      }
+    ]
+  }
 }
