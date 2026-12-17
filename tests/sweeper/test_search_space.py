@@ -2310,6 +2310,7 @@ def test_infeasible_mode_is_skipped_while_viable_mode_remains(monkeypatch):
         role_max_seq_len=None,
         role_kv_block_size=None,
         systems_paths=None,
+        **kwargs,
     ):
         if deployment_mode == "disagg":
             raise NoViableParallelConfig("disagg does not fit")
@@ -2360,6 +2361,7 @@ def test_backend_without_perf_database_is_dropped(monkeypatch):
         role_max_seq_len=None,
         role_kv_block_size=None,
         systems_paths=None,
+        **kwargs,
     ):
         if backend == "vllm":
             raise NoPerfDatabase("no vLLM perf database")
