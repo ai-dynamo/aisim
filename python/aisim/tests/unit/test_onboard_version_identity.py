@@ -1065,6 +1065,39 @@ def test_runtime_version_probe_mounts_whole_model_pvc(monkeypatch, model_cache, 
         assert "volumes" not in spec and "volumeMounts" not in spec["containers"][0]
 
 
+@pytest.mark.parametrize("path", ["/raid/fpm-cache", "/raid/a\u0085b"])
+def test_runtime_version_probe_mounts_host_cache_on_listed_nodes(monkeypatch, path):
+    from aisim.support import versioning
+
+    manifests = []
+
+    def run(command, *, payload=None, sensitive_values=(), sensitive_names=()):
+        if "create" in command:
+            manifests.append(json.loads(payload))
+        if "exec" in command:
+            # The overlay path is delivered privately, after scheduling, as in the worker.
+            assert json.loads(payload) == {"PYTHONPATH": "/cache/deps"}
+            return 'AISIMULATE_RUNTIME_VERSION={"backend_version": "0.28.0+overlay"}\n'
+        return ""
+
+    monkeypatch.setattr(versioning, "_run", run)
+    result = versioning.detect_runtime_versions(
+        FPMDeployment(
+            image="synthetic:image",
+            host_cache=f"{path}:/cache",
+            node=["gpu-a"],
+            extra_env=[{"name": "PYTHONPATH", "value": "/cache/deps"}],
+        )
+    )
+    assert result["backend_version"] == "0.28.0+overlay"
+    spec = manifests[0]["spec"]
+    assert spec["volumes"] == [{"name": "host-cache", "hostPath": {"path": path, "type": "DirectoryOrCreate"}}]
+    assert spec["containers"][0]["volumeMounts"] == [{"name": "host-cache", "mountPath": "/cache"}]
+    assert spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"] == {
+        "nodeSelectorTerms": [{"matchFields": [{"key": "metadata.name", "operator": "In", "values": ["gpu-a"]}]}]
+    }
+
+
 @pytest.mark.parametrize("status", ["Pending", "Lost", "Bound"])
 def test_version_probe_refuses_to_be_first_consumer_of_model_pvc(monkeypatch, status):
     from aisim.support import versioning
@@ -1082,6 +1115,111 @@ def test_version_probe_refuses_to_be_first_consumer_of_model_pvc(monkeypatch, st
         versioning.detect_runtime_versions(FPMDeployment(image="fixture:image", model_cache="cache"))
     assert len(calls) == 1
     assert "create" not in calls[0]
+
+
+@pytest.mark.parametrize("host_cache", [None, "/var/cache/fpm:/cache"])
+def test_version_probe_with_a_host_cache_uses_the_worker_gpu_selector(monkeypatch, host_cache):
+    from aisim.support import versioning
+    from tests.unit.generator import test_fpm_artifacts as artifacts
+
+    params = artifacts._params()
+    params["NodeConfig"]["system_name"] = "b300_sxm"
+    worker = artifacts._pod(artifacts._render(params))["spec"]
+    assert worker["nodeSelector"]["nvidia.com/gpu.product"] == "NVIDIA-B300"
+    manifests = []
+
+    def run(command, *, payload=None, sensitive_values=(), sensitive_names=()):
+        if payload:
+            manifests.append(json.loads(payload))
+        if "exec" in command:
+            return 'AISIMULATE_RUNTIME_VERSION={"backend_version":"fixture-version"}\n'
+        if "logs" in command:
+            return 'AISIMULATE_RUNTIME_VERSION={"backend_version":"fixture-version"}\n'
+        if "get" in command:
+            return json.dumps({"status": {"containerStatuses": [{"state": {"terminated": {"exitCode": 0}}}]}})
+        return ""
+
+    monkeypatch.setattr(versioning, "_run", run)
+    deployment = FPMDeployment(
+        image="fixture:image", host_cache=host_cache, extra_env=[{"name": "PYTHONPATH", "value": "/cache/deps"}]
+    )
+    versioning.detect_runtime_versions(deployment, gpu="b300_sxm")
+    probe = manifests[0]["spec"]
+    if host_cache is None:
+        # Without a node-local cache, a family alias keeps only the architecture.
+        assert "nvidia.com/gpu.product" not in probe["nodeSelector"]
+        return
+    # The probe keeps its architecture selector and adds exactly the worker's product selector.
+    assert probe["nodeSelector"].items() >= worker["nodeSelector"].items()
+    assert all(toleration in probe["tolerations"] for toleration in worker.get("tolerations", []))
+
+
+@pytest.mark.parametrize("node", [None, ["gpu-a"]])
+def test_version_probe_pinned_to_nodes_tolerates_the_gpu_taint(monkeypatch, node):
+    from aisim.support import versioning
+
+    manifests = []
+
+    def run(command, *, payload=None, sensitive_values=(), sensitive_names=()):
+        if payload:
+            manifests.append(json.loads(payload))
+        if "logs" in command:
+            return 'AISIMULATE_RUNTIME_VERSION={"backend_version":"fixture-version"}\n'
+        if "get" in command:
+            return json.dumps({"status": {"containerStatuses": [{"state": {"terminated": {"exitCode": 0}}}]}})
+        return ""
+
+    monkeypatch.setattr(versioning, "_run", run)
+    versioning.detect_runtime_versions(FPMDeployment(image="fixture:image", node=node))
+    gpu_taint = {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
+    assert (gpu_taint in manifests[0]["spec"].get("tolerations", [])) is (node is not None)
+
+
+@pytest.mark.parametrize(("requested", "valid"), [(["gpu-b"], False), (["gpu-a", "gpu-b"], True)])
+def test_version_probe_checks_the_node_list_against_the_rwo_consumer(monkeypatch, requested, valid):
+    from aisim.support import versioning
+
+    manifests = []
+    dedicated = {"key": "pool", "operator": "Equal", "value": "cache", "effect": "NoSchedule"}
+
+    def run(command, *, payload=None, sensitive_values=(), sensitive_names=()):
+        if "pvc" in command:
+            return json.dumps(
+                {"status": {"phase": "Bound"}, "spec": {"volumeName": "pv", "accessModes": ["ReadWriteOnce"]}}
+            )
+        if "pods" in command:
+            consumer = {
+                "spec": {
+                    "nodeName": "gpu-a",
+                    "volumes": [{"persistentVolumeClaim": {"claimName": "cache"}}],
+                    "tolerations": [dedicated],
+                },
+                "status": {"phase": "Running"},
+            }
+            return json.dumps({"items": [consumer]})
+        if payload:
+            manifests.append(json.loads(payload))
+        if "logs" in command:
+            return 'AISIMULATE_RUNTIME_VERSION={"backend_version":"fixture-version"}\n'
+        if "get" in command:
+            return json.dumps({"status": {"containerStatuses": [{"state": {"terminated": {"exitCode": 0}}}]}})
+        return ""
+
+    monkeypatch.setattr(versioning, "_run", run)
+    deployment = FPMDeployment(image="fixture:image", model_cache="cache", node=requested)
+    if not valid:
+        with pytest.raises(ValueError, match="excludes gpu-a"):
+            versioning.detect_runtime_versions(deployment)
+        assert manifests == []
+        return
+    versioning.detect_runtime_versions(deployment)
+    # The consumer pin selects a listed node already; the consumer's tolerations stay and the GPU taint is added.
+    spec = manifests[0]["spec"]
+    assert spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"] == {
+        "nodeSelectorTerms": [{"matchFields": [{"key": "metadata.name", "operator": "In", "values": ["gpu-a"]}]}]
+    }
+    assert dedicated in spec["tolerations"]
+    assert {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"} in spec["tolerations"]
 
 
 @pytest.mark.parametrize(

@@ -1594,3 +1594,18 @@ def test_sglang_cell_rejects_an_empty_private_value_that_its_launcher_defaults(t
     else:
         with pytest.raises(ValueError, match="extra_env cannot override DYN_FPM_WORKER_ID"):
             _render_cell(plan, cell, cell_dir, overrides, worker_environment=environment)
+
+
+def test_only_the_worker_container_loses_its_working_dir():
+    manifest = (
+        "spec:\n"
+        "  initContainers:\n"
+        "  - name: seed\n"
+        "    workingDir: /cache\n"
+        "  containers:\n"
+        "  - image: sglang\n"
+        "    workingDir: /workspace\n"
+        "    name: fpm-resource\n"
+        "  restartPolicy: Always\n"
+    )
+    assert builder._without_working_dir(manifest) == manifest.replace("    workingDir: /workspace\n", "")

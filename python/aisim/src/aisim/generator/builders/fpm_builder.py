@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import json
+import posixpath
 import re
 import shlex
 from typing import Any
@@ -21,16 +22,18 @@ from aisim.fpm_contract import (
     FPM_ENGINE_BENCHMARK_OUTPUT_ENV,
     FPM_ENV_EXPORTED_VARS,
     FPM_ENV_FILENAME,
+    FPM_ETCD_DIR,
     FPM_MANIFEST_FILENAME,
     FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSIONS,
     FPM_RESOLVED_CONFIG_TEMPLATE,
     FPM_RESULTS_DIR,
     FPM_RUN_SCRIPT_FILENAME,
+    FPM_STAGING_DIR,
     fpm_validate_benchmark_output_path,
     fpm_validate_resolved_config_path,
 )
 
-from .dgd_model import DGD, ComputeDomainDoc, DGDService, MainContainer, _dump_k8s_yaml
+from .dgd_model import DGD, ComputeDomainDoc, DGDService, MainContainer, QuotedStr, _dump_k8s_yaml
 from .k8s_builder import build_dgd
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -732,8 +735,16 @@ def _lower_worker_to_resource(
         compute_domain_name=compute_domain_channel,
         preserve_compute_domain=preserve_compute_domain,
         efa_resource_name=efa_resource_name,
+        host_cache=_host_cache(k8s),
     )
     metadata = _resource_metadata(context)
+    nodes = k8s.get("fpm_node_names")
+    pin_pod_to_nodes(pod_spec, nodes)
+    if nodes is not None and len(nodes) < topology["node_count"]:
+        # One worker pod runs on each node; fewer listed nodes leave pods unschedulable.
+        raise ValueError(
+            f"K8sConfig.fpm_node_names lists {len(nodes)} nodes for a worker on {topology['node_count']} nodes"
+        )
     if topology["node_count"] == 1:
         return {
             "apiVersion": "v1",
@@ -791,6 +802,111 @@ def _lower_worker_to_resource(
             },
         },
     }
+
+
+def validate_host_cache(
+    path: Any,
+    mount_path: Any,
+    fields: tuple[str, str] = ("K8sConfig.fpm_host_cache_path", "K8sConfig.fpm_host_cache_mount_path"),
+) -> None:
+    """Check a node-local cache source and container destination; onboarding and rendering share this check."""
+
+    for field, value in zip(fields, (path, mount_path), strict=True):
+        if (
+            not isinstance(value, str)
+            or not value.startswith("/")
+            or ":" in value
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)
+        ):
+            raise ValueError(f"{field} must be an absolute path without ':' or ASCII control characters")
+        if ".." in value.split("/"):
+            raise ValueError(f"{field} must not contain a '..' component")
+    destination = container_destination(mount_path)
+    # The collector empties /results and the etcd directory before launches and stages per-pod launch scripts: a
+    # shared writable cache there, above or below, would lose cache files or let pods overwrite each other's scripts.
+    for reserved in (FPM_RESULTS_DIR, "/dev/shm", FPM_STAGING_DIR, FPM_ETCD_DIR):
+        if (
+            destination == reserved
+            or destination.startswith(reserved + "/")
+            or reserved.startswith(destination.rstrip("/") + "/")
+        ):
+            raise ValueError(f"{fields[1]} {mount_path} overlaps reserved mount {reserved}")
+
+
+def _host_cache(k8s: dict[str, Any]) -> tuple[str, str] | None:
+    """Return the (host path, container mount path) of the optional node-local cache."""
+
+    path = k8s.get("fpm_host_cache_path")
+    mount_path = k8s.get("fpm_host_cache_mount_path")
+    if path in (None, ""):
+        if mount_path not in (None, ""):
+            raise ValueError("K8sConfig.fpm_host_cache_mount_path requires K8sConfig.fpm_host_cache_path")
+        return None
+    mount_path = path if mount_path in (None, "") else mount_path
+    validate_host_cache(path, mount_path)
+    return path, mount_path
+
+
+# Kubernetes Node names are DNS subdomains: at most 253 characters in total, with no per-label length limit.
+_NODE_NAME = re.compile(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*")
+
+
+def validate_node_names(nodes: Any, source: str) -> None:
+    """Require a nonempty list of unique Kubernetes Node object names (DNS subdomains)."""
+
+    # Check element types first: unhashable entries must fail validation, not deduplication.
+    if (
+        not isinstance(nodes, list)
+        or not nodes
+        or not all(isinstance(node, str) and len(node) <= 253 and _NODE_NAME.fullmatch(node) for node in nodes)
+        or len(set(nodes)) != len(nodes)
+    ):
+        raise ValueError(f"{source} requires a nonempty list of unique Kubernetes node names")
+
+
+def pin_pod_to_nodes(pod_spec: dict[str, Any], nodes: Any, *, source: str = "K8sConfig.fpm_node_names") -> None:
+    """Restrict a pod to the named Node objects, for example nodes with a pre-seeded host cache."""
+
+    if nodes is None:
+        return
+    validate_node_names(nodes, source)
+    if pod_spec.get("nodeName"):
+        # nodeName bypasses the scheduler and therefore node affinity.
+        raise ValueError(f"{source} rejects a pod spec that sets nodeName")
+    affinity = pod_spec.setdefault("affinity", {})
+    if not isinstance(affinity, dict):
+        raise TypeError("Pod affinity must be a mapping")
+    node_affinity = affinity.setdefault("nodeAffinity", {})
+    if not isinstance(node_affinity, dict):
+        raise TypeError("Pod nodeAffinity must be a mapping")
+    selector = node_affinity.get("requiredDuringSchedulingIgnoredDuringExecution")
+    if selector is None:
+        # No required node affinity: the node list is the only placement constraint.
+        selector, terms, synthesized = {}, [{}], True
+    else:
+        if not isinstance(selector, dict):
+            raise TypeError("nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution must be a mapping")
+        terms, synthesized = selector.get("nodeSelectorTerms"), False
+        # Kubernetes rejects a missing or empty term list; do not turn it into a selector for the listed nodes.
+        if not isinstance(terms, list) or not terms or not all(isinstance(term, dict) for term in terms):
+            raise ValueError("required node affinity needs a nonempty nodeSelectorTerms list of mappings")
+    node_affinity["requiredDuringSchedulingIgnoredDuringExecution"] = selector
+    # Terms are ORed and the requirements of one term are ANDed. A metadata.name field requirement accepts one
+    # value, so each user term becomes one term per node. An empty user term matches no node and stays unchanged.
+    pinned = []
+    for term in terms:
+        if not synthesized and not term.get("matchExpressions") and not term.get("matchFields"):
+            pinned.append(term)
+            continue
+        for node in nodes:
+            pinned_term = copy.deepcopy(term)
+            fields = pinned_term.setdefault("matchFields", [])
+            if not isinstance(fields, list):
+                raise TypeError("nodeSelectorTerms.matchFields must be a list")
+            # Node names such as 0o10 or 1e3 are numbers to the Kubernetes YAML decoder unless quoted.
+            fields.append({"key": "metadata.name", "operator": "In", "values": [QuotedStr(node)]})
+            pinned.append(pinned_term)
+    selector["nodeSelectorTerms"] = pinned
 
 
 def _resource_documents(
@@ -871,6 +987,7 @@ def _lower_worker_pod_spec(
     compute_domain_name: str | None = None,
     preserve_compute_domain: bool = False,
     efa_resource_name: str | None = None,
+    host_cache: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     extra_pod_spec = worker.extra_pod_spec
     if extra_pod_spec is None:
@@ -936,6 +1053,28 @@ def _lower_worker_pod_spec(
         mount_path="/dev/shm",
         volume_source={"emptyDir": empty_dir},
     )
+    if host_cache is not None:
+        # Node-local storage survives pod restarts on the same node; pair it with K8sConfig.fpm_node_names so a
+        # restarted worker returns to its seeded node.
+        source = {"hostPath": {"path": host_cache[0], "type": "DirectoryOrCreate"}}
+        if any(isinstance(volume, dict) and volume.get("name") == "host-cache" for volume in volumes) and (
+            {"name": "host-cache", **source} not in volumes
+        ):
+            raise ValueError("worker_extra_pod_spec volume host-cache conflicts with K8sConfig.fpm_host_cache_path")
+        # A subPath or readOnly mount would expose another directory or block cache writes; the probe mounts the root.
+        if any(
+            isinstance(mount, dict)
+            and mount.get("name") == "host-cache"
+            and (
+                set(mount) != {"name", "mountPath"}
+                or container_destination(mount["mountPath"]) != container_destination(host_cache[1])
+            )
+            for mount in volume_mounts
+        ):
+            raise ValueError(
+                "worker_extra_pod_spec mount host-cache conflicts with K8sConfig.fpm_host_cache_mount_path"
+            )
+        _add_volume_mount(volumes, volume_mounts, name="host-cache", mount_path=host_cache[1], volume_source=source)
 
     container.update(
         {
@@ -1085,6 +1224,14 @@ def _efa_resource_name(resolved_facts: Any) -> str | None:
     return resource_name
 
 
+def container_destination(path: Any) -> Any:
+    """Normalize a container mount path for comparison: /dev/shm/, //dev/shm and /dev/./shm are one destination."""
+
+    if not isinstance(path, str) or not path.startswith("/"):
+        return path
+    return "/" + posixpath.normpath(path).lstrip("/")
+
+
 def _add_volume_mount(
     volumes: list[Any],
     volume_mounts: list[Any],
@@ -1093,21 +1240,19 @@ def _add_volume_mount(
     mount_path: str,
     volume_source: dict[str, Any],
 ) -> None:
-    matching_volume = None
-    for volume in volumes:
-        if isinstance(volume, dict) and volume.get("name") == name:
-            matching_volume = volume
-            break
-
-    matching_mount = None
-    for mount in volume_mounts:
-        if not isinstance(mount, dict):
-            raise TypeError("Worker volumeMount entries must be mappings")
-        if mount.get("name") == name or mount.get("mountPath") == mount_path:
-            if mount.get("name") == name and mount.get("mountPath") == mount_path:
-                matching_mount = mount
-                break
-            raise ValueError(f"worker_extra_pod_spec conflicts with reserved mount {mount_path}")
+    # A reserved volume has at most one definition, and exactly one mount may use its destination: that mount must
+    # be the reserved volume. The volume may also be mounted elsewhere.
+    named = [volume for volume in volumes if isinstance(volume, dict) and volume.get("name") == name]
+    if len(named) > 1:
+        raise ValueError(f"worker_extra_pod_spec defines volume {name} more than once")
+    matching_volume = named[0] if named else None
+    if not all(isinstance(mount, dict) for mount in volume_mounts):
+        raise TypeError("Worker volumeMount entries must be mappings")
+    destination = container_destination(mount_path)
+    at_destination = [mount for mount in volume_mounts if container_destination(mount.get("mountPath")) == destination]
+    if len(at_destination) > 1 or any(mount.get("name") != name for mount in at_destination):
+        raise ValueError(f"worker_extra_pod_spec conflicts with reserved mount {mount_path}")
+    matching_mount = at_destination[0] if at_destination else None
 
     if matching_volume is not None or matching_mount is not None:
         if matching_volume is None or matching_mount is None:

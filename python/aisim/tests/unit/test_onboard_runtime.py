@@ -1518,6 +1518,27 @@ def _with_warmup_iterations(request, value):
     return SupportRequest.model_validate(payload)
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("node", "gpu"),
+        ("node", ["gpu", "gpu"]),
+        ("node", []),
+        ("node", ["gpu..a"]),
+        ("node", [{"name": "gpu-a"}]),
+        ("host_cache", "/raid:"),
+        ("host_cache", "raid"),
+        ("host_cache", "/raid/../seed"),
+    ],
+)
+def test_probe_launch_rejects_invalid_node_cache_before_freezing(tmp_path, field, value):
+    _, index, _ = _campaign(tmp_path)
+    launch = json.loads(index.read_text())["configurations"]["tp2"]["launch"]
+    launch["deployment"] = {"image": launch["deployment"]["image"], field: value}
+    with pytest.raises(ValueError, match="host_cache|node requires"):
+        normalize_probe_launch(launch)
+
+
 def _probe_launch(request):
     from collector.fpm_forward.runtime_instrumentation import read_json
 

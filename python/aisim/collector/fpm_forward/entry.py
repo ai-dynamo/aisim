@@ -38,12 +38,58 @@ _DEPLOYMENT_K8S_FIELDS = frozenset(
         "fpm_shared_memory_size",
         "fpm_resource_labels",
         "fpm_orchestrator",
+        # Node-local cache (hostPath) and the explicit worker node list.
+        "fpm_host_cache_path",
+        "fpm_host_cache_mount_path",
+        "fpm_node_names",
         # Concrete engine environment entries; contract-variable names are
         # rejected at render time and collisions with Collector-owned values
         # fail closed in the runner.
         "extra_env",
     }
 )
+
+
+# Node-local cache and node placement exist only for Kubernetes pods; Slurm uses its allocation and mounts.
+_KUBERNETES_PLACEMENT_FIELDS = frozenset({"fpm_host_cache_path", "fpm_host_cache_mount_path", "fpm_node_names"})
+
+
+def validate_node_cache(host_cache: Any = None, node: Any = None, *, model_cache: Any = None) -> None:
+    """Validate the ``HOST_PATH[:MOUNT]`` cache and node list deployment options before they are frozen."""
+
+    if host_cache is not None:
+        parts = host_cache.split(":") if isinstance(host_cache, str) else []
+        if not 1 <= len(parts) <= 2:
+            raise ValueError("host_cache must be HOST_PATH[:MOUNT] with absolute paths and no control characters")
+        from aisim.generator.builders.fpm_builder import container_destination, validate_host_cache
+
+        validate_host_cache(parts[0], parts[-1], ("host_cache HOST_PATH", "host_cache MOUNT"))
+
+        model_parts = model_cache.split(":") if isinstance(model_cache, str) and model_cache else None
+        if model_parts is not None and container_destination(parts[-1]) == container_destination(
+            model_parts[1] if len(model_parts) > 1 and model_parts[1] else "/workspace/model_cache"
+        ):
+            raise ValueError("host_cache and model_cache must mount at different container paths")
+    if node is not None:
+        from aisim.generator.builders.fpm_builder import validate_node_names
+
+        validate_node_names(node, "node")
+
+
+def node_cache_generator_sets(host_cache: str | None = None, node: list[str] | None = None) -> list[str]:
+    """Translate the ``HOST_PATH[:MOUNT]`` cache and node list deployment options into ``--generator-set`` items."""
+
+    validate_node_cache(host_cache, node)
+    items = []
+    # Raw Unicode: the YAML value parser turns JSON surrogate-pair escapes into two separate code points.
+    if host_cache:
+        path, _, mount = host_cache.partition(":")
+        items.append(f"K8sConfig.fpm_host_cache_path={json.dumps(path, ensure_ascii=False)}")
+        if mount:
+            items.append(f"K8sConfig.fpm_host_cache_mount_path={json.dumps(mount, ensure_ascii=False)}")
+    if node:
+        items.append(f"K8sConfig.fpm_node_names={json.dumps(list(node))}")
+    return items
 
 
 def _deep_merge(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
@@ -97,7 +143,14 @@ def _inline_overrides(items: list[str] | None) -> dict[str, Any]:
             if not isinstance(child, dict):
                 raise TypeError(f"conflicting --generator-set path: {dotted!r}")
             cursor = child
-        if keys in (["K8sConfig"], ["K8sConfig", "extra_env"]):
+        # Host cache paths are JSON strings too: YAML folds characters such as U+0085 in a quoted scalar, so the
+        # worker would mount another directory than the one the version probe mounted.
+        if keys in (
+            ["K8sConfig"],
+            ["K8sConfig", "extra_env"],
+            ["K8sConfig", "fpm_host_cache_path"],
+            ["K8sConfig", "fpm_host_cache_mount_path"],
+        ):
             try:
                 # Decode JSON strings (including supplementary Unicode), with
                 # the same unquoted scalar types as --generator-config YAML.
@@ -221,6 +274,9 @@ def _resolve_inputs(
 
     options = FPMCollectionOptions.from_args(args)
     generator_overrides = copy.deepcopy(_load_generator_overrides(args))
+    kubernetes_only = sorted(_KUBERNETES_PLACEMENT_FIELDS & set(generator_overrides.get("K8sConfig", {})))
+    if options.executor == "slurm" and kubernetes_only:
+        raise ValueError("--fpm-executor slurm rejects Kubernetes K8sConfig fields: " + ", ".join(kubernetes_only))
     runtime_paths = tuple(
         getattr(args, name, None)
         for name in ("fpm_runtime_instrumentation", "fpm_runtime_launch", "fpm_runtime_configuration")
@@ -261,7 +317,35 @@ def _resolve_inputs(
         system_spec=system_spec,
         **runtime_inputs,
     )
+    if options.executor != "slurm":
+        _check_worker_renders(plan, generator_overrides, plan_only=getattr(args, "plan_only", False))
     return plan, generator_overrides
+
+
+def _check_worker_renders(plan: FPMCollectionPlan, generator_overrides: dict[str, Any], *, plan_only: bool) -> None:
+    """Render every cell's worker with the real renderer so that no plan freezes a deployment it cannot render."""
+
+    import tempfile
+
+    from .runner import _render_cell
+
+    with tempfile.TemporaryDirectory(prefix="aisim-fpm-render-check-") as root:
+        for index, cell in enumerate(plan.cells):
+            overrides = generator_overrides
+            if (
+                plan_only
+                and plan.backend == "sglang"
+                and not any(
+                    (source.get("K8sConfig") or {}).get("k8s_image")
+                    for source in (generator_overrides, cell.backend_policy.generator_overrides)
+                )
+            ):
+                # A preview can name the SGLang image later; execution still refuses a cell without it.
+                overrides = _deep_merge(overrides, {"K8sConfig": {"k8s_image": "aisim.invalid/sglang-preview:check"}})
+            cell_dir = Path(root) / str(index)
+            cell_dir.mkdir()
+            # Digest references stand in for private values, as in the runner's public render.
+            _render_cell(plan, cell, cell_dir, overrides, resolve_environment=False)
 
 
 def resolve_run_inputs(args: argparse.Namespace, case_plan, *, smoke_all_cells: bool = False) -> ResolvedFPMInputs:

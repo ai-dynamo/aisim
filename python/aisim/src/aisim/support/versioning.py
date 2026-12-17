@@ -54,13 +54,14 @@ def _probe_timeout_seconds() -> int:
     return int(raw)
 
 
-def _probe_scheduling(gpu: str | None) -> tuple[dict[str, str], list[dict]]:
+def _probe_scheduling(gpu: str | None, *, worker_selector: bool = False) -> tuple[dict[str, str], list[dict]]:
     """Return the target hardware's node selector and tolerations for the probe Pod.
 
     The probe must run on a node that can execute the collection image: an
     arm64-only digest never starts on an amd64 node of a mixed-arch cluster.
     An exact product selector also pre-pulls the image on the worker nodes.
-    Family aliases retain architecture without selecting a different product.
+    Family aliases retain architecture without selecting a different product,
+    unless ``worker_selector`` asks for the worker's own product selector.
     """
     if not gpu:
         return {}, []
@@ -78,7 +79,11 @@ def _probe_scheduling(gpu: str | None) -> tuple[dict[str, str], list[dict]]:
     arch = _KUBERNETES_ARCH.get(str(profile.get("arch") or "").lower())
     if arch:
         selector["kubernetes.io/arch"] = arch
-    if _PROBE_PRODUCT_ALIASES.get(gpu, gpu) == hardware_key:
+    if worker_selector:
+        # The worker's own product, also for a system that shares another product's profile (B300 on B200).
+        worker = request_resolution.system_node_selector(gpu, profile.get("node_selector") or {})
+        selector.update({str(key): str(value) for key, value in worker.items()})
+    elif _PROBE_PRODUCT_ALIASES.get(gpu, gpu) == hardware_key:
         selector.update({str(key): str(value) for key, value in (profile.get("node_selector") or {}).items()})
     tolerations = [dict(item) for item in profile.get("tolerations") or ()]
     if selector:
@@ -255,6 +260,7 @@ def detect_runtime_versions(deployment: FPMDeployment, *, gpu: str | None = None
             # deadline also stops a waiting probe if the caller disappears.
             container["command"] = ["python3", "-c", f"import time; time.sleep({deadline})"]
         prefix = ["kubectl", "--namespace", namespace]
+        consumer_nodes: set[str] = set()
         if deployment.model_cache:
             # Collection mounts the entire PVC; the optional third component
             # selects the model directory within it, not a volume subPath.
@@ -285,7 +291,7 @@ def detect_runtime_versions(deployment: FPMDeployment, *, gpu: str | None = None
                         for volume in pod.get("spec", {}).get("volumes", [])
                     )
                 ]
-                nodes = {pod.get("spec", {}).get("nodeName") for pod in consumers}
+                nodes = consumer_nodes = {pod.get("spec", {}).get("nodeName") for pod in consumers}
                 if nodes and (None in nodes or len(nodes) != 1):
                     raise ValueError(
                         "runtime version probe cannot establish one node for the ReadWriteOnce PVC consumers"
@@ -326,7 +332,31 @@ def detect_runtime_versions(deployment: FPMDeployment, *, gpu: str | None = None
                     "mountPath": parts[1] if len(parts) > 1 and parts[1] else "/workspace/model_cache",
                 }
             ]
-        node_selector, tolerations = _probe_scheduling(gpu)
+        if deployment.host_cache:
+            # A PYTHONPATH overlay in the node-local cache changes package discovery; probe with the same mount.
+            path, _, mount = deployment.host_cache.partition(":")
+            manifest["spec"].setdefault("volumes", []).append(
+                {"name": "host-cache", "hostPath": {"path": path, "type": "DirectoryOrCreate"}}
+            )
+            container.setdefault("volumeMounts", []).append({"name": "host-cache", "mountPath": mount or path})
+        if deployment.node:
+            if consumer_nodes:
+                # The probe already follows the live ReadWriteOnce consumer; a list without that node cannot schedule.
+                if not consumer_nodes & set(deployment.node):
+                    node = sorted(consumer_nodes)[0]
+                    raise ValueError(f"--node excludes {node}, the node of the live ReadWriteOnce model-cache consumer")
+            else:
+                from aisim.generator.builders.fpm_builder import pin_pod_to_nodes
+
+                pin_pod_to_nodes(manifest["spec"], deployment.node, source="--node")
+            # The listed nodes are GPU nodes; admission adds this toleration to the GPU worker but not to the probe.
+            gpu_taint = {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
+            tolerations = manifest["spec"].setdefault("tolerations", [])
+            if gpu_taint not in tolerations:
+                tolerations.append(gpu_taint)
+        # A node-local cache differs per node: probe on the worker's GPU product, not on any node of the same
+        # architecture, so an unseeded CPU node cannot report the base image's version.
+        node_selector, tolerations = _probe_scheduling(gpu, worker_selector=deployment.host_cache is not None)
         if node_selector:
             manifest["spec"]["nodeSelector"] = node_selector
         for toleration in tolerations:

@@ -240,6 +240,10 @@ class FPMDeployment(StrictModel):
     model_cache: str | None = None
     transport: Literal["nvlink", "ib", "efa"] | None = None
     image_pull_secret: str | None = Field(default=None, pattern=rf"^{_DNS_SUBDOMAIN}$", max_length=253)
+    # Node-local cache directory as HOST_PATH[:MOUNT] (hostPath, DirectoryOrCreate), and the Kubernetes nodes that
+    # FPM worker pods must run on, for example nodes with a pre-seeded cache.
+    host_cache: str | None = None
+    node: list[str] | None = None
 
     @field_validator("extra_env")
     @classmethod
@@ -267,10 +271,14 @@ class FPMDeployment(StrictModel):
 
     @model_validator(mode="after")
     def _executor_options(self) -> FPMDeployment:
+        if self.host_cache is not None or self.node is not None:
+            from collector.fpm_forward.entry import validate_node_cache
+
+            validate_node_cache(self.host_cache, self.node, model_cache=self.model_cache)
         if self.executor == "slurm":
             incompatible = [
                 "--" + name.replace("_", "-")
-                for name in ("namespace", "model_cache", "image_pull_secret")
+                for name in ("namespace", "model_cache", "image_pull_secret", "host_cache", "node")
                 if getattr(self, name) is not None
             ]
             if incompatible:

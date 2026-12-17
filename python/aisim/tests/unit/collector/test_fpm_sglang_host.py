@@ -185,6 +185,52 @@ def test_the_cli_plans_an_sglang_collection(tmp_path, monkeypatch, capsys):
     assert saved_plan_identity(printed).backend == "sglang"
 
 
+def test_planning_renders_the_translated_sglang_cell(tmp_path, monkeypatch, capsys):
+    from collector.fpm_forward import sglang_fpm_builder
+
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", MODEL)
+    versions = ("--fpm-backend-version", "0.5.23", "--fpm-runtime-backend-version", "0.5.23")
+    # An init container keeps its workingDir; only the worker container loses it in the SGLang manifest.
+    init = (
+        'K8sConfig.worker_extra_pod_spec={"initContainers": [{"name": "seed", "image": "busybox", '
+        '"workingDir": "/cache"}]}'
+    )
+    cache = ('K8sConfig.fpm_host_cache_path="/seed"', 'K8sConfig.fpm_host_cache_mount_path="/cache"')
+    overrides = [token for item in (init, *cache) for token in ("--generator-set", item)]
+    argv = _cli_argv(tmp_path, "--fpm-prefill-cudagraph-policy", "runtime", *versions, *overrides)
+    assert cli.main(argv) == 0
+    capsys.readouterr()
+
+    # Planning runs the SGLang translation, not only the vLLM render that it starts from.
+    def refuse(*_args, **_kwargs):
+        raise ValueError("translated SGLang cell refused")
+
+    monkeypatch.setattr(sglang_fpm_builder, "render_cell", refuse)
+    with pytest.raises(SystemExit):
+        cli.main(_cli_argv(tmp_path, "--fpm-prefill-cudagraph-policy", "runtime", *versions))
+    assert "translated SGLang cell refused" in capsys.readouterr().err
+
+
+def test_execution_requires_an_sglang_image_before_freezing(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", MODEL)
+    monkeypatch.setattr(cli, "run_resolved", lambda *_args: pytest.fail("must not start collection"))
+    argv = _cli_argv(
+        tmp_path,
+        "--fpm-prefill-cudagraph-policy",
+        "runtime",
+        "--fpm-backend-version",
+        "0.5.23",
+        "--fpm-runtime-backend-version",
+        "0.5.23",
+    )
+    argv.remove("--plan-only")
+
+    with pytest.raises(SystemExit):
+        cli.main(argv)
+
+    assert "K8sConfig.k8s_image must name the SGLang image" in capsys.readouterr().err
+
+
 def test_the_compatibility_route_plans_an_sglang_collection(tmp_path):
     # README, "SGLang cells": --backend sglang collects from SGLang "on either route". The test above runs the
     # dedicated entry point; this one runs ``collect.py --ops fpm_forward`` as a user does, in a child.

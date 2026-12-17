@@ -158,6 +158,11 @@ def fpm_cli_args(
             elif name == "extra_env":
                 encoded = json.dumps(value)
                 command.extend(("--generator-set", f"K8sConfig.extra_env={encoded}"))
+            elif name in ("host_cache", "node"):
+                from collector.fpm_forward.entry import node_cache_generator_sets
+
+                for item in node_cache_generator_sets(**{name: value}):
+                    command.extend(("--generator-set", item))
             else:
                 prefix = "--fpm-slurm-" if name in {"cpus_per_task", "cpu_bind"} else "--"
                 command.extend((prefix + name.replace("_", "-"), str(value)))

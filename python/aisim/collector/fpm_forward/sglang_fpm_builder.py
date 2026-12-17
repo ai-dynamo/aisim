@@ -725,9 +725,25 @@ def _sglang_run_script(run_script: str, *, is_moe: bool, bound_content: bool = F
 
 
 def _without_working_dir(manifest: str) -> str:
-    """The resource Pod without its container's ``workingDir``, every other line as it was."""
+    """The resource Pod without its container's ``workingDir``, every other line as it was.
+
+    Only the ``containers`` list is searched: an init container keeps its own ``workingDir``.
+    """
     lines = manifest.splitlines(keepends=True)
-    found = [index for index, line in enumerate(lines) if re.match(r" +workingDir: \S", line)]
+    found = []
+    for start, line in enumerate(lines):
+        match = re.match(r"( *)containers:\s*$", line)
+        if match is None:
+            continue
+        indent = len(match.group(1))
+        for index in range(start + 1, len(lines)):
+            text = lines[index].lstrip(" ")
+            depth = len(lines[index]) - len(text)
+            # The list ends at the next key of the same or a lower level.
+            if text.strip() and (depth < indent or (depth == indent and not text.startswith("- "))):
+                break
+            if depth == indent + 2 and re.match(r"workingDir: \S", text):
+                found.append(index)
     if len(found) != 1:
         raise _refused(f"{FPM_MANIFEST_FILENAME} has {len(found)} workingDir lines, expected one")
     del lines[found[0]]

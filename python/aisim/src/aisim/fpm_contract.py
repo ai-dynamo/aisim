@@ -151,6 +151,12 @@ FPM_FINALIZATION_TIMEOUT_ENV = "FPM_FINALIZATION_TIMEOUT_SECONDS"
 # contents. Shell/in-pod replicas of this path are pinned by tests.
 FPM_RESULTS_DIR = "/results"
 
+# In-pod staging directory of the collector's launch scripts and runtime files.
+FPM_STAGING_DIR = "/tmp/fpm-bench"
+
+# In-pod etcd data directory that fpm_exec.sh removes before each launch.
+FPM_ETCD_DIR = "/tmp/fpm-forward-etcd"
+
 # Result files the engine writes under /results. The exact per-rank names come
 # from :func:`fpm_benchmark_result_name`; this glob is the documented sweep
 # pattern for sites that scan a results tree (the engine may also emit merged

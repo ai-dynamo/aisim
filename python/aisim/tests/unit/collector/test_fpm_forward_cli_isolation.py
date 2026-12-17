@@ -149,6 +149,8 @@ def test_resolve_inputs_passes_explicit_model_config_to_planner(monkeypatch):
         return "plan"
 
     monkeypatch.setattr("collector.fpm_forward.entry.build_collection_plan", build_plan)
+    # The fake plan has no cells to render.
+    monkeypatch.setattr("collector.fpm_forward.entry._check_worker_renders", lambda *_: None)
     args = _generator_args()
     args.backend = "vllm"
     args.gpu = "b200_sxm"
@@ -362,3 +364,32 @@ def test_fpm_generator_config_rejects_malformed_extra_env(tmp_path):
 
     with pytest.raises(TypeError, match="extra_env must be a list"):
         _load_generator_overrides(_generator_args(generator_config=str(config)))
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        'K8sConfig.fpm_host_cache_path="/raid/cache"',
+        'K8sConfig.fpm_host_cache_mount_path="/cache"',
+        'K8sConfig.fpm_node_names=["gpu-a"]',
+    ],
+)
+def test_slurm_collection_rejects_kubernetes_cache_and_placement_fields(monkeypatch, item):
+    monkeypatch.setattr(
+        "collector.fpm_forward.entry.build_collection_plan", lambda **_: pytest.fail("Slurm must not plan these")
+    )
+    args = _generator_args(generator_set=[item])
+    args.backend = "vllm"
+    args.gpu = "b200_sxm"
+    args.fpm_max_gpus = 4
+    args.fpm_executor = "slurm"
+    args.fpm_slurm_container_image = "image@sha256:synthetic"
+    case_plan = SimpleNamespace(
+        model_path="private-org/model",
+        model_architecture="UnknownForCausalLM",
+        selected_ops={"attention_context", "attention_generation"},
+        model_cases_paths=[],
+    )
+
+    with pytest.raises(ValueError, match="--fpm-executor slurm rejects Kubernetes K8sConfig fields"):
+        resolve_inputs(args, case_plan)

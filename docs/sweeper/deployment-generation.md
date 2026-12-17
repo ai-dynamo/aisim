@@ -540,6 +540,14 @@ label explicitly, while other clusters can supply their own scheduler settings
 through the same generic fields. Matching user-provided `results` or `dshm`
 volume-and-mount pairs are preserved instead of replaced.
 
+FPM resource workloads also read these `K8sConfig` fields:
+
+| Field | Default | Behavior |
+| --- | --- | --- |
+| `fpm_host_cache_path` | Unset | Absolute host directory without a `..` component. Every FPM worker Pod gets a `hostPath` volume `host-cache` of type `DirectoryOrCreate` for a node-local cache. Applies to single-node and multi-node workloads. |
+| `fpm_host_cache_mount_path` | `fpm_host_cache_path` | Absolute container path of the `host-cache` mount without a `..` component. Requires `fpm_host_cache_path`. A `host-cache` volume or mount in `worker_extra_pod_spec` must be identical, and no other mount can use this path. The path cannot be at, above or below `/results`, `/dev/shm`, `/tmp/fpm-bench` or `/tmp/fpm-forward-etcd`. |
+| `fpm_node_names` | Unset | List of Node object names. Every FPM worker Pod gets a required node affinity on the field `metadata.name`. Each node selector term of `worker_extra_pod_spec` becomes one term for each listed node. An empty term stays empty and matches no node. A `nodeName` in `worker_extra_pod_spec` is rejected. The list must have at least as many nodes as the worker has Pods. Applies to single-node and multi-node workloads. |
+
 The size and per-node GPU limit of `k8s_deploy.yaml` come from the resolved
 topology. GB200/MNNVL output also includes its `ComputeDomain` in the same YAML
 file. All forms contain the requested image, per-node GPU limit, preserved

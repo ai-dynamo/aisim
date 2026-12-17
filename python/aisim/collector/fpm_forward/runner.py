@@ -46,6 +46,7 @@ from aisim.fpm_contract import (
     FPM_RESULTS_DIR,
     FPM_RUN_ID_ENV,
     FPM_RUN_SCRIPT_FILENAME,
+    FPM_STAGING_DIR,
     FPM_WORKLOAD_KINDS,
     fpm_workload_node_count,
 )
@@ -183,7 +184,7 @@ _FPM_VLLM_DECODE_FAKE_KV_ARGS = ("--no-enable-prefix-caching",)
 # matching _kvwarm_warm_eligible change (gc-warmtp-20260820 or later).
 REMOTE_EXIT_MARKER = "__FPM_REMOTE_EXIT_CODE__="
 REMOTE_FILES_MARKER = "__FPM_REMOTE_FILES__="
-REMOTE_WORKDIR = "/tmp/fpm-bench"
+REMOTE_WORKDIR = FPM_STAGING_DIR
 _MEMORY_OBSERVER_FILES = ("fpm_memory_observer.py", "fpm_memory_worker.py", "fpm_memory_scheduler.py")
 # The source-pinned runtime adapters under runtime/, by model architecture.
 _ADAPTER_DIRS = {"DeepseekV41ForCausalLM": "dsv41", GLM_ARCHITECTURE: "glm53flash"}

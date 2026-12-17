@@ -70,13 +70,18 @@ class _K8sSafeDumper(yaml.SafeDumper):
     """SafeDumper that keeps Kubernetes-sensitive strings as strings."""
 
 
+class QuotedStr(str):
+    """A string always written double-quoted, for values that other YAML decoders may read as numbers (0o10)."""
+
+
 def _represent_str(dumper: yaml.SafeDumper, data: str):
-    if data in _YAML_BOOLISH_STRINGS:
+    if data in _YAML_BOOLISH_STRINGS or isinstance(data, QuotedStr):
         return dumper.represent_scalar("tag:yaml.org,2002:str", data, style='"')
     return dumper.represent_scalar("tag:yaml.org,2002:str", data)
 
 
 _K8sSafeDumper.add_representer(str, _represent_str)
+_K8sSafeDumper.add_representer(QuotedStr, _represent_str)
 
 
 def _dump_k8s_yaml(data: Any) -> str:

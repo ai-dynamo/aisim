@@ -8,6 +8,7 @@ from __future__ import annotations
 import builtins
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -21,7 +22,7 @@ import yaml
 import aisim.main as cli
 from aisim.config import CorePredictionConfig, CoreRecommendationConfig
 from aisim.support.fpm import _resolve_execution, fpm_cli_args
-from aisim.support.schema import SupportRequest
+from aisim.support.schema import FPMDeployment, SupportRequest
 
 pytestmark = [
     pytest.mark.unit,
@@ -971,6 +972,116 @@ def test_deployment_options_reach_frozen_collector_plan(tmp_path, monkeypatch, t
     assert kwargs["database_root"] == str(tmp_path / "plan/systems/data")
 
 
+@pytest.mark.parametrize("nodes", [["gpu-a"], ["gpu-a", "gpu-b"]])
+def test_saved_collection_command_replays_the_node_list(tmp_path, monkeypatch, nodes):
+    import argparse
+
+    from aisim.support import plan, runtime
+    from aisim.support.cli import _values, add_support_parser
+
+    _local_collection_command(tmp_path)
+    request = SupportRequest.from_yaml(tmp_path / "plan/request.yaml")
+    deployment = FPMDeployment(host_cache="/raid/cache:/cache", node=nodes)
+    monkeypatch.setattr(runtime, "runtime_probe_manifest", lambda request: {})
+    monkeypatch.setattr(runtime, "runtime_collection_inputs", lambda request, _, **kwargs: ([], deployment))
+    parser = argparse.ArgumentParser()
+    add_support_parser(parser.add_subparsers(dest="command"))
+    command = plan._commands(request, tmp_path, [])["fpm_run_local"]
+    args = parser.parse_args(command[1:])
+    assert FPMDeployment(**_values(args, FPMDeployment)) == deployment
+
+
+def test_node_local_cache_options_reach_frozen_collector_plan(tmp_path, monkeypatch, timing_ready):
+    from collector.fpm_forward import runner
+
+    calls = []
+    monkeypatch.setattr(runner, "run_collection", lambda plan, **kwargs: calls.append((plan, kwargs)) or [])
+    command = _local_collection_command(tmp_path)
+    # A supplementary character must survive the generator override round trip.
+    command += ["--smoke", "--host-cache", "/raid/fpm-\U0001f600:/cache", "--node", "gpu-a", "--node", "gpu-b"]
+
+    assert cli.main(command) == 0
+
+    [(_, kwargs)] = calls
+    k8s = kwargs["generator_overrides"]["K8sConfig"]
+    assert k8s["fpm_host_cache_path"] == "/raid/fpm-\U0001f600"
+    assert k8s["fpm_host_cache_mount_path"] == "/cache"
+    assert k8s["fpm_node_names"] == ["gpu-a", "gpu-b"]
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"host_cache": "/raid:"}, "host_cache MOUNT"),
+        ({"host_cache": "/raid:/models", "model_cache": "cache:/models"}, "different container paths"),
+        ({"host_cache": "/raid:/workspace/model_cache", "model_cache": "cache"}, "different container paths"),
+        ({"node": []}, "node requires"),
+        ({"node": ["gpu..a"]}, "node requires"),
+        ({"host_cache": "/raid/../seed:/cache"}, "'..' component"),
+        ({"host_cache": "/seed:/results/cache"}, "overlaps reserved mount /results"),
+        ({"host_cache": "/seed:/tmp"}, "overlaps reserved mount /tmp/fpm-bench"),
+        ({"host_cache": "/se\ted:/cache"}, "ASCII control"),
+        ({"host_cache": "/seed:/workspace/model_cache/", "model_cache": "cache"}, "different container paths"),
+        ({"host_cache": "/seed://models/./", "model_cache": "cache:/models"}, "different container paths"),
+    ],
+)
+def test_node_local_cache_options_reject_invalid_deployments(options, match):
+    with pytest.raises(ValueError, match=match):
+        FPMDeployment(**options)
+
+
+@pytest.mark.parametrize(
+    ("items", "match"),
+    [
+        (['K8sConfig.fpm_host_cache_path="/raid/../seed"'], "'..' component"),
+        (['K8sConfig.fpm_host_cache_path="/raid/a\\tb"'], "ASCII control"),
+        (['K8sConfig.fpm_host_cache_path="/raid"', 'K8sConfig.fpm_host_cache_mount_path="/results/x"'], "/results"),
+        (['K8sConfig.fpm_host_cache_mount_path="/cache"'], "requires K8sConfig.fpm_host_cache_path"),
+        (["K8sConfig.fpm_node_names=[]"], "fpm_node_names"),
+        (['K8sConfig.fpm_node_names=["gpu..a"]'], "fpm_node_names"),
+        # Effective worker inputs: the default PVC mount, a direct nodeName and another volume at the cache path.
+        (
+            ['K8sConfig.k8s_pvc_name="cache"', 'K8sConfig.fpm_host_cache_path="/workspace/model_cache/"'],
+            "reserved mount",
+        ),
+        (['K8sConfig.fpm_node_names=["gpu-a"]', 'K8sConfig.worker_extra_pod_spec={"nodeName": "gpu-b"}'], "nodeName"),
+        (
+            [
+                'K8sConfig.worker_extra_pod_spec={"volumes": [{"name": "scratch", "emptyDir": {}}], '
+                '"mainContainer": {"volumeMounts": [{"name": "scratch", "mountPath": "/cache"}]}}',
+                'K8sConfig.fpm_host_cache_path="/seed"',
+                'K8sConfig.fpm_host_cache_mount_path="/cache"',
+            ],
+            "reserved mount /cache",
+        ),
+    ],
+)
+def test_collection_plan_renders_every_worker_before_freezing(
+    tmp_path, monkeypatch, capsys, timing_ready, items, match
+):
+    from collector.fpm_forward import runner
+
+    from aisim.support import fpm
+
+    monkeypatch.setattr(runner, "run_collection", lambda *_args, **_kwargs: pytest.fail("must not collect"))
+    resolve = fpm._resolve_execution
+
+    def with_overrides(command, **kwargs):
+        return resolve([*command, *(token for item in items for token in ("--generator-set", item))], **kwargs)
+
+    monkeypatch.setattr(fpm, "_resolve_execution", with_overrides)
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as error:
+        cli.main([*_local_collection_command(tmp_path), "--smoke"])
+    assert error.value.code == 2
+    assert re.search(re.escape(match) if "/" in match else match, capsys.readouterr().err)
+
+
+def test_node_local_cache_options_require_kubernetes():
+    with pytest.raises(ValueError, match="--host-cache, --node"):
+        FPMDeployment(executor="slurm", image="image.sqsh", host_cache="/raid/cache", node=["gpu-a"])
+
+
 def _record_synthetic_publication(root: Path) -> None:
     """Complete mocked formal collection's publication contract without GPU data."""
     metadata = root / "synthetic-publication.metadata.json"
@@ -1106,6 +1217,10 @@ def test_executor_options_fail_before_collection_for_incompatible_inputs(tmp_pat
         ("--model-cache", "cache:relative"),
         ("--transport", "pcie"),
         ("--image-pull-secret", "invalid secret"),
+        ("--host-cache", "relative/cache"),
+        ("--host-cache", "/raid/cache:relative"),
+        ("--host-cache", "/raid:/cache:extra"),
+        ("--node", "Bad_Node"),
         ("--generator-set", "params.agg.tp=8"),
         ("--generator-config", "unrestricted.yaml"),
     ],
@@ -1132,6 +1247,8 @@ def test_deployment_options_reject_invalid_or_unrestricted_inputs(tmp_path, caps
         ("--model-cache", "cache:/models:first", "cache:/models:second"),
         ("--transport", "nvlink", "ib"),
         ("--image-pull-secret", "first", "second"),
+        ("--host-cache", "/raid/first", "/raid/second"),
+        ("--node", "gpu-a", "gpu-b"),
     ],
 )
 def test_deployment_resume_requires_the_same_frozen_identity(

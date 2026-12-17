@@ -1895,3 +1895,292 @@ def test_fpm_environment_values_remain_literal_on_both_executors(tmp_path):
         timeout=8,
     )
     assert report.read_text() == value
+
+
+def test_fpm_host_cache_and_node_list_are_opt_in():
+    spec = _pod(_render())["spec"]
+    assert "affinity" not in spec
+    assert all("hostPath" not in volume for volume in spec["volumes"])
+
+
+def _on_node(name: str) -> dict:
+    return {"key": "metadata.name", "operator": "In", "values": [name]}
+
+
+def _node_terms(spec: dict) -> list[dict]:
+    return spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+
+
+def test_fpm_single_node_pod_mounts_host_cache_on_listed_nodes():
+    params = _params()
+    params["K8sConfig"].update(
+        fpm_host_cache_path="/raid/fpm-cache", fpm_host_cache_mount_path="/cache", fpm_node_names=["gpu-a", "gpu-b"]
+    )
+    spec = _pod(_render(params))["spec"]
+    assert {"name": "host-cache", "hostPath": {"path": "/raid/fpm-cache", "type": "DirectoryOrCreate"}} in spec[
+        "volumes"
+    ]
+    assert {"name": "host-cache", "mountPath": "/cache"} in _main_container({"spec": spec})["volumeMounts"]
+    # A metadata.name field requirement takes one value: one ORed term per node.
+    assert _node_terms(spec) == [{"matchFields": [_on_node("gpu-a")]}, {"matchFields": [_on_node("gpu-b")]}]
+
+
+def test_fpm_node_list_keeps_empty_user_terms_nonmatching():
+    params = _params()
+    pool = {"matchExpressions": [{"key": "example.com/pool", "operator": "In", "values": ["fpm"]}]}
+    params["K8sConfig"]["worker_extra_pod_spec"] = {
+        "affinity": {
+            "nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [{}, pool]}}
+        }
+    }
+    params["K8sConfig"]["fpm_node_names"] = ["gpu-a", "gpu-b"]
+    assert _node_terms(_pod(_render(params))["spec"]) == [
+        {},
+        {**pool, "matchFields": [_on_node("gpu-a")]},
+        {**pool, "matchFields": [_on_node("gpu-b")]},
+    ]
+
+
+def test_fpm_node_list_rejects_a_direct_node_name():
+    params = _params()
+    params["K8sConfig"]["worker_extra_pod_spec"] = {"nodeName": "gpu-b"}
+    params["K8sConfig"]["fpm_node_names"] = ["gpu-a"]
+    with pytest.raises(ValueError, match="nodeName"):
+        _render(params)
+
+
+@pytest.mark.parametrize(
+    ("volume", "valid"),
+    [
+        ({"name": "host-cache", "hostPath": {"path": "/raid/fpm-cache", "type": "DirectoryOrCreate"}}, True),
+        ({"name": "host-cache", "emptyDir": {}}, False),
+    ],
+)
+def test_fpm_host_cache_accepts_only_an_identical_user_volume(volume, valid):
+    params = _params()
+    params["K8sConfig"]["worker_extra_pod_spec"] = {
+        "volumes": [volume],
+        "mainContainer": {"volumeMounts": [{"name": "host-cache", "mountPath": "/cache"}]},
+    }
+    params["K8sConfig"].update(fpm_host_cache_path="/raid/fpm-cache", fpm_host_cache_mount_path="/cache")
+    if not valid:
+        with pytest.raises(ValueError, match="host-cache conflicts"):
+            _render(params)
+        return
+    spec = _pod(_render(params))["spec"]
+    assert [item for item in spec["volumes"] if item["name"] == "host-cache"] == [volume]
+
+
+@pytest.mark.parametrize(
+    "required",
+    [{}, {"nodeSelectorTerms": []}, {"nodeSelectorTerms": {}}, {"nodeSelectorTerms": ["pool"]}],
+)
+def test_fpm_node_list_rejects_an_empty_or_malformed_required_selector(required):
+    params = _params()
+    params["K8sConfig"]["worker_extra_pod_spec"] = {
+        "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": required}}
+    }
+    params["K8sConfig"]["fpm_node_names"] = ["gpu-a"]
+    with pytest.raises(ValueError, match="nonempty nodeSelectorTerms"):
+        _render(params)
+
+
+@pytest.mark.parametrize("orchestrator", ["lws", "grove"])
+def test_fpm_node_list_must_cover_every_worker_node(orchestrator):
+    params = _multinode_params()
+    params["K8sConfig"]["fpm_orchestrator"] = orchestrator
+    params["K8sConfig"]["fpm_node_names"] = ["gpu-a"]
+    with pytest.raises(ValueError, match="lists 1 nodes for a worker on 2 nodes"):
+        _render(params)
+    params["K8sConfig"]["fpm_node_names"] = ["gpu-a", "gpu-b"]
+    _render(params)
+
+
+def test_fpm_host_cache_accepts_an_equivalent_user_mount_destination():
+    params = _params()
+    params["K8sConfig"]["worker_extra_pod_spec"] = {
+        "volumes": [{"name": "host-cache", "hostPath": {"path": "/raid/fpm-cache", "type": "DirectoryOrCreate"}}],
+        "mainContainer": {"volumeMounts": [{"name": "host-cache", "mountPath": "/cache/"}]},
+    }
+    params["K8sConfig"].update(fpm_host_cache_path="/raid/fpm-cache", fpm_host_cache_mount_path="/cache")
+    mounts = _main_container(_pod(_render(params)))["volumeMounts"]
+    assert [mount for mount in mounts if mount["name"] == "host-cache"] == [
+        {"name": "host-cache", "mountPath": "/cache/"}
+    ]
+
+
+class _NumericScalarLoader(yaml.SafeLoader):
+    """Read plain 0008, 1e3 and 0o10 as numbers, like the Kubernetes YAML decoder; quoted scalars stay strings."""
+
+
+_NumericScalarLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:int", re.compile(r"^[-+]?(?:[0-9]+|0o[0-7]+)$"), list("-+0123456789")
+)
+_NumericScalarLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:float", re.compile(r"^[-+]?[0-9]+(\.[0-9]*)?[eE][-+]?[0-9]+$"), list("-+0123456789")
+)
+
+
+def test_fpm_node_names_stay_strings_for_a_numeric_yaml_decoder():
+    params = _params()
+    names = ["0008", "1e3", "0o10", "gpu-a"]
+    params["K8sConfig"]["fpm_node_names"] = names
+    (document,) = yaml.load_all(_render(params)[FPM_MANIFEST_FILENAME], Loader=_NumericScalarLoader)
+    terms = document["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+    assert [term["matchFields"][0]["values"] for term in terms["nodeSelectorTerms"]] == [[name] for name in names]
+
+
+def test_fpm_node_list_accepts_kubernetes_node_names_with_long_labels():
+    params = _params()
+    name = "a" * 64 + ".example"
+    params["K8sConfig"]["fpm_node_names"] = [name]
+    assert _node_terms(_pod(_render(params))["spec"]) == [{"matchFields": [_on_node(name)]}]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_fpm_reserved_volumes_can_also_be_mounted_elsewhere(reverse):
+    # Regression: this spec renders without host-cache or node options.
+    mounts = [{"name": "dshm", "mountPath": "/dev/shm"}, {"name": "dshm", "mountPath": "/scratch/ram"}]
+    params = _params()
+    params["K8sConfig"]["worker_extra_pod_spec"] = {
+        "volumes": [{"name": "dshm", "emptyDir": {"medium": "Memory"}}],
+        "mainContainer": {"volumeMounts": mounts[::-1] if reverse else mounts},
+    }
+    container = _main_container(_pod(_render(params)))
+    assert [mount for mount in container["volumeMounts"] if mount["name"] == "dshm"] == (
+        mounts[::-1] if reverse else mounts
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_fpm_host_cache_rejects_a_second_volume_definition_in_any_order(reverse):
+    volumes = [
+        {"name": "host-cache", "hostPath": {"path": "/raid/fpm-cache", "type": "DirectoryOrCreate"}},
+        {"name": "host-cache", "emptyDir": {}},
+    ]
+    params = _params()
+    params["K8sConfig"]["worker_extra_pod_spec"] = {
+        "volumes": volumes[::-1] if reverse else volumes,
+        "mainContainer": {"volumeMounts": [{"name": "host-cache", "mountPath": "/cache"}]},
+    }
+    params["K8sConfig"].update(fpm_host_cache_path="/raid/fpm-cache", fpm_host_cache_mount_path="/cache")
+    with pytest.raises(ValueError, match="host-cache (conflicts|more than once)"):
+        _render(params)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_fpm_host_cache_rejects_a_second_mount_at_its_destination_in_any_order(reverse):
+    mounts = [{"name": "host-cache", "mountPath": "/cache"}, {"name": "scratch", "mountPath": "/cache/"}]
+    params = _params()
+    params["K8sConfig"]["worker_extra_pod_spec"] = {
+        "volumes": [
+            {"name": "host-cache", "hostPath": {"path": "/raid/fpm-cache", "type": "DirectoryOrCreate"}},
+            {"name": "scratch", "emptyDir": {}},
+        ],
+        "mainContainer": {"volumeMounts": mounts[::-1] if reverse else mounts},
+    }
+    params["K8sConfig"].update(fpm_host_cache_path="/raid/fpm-cache", fpm_host_cache_mount_path="/cache")
+    with pytest.raises(ValueError, match="conflicts with reserved mount /cache"):
+        _render(params)
+
+
+@pytest.mark.parametrize("extra", [{"subPath": "other"}, {"readOnly": True}])
+def test_fpm_host_cache_rejects_a_different_user_mount(extra):
+    params = _params()
+    params["K8sConfig"]["worker_extra_pod_spec"] = {
+        "volumes": [{"name": "host-cache", "hostPath": {"path": "/raid/fpm-cache", "type": "DirectoryOrCreate"}}],
+        "mainContainer": {"volumeMounts": [{"name": "host-cache", "mountPath": "/cache", **extra}]},
+    }
+    params["K8sConfig"].update(fpm_host_cache_path="/raid/fpm-cache", fpm_host_cache_mount_path="/cache")
+    with pytest.raises(ValueError, match="mount host-cache conflicts"):
+        _render(params)
+
+
+# U+0085: YAML folds it to a space in a quoted scalar; the version probe mounts the exact path.
+@pytest.mark.parametrize("path", ["/raid/fpm-\U0001f600", "/raid/a\u0085b"])
+def test_fpm_host_cache_path_round_trips_unicode(path):
+    from collector.fpm_forward.entry import _inline_overrides, node_cache_generator_sets
+
+    overrides = _inline_overrides(node_cache_generator_sets(f"{path}:{path}/mount"))
+    params = _params()
+    params["K8sConfig"].update(overrides["K8sConfig"])
+    spec = _pod(_render(params))["spec"]
+    assert {"name": "host-cache", "hostPath": {"path": path, "type": "DirectoryOrCreate"}} in spec["volumes"]
+    assert {"name": "host-cache", "mountPath": f"{path}/mount"} in _main_container({"spec": spec})["volumeMounts"]
+
+
+def test_fpm_host_cache_mount_defaults_to_the_host_path():
+    params = _params()
+    params["K8sConfig"]["fpm_host_cache_path"] = "/raid/fpm-cache"
+    spec = _pod(_render(params))["spec"]
+    assert {"name": "host-cache", "mountPath": "/raid/fpm-cache"} in _main_container({"spec": spec})["volumeMounts"]
+    assert "affinity" not in spec
+
+
+def test_fpm_node_list_keeps_compute_domain_claims_and_user_node_terms():
+    params = _multinode_params()
+    params["NodeConfig"].update({"system_name": "gb200", "num_gpus_per_node": 4})
+    user_term = {"matchExpressions": [{"key": "example.com/pool", "operator": "In", "values": ["fpm"]}]}
+    params["K8sConfig"]["worker_extra_pod_spec"] = {
+        "affinity": {
+            "nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [user_term]}}
+        }
+    }
+    params["K8sConfig"].update(
+        fpm_host_cache_path="/raid/fpm-cache", fpm_node_names=["gpu-a", "gpu-b", "gpu-c", "gpu-d"]
+    )
+    artifacts = _render(params)
+    domain = _k8s_document(artifacts, "ComputeDomain")
+    channel = domain["spec"]["channel"]["resourceClaimTemplate"]["name"]
+    workload = _k8s_document(artifacts, "LeaderWorkerSet")
+    for role in ("leaderTemplate", "workerTemplate"):
+        spec = workload["spec"]["leaderWorkerTemplate"][role]["spec"]
+        assert spec["resourceClaims"] == [{"name": "compute-domain-channel", "resourceClaimTemplateName": channel}]
+        assert _node_terms(spec) == [
+            {**user_term, "matchFields": [_on_node(node)]} for node in ("gpu-a", "gpu-b", "gpu-c", "gpu-d")
+        ]
+        assert {"name": "host-cache", "hostPath": {"path": "/raid/fpm-cache", "type": "DirectoryOrCreate"}} in spec[
+            "volumes"
+        ]
+
+
+@pytest.mark.parametrize(
+    ("fields", "match"),
+    [
+        ({"fpm_host_cache_mount_path": "/cache"}, "requires K8sConfig.fpm_host_cache_path"),
+        ({"fpm_host_cache_path": "relative/cache"}, "fpm_host_cache_path must be an absolute path"),
+        ({"fpm_host_cache_path": "/raid", "fpm_host_cache_mount_path": "/a:b"}, "fpm_host_cache_mount_path"),
+        ({"fpm_host_cache_path": "/raid", "fpm_host_cache_mount_path": "/dev/shm"}, "reserved mount /dev/shm"),
+        ({"fpm_node_names": "gpu-a"}, "fpm_node_names"),
+        ({"fpm_node_names": ["Bad_Node"]}, "fpm_node_names"),
+        ({"fpm_node_names": ["gpu-a", "gpu-a"]}, "fpm_node_names"),
+        ({"fpm_node_names": []}, "fpm_node_names"),
+        ({"fpm_node_names": ["gpu..a"]}, "fpm_node_names"),
+        ({"fpm_node_names": [{"name": "gpu-a"}]}, "fpm_node_names"),
+        ({"fpm_node_names": ["a" * 254]}, "fpm_node_names"),
+        ({"fpm_host_cache_path": "/seed", "fpm_host_cache_mount_path": "/cache/../tmp"}, "'..' component"),
+        ({"fpm_host_cache_path": "/raid/../seed"}, "'..' component"),
+        (
+            {"fpm_host_cache_path": "/raid", "fpm_host_cache_mount_path": "/dev/shm/"},
+            "overlaps reserved mount /dev/shm",
+        ),
+        (
+            {"fpm_host_cache_path": "/raid", "fpm_host_cache_mount_path": "//results"},
+            "overlaps reserved mount /results",
+        ),
+        # /results is emptied before each attempt; /tmp/fpm-bench holds per-pod launch scripts.
+        ({"fpm_host_cache_path": "/raid", "fpm_host_cache_mount_path": "/results/cache"}, "reserved mount /results"),
+        ({"fpm_host_cache_path": "/raid", "fpm_host_cache_mount_path": "/tmp"}, "reserved mount /tmp/fpm-bench"),
+        ({"fpm_host_cache_path": "/raid", "fpm_host_cache_mount_path": "/tmp/fpm-bench/x"}, "reserved mount /tmp/fpm"),
+        ({"fpm_host_cache_path": "/raid", "fpm_host_cache_mount_path": "/"}, "overlaps reserved mount"),
+        # fpm_exec.sh removes the etcd data directory before preflight.
+        ({"fpm_host_cache_path": "/raid", "fpm_host_cache_mount_path": "/tmp/fpm-forward-etcd/c"}, "/tmp/fpm-forward"),
+        ({"fpm_host_cache_path": "/raid/a\tb"}, "ASCII control"),
+        ({"fpm_host_cache_path": "/raid/a\x7fb"}, "ASCII control"),
+    ],
+)
+def test_fpm_rejects_invalid_host_cache_and_node_list(fields, match):
+    params = _params()
+    params["K8sConfig"].update(fields)
+    with pytest.raises(ValueError, match=match):
+        _render(params)

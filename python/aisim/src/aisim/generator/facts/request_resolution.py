@@ -111,14 +111,21 @@ def model_profile_for_path(model_path: str | None) -> str | None:
     return None
 
 
+def system_node_selector(system_name: str, selector: Any) -> Any:
+    """Return the profile's node selector with ``system_name``'s own GPU product, as the worker uses it."""
+    product = _SYSTEM_GPU_PRODUCT.get(system_name)
+    if product is None or not isinstance(selector, dict) or _GPU_PRODUCT_LABEL not in selector:
+        return selector
+    return {**selector, _GPU_PRODUCT_LABEL: product}
+
+
 def _with_system_gpu_product(facts: ResolvedFacts, system_name: str) -> ResolvedFacts:
     """Point the shared profile's GPU product node selector at ``system_name``'s own product."""
-    product = _SYSTEM_GPU_PRODUCT.get(system_name)
     selector = facts.hardware.get("node_selector") if isinstance(facts.hardware, dict) else None
-    if product is None or not isinstance(selector, dict) or _GPU_PRODUCT_LABEL not in selector:
+    resolved = system_node_selector(system_name, selector)
+    if resolved is selector:
         return facts
-    hardware = {**facts.hardware, "node_selector": {**selector, _GPU_PRODUCT_LABEL: product}}
-    return dataclasses.replace(facts, hardware=hardware)
+    return dataclasses.replace(facts, hardware={**facts.hardware, "node_selector": resolved})
 
 
 def _system_name(params: dict[str, Any]) -> str | None:

@@ -133,6 +133,15 @@ inputs:
     required: false
   - key: K8sConfig.fpm_resource_labels
     required: false
+  # Node-local FPM cache for fast restarts without a shared PVC: a hostPath
+  # directory (DirectoryOrCreate) mounted at fpm_host_cache_mount_path (default:
+  # the host path), and the node names that FPM worker pods must run on.
+  - key: K8sConfig.fpm_host_cache_path
+    required: false
+  - key: K8sConfig.fpm_host_cache_mount_path
+    required: false
+  - key: K8sConfig.fpm_node_names
+    required: false
   # Multi-node FPM resource orchestrator. "lws" preserves the historical
   # output; "grove" emits a PodCliqueSet. Single-node FPM always emits a Pod.
   - key: K8sConfig.fpm_orchestrator

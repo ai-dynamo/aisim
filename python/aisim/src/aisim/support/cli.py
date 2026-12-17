@@ -337,6 +337,20 @@ def add_deployment_arguments(parser: Any, *, default_executor: str | None = "kub
         "--transport", choices=("nvlink", "ib", "efa"), help="GPU networking transport, independent of the executor."
     )
     deployment.add_argument("--image-pull-secret", help="Kubernetes secret for pulling the collector image.")
+    deployment.add_argument(
+        "--host-cache",
+        metavar="HOST_PATH[:MOUNT]",
+        help=(
+            "Node-local cache directory (hostPath, created if missing) mounted into FPM worker pods at MOUNT "
+            "(default: HOST_PATH). Point the model path, HF_HOME or caches inside it with --extra-env."
+        ),
+    )
+    deployment.add_argument(
+        "--node",
+        action="append",
+        metavar="NAME",
+        help="Kubernetes node that FPM worker pods may run on; repeat for several nodes (for example seeded caches).",
+    )
 
 
 def _values(args: argparse.Namespace, model: Any) -> dict[str, Any]:

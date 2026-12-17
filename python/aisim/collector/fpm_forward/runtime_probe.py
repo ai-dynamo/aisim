@@ -33,7 +33,7 @@ from .config import (
     resolve_archived_generator_overrides,
     semantic_generator_overrides,
 )
-from .entry import _load_generator_overrides
+from .entry import _load_generator_overrides, node_cache_generator_sets, validate_node_cache
 from .model_capability import ResolvedModelConfig, load_model_config, validate_kimi_k31_checkpoint_compute
 from .planner import FPMCell, _backend_policies, _canonical_hash
 from .private_inputs import (
@@ -229,11 +229,15 @@ def normalize_probe_launch(value: dict[str, Any], *, allow_pending_version: bool
     ):
         raise ValueError("deployment.container_mount must contain valid Slurm mount strings")
     if deployment["executor"] == "slurm" and any(
-        deployment.get(key) is not None for key in ("namespace", "model_cache", "image_pull_secret")
+        deployment.get(key) is not None
+        for key in ("namespace", "model_cache", "image_pull_secret", "host_cache", "node")
     ):
-        raise ValueError("Slurm runtime probes reject Kubernetes namespace, model_cache and image_pull_secret")
+        raise ValueError(
+            "Slurm runtime probes reject Kubernetes namespace, model_cache, image_pull_secret, host_cache and node"
+        )
     if deployment["executor"] != "slurm" and mounts:
         raise ValueError("container_mount requires the Slurm executor")
+    validate_node_cache(deployment.get("host_cache"), deployment.get("node"), model_cache=deployment.get("model_cache"))
     cpus, binding = deployment.get("cpus_per_task"), deployment.get("cpu_bind")
     if cpus is not None or binding is not None:
         if deployment["executor"] != "slurm":
@@ -285,6 +289,7 @@ def probe_generator_overrides(launch: dict[str, Any], *, resolve_environment: bo
         generator_config=None,
         generator_set=[
             f"K8sConfig.k8s_image={json.dumps(image)}",
+            *node_cache_generator_sets(deployment.get("host_cache"), deployment.get("node")),
         ],
         generator_dynamo_version=deployment.get("dynamo_version"),
         generated_config_version=None,
