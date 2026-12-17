@@ -7,16 +7,26 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
+
 # Real collector modules, imported before the stubs below replace collector.helper.
 import collector.case_generator
 import collector.op_plans  # noqa: F401
-import pytest
+from tests.unit.collector._real_torch import real_torch
 
-torch = pytest.importorskip("torch")
+# Other collector tests leave a MagicMock torch in sys.modules; borrow the real one.
+with real_torch() as torch:
+    pass
 
 pytestmark = pytest.mark.unit
 
 COLLECTOR_ROOT = Path(__file__).resolve().parents[4] / "collector"
+
+
+@pytest.fixture(autouse=True)
+def _real_torch_in_sys_modules(monkeypatch):
+    """collect_moe_xpu imports torch when the test loads it, so pin the real module."""
+    monkeypatch.setitem(sys.modules, "torch", torch)
 
 
 def _noop(*_args, **_kwargs):
