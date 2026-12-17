@@ -169,6 +169,78 @@ def test_parallel_configs_forwards_resolved_kv_block_size(monkeypatch, configure
     assert seen["kv_block_size"] == expected
 
 
+def test_listed_pages_keep_a_shape_feasible_at_the_larger_page(monkeypatch):
+    """Window 2, 32 batched tokens, context 64: page 16 reserves more than page 17.
+
+    One in-flight batch reserves 64 tokens at page 16 and 51 at page 17. With a
+    64-byte SWA-only budget the 16-token page holds 64 tokens, which does not
+    clear the context, and the 17-token page holds 80. Feasibility keeps the
+    shape when both pages are listed and drops it when only 16 is listed.
+    """
+    from aisim_core.sdk.models.helpers import calc_vllm_swa_batch_cap
+
+    window, max_batched, context = 2, 32, 64
+    budget = 64.0
+    common = dict(
+        window_size=window,
+        max_batched=max_batched,
+        max_model_len=context,
+        global_per_token=0.0,
+        swa_per_token=1.0,
+        kv_budget_bytes=budget,
+        async_scheduling=False,
+    )
+    at_16 = calc_vllm_swa_batch_cap(**common, block_size=16)
+    at_17 = calc_vllm_swa_batch_cap(**common, block_size=17)
+    assert at_16 == 64
+    assert at_17 == 80
+    assert at_16 <= context < at_17
+
+    monkeypatch.setattr(
+        mh_mod,
+        "resolve_model_hardware",
+        lambda *args, **kwargs: ModelHardware(
+            model_name="model",
+            hardware_sku="hardware",
+            backend="vllm",
+            is_moe=False,
+            mla=False,
+            enable_wideep=False,
+            weight_bytes=1,
+            vram_per_gpu=80,
+            gpus_per_node=8,
+            max_context=context,
+        ),
+    )
+    seen_blocks = []
+
+    def fake_feasible(shapes, **kwargs):
+        block = kwargs.get("kv_block_size")
+        seen_blocks.append(block)
+        capacity = calc_vllm_swa_batch_cap(**common, block_size=block)
+        max_seq = kwargs["max_seq_len"]
+        return {shape: capacity for shape in shapes if capacity > max_seq}
+
+    monkeypatch.setattr(mh_mod, "feasible_shape_tokens", fake_feasible)
+    request = dict(
+        model_name="model",
+        hardware_sku="hardware",
+        gpu_budget=1,
+        deployment_mode="agg",
+        backend="vllm",
+        max_seq_len=context,
+        max_num_tokens=max_batched,
+    )
+    kept = parallel_configs_for(**request, role_kv_block_size={"agg": [16, 17]})
+    assert kept
+    assert seen_blocks == [16, 17]
+
+    seen_blocks.clear()
+    with pytest.raises(NoViableParallelConfig, match="64-token"):
+        parallel_configs_for(**request, role_kv_block_size={"agg": 16})
+    assert seen_blocks == [16]
+
+
 def test_disagg_parallel_configs_distinct_role_block_sizes_drive_feasibility(monkeypatch):
     """Distinct prefill/decode blocks reach feasible_shape_tokens; swapping them fails.
 

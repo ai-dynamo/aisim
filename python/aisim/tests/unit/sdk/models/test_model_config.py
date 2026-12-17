@@ -60,6 +60,20 @@ def test_model_config_rejects_unknown_kernel_backend(field, value):
 def test_model_config_rejects_invalid_swa_capacity_fields(field, value):
     with pytest.raises(ValueError, match=f"{field} must be a positive integer"):
         config.ModelConfig(**{field: value})
+
+
+@pytest.mark.parametrize("value", ["yes", 1])
+def test_model_config_rejects_non_bool_async_scheduling(value):
+    with pytest.raises(ValueError, match="async_scheduling must be a bool or None"):
+        config.ModelConfig(async_scheduling=value)
+
+
+@pytest.mark.parametrize("value", [True, False, None])
+def test_model_config_accepts_bool_or_absent_async_scheduling(value):
+    model_config = config.ModelConfig(async_scheduling=value)
+    assert model_config.async_scheduling is value
+
+
 def test_model_config_rejects_a_non_positive_dcp_size():
     # A malformed decode-CP width is rejected, not defaulted to 1.
     with pytest.raises(ValueError, match="dcp_size must be positive"):

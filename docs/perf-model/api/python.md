@@ -241,13 +241,17 @@ capacity APIs. `scheduler_block_size` is required by `estimate_num_gpu_blocks`.
 
 `ModelConfig` accepts the same optional positive integers `max_model_len`,
 `max_num_batched_tokens`, and `kv_block_size` (or leave them unset), plus
-`async_scheduling` (`None` by default). Invalid values raise `ValueError`. On
-vLLM hybrid SWA models with `max_model_len` set, capacity uses
-`calc_vllm_swa_batch_cap` (exported from `aisim_core.sdk.models.helpers`).
-That path rejects `dcp_size > 1` and `pp_size > 1`. The
-reservation formula, its difference from the async pool bound
-(`2 * max_num_tokens`), and Rust forwarding are documented under
+`async_scheduling` (`None` by default). `True`, `False`, and `None` are
+accepted. Any other value raises `ValueError`. On vLLM hybrid SWA models with
+`max_model_len` set, capacity uses `calc_vllm_swa_batch_cap` (exported from
+`aisim_core.sdk.models.helpers`). That path rejects `dcp_size > 1` and
+`pp_size > 1`. The reservation formula, its difference from the async pool
+bound (`2 * max_num_tokens`), and Rust forwarding are documented under
 [GPU memory and cache capacity](../memory.md#native-vllm-slidingwindowspec-token-capacity).
+
+Support planning (`aisim.support.plan`) forwards `context_length` and the
+resolved page size into `estimate_kv_cache`. It does not forward
+`async_scheduling`, so that call keeps the estimator default.
 
 The top-level `aisim_core` module exposes the lower-level native
 extension contract:

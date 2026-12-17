@@ -507,7 +507,10 @@ def _role_runtime(search_space, backend: str, role: str) -> tuple[int, int, floa
     default_memory = 0.88 if backend == "sglang" else 0.9
     block_values = block_size if isinstance(block_size, list) else [block_size]
     concrete_blocks = [int(value) for value in block_values if value is not None]
-    fixed_tokens = int(blocks) * min(concrete_blocks) if blocks is not None and concrete_blocks else None
+    # A pinned block count scales tokens with the page, so the largest listed
+    # page is the one that holds a sequence when any listed page does. Load
+    # resolution still multiplies the page on the sample.
+    fixed_tokens = int(blocks) * max(concrete_blocks) if blocks is not None and concrete_blocks else None
     return (
         int(search_space.engine_integer_log_ranges.get(token_name, [0, max(tokens)])[1]),
         int(search_space.engine_integer_log_ranges.get(sequence_name, [0, max(sequences)])[1]),
@@ -521,17 +524,23 @@ def _runtime_by_role(search_space, backend: str, mode: str) -> dict[str, tuple[i
     return {role: _role_runtime(search_space, backend, role) for role in roles}
 
 
-def _configured_block_size(search_space, role: str) -> int | None:
-    """Configured role block size for KV feasibility.
+def _configured_block_size(search_space, role: str) -> int | list[int] | None:
+    """Pages the search can select for this role's KV feasibility.
 
-    Several listed sizes use the minimum. That page is the optimistic
-    SlidingWindowSpec capacity, because a larger page reserves more tokens.
-    Load resolution still prices each sampled ``{role}_block_size`` on its own.
+    One configured size is that size. Several stay in listed order. Feasibility
+    keeps a parallel shape when any of those pages can hold the sequence:
+    SlidingWindowSpec reservation is not monotonic in page size, so the smallest
+    page is not a capacity bound. Load resolution still prices each sampled
+    ``{role}_block_size`` on its own.
     """
     configured = getattr(search_space, f"{role}_block_size")
     values = configured if isinstance(configured, list) else [configured]
     concrete = [int(value) for value in values if value is not None]
-    return min(concrete) if concrete else None
+    if not concrete:
+        return None
+    if len(concrete) == 1:
+        return concrete[0]
+    return concrete
 
 
 def _block_size_by_role(search_space, mode: str) -> dict[str, int | None]:

@@ -2512,11 +2512,11 @@ def test_explicit_pin_rejects_invalid_dimensions(field, value, role):
     ("overrides", "expected"),
     [
         ({"agg_block_size": 32}, {"agg": 32}),
-        ({"agg_block_size": [64, 32]}, {"agg": 32}),
+        ({"agg_block_size": [64, 32]}, {"agg": [64, 32]}),
     ],
 )
 def test_legal_parallel_configs_forwards_configured_role_block_sizes(monkeypatch, overrides, expected):
-    """Configured role block sizes (min of lists) reach parallel_configs_for."""
+    """Configured role block sizes, including every listed page, reach parallel_configs_for."""
     seen = {}
 
     def fake_parallel_configs(*args, role_kv_block_size=None, **kwargs):
@@ -2626,4 +2626,4 @@ def test_disagg_legal_parallel_configs_distinct_blocks_reach_real_consumer(monke
         max_seq_len=1024,
         candidate_configs=candidate,
     )
-    assert seen_roles["role_kv_block_size"] == {"prefill": 64, "decode": 16}
+    assert seen_roles["role_kv_block_size"] == {"prefill": [128, 64], "decode": 16}

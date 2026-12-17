@@ -209,13 +209,16 @@ flag. Python preflight and native rematerialization both pass the rank value,
 including `scheduler.async_scheduling: false` and the synchronous setting an
 ngram draft forces before the estimate. On vLLM 0.26.0 and later that false
 value reserves one in-flight batch. Callers that omit `context_length` keep
-the idealized SWA inverse even on vLLM. Sweeper load resolution (`kv_load`), shape
-feasibility (`feasible_shape_tokens` / `model_hw`), and support `plan.py` pass
-`context_length` together with the engine's resolved page size
-(`resolve_block_size`: vLLM **64**, SGLang **1**, TRT-LLM **32**). Shape
-feasibility uses the minimum configured `{role}_block_size` when the search
-lists several; that page is the optimistic SlidingWindowSpec capacity, and load
-resolution still prices each sampled page on its own. Support planning uses a
+the idealized SWA inverse even on vLLM. Sweeper load resolution (`kv_load`) and shape feasibility
+(`feasible_shape_tokens` / `model_hw`) pass `context_length` together with the
+engine's resolved page size (`resolve_block_size`: vLLM **64**, SGLang **1**,
+TRT-LLM **32**). When the search lists several `{role}_block_size` values,
+feasibility keeps a parallel shape that can hold the sequence at any listed
+page. SlidingWindowSpec reservation is not monotonic in page size, so the
+smallest listed page is not a capacity bound. Load resolution still prices
+each sampled page on its own. Support planning (`plan.py`) passes
+`context_length` and that resolved page size, and does not forward
+`async_scheduling`, so the estimate keeps the estimator default. It uses a
 linear profile's probe-measured block size when that evidence supplies one, and
 keeps the framework default for grouped profiles and for linear profiles
 without a measured block. Callers that

@@ -134,6 +134,18 @@ def resolve_model_hardware(
     )
 
 
+def _pages_for_feasibility(configured: int | Sequence[int] | None) -> list[int | None]:
+    """Pages to try. ``None`` is the framework default; a list is every selected page."""
+    if configured is None or type(configured) is int:
+        return [configured]
+    pages: list[int] = []
+    for value in configured:
+        page = int(value)
+        if page not in pages:
+            pages.append(page)
+    return pages or [None]
+
+
 def parallel_configs_for(
     model_name: str,
     hardware_sku: str,
@@ -149,7 +161,7 @@ def parallel_configs_for(
     memory_fraction: float = DEFAULT_MEMORY_FRACTION,
     role_runtime: dict[str, tuple[int, int, float] | tuple[int, int, float, int | None]] | None = None,
     role_max_seq_len: dict[str, int | None] | None = None,
-    role_kv_block_size: dict[str, int | None] | None = None,
+    role_kv_block_size: dict[str, int | Sequence[int] | None] | None = None,
     systems_paths: list[str] | None = None,
     fpm_profile: dict[str, Any] | None = None,
     worker_type: str = "aggregated",
@@ -298,11 +310,12 @@ def parallel_configs_for(
         profile_role = worker_type if role == "agg" else role
         role_tokens, role_batch, role_memory, fixed_tokens = runtime_for(role)
         role_seq_len = resolved_role_seq_len(role)
-        # The minimum configured page is the optimistic SlidingWindowSpec
-        # capacity: a larger page reserves more tokens. Load resolution prices
-        # each sampled {role}_block_size on its own. Unset keeps the framework default.
+        # Keep a shape that fits any listed page. Reservation is not monotonic
+        # in page size, so the smallest page is not a capacity bound. Load
+        # resolution prices each sampled {role}_block_size on its own. Unset
+        # keeps the framework default.
         configured_block = None if role_kv_block_size is None else role_kv_block_size.get(role)
-        role_block_size = resolve_block_size(backend, configured_block)
+        listed_blocks = _pages_for_feasibility(configured_block)
         role_timing = None if role_timing_model is None else role_timing_model.get(role)
         grouped_shapes = set()
         if profile is not None:
@@ -361,37 +374,41 @@ def parallel_configs_for(
                 return {shape for shape, value in capacities.items() if value > role_seq_len}
         if fixed_tokens is not None:
             return {shape: fixed_tokens for shape in dict.fromkeys(shapes) if fixed_tokens > role_seq_len}
-        linear_feasible = feasible_shape_tokens(
-            shapes,
-            pinned_shapes=(
-                pinned_shapes_by_role.get(role, ())
-                if pinned_shapes_by_role is not None
-                else set(shapes)
-                if candidate_configs is not None
-                else ()
-            ),
-            model_name=model_name,
-            hardware_sku=hardware_sku,
-            backend=backend,
-            backend_version=backend_version,
-            systems_paths=systems_paths,
-            max_seq_len=role_seq_len,
-            max_num_tokens=role_tokens,
-            max_batch_size=role_batch,
-            memory_fraction=role_memory,
-            kv_block_size=role_block_size,
-            speculation=speculation,
-            timing_model=role_timing,
-            **({"fpm_profile": fpm_profile, "worker_type": profile_role} if fpm_profile is not None else {}),
-            **({"model_controls": model_controls} if model_controls else {}),
-            **({"nextn": nextn} if nextn else {}),
-            **(
-                {"shape_estimates": shape_estimates_by_role.setdefault(role, {})}
-                if shape_estimates_by_role is not None
-                else {}
-            ),
+        pinned = (
+            pinned_shapes_by_role.get(role, ())
+            if pinned_shapes_by_role is not None
+            else set(shapes)
+            if candidate_configs is not None
+            else ()
         )
-        return set(linear_feasible) | grouped_feasible
+        # The shared estimate cache is keyed only by shape. It is safe for one
+        # page. Distinct pages must not reuse each other's token counts.
+        share_estimates = shape_estimates_by_role is not None and len(listed_blocks) == 1
+        linear_feasible: set[ParallelShape] = set()
+        for configured in listed_blocks:
+            linear_feasible |= set(
+                feasible_shape_tokens(
+                    shapes,
+                    pinned_shapes=pinned,
+                    model_name=model_name,
+                    hardware_sku=hardware_sku,
+                    backend=backend,
+                    backend_version=backend_version,
+                    systems_paths=systems_paths,
+                    max_seq_len=role_seq_len,
+                    max_num_tokens=role_tokens,
+                    max_batch_size=role_batch,
+                    memory_fraction=role_memory,
+                    kv_block_size=resolve_block_size(backend, configured),
+                    speculation=speculation,
+                    timing_model=role_timing,
+                    **({"fpm_profile": fpm_profile, "worker_type": profile_role} if fpm_profile is not None else {}),
+                    **({"model_controls": model_controls} if model_controls else {}),
+                    **({"nextn": nextn} if nextn else {}),
+                    **({"shape_estimates": shape_estimates_by_role.setdefault(role, {})} if share_estimates else {}),
+                )
+            )
+        return linear_feasible | grouped_feasible
 
     if deployment_mode == "agg":
         feasible = feasible_for("agg", [c.shape for c in configs])
