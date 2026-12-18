@@ -135,11 +135,6 @@ def _ansi_c_redactions(text, values):
                 yield from _literal_redactions(match[1], forms, offset=match.start(1))
 
 
-def redact_ansi_c_words(text, values):
-    """Mask private substrings inside Bash's ANSI-C quotes without treating ordinary backslashes as escapes."""
-    return _apply_redactions(text, _ansi_c_redactions(text, values))
-
-
 def _literal_alternatives(forms):
     return "|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True))
 
@@ -184,11 +179,13 @@ def _keyed_redactions(text, name, value, *, json_value_quotes):
         yield match.start("token"), match.end("token"), "<redacted>"
 
 
-def redact(text, values):
+def redact(text, values, *, compose_escaped=False):
     keyed_values = _keyed_private_values(values)
     if isinstance(values, dict):
         values = [value for name, value in values.items() if name not in keyed_values]
     values = diagnostic_text_values(values)
+    if compose_escaped:
+        values |= {value.replace("$", "$$") for value in values if "$" in value}
     forms = {form for value in values for form in diagnostic_value_forms(value)}
     # Do not insert a quote that can recreate a private value at a replacement boundary.
     json_value_quotes = {quote for quote in ('"', r"\"") if not any(char in form for char in quote for form in forms)}

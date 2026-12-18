@@ -113,37 +113,11 @@ def _probe_wait_headline(status: dict, image: str, timeout: int) -> str | None:
 def _redact_diagnostic(
     diagnostic: str, sensitive_values: tuple[str, ...], sensitive_names: tuple[str, ...] = ()
 ) -> str:
-    from collector.fpm_forward.private_inputs import diagnostic_text_values, diagnostic_value_forms, redact_ansi_c_words
+    from collector.fpm_forward.private_inputs import redact
 
-    variants: dict[str, bool] = {}
-    private_values = set()
-    for index, value in enumerate(sensitive_values):
-        if not value:
-            continue
-        name = sensitive_names[index] if index < len(sensitive_names) else None
-        public_flag = name in {"HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"} and value in {"0", "1"}
-        for variant in diagnostic_text_values((value, value.replace("$", "$$"))):
-            if not public_flag:
-                private_values.add(variant)
-            for encoded in diagnostic_value_forms(variant):
-                variants[encoded] = variants.get(encoded, False) or not public_flag
-    diagnostic = redact_ansi_c_words(diagnostic, private_values)
-    for value in sorted(variants, key=len, reverse=True):
-        if variants[value]:
-            diagnostic = diagnostic.replace(value, "<redacted>")
-        elif sensitive_names:
-            names = "|".join(re.escape(name) for name in sensitive_names)
-            diagnostic = re.sub(
-                r"(\b(?:" + names + r")[=]['\"]?)" + re.escape(value) + r"(?=$|[\s'\",}\]])",
-                r"\1<redacted>",
-                diagnostic,
-            )
-            diagnostic = re.sub(
-                r'("value"\s*:\s*)' + re.escape(json.dumps(value)),
-                r'\1"<redacted>"',
-                diagnostic,
-            )
-    return diagnostic
+    if len(sensitive_names) != len(sensitive_values):
+        return redact(diagnostic, sensitive_values, compose_escaped=True)
+    return redact(diagnostic, dict(zip(sensitive_names, sensitive_values, strict=True)), compose_escaped=True)
 
 
 def _run(
