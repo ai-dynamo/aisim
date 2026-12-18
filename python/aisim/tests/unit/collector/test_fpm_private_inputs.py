@@ -338,6 +338,25 @@ def test_retained_escaped_json_log_masks_pairs_separated_by_metadata(tmp_path, e
     assert path.read_text() == f"{record(masked)}\n{unrelated}\n{number}\n{cut_escape(masked)}"
 
 
+@pytest.mark.parametrize("value", [True, False])
+def test_retained_escaped_json_masks_boolean_before_incomplete_escape(tmp_path, value):
+    from collector.fpm_forward.private_inputs import redact_diagnostics
+
+    name = "HF_HUB_OFFLINE"
+    path = tmp_path / "logs" / "worker.log"
+    path.parent.mkdir()
+    entry = {"name": name, "source": "env", "value": value}
+
+    def truncated(fields):
+        return json.dumps({"message": json.dumps(fields)[:-1]})[:-2] + r"\u00"
+
+    path.write_text(truncated(entry))
+
+    redact_diagnostics(tmp_path, {name: str(value).lower()})
+
+    assert path.read_text() == truncated({**entry, "value": "<redacted>"})
+
+
 @pytest.mark.parametrize(
     "suffix,expected_suffix",
     [('"}', '"}\n'), ("", ""), ("\n", "\n"), ('\n{"rank": 1}\n', '\n{"rank": 1}\n')],

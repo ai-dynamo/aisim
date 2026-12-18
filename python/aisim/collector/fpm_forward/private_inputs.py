@@ -232,7 +232,7 @@ def _json_env_fields(text, position, decoder):
     return fields
 
 
-def _json_env_redactions(text, keyed_values, *, quote_scalars):
+def _json_env_redactions(text, keyed_values, *, quote_scalars, cut_escape=False):
     """Match name and value fields within one JSON object, preserving the log text."""
     if not keyed_values or '"name"' not in text or '"value"' not in text:
         return
@@ -245,6 +245,9 @@ def _json_env_redactions(text, keyed_values, *, quote_scalars):
         expected = keyed_values.get(name) if isinstance(name, str) else None
         item, start, stop = fields["value"]
         if expected is None or not _matches_keyed_json_value(name, item, expected):
+            continue
+        # An incomplete escape can extend a number but not a Boolean literal.
+        if cut_escape and stop == len(text) and type(item) in (int, float):
             continue
         if isinstance(item, str):
             yield start + 1, stop - 1, "<redacted>"
@@ -261,16 +264,17 @@ def _escaped_json_env_redactions(text, keyed_values, *, quote_scalars):
             decoded = json.loads(f'"{escaped}"')
         except ValueError:
             continue
-        redactions = list(_json_env_redactions(decoded, keyed_values, quote_scalars=quote_scalars))
+        redactions = list(
+            _json_env_redactions(
+                decoded, keyed_values, quote_scalars=quote_scalars, cut_escape=text.startswith("\\", match.end())
+            )
+        )
         if redactions:
             # Keep the surrounding log text and its original escape sequences.
             offsets = [char.start() for char in _JSON_STRING_CHARACTER.finditer(escaped)] + [len(escaped)]
             offset = match.start()
-            cut_escape = text.startswith("\\", match.end())
             for start, stop, replacement in redactions:
-                # An incomplete escape can continue an unquoted scalar.
-                if not cut_escape or stop < len(decoded):
-                    yield offset + offsets[start], offset + offsets[stop], json.dumps(replacement)[1:-1]
+                yield offset + offsets[start], offset + offsets[stop], json.dumps(replacement)[1:-1]
 
 
 def redact(text, values, *, compose_escaped=False):
