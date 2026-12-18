@@ -2149,9 +2149,10 @@ pytest tests/unit/collector/ -m unit
 
 Covers: version parsing (PEP 440 with rc/post), `__compat__` constraint evaluation, module routing, and structural validation of all three registries.
 
-XPU worker tests also run on CPU. Their import checks cover both a fresh Python
-process and an inherited PyTorch mock: real PyTorch must remain importable after
-test collection, and an inherited mock must be preserved for the other tests.
+XPU worker tests can be collected without PyTorch. The MoE partial-sweep
+failure test runs with a stub and repeats with real CPU tensors when PyTorch
+is installed. Import checks cover a fresh process, an inherited PyTorch mock
+and an unavailable PyTorch package.
 
 # Collect gemm/attention/moe data/etc.
 

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import types
 from pathlib import Path
+from unittest.mock import MagicMock
 
 # Real collector modules, imported before the stubs below replace collector.helper.
 import collector.case_generator
@@ -14,25 +15,12 @@ import collector.op_plans  # noqa: F401
 import pytest
 from tests.unit.collector._real_torch import real_torch
 
-# Other collector tests leave a MagicMock torch in sys.modules; borrow the real one.
-with real_torch() as torch:
-    pass
-# PyTorch cannot be initialized twice: retain its first import when no module
-# was registered, but leave an inherited mock in place for other collector tests.
-sys.modules.setdefault("torch", torch)
-
 pytestmark = pytest.mark.unit
 
 COLLECTOR_ROOT = Path(__file__).resolve().parents[4] / "collector"
 
 
-@pytest.fixture(autouse=True)
-def _real_torch_in_sys_modules(monkeypatch):
-    """collect_moe_xpu imports torch when the test loads it, so pin the real module."""
-    monkeypatch.setitem(sys.modules, "torch", torch)
-
-
-@pytest.mark.parametrize("initial_torch", ["missing", "mock"])
+@pytest.mark.parametrize("initial_torch", ["missing", "mock", "unavailable"])
 def test_collection_preserves_later_collector_imports(initial_torch):
     result = subprocess.run(
         [
@@ -45,13 +33,17 @@ from unittest.mock import MagicMock
 if sys.argv[1] == "mock":
     previous = MagicMock()
     sys.modules["torch"] = previous
+elif sys.argv[1] == "unavailable":
+    sys.modules["torch"] = None
 
 import tests.unit.collector.vllm.test_xpu_moe_worker
 import collector.collect
 
 if sys.argv[1] == "mock":
     assert sys.modules["torch"] is previous
-else:
+elif sys.argv[1] == "unavailable":
+    assert collector.collect.torch is None
+elif collector.collect.torch is not None:
     import torch
     assert torch.arange(3).sum().item() == 3
 """,
@@ -77,8 +69,29 @@ def _stub_module(monkeypatch, name: str, **attrs):
     return module
 
 
-def _load_moe_worker(monkeypatch, timings, logged):
-    """collect_moe_xpu with real torch on CPU; only vLLM-XPU and the timing/logging helpers are stand-ins."""
+@pytest.fixture(params=["stub", "real"])
+def worker_torch(request, monkeypatch):
+    """Always exercise the sweep, and repeat with real CPU tensors where available."""
+    if request.param == "stub":
+        torch = MagicMock()
+        torch.OutOfMemoryError = type("OutOfMemoryError", (RuntimeError,), {})
+        torch.xpu.is_available.return_value = False
+        torch.topk.return_value = (MagicMock(), MagicMock())
+        monkeypatch.setitem(sys.modules, "torch.nn", torch.nn)
+        monkeypatch.setitem(sys.modules, "torch.nn.functional", torch.nn.functional)
+    else:
+        # Resolve only at execution so a missing optional wheel cannot skip test discovery.
+        with real_torch() as torch:
+            pass
+        # Keep the first real import registered to avoid initializing PyTorch twice.
+        # An inherited mock is restored by monkeypatch after this test.
+        sys.modules.setdefault("torch", torch)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    return torch
+
+
+def _load_moe_worker(monkeypatch, torch, timings, logged):
+    """Run the real sweep with stand-ins for the XPU kernel, timing and logging."""
     for name in ("vllm", "vllm.model_executor", "vllm.model_executor.layers", "vllm.model_executor.layers.fused_moe"):
         _stub_module(monkeypatch, name)
     _stub_module(
@@ -118,12 +131,12 @@ def _load_moe_worker(monkeypatch, timings, logged):
     return module
 
 
-def test_an_oom_at_a_later_token_count_fails_the_case_and_keeps_earlier_rows(monkeypatch):
+def test_an_oom_at_a_later_token_count_fails_the_case_and_keeps_earlier_rows(monkeypatch, worker_torch):
     # The worker records a raised task as failed (test_parallel_run.py::test_oom_records_once_and_restarts_worker).
-    oom = torch.OutOfMemoryError("XPU out of memory")
+    oom = worker_torch.OutOfMemoryError("XPU out of memory")
     logged = []
-    worker = _load_moe_worker(monkeypatch, timings=[0.5, oom], logged=logged)
-    with pytest.raises(torch.OutOfMemoryError):
+    worker = _load_moe_worker(monkeypatch, worker_torch, timings=[0.5, oom], logged=logged)
+    with pytest.raises(worker_torch.OutOfMemoryError, match="XPU out of memory"):
         worker.run_moe_torch(
             "bfloat16",
             (1, 2, 4),
