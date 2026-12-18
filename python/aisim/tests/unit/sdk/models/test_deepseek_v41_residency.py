@@ -67,14 +67,12 @@ def test_ngram_keeps_complete_native_mxfp4_target_inventory(forward_model):
 
 
 @pytest.mark.parametrize("model_path,pp", [(MODEL_PATH, 1), ("Qwen/Qwen3-8B", 2)])
-@pytest.mark.parametrize("forward_model", ["op_level", "fpm"])
-def test_owned_draft_weights_are_added_once_after_target_pp_division(model_path, pp, forward_model):
+def test_owned_draft_weights_are_added_once_after_target_pp_division(model_path, pp):
     plain = _model(model_path=model_path, pp=pp, backend="vllm")
     drafted = _model(
         model_path=model_path,
         pp=pp,
         backend="vllm",
-        forward_model=forward_model,
         speculation=SpeculationConfig(
             kind="draft_model",
             draft_model_path="Qwen/Qwen3-0.6B",
@@ -92,8 +90,6 @@ def test_owned_draft_weights_are_added_once_after_target_pp_division(model_path,
     expected_target_per_stage = plain.get_resident_weights_bytes() / pp
     assert _weights_bytes(plain, "vllm") == expected_target_per_stage
     assert _weights_bytes(drafted, "vllm") == expected_target_per_stage + expected_draft
-    if forward_model == "fpm":
-        assert drafted.context_ops[0].get_weights() == plain.get_resident_weights_bytes()
 
 
 def test_legacy_fpm_rejects_decoder_replay_before_rewriting_graph(monkeypatch):

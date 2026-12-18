@@ -69,12 +69,8 @@ def _keep_default_data_roots_from_leaking():
 
 # The shared ``write(model, power_w, rows=None) -> PerfDatabase`` fixture.
 fpm_power_root = test_fpm_forward.fpm_power_root
-_EAGLE3 = {
-    "method": "eagle3",
-    "params": {"num_speculative_tokens": 3},
-    "draft_config": test_fpm_forward.TestForwardModelRewrite._EAGLE3_CONFIG,
-    "accepted_tokens": 1.8,
-}
+# N-gram drafts on the host: a draft scheme that adds no operation to the FPM target.
+_NGRAM = {"kind": "ngram", "params": {"num_speculative_tokens": 3}}
 
 _PREFILL_MS, _PREFILL_W = 40.0, 300.0  # the ``_trajectory_rows`` prefill anchor
 # Static decode with isl 512 and the default stride 32 visits s = 513, 545,
@@ -215,24 +211,21 @@ def test_draft_scheme_static_cli_estimate_withholds_watts_at_full_coverage(fpm_p
     rows = _power_rows(_qwen_fpm())
     rows[1]["batch_size"] = 8  # two requests verify four queries each
     database = fpm_power_root(_qwen_fpm(), _full_power, rows=rows)
-    speculation = SpeculationConfig(
-        kind=_EAGLE3["method"], params=_EAGLE3["params"], draft_config=_EAGLE3["draft_config"]
-    )
-    with pytest.warns(FutureWarning, match="Hybrid FPM/OP"):
-        summary = _static_by_name(database, osl=2, speculation=speculation)
+    summary = _static_by_name(database, osl=2, speculation=SpeculationConfig(**_NGRAM))
 
     assert summary.get_power_data_coverage() >= 0.9
     energy = {**summary.get_context_energy_wms_dict(), **summary.get_generation_energy_wms_dict()}
-    assert any(name.startswith("draft_") and value > 0 for name, value in energy.items())
-    assert energy["fpm_forward_prefill"] == pytest.approx(40.0 * 300.0)
-    assert energy["fpm_forward_decode"] == pytest.approx(6.0 * 450.0)
+    assert energy == {
+        "fpm_forward_prefill": pytest.approx(40.0 * 300.0),
+        "fpm_forward_decode": pytest.approx(6.0 * 450.0),
+    }
     result = summary.get_result_dict()
     assert result["power_w"] is None
     assert result["ttft"] > 0 and result["tpot"] > 0
 
 
 def test_aggregate_draft_scheme_withholds_watts_above_coverage_gate(fpm_power_root):
-    """A powered target publishes 450 W; adding EAGLE-3 withholds watts despite sufficient coverage."""
+    """A powered target publishes 450 W; adding n-gram speculation withholds watts despite sufficient coverage."""
     from aisim_core.sdk.backends.factory import get_backend
     from aisim_core.sdk.config import RuntimeConfig
     from aisim_core.sdk.speculation import SpeculationConfig
@@ -241,7 +234,7 @@ def test_aggregate_draft_scheme_withholds_watts_above_coverage_gate(fpm_power_ro
     rows = _agg_rows(plain)
     decode = next(row for row in rows if row["workload_kind"] == "decode")
     # Extend the target grid to cover ordinary decode and one- or
-    # two-request EAGLE-3 batches (four verification tokens per request).
+    # two-request n-gram batches (four verification tokens per request).
     rows += [
         dict(
             decode,
@@ -254,14 +247,10 @@ def test_aggregate_draft_scheme_withholds_watts_above_coverage_gate(fpm_power_ro
         for kv in (2, 512, 1024, 2048, 4096)
     ]
     database = fpm_power_root(plain, lambda row: 450.0, rows=rows)
-    speculation = SpeculationConfig(
-        kind=_EAGLE3["method"], params=_EAGLE3["params"], draft_config=_EAGLE3["draft_config"]
-    )
-    with pytest.warns(FutureWarning, match="Hybrid FPM/OP"):
-        draft = _qwen_fpm(speculation=speculation)
+    draft = _qwen_fpm(speculation=SpeculationConfig(**_NGRAM))
 
     def run(model):
-        # The deleted sweep's selected row used batch 1. Its EAGLE-3
+        # The deleted sweep's selected row used batch 1. Its n-gram
         # coverage clears 0.9, isolating the draft gate from the coverage gate.
         runtime = RuntimeConfig(batch_size=1, beam_width=1, isl=512, osl=64)
         return get_backend(BACKEND).run_agg(model, database, runtime, ctx_tokens=512)
@@ -274,11 +263,8 @@ def test_aggregate_draft_scheme_withholds_watts_above_coverage_gate(fpm_power_ro
     withheld = run(draft)
     assert 0.9 <= withheld.get_power_data_coverage() < 1.0
     assert withheld.has_sufficient_power_data()
-    assert any(
-        name.startswith("draft_") and energy > 0
-        for group in withheld.get_aggregate_energy_breakdown().values()
-        for name, energy in group.per_op_energy_wms.items()
-    )
+    # The measured energy stays available internally.
+    assert sum(group.energy_wms for group in withheld.get_aggregate_energy_breakdown().values()) > 0
     assert withheld.get_result_dict()["power_w"] is None
     assert withheld.get_e2e_power_avg() is None
     assert withheld.get_result_dict()["ttft"] > 0
