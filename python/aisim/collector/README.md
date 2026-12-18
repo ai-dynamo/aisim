@@ -181,8 +181,9 @@ skips.py                               — the one list of cases a collection le
 
 The plan is one equation: cases = dedup(base grid ∪ model shapes), minus what
 `skips.py` skips. For an op with an op plan (`OP_PLANS` in `op_plans.py`),
-`--plan-only` with `--sm` or `--gpu` also prints case counts per dtype and what
-was left out under which entry; `--plan-table DIR` writes one CSV row per case.
+`--plan-only` prints case counts per dtype and the exclusions for each entry
+when `--sm` or a CUDA `--gpu` supplies an SM. In that case, `--plan-table DIR`
+writes one CSV row per case.
 
 TRT-LLM MLA precision and GPT-OSS TP profile collection evidence is recorded
 in [the September 17 campaign](trtllm/gym-profiles-20260917.md).
@@ -1969,7 +1970,11 @@ detects the local device capability.
 vLLM XPU collection rejects `--sm` and requires `--gpu b60`. The collector
 exports the name as `COLLECTOR_SYSTEM` to select the matching `system`
 entries in `collector/skips.py`. These exclusions are counted at run time.
-`--plan-only` does not yet report B60 system exclusions (tracked in #676).
+
+`--plan-only --gpu b60` lists the selected ops without per-dtype counts or
+B60 system exclusions (tracked in #676). The preview accepts an explicit
+`--sm` even with `--gpu b60`. For example, adding `--sm 100` shows CUDA
+SM 100 counts. Omit `--sm` when collecting on B60.
 
 On B60, sliding-window attention with head size 64 requires a sink. The skip
 table excludes the no-sink variant to avoid recording a PyTorch fallback as

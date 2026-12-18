@@ -6610,15 +6610,16 @@ def main():
     parser.add_argument(
         "--plan-only",
         action="store_true",
-        help="Print the collector v2 case plan and exit without running collectors. With --sm or --gpu, "
-        "ops with an op plan (collector/op_plans.py) also report case counts per dtype and the regions left out.",
+        help="Print the collector v2 case plan without running collectors. When an SM is known, ops with "
+        "an op plan also report case counts per dtype and exclusions. Preview accepts --sm even with "
+        "--gpu b60 and shows CUDA counts for that SM. It does not apply B60 system exclusions.",
     )
     parser.add_argument(
         "--plan-table",
         type=str,
         metavar="DIR",
         default=None,
-        help="With --plan-only and --sm/--gpu: write each op plan's cases to "
+        help="With --plan-only and an SM from --sm or a CUDA --gpu, write each op plan's cases to "
         "DIR/<backend>_sm<sm>_<op>.csv, one row per case.",
     )
     parser.add_argument(
