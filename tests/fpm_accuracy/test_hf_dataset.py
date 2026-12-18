@@ -343,13 +343,22 @@ def test_dcp_identity_preserves_legacy_and_explicit_values(tmp_path, dcp):
     assert case.configuration.worker_config_record.config.parallelism.decode_context_parallel_size == (dcp or 1)
 
 
-@pytest.mark.parametrize(("strategy", "kind"), [("tp", "dense"), ("pure_tp", "moe"), ("single", "moe")])
-def test_sglang_schema_eight_preserves_model_kind_and_native_tp_identity(tmp_path, strategy, kind):
+@pytest.mark.parametrize(
+    ("framework", "strategy", "kind"),
+    [
+        ("sglang", "tp", "dense"),
+        ("sglang", "pure_tp", "moe"),
+        ("sglang", "single", "moe"),
+        ("vllm", "tp", "dense"),
+        ("trtllm", "tp", "dense"),
+    ],
+)
+def test_schema_eight_preserves_model_kind_and_native_tp_identity(tmp_path, framework, strategy, kind):
     dataset = _build_dataset(
         tmp_path,
         protocol_id="forward-pass-record-v1",
         files=[],
-        framework="sglang",
+        framework=framework,
         fpm_schema_version=8,
         tp=2,
         parallel_strategy=strategy,
@@ -358,9 +367,22 @@ def test_sglang_schema_eight_preserves_model_kind_and_native_tp_identity(tmp_pat
     worker = case.configuration.worker_config_record.config
     assert worker.model.kind == kind
     assert worker.parallelism.tensor_parallel_size == 2
-    assert worker.aic_engine_config["tp_size"] == worker.aic_engine_config["moe_tp_size"] == 2
-    assert worker.aic_engine_config["moe_ep_size"] == 1
-    assert worker.aic_engine_config["extra"]["parallel_strategy"] == strategy
+    assert worker.aic_engine_config == {
+        "schema_version": 1,
+        "model_name": "Org/Model",
+        "system_name": "h100_sxm",
+        "backend": framework,
+        "backend_version": "1.0",
+        "tp_size": 2,
+        "pp_size": 1,
+        "attention_dp_size": 1,
+        "moe_tp_size": 2,
+        "moe_ep_size": 1,
+        "cp_size": 1,
+        "weight_dtype": "bfloat16",
+        "kv_cache_dtype": "bfloat16",
+        "extra": {"parallel_strategy": strategy},
+    }
 
 
 @pytest.mark.parametrize("source", ["selector", "parquet"])

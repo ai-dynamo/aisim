@@ -809,9 +809,8 @@ class FPMCollectionOptions:
                 raise ValueError("--fpm-benchmark-points-file cannot be combined with --smoke")
             points_json, points_sha256 = _freeze_benchmark_points(points_path)
         measure_power = getattr(args, "fpm_measure_power", None)
-        # On unless it is switched off, except for SGLang: its launcher has no power window, so an SGLang
-        # plan measures no power. Asking for it is carried as True from here, so that planner.py
-        # (_require_sglang_launcher_inputs) can refuse the request by name.
+        # SGLang power is opt-in. The planner requires eager mode, an explicit points file,
+        # SGLang 0.5.23, and a dense TP2/DP1 plan. Other backends default to power on.
         if getattr(args, "backend", None) == "sglang":
             measure_power = measure_power is True
         else:

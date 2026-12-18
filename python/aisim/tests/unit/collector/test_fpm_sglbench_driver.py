@@ -1817,9 +1817,13 @@ def _power_limits():
     )
 
 
-@pytest.mark.parametrize(("extra_ids", "power_first", "retry"), [(0, False, False), (8, False, False), (8, True, True)])
-def test_prefill_power_preserves_the_whole_latency_budget(tmp_path, extra_ids, power_first, retry):
+@pytest.mark.parametrize(
+    ("surplus_ids", "power_first", "retry", "power_shots"),
+    [(1, False, False, 0), (3, False, False, 0), (4, False, False, 1), (9, False, False, 2), (9, True, True, 2)],
+)
+def test_prefill_power_preserves_the_whole_latency_budget(tmp_path, surplus_ids, power_first, retry, power_shots):
     # 510 batch-four points need 4095 IDs, including eight reserved for a retry.
+    # A power shot can begin with four surplus IDs, but never with only three.
     lengths = [*range(1, 510), 2048]
     if power_first:
         lengths = [lengths[-1], *lengths[:-1]]
@@ -1833,7 +1837,7 @@ def test_prefill_power_preserves_the_whole_latency_budget(tmp_path, extra_ids, p
         edit_header=_power_header,
         measure_power=True,
         prefill_graphs_replay=False,
-        tokens=(TOKEN_LOW, TOKEN_LOW + 4096 + extra_ids),
+        tokens=(TOKEN_LOW, TOKEN_LOW + 4095 + surplus_ids),
         faults={(510, "meas", 0): "cached_off"} if retry else None,
     )
     assert (fake.run.status, fake.run.reason) == ("complete", None)
@@ -1845,7 +1849,7 @@ def test_prefill_power_preserves_the_whole_latency_budget(tmp_path, extra_ids, p
         assert result["fpms"][0]["wall_time"] == _expected_sample(point)
     measured = payload["results"][0 if power_first else -1]["fpms"][0]
     assert measured["power"] == artifact.unavailable_power("token_range_too_small")
-    assert sum(call.key[1] == "power" for call in fake.engine.calls) == extra_ids // 4
+    assert sum(call.key[1] == "power" for call in fake.engine.calls) == power_shots
 
 
 @pytest.mark.parametrize("cache_mismatch", [False, True])
@@ -1948,7 +1952,8 @@ def test_decode_power_driver_recorder_and_publication(tmp_path, monkeypatch, cac
     assert published["measurement_policy"] == "sglbench_single_sample_power_window_v1"
 
 
-@pytest.mark.parametrize("setup_seconds", [0.0, 0.125])
+# Energy-reader setup can exceed the idle gap and must stay outside the window.
+@pytest.mark.parametrize("setup_seconds", [0.0, 0.125, 0.5])
 @pytest.mark.parametrize(("step_seconds", "intervals"), [(1.5, 2), (3.0, 1)])
 def test_slow_prefill_uses_opening_shots_and_measurement_intervals(
     tmp_path, monkeypatch, step_seconds, intervals, setup_seconds
