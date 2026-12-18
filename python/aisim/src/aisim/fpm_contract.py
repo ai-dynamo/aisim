@@ -50,8 +50,42 @@ contract tests on both sides instead:
 from __future__ import annotations
 
 import fnmatch
+import re
 from pathlib import PurePosixPath
 from typing import Any
+
+# Kubernetes limits the whole DNS subdomain and the name part of a label key.
+_KUBERNETES_DNS_COMPONENT = r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?"
+FPM_K8S_DNS_SUBDOMAIN = rf"{_KUBERNETES_DNS_COMPONENT}(?:\.{_KUBERNETES_DNS_COMPONENT})*"
+FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH = 253
+FPM_K8S_LABEL_KEY = rf"(?:{FPM_K8S_DNS_SUBDOMAIN}/)?[A-Za-z0-9](?:[-A-Za-z0-9_.]{{0,61}}[A-Za-z0-9])?"
+FPM_K8S_PLACEMENT_FIELDS = ("compute_domain_claim_template", "nvlink_clique_label")
+
+
+def validate_fpm_k8s_placement(fields: dict[str, Any], *, executor: str, prefix: str = "") -> None:
+    """Validate placement in probe launch facts or prefixed generator inputs."""
+    template, clique = (prefix + name for name in FPM_K8S_PLACEMENT_FIELDS)
+    if executor == "slurm":
+        incompatible = [name for name in (template, clique) if fields.get(name) is not None]
+        if incompatible:
+            raise ValueError(f"Slurm FPM rejects Kubernetes placement fields: {', '.join(incompatible)}")
+        return
+
+    name = fields.get(template)
+    if name is not None and (
+        not isinstance(name, str)
+        or len(name) > FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH
+        or not re.fullmatch(FPM_K8S_DNS_SUBDOMAIN, name)
+    ):
+        raise ValueError(f"{template} must be a Kubernetes resource name")
+    label = fields.get(clique)
+    if label is not None and (
+        not isinstance(label, str)
+        or len(label.rpartition("/")[0]) > FPM_K8S_DNS_SUBDOMAIN_MAX_LENGTH
+        or not re.fullmatch(FPM_K8S_LABEL_KEY, label)
+    ):
+        raise ValueError(f"{clique} must be a Kubernetes label key")
+
 
 # Schema versions of the native benchmark result envelope written by Dynamo's
 # InstrumentedScheduler (PR 11509). Schema 2 is the latency-only envelope.
@@ -247,10 +281,10 @@ def fpm_expected_result_paths(
     node_rank: int,
     local_data_parallel_size: int,
 ) -> list[str]:
-    """Return the result paths one node's gate waits for.
+    """Return the result paths for a node that hosts whole DP ranks.
 
-    Node ``k`` hosts data-parallel ranks ``[k * local, (k + 1) * local)``;
-    each writes exactly one result file on its own node.
+    Node ``k`` hosts data-parallel ranks ``[k * local, (k + 1) * local)``.
+    For a rank spanning nodes, the shell gate assigns results only to its leader.
     """
 
     if (
