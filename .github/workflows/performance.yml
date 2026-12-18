@@ -69,6 +69,14 @@ jobs:
           ref: ${{ needs.select.outputs.head_sha }}
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .operation-data-tooling
+          sparse-checkout: |
+            scripts/ci
+            python/aisim/src
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
@@ -203,7 +211,10 @@ jobs:
           python -m venv "${HEAD_VENV}"
           "${BASE_VENV}/bin/python" -m pip install "${BASE_DIST}"/*.whl
           "${HEAD_VENV}/bin/python" -m pip install "${HEAD_DIST}"/*.whl
-          # Keep the dataset download out of the timed prewarm batch.
+          # Prepare today's operation data once and use it for both sides.
+          AISIM_OP_LATENCY_LOCAL=$("${HEAD_VENV}/bin/python" .operation-data-tooling/scripts/ci/compose_systems_root.py --dataset-root)
+          export AISIM_OP_LATENCY_LOCAL
+          echo "AISIM_OP_LATENCY_LOCAL=${AISIM_OP_LATENCY_LOCAL}" >> "${GITHUB_ENV}"
           "${BASE_VENV}/bin/python" scripts/performance/prefetch_op_latency.py
           "${HEAD_VENV}/bin/python" scripts/performance/prefetch_op_latency.py
 
