@@ -156,6 +156,7 @@ def test_credentials_and_long_values_are_masked_without_environment_names(name, 
         ("HF_HUB_OFFLINE", "maybe"),
         ("TRANSFORMERS_OFFLINE", "2"),
         ("CUDA_CACHE_MAXSIZE", "4294967297"),
+        ("CUDA_CACHE_MAXSIZE", "00000000001"),
         ("CUDA_CACHE_MAXSIZE", "\uff14"),
     ],
 )
