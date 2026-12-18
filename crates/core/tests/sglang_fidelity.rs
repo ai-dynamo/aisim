@@ -74,7 +74,7 @@ impl Recording {
             .filter(|(seen, at_ms, _)| *seen == stage && (from_ms..to_ms).contains(at_ms))
             .map(|(_, _, event)| match &event.data {
                 KvEventData::Stored(stored) => stored.blocks.len(),
-                KvEventData::Removed { .. } => 0,
+                KvEventData::Removed { .. } | KvEventData::Cleared => 0,
             })
             .sum()
     }
@@ -839,6 +839,7 @@ fn hicache_policies_reload_salted_prefixes_and_keep_tier_events_consistent() {
                             assert!(resident.remove(hash), "removal without store: {event:?}");
                         }
                     }
+                    KvEventData::Cleared => resident.clear(),
                 }
             }
             assert!(!host_hashes.is_empty());
