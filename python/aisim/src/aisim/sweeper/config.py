@@ -1322,8 +1322,20 @@ class SearchSpace(BaseModel):
                     field=f"{role}_enable_prefix_caching",
                     pd_rank=False,
                 )
-            if getattr(self, f"{role}_native_host_offload") is not None:
-                raise ValueError("grouped FPM cache supports only HBM without host offload")
+            host_offload = getattr(self, f"{role}_native_host_offload")
+            if host_offload is not None:
+                # G2 keeps the blocks that grouped prefix caching keys; a decode rank starts from the handoff.
+                if role == "decode" or not getattr(self, f"{role}_enable_prefix_caching"):
+                    raise ValueError(
+                        "grouped FPM cache host_offload requires prefix caching on an aggregated or prefill worker"
+                    )
+                if backend_version != "0.35.0":
+                    raise ValueError("grouped FPM cache host_offload requires vLLM 0.35.0")
+                if host_offload.get("connector", "offloading_v0_24") != "offloading_v0_24":
+                    raise ValueError(
+                        "grouped FPM cache host_offload follows the grouped offloading rules; "
+                        "leave host_offload.connector unset"
+                    )
             if (
                 getattr(self, f"{role}_num_gpu_blocks") is not None
                 or getattr(self, f"{role}_kv_bytes_per_token") != "auto"

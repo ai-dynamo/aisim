@@ -1315,7 +1315,10 @@ def test_mixed_search_keeps_both_layouts_when_grouped_settings_are_supported(
     "update,error",
     [
         ({}, "prefix_caching=false"),
-        ({"agg_enable_prefix_caching": False, "agg_native_host_offload": {"num_host_blocks": 64}}, "only HBM"),
+        (
+            {"agg_enable_prefix_caching": False, "agg_native_host_offload": {"num_host_blocks": 64}},
+            "host_offload requires prefix caching",
+        ),
         ({"agg_enable_prefix_caching": False, "agg_num_gpu_blocks": 64}, "not scalar capacity"),
         ({"agg_enable_prefix_caching": False, "agg_kv_bytes_per_token": 1}, "not scalar capacity"),
         (
@@ -1335,7 +1338,7 @@ def test_mixed_search_keeps_both_layouts_when_grouped_settings_are_supported(
                 "prefill_enable_prefix_caching": False,
                 "decode_native_host_offload": {"num_host_blocks": 64},
             },
-            "only HBM",
+            "host_offload requires prefix caching",
         ),
         (
             {
@@ -2067,7 +2070,7 @@ def test_grouped_state_group_adds_fixed_bytes_per_request(grouped_case):
         ({"prefix_caching": True}, "prefix_caching=false"),
         ({"capacity": {"type": "fixed", "blocks": 1024}}, "byte budget"),
         ({"bytes_per_token": 8}, "byte budget"),
-        ({"host_offload": {"num_host_blocks": 64}}, "only HBM"),
+        ({"host_offload": {"num_host_blocks": 64}}, "host_offload requires prefix_caching"),
     ],
 )
 def test_grouped_incompatible_cache_settings_fail_before_replay(grouped_case, update, error):
@@ -5850,21 +5853,90 @@ def test_grouped_prefix_caching_replays_with_reuse(grouped_case, tmp_path, versi
     assert [row["reused_input_tokens"] for row in report["per_request"]] == [0, 512]
 
 
-@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
+def test_grouped_prefix_caching_replays_with_host_offload(grouped_case, tmp_path):
+    from aisim.runner import EngineReplayRunnerFactory
+    from aisim.sweeper.replay import ReplayOutputRequirements
+
+    profile, root = grouped_case
+    version = "0.35.0"
+    profile = _with_prefix_evidence(_with_state_group(profile), version=version)
+    _write_timings(root, profile, version=version)
+    raw = _prefix_caching_prediction(profile, root, version)
+    # Six distinct prompts evict the first prompt from the 54-page G1 pool.
+    # Each request is 520 tokens, so eight 64-token blocks can be reused.
+    trace = tmp_path / "eviction.jsonl"
+    trace.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "timestamp": at_ms,
+                    "input_length": 520,
+                    "output_length": 4,
+                    "hash_ids": list(range(9 * prompt_id, 9 * (prompt_id + 1))),
+                }
+            )
+            + "\n"
+            for at_ms, prompt_id in enumerate([0, 1, 2, 3, 4, 5, 6, 0])
+        )
+    )
+    raw["traffic"] = {
+        "source": {"type": "trace", "format": "mooncake", "paths": [str(trace)], "block_size": 64},
+        "load": {"type": "concurrency", "concurrency": 1},
+    }
+
+    def run(host=None):
+        cache = raw["engine"]["workers"]["aggregated"]["kv_cache"]
+        if host is not None:
+            cache["host_offload"] = host
+        spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+        if host is not None:
+            args = spec.backend_deployment.agg_engine_args
+            assert "kv_cache_bytes_per_token" not in args
+            assert {key: args["native_host_offload"][key] for key in host} == host
+        result = (
+            EngineReplayRunnerFactory()
+            .create(0)
+            .run(
+                spec,
+                output_requirements=ReplayOutputRequirements(include_raw_report=True, capture_per_request=True),
+            )
+        )
+        report = result.metadata["native_report"]
+        assert report["completed_requests"] == 8
+        return report
+
+    baseline = run()
+    assert [row["reused_input_tokens"] for row in baseline["per_request"]] == [0] * 8
+
+    local = run({"num_host_blocks": 256})
+    shared = run({"capacity_gb_per_gpu": 0.000016384, "scope": "cluster_shared"})
+    for report in (local, shared):
+        assert [row["reused_input_tokens"] for row in report["per_request"]] == [0] * 7 + [512]
+    assert [domain["capacity_blocks"] for domain in shared["g2_domains"]] == [256]
+
+
+@pytest.mark.parametrize("version", ["0.33.0", "0.35.0"])
 @pytest.mark.parametrize(
     "host",
     [
         {"num_host_blocks": 64},
         {"num_host_blocks": 64, "connector": "offloading_v0_32"},
         {"num_host_blocks": 64, "scope": "cluster_shared"},
+        {"capacity_gb_per_gpu": 200.0, "scope": "cluster_shared"},
     ],
 )
-def test_grouped_prefix_caching_refuses_host_offload(grouped_case, version, host):
+def test_grouped_prefix_caching_takes_host_offload_under_the_default_connector(grouped_case, version, host):
     profile, root = grouped_case
     raw = _prefix_caching_prediction(_with_prefix_evidence(profile, version=version), root, version)
     CorePredictionConfig.model_validate(raw)
     raw["engine"]["workers"]["aggregated"]["kv_cache"]["host_offload"] = host
-    with pytest.raises(ValidationError, match="only HBM"):
+    if version != "0.35.0":
+        with pytest.raises(ValidationError, match="host_offload requires vLLM 0.35.0"):
+            CorePredictionConfig.model_validate(raw)
+    elif "connector" in host:
+        with pytest.raises(ValidationError, match="Leave host_offload.connector unset"):
+            CorePredictionConfig.model_validate(raw)
+    else:
         CorePredictionConfig.model_validate(raw)
 
 

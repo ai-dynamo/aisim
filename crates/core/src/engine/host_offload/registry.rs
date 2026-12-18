@@ -10,8 +10,11 @@ use std::sync::{Arc, LockResult, Mutex, MutexGuard};
 
 use anyhow::{Result, ensure};
 
-use super::{HostEviction, HostLink, HostPolicy, HostTier, HostTierConfig};
+use super::{HostBlockKey, HostEviction, HostLink, HostPolicy, HostTier, HostTierConfig};
+use crate::engine::cache::vllm_block_pool::KeyInBlock;
+use crate::engine::common::hashing::SequenceHash;
 use crate::engine::{G2Scope, NativeHostOffloadConfig};
+use crate::perfmodel::FpmCacheGroup;
 
 /// Everything that must agree before ranks may share stored KV blocks.
 #[derive(Clone, Debug, PartialEq)]
@@ -20,9 +23,21 @@ struct Contract {
     tensor_parallel_size: u32,
     block_size: usize,
     block_bytes: usize,
+    grouped_layout: Option<GroupedHostLayout>,
+    /// The pool's blocks, or with `grows` each participant's share.
     capacity_blocks: usize,
+    /// Each participant adds `capacity_blocks` to the pool.
+    grows: bool,
     shared_d2h_bandwidth_gbps: f64,
     shared_h2d_bandwidth_gbps: f64,
+}
+
+/// Group order and hash geometry are part of each stored key's meaning.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GroupedHostLayout {
+    pub(crate) vllm_version: String,
+    pub(crate) hash_block_tokens: usize,
+    pub(crate) groups: Vec<FpmCacheGroup>,
 }
 
 /// A G2 or G3 tier and an epoch that moves each time the tier is locked for change,
@@ -68,12 +83,85 @@ struct RegistryState {
 
 /// Deployment-owned cluster-shared G2. A fresh Replay starts with a fresh pool.
 #[derive(Default)]
-pub(crate) struct G2Registry(Mutex<RegistryState>);
+pub(crate) struct G2Registry {
+    state: Mutex<RegistryState>,
+    grouped_index: Arc<Mutex<GroupedKeyIndex>>,
+}
+
+/// Where the grouped keys of a G2 pool lie inside their G1 blocks, so that a
+/// rank that did not store a key finds it as G1 finds a partial tail. It
+/// holds the keys that a store admitted until the tier evicts them.
+#[derive(Default)]
+pub(crate) struct GroupedKeyIndex {
+    at: rustc_hash::FxHashMap<HostBlockKey, (u16, KeyInBlock)>,
+    /// Ascending offsets under the first hash of a block, each with the count
+    /// of its keys: prompts that share the first hash of a block can diverge
+    /// before the same offset, as the G1 index counts them.
+    in_block: rustc_hash::FxHashMap<(u16, SequenceHash), Vec<(u32, usize)>>,
+}
+
+impl GroupedKeyIndex {
+    pub(crate) fn record(&mut self, key: HostBlockKey, group: u16, at: KeyInBlock) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.at.entry(key) {
+            slot.insert((group, at));
+            let offsets = self.in_block.entry((group, at.first)).or_default();
+            match offsets.binary_search_by_key(&at.offset, |&(offset, _)| offset) {
+                Ok(i) => offsets[i].1 += 1,
+                Err(i) => offsets.insert(i, (at.offset, 1)),
+            }
+        }
+    }
+
+    /// Forget a key that the tier no longer holds.
+    pub(crate) fn remove(&mut self, key: HostBlockKey) {
+        let Some((group, at)) = self.at.remove(&key) else {
+            return;
+        };
+        let offsets = self
+            .in_block
+            .get_mut(&(group, at.first))
+            .expect("a recorded key is listed under its block");
+        let i = offsets
+            .binary_search_by_key(&at.offset, |&(offset, _)| offset)
+            .expect("a recorded key is listed");
+        offsets[i].1 -= 1;
+        if offsets[i].1 == 0 {
+            offsets.remove(i);
+        }
+        if offsets.is_empty() {
+            self.in_block.remove(&(group, at.first));
+        }
+    }
+
+    pub(crate) fn at(&self, key: HostBlockKey) -> Option<KeyInBlock> {
+        self.at.get(&key).map(|&(_, at)| at)
+    }
+
+    pub(crate) fn offsets(&self, group: u16, first: SequenceHash) -> &[(u32, usize)] {
+        self.in_block
+            .get(&(group, first))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.at.len()
+    }
+}
+
+impl G2Registry {
+    /// The key index that every rank of the shared pool reads.
+    pub(crate) fn grouped_index(&self) -> Arc<Mutex<GroupedKeyIndex>> {
+        Arc::clone(&self.grouped_index)
+    }
+}
 
 impl G2Registry {
     /// Join the deployment pool, creating it from the first participant.
     fn join(&self, contract: Contract, link: HostLink) -> Result<HostClient> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        let joins_existing = state.pool.is_some();
+        let share = contract.grows.then_some(contract.capacity_blocks);
         let tier = match &state.pool {
             Some((existing, tier)) => {
                 ensure!(
@@ -93,26 +181,36 @@ impl G2Registry {
                     policy: HostPolicy::CohortLru,
                     eviction: HostEviction::TierLru,
                 })?);
-                state.pool = Some((contract, Arc::clone(&tier)));
                 tier
             }
         };
         let id = state.next_client;
+        let mut joined = tier.lock().unwrap();
+        joined.register(id, link)?;
+        if let Some(blocks) = share
+            && let Err(error) = joined.contribute(id, blocks, joins_existing)
+        {
+            joined.retire(id);
+            return Err(error);
+        }
+        drop(joined);
+        if !joins_existing {
+            state.pool = Some((contract, Arc::clone(&tier)));
+        }
         state.next_client += 1;
-        tier.lock().unwrap().register(id, link)?;
         Ok(HostClient::of(tier, id))
     }
 
     /// `(capacity, resident, used)` blocks of the shared pool, if one exists.
     pub(crate) fn occupancy(&self) -> Option<(usize, usize, usize)> {
-        let state = self.0.lock().unwrap();
+        let state = self.state.lock().unwrap();
         let tier = state.pool.as_ref()?.1.read();
         let (resident, used) = tier.occupancy();
         Some((tier.capacity_blocks(), resident, used))
     }
 
     pub(crate) fn metrics(&self) -> Option<crate::engine::HostCacheMetrics> {
-        let state = self.0.lock().unwrap();
+        let state = self.state.lock().unwrap();
         let tier = state.pool.as_ref()?.1.read();
         Some(tier.metrics(G2Scope::ClusterShared))
     }
@@ -133,7 +231,7 @@ impl G2Registry {
 pub struct SharedG2Pool(pub(crate) Arc<G2Registry>);
 
 impl SharedG2Pool {
-    /// A pool with no participants. Capacity is fixed by the first joiner.
+    /// A pool with no participants. The first joiner sets the capacity policy.
     pub fn new() -> Self {
         Self::default()
     }
@@ -175,6 +273,17 @@ impl HostClient {
         let block_bytes = block_size
             .checked_mul(kv_bytes_per_token)
             .ok_or_else(|| anyhow::anyhow!("native host block byte size overflow"))?;
+        Self::with_layout(config, block_size, block_bytes, binding, None)
+    }
+
+    pub(crate) fn with_layout(
+        config: &NativeHostOffloadConfig,
+        block_size: usize,
+        block_bytes: usize,
+        binding: Option<&G2Binding>,
+        grouped_layout: Option<GroupedHostLayout>,
+    ) -> Result<Self> {
+        let capacity_blocks = config.host_blocks(block_bytes)?;
         let link = HostLink {
             d2h_bandwidth_gbps: config.d2h_bandwidth_gbps,
             h2d_bandwidth_gbps: config.h2d_bandwidth_gbps,
@@ -183,7 +292,7 @@ impl HostClient {
         match config.scope {
             G2Scope::DpRankLocal => {
                 let mut tier = HostTier::new(HostTierConfig {
-                    capacity_blocks: config.num_host_blocks,
+                    capacity_blocks,
                     block_bytes,
                     shared_gbps: None,
                     policy: config.connector.rules().policy,
@@ -210,7 +319,9 @@ impl HostClient {
                         tensor_parallel_size: binding.tensor_parallel_size,
                         block_size,
                         block_bytes,
-                        capacity_blocks: config.num_host_blocks,
+                        grouped_layout,
+                        capacity_blocks,
+                        grows: config.capacity_gb_per_gpu.is_some(),
                         shared_d2h_bandwidth_gbps: config.shared_d2h_bandwidth_gbps,
                         shared_h2d_bandwidth_gbps: config.shared_h2d_bandwidth_gbps,
                     },
@@ -303,6 +414,30 @@ impl HostTierHandle {
 mod tests {
     use super::*;
 
+    #[test]
+    fn grouped_key_index_keeps_an_offset_while_one_branch_holds_it() {
+        // Two prompts share the first hash of a block and diverge before the
+        // partial tail at offset 16: their tails are two keys at one offset.
+        let at = KeyInBlock {
+            first: 7,
+            offset: 16,
+        };
+        let (a, b) = (HostBlockKey::new(1), HostBlockKey::new(2));
+        let mut index = GroupedKeyIndex::default();
+        index.record(a, 0, at);
+        index.record(b, 0, at);
+        index.record(b, 0, at);
+        assert_eq!(index.offsets(0, 7), [(16, 2)]);
+        // Evicting one branch keeps the other's tail findable.
+        index.remove(a);
+        assert_eq!(index.offsets(0, 7), [(16, 1)]);
+        assert!(index.at(b).is_some_and(|found| found.offset == 16));
+        index.remove(b);
+        assert!(index.offsets(0, 7).is_empty());
+        index.remove(b);
+        assert_eq!(index.len(), 0);
+    }
+
     /// Participant TP size, `(block_size, bytes_per_token)` and host config
     /// edit, then the one pool-contract field that edit changes.
     type ContractCase = (
@@ -323,6 +458,50 @@ mod tests {
         let mut config = NativeHostOffloadConfig::new(8).cluster_shared("tp1");
         edit(&mut config);
         HostClient::new(&config, block_size, bytes_per_token, binding)
+    }
+
+    #[test]
+    fn capacity_per_gpu_sizes_a_rank_and_grows_a_shared_pool_per_participant() {
+        // 4,000-byte blocks: 0.0001 GB per GPU holds 25 blocks.
+        let local = NativeHostOffloadConfig::new(0).with_capacity_gb_per_gpu(0.0001);
+        let client = HostClient::new(&local, 4, 1_000, None).unwrap();
+        assert_eq!(client.read().capacity_blocks(), 25);
+        let binding = G2Binding {
+            registry: Arc::default(),
+            tensor_parallel_size: 1,
+        };
+        let _first = join(Some(&binding), GEOMETRY, |c| {
+            *c = c.clone().with_capacity_gb_per_gpu(0.0001);
+        })
+        .unwrap();
+        assert_eq!(binding.registry.occupancy(), Some((25, 0, 0)));
+        let _second = join(Some(&binding), GEOMETRY, |c| {
+            *c = c.clone().with_capacity_gb_per_gpu(0.0001);
+        })
+        .unwrap();
+        assert_eq!(binding.registry.occupancy(), Some((50, 0, 0)));
+        let tiny = NativeHostOffloadConfig::new(0).with_capacity_gb_per_gpu(1e-9);
+        assert!(HostClient::new(&tiny, 4, 1_000, None).is_err());
+    }
+
+    #[test]
+    fn a_replacement_rank_takes_the_capacity_of_the_rank_it_replaces() {
+        // 25 blocks per GPU. The sole rank retires and a replacement joins:
+        // the pool keeps 25 blocks rather than charging a second GPU. A rank
+        // that joins beside it then grows the pool.
+        let binding = G2Binding {
+            registry: Arc::default(),
+            tensor_parallel_size: 1,
+        };
+        let per_gpu = |c: &mut NativeHostOffloadConfig| {
+            *c = c.clone().with_capacity_gb_per_gpu(0.0001);
+        };
+        let first = join(Some(&binding), GEOMETRY, per_gpu).unwrap();
+        drop(first);
+        let _replacement = join(Some(&binding), GEOMETRY, per_gpu).unwrap();
+        assert_eq!(binding.registry.occupancy(), Some((25, 0, 0)));
+        let _second = join(Some(&binding), GEOMETRY, per_gpu).unwrap();
+        assert_eq!(binding.registry.occupancy(), Some((50, 0, 0)));
     }
 
     #[test]
@@ -348,7 +527,10 @@ mod tests {
             tensor_parallel_size: 1,
             block_size: 4,
             block_bytes: 4_000,
+            grouped_layout: None,
+
             capacity_blocks: 8,
+            grows: false,
             shared_d2h_bandwidth_gbps: 80.0,
             shared_h2d_bandwidth_gbps: 80.0,
         };

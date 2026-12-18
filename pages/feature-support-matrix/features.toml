@@ -109,7 +109,7 @@ note = "Kimi K3 and DeepSeek V4 state in G1, aggregated and P/D; prefix reuse re
 name = "Grouped FPM cache"
 doc = "replay/engine/kv-cache.md#other-cache-modes"
 cells = ["limited", "not_supported", "not_supported"]
-note = "Aggregated or P/D, HBM only, PP1/CP1, no speculation. P/D supports vLLM 0.31.0, 0.32.0, 0.33.0 and 0.35.0 with equal TP, identical groups and per-group connector bytes. vLLM 0.33.0 and 0.35.0 require prefill_schedule_interval=1 on both roles with prefix caching on or off. An attention group with sliding_window and prefix_cacheable: false supports only aggregated replay with prefix caching off."
+note = "Aggregated or P/D, PP1/CP1, no speculation. P/D supports vLLM 0.31.0, 0.32.0, 0.33.0 and 0.35.0 with equal TP, identical groups and per-group connector bytes. vLLM 0.33.0 and 0.35.0 require prefill_schedule_interval=1 on both roles with prefix caching on or off. An attention group with sliding_window and prefix_cacheable: false supports only aggregated replay with prefix caching off."
 
 [[sections.rows]]
 name = "Frontend tokenization cost"
@@ -184,7 +184,7 @@ name = "G2 local"
 detail = "Host memory per DP rank"
 doc = "replay/engine/kv-cache.md#g2-scope"
 cells = ["limited", "limited:HiCache", "not_supported", "limited:KVCR-owned memory", "na", "na"]
-note = "Requires prefix caching. vLLM takes canonical MTP and no other speculation; it follows vLLM 0.24's OffloadingConnector or, on an aggregated worker, vLLM 0.32's OffloadingConnector or eager SimpleCPUOffloadConnector (no G3 or KVCR), which state caches require; MTP with a state cache needs disable_eagle_block_drop. SGLang HiCache supports aggregated prediction with per-rank local host pools and all three write policies; no P/D, recommendation, external storage or peer KVCR. KVCR-owned memory (kvcr.local_g2) is a second host cache behind each rank's vLLM G2, under the KVCR limits of G2 shared."
+note = "Requires prefix caching. Grouped vLLM 0.35.0 supports local G2 on aggregated and prefill workers. Linear vLLM takes canonical MTP and no other speculation; it follows vLLM 0.24's OffloadingConnector or, on an aggregated worker, vLLM 0.32's OffloadingConnector or eager SimpleCPUOffloadConnector (no G3 or KVCR), which state caches require; MTP with a state cache needs disable_eagle_block_drop. SGLang HiCache supports aggregated prediction with per-rank local host pools and all three write policies; no P/D, recommendation, external storage or peer KVCR. KVCR-owned memory (kvcr.local_g2) is a second host cache behind each rank's vLLM G2, under the KVCR limits of G2 shared."
 
 [[sections.rows]]
 name = "G2 shared"
@@ -192,7 +192,7 @@ detail = "Host memory pool across workers"
 doc = "replay/engine/kv-cache.md#g2-scope"
 # KVCR shares G2 through peer fetch; it rejects the cluster_shared pool scope.
 cells = ["limited", "not_supported", "not_supported", "limited:peer fetch", "na", "na"]
-note = "A shared pool needs matching geometry on every role. KVCR pulls need router hints (CLI traffic has none; KVCR-owned memory and disk, kvcr.local_g2 and kvcr.g3, work without), aggregated or P/D prefill pools, no g3_offload."
+note = "A shared pool needs matching geometry on every role. Grouped vLLM 0.35.0 models Mooncake Store capacity and prefix reuse on aggregated and prefill workers. KVCR pulls need router hints (CLI traffic has none; KVCR-owned memory and disk, kvcr.local_g2 and kvcr.g3, work without), aggregated or P/D prefill pools, no g3_offload."
 
 [[sections.rows]]
 name = "G3 local"

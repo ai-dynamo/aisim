@@ -139,12 +139,14 @@ def _engine_args_payload(
     context_length = sample.get(f"{role}_context_length") or sample.get("context_length")
     if context_length is not None:
         payload["max_model_len"] = int(context_length)
+    grouped = False
     if sample.get("fpm_profile") is not None and (role != "agg" or payload["enable_prefix_caching"]):
         from .kv_load import validate_scheduler_envelope
 
         profile = fpm_profile()
         deployment = _profile_deployment(sample, role, backend_version=backend_version, profile=profile)
-        if deployment.resources.cache_layout == "grouped":
+        grouped = deployment.resources.cache_layout == "grouped"
+        if grouped:
             _add_grouped_prefix_caching(payload, sample, role, backend_version, profile, deployment)
         if role != "agg" or (
             deployment.resources.cache_layout == "grouped" and deployment.resources.runtime_memory is not None
@@ -206,7 +208,8 @@ def _engine_args_payload(
     if sample.get("nextn_accepted") is not None:
         payload["aic_nextn_accepted"] = sample["nextn_accepted"]
     host_offload = sample.get(f"{role}_native_host_offload")
-    if host_offload is not None:
+    # A grouped rank's G2 block is one page of its cache groups.
+    if host_offload is not None and not grouped:
         configured_bytes = sample[f"{role}_kv_bytes_per_token"]
         payload["kv_cache_bytes_per_token"] = (
             estimate_kv_bytes_per_token(

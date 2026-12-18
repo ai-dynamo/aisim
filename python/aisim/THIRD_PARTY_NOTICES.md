@@ -3656,6 +3656,23 @@ Upstream license: https://github.com/vllm-project/vllm/blob/418af607309d819bf091
 Modified by NVIDIA to describe the configuration and resident weights without
 building layers; no GPU implementation or measured timing is copied.
 
+## vLLM offloading connector for hybrid grouped caches
+
+`crates/core/src/engine/scheduler/vllm/grouped_g2.rs`,
+`crates/core/src/engine/kv_manager/grouped_prefix.rs` (grouped G2 lookup),
+and `crates/core/src/engine/kv_manager/vllm_backend.rs` (grouped restore and
+prompt-only store) adapt the grouped offloading rules from [vLLM commit
+5a6706eb](https://github.com/vllm-project/vllm/tree/5a6706eb7264f6906bc32e39863abf7625d59605).
+The upstream files are under `vllm/distributed/kv_transfer/kv_connector/v1/offloading/`:
+
+- `scheduler.py`
+- `state.py`
+- `store_triggers/on_handoff.py`
+
+AISim modifies the rules for its grouped cache and host tier. Copyright
+contributors to the vLLM project. Licensed under [Apache License, Version
+2.0](https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/LICENSE).
+
 <!-- BEGIN native wheel notices -->
 ## Native wheel dependencies
 

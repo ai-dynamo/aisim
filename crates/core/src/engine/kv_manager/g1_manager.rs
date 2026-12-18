@@ -511,6 +511,72 @@ impl G1Manager {
         .map(|inner| DestinationReservation { inner })
     }
 
+    /// See [`VllmKvManager::record_grouped_publications`].
+    pub(crate) fn record_grouped_publications(&mut self) {
+        self.inner.record_grouped_publications();
+    }
+
+    /// See [`VllmKvManager::take_grouped_publications`].
+    pub(crate) fn take_grouped_publications(
+        &mut self,
+    ) -> Vec<(
+        Option<Uuid>,
+        Vec<crate::engine::cache::vllm_block_pool::GroupedPublication>,
+    )> {
+        self.inner.take_grouped_publications()
+    }
+
+    pub(crate) fn grouped_keys(&self) -> (usize, u64) {
+        self.inner.grouped_keys()
+    }
+
+    pub(crate) fn has_grouped_publications(&self) -> bool {
+        self.inner.has_grouped_publications()
+    }
+
+    pub(crate) fn has_grouped_key(
+        &self,
+        key: crate::engine::cache::vllm_block_pool::CacheKey,
+    ) -> bool {
+        self.inner.has_grouped_key(key)
+    }
+
+    pub(crate) fn hold_grouped_keys(
+        &mut self,
+        keys: &[crate::engine::cache::vllm_block_pool::CacheKey],
+    ) -> Vec<crate::engine::cache::vllm_block_pool::BlockCopyId> {
+        self.inner.hold_grouped_keys(keys)
+    }
+
+    pub(crate) fn release_grouped_blocks(
+        &mut self,
+        ids: Vec<crate::engine::cache::vllm_block_pool::BlockCopyId>,
+    ) {
+        self.inner.release_grouped_blocks(ids);
+    }
+
+    /// See [`VllmKvManager::start_grouped_restore`].
+    pub(crate) fn start_grouped_restore(
+        &mut self,
+        lease: &BlockRequestLease,
+        known: usize,
+        tier: &dyn super::grouped_prefix::GroupedTierView,
+        reserved: usize,
+        search: &mut super::grouped_prefix::RestoreSearch,
+        loading: &dyn Fn(crate::engine::cache::vllm_block_pool::CacheKey) -> bool,
+    ) -> Option<super::vllm_backend::RestoreStart> {
+        self.inner
+            .start_grouped_restore(lease, known, tier, reserved, search, loading)
+    }
+
+    pub(crate) fn land_grouped_restore(
+        &mut self,
+        restore: &mut super::vllm_backend::GroupedRestore,
+        places: &[Option<crate::engine::cache::vllm_block_pool::KeyInBlock>],
+    ) {
+        self.inner.land_grouped_restore(restore, places);
+    }
+
     /// Queue newly published states for a host tier.
     pub(crate) fn record_state_handoffs(&mut self) {
         self.inner.record_state_handoffs();

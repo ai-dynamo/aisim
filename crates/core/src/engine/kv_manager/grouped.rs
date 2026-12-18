@@ -119,6 +119,15 @@ impl GroupLease {
     }
 }
 
+/// Keys of a host tier that a hit search treats as resident, inactive blocks
+/// of the pool: the G1 view of a G2 lookup. `in_block` lists, ascending, the
+/// offsets of the keys inside the block whose first hash is the map key.
+#[derive(Debug, Default)]
+pub(crate) struct GroupedOverlay {
+    pub(crate) keys: rustc_hash::FxHashSet<(u16, SequenceHash)>,
+    pub(crate) in_block: rustc_hash::FxHashMap<(u16, SequenceHash), Vec<u32>>,
+}
+
 /// The block pool of block mode. Every group takes blocks of one page size
 /// from it, and every cached block has a `CacheKey::Grouped` key.
 pub(crate) struct GroupedBlockPool {
@@ -129,6 +138,9 @@ pub(crate) struct GroupedBlockPool {
     id: u64,
     /// See `GroupedKvPool::retry_epoch`.
     retry_epoch: u64,
+    /// Host-tier keys that a hit search sees as inactive cached blocks, while
+    /// a G2 lookup plans a restore. `None` otherwise.
+    pub(super) overlay: Option<GroupedOverlay>,
     #[cfg(test)]
     pub(super) key_probes: std::sync::atomic::AtomicUsize,
     /// The most active blocks seen since the last reset, for tests that
@@ -169,7 +181,15 @@ impl GroupedBlockPool {
     pub(crate) fn key_hit(&self, group: u16, hash: SequenceHash) -> Option<PrefixHit> {
         #[cfg(test)]
         self.key_probes.fetch_add(1, Ordering::Relaxed);
-        self.pool.key_hit(CacheKey::Grouped { group, hash })
+        self.pool
+            .key_hit(CacheKey::Grouped { group, hash })
+            .or_else(|| {
+                let overlay = self.overlay.as_ref()?;
+                overlay
+                    .keys
+                    .contains(&(group, hash))
+                    .then_some(PrefixHit { is_active: false })
+            })
     }
 
     /// Pin `hits` and reserve `fresh` blocks, or change nothing when they do
@@ -257,11 +277,29 @@ impl GroupedBlockPool {
         alignment: usize,
         hits: impl Fn(usize) -> bool,
     ) -> Option<usize> {
-        let mut ends = self
-            .keys_in_block(group as u16, first?)
-            .rev()
-            .map(|offset| floor + offset as usize);
-        let found = ends.find(|&end| end <= top && hits(end));
+        let first = first?;
+        let extra = self
+            .overlay
+            .as_ref()
+            .and_then(|overlay| overlay.in_block.get(&(group as u16, first)));
+        let found = match extra {
+            None => self
+                .keys_in_block(group as u16, first)
+                .rev()
+                .map(|offset| floor + offset as usize)
+                .find(|&end| end <= top && hits(end)),
+            Some(extra) => {
+                let mut offsets: Vec<u32> = self.keys_in_block(group as u16, first).collect();
+                offsets.extend(extra);
+                offsets.sort_unstable();
+                offsets.dedup();
+                offsets
+                    .into_iter()
+                    .rev()
+                    .map(|offset| floor + offset as usize)
+                    .find(|&end| end <= top && hits(end))
+            }
+        };
         debug_assert!(
             (found.unwrap_or(floor) + alignment..=top)
                 .step_by(alignment)
@@ -390,6 +428,7 @@ impl GroupedKvPool {
                 page_size_bytes,
                 id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
                 retry_epoch: 0,
+                overlay: None,
                 #[cfg(test)]
                 peak_active_blocks: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]

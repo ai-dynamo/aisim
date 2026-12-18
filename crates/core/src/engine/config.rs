@@ -1151,6 +1151,10 @@ fn is_zero(value: &f64) -> bool {
     *value == 0.0
 }
 
+fn is_zero_blocks(value: &usize) -> bool {
+    *value == 0
+}
+
 /// Controls for framework-native G1-to-host offload.
 ///
 /// Besides capacity and transfer parameters, `connector` selects which vLLM
@@ -1166,8 +1170,17 @@ pub struct NativeHostOffloadConfig {
     /// [`G2Scope::DpRankLocal`] and the pool total for [`G2Scope::ClusterShared`].
     #[serde(default, skip_serializing_if = "G2Scope::is_default")]
     pub scope: G2Scope,
-    /// Physical host-cache capacity in KV blocks.
+    /// Physical host-cache capacity in KV blocks. Zero when
+    /// `capacity_gb_per_gpu` sets the capacity.
+    #[serde(default, skip_serializing_if = "is_zero_blocks")]
     pub num_host_blocks: usize,
+    /// Host memory per GPU in decimal GB, instead of `num_host_blocks`. A DP
+    /// rank holds `floor(capacity_gb_per_gpu * 1e9 / block bytes)` blocks: a
+    /// block holds one TP shard per GPU. A cluster-shared pool grows by that
+    /// count for each DP rank that joins it, as each host adds its memory to
+    /// a Mooncake-like store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_gb_per_gpu: Option<f64>,
     /// Per-DP-rank device-to-host bandwidth in decimal GB/s. Zero is unlimited.
     #[serde(default = "default_host_offload_bandwidth_gbps")]
     pub d2h_bandwidth_gbps: f64,
@@ -1203,6 +1216,7 @@ impl NativeHostOffloadConfig {
         Self {
             scope: G2Scope::DpRankLocal,
             num_host_blocks,
+            capacity_gb_per_gpu: None,
             d2h_bandwidth_gbps: DEFAULT_HOST_OFFLOAD_BANDWIDTH_GBPS,
             h2d_bandwidth_gbps: DEFAULT_HOST_OFFLOAD_BANDWIDTH_GBPS,
             shared_d2h_bandwidth_gbps: DEFAULT_SHARED_HOST_OFFLOAD_BANDWIDTH_GBPS,
@@ -1231,11 +1245,39 @@ impl NativeHostOffloadConfig {
         self
     }
 
-    fn validate(&self) -> Result<()> {
+    /// Size the capacity from host memory per GPU instead of blocks.
+    pub const fn with_capacity_gb_per_gpu(mut self, gb: f64) -> Self {
+        self.num_host_blocks = 0;
+        self.capacity_gb_per_gpu = Some(gb);
+        self
+    }
+
+    /// The blocks of one DP rank's share of host memory, for blocks of
+    /// `block_bytes`: `num_host_blocks`, or the blocks that
+    /// `capacity_gb_per_gpu` holds.
+    pub(crate) fn host_blocks(&self, block_bytes: usize) -> Result<usize> {
+        let Some(gb) = self.capacity_gb_per_gpu else {
+            return Ok(self.num_host_blocks);
+        };
+        let blocks = (gb * 1e9 / block_bytes as f64).floor();
         ensure!(
-            self.num_host_blocks > 0,
-            "native_host_offload.num_host_blocks must be positive"
+            blocks >= 1.0 && blocks < usize::MAX as f64,
+            "native_host_offload.capacity_gb_per_gpu ({gb} GB) must hold a representable positive count of {block_bytes}-byte blocks"
         );
+        Ok(blocks as usize)
+    }
+
+    fn validate(&self) -> Result<()> {
+        match self.capacity_gb_per_gpu {
+            None => ensure!(
+                self.num_host_blocks > 0,
+                "native_host_offload.num_host_blocks must be positive"
+            ),
+            Some(gb) => ensure!(
+                self.num_host_blocks == 0 && gb.is_finite() && gb > 0.0,
+                "native_host_offload.capacity_gb_per_gpu must be positive and finite, without num_host_blocks"
+            ),
+        }
         for (name, value) in [
             ("d2h_bandwidth_gbps", self.d2h_bandwidth_gbps),
             ("h2d_bandwidth_gbps", self.h2d_bandwidth_gbps),
@@ -1909,6 +1951,28 @@ impl EngineConfig {
         (self.state_cache.as_ref()).is_some_and(|cache| cache.sliding_window.is_none())
     }
 
+    /// The bytes of one G2 block: one G1 page of a grouped cache, else
+    /// `block_size * kv_cache_bytes_per_token`.
+    pub(crate) fn host_block_bytes(&self) -> Result<usize> {
+        if let Some(group) = self.kv_cache_groups.first() {
+            return usize::try_from(group.page_size_bytes)
+                .map_err(|_| anyhow::anyhow!("grouped page size overflows the host block size"));
+        }
+        let kv_bytes_per_token = self.kv_cache_bytes_per_token.ok_or_else(|| {
+            anyhow::anyhow!(
+                "native_host_offload requires kv_cache_bytes_per_token to derive the physical host block size"
+            )
+        })?;
+        self.block_size
+            .checked_mul(kv_bytes_per_token)
+            .filter(|bytes| *bytes > 0)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "native_host_offload requires block_size * kv_cache_bytes_per_token to produce a positive, representable block size"
+                )
+            })
+    }
+
     /// The G2 this rank runs. vLLM has sliding-window groups from v0.32 on,
     /// so a rank-local pool that keeps their checkpoints follows that
     /// version's `OffloadingConnector` under either of its names. A
@@ -2266,10 +2330,10 @@ impl EngineConfig {
                 && state_cache.sliding_window.is_some()
             {
                 // A checkpoint is one G2 entry of the state's rows.
+                let host_blocks = host.host_blocks(self.host_block_bytes()?)?;
                 ensure!(
-                    host.num_host_blocks > state_blocks,
-                    "native_host_offload.num_host_blocks ({}) must exceed one state checkpoint ({state_blocks} blocks)",
-                    host.num_host_blocks
+                    host_blocks > state_blocks,
+                    "native_host_offload capacity ({host_blocks} blocks) must exceed one state checkpoint ({state_blocks} blocks)"
                 );
             }
             if let Some(depth) = state_cache.num_speculative_states {
@@ -2570,9 +2634,29 @@ impl EngineConfig {
                 "kv_cache_groups currently require backend=vllm"
             );
             ensure!(
-                self.native_host_offload.is_none() && self.g3_offload.is_none(),
-                "kv_cache_groups currently support only HBM without host or G3 offload"
+                self.g3_offload.is_none() && self.kvcr.is_none(),
+                "kv_cache_groups support host_offload but not g3_offload or kvcr"
             );
+            if let Some(host) = &self.native_host_offload {
+                // G2 keeps the blocks that the grouped prefix cache keys.
+                ensure!(
+                    self.enable_prefix_caching,
+                    "kv_cache_groups with host_offload require enable_prefix_caching=true"
+                );
+                ensure!(
+                    self.vllm_version.as_deref() == Some(VllmRuleVersion::V0_35_0.label()),
+                    "kv_cache_groups with host_offload require vllm_version 0.35.0"
+                );
+                // A decode rank starts from the transferred prefix.
+                ensure!(
+                    self.worker_type != WorkerType::Decode,
+                    "kv_cache_groups with host_offload support aggregated and prefill workers only"
+                );
+                ensure!(
+                    host.connector.is_default(),
+                    "kv_cache_groups with host_offload follow the offloading connector of a grouped cache; leave host_offload.connector unset"
+                );
+            }
             ensure!(
                 self.aic_nextn.is_none(),
                 "kv_cache_groups currently do not support speculative decoding"
@@ -2727,22 +2811,9 @@ impl EngineConfig {
                     "native_host_offload with aic_nextn requires a scalar uniform FullAttention KV pool"
                 );
             }
-            let kv_bytes_per_token = self.kv_cache_bytes_per_token.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "native_host_offload requires kv_cache_bytes_per_token to derive the physical host block size"
-                )
-            })?;
-            let block_bytes = self
-                .block_size
-                .checked_mul(kv_bytes_per_token)
-                .filter(|bytes| *bytes > 0)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "native_host_offload requires block_size * kv_cache_bytes_per_token to produce a positive, representable block size"
-                    )
-                })?;
+            let block_bytes = self.host_block_bytes()?;
             let capacity_bytes = host_offload
-                .num_host_blocks
+                .host_blocks(block_bytes)?
                 .checked_mul(block_bytes)
                 .ok_or_else(|| {
                     anyhow::anyhow!("native_host_offload capacity in bytes overflowed")
@@ -3750,7 +3821,7 @@ mod tests {
             (
                 "native_host_offload",
                 serde_json::json!({"num_host_blocks": 1}),
-                "only HBM",
+                "require enable_prefix_caching=true",
             ),
         ] {
             let mut unsupported = wire.clone();
@@ -4028,25 +4099,22 @@ mod tests {
                 .contains("cannot use linear cache or KV transfer byte geometry")
         );
 
-        // Host offload stays refused with prefix caching on, under every
-        // connector name and pool scope. Only a sliding-window state_cache
-        // of a linear pool offloads its checkpoints.
         for version in ["0.31.0", "0.32.0", "0.33.0"] {
-            for host in [
-                serde_json::json!({"num_host_blocks": 64}),
-                serde_json::json!({"num_host_blocks": 64, "connector": "offloading_v0_32"}),
-                serde_json::json!({"num_host_blocks": 64, "connector": "simple_cpu_v0_32"}),
-                serde_json::json!({
-                    "num_host_blocks": 64, "scope": "cluster_shared", "kv_layout_id": "tp4"
-                }),
-            ] {
-                let mut offloaded = glm_prefix_wire(Some(version), Some(0));
-                offloaded["native_host_offload"] = host;
-                assert!(
-                    validation_error(offloaded).contains("only HBM without host or G3 offload"),
-                    "{version}"
-                );
-            }
+            let mut offloaded = glm_prefix_wire(Some(version), Some(0));
+            offloaded["native_host_offload"] = serde_json::json!({"num_host_blocks": 64});
+            assert!(
+                validation_error(offloaded)
+                    .contains("with host_offload require vllm_version 0.35.0")
+            );
+        }
+        let mut offloaded = glm_prefix_wire(Some("0.35.0"), Some(0));
+        offloaded["native_host_offload"] = serde_json::json!({"num_host_blocks": 64});
+        validates(offloaded.clone());
+        for connector in ["offloading_v0_32", "simple_cpu_v0_32"] {
+            offloaded["native_host_offload"]["connector"] = connector.into();
+            assert!(
+                validation_error(offloaded.clone()).contains("leave host_offload.connector unset")
+            );
         }
 
         // Prefix caching off keeps the byte mode, with or without the version.
@@ -4455,14 +4523,14 @@ mod tests {
                 "kv_cache_groups currently require backend=vllm",
             ),
             // The rank checks of every worker type refuse speculative decoding
-            // and host offload on a grouped rank.
+            // on a grouped rank, and host offload without prefix caching.
             (
                 |wire| wire["aic_nextn"] = 1.into(),
                 "kv_cache_groups currently do not support speculative decoding",
             ),
             (
                 |wire| wire["native_host_offload"] = serde_json::json!({"num_host_blocks": 1}),
-                "kv_cache_groups currently support only HBM without host or G3 offload",
+                "kv_cache_groups with host_offload require enable_prefix_caching=true",
             ),
         ];
         for role in ["prefill", "decode"] {
@@ -4677,6 +4745,8 @@ mod tests {
         let missing_capacity = serde_json::from_value::<EngineConfig>(serde_json::json!({
             "native_host_offload": {}
         }))
+        .unwrap()
+        .validate()
         .unwrap_err();
         assert!(missing_capacity.to_string().contains("num_host_blocks"));
 
@@ -4688,6 +4758,29 @@ mod tests {
         }))
         .unwrap_err();
         assert!(unknown.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn grouped_host_offload_vllm_035_requires_one_capacity_and_a_prefill_role() {
+        let mut wire = glm_pd_wire("prefill");
+        wire["vllm_version"] = "0.35.0".into();
+        for group in wire["kv_cache_groups"].as_array_mut().unwrap() {
+            if group["kind"] == "state" {
+                group["prefill_checkpoint_blocks"] = 0.into();
+            }
+        }
+        wire["enable_prefix_caching"] = true.into();
+        wire["prefix_match_unit"] = 2176.into();
+        wire["max_model_len"] = 131_072.into();
+        wire["native_host_offload"] = serde_json::json!({"capacity_gb_per_gpu": 1.0, "scope": "cluster_shared", "kv_layout_id": "tp1"});
+        validates(wire.clone());
+
+        let mut conflicting = wire.clone();
+        conflicting["native_host_offload"]["num_host_blocks"] = 64.into();
+        assert!(validation_error(conflicting).contains("without num_host_blocks"));
+
+        wire["worker_type"] = "decode".into();
+        assert!(validation_error(wire).contains("aggregated and prefill workers only"));
     }
 
     #[test]
