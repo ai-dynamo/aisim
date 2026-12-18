@@ -278,6 +278,66 @@ def test_retained_json_log_masks_name_and_value_separated_by_metadata(tmp_path, 
     assert path.read_text() == "\n".join(f"INFO {json.dumps(record)}" for record in expected) + "\n"
 
 
+def test_retained_truncated_json_log_masks_complete_pair(tmp_path):
+    from collector.fpm_forward.private_inputs import redact_diagnostics
+
+    path = tmp_path / "logs" / "worker.log"
+    path.parent.mkdir()
+    entry = {"name": "VLLM_USE_FASTOKENS", "source": "env", "value": "1"}
+    complete = json.dumps(entry)
+    redacted = json.dumps({**entry, "value": "<redacted>"})
+    unrelated = json.dumps({**entry, "name": "OTHER"})[:-1]
+    incomplete_number = json.dumps({**entry, "value": 1})[:-1] + "."
+    records = [
+        (complete, redacted),
+        (complete[:-1] + ",", redacted[:-1] + ","),
+        (complete[:-1] + ', "worker": "dec', redacted[:-1] + ', "worker": "dec'),
+        (complete[:-1] + ', "ratio": 1.', redacted[:-1] + ', "ratio": 1.'),
+        (unrelated, unrelated),
+        (incomplete_number, incomplete_number),
+        (complete[:-1], redacted[:-1]),
+    ]
+    path.write_text("\n".join(f"INFO {original}" for original, _ in records))
+
+    redact_diagnostics(tmp_path, {"VLLM_USE_FASTOKENS": "1"})
+
+    assert path.read_text() == "\n".join(f"INFO {expected}" for _, expected in records)
+
+
+@pytest.mark.parametrize(
+    "entry,tail",
+    [
+        ({"name": "VLLM_USE_FASTOKENS", "source": "env", "value": "1"}, "}"),
+        (
+            {"name": "VLLM_USE_FASTOKENS", "metadata": {"source": "env\n\U0001f9ea", "ratio": 1.5}, "value": 1},
+            ', "worker": "dec',
+        ),
+    ],
+)
+def test_retained_escaped_json_log_masks_pairs_separated_by_metadata(tmp_path, entry, tail):
+    from collector.fpm_forward.private_inputs import redact_diagnostics
+
+    path = tmp_path / "logs" / "worker.log"
+    path.parent.mkdir()
+
+    def record(fields):
+        message = json.dumps(fields, ensure_ascii=False)[:-1] + tail
+        return json.dumps({"message": message, "rank": 1})
+
+    def cut_escape(fields):
+        message = json.dumps(fields, ensure_ascii=False)[:-1] + ', "worker": "d'
+        return json.dumps({"message": message})[:-2] + r"\u00"
+
+    unrelated = record({**entry, "name": "OTHER"})
+    number = json.dumps({"message": json.dumps({**entry, "value": 1})[:-1]})[:-2] + r"\u003"
+    path.write_text(f"{record(entry)}\n{unrelated}\n{number}\n{cut_escape(entry)}")
+
+    redact_diagnostics(tmp_path, {"VLLM_USE_FASTOKENS": "1"})
+
+    masked = {**entry, "value": "<redacted>"}
+    assert path.read_text() == f"{record(masked)}\n{unrelated}\n{number}\n{cut_escape(masked)}"
+
+
 @pytest.mark.parametrize(
     "suffix,expected_suffix",
     [('"}', '"}\n'), ("", ""), ("\n", "\n"), ('\n{"rank": 1}\n', '\n{"rank": 1}\n')],

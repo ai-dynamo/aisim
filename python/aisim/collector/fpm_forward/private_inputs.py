@@ -204,22 +204,32 @@ def _keyed_redactions(text, name, value, *, json_value_quotes):
 
 _JSON_FIELD = re.compile(r'\s*"((?:[^"\\]|\\.)*)"\s*:\s*')
 _JSON_FIELD_END = re.compile(r"\s*([,}])")
+_JSON_RECORD_END = re.compile(r"[ \t]*(?:[\r\n]|\Z)")
+_ESCAPED_JSON_OBJECT = re.compile(r'\{(?=(?:[ \t]|\\[nrt])*\\")(?:[^"\\\x00-\x1f]|\\(?:u[0-9a-fA-F]{4}|["\\/bfnrt]))*')
+# A UTF-16 surrogate pair in a JSON string decodes to one Python character.
+_JSON_STRING_CHARACTER = re.compile(
+    r"\\u[dD][89aAbB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\.|[^\\]"
+)
 
 
 def _json_env_fields(text, position, decoder):
     fields = {}
     while match := _JSON_FIELD.match(text, position):
         start = match.end()
-        item, stop = decoder.raw_decode(text, start)
+        try:
+            item, stop = decoder.raw_decode(text, start)
+        except (ValueError, RecursionError):
+            return fields
+        separator = _JSON_FIELD_END.match(text, stop)
+        if not separator and not _JSON_RECORD_END.match(text, stop):
+            # raw_decode can stop after a numeric prefix of an incomplete value.
+            return fields
         if match[1] in {"name", "value"}:
             fields[match[1]] = item, start, stop
-        separator = _JSON_FIELD_END.match(text, stop)
-        if not separator:
-            return None
-        if separator[1] == "}":
+        if not separator or separator[1] == "}":
             return fields
         position = separator.end()
-    return None
+    return fields
 
 
 def _json_env_redactions(text, keyed_values, *, quote_scalars):
@@ -228,11 +238,8 @@ def _json_env_redactions(text, keyed_values, *, quote_scalars):
         return
     decoder = json.JSONDecoder()
     for opening in re.finditer(r'\{\s*(?=")', text):
-        try:
-            fields = _json_env_fields(text, opening.end(), decoder)
-        except (ValueError, RecursionError):
-            continue
-        if fields is None or fields.keys() != {"name", "value"}:
+        fields = _json_env_fields(text, opening.end(), decoder)
+        if fields.keys() != {"name", "value"}:
             continue
         name = fields["name"][0]
         expected = keyed_values.get(name) if isinstance(name, str) else None
@@ -243,6 +250,27 @@ def _json_env_redactions(text, keyed_values, *, quote_scalars):
             yield start + 1, stop - 1, "<redacted>"
         else:
             yield start, stop, '"<redacted>"' if quote_scalars else "<redacted>"
+
+
+def _escaped_json_env_redactions(text, keyed_values, *, quote_scalars):
+    if not keyed_values or r"\"name\"" not in text or r"\"value\"" not in text:
+        return
+    for match in _ESCAPED_JSON_OBJECT.finditer(text):
+        escaped = match[0]
+        try:
+            decoded = json.loads(f'"{escaped}"')
+        except ValueError:
+            continue
+        redactions = list(_json_env_redactions(decoded, keyed_values, quote_scalars=quote_scalars))
+        if redactions:
+            # Keep the surrounding log text and its original escape sequences.
+            offsets = [char.start() for char in _JSON_STRING_CHARACTER.finditer(escaped)] + [len(escaped)]
+            offset = match.start()
+            cut_escape = text.startswith("\\", match.end())
+            for start, stop, replacement in redactions:
+                # An incomplete escape can continue an unquoted scalar.
+                if not cut_escape or stop < len(decoded):
+                    yield offset + offsets[start], offset + offsets[stop], json.dumps(replacement)[1:-1]
 
 
 def redact(text, values, *, compose_escaped=False):
@@ -262,6 +290,7 @@ def redact(text, values, *, compose_escaped=False):
         for edit in _keyed_redactions(text, name, value, json_value_quotes=json_value_quotes)
     ]
     redactions.extend(_json_env_redactions(text, keyed_values, quote_scalars='"' in json_value_quotes))
+    redactions.extend(_escaped_json_env_redactions(text, keyed_values, quote_scalars=r"\"" in json_value_quotes))
     # Match both classes against the original text so neither can hide the other's match.
     redactions.extend(_ansi_c_redactions(text, values))
     redactions.extend(_literal_redactions(text, forms))
