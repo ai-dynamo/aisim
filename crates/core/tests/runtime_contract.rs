@@ -1379,23 +1379,36 @@ fn grouped_pd_omits_cross_tp_provenance_for_scalar_handoffs() {
 
 #[test]
 fn grouped_pd_rejects_incompatible_blocks_with_explicit_tp_overrides() {
-    let mut spec = disaggregated_grouped_spec(vec![request("tp-overrides", 0.0, 1000, 4)]);
-    for (role, tp) in [("prefill", 4), ("decode", 8)] {
-        spec.engine[role] = serde_json::json!({
-            "rank": spec.engine["rank"].clone(), "tensor_parallel_size": tp
-        });
+    for (prefill_tp, decode_tp, decode_block, message) in [
+        (
+            4,
+            8,
+            1088,
+            "incompatible block sizes: prefill 2176, decode 1088",
+        ),
+        (4, 8, 4352, "requires contiguous decode GPU blocks"),
+        (
+            2,
+            3,
+            2176,
+            "requires one attention TP size to divide the other",
+        ),
+    ] {
+        let mut spec = disaggregated_grouped_spec(vec![request("tp-overrides", 0.0, 1000, 4)]);
+        for (role, tp) in [("prefill", prefill_tp), ("decode", decode_tp)] {
+            spec.engine[role] = serde_json::json!({
+                "rank": spec.engine["rank"].clone(), "tensor_parallel_size": tp
+            });
+        }
+        spec.engine["decode"]["rank"]["kv_cache_groups"][0]["block_size_tokens"] =
+            decode_block.into();
+        let error = Replayer::new(spec, ReplayEngineFactory::new())
+            .unwrap()
+            .run()
+            .unwrap_err();
+        assert!(matches!(error, ReplayError::InvalidSpec(_)));
+        assert!(error.to_string().contains(message), "{error}");
     }
-    spec.engine["decode"]["rank"]["kv_cache_groups"][0]["block_size_tokens"] = 1088.into();
-    let error = Replayer::new(spec, ReplayEngineFactory::new())
-        .unwrap()
-        .run()
-        .unwrap_err();
-    assert!(matches!(error, ReplayError::InvalidSpec(_)));
-    assert!(
-        error
-            .to_string()
-            .contains("group mla has incompatible block sizes: prefill 2176, decode 1088")
-    );
 }
 
 #[test]

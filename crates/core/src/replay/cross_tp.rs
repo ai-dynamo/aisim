@@ -92,6 +92,7 @@ impl CrossTpTransfer {
             replicated_state_bytes: 0,
         };
         let mut token_geometry = None;
+        let (mut prefill_bytes, mut decode_bytes) = (0u64, 0u64);
         for (p, d) in p_groups.iter().zip(d_groups) {
             p.validate()?;
             d.validate()?;
@@ -107,8 +108,15 @@ impl CrossTpTransfer {
                     && p.prefill_checkpoint_alignment == d.prefill_checkpoint_alignment,
                 "grouped cross-TP cache group {name} has a different plan on decode"
             );
+            // If each role's total fits, its token and state subtotals also fit.
+            let (p_bytes, d_bytes) = transfer_widths(p, d)?;
+            prefill_bytes = prefill_bytes.checked_add(p_bytes).with_context(|| {
+                format!("grouped cross-TP prefill transfer bytes overflow at {name}")
+            })?;
+            decode_bytes = decode_bytes.checked_add(d_bytes).with_context(|| {
+                format!("grouped cross-TP decode transfer bytes overflow at {name}")
+            })?;
             if p.kind == FpmCacheKind::State {
-                let (p_bytes, d_bytes) = transfer_widths(p, d)?;
                 // State is one checkpoint. Its allocation page can contain padding
                 // from the pool that the connector does not move.
                 if p_bytes == d_bytes {
@@ -147,7 +155,6 @@ impl CrossTpTransfer {
             // Compare payloads at the same token granularity. Matching
             // per-token widths mean a rank can read a copy. A wider rank
             // supplies or receives a run of shards.
-            let (p_bytes, d_bytes) = transfer_widths(p, d)?;
             let p_width = u128::from(p_bytes) * u128::from(d_block);
             let d_width = u128::from(d_bytes) * u128::from(p_block);
             let (wide_width, narrow_width) = if p_tp < d_tp {

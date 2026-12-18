@@ -2949,6 +2949,32 @@ fn grouped_cross_tp_replicated_state_reaches_every_decode_rank() {
 }
 
 #[test]
+fn grouped_cross_tp_rejects_overflowing_transfer_widths() {
+    use super::super::cross_tp::CrossTpTransfer;
+    use crate::perfmodel::FpmCacheGroup;
+
+    let bytes = 1u64 << 53;
+    let groups: Vec<FpmCacheGroup> = (0..2048)
+        .map(|index| {
+            serde_json::from_value(serde_json::json!({
+                "name": format!("state_{index}"), "kind": "state",
+                "num_layers": 1, "block_size_tokens": 64, "blocks_per_request": 1,
+                "page_size_bytes": bytes, "transfer_bytes_per_block": bytes,
+            }))
+            .unwrap()
+        })
+        .collect();
+    let plan = |groups| CrossTpTransfer::new((2, groups), (4, groups), false, false);
+    assert!(plan(&groups[..2047]).is_ok());
+    assert!(
+        plan(&groups)
+            .unwrap_err()
+            .to_string()
+            .contains("transfer bytes overflow")
+    );
+}
+
+#[test]
 fn grouped_cross_tp_rejects_incompatible_geometry() {
     use super::super::cross_tp::CrossTpTransfer;
 

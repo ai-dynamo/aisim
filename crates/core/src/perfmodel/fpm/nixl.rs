@@ -759,13 +759,27 @@ impl Worker {
             for (index, group) in groups.iter().enumerate() {
                 let layers = group
                     .get("layer_names")
-                    .map(BTreeSet::<String>::deserialize)
+                    .map(Vec::<String>::deserialize)
                     .transpose()
                     .map_err(|_| {
                         AicError::InvalidEngineConfig(format!(
                             "cache group {index} layer_names must be an array of strings"
                         ))
                     })?;
+                let layers = layers
+                    .map(|names| {
+                        let count = names.len();
+                        let distinct: BTreeSet<_> = names.into_iter().collect();
+                        if distinct.len() != count
+                            || distinct.iter().any(|name| name.trim().is_empty())
+                        {
+                            return Err(AicError::InvalidEngineConfig(format!(
+                                "cache group {index} layer_names must be unique and nonempty"
+                            )));
+                        }
+                        Ok(distinct)
+                    })
+                    .transpose()?;
                 group_layers.push(layers);
                 layout::check_layer_specs(group)?;
                 mamba |= Self::contains_spec(group, "vllm.v1.kv_cache_interface.MambaSpec");
@@ -8185,6 +8199,14 @@ mod tests {
                 Worker::observed(&invalid, None),
                 Err(AicError::InvalidEngineConfig(message))
                     if message == "cache group 1 layer_names must be an array of strings"
+            ));
+        }
+        for layer_names in [json!(["a", "a"]), json!([""]), json!([" "])] {
+            let invalid = json!({"cache": {"groups": [{}, {"layer_names": layer_names}]}});
+            assert!(matches!(
+                Worker::observed(&invalid, None),
+                Err(AicError::InvalidEngineConfig(message))
+                    if message == "cache group 1 layer_names must be unique and nonempty"
             ));
         }
     }

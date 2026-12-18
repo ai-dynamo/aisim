@@ -1395,6 +1395,67 @@ mod disaggregated_tests {
     }
 
     #[test]
+    fn grouped_cross_tp_checks_observed_replay_block_layouts() {
+        use serde_json::json;
+
+        let role = |phase, tp, block, connector, layout| {
+            let bytes = 2 * block / tp;
+            let provenance = json!({
+                "runtime_settings": {"kv_transfer_config": {"kv_connector": connector}},
+                "worker_observations": [{
+                    "phase": phase, "tp_rank": 0, "dp_rank": 0, "backends": [],
+                    "kv_cache_layout": layout, "gpu_cache_layout": layout,
+                    "host_buffer": false, "use_mla": false, "permit_permute": false,
+                    "requires_hma": false, "group_layers": [[["a"]]],
+                    "layer_heads": {"a": {"num_kv_heads": 8 / tp}}
+                }]
+            });
+            json!({"tensor_parallel_size": tp, "rank": {
+                "vllm_version": "0.33.0",
+                "enable_prefix_caching": false,
+                "kv_cache_groups": [{"name": "full", "kind": "attention", "num_layers": 1,
+                    "block_size_tokens": block, "page_size_bytes": bytes, "transfer_bytes_per_block": bytes}],
+                "timing_model": {"type": "external", "provider": "ais", "config": {
+                    "system": "gpu", "model": "model", "backend": "vllm", "backend_version": "0.33.0",
+                    "fpm_profile": {"model": "model", "deployments": [{
+                        "system": "gpu", "backend": "vllm", "backend_version": "0.33.0",
+                        "worker_type": phase, "tp": tp, "pp": 1, "dp": 1, "moe_tp": 1, "moe_ep": 1,
+                        "resources": {"cache_layout": "grouped",
+                            "runtime_memory": {"provenance": provenance.to_string()}}
+                    }]}
+                }}
+            }})
+        };
+        let plan = |block, connector, layout| {
+            ReplayEngineConfig::parse(&json!({
+                "prefill": role("prefill", 2, 64, connector, layout),
+                "decode": role("decode", 4, block, connector, layout)
+            }))?
+            .validate_topology(&ReplayTopology::Disaggregated {
+                prefill: Default::default(),
+                decode: Default::default(),
+                handoff_latency_ms: 0.0,
+            })
+        };
+        let push = "NixlPushConnector";
+        assert!(plan(64, push, "LBNHC").unwrap().is_some());
+        assert!(
+            plan(128, push, "LBNHC")
+                .unwrap_err()
+                .to_string()
+                .contains("incompatible block sizes")
+        );
+        let pull = "NixlPullConnector";
+        assert!(plan(128, pull, "LBNHC").unwrap().is_some());
+        assert!(
+            plan(128, pull, "LHBNC")
+                .unwrap_err()
+                .to_string()
+                .contains("requires contiguous decode GPU blocks")
+        );
+    }
+
+    #[test]
     fn grouped_injected_replay_checks_each_rank_scheduler_envelope() {
         use serde_json::json;
         let groups = json!([{"name":"full","kind":"attention","num_layers":1,"block_size_tokens":4,
