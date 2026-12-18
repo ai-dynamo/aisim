@@ -8,13 +8,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import warnings
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from aisim.config import CorePredictionConfig
+from aisim.config.ais_perf_model_migrate import without_old_fields
 from aisim.config.common import load_yaml
 from aisim.output import prepare_output_directory
 
@@ -54,8 +54,16 @@ def _fpm_artifacts(plan: Path) -> list[dict[str, Any]]:
     ]
 
 
-def _prediction_config(request: SupportRequest, plan: Path, trace: Path) -> dict[str, Any]:
-    """Retain the reviewed deployment and replace only evaluation inputs."""
+def _prediction_config(
+    request: SupportRequest, plan: Path, trace: Path, *, old_estimator_fields: bool = False
+) -> dict[str, Any]:
+    """Retain the reviewed deployment and replace only evaluation inputs.
+
+    The result states the estimator under ``engine.ais_perf_model``, also for the plan of an earlier planner,
+    whose pilot config states it under ``engine`` and the worker's ``timing``. ``old_estimator_fields`` gives
+    what an earlier ``validate-fpm`` wrote for such a plan, so that its saved replay config still verifies. A
+    plan of this planner has no such form, and the argument changes nothing for it.
+    """
 
     if request.worker_type in {"prefill", "decode"}:
         raise ValueError(
@@ -85,13 +93,17 @@ def _prediction_config(request: SupportRequest, plan: Path, trace: Path) -> dict
         cache = worker.setdefault("kv_cache", {})
         cache["prefix_caching"] = False
         cache.pop("prefix_match_unit", None)
-    timing = worker["timing"]
-    timing["estimation_mode"] = "fpm_interpolation"
-    timing["fallback_policy"] = "deny"
-    interpolation = timing.setdefault("estimator_config", {}).setdefault("fpm_interpolation", {})
+    earlier_plan = engine.get("ais_perf_model") is None
+    # The planner writes one entry, for the aggregated worker. An earlier planner wrote the worker's timing.
+    estimator = worker["timing"] if earlier_plan else engine["ais_perf_model"][0]
+    estimator["estimation_mode"] = "fpm_interpolation"
+    estimator["fallback_policy"] = "deny"
+    interpolation = estimator.setdefault("estimator_config", {}).setdefault("fpm_interpolation", {})
     interpolation.update(method="direct", collect_coverage=True)
     if engine["model"] != request.identity.model:
         raise ValueError("saved prediction model differs from the reviewed collection identity")
+    if earlier_plan and not old_estimator_fields:
+        prediction = without_old_fields(prediction, "predict", config_dir=plan)
     CorePredictionConfig.model_validate(prediction)
     return prediction
 
@@ -130,16 +142,11 @@ def _predict_generated_config(command: list[str]) -> int:
     """Run the ordinary supervised predict command on a config that onboarding wrote.
 
     The same compiler, capacity checks, timing provider, source importer and
-    host limits apply as for a prediction the user starts. Onboarding still
-    writes the old estimator fields, so their deprecation warning is silenced
-    here: the user did not write this file and has nothing to convert.
+    host limits apply as for a prediction the user starts.
     """
     from aisim.supervision import main as predict
-    from aisim_core.ais_perf_model import AisPerfModelDeprecationWarning
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", AisPerfModelDeprecationWarning)
-        return predict(command)
+    return predict(command)
 
 
 def run_validation(args: argparse.Namespace) -> int:

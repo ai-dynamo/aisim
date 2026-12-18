@@ -24,6 +24,31 @@ portable; tests substitute a temporary absolute root and recompute only the
 generated-file hashes affected by that substitution. They never regenerate
 the expected plan with the current writer.
 
+`estimator-fields-v2.json` captures the six aggregated-plan files emitted by
+`python/aisim/src/aisim/support/plan.py` at
+`d942d340ce5d19127ccb7b846e7eb60383035b56`, before the `ais_perf_model` writer
+migration. It uses the synthetic `_request()` input from
+`tests/unit/test_support_plan.py` at that commit and the fixed absolute root
+`/__aisim_historical_plan__`. The source module was loaded directly from
+`git show d942d340ce5d19127ccb7b846e7eb60383035b56:python/aisim/src/aisim/support/plan.py`
+and its `_plan_documents(request, root)` output was stored without conversion.
+The test relocates that root and rebinds the generated-file hashes, then checks
+the historical bytes against the real saved-plan reader, mixed-file rejection,
+and explicit overwrite. The fixture contains no measured data.
+
+The same file also captures `_plan_documents` from the published PR head
+`c365465f11189336fbde4aac4726e607335585aa` (`canonical_unbound`) and the
+prepared main revision `77aef4402f85d27b69e51c6cdf58f735c5122788`
+(`legacy_hardware_bound`), using the same declared synthetic FPM request and
+placeholder root. Each snapshot includes its serialized request; the profile
+declares a linear cache and rank-local memory bounds without measured timings.
+These independent snapshots verify both sides of the merge: canonical
+estimator YAML without collection hardware binding, and legacy estimator YAML
+with hardware binding. Explicit overwrite upgrades both to the merged writer.
+Each capture uses `fpm_cli_args` from `support/fpm.py` at the same source
+revision as `support/plan.py`, preserving the historical command defaults.
+Tests verify the stored fixture hashes before relocating any paths.
+
 `hardware-override-plan.json` was emitted by the plan and command writers at
 pre-PR commit `582e54b5f85f628c25a6406e76ed1d139f8b76b5`. It uses the synthetic
 aggregated request above retargeted to B200, with an SDK hardware root declaring

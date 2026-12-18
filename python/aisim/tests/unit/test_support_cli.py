@@ -23,11 +23,7 @@ from aisim.config import CorePredictionConfig, CoreRecommendationConfig
 from aisim.support.fpm import _resolve_execution, fpm_cli_args
 from aisim.support.schema import SupportRequest
 
-pytestmark = [
-    pytest.mark.unit,
-    # Onboarding still writes the old estimator fields into its replay configs, so reading one back warns.
-    pytest.mark.filterwarnings("ignore::aisim_core.ais_perf_model.AisPerfModelDeprecationWarning"),
-]
+pytestmark = pytest.mark.unit
 
 _REQUIRED = {
     "model": "example/unintegrated-model",
@@ -479,8 +475,8 @@ def test_init_plan_and_preview_use_real_public_configs_without_launching_collect
     assert summary["collection_gpus_required"] == plan["fpm"]["collection_gpus_required"] == 2
     prediction = CorePredictionConfig.from_yaml(plan["outputs"]["prediction_configs"][0])
     recommendation = CoreRecommendationConfig.from_yaml(plan["outputs"]["recommendation_configs"][0])
-    assert prediction.engine.workers.aggregated.timing.estimation_mode == "fpm_interpolation"
-    assert recommendation.engine.workers.aggregated.timing.estimation_mode == "fpm_interpolation"
+    assert prediction.engine.estimation_mode == "fpm_interpolation"
+    assert recommendation.engine.estimation_mode == "fpm_interpolation"
     assert prediction.engine.systems_paths == [plan["outputs"]["systems_root"]]
     assert recommendation.engine.systems_paths == prediction.engine.systems_paths
     assert prediction.traffic.source.input_tokens == 1024

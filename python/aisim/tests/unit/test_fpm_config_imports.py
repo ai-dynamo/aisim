@@ -25,41 +25,43 @@ def _config() -> dict:
             "backend": "vllm",
             "backend_version": "0.25.1",
             "workers": {"aggregated": {"scheduler": {"max_batched_tokens": 1024, "max_sequences": 4}}},
-            "fpm_profile": {
-                "schema_version": 1,
-                "model": "test/unregistered-decoder",
-                "model_revision": "import-boundary-fixture-v1",
-                "architecture": "UnregisteredDecoderForCausalLM",
-                "context_length": 4096,
-                "num_experts": 0,
-                "provenance": "Synthetic metadata for pre-budget validation; no timing measurements.",
-                "deployments": [
-                    {
-                        "system": "h200_sxm",
-                        "backend": "vllm",
-                        "backend_version": "0.25.1",
-                        "tp": 1,
-                        "dp": 1,
-                        "moe_tp": 1,
-                        "moe_ep": 1,
-                        "gemm_quant_mode": "fp8",
-                        "moe_quant_mode": "fp8",
-                        "fmha_quant_mode": "fp8",
-                        "comm_quant_mode": "half",
-                        "kv_cache_dtype": "fp8",
-                        "resources": {
-                            "weights_bytes": 100,
-                            "activations_bytes": 20,
-                            "runtime_overhead_bytes": 30,
-                            "comm_overhead_bytes": 50,
-                            "kv_bytes_per_token": 10,
-                            "cache_layout": "linear",
-                            "max_num_tokens": 8192,
-                            "max_batch_size": 256,
-                            "provenance": "Declared bounds for import validation only.",
-                        },
-                    }
-                ],
+            "ais_perf_model": {
+                "fpm_profile": {
+                    "schema_version": 1,
+                    "model": "test/unregistered-decoder",
+                    "model_revision": "import-boundary-fixture-v1",
+                    "architecture": "UnregisteredDecoderForCausalLM",
+                    "context_length": 4096,
+                    "num_experts": 0,
+                    "provenance": "Synthetic metadata for pre-budget validation; no timing measurements.",
+                    "deployments": [
+                        {
+                            "system": "h200_sxm",
+                            "backend": "vllm",
+                            "backend_version": "0.25.1",
+                            "tp": 1,
+                            "dp": 1,
+                            "moe_tp": 1,
+                            "moe_ep": 1,
+                            "gemm_quant_mode": "fp8",
+                            "moe_quant_mode": "fp8",
+                            "fmha_quant_mode": "fp8",
+                            "comm_quant_mode": "half",
+                            "kv_cache_dtype": "fp8",
+                            "resources": {
+                                "weights_bytes": 100,
+                                "activations_bytes": 20,
+                                "runtime_overhead_bytes": 30,
+                                "comm_overhead_bytes": 50,
+                                "kv_bytes_per_token": 10,
+                                "cache_layout": "linear",
+                                "max_num_tokens": 8192,
+                                "max_batch_size": 256,
+                                "provenance": "Declared bounds for import validation only.",
+                            },
+                        }
+                    ],
+                },
             },
         }
     }
@@ -131,7 +133,7 @@ else:
 
 def _add_old_transfer_policy(engine: dict, case: str) -> str:
     """Write the key and an old ``transfer_policy`` into an engine; return the error to expect, or no text."""
-    del engine["fpm_profile"]
+    del engine["ais_perf_model"]
     repeated = case.startswith("repeated")
     old = {"transfer_policy": ["xshape"] if repeated else ["xquant"]}
     if "worker" in case:
@@ -171,29 +173,30 @@ def test_supervised_profile_validation_is_runtime_free(command: str, case: str, 
     if command == "recommend":
         raw["optimization"] = {"constraints": {"max_candidate_gpus": 1}}
     error = ""
+    profile = raw["engine"]["ais_perf_model"]["fpm_profile"]
     if case == "no-profile":
-        del raw["engine"]["fpm_profile"]
+        del raw["engine"]["ais_perf_model"]
     elif case == "mixed-profile":
-        grouped = deepcopy(raw["engine"]["fpm_profile"]["deployments"][0])
+        grouped = deepcopy(profile["deployments"][0])
         grouped["tp"] = 2
         grouped["resources"]["cache_layout"] = "grouped"
         grouped["resources"].pop("kv_bytes_per_token")
         grouped["resources"]["cache_groups"] = [
             {"name": "full", "kind": "attention", "num_layers": 1, "block_size_tokens": 64, "page_size_bytes": 64}
         ]
-        raw["engine"]["fpm_profile"]["deployments"].append(grouped)
+        profile["deployments"].append(grouped)
     elif case == "unknown-quant":
-        raw["engine"]["fpm_profile"]["deployments"][0]["fmha_quant_mode"] = "unsupported"
+        profile["deployments"][0]["fmha_quant_mode"] = "unsupported"
         error = "unknown FPM fmha_quant_mode"
     elif case == "boolean-topology":
-        raw["engine"]["fpm_profile"]["deployments"][0]["tp"] = True
+        profile["deployments"][0]["tp"] = True
         error = "Input should be a valid integer"
     elif case == "wrong-model":
         raw["engine"]["model"] = "test/different-decoder"
         error = "engine.model must match engine.fpm_profile.model"
     elif case == "misspelled-perf-model-key":
         # Telling a perf model field from a misspelled key must not load the perf model itself.
-        raw["engine"]["ais_perf_model"] = {"fpm_profile": raw["engine"].pop("fpm_profile"), "estimaton_mode": "auto"}
+        raw["engine"]["ais_perf_model"]["estimaton_mode"] = "auto"
         error = "estimaton_mode: not a perf model field"
         if command == "recommend":
             error = "estimaton_mode cannot be checked in a recommend config"

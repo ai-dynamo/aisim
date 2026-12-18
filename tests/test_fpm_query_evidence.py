@@ -555,7 +555,8 @@ def test_prediction_cli_saves_direct_query_evidence(profile, evidence_systems, t
     import aisim.main as cli
 
     config = tmp_path / "prediction.json"
-    config.write_text(json.dumps(prediction(profile, evidence_systems)))
+    raw = prediction(profile, evidence_systems)
+    config.write_text(json.dumps({**raw, "engine": workflow._as_written(raw["engine"])}))
     output = tmp_path / "output"
     assert (
         cli.main(
