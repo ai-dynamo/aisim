@@ -921,6 +921,11 @@ fn packed_backend_rule(check: Option<(u8, BackendNameRule)>) -> Option<BackendNa
         .map(|(_, rule)| rule)
 }
 
+fn has_complete_backend_declaration(worker: &Worker) -> bool {
+    worker.backend_name_source == Some(BackendNameSource::Declared)
+        && worker.recorded_backend_sets.len() == 1
+}
+
 /// A partial capture can constrain a route without proving which physical slot an
 /// observation belongs to. A complete peer roster has already been placed.
 fn partial_routes_fit(
@@ -1111,10 +1116,7 @@ fn partial_routes_fit(
             let declarations: BTreeSet<_> = route[side]
                 .iter()
                 .filter(|(_, engine, _)| engine.is_some() || anonymous_engines[side].is_some())
-                .filter(|(worker, _, _)| {
-                    worker.backend_name_source == Some(BackendNameSource::Declared)
-                        && worker.recorded_backend_sets.len() == 1
-                })
+                .filter(|(worker, _, _)| has_complete_backend_declaration(worker))
                 .filter_map(|(worker, _, _)| worker.recorded_backend_sets.first())
                 .collect();
             declarations.len() <= capacity
@@ -1393,9 +1395,13 @@ pub(super) fn anonymous_layout_mismatch(
     };
     let needs_route_placement = |side: usize, worker: &Worker| {
         let width = tp[side] as u64;
-        let multiple_dp =
-            observed_dp_count(roles[side].phase_width, width).is_some_and(|dp| dp > 1);
-        (registration_observed(worker) || has_packed_backend(worker))
+        let dp_count = observed_dp_count(roles[side].phase_width, width);
+        let multiple_dp = dp_count.is_some_and(|dp| dp > 1);
+        let backend_observed = has_packed_backend(worker)
+            || backend.handshake.is_some()
+                && (worker.dp_rank.is_some() || dp_count.is_some())
+                && has_complete_backend_declaration(worker);
+        (registration_observed(worker) || backend_observed)
             && (worker.tp_rank.is_none() && width > 1 || worker.dp_rank.is_none() && multiple_dp)
     };
     // The Push caller checks layer-first and block-first hash candidates separately.

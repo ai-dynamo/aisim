@@ -8842,6 +8842,57 @@ mod tests {
     }
 
     #[test]
+    fn cross_tp_partial_pull_needs_slots_for_backend_only_declarations() {
+        let declared = |names: &[&str]| {
+            let names: Vec<_> = names.iter().map(|name| (*name).to_owned()).collect();
+            Worker {
+                backends: names.clone(),
+                backend_name_source: Some(BackendNameSource::Declared),
+                recorded_backend_sets: BTreeSet::from([names]),
+                ..Default::default()
+            }
+        };
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(4),
+            workers: vec![
+                Worker {
+                    tp_rank: Some(0),
+                    dp_rank: Some(0),
+                    ..declared(&["a"])
+                },
+                Worker {
+                    tp_rank: Some(1),
+                    dp_rank: Some(0),
+                    ..declared(&["b"])
+                },
+            ],
+            ..Default::default()
+        };
+        let mut decode = NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            workers: vec![
+                declared(&["a", "c"]),
+                declared(&["a", "d"]),
+                declared(&["a", "e"]),
+            ],
+            ..Default::default()
+        };
+        let compare = |decode: &NixlIdentity| {
+            prefill.worker_mismatch(decode, Some(TransferMode::Pull), layout::ALL)
+        };
+        assert!(compare(&decode).is_some());
+        decode.phase_width = None;
+        assert!(compare(&decode).is_none());
+        decode.phase_width = Some(4);
+        decode.workers[2] = decode.workers[0].clone();
+        assert!(compare(&decode).is_none());
+        decode.workers[2] = declared(&["b", "e"]);
+        assert!(compare(&decode).is_none());
+    }
+
+    #[test]
     fn cross_tp_single_route_uses_the_observed_dp_engines_order() {
         let choices = || Layouts::from_names(vec!["LBHNC".into(), "LBNHC".into()]);
         let prefill = NixlIdentity {
