@@ -345,6 +345,9 @@ pub(crate) struct GroupedKvPool {
     mode: GroupedMode,
     /// The byte-mode count of `retry_epoch`.
     retry_epoch: u64,
+    /// The largest target whose forward from an empty request fits the whole
+    /// pool. See [`Self::forward_fits`].
+    fits_through: usize,
 }
 
 impl GroupedKvPool {
@@ -355,7 +358,7 @@ impl GroupedKvPool {
         let (state_groups, groups): (Vec<_>, Vec<_>) = groups
             .into_iter()
             .partition(|group| group.kind == FpmCacheKind::State);
-        Self {
+        let mut pool = Self {
             groups,
             state: GroupedLease::default().charge(&state_groups, 0, 1),
             capacity_bytes,
@@ -363,7 +366,10 @@ impl GroupedKvPool {
             active_blocks: 0,
             mode: GroupedMode::Bytes,
             retry_epoch: 0,
-        }
+            fits_through: 0,
+        };
+        pool.fits_through = pool.largest_fitting_target();
+        pool
     }
 
     /// Block mode for prefix caching. The caller checks that every group has
@@ -433,6 +439,35 @@ impl GroupedKvPool {
             self.state.clone()?
         };
         held.charge(&self.groups, computed_before as u64, computed_after as u64)
+    }
+
+    /// For a given target, starting at zero needs the most blocks.
+    /// On `false`, project the actual range because a sliding window can still fit.
+    pub(crate) fn forward_fits(&self, computed_before: usize, computed_after: usize) -> bool {
+        computed_before <= computed_after && computed_after <= self.fits_through
+    }
+
+    /// From an empty request, the required bytes never decrease as the target grows.
+    /// In block mode all pages have the same size, so the byte limit admits
+    /// exactly `capacity_bytes / page_size_bytes` whole blocks.
+    fn largest_fitting_target(&self) -> usize {
+        let fits_from_empty = |target| {
+            self.project(0, target)
+                .is_some_and(|lease| lease.bytes <= self.capacity_bytes)
+        };
+        let (mut fits, mut exceeds) = (0, usize::MAX);
+        if fits_from_empty(exceeds) {
+            return exceeds;
+        }
+        while exceeds - fits > 1 {
+            let target = fits + (exceeds - fits) / 2;
+            if fits_from_empty(target) {
+                fits = target;
+            } else {
+                exceeds = target;
+            }
+        }
+        fits
     }
 
     pub(crate) fn required_bytes(
@@ -661,6 +696,19 @@ mod tests {
         assert!(pool.block_pool().is_none());
         assert_eq!(pool.capacity_bytes(), 42);
         assert_eq!(pool.fixed_request_bytes(), 0);
+        // 0..8 needs 40 bytes, 0..9 needs 54, and 8..9 needs only 36.
+        assert!(pool.forward_fits(0, 8) && pool.forward_fits(8, 8));
+        assert!(!pool.forward_fits(0, 9) && !projection_fits(&pool, 0, 9));
+        assert!(!pool.forward_fits(8, 9) && projection_fits(&pool, 8, 9));
+        for before in 0..16 {
+            for after in 0..16 {
+                assert!(
+                    !pool.forward_fits(before, after) || projection_fits(&pool, before, after),
+                    "{before}..{after}"
+                );
+            }
+        }
+
         let mut first = None;
         let mut second = None;
         assert!(pool.allocate(&mut first, 0, 4)); // 8 + 2 * 6 = 20
@@ -1048,7 +1096,11 @@ mod tests {
             prefill_checkpoint_blocks: None,
             prefill_checkpoint_alignment: None,
         };
-        let mut pool = GroupedKvPool::new(vec![state("kda", 10, 2), state("tail", 6, 1)], 100);
+        let groups = vec![state("kda", 10, 2), state("tail", 6, 1)];
+        let small = GroupedKvPool::new(groups.clone(), 25);
+        assert!(small.forward_fits(0, 0) && !small.forward_fits(0, 1));
+        let mut pool = GroupedKvPool::new(groups, 26);
+        assert!(pool.forward_fits(0, usize::MAX));
         assert_eq!(pool.required_bytes(0, 0), Some(0));
         assert_eq!(pool.required_bytes(0, 1), Some(26)); // 2 * 10 + 6
         assert_eq!(pool.required_bytes(7, 9), Some(26));
@@ -1067,6 +1119,7 @@ mod tests {
             let mut pool = GroupedKvPool::new(groups, 100);
             assert_eq!(pool.required_bytes(0, 0), Some(0));
             assert_eq!(pool.required_bytes(0, 1), None);
+            assert!(!pool.forward_fits(0, 1));
             assert!(!pool.allocate(&mut None, 0, 1));
         }
     }
@@ -1089,5 +1142,38 @@ mod tests {
         // The block pool is untouched by the test.
         assert_eq!(blocks.active_blocks(), 0);
         assert_eq!(blocks.block_pool().unwrap().capacity_blocks(), 12);
+    }
+
+    /// The whole-pool test that the scheduler runs on a projected forward.
+    fn projection_fits(pool: &GroupedKvPool, before: usize, after: usize) -> bool {
+        match pool.block_pool() {
+            Some(blocks) => pool
+                .projected_blocks(before, after)
+                .is_some_and(|required| required <= blocks.capacity_blocks()),
+            None => pool
+                .required_bytes(before, after)
+                .is_some_and(|required| required <= pool.capacity_bytes()),
+        }
+    }
+
+    #[test]
+    fn forward_fits_agrees_with_the_projection_it_skips() {
+        // 6 pages hold the 2 state blocks and 4 attention blocks, so 16
+        // tokens. The 7 spare bytes hold nothing in either mode.
+        let bytes = GroupedKvPool::new(three_groups(), 6 * 8 + 7);
+        let blocks = GroupedKvPool::with_prefix_cache(three_groups(), 6 * 8 + 7, 8);
+        for pool in [&bytes, &blocks] {
+            for before in 0..24 {
+                for after in 0..24 {
+                    let fits = before <= after && after <= 16;
+                    assert_eq!(pool.forward_fits(before, after), fits, "{before}..{after}");
+                    assert_eq!(
+                        projection_fits(pool, before, after),
+                        fits,
+                        "{before}..{after}"
+                    );
+                }
+            }
+        }
     }
 }
