@@ -2466,7 +2466,11 @@ impl NixlIdentity {
             "kind":g["kind"], "num_layers":g["layer_names"].as_array().map(Vec::len),
             "block_size_tokens":g["block_size_tokens"], "page_size_bytes":page,
             "sliding_window":g["sliding_window"], "blocks_per_request":g["state"]["blocks_per_request"],
-            "prefix_cacheable":version.filter(|v| v.split('+').next() == Some("0.33.0")).and_then(|_| layout::prefix_cacheable(g)),
+            "prefix_cacheable":match version.and_then(|v| v.split('+').next()) {
+                Some("0.33.0") => layout::prefix_cacheable(g),
+                Some("0.35.0") => g["manager_prefix_cacheable"].as_bool(),
+                _ => None,
+            },
             "prefill_checkpoint_blocks":g["state"]["num_prefill_checkpoint_blocks"],
             "prefill_checkpoint_alignment":g["state"]["prefill_checkpoint_alignment"],
         })).collect();
@@ -6806,6 +6810,31 @@ mod tests {
             compact.architecture = Some("CustomModel".into());
             assert!(compact.mismatch(&measured).is_none());
         }
+    }
+
+    #[test]
+    fn grouped_vllm_035_nixl_uses_the_manager_prefix_policy() {
+        let cache = json!({"allocated_cache_bytes":1024,"num_blocks":4,"groups":[
+            {"kind":"attention","block_size_tokens":16,"layer_names":["attention"],"manager_prefix_cacheable":true},
+            {"kind":"state","block_size_tokens":4,"layer_names":["ring"],"manager_prefix_cacheable":false,
+                "state":{"blocks_per_request":1}}
+        ]});
+        let mut identity = NixlIdentity::default();
+        identity.worker_groups(&cache, Some("0.35.0")).unwrap();
+        let mut selected = json!([
+            {"kind":"attention","block_size_tokens":16,"num_layers":1,"page_size_bytes":256,"prefix_cacheable":true},
+            {"kind":"state","block_size_tokens":4,"num_layers":1,"page_size_bytes":256,"prefix_cacheable":false,
+                "blocks_per_request":1}
+        ]);
+        identity.selected_groups(&selected).unwrap();
+        selected[1]["prefix_cacheable"] = json!(true);
+        assert!(
+            identity
+                .selected_groups(&selected)
+                .unwrap_err()
+                .to_string()
+                .contains("prefix_cacheable")
+        );
     }
 
     #[test]

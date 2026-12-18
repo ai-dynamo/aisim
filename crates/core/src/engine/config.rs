@@ -1534,8 +1534,8 @@ pub struct EngineConfig {
     pub kv_cache_capacity_bytes: Option<u64>,
     /// vLLM release whose grouped-cache rules this rank follows. A rank with
     /// `kv_cache_groups` and `enable_prefix_caching`, and a grouped prefill or
-    /// decode rank, must set it to `0.31.0`, `0.32.0` or `0.33.0`. A grouped
-    /// aggregated rank with prefix caching off ignores this field.
+    /// decode rank, must set it to `0.31.0`, `0.32.0`, `0.33.0` or `0.35.0`.
+    /// A grouped aggregated rank with prefix caching off ignores this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vllm_version: Option<String>,
     /// Optional framework-native host-offload simulation.
@@ -1977,7 +1977,7 @@ impl EngineConfig {
 
     /// The gate of a grouped prefill or decode rank. `VllmCore` construction
     /// builds `GroupedTransferRules` for such a rank to price its handoff. The
-    /// rules follow vLLM 0.31.0, 0.32.0 and 0.33.0, read the marker and the
+    /// rules follow vLLM 0.31.0, 0.32.0, 0.33.0 and 0.35.0, read the marker and the
     /// transfer bytes of every group, and count the handoff in full-attention
     /// blocks of one size.
     fn validate_grouped_transfer(&self) -> Result<()> {
@@ -1991,17 +1991,20 @@ impl EngineConfig {
             matches!(
                 version,
                 Some(
-                    VllmRuleVersion::V0_31_0 | VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0
+                    VllmRuleVersion::V0_31_0
+                        | VllmRuleVersion::V0_32_0
+                        | VllmRuleVersion::V0_33_0
+                        | VllmRuleVersion::V0_35_0
                 )
             ),
-            "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0 or 0.33.0"
+            "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0, 0.33.0 or 0.35.0"
         );
-        // vLLM 0.33.0 applies the interval without data parallelism (v0.33
-        // `sched/scheduler.py:396-425`, `:780-791`), with prefix caching on
-        // or off. Replay applies it only for an attention DP size above 1.
+        let version = version.expect("validated grouped transfer version");
+        // These releases throttle prefills at attention DP size 1 too.
         ensure!(
-            version != Some(VllmRuleVersion::V0_33_0) || self.prefill_schedule_interval == 1,
-            "kv_cache_groups with worker_type=prefill or decode on vLLM 0.33.0 require prefill_schedule_interval=1; vLLM 0.33.0 holds prefills at attention DP size 1 too, and replay does not model that"
+            !version.requires_unit_prefill_interval() || self.prefill_schedule_interval == 1,
+            "kv_cache_groups with worker_type=prefill or decode on vLLM {version} require prefill_schedule_interval=1; vLLM {version} holds prefills at attention DP size 1 too, and replay does not model that",
+            version = version.label(),
         );
         ensure!(
             self.kv_cache_groups.iter().all(|group| {
@@ -2083,15 +2086,14 @@ impl EngineConfig {
             .and_then(VllmRuleVersion::parse)
         else {
             bail!(
-                "kv_cache_groups with enable_prefix_caching=true require vllm_version 0.31.0, 0.32.0 or 0.33.0"
+                "kv_cache_groups with enable_prefix_caching=true require vllm_version 0.31.0, 0.32.0, 0.33.0 or 0.35.0"
             );
         };
-        // vLLM 0.33.0 applies the interval without data parallelism (v0.33
-        // `sched/scheduler.py:396-425`, `:780-791`). Replay applies it only
-        // for an attention DP size above 1.
+        // These releases throttle prefills at attention DP size 1 too.
         ensure!(
-            version != VllmRuleVersion::V0_33_0 || self.prefill_schedule_interval == 1,
-            "grouped prefix caching on vLLM 0.33.0 requires prefill_schedule_interval=1; vLLM 0.33.0 holds prefills at attention DP size 1 too, and replay does not model that"
+            !version.requires_unit_prefill_interval() || self.prefill_schedule_interval == 1,
+            "grouped prefix caching on vLLM {version} requires prefill_schedule_interval=1; vLLM {version} holds prefills at attention DP size 1 too, and replay does not model that",
+            version = version.label(),
         );
         let rules = GroupedPrefixRules::new(groups, unit, version)?;
         // vLLM always sizes the pool with a model length.
@@ -3772,7 +3774,7 @@ mod tests {
             (
                 "worker_type",
                 serde_json::json!("decode"),
-                "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0 or 0.33.0",
+                "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0, 0.33.0 or 0.35.0",
             ),
             (
                 "enable_prefix_caching",
@@ -3897,7 +3899,7 @@ mod tests {
     const GLM_PAGE: u64 = 13_045_120;
 
     /// Six GLM-5.3-Flash TP 4 cache groups as a hand-made profile of vLLM
-    /// 0.31.0, 0.32.0 or 0.33.0, the versions that the rule table holds. Their
+    /// 0.31.0, 0.32.0, 0.33.0 or 0.35.0, the versions that the rule table holds. Their
     /// kinds and blocks are those that the vLLM 0.33.0 runtime probe records
     /// (fixture `glm53flash_vllm_0330_probe`): MLA attention and four KDA
     /// `MambaSpec` states with 2,176-token blocks, and a 4-token
@@ -3986,11 +3988,11 @@ mod tests {
         // The version rules.
         assert!(
             validation_error(glm_prefix_wire(None, None))
-                .contains("require vllm_version 0.31.0, 0.32.0 or 0.33.0")
+                .contains("require vllm_version 0.31.0, 0.32.0, 0.33.0 or 0.35.0")
         );
         assert!(
             validation_error(glm_prefix_wire(Some("0.30.0"), None))
-                .contains("require vllm_version 0.31.0, 0.32.0 or 0.33.0")
+                .contains("require vllm_version 0.31.0, 0.32.0, 0.33.0 or 0.35.0")
         );
         // The 0.33.0 row needs the checkpoint field, as the 0.32.0 row does.
         validates(glm_prefix_wire(Some("0.33.0"), Some(0)));
@@ -4002,7 +4004,7 @@ mod tests {
         // The gate compares the exact version text.
         assert!(
             validation_error(glm_prefix_wire(Some("0.33.1"), Some(0)))
-                .contains("require vllm_version 0.31.0, 0.32.0 or 0.33.0")
+                .contains("require vllm_version 0.31.0, 0.32.0, 0.33.0 or 0.35.0")
         );
         validates(glm_prefix_wire(Some("0.32.0"), Some(0)));
         assert!(
@@ -4147,13 +4149,13 @@ mod tests {
             wire["vllm_version"] = "0.30.0".into();
             assert_eq!(
                 validation_error(wire),
-                "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0 or 0.33.0",
+                "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0, 0.33.0 or 0.35.0",
                 "{role}"
             );
         }
         assert_eq!(
             validation_error(glm_prefix_wire(Some("0.30.0"), None)),
-            "kv_cache_groups with enable_prefix_caching=true require vllm_version 0.31.0, 0.32.0 or 0.33.0"
+            "kv_cache_groups with enable_prefix_caching=true require vllm_version 0.31.0, 0.32.0, 0.33.0 or 0.35.0"
         );
     }
 
@@ -4379,7 +4381,7 @@ mod tests {
 
     #[test]
     fn grouped_pd_configuration_validates_its_transfer_geometry() {
-        let version = "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0 or 0.33.0";
+        let version = "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0, 0.33.0 or 0.35.0";
         let declare = "kv_cache_groups with worker_type=prefill or decode require every group to declare prefix_cacheable and transfer_bytes_per_block; supply connector transfer bytes for each group from evidence for this vLLM version";
         let one_block = "kv_cache_groups with worker_type=prefill or decode require one block_size_tokens across full-attention groups";
         let byte_geometry = "kv_cache_groups cannot use linear cache or KV transfer byte geometry";
@@ -4594,64 +4596,69 @@ mod tests {
     }
 
     #[test]
-    fn grouped_prefix_caching_on_vllm_0330_refuses_a_prefill_schedule_interval_above_one() {
-        // vLLM 0.33.0 applies the interval without data parallelism (v0.33
-        // sched:396-425, :780-791). Replay applies it only for an attention
-        // DP size above 1.
-        let mut wire = glm_prefix_wire(Some("0.33.0"), Some(1));
-        wire["prefill_schedule_interval"] = 2.into();
-        assert_eq!(
-            validation_error(wire.clone()),
-            "grouped prefix caching on vLLM 0.33.0 requires prefill_schedule_interval=1; vLLM 0.33.0 holds prefills at attention DP size 1 too, and replay does not model that"
-        );
-        wire["prefill_schedule_interval"] = 1.into();
-        validates(wire);
+    fn grouped_prefix_caching_refuses_a_prefill_schedule_interval_above_one() {
+        // Both releases apply the interval at attention DP size 1. See v0.33.0
+        // scheduler.py:396-425 and :780-791, and v0.35.0 engine/core.py:704-722.
+        for version in ["0.33.0", "0.35.0"] {
+            let mut wire = glm_prefix_wire(Some(version), Some(1));
+            wire["prefill_schedule_interval"] = 2.into();
+            assert_eq!(
+                validation_error(wire.clone()),
+                format!(
+                    "grouped prefix caching on vLLM {version} requires prefill_schedule_interval=1; vLLM {version} holds prefills at attention DP size 1 too, and replay does not model that"
+                )
+            );
+            wire["prefill_schedule_interval"] = 1.into();
+            validates(wire);
+
+            // Cold aggregated ranks can keep the interval.
+            let mut off = glm_prefix_wire(Some(version), Some(1));
+            off["enable_prefix_caching"] = false.into();
+            off.as_object_mut().unwrap().remove("prefix_match_unit");
+            off["prefill_schedule_interval"] = 2.into();
+            validates(off);
+        }
         // The rows of 0.31.0 and 0.32.0 keep the interval.
         for version in ["0.31.0", "0.32.0"] {
             let mut wire = glm_prefix_wire(Some(version), Some(0));
             wire["prefill_schedule_interval"] = 2.into();
             validates(wire);
         }
-        // A grouped aggregated rank with prefix caching off has no rule that
-        // depends on the version.
-        let mut off = glm_prefix_wire(Some("0.33.0"), Some(1));
-        off["enable_prefix_caching"] = false.into();
-        off.as_object_mut().unwrap().remove("prefix_match_unit");
-        off["prefill_schedule_interval"] = 2.into();
-        validates(off);
     }
 
     #[test]
-    fn grouped_pd_rank_on_vllm_0330_refuses_a_prefill_schedule_interval_above_one() {
-        // vLLM 0.33.0 applies the interval without data parallelism (v0.33
-        // sched:396-425, :780-791), with prefix caching on or off. Replay
-        // applies it only for an attention DP size above 1.
-        let interval = "kv_cache_groups with worker_type=prefill or decode on vLLM 0.33.0 require prefill_schedule_interval=1; vLLM 0.33.0 holds prefills at attention DP size 1 too, and replay does not model that";
+    fn grouped_pd_rank_refuses_a_prefill_schedule_interval_above_one() {
         for role in ["prefill", "decode"] {
-            for prefix_caching in [false, true] {
-                let mut wire = glm_pd_wire(role);
-                wire["vllm_version"] = "0.33.0".into();
-                wire["kv_cache_groups"] = glm_transfer_groups_wire("0.33.0");
-                if prefix_caching {
-                    wire["enable_prefix_caching"] = true.into();
-                    wire["prefix_match_unit"] = 2176.into();
-                    wire["max_model_len"] = 131_072.into();
-                }
-                wire["prefill_schedule_interval"] = 2.into();
-                assert_eq!(
-                    validation_error(wire.clone()),
-                    interval,
-                    "{role} {prefix_caching}"
+            for version in ["0.33.0", "0.35.0"] {
+                let interval = format!(
+                    "kv_cache_groups with worker_type=prefill or decode on vLLM {version} require prefill_schedule_interval=1; vLLM {version} holds prefills at attention DP size 1 too, and replay does not model that"
                 );
-                wire["prefill_schedule_interval"] = 1.into();
-                validates(wire);
+                for prefix_caching in [false, true] {
+                    let mut wire = glm_pd_wire(role);
+                    wire["vllm_version"] = version.into();
+                    // Synthetic transfer geometry for this gate. The widths come from the 0.33.0 fixture.
+                    wire["kv_cache_groups"] = glm_transfer_groups_wire("0.33.0");
+                    if prefix_caching {
+                        wire["enable_prefix_caching"] = true.into();
+                        wire["prefix_match_unit"] = 2176.into();
+                        wire["max_model_len"] = 131_072.into();
+                    }
+                    wire["prefill_schedule_interval"] = 2.into();
+                    assert_eq!(
+                        validation_error(wire.clone()),
+                        interval,
+                        "{version} {role} {prefix_caching}"
+                    );
+                    wire["prefill_schedule_interval"] = 1.into();
+                    validates(wire);
+                }
+                // The interval comes before the markers.
+                let mut unmarked = glm_pd_wire(role);
+                unmarked["vllm_version"] = version.into();
+                unmarked["kv_cache_groups"] = glm_groups_wire(Some(1));
+                unmarked["prefill_schedule_interval"] = 2.into();
+                assert_eq!(validation_error(unmarked), interval, "{version} {role}");
             }
-            // The interval comes before the markers.
-            let mut unmarked = glm_pd_wire(role);
-            unmarked["vllm_version"] = "0.33.0".into();
-            unmarked["kv_cache_groups"] = glm_groups_wire(Some(1));
-            unmarked["prefill_schedule_interval"] = 2.into();
-            assert_eq!(validation_error(unmarked), interval, "{role}");
             // The rows of 0.31.0 and 0.32.0 keep the interval.
             for version in ["0.31.0", "0.32.0"] {
                 let mut wire = glm_pd_wire(role);

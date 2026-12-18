@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Rule and coordinator cases of the grouped prefix cache, with the vLLM
-//! 0.31.0, 0.32.0 and 0.33.0 literals re-derived from the pinned trees, the
+//! Rule and coordinator cases of the grouped prefix cache. The historical
+//! 0.31.0, 0.32.0 and 0.33.0 fixture literals come from the pinned trees, the
 //! 0.33.0 ones at `4ba787ec9959e566d3b587a796dff07673324da5`. Some cases are
 //! ported from the vLLM tests at `db9527a46873454610df6dbedf79a36d6bf1a7f6` and
 //! `5df63a7203cdb9328d824a27b682e77c7b9928be`. Copyright contributors to the
@@ -79,10 +79,10 @@ fn state(name: &str, block: u32, cacheable: bool, checkpoint: bool) -> FpmCacheG
 /// probe records (fixture `glm53flash_vllm_0330_probe`): MLA attention and
 /// four KDA `MambaSpec` states with 2,176-token blocks, and a 4-token
 /// `CircularBufferSpec` ring. The tests use them as hand-made profiles of
-/// vLLM 0.31.0, 0.32.0 and 0.33.0, the versions that the rule table holds. The
-/// helper lists them as MLA, ring, KDA. The record lists the four Mamba
-/// groups first, then MLA, then the ring. With `checkpoint`, G2 to G5
-/// carry `prefill_checkpoint_blocks: Some(1)` and alignment 16.
+/// vLLM 0.31.0, 0.32.0 and 0.33.0. The helper lists them as MLA, ring, KDA.
+/// The record lists the four Mamba groups first, then MLA, then the ring.
+/// With `checkpoint`, G2 to G5 carry `prefill_checkpoint_blocks: Some(1)` and
+/// alignment 16.
 fn groups_glm(checkpoint: bool) -> Vec<FpmCacheGroup> {
     let mut groups = vec![
         attention("mla", GLM_BLOCK, None),
@@ -5524,6 +5524,7 @@ fn startup_blocks_equal_the_pages_of_the_profile_peak_bound() {
         (VllmRuleVersion::V0_31_0, &[(false, 13)][..]),
         (VllmRuleVersion::V0_32_0, &[(false, 13), (true, 17)][..]),
         (VllmRuleVersion::V0_33_0, &[(false, 13), (true, 17)][..]),
+        (VllmRuleVersion::V0_35_0, &[(false, 13), (true, 17)][..]),
     ] {
         for &(checkpoint, blocks) in checkpoints {
             let peak: u64 = groups_glm(checkpoint)
@@ -5922,7 +5923,9 @@ fn block_with_the_key_of_the_prompt_tail_takes_its_full_key_when_a_later_chunk_f
         // and v0.33.0, and g1{16 .. 128} on all three.
         let wide_keys = match version {
             VllmRuleVersion::V0_31_0 => vec![64, 128],
-            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 => vec![64, 112, 128],
+            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 | VllmRuleVersion::V0_35_0 => {
+                vec![64, 112, 128]
+            }
         };
         // A computes 120 and 8 at a budget of 120, and 128 at a budget of
         // 512.
@@ -6249,7 +6252,9 @@ fn full_attention_keys_of_several_groups_wait_for_the_scheduler_block() {
         coordinator.finalize(pool, &mut a, &request, 128, 128, &cold, None);
         let wide = match version {
             VllmRuleVersion::V0_31_0 => vec![64, 128],
-            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 => vec![64, 112, 128],
+            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 | VllmRuleVersion::V0_35_0 => {
+                vec![64, 112, 128]
+            }
         };
         assert_eq!(
             cached_positions(pool, 0, &request, hash, 128),
@@ -6564,7 +6569,9 @@ fn convolution_group_keeps_one_block_before_the_replay_boundary() {
         assert_eq!(ends, [32, 64], "{version:?}");
         let full_keys = match version {
             VllmRuleVersion::V0_31_0 => vec![16, 32, 48, 64],
-            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 => vec![16, 32, 48, 60, 64],
+            VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0 | VllmRuleVersion::V0_35_0 => {
+                vec![16, 32, 48, 60, 64]
+            }
         };
         assert_eq!(
             cached_positions(pool, 0, &request, hash, 64),
