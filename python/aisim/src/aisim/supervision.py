@@ -58,7 +58,7 @@ os.write(fd, record.encode())
 os.close(fd)
 os.execvp(sys.argv[2], sys.argv[2:])
 """
-# Mirrors aisim_core.data.default_systems.DOWNLOAD_MARKER_ENV without importing the data layer here.
+# Mirrors aisim_core.data.ensure.DOWNLOAD_MARKER_ENV without importing the data layer here.
 _DOWNLOAD_MARKER = "_AISIM_DOWNLOAD_MARKER"
 _THREAD_VARIABLES = (
     "OMP_NUM_THREADS",
