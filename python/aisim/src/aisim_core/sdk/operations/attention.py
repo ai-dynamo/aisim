@@ -40,25 +40,35 @@ logger = logging.getLogger(__name__)
 
 
 @functools.lru_cache(maxsize=256)
-def _lane_order_cached(backend, version, sm_version, override, architecture, systems_root) -> tuple[str, ...]:
+def _lane_order_cached(backend, version, sm_version, override, architecture, systems_root, phase) -> tuple[str, ...]:
     """Memoized :func:`resolve_attention_lane_order`.
 
     The resolution reads a YAML map and builds a list; the engine-spec build
     needs it per attention op, so memoize on the full input tuple. One entry
     per (database identity x override x architecture) — a sweep resolves each
     order exactly once. Architecture is part of the key because two models on
-    the same database can have different framework-default lanes.
+    the same database can have different framework-default lanes; phase is
+    part of it because an override can map to a different label order for
+    the context and generation tables.
     """
-    return resolve_attention_lane_order(backend, version, sm_version, override, systems_root, architecture)
+    return resolve_attention_lane_order(backend, version, sm_version, override, systems_root, architecture, phase)
 
 
-def resolve_lane_order(database, override: str | None = None, architecture: str | None = None) -> tuple[str, ...]:
+def resolve_lane_order(
+    database,
+    override: str | None = None,
+    architecture: str | None = None,
+    phase: str | None = None,
+) -> tuple[str, ...]:
     """Attention lane precedence for *database* under an optional *override*.
 
     The override is the user-facing ``attention_backend`` knob carried by the
     op; everything else comes off the database handle (backend, version,
     ``sm_version``, systems root). *architecture* selects an optional
-    per-architecture framework default. ``"default"`` is always last.
+    per-architecture framework default. *phase* (``"context"`` or
+    ``"generation"``) is the table the order will walk; it picks the override's
+    label order (:func:`resolve_attention_override_lanes`). ``"default"`` is
+    always last.
     """
     sm_version = database.system_spec["gpu"].get("sm_version") or -1
     return _lane_order_cached(
@@ -68,6 +78,7 @@ def resolve_lane_order(database, override: str | None = None, architecture: str 
         override,
         architecture,
         database.systems_root,
+        phase,
     )
 
 
@@ -215,8 +226,9 @@ def resolved_lane_order_for_op(
                 f"attention_backend={override!r} cannot be resolved without an attention performance database"
             )
         return ["default"]
+    phase = "context" if table_attr == "_context_attention_data" else "generation"
     try:
-        order = resolve_lane_order(database, override, architecture)
+        order = resolve_lane_order(database, override, architecture, phase)
         if getattr(order, "pinned_count", 0) == 0 and not getattr(order, "framework_default_matched", False):
             # No override, no framework-default map entry: fail closed (see
             # docstring) instead of density-ranking the whole vocabulary.
@@ -226,9 +238,8 @@ def resolved_lane_order_for_op(
         density = fetch_attention_lane_density(database, table_attr)
         override_lanes: tuple[str, ...] = ()
         if override not in (None, "default"):
-            override_lanes = resolve_attention_override_lanes(database.backend, override)
+            override_lanes = resolve_attention_override_lanes(database.backend, override, phase)
             if not any(lane in density for lane in override_lanes):
-                phase = "context" if table_attr == "_context_attention_data" else "generation"
                 raise UnsupportedAttentionBackendError(
                     f"attention_backend={override!r} has no {phase} attention measurements for "
                     f"system {database.system!r}, backend {database.backend!r}, version {database.version!r}; "
