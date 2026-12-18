@@ -21,8 +21,7 @@ declared in [scripts/pyproject.toml](../../scripts/pyproject.toml).
 ## Workflow map and triggers
 
 The executable definitions live in the root
-[`.github/workflows/`](../../.github/workflows). Imported workflow copies under
-`python/aisim/.github/` are migration history and do not run for this repo.
+[`.github/workflows/`](../../.github/workflows).
 
 ### Validation and review
 
