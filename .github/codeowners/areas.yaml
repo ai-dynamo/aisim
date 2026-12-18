@@ -55,6 +55,7 @@ areas:
     github_team: "@ai-dynamo/aisim-replay-codeowners"
     path_globs:
       - crates/core/examples/
+      - crates/core/src/fleet/
       - crates/core/src/replay/
       - python/aisim/src/aisim/replay/
       - python/aisim/src/aisim/runner.py
@@ -333,6 +334,8 @@ shared:
     owners: [sweeper, maintainers]
   - glob: tests/test_recommend_tokenization.py
     owners: [sweeper, maintainers]
+  - glob: crates/core/src/fleet/
+    owners: [replay, maintainers]
   - glob: crates/core/src/replay/
     owners: [replay, maintainers]
   - glob: crates/core/examples/
