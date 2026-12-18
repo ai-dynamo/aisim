@@ -23,7 +23,7 @@ use layout::Layouts;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::FpmRuntimeMemoryConfig;
+use super::{FpmCacheGroup, FpmCacheKind, FpmRuntimeMemoryConfig};
 use crate::AicError;
 
 const FINALIZATION: &str = "aisimulate-onboarding-finalization/v1";
@@ -258,6 +258,10 @@ enum TransferMode {
 
 impl TransferMode {
     fn configured(config: &Value) -> Option<Self> {
+        Self::configured_or(config, None)
+    }
+
+    fn configured_or(config: &Value, fallback: Option<Self>) -> Option<Self> {
         let transfer = &config["kv_transfer_config"];
         // An explicitly configured external module overrides vLLM's connector registry.
         if !matches!(
@@ -269,9 +273,10 @@ impl TransferMode {
         ) {
             return None;
         }
-        match transfer["kv_connector"].as_str()? {
-            "NixlConnector" | "NixlPullConnector" => Some(Self::Pull),
-            "NixlPushConnector" => Some(Self::Push),
+        match transfer["kv_connector"].as_str() {
+            Some("NixlConnector" | "NixlPullConnector") => Some(Self::Pull),
+            Some("NixlPushConnector") => Some(Self::Push),
+            None if transfer["kv_connector"].is_null() => fallback,
             _ => None,
         }
     }
@@ -281,6 +286,12 @@ impl TransferMode {
 pub(crate) struct TransferMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_mode: Option<TransferMode>,
+    #[serde(
+        default,
+        deserialize_with = "TransferMetadata::deserialize_push_block_geometry",
+        skip_serializing_if = "Option::is_none"
+    )]
+    push_block_geometry: Option<(u64, u64)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     enforce_handshake_compat: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -316,6 +327,22 @@ pub(crate) struct TransferMetadata {
 }
 
 impl TransferMetadata {
+    fn deserialize_push_block_geometry<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<(u64, u64)>, D::Error> {
+        let geometry = Option::<(u64, u64)>::deserialize(deserializer)?;
+        if geometry.is_some_and(|(kernel, blocks)| {
+            kernel
+                .checked_mul(blocks)
+                .is_none_or(|logical| logical == 0)
+        }) {
+            return Err(serde::de::Error::custom(
+                "invalid NIXL Push kernel block geometry",
+            ));
+        }
+        Ok(geometry)
+    }
+
     fn configured(
         config: &Value,
         use_mla: Option<bool>,
@@ -509,6 +536,11 @@ impl TransferMetadata {
             "transfer_mode",
         )?;
         merge_observed(
+            &mut self.push_block_geometry,
+            other.push_block_geometry,
+            "NIXL Push kernel block geometry",
+        )?;
+        merge_observed(
             &mut self.num_hidden_layers,
             other.num_hidden_layers,
             "num_hidden_layers",
@@ -609,12 +641,25 @@ impl TransferMetadata {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum FirstBackendConstraint {
+    Exact(BTreeSet<String>),
+    Folded(BTreeSet<String>),
+}
+
 #[derive(Default, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 pub(crate) struct Worker {
     #[serde(flatten)]
     metadata: TransferMetadata,
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_widths: Option<transfer_widths::Evidence>,
+    // A missing entry keeps the group index without asserting its membership.
+    #[serde(
+        default,
+        deserialize_with = "Worker::deserialize_group_layers",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    group_layers: BTreeSet<Vec<Option<BTreeSet<String>>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     packed_mla_members: Option<BTreeMap<String, (u64, u64)>>,
     // The earlier PP1 compact projection saved the group count without the full GPU page geometry.
@@ -645,6 +690,12 @@ pub(crate) struct Worker {
     backend_name_source: Option<BackendNameSource>,
     #[serde(skip)]
     first_backend_names: Option<BTreeSet<String>>,
+    // A supplemental capture can constrain the first name of a placed slot.
+    #[serde(skip)]
+    bound_first_backends: Option<FirstBackendConstraint>,
+    // Supplemental packed-wire evidence stays separate from the slot's inventory.
+    #[serde(skip)]
+    bound_packed_backends: Vec<std::sync::Arc<Worker>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     runtime_version: Option<String>,
     // A repeated worker can narrow the possible first backend without changing its recorded packed hash.
@@ -670,6 +721,33 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
+    fn check_group_layer_names(names: Vec<String>) -> Result<BTreeSet<String>, &'static str> {
+        let count = names.len();
+        let distinct: BTreeSet<_> = names.into_iter().collect();
+        if distinct.len() != count || distinct.iter().any(|name| name.trim().is_empty()) {
+            return Err("layer_names must be unique and nonempty");
+        }
+        Ok(distinct)
+    }
+
+    fn deserialize_group_layers<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeSet<Vec<Option<BTreeSet<String>>>>, D::Error> {
+        Vec::<Vec<Option<Vec<String>>>>::deserialize(deserializer)?
+            .into_iter()
+            .map(|plan| {
+                plan.into_iter()
+                    .map(|layers| {
+                        layers
+                            .map(Self::check_group_layer_names)
+                            .transpose()
+                            .map_err(serde::de::Error::custom)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     fn names(value: &Value) -> Vec<String> {
         let values = value
             .as_array()
@@ -718,7 +796,10 @@ impl Worker {
     }
 
     fn observed(rank: &Value, architecture: Option<&str>) -> Result<Self, AicError> {
-        Self::observed_with_version(rank, architecture, rank["runtime"]["version"].as_str())
+        let mut worker =
+            Self::observed_with_version(rank, architecture, rank["runtime"]["version"].as_str())?;
+        worker.record_push_blocks(rank, None);
+        Ok(worker)
     }
 
     fn observed_with_version(
@@ -732,8 +813,25 @@ impl Worker {
         let mut ordinary = None;
         let mut hybrid = false;
         let mut mamba = false;
+        let mut group_layers = Vec::new();
         if let Some(groups) = groups {
-            for group in groups {
+            for (index, group) in groups.iter().enumerate() {
+                let layers = group
+                    .get("layer_names")
+                    .map(Vec::<String>::deserialize)
+                    .transpose()
+                    .map_err(|_| {
+                        AicError::InvalidEngineConfig(format!(
+                            "cache group {index} layer_names must be an array of strings"
+                        ))
+                    })?;
+                let layers = layers
+                    .map(Self::check_group_layer_names)
+                    .transpose()
+                    .map_err(|message| {
+                        AicError::InvalidEngineConfig(format!("cache group {index} {message}"))
+                    })?;
+                group_layers.push(layers);
                 layout::check_layer_specs(group)?;
                 mamba |= Self::contains_spec(group, "vllm.v1.kv_cache_interface.MambaSpec");
                 hybrid |= group["kind"] == "state" || group["sliding_window"].as_u64().is_some();
@@ -826,6 +924,10 @@ impl Worker {
             dp_rank: rank["dp_rank"].as_u64(),
             phase: rank["phase"].as_str().map(str::to_owned),
             gpu_cache_layout: layout,
+            group_layers: (!group_layers.is_empty())
+                .then_some(group_layers)
+                .into_iter()
+                .collect(),
             host_buffer: host,
             use_mla,
             single_head_mla,
@@ -857,6 +959,51 @@ impl Worker {
         Ok(worker)
     }
 
+    fn record_push_blocks(&mut self, rank: &Value, envelope_mode: Option<TransferMode>) {
+        let mode = self
+            .metadata
+            .transfer_mode
+            .or_else(|| TransferMode::configured_or(&rank["resolved_config"], envelope_mode));
+        if mode == Some(TransferMode::Push)
+            && self
+                .gpu_cache_layout
+                .as_ref()
+                .is_some_and(|layout| layout.names().iter().all(|order| order.starts_with('L')))
+        {
+            self.metadata.push_block_geometry = Self::observed_push_blocks(rank);
+        }
+    }
+
+    fn observed_push_blocks(rank: &Value) -> Option<(u64, u64)> {
+        let groups = rank.pointer("/cache/groups")?.as_array()?;
+        let kernels = rank
+            .pointer("/cache/model_runner/kernel_block_sizes")?
+            .as_array()?;
+        if groups.len() != kernels.len() {
+            return None;
+        }
+        // Runner and connector block selection agree for uncompressed ordinary
+        // layer-outer groups with the same logical and initialized kernel sizes.
+        let logical = positive(&groups.first()?["block_size_tokens"])?;
+        let kernel = positive(kernels.first()?)?;
+        (logical.is_multiple_of(kernel)
+            && groups.iter().zip(kernels).all(|(group, value)| {
+                let mut layers = layout::decoder_layers(group).peekable();
+                group["kind"] == "attention"
+                    && positive(&group["block_size_tokens"]) == Some(logical)
+                    && positive(value) == Some(kernel)
+                    && layers.peek().is_some()
+                    && layers.all(|(name, ordinary)| {
+                        ordinary
+                            && group["layer_specs"][name]["tokens_per_state"]
+                                .as_u64()
+                                .or(group["tokens_per_state"].as_u64())
+                                == Some(1)
+                    })
+            }))
+        .then_some((kernel, logical / kernel))
+    }
+
     fn registration_layout(&self) -> Option<Layouts> {
         let layout = self.gpu_cache_layout.clone()?;
         if self.host_buffer == Some(false) || self.use_mla == Some(true) {
@@ -872,7 +1019,15 @@ impl Worker {
         layout.host(permute)
     }
 
+    fn check_registration_buffer(&self) -> Result<(), AicError> {
+        if self.requires_gpu_buffer && self.host_buffer == Some(true) {
+            return Err(conflict("CSA-linear NIXL host buffer"));
+        }
+        Ok(())
+    }
+
     fn constrain_registration_layout(&mut self) -> Result<(), AicError> {
+        self.check_registration_buffer()?;
         if let Some(derived) = self.registration_layout() {
             self.kv_cache_layout = Some(match &self.kv_cache_layout {
                 Some(recorded) => recorded.intersect(&derived)?,
@@ -891,6 +1046,7 @@ impl Worker {
             && self.tp_rank.is_none()
             && self
                 == &Self {
+                    group_layers: self.group_layers.clone(),
                     backends: self.backends.clone(),
                     recorded_backend_sets: self.recorded_backend_sets.clone(),
                     backend_class_count: self.backend_class_count,
@@ -934,6 +1090,18 @@ impl Worker {
                 .is_some_and(|layers| layers.values().any(|s| Self::contains_spec(s, wanted))),
             _ => false,
         }
+    }
+
+    fn observed_tp_rank(&self, width: u64) -> Option<u64> {
+        self.tp_rank
+            .or((width == 1).then_some(0))
+            .filter(|&rank| rank < width)
+    }
+
+    fn observed_tp_route(&self, width: u64, ranks_per_route: u64) -> Option<u64> {
+        self.observed_tp_rank(width)
+            .map(|rank| rank / ranks_per_route)
+            .or((self.tp_rank.is_none() && width == ranks_per_route).then_some(0))
     }
 
     fn coordinate(&self, single_dp: bool) -> Option<(bool, u64, u64)> {
@@ -1085,6 +1253,7 @@ impl Worker {
     fn combine(&mut self, other: &Self) -> Result<(), AicError> {
         self.metadata.merge(&other.metadata)?;
         self.combine_backend_names(other)?;
+        self.group_layers.extend(other.group_layers.iter().cloned());
         if let Some(members) = &other.packed_mla_members {
             if self
                 .packed_mla_members
@@ -1142,21 +1311,46 @@ impl Worker {
                 *old = Some(value);
             }
         }
+        self.requires_gpu_buffer |= other.requires_gpu_buffer;
         self.constrain_registration_layout()?;
         self.requires_hma |= other.requires_hma;
-        self.requires_gpu_buffer |= other.requires_gpu_buffer;
         self.single_head_mla |= other.single_head_mla;
         Ok(())
     }
 
+    fn first_names(&self) -> Option<&BTreeSet<String>> {
+        match &self.bound_first_backends {
+            Some(FirstBackendConstraint::Exact(names) | FirstBackendConstraint::Folded(names)) => {
+                Some(names)
+            }
+            None => self.first_backend_names.as_ref(),
+        }
+    }
+
+    fn exact_first_names(&self) -> Option<&BTreeSet<String>> {
+        match &self.bound_first_backends {
+            Some(FirstBackendConstraint::Exact(names)) => Some(names),
+            Some(FirstBackendConstraint::Folded(_)) => None,
+            None => self.first_backend_names.as_ref(),
+        }
+    }
+
+    fn has_first_names(&self) -> bool {
+        !self.backends.is_empty() || self.bound_first_backends.is_some()
+    }
+
+    fn first_names_known(&self, rule: BackendNameRule) -> bool {
+        self.bound_first_backends.is_some() || self.selected_names_known(rule)
+    }
+
     fn could_be_first(&self, name: &str) -> bool {
-        self.first_backend_names.as_ref().map_or_else(
-            || {
-                self.backends.is_empty()
-                    || self.backends.iter().any(|s| s.eq_ignore_ascii_case(name))
-            },
-            |first| first.contains(name),
-        )
+        if let Some(first) = self.exact_first_names() {
+            return first.contains(name);
+        }
+        if let Some(FirstBackendConstraint::Folded(names)) = &self.bound_first_backends {
+            return names.iter().any(|s| s.eq_ignore_ascii_case(name));
+        }
+        self.backends.is_empty() || self.backends.iter().any(|s| s.eq_ignore_ascii_case(name))
     }
 
     fn has_backend_inventory(&self) -> bool {
@@ -1228,15 +1422,26 @@ impl Worker {
     }
 
     fn excludes_first(&self, peer: &Self, checked: bool, rule: BackendNameRule) -> bool {
-        if !self.selected_names_known(rule) || !peer.selected_names_known(rule) {
+        let known = |worker: &Self| {
+            if checked {
+                worker.first_names_known(rule)
+            } else {
+                worker.selected_names_known(rule)
+            }
+        };
+        if !known(self) || !known(peer) {
             return false;
         }
         if checked {
-            if let Some(first) = &self.first_backend_names {
-                return !first.iter().any(|name| peer.could_be_first(name));
-            }
-            if let Some(first) = &peer.first_backend_names {
-                return !first.iter().any(|name| self.could_be_first(name));
+            // Test exact spellings against folded evidence, regardless of role.
+            let (source, target) =
+                if self.exact_first_names().is_none() && peer.first_names().is_some() {
+                    (peer, self)
+                } else {
+                    (self, peer)
+                };
+            if let Some(first) = source.first_names() {
+                return !first.iter().any(|name| target.could_be_first(name));
             }
         }
         !self.backends.is_empty()
@@ -1382,6 +1587,43 @@ impl Worker {
         self.gpu_cache_layout.is_some() || self.kv_cache_layout.is_some()
     }
 
+    fn contiguous_gpu_blocks(&self, groups: &[FpmCacheGroup]) -> bool {
+        let Some(layout) = self.kv_cache_layout.as_ref() else {
+            return false;
+        };
+        if self.host_buffer != Some(false) {
+            return false;
+        }
+        if layout.has_contiguous_blocks() {
+            return true;
+        }
+        // LHBNC and BHLNC separate blocks by head. A singleton head introduces no gap.
+        for (index, group) in groups.iter().enumerate() {
+            if group.kind == FpmCacheKind::State {
+                continue;
+            }
+            let layers = self
+                .group_layers
+                .iter()
+                .find_map(|plan| plan.get(index)?.as_ref());
+            if group.kind != FpmCacheKind::Attention
+                || !layers.is_some_and(|layers| {
+                    layers.len() == group.num_layers as usize
+                        && layers.iter().all(|name| {
+                            self.metadata
+                                .layer_heads
+                                .get(name)
+                                .and_then(|heads| heads.num_kv_heads)
+                                == Some(1)
+                        })
+                })
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn accepts_layout(
         &self,
         remote: &str,
@@ -1513,6 +1755,153 @@ pub(crate) struct NixlIdentity {
 }
 
 impl NixlIdentity {
+    fn observed_group_layers(&self) -> impl Iterator<Item = (usize, &BTreeSet<String>)> {
+        self.workers
+            .iter()
+            .flat_map(|w| &w.group_layers)
+            .flat_map(|plan| plan.iter().enumerate())
+            .filter_map(|(index, layers)| Some((index, layers.as_ref()?)))
+    }
+
+    pub(crate) fn check_group_layer_membership(&self, decode: &Self) -> Result<(), AicError> {
+        let mut by_group = BTreeMap::new();
+        let mut by_layer = BTreeMap::new();
+        for (index, layers) in self
+            .observed_group_layers()
+            .chain(decode.observed_group_layers())
+        {
+            for layer in layers {
+                let previous = *by_layer.entry(layer).or_insert(index);
+                if previous != index {
+                    return Err(AicError::InvalidEngineConfig(format!(
+                        "grouped cross-TP cache layer {layer:?} is recorded in groups {previous} and {index}"
+                    )));
+                }
+            }
+            if *by_group.entry(index).or_insert(layers) != layers {
+                return Err(AicError::InvalidEngineConfig(format!(
+                    "grouped cross-TP requires matching cache group layer memberships for group {index}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn group_layer_counts_match(&self, groups: &[FpmCacheGroup]) -> bool {
+        self.workers
+            .iter()
+            .flat_map(|w| &w.group_layers)
+            .all(|plan| {
+                plan.len() == groups.len()
+                    && plan.iter().zip(groups).all(|(layers, group)| {
+                        layers
+                            .as_ref()
+                            .is_none_or(|names| names.len() == group.num_layers as usize)
+                    })
+            })
+    }
+
+    pub(crate) fn check_csa_linear_tp(&self, peer: &Self, tp: [u32; 2]) -> Result<(), AicError> {
+        // Circular-buffer captures already preserve the CSA-linear marker as
+        // the requirement to register GPU buffers.
+        for (role, other) in [(self, peer), (peer, self)] {
+            // NIXL uses one effective KV head for MLA, so positive TP sizes
+            // are always on the same side of its boundary.
+            if !role
+                .workers
+                .iter()
+                .any(|worker| worker.requires_gpu_buffer && worker.use_mla != Some(true))
+            {
+                continue;
+            }
+            let heads = [role, other]
+                .into_iter()
+                .filter_map(|role| role.metadata.model_heads.num_kv_heads)
+                .find(|&heads| heads > 0)
+                .ok_or_else(|| {
+                    AicError::InvalidEngineConfig(
+                        "grouped cross-TP CSA-linear caches require the global KV head count"
+                            .into(),
+                    )
+                })?;
+            if (u64::from(tp[0]) < heads) != (u64::from(tp[1]) < heads) {
+                return Err(AicError::InvalidEngineConfig(format!(
+                    "grouped cross-TP CSA-linear caches cannot cross the sharding boundary at {heads} KV heads"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Compare recorded layers and any uniform rank geometry from the role configurations.
+    pub(crate) fn check_cross_tp_heads(&self, wide: &Self, shards: u32) -> Result<(), AicError> {
+        if shards > 1
+            && self
+                .workers
+                .iter()
+                .chain(&wide.workers)
+                .any(|worker| worker.single_head_mla)
+        {
+            return Err(AicError::InvalidEngineConfig(
+                "grouped cross-TP single-head MLA requires replicated token-cache widths".into(),
+            ));
+        }
+        let check = |layer: &str, heads: &HeadGeometry, peer: &HeadGeometry| {
+            if let Some(field) = heads.shard_mismatch(peer, shards) {
+                return Err(AicError::InvalidEngineConfig(format!(
+                    "grouped cross-TP attention {layer} has incompatible {field} for {shards} shards per narrow rank"
+                )));
+            }
+            Ok(())
+        };
+        let narrow_config = self.configured_rank_heads();
+        let wide_config = wide.configured_rank_heads();
+        if narrow_config.is_some() || wide_config.is_some() {
+            // One uniform geometry and a fixed shard ratio require a common
+            // logical head shape on both sides. Storage widths are layer-local.
+            let uniform = |role: &Self, configured: Option<HeadGeometry>| {
+                let mut heads = configured.unwrap_or_default();
+                for observed in role.metadata.layer_heads.values() {
+                    heads.merge(&HeadGeometry {
+                        content_size: None,
+                        ..observed.clone()
+                    })?;
+                }
+                Ok::<_, AicError>(heads)
+            };
+            check(
+                "configuration",
+                &uniform(self, narrow_config)?,
+                &uniform(wide, wide_config)?,
+            )?;
+        }
+        let unknown = HeadGeometry::default();
+        for (layer, heads) in &self.metadata.layer_heads {
+            check(
+                layer,
+                heads,
+                wide.metadata.layer_heads.get(layer).unwrap_or(&unknown),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn push(&self) -> bool {
+        self.metadata.transfer_mode == Some(TransferMode::Push)
+            || self
+                .workers
+                .iter()
+                .any(|worker| worker.metadata.transfer_mode == Some(TransferMode::Push))
+    }
+
+    pub(crate) fn contiguous_gpu_blocks(&self, groups: &[FpmCacheGroup]) -> bool {
+        !self.workers.is_empty()
+            && self
+                .workers
+                .iter()
+                .all(|worker| worker.contiguous_gpu_blocks(groups))
+    }
+
     pub(crate) fn compact_observation(
         entry: &Value,
         architecture: Option<&str>,
@@ -1604,6 +1993,8 @@ impl NixlIdentity {
         previous_layouts: bool,
     ) -> Result<Vec<Worker>, AicError> {
         let source = envelope.filter(|entry| roster::identified_source(entry));
+        let envelope_mode =
+            envelope.and_then(|entry| TransferMode::configured(&entry["runtime_settings"]));
         let field = |row: &'a Value, key: &str| {
             row[key]
                 .as_str()
@@ -1687,7 +2078,9 @@ impl NixlIdentity {
             let executor = engine.and_then(|id| versions.get(&id)?.as_deref());
             let installed = measured.or(executor.filter(|_| !previous_layouts));
             let mut worker = Worker::observed_with_version(row, architecture, installed)?;
-            if source.is_some() && !previous_layouts {
+            if previous_layouts {
+                worker.group_layers.clear();
+            } else if source.is_some() {
                 worker.transfer_widths = transfer_widths::observed(row);
             }
             worker.runtime_version = installed.map(str::to_owned);
@@ -1778,6 +2171,7 @@ impl NixlIdentity {
                     worker.gpu_cache_layout = Some(layout.clone());
                 }
                 if !previous_layouts {
+                    worker.record_push_blocks(row, envelope_mode);
                     worker.kv_cache_layout = worker.registration_layout();
                     let order = layout::possible_gpu(&worker);
                     if worker.single_head_mla {
@@ -3255,13 +3649,9 @@ impl NixlIdentity {
                 "disable_hybrid_kv_cache_manager",
             )?;
         }
-        if self
-            .workers
+        self.workers
             .iter()
-            .any(|w| w.requires_gpu_buffer && w.host_buffer == Some(true))
-        {
-            return Err(conflict("CSA-linear NIXL host buffer"));
-        }
+            .try_for_each(Worker::check_registration_buffer)?;
         self.engines =
             layout::Deployment::from_workers(&self.workers, self.phase_width, self.tp_size)?;
         self.workers.sort_unstable();
@@ -3349,6 +3739,19 @@ impl NixlIdentity {
             && a != b
         {
             return Some(("transfer_mode", format!("{a:?}"), format!("{b:?}")));
+        }
+        // Compact captures may retain Push geometry without retaining the
+        // envelope's connector and handshake options.
+        if let (Some(a), Some(b)) = (
+            self.metadata.push_block_geometry,
+            decode.metadata.push_block_geometry,
+        ) && a != b
+        {
+            return Some((
+                "NIXL Push kernel block geometry",
+                format!("{a:?}"),
+                format!("{b:?}"),
+            ));
         }
         if let (Some(a), Some(b)) = (
             self.metadata.num_hidden_layers,
@@ -3534,13 +3937,15 @@ impl NixlIdentity {
             local: &[Worker],
             remote: &[Worker],
             excludes: impl Fn(&Worker, &Worker) -> bool,
+            same_route: impl Fn(u64, u64) -> bool,
         ) -> bool {
             local.iter().any(|worker| {
                 let mut compared = false;
                 for peer in remote {
-                    if worker.tp_rank.is_some()
-                        && peer.tp_rank.is_some()
-                        && worker.tp_rank != peer.tp_rank
+                    if worker
+                        .tp_rank
+                        .zip(peer.tp_rank)
+                        .is_some_and(|(p, d)| !same_route(p, d))
                     {
                         continue;
                     }
@@ -3552,57 +3957,89 @@ impl NixlIdentity {
                 compared
             })
         }
-        // Even an unmarked partial archive can name one mandatory conflicting peer at every TP rank.
-        fn all_ranks_exclude(
+        // An anonymous local rank conflicts when every possible route has a
+        // mandatory conflicting peer, even if some ranks were not observed.
+        fn all_routes_exclude(
             local: &[Worker],
             peers: &[Worker],
-            tp: u64,
+            (peer_tp, ranks_per_route): (u64, u64),
             excludes: impl Fn(&Worker, &Worker) -> bool,
         ) -> bool {
-            peers.len() as u64 >= tp
+            let routes = peer_tp / ranks_per_route;
+            peers.len() as u64 >= routes
                 && local.iter().filter(|w| w.tp_rank.is_none()).any(|w| {
                     peers
                         .iter()
-                        .filter_map(|p| p.tp_rank.filter(|&r| r < tp && excludes(w, p)))
+                        .filter_map(|p| {
+                            p.tp_rank
+                                .or((peer_tp == 1).then_some(0))
+                                .filter(|&r| r < peer_tp && excludes(w, p))
+                                .map(|rank| rank / ranks_per_route)
+                        })
                         .collect::<BTreeSet<_>>()
                         .len() as u64
-                        == tp
+                        == routes
                 })
         }
         let push = mode == Some(TransferMode::Push);
         let prefill_tp = self.identified_tp_size();
         let decode_tp = decode.identified_tp_size();
+        let factors = prefill_tp
+            .zip(decode_tp)
+            .and_then(|(p, d)| {
+                let narrow = p.min(d);
+                (narrow > 0 && p.max(d).is_multiple_of(narrow)).then(|| (p / narrow, d / narrow))
+            })
+            .unwrap_or((1, 1));
+        let same_route = |p, d| p / factors.0 == d / factors.1;
         let bound_tp = match (prefill_tp, decode_tp) {
             (Some(a), Some(b)) if a != b => None,
             _ => prefill_tp.or(decode_tp).filter(|&tp| tp > 0),
         };
         let tp = bound_tp.filter(|_| prefill_tp.is_some() && decode_tp.is_some());
+        let p_size = prefill_tp.or(bound_tp);
+        let d_size = decode_tp.or(bound_tp);
         let incompatible = |test: &dyn Fn(&Worker, &Worker) -> bool| {
-            let rank = |w: &Worker| w.tp_rank.or((bound_tp == Some(1)).then_some(0));
+            let rank = |w: &Worker, tp| w.tp_rank.or((tp == Some(1)).then_some(0));
             if self.workers.iter().any(|p| {
-                decode
-                    .workers
-                    .iter()
-                    .any(|d| rank(p).is_some() && rank(p) == rank(d) && test(p, d))
+                decode.workers.iter().any(|d| {
+                    rank(p, p_size)
+                        .zip(rank(d, d_size))
+                        .is_some_and(|(p_rank, d_rank)| same_route(p_rank, d_rank) && test(p, d))
+                })
             }) {
                 return true;
             }
             // At TP > 1 a partial capture may omit the true peer of an anonymous worker.
             // A full peer roster can still prove that every possible placement conflicts.
-            if let Some(tp) = bound_tp.filter(|&t| t > 1) {
-                all_ranks_exclude(&self.workers, &decode.workers, tp, test)
-                    || all_ranks_exclude(&decode.workers, &self.workers, tp, |d, p| test(p, d))
+            if let Some((p, d)) = p_size
+                .zip(d_size)
+                .filter(|&(p, d)| p.min(d) > 0 && p.max(d) > 1)
+            {
+                all_routes_exclude(&self.workers, &decode.workers, (d, factors.1), test)
+                    || all_routes_exclude(&decode.workers, &self.workers, (p, factors.0), |d, p| {
+                        test(p, d)
+                    })
                     || decode
                         .rosters
                         .iter()
-                        .any(|r| has_no_peer(&self.workers, r, test))
-                    || self
-                        .rosters
-                        .iter()
-                        .any(|r| has_no_peer(&decode.workers, r, |d, p| test(p, d)))
+                        .any(|r| has_no_peer(&self.workers, r, test, same_route))
+                    || self.rosters.iter().any(|r| {
+                        has_no_peer(
+                            &decode.workers,
+                            r,
+                            |d, p| test(p, d),
+                            |d, p| same_route(p, d),
+                        )
+                    })
             } else {
-                has_no_peer(&self.workers, &decode.workers, test)
-                    || has_no_peer(&decode.workers, &self.workers, |d, p| test(p, d))
+                has_no_peer(&self.workers, &decode.workers, test, same_route)
+                    || has_no_peer(
+                        &decode.workers,
+                        &self.workers,
+                        |d, p| test(p, d),
+                        |d, p| same_route(p, d),
+                    )
             }
         };
         if self
@@ -3705,6 +4142,11 @@ impl NixlIdentity {
         // Pull performs the full handshake on decode. Push performs it on prefill and does
         // not run Pull's receive-side cache permutation. Model Push with one common GPU layout.
         let (remote, local) = if push { (decode, self) } else { (self, decode) };
+        let (remote_tp, local_tp) = if push {
+            (d_size, p_size)
+        } else {
+            (p_size, d_size)
+        };
         let no_repack = push
             || local.hybrid_groups
                 && [self.disable_hma.as_deref(), decode.disable_hma.as_deref()]
@@ -3717,18 +4159,22 @@ impl NixlIdentity {
             }
         };
         if incompatible(&excludes)
-            || bound_tp.is_some_and(|tp| {
-                tp > 1
-                    && !layout::partial_receivers_fit(
-                        [
-                            (&remote.workers, remote.phase_width == Some(tp)),
-                            (&local.workers, local.phase_width == Some(tp)),
-                        ],
-                        version,
-                        no_repack,
-                        layouts,
-                    )
-            })
+            || (bound_tp.is_some_and(|tp| tp > 1) || factors != (1, 1))
+                && !layout::partial_receivers_fit(
+                    [
+                        (
+                            &remote.workers,
+                            remote_tp.is_some() && remote.phase_width == remote_tp,
+                        ),
+                        (
+                            &local.workers,
+                            local_tp.is_some() && local.phase_width == local_tp,
+                        ),
+                    ],
+                    version,
+                    no_repack,
+                    layouts,
+                )
         {
             return Some((
                 "kv_cache_layout",
@@ -3736,10 +4182,16 @@ impl NixlIdentity {
                 "decode workers".into(),
             ));
         }
-        if tp.is_some()
+        let route_factors = if push {
+            (factors.1, factors.0)
+        } else {
+            factors
+        };
+        if (tp.is_some() || factors != (1, 1))
             && !layout::engines_routable(
                 &remote.engines,
                 &local.engines,
+                route_factors,
                 version,
                 no_repack,
                 layouts,
@@ -3759,6 +4211,42 @@ impl NixlIdentity {
                 layouts
             }
         });
+        let cross_tp_check = hash_layouts
+            .filter(|_| factors != (1, 1))
+            .map(|layouts| (layouts, rule));
+        if cross_tp_check.is_some_and(|check| {
+            // Pull and layer-outer Push use only the first-backend hash.
+            // Complete captures use the roster solver below.
+            let partial_first_backend_routes = p_size
+                .zip(d_size)
+                .filter(|_| {
+                    check.0 != 0
+                        && check.0 & !layout::LAYER_FIRST == 0
+                        && self.rosters.is_empty()
+                        && decode.rosters.is_empty()
+                })
+                .map(|(p, d)| p.min(d));
+            let workers = [
+                (&self.workers, p_size, factors.0),
+                (&decode.workers, d_size, factors.1),
+            ]
+            .into_iter()
+            .flat_map(|(workers, tp, factor)| {
+                workers.iter().map(move |worker| {
+                    (
+                        tp.and_then(|tp| worker.observed_tp_route(tp, factor)),
+                        worker,
+                    )
+                })
+            });
+            !roster::partial_routed_backends_fit(workers, check, partial_first_backend_routes)
+        }) {
+            return Some((
+                "attention_backend",
+                "prefill workers".into(),
+                "decode workers".into(),
+            ));
+        }
         if let Some(tp) = bound_tp
             && checked.is_some()
         {
@@ -3833,18 +4321,28 @@ impl NixlIdentity {
                 ));
             }
         }
-        if let Some(tp) = tp
+        if let Some((p, d)) = prefill_tp
+            .zip(decode_tp)
+            .filter(|_| tp.is_some() || factors != (1, 1))
             && let Some(field) = layout::anonymous_layout_mismatch(
                 [self, decode],
-                tp as usize,
+                [p as usize, d as usize],
                 layouts,
                 push,
                 version,
                 no_repack,
-                &|a, b| !excludes_backend(a, b),
+                layout::RouteBackendChecks {
+                    pair_fits: |a: &Worker, b: &Worker| !excludes_backend(a, b),
+                    handshake: cross_tp_check,
+                },
             )
         {
             return Some((field, "prefill workers".into(), "decode workers".into()));
+        }
+        if factors != (1, 1) {
+            // The roster solver above uses rank groups for unequal TP. A
+            // one-to-one worker pairing below would impose the wrong routes.
+            return None;
         }
         for p in &self.rosters {
             for d in &decode.rosters {
@@ -5253,7 +5751,7 @@ mod tests {
             serde_json::from_value(json!({"prefill":role("prefill"),"decode":role("decode")}))
                 .unwrap();
         let topology: ReplayTopology = serde_json::from_value(json!({"kind":"disaggregated","prefill":{"initial_workers":1},"decode":{"initial_workers":1}})).unwrap();
-        engine.validate_topology(&topology)
+        engine.validate_topology(&topology).map(|_| ())
     }
 
     #[test]
@@ -6809,6 +7307,464 @@ mod tests {
     }
 
     #[test]
+    fn push_compares_observed_kernel_block_geometry() {
+        let rank = |kernel, connector, order, tokens_per_state| {
+            json!({
+                "resolved_config": {
+                    "cache_config": {"kv_cache_layout": order},
+                    "kv_transfer_config": {"kv_connector": connector}
+                },
+                "cache": {
+                    "groups": [{
+                        "kind": "attention", "block_size_tokens": 64,
+                        "layer_names": ["a"], "layer_specs": {"a": {
+                            "spec_type": "vllm.v1.kv_cache_interface.FullAttentionSpec",
+                            "tokens_per_state": tokens_per_state
+                        }}
+                    }],
+                    "model_runner": {"kernel_block_sizes": kernel},
+                }
+            })
+        };
+        let observe = |tp, kernel, connector, order, tokens_per_state| {
+            let rank = rank(kernel, connector, order, tokens_per_state);
+            let worker = Worker::observed(&rank, None).unwrap();
+            let compact = serde_json::to_value(worker).unwrap();
+            let worker: Worker = serde_json::from_value(compact).unwrap();
+            NixlIdentity {
+                metadata: worker.metadata,
+                tp_size: Some(tp),
+                ..Default::default()
+            }
+        };
+        let push = "NixlPushConnector";
+        let ordinary = |tp, kernel, connector| observe(tp, kernel, connector, "LBNHC", 1);
+        let prefill = ordinary(2, json!([32]), push);
+        for tp in [2, 4] {
+            assert_eq!(
+                prefill
+                    .mismatch(&ordinary(tp, json!([64]), push))
+                    .unwrap()
+                    .0,
+                "NIXL Push kernel block geometry"
+            );
+            assert!(prefill.mismatch(&ordinary(tp, json!([32]), push)).is_none());
+            assert!(prefill.mismatch(&ordinary(tp, Value::Null, push)).is_none());
+        }
+        for (order, tokens_per_state) in [("BLNHC", 1), ("LBNHC", 4)] {
+            assert!(
+                observe(2, json!([64]), push, order, tokens_per_state)
+                    .metadata
+                    .push_block_geometry
+                    .is_none()
+            );
+        }
+        let pull = "NixlPullConnector";
+        assert!(
+            ordinary(2, json!([32]), pull)
+                .mismatch(&ordinary(4, json!([64]), pull))
+                .is_none()
+        );
+
+        let envelope = json!({"runtime_settings": {
+            "kv_transfer_config": {"kv_connector": push}
+        }});
+        let scheduler = json!({
+            "kind": "scheduler", "phase": "decode", "dp_rank": 0,
+            "resolved_config": {"cache_config": {"kv_cache_layout": "LBNHC"}}
+        });
+        let projected = |kernel, connector: Option<&'static str>| {
+            let mut row = rank(kernel, connector.unwrap_or(push), "LBNHC", 1);
+            row["phase"] = json!("decode");
+            row["dp_rank"] = json!(0);
+            let config = row["resolved_config"].as_object_mut().unwrap();
+            config.remove("cache_config");
+            if connector.is_none() {
+                config.insert("kv_transfer_config".into(), json!({
+                    "kv_connector_module_path": "vllm.distributed.kv_transfer.kv_connector.v1.nixl"
+                }));
+            }
+            let workers = NixlIdentity::project_workers(
+                [&scheduler, &row].into_iter(),
+                None,
+                Some(&envelope),
+                None,
+                false,
+            )
+            .unwrap();
+            let mut identity = NixlIdentity {
+                tp_size: Some(4),
+                ..Default::default()
+            };
+            identity
+                .observation(
+                    &json!({"worker_observations": workers}),
+                    None,
+                    Capture::Full,
+                    false,
+                    None,
+                )
+                .unwrap();
+            identity
+                .select("decode", None, None, None, None, false)
+                .unwrap();
+            identity
+        };
+        let projected_prefill = projected(json!([32]), None);
+        assert_eq!(
+            projected_prefill
+                .mismatch(&projected(json!([64]), None))
+                .unwrap()
+                .0,
+            "NIXL Push kernel block geometry"
+        );
+        assert!(
+            projected_prefill
+                .mismatch(&projected(json!([32]), None))
+                .is_none()
+        );
+        assert!(
+            projected(json!([64]), Some(pull))
+                .metadata
+                .push_block_geometry
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cross_tp_csa_linear_checks_global_kv_head_boundary() {
+        use crate::perfmodel::FpmCacheGroup;
+        use crate::replay::CrossTpTransfer;
+
+        let observed = |heads, use_mla| {
+            let worker = Worker::observed(
+                &json!({
+                    "resolved_config": {
+                        "model_config": {
+                            "use_mla": use_mla, "model_arch_config": {"total_num_kv_heads": heads}
+                        }
+                    },
+                    "cache": {"groups": [{
+                        "kind": "state",
+                        "spec_type": "vllm.v1.kv_cache_interface.CircularBufferSpec"
+                    }]}
+                }),
+                None,
+            )
+            .unwrap();
+            NixlIdentity {
+                metadata: worker.metadata.clone(),
+                workers: vec![worker],
+                ..Default::default()
+            }
+        };
+        let state = [serde_json::from_value::<FpmCacheGroup>(json!({
+            "name": "ring", "kind": "state", "num_layers": 1,
+            "block_size_tokens": 64, "page_size_bytes": 128,
+            "transfer_bytes_per_block": 128, "blocks_per_request": 1
+        }))
+        .unwrap()];
+        let check = |p, d, heads, use_mla| {
+            CrossTpTransfer::for_observed(
+                (p, &state),
+                (d, &state),
+                &observed(heads, use_mla),
+                &observed(heads, use_mla),
+            )
+        };
+        assert!(check(1, 2, Some(4), false).is_ok());
+        assert!(check(4, 8, Some(4), false).is_ok());
+        assert!(check(2, 4, Some(4), true).is_ok());
+        assert!(check(2, 4, None, true).is_ok());
+        for (p, d) in [(2, 4), (4, 2)] {
+            assert!(
+                check(p, d, Some(4), false)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("sharding boundary")
+            );
+        }
+        assert!(
+            check(2, 4, None, false)
+                .unwrap_err()
+                .to_string()
+                .contains("global KV head count")
+        );
+    }
+
+    #[test]
+    fn cross_tp_transfer_checks_recorded_attention_head_geometry() {
+        use crate::perfmodel::FpmCacheGroup;
+        use crate::replay::CrossTpTransfer;
+
+        let observed = |count, width, content| NixlIdentity {
+            metadata: TransferMetadata {
+                layer_heads: BTreeMap::from([(
+                    "a".to_owned(),
+                    HeadGeometry {
+                        num_kv_heads: Some(count),
+                        head_size: Some(width),
+                        content_size: Some(content),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let group = |bytes| {
+            serde_json::from_value::<FpmCacheGroup>(json!({
+                "name": "full", "kind": "attention", "num_layers": 1,
+                "block_size_tokens": 64, "page_size_bytes": bytes,
+                "transfer_bytes_per_block": bytes,
+            }))
+            .unwrap()
+        };
+        let narrow = observed(4, 64, 64);
+        let narrow_group = [group(65_536)];
+        let wide_group = [group(32_768)];
+        let check = |wide: &NixlIdentity| {
+            CrossTpTransfer::for_observed((2, &narrow_group), (4, &wide_group), &narrow, wide)
+        };
+        assert!(check(&observed(2, 64, 64)).is_ok());
+        assert!(check(&NixlIdentity::default()).is_ok());
+        assert!(
+            CrossTpTransfer::for_observed(
+                (2, &narrow_group),
+                (4, &wide_group),
+                &NixlIdentity::default(),
+                &observed(2, 64, 64),
+            )
+            .is_ok()
+        );
+        let unpaired = CrossTpTransfer::for_observed(
+            (2, &[group(49_152)]),
+            (4, &[group(24_576)]),
+            &observed(3, 64, 64),
+            &NixlIdentity::default(),
+        );
+        assert!(unpaired.unwrap_err().to_string().contains("num_kv_heads"));
+        for (wide, field) in [
+            (observed(1, 128, 128), "head_size"),
+            (observed(2, 64, 128), "kv_cache_head_width"),
+            (observed(1, 64, 64), "num_kv_heads"),
+        ] {
+            assert!(check(&wide).unwrap_err().to_string().contains(field));
+            assert!(
+                CrossTpTransfer::for_observed((4, &wide_group), (2, &narrow_group), &wide, &narrow)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(field)
+            );
+        }
+        let configured = |tp, total_heads, width| NixlIdentity {
+            tp_size: Some(tp),
+            architecture: Some("Qwen3ForCausalLM".into()),
+            metadata: serde_json::from_value(json!({"uniform_attention": {
+                "architecture": "Qwen3ForCausalLM", "ordered_architecture": true,
+                "num_kv_heads": total_heads, "head_size": width
+            }}))
+            .unwrap(),
+            ..Default::default()
+        };
+        for (narrow, wide) in [
+            (configured(2, 8, 64), observed(1, 128, 128)),
+            (observed(4, 64, 64), configured(4, 4, 128)),
+            (configured(2, 8, 64), configured(4, 4, 128)),
+        ] {
+            let result =
+                CrossTpTransfer::for_observed((2, &narrow_group), (4, &wide_group), &narrow, &wide);
+            assert!(result.unwrap_err().to_string().contains("head_size"));
+        }
+        assert!(check(&configured(4, 8, 64)).is_ok());
+        let mut ambiguous = configured(4, 8, 64);
+        let heads = &mut ambiguous.metadata.uniform_attention.as_mut().unwrap().heads;
+        heads.num_kv_heads = None;
+        heads.possible_heads = Some(BTreeSet::from([(4, Some(64)), (8, Some(64))]));
+        assert!(check(&ambiguous).is_ok());
+        ambiguous
+            .metadata
+            .uniform_attention
+            .as_mut()
+            .unwrap()
+            .heads
+            .possible_heads = Some(BTreeSet::from([(4, Some(64))]));
+        assert!(
+            check(&ambiguous)
+                .unwrap_err()
+                .to_string()
+                .contains("num_kv_heads")
+        );
+        let replicated = observed(1, 64, 64);
+        let replicated_group = [group(16_384)];
+        assert!(
+            CrossTpTransfer::for_observed(
+                (2, &replicated_group),
+                (4, &replicated_group),
+                &replicated,
+                &replicated,
+            )
+            .is_ok()
+        );
+        assert!(
+            CrossTpTransfer::for_observed(
+                (2, &wide_group),
+                (8, &replicated_group),
+                &observed(2, 64, 64),
+                &replicated,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn cross_tp_pull_allows_unequal_contiguous_singleton_head_blocks() {
+        use crate::replay::CrossTpTransfer;
+
+        let role = |heads| {
+            let metadata = TransferMetadata {
+                layer_heads: BTreeMap::from([(
+                    "a".to_owned(),
+                    HeadGeometry {
+                        num_kv_heads: heads,
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            };
+            NixlIdentity {
+                workers: vec![Worker {
+                    host_buffer: Some(false),
+                    kv_cache_layout: Layouts::named("LHBNC"),
+                    group_layers: BTreeSet::from([vec![Some(BTreeSet::from(["a".to_owned()]))]]),
+                    metadata: metadata.clone(),
+                    ..Default::default()
+                }],
+                metadata,
+                ..Default::default()
+            }
+        };
+        let group = |tokens: u32| FpmCacheGroup {
+            name: "full".to_owned(),
+            kind: FpmCacheKind::Attention,
+            num_layers: 1,
+            block_size_tokens: tokens,
+            page_size_bytes: u64::from(tokens) * 512,
+            transfer_bytes_per_block: Some(u64::from(tokens) * 512),
+            sliding_window: None,
+            blocks_per_request: None,
+            prefix_cacheable: None,
+            prefill_checkpoint_blocks: None,
+            prefill_checkpoint_alignment: None,
+        };
+        let prefill = role(Some(1));
+        let check = |decode: &NixlIdentity| {
+            CrossTpTransfer::for_observed((1, &[group(16)]), (2, &[group(32)]), &prefill, decode)
+        };
+        assert!(check(&role(Some(1))).is_ok());
+        for heads in [None, Some(2)] {
+            assert!(
+                check(&role(heads))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("contiguous")
+            );
+        }
+        let mut missing_layer = role(Some(1));
+        missing_layer.workers[0].group_layers.clear();
+        assert!(
+            check(&missing_layer)
+                .unwrap_err()
+                .to_string()
+                .contains("contiguous")
+        );
+        let mut missing_worker_heads = role(Some(1));
+        missing_worker_heads.workers[0].metadata.layer_heads.clear();
+        assert!(
+            check(&missing_worker_heads)
+                .unwrap_err()
+                .to_string()
+                .contains("contiguous")
+        );
+    }
+
+    #[test]
+    fn cross_tp_uniform_head_choices_apply_to_all_layers() {
+        let configured = |tp| NixlIdentity {
+            tp_size: Some(tp),
+            architecture: Some("Qwen3ForCausalLM".into()),
+            metadata: serde_json::from_value(json!({"uniform_attention": {
+                "architecture": "Qwen3ForCausalLM", "ordered_architecture": true,
+                "possible_heads": [[8, 64], [4, 128]]
+            }}))
+            .unwrap(),
+            ..Default::default()
+        };
+        let observed = |heads, other_heads, other_width| NixlIdentity {
+            metadata: serde_json::from_value(json!({"layer_heads": {
+                "a": {"num_kv_heads": heads, "head_size": 64},
+                "b": {"num_kv_heads": other_heads, "head_size": other_width}
+            }}))
+            .unwrap(),
+            ..Default::default()
+        };
+        assert!(
+            configured(2)
+                .check_cross_tp_heads(&observed(2, 2, 64), 2)
+                .is_ok()
+        );
+        assert!(
+            configured(2)
+                .check_cross_tp_heads(&observed(2, 1, 128), 2)
+                .is_err()
+        );
+        assert!(
+            observed(4, 4, 64)
+                .check_cross_tp_heads(&configured(4), 2)
+                .is_ok()
+        );
+        assert!(
+            observed(4, 2, 128)
+                .check_cross_tp_heads(&configured(4), 2)
+                .is_err()
+        );
+        let mut complementary_observations = observed(2, 2, 128);
+        let layers = &mut complementary_observations.metadata.layer_heads;
+        layers.get_mut("a").unwrap().head_size = None;
+        layers.get_mut("b").unwrap().num_kv_heads = None;
+        assert!(
+            configured(2)
+                .check_cross_tp_heads(&complementary_observations, 2)
+                .unwrap_err()
+                .to_string()
+                .contains("num_kv_heads and head_size")
+        );
+        let registered = |tp, layer: &str, heads| {
+            NixlIdentity {
+            tp_size: Some(tp),
+            architecture: Some("NemotronHForCausalLM".into()),
+            metadata: serde_json::from_value(json!({
+                "uniform_attention": {"architecture": "NemotronHForCausalLM", "ordered_architecture": true},
+                "layer_heads": {layer: {"num_kv_heads": heads}}
+            }))
+            .unwrap(),
+            ..Default::default()
+        }
+        };
+        let wide = registered(2, "model.layers.3.mixer.attn", 4);
+        assert!(
+            registered(1, "model.layers.0.mixer.attn", 8)
+                .check_cross_tp_heads(&wide, 2)
+                .is_ok()
+        );
+        assert!(
+            registered(1, "model.layers.0.mixer.attn", 4)
+                .check_cross_tp_heads(&wide, 2)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn selected_groups_preserve_observed_geometry_and_allow_unmeasured_transfer_bytes() {
         let group =
             json!({"kind":"attention","num_layers":1,"block_size_tokens":64,"page_size_bytes":256});
@@ -7033,6 +7989,1854 @@ mod tests {
         assert!(archive("prefill", &[row, &reordered]).is_ok());
         large[0] = b;
         assert!(archive("prefill", &[&large[..24], &reordered]).is_err());
+    }
+
+    #[test]
+    fn historical_worker_projection_omits_group_membership() {
+        let envelope = json!({"artifacts":[{"evidence":{
+            "kind":"worker",
+            "cache":{"attention_backends":["FLASH_ATTN", "FLASHINFER"],
+                "groups":[{"kind":"attention","block_size_tokens":64,
+                "layer_names":["a"],"spec_page_size_bytes":128}]}
+        }}]});
+        let projection = |previous| {
+            NixlIdentity::compact_observation(&envelope, None, None, None, previous).unwrap()
+        };
+        let current = projection(false);
+        let previous = projection(true);
+        assert_eq!(current[0]["group_layers"], json!([[["a"]]]));
+        assert!(previous[0].get("group_layers").is_none());
+        for workers in [current, previous] {
+            assert_eq!(
+                workers[0]["unphased_backend_sets"],
+                json!([["flash_attn", "flashinfer"]])
+            );
+        }
+    }
+
+    #[test]
+    fn cross_tp_requires_a_common_layout_per_engine() {
+        let worker = |dp_rank, tp_rank, names: &[&str]| {
+            let layouts =
+                Layouts::from_names(names.iter().map(|name| (*name).to_owned()).collect());
+            Worker {
+                dp_rank: Some(dp_rank),
+                tp_rank: Some(tp_rank),
+                gpu_cache_layout: layouts.clone(),
+                kv_cache_layout: layouts,
+                host_buffer: Some(false),
+                use_mla: Some(false),
+                ..Default::default()
+            }
+        };
+        let identity = |tp, workers: Vec<_>| NixlIdentity {
+            tp_size: Some(tp),
+            engines: layout::Deployment::from_workers(&workers, None, Some(tp)).unwrap(),
+            workers,
+            ..Default::default()
+        };
+        let a = "BLHNC";
+        let b = "BLNHC";
+        let narrow = identity(2, vec![worker(0, 0, &[a])]);
+        let wide = identity(4, vec![worker(0, 2, &[a])]);
+        assert!(narrow.mismatch(&wide).is_none());
+        let wide = identity(4, vec![worker(0, 2, &[b])]);
+        assert_eq!(narrow.mismatch(&wide).unwrap().0, "kv_cache_layout");
+        assert_eq!(wide.mismatch(&narrow).unwrap().0, "kv_cache_layout");
+
+        let narrow = identity(1, vec![worker(0, 0, &[a, b])]);
+        let wide = identity(2, vec![worker(0, 0, &[a]), worker(1, 1, &[b])]);
+        assert_eq!(narrow.mismatch(&wide).unwrap().0, "kv_cache_layout");
+        assert_eq!(wide.mismatch(&narrow).unwrap().0, "kv_cache_layout");
+
+        let partial = |first, second| {
+            let mut workers = vec![worker(0, 0, &[first]), worker(1, 1, &[second])];
+            for worker in &mut workers {
+                worker.dp_rank = None;
+            }
+            let mut role = identity(2, workers);
+            role.phase_width = Some(4);
+            role
+        };
+        assert!(narrow.mismatch(&partial(a, a)).is_none());
+        assert_eq!(
+            narrow.mismatch(&partial(a, b)).unwrap().0,
+            "kv_cache_layout"
+        );
+        let unranked = |second| {
+            let mut wide = partial(a, second);
+            wide.workers[1].tp_rank = None;
+            wide
+        };
+        assert!(narrow.mismatch(&unranked(a)).is_none());
+        assert_eq!(narrow.mismatch(&unranked(b)).unwrap().0, "kv_cache_layout");
+        let mut no_tp_coordinates = unranked(b);
+        no_tp_coordinates.phase_width = Some(2);
+        no_tp_coordinates.workers[0].tp_rank = None;
+        assert_eq!(
+            narrow.mismatch(&no_tp_coordinates).unwrap().0,
+            "kv_cache_layout"
+        );
+        let narrow = identity(1, vec![worker(0, 0, &["LBHNC"])]);
+        let mut repacked = partial("LBHNC", "LBNHC");
+        repacked.workers[1].permit_permute = Some(true);
+        assert!(narrow.mismatch(&repacked).is_none());
+    }
+
+    #[test]
+    fn cross_tp_keeps_engine_layouts_without_tp_coordinates() {
+        let worker = |dp_rank, tp_rank, name, mla| Worker {
+            dp_rank: Some(dp_rank),
+            tp_rank,
+            gpu_cache_layout: Layouts::named(name),
+            host_buffer: Some(false),
+            use_mla: Some(mla),
+            ..Default::default()
+        };
+        let identity = |tp, workers: Vec<_>| NixlIdentity {
+            tp_size: Some(tp),
+            phase_width: Some(4),
+            engines: layout::Deployment::from_workers(&workers, Some(4), Some(tp)).unwrap(),
+            workers,
+            ..Default::default()
+        };
+        let prefill = |second| {
+            identity(
+                2,
+                vec![
+                    worker(0, None, "BLHNC", false),
+                    worker(1, None, second, false),
+                ],
+            )
+        };
+        for rank in [Some(0), None] {
+            let ordinary = identity(4, vec![worker(0, rank, "", false)]);
+            let mla = identity(4, vec![worker(0, rank, "", true)]);
+            assert!(prefill("BLHNC").mismatch(&ordinary).is_none());
+            assert!(prefill("BLNHC").mismatch(&mla).is_none());
+            assert_eq!(
+                prefill("BLNHC").mismatch(&ordinary).unwrap().0,
+                "kv_cache_layout"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_tp_keeps_layouts_from_workers_without_coordinates() {
+        let worker = |phase: &str, layout: Option<&str>, use_mla| Worker {
+            phase: Some(phase.into()),
+            gpu_cache_layout: layout.and_then(Layouts::named),
+            host_buffer: Some(false),
+            use_mla: Some(use_mla),
+            ..Default::default()
+        };
+        let prefill = |second| NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(4),
+            workers: vec![
+                worker("prefill", Some("BLHNC"), false),
+                worker("prefill", Some(second), false),
+            ],
+            ..Default::default()
+        };
+        let decode = |use_mla| NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            workers: vec![worker("decode", None, use_mla)],
+            ..Default::default()
+        };
+        assert!(prefill("BLHNC").mismatch(&decode(false)).is_none());
+        assert!(prefill("BLNHC").mismatch(&decode(true)).is_none());
+        assert_eq!(
+            prefill("BLNHC").mismatch(&decode(false)).unwrap().0,
+            "kv_cache_layout"
+        );
+    }
+
+    #[test]
+    fn cross_tp_places_complete_anonymous_rosters_on_compatible_routes() {
+        let roster = |tp, workers: Vec<Worker>| NixlIdentity {
+            phase_width: Some(workers.len() as u64),
+            tp_size: Some(tp),
+            rosters: vec![workers.clone()],
+            workers,
+            ..Default::default()
+        };
+        let identity = |host_buffers: &[bool]| {
+            let workers = host_buffers
+                .iter()
+                .map(|&host| Worker {
+                    gpu_cache_layout: Layouts::named("LBNHC"),
+                    kv_cache_layout: Layouts::named(if host { "LBHNC" } else { "LBNHC" }),
+                    host_buffer: Some(host),
+                    permit_permute: Some(host),
+                    use_mla: Some(false),
+                    ..Default::default()
+                })
+                .collect();
+            roster(host_buffers.len() as u64, workers)
+        };
+        let narrow = identity(&[true, false]);
+        let balanced = identity(&[false, true, false, true]);
+        let unbalanced = identity(&[true, true, true, false]);
+        let mut narrow_dp2 = balanced.workers.clone();
+        narrow_dp2[1].tp_rank = Some(1);
+        let narrow_dp2 = roster(2, narrow_dp2);
+        let mut wide_dp1 = identity(&[false, false, true, true]).workers;
+        wide_dp1[2].tp_rank = Some(2);
+        wide_dp1[3].tp_rank = Some(3);
+        let wide_dp1 = roster(4, wide_dp1);
+        for mode in [TransferMode::Pull, TransferMode::Push] {
+            let fits = |p: &NixlIdentity, d: &NixlIdentity| {
+                p.worker_mismatch(d, Some(mode), layout::ALL).is_none()
+            };
+            assert!(fits(&narrow, &balanced));
+            assert!(fits(&balanced, &narrow));
+            assert!(!fits(&narrow, &unbalanced));
+            assert!(!fits(&unbalanced, &narrow));
+            assert!(fits(&narrow_dp2, &wide_dp1));
+        }
+        let fixed = NixlIdentity {
+            tp_size: Some(2),
+            workers: narrow
+                .workers
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(rank, worker)| Worker {
+                    tp_rank: Some(rank as u64),
+                    ..worker
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert!(
+            fixed
+                .worker_mismatch(&balanced, Some(TransferMode::Push), layout::ALL)
+                .is_none()
+        );
+        assert_eq!(
+            fixed
+                .worker_mismatch(&unbalanced, Some(TransferMode::Push), layout::ALL)
+                .unwrap()
+                .0,
+            "kv_cache_layout"
+        );
+
+        let backend_roster = |names: &[&str]| {
+            roster(
+                names.len() as u64,
+                names
+                    .iter()
+                    .map(|name| Worker {
+                        backends: vec![(*name).to_owned()],
+                        ..Default::default()
+                    })
+                    .collect(),
+            )
+        };
+        let narrow = backend_roster(&["a", "b"]);
+        let wide = backend_roster(&["a", "a", "a", "b"]);
+        assert_eq!(narrow.mismatch(&wide).unwrap().0, "attention_backend");
+    }
+
+    #[test]
+    fn cross_tp_routes_match_narrow_ranks_and_allow_partial_observations() {
+        let worker = |tp_rank, name| Worker {
+            tp_rank,
+            gpu_cache_layout: Layouts::named(name),
+            kv_cache_layout: Layouts::named(name),
+            host_buffer: Some(false),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            workers: vec![worker(Some(0), "BLHNC"), worker(Some(1), "BLNHC")],
+            ..Default::default()
+        };
+        let mut decode = NixlIdentity {
+            tp_size: Some(4),
+            workers: vec![worker(Some(1), "BLHNC"), worker(Some(2), "BLNHC")],
+            ..Default::default()
+        };
+        assert!(prefill.mismatch(&decode).is_none());
+        decode.workers[1] = worker(Some(2), "BLHNC");
+        assert_eq!(prefill.mismatch(&decode).unwrap().0, "kv_cache_layout");
+
+        let anonymous = NixlIdentity {
+            workers: vec![worker(None, "BLNHC")],
+            ..prefill
+        };
+        assert_eq!(anonymous.mismatch(&decode).unwrap().0, "kv_cache_layout");
+        decode.workers.pop();
+        assert!(anonymous.mismatch(&decode).is_none());
+
+        let tp1 = NixlIdentity {
+            tp_size: Some(1),
+            workers: vec![worker(None, "BLNHC")],
+            ..Default::default()
+        };
+        let tp2 = NixlIdentity {
+            tp_size: Some(2),
+            workers: vec![worker(None, "BLHNC")],
+            ..Default::default()
+        };
+        assert_eq!(tp1.mismatch(&tp2).unwrap().0, "kv_cache_layout");
+        assert_eq!(tp2.mismatch(&tp1).unwrap().0, "kv_cache_layout");
+    }
+
+    #[test]
+    fn cross_tp_keeps_membership_of_groups_that_record_their_layers() {
+        let observed = |groups| {
+            let worker = Worker::observed(&json!({"cache": {"groups": groups}}), None).unwrap();
+            NixlIdentity {
+                workers: vec![worker],
+                ..Default::default()
+            }
+        };
+        let partial = observed(json!([{"layer_names":["a"]}, {}]));
+        let matching = observed(json!([{"layer_names":["a"]}, {"layer_names":["c"]}]));
+        let conflicting = observed(json!([{"layer_names":["b"]}, {"layer_names":["c"]}]));
+        let worker = serde_json::to_value(&partial.workers[0]).unwrap();
+        assert_eq!(worker["group_layers"], json!([[["a"], null]]));
+        let restored = NixlIdentity {
+            workers: vec![serde_json::from_value(worker).unwrap()],
+            ..Default::default()
+        };
+        let group = serde_json::from_value::<FpmCacheGroup>(json!({
+            "name": "full", "kind": "attention", "num_layers": 1,
+            "block_size_tokens": 16, "page_size_bytes": 128
+        }))
+        .unwrap();
+        let groups = [group.clone(), group];
+        for identity in [&restored, &observed(json!([{}, {}]))] {
+            assert!(identity.group_layer_counts_match(&groups));
+            assert!(!identity.group_layer_counts_match(&groups[..1]));
+        }
+        assert!(observed(Value::Null).group_layer_counts_match(&groups[..1]));
+        assert!(restored.check_group_layer_membership(&matching).is_ok());
+        assert!(restored.check_group_layer_membership(&conflicting).is_err());
+        assert!(conflicting.check_group_layer_membership(&restored).is_err());
+        let complementary = observed(json!([{}, {"layer_names":["c"]}]));
+        let moved = observed(json!([{}, {"layer_names":["a"]}]));
+        assert!(
+            restored
+                .check_group_layer_membership(&complementary)
+                .is_ok()
+        );
+        let error = restored.check_group_layer_membership(&moved).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("layer \"a\" is recorded in groups 0 and 1")
+        );
+    }
+
+    #[test]
+    fn compact_worker_checks_group_names_and_push_geometry() {
+        let worker = serde_json::to_value(Worker::default()).unwrap();
+        assert!(serde_json::from_value::<Worker>(worker.clone()).is_ok());
+        for names in [json!(["a", "a"]), json!([" "])] {
+            let mut malformed = worker.clone();
+            malformed["group_layers"] = json!([[names]]);
+            assert!(serde_json::from_value::<Worker>(malformed).is_err());
+        }
+        for geometry in [json!([0, 2]), json!([32, 0]), json!([u64::MAX, 2])] {
+            let mut malformed = worker.clone();
+            malformed["push_block_geometry"] = geometry;
+            assert!(serde_json::from_value::<Worker>(malformed).is_err());
+        }
+        let mut good = worker;
+        good["group_layers"] = json!([[["a"], null]]);
+        good["push_block_geometry"] = json!([32, 2]);
+        assert!(serde_json::from_value::<Worker>(good).is_ok());
+    }
+
+    #[test]
+    fn worker_observation_rejects_malformed_group_layer_names() {
+        for layer_names in [json!("b"), json!(null), json!(["b", 7])] {
+            let invalid = json!({"cache": {"groups": [{}, {"layer_names": layer_names}]}});
+            assert!(matches!(
+                Worker::observed(&invalid, None),
+                Err(AicError::InvalidEngineConfig(message))
+                    if message == "cache group 1 layer_names must be an array of strings"
+            ));
+        }
+        for layer_names in [json!(["a", "a"]), json!([""]), json!([" "])] {
+            let invalid = json!({"cache": {"groups": [{}, {"layer_names": layer_names}]}});
+            assert!(matches!(
+                Worker::observed(&invalid, None),
+                Err(AicError::InvalidEngineConfig(message))
+                    if message == "cache group 1 layer_names must be unique and nonempty"
+            ));
+        }
+    }
+
+    #[test]
+    fn cross_tp_places_anonymous_workers_against_observed_ranks() {
+        let worker = |name: &str| Worker {
+            backends: vec![name.to_owned()],
+            ..Default::default()
+        };
+        let mut fixed = NixlIdentity {
+            workers: ["a", "b"]
+                .into_iter()
+                .enumerate()
+                .map(|(rank, name)| Worker {
+                    tp_rank: Some(rank as u64),
+                    dp_rank: Some(0),
+                    ..worker(name)
+                })
+                .collect(),
+            phase_width: Some(2),
+            tp_size: Some(2),
+            ..Default::default()
+        };
+        fixed.engines = layout::Deployment::from_workers(&fixed.workers, Some(2), Some(2)).unwrap();
+        let anonymous = |names: &[&str]| {
+            let workers: Vec<_> = names.iter().map(|name| worker(name)).collect();
+            NixlIdentity {
+                phase_width: Some(workers.len() as u64),
+                tp_size: Some(4),
+                rosters: vec![workers.clone()],
+                workers,
+                ..Default::default()
+            }
+        };
+        let balanced = anonymous(&["a", "a", "b", "b"]);
+        let unbalanced = anonymous(&["a", "a", "a", "b"]);
+        let compare = |p: &NixlIdentity, d: &NixlIdentity| {
+            p.worker_mismatch(d, Some(TransferMode::Pull), layout::ALL)
+        };
+        assert!(compare(&fixed, &balanced).is_none());
+        assert_eq!(compare(&fixed, &unbalanced).unwrap().0, "attention_backend");
+        assert_eq!(compare(&unbalanced, &fixed).unwrap().0, "attention_backend");
+        let mut skewed = vec!["a"; 64];
+        skewed[63] = "b";
+        assert_eq!(
+            compare(&fixed, &anonymous(&skewed)).unwrap().0,
+            "attention_backend"
+        );
+        fixed.phase_width = None;
+        for worker in &mut fixed.workers {
+            worker.dp_rank = None;
+        }
+        fixed.engines = layout::Deployment::default();
+        assert_eq!(compare(&fixed, &unbalanced).unwrap().0, "attention_backend");
+        fixed.workers.pop();
+        assert!(compare(&fixed, &anonymous(&["a", "a", "c", "c"])).is_none());
+        assert!(
+            fixed
+                .worker_mismatch(&unbalanced, None, layout::ALL)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cross_tp_routes_require_one_checked_backend() {
+        let worker = |names: &[&str]| Worker {
+            backends: names.iter().map(|name| name.to_ascii_lowercase()).collect(),
+            first_backend_names: Some(names.iter().map(|name| (*name).to_owned()).collect()),
+            ..Default::default()
+        };
+        let roster = |workers: Vec<Worker>| NixlIdentity {
+            phase_width: Some(workers.len() as u64),
+            tp_size: Some(workers.len() as u64),
+            rosters: vec![workers.clone()],
+            workers,
+            ..Default::default()
+        };
+        let narrow = roster(vec![worker(&["A", "B"])]);
+        let mixed = roster(vec![worker(&["A"]), worker(&["B"])]);
+        let common = roster(vec![worker(&["A"]), worker(&["A"])]);
+        let compare = |p: &NixlIdentity, d: &NixlIdentity| {
+            p.worker_mismatch(d, Some(TransferMode::Pull), layout::ALL)
+        };
+        assert!(compare(&narrow, &common).is_none());
+        assert_eq!(compare(&narrow, &mixed).unwrap().0, "attention_backend");
+        assert_eq!(compare(&mixed, &narrow).unwrap().0, "attention_backend");
+        let with_layout = |role: &NixlIdentity| {
+            let mut workers = role.workers.clone();
+            for worker in &mut workers {
+                worker.gpu_cache_layout = Layouts::named("LBHNC");
+            }
+            roster(workers)
+        };
+        assert_eq!(
+            compare(&with_layout(&narrow), &with_layout(&mixed))
+                .unwrap()
+                .0,
+            "attention_backend"
+        );
+        let mut many_dp = roster([vec![worker(&["A"]); 16], vec![worker(&["B"]); 16]].concat());
+        many_dp.tp_size = Some(2);
+        assert_eq!(compare(&narrow, &many_dp).unwrap().0, "attention_backend");
+        let mut unchecked = roster(mixed.workers.clone());
+        unchecked.metadata.enforce_handshake_compat = Some(false);
+        assert!(compare(&narrow, &unchecked).is_none());
+        let fixed = |mut identity: NixlIdentity| {
+            for (rank, worker) in identity.workers.iter_mut().enumerate() {
+                worker.tp_rank = Some(rank as u64);
+            }
+            identity.rosters.clear();
+            identity
+        };
+        let unranked = |identity| {
+            let mut identity = fixed(identity);
+            identity.workers[1].tp_rank = None;
+            identity
+        };
+        let partial_narrow = fixed(roster(narrow.workers.clone()));
+        assert!(compare(&partial_narrow, &unranked(common)).is_none());
+        assert_eq!(
+            compare(&partial_narrow, &unranked(roster(mixed.workers.clone())))
+                .unwrap()
+                .0,
+            "attention_backend"
+        );
+        assert_eq!(
+            compare(&fixed(narrow), &fixed(mixed)).unwrap().0,
+            "attention_backend"
+        );
+    }
+
+    #[test]
+    fn cross_tp_partial_first_backend_handshake_needs_a_route_for_each_unranked_worker() {
+        let worker = |tp_rank, names: &[&str]| Worker {
+            tp_rank,
+            backends: names.iter().map(|name| name.to_ascii_lowercase()).collect(),
+            first_backend_names: Some(names.iter().map(|name| (*name).to_owned()).collect()),
+            gpu_cache_layout: Layouts::named("LBHNC"),
+            host_buffer: Some(false),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        let prefill = |mode| NixlIdentity {
+            tp_size: Some(2),
+            metadata: TransferMetadata {
+                transfer_mode: Some(mode),
+                ..Default::default()
+            },
+            workers: vec![worker(Some(0), &["A", "B"]), worker(Some(1), &["A", "B"])],
+            ..Default::default()
+        };
+        let decode = |second, unranked: &[&str]| NixlIdentity {
+            tp_size: Some(4),
+            workers: vec![
+                worker(Some(0), &["A", "C"]),
+                worker(second, &["A", "C"]),
+                worker(None, unranked),
+            ],
+            ..Default::default()
+        };
+        for mode in [TransferMode::Pull, TransferMode::Push] {
+            let mut prefill = prefill(mode);
+            assert!(
+                prefill
+                    .mismatch(&decode(Some(2), &["A", "B", "C"]))
+                    .is_none()
+            );
+            assert!(prefill.mismatch(&decode(None, &["B", "C"])).is_none());
+            assert_eq!(
+                prefill
+                    .mismatch(&decode(Some(2), &["B", "C"]))
+                    .map(|conflict| conflict.0),
+                Some("attention_backend"),
+                "{mode:?}"
+            );
+            prefill.workers.pop();
+            assert!(prefill.mismatch(&decode(None, &["B", "C"])).is_none());
+        }
+        let packed = |mut role: NixlIdentity| {
+            for worker in &mut role.workers {
+                worker.gpu_cache_layout = Layouts::named("BLHNC");
+                worker.backends = ["a", "b", "c"].map(str::to_owned).to_vec();
+                worker.recorded_backend_sets =
+                    BTreeSet::from([["A", "B", "C"].map(str::to_owned).to_vec()]);
+            }
+            role
+        };
+        assert!(
+            packed(prefill(TransferMode::Push))
+                .mismatch(&packed(decode(Some(2), &["B", "C"])))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cross_tp_partial_pull_needs_one_joint_backend_assignment() {
+        let worker = |tp_rank, names: &[&str]| Worker {
+            tp_rank,
+            backends: names.iter().map(|name| name.to_ascii_lowercase()).collect(),
+            first_backend_names: Some(names.iter().map(|name| (*name).to_owned()).collect()),
+            ..Default::default()
+        };
+        let prefill = |sets: &[&[&str]]| NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(4),
+            workers: sets.iter().map(|names| worker(None, names)).collect(),
+            ..Default::default()
+        };
+        for ranks in [&[0, 2][..], &[0][..], &[][..]] {
+            let decode = NixlIdentity {
+                tp_size: Some(4),
+                phase_width: Some(4),
+                workers: ranks
+                    .iter()
+                    .map(|&rank| worker(Some(rank), &["A", "B", "C"]))
+                    .collect(),
+                ..Default::default()
+            };
+            let compare = |p: &NixlIdentity| {
+                p.worker_mismatch(&decode, Some(TransferMode::Pull), layout::ALL)
+            };
+            assert!(compare(&prefill(&[&["A"], &["B"], &["B", "C"]])).is_none());
+            assert_eq!(
+                compare(&prefill(&[&["A"], &["B"], &["C"]])).unwrap().0,
+                "attention_backend"
+            );
+        }
+        let pinned = NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            workers: vec![worker(Some(0), &["A"]), worker(Some(2), &["B", "C"])],
+            ..Default::default()
+        };
+        assert_eq!(
+            prefill(&[&["B"], &["C"]])
+                .worker_mismatch(&pinned, Some(TransferMode::Pull), layout::ALL)
+                .unwrap()
+                .0,
+            "attention_backend"
+        );
+    }
+
+    #[test]
+    fn cross_tp_partial_pull_couples_backends_and_registration_layouts() {
+        let worker = |tp_rank, backend: &str, host, permute| Worker {
+            tp_rank,
+            backends: vec![backend.to_owned()],
+            gpu_cache_layout: Layouts::named("LBNHC"),
+            kv_cache_layout: Layouts::named(if host { "LBHNC" } else { "LBNHC" }),
+            host_buffer: Some(host),
+            permit_permute: Some(permute),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        let prefill = |rank| NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(2),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            workers: vec![worker(rank, "a", true, true)],
+            ..Default::default()
+        };
+        let decode = |second_permutes| NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            workers: vec![
+                worker(Some(0), "b", false, true),
+                worker(Some(2), "a", false, second_permutes),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            prefill(Some(0)).mismatch(&decode(false)).unwrap().0,
+            "attention_backend"
+        );
+        assert_eq!(
+            prefill(Some(1)).mismatch(&decode(false)).unwrap().0,
+            "kv_cache_layout"
+        );
+        assert!(prefill(None).mismatch(&decode(true)).is_none());
+        assert_eq!(
+            prefill(None).mismatch(&decode(false)).unwrap().0,
+            "attention_backend and kv_cache_layout"
+        );
+        let mut repeated = prefill(None);
+        repeated.phase_width = Some(128);
+        repeated.workers.extend((0..64).map(|dp_rank| Worker {
+            dp_rank: Some(dp_rank),
+            ..worker(None, "b", false, false)
+        }));
+        assert_eq!(
+            repeated.mismatch(&decode(false)).unwrap().0,
+            "attention_backend and kv_cache_layout"
+        );
+        let mut partial = decode(false);
+        partial.workers.pop();
+        assert!(prefill(None).mismatch(&partial).is_none());
+
+        let mut prefill = prefill(None);
+        prefill.workers.push(worker(Some(0), "b", false, true));
+        let mut decode = decode(false);
+        decode.workers[1].tp_rank = None;
+        assert!(prefill.mismatch(&decode).is_some());
+        decode.workers[1].permit_permute = Some(true);
+        assert!(prefill.mismatch(&decode).is_none());
+    }
+
+    #[test]
+    fn cross_tp_partial_push_couples_backends_and_registration_layouts() {
+        let worker = |phase: &str, rank, backend: &str, host| Worker {
+            phase: Some(phase.into()),
+            tp_rank: rank,
+            backends: vec![backend.into()],
+            backend_name_source: Some(BackendNameSource::Declared),
+            gpu_cache_layout: Layouts::named("LBNHC"),
+            kv_cache_layout: Layouts::named(if host { "LBHNC" } else { "LBNHC" }),
+            host_buffer: Some(host),
+            permit_permute: Some(host),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        let prefill = |rank| NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(4),
+            version: Some("0.33.0".into()),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Push),
+                ..Default::default()
+            },
+            workers: vec![worker("prefill", rank, "a", true)],
+            ..Default::default()
+        };
+        let decode = |first_backend| NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            workers: vec![
+                worker("decode", Some(0), first_backend, true),
+                worker("decode", Some(2), "a", false),
+            ],
+            ..Default::default()
+        };
+        let conflicting = decode("b");
+        for rank in [0, 1] {
+            assert!(prefill(Some(rank)).mismatch(&conflicting).is_some());
+        }
+        assert!(prefill(None).mismatch(&decode("a")).is_none());
+        assert_eq!(
+            prefill(None).mismatch(&conflicting).map(|result| result.0),
+            Some("attention_backend and kv_cache_layout")
+        );
+    }
+
+    #[test]
+    fn cross_tp_partial_registrations_must_fit_a_complete_peer_route() {
+        let worker = |phase: &str, host, permute| Worker {
+            phase: Some(phase.into()),
+            gpu_cache_layout: Layouts::named("LBNHC"),
+            kv_cache_layout: Layouts::named(if host { "LBHNC" } else { "LBNHC" }),
+            host_buffer: Some(host),
+            permit_permute: Some(permute),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        for mode in [TransferMode::Pull, TransferMode::Push] {
+            let pull = mode == TransferMode::Pull;
+            let prefill = NixlIdentity {
+                tp_size: Some(2),
+                phase_width: Some(4),
+                version: Some("0.33.0".into()),
+                metadata: TransferMetadata {
+                    transfer_mode: Some(mode),
+                    ..Default::default()
+                },
+                workers: vec![worker("prefill", pull, pull)],
+                ..Default::default()
+            };
+            let decode = |tp, dp, compatible| {
+                let width = tp * dp;
+                let workers: Vec<_> = (0..width)
+                    .map(|index| {
+                        let fits = index < compatible;
+                        let host = !pull && !fits;
+                        worker("decode", host, if pull { fits } else { host })
+                    })
+                    .collect();
+                NixlIdentity {
+                    tp_size: Some(tp),
+                    phase_width: Some(width),
+                    rosters: vec![workers.clone()],
+                    workers,
+                    ..Default::default()
+                }
+            };
+            assert!(prefill.mismatch(&decode(4, 1, 2)).is_none(), "{mode:?}");
+            for (tp, dp, compatible) in [(4, 1, 1), (8, 4, 15)] {
+                assert_eq!(
+                    prefill
+                        .mismatch(&decode(tp, dp, compatible))
+                        .map(|result| result.0),
+                    Some("kv_cache_layout"),
+                    "{mode:?}, TP {tp}, DP {dp}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cross_tp_partial_pull_binds_unranked_receivers_to_a_compatible_route() {
+        let worker = |tp_rank, backend: &str, host| Worker {
+            tp_rank,
+            dp_rank: Some(0),
+            backends: vec![backend.to_owned()],
+            gpu_cache_layout: Layouts::named(if tp_rank.is_none() { "LBHNC" } else { "LBNHC" }),
+            kv_cache_layout: Layouts::named(if host || tp_rank.is_none() {
+                "LBHNC"
+            } else {
+                "LBNHC"
+            }),
+            host_buffer: Some(host),
+            permit_permute: Some(host),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(2),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            workers: vec![worker(Some(0), "a", true), worker(Some(1), "b", false)],
+            ..Default::default()
+        };
+        let decode = |backend| NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            workers: vec![worker(None, backend, false)],
+            ..Default::default()
+        };
+        assert!(prefill.mismatch(&decode("a")).is_none());
+        assert_eq!(
+            prefill.mismatch(&decode("b")).unwrap().0,
+            "attention_backend and kv_cache_layout"
+        );
+    }
+
+    #[test]
+    fn cross_tp_partial_pull_places_packed_member_maps_on_the_backend_route() {
+        let worker = |tp_rank, backend: &str, offset| Worker {
+            tp_rank,
+            backends: vec![backend.into()],
+            gpu_cache_layout: Layouts::named("BLHNC"),
+            packed_mla_members: Some(BTreeMap::from([("layer".into(), (offset, 64))])),
+            use_mla: Some(true),
+            ..Default::default()
+        };
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(2),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            workers: vec![worker(Some(0), "a", 0), worker(Some(1), "b", 64)],
+            ..Default::default()
+        };
+        let decode = |rank, backend, offset| NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            workers: vec![worker(rank, backend, offset)],
+            ..Default::default()
+        };
+        for rank in [0, 2] {
+            assert!(prefill.mismatch(&decode(Some(rank), "a", 64)).is_some());
+        }
+        assert!(prefill.mismatch(&decode(None, "a", 0)).is_none());
+        assert!(prefill.mismatch(&decode(None, "b", 64)).is_none());
+        assert!(prefill.mismatch(&decode(None, "a", 64)).is_some());
+    }
+
+    #[test]
+    fn cross_tp_packed_push_places_supplemental_wire_and_member_map_on_one_route() {
+        let worker = |rank: Option<u64>, backend: &str, offset| Worker {
+            tp_rank: rank,
+            dp_rank: rank.map(|_| 0),
+            backends: vec![backend.to_ascii_lowercase()],
+            backend_name_source: Some(BackendNameSource::Declared),
+            recorded_backend_sets: BTreeSet::from([vec![backend.into()]]),
+            gpu_cache_layout: Layouts::named("BLHNC"),
+            packed_mla_members: Some(BTreeMap::from([("layer".into(), (offset, 64))])),
+            use_mla: Some(true),
+            ..Default::default()
+        };
+        let complete = |tp| {
+            let workers: Vec<_> = (0..tp)
+                .map(|rank| {
+                    if rank < tp / 2 {
+                        worker(Some(rank), "A", 0)
+                    } else {
+                        worker(Some(rank), "B", 64)
+                    }
+                })
+                .collect();
+            NixlIdentity {
+                tp_size: Some(tp),
+                phase_width: Some(tp),
+                version: Some("0.33.0".into()),
+                rosters: vec![workers.clone()],
+                workers,
+                ..Default::default()
+            }
+        };
+        let mut prefill = complete(2);
+        prefill.metadata.transfer_mode = Some(TransferMode::Push);
+        let mut decode = complete(4);
+        decode.workers.push(worker(None, "A", 64));
+        assert_eq!(
+            prefill.mismatch(&decode).map(|m| m.0),
+            Some("attention_backend")
+        );
+        decode.workers[4] = worker(None, "A", 0);
+        assert!(prefill.mismatch(&decode).is_none());
+        decode.workers[4] = worker(None, "B", 64);
+        assert!(prefill.mismatch(&decode).is_none());
+    }
+
+    #[test]
+    fn cross_tp_packed_push_checks_unranked_backend_evidence() {
+        let worker = |rank, layout: Option<&str>, names: &[&str]| Worker {
+            tp_rank: rank,
+            backends: names.iter().map(|name| name.to_ascii_lowercase()).collect(),
+            backend_name_source: Some(BackendNameSource::Declared),
+            recorded_backend_sets: BTreeSet::from([names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect()]),
+            first_backend_names: Some(BTreeSet::from(["A".into()])),
+            gpu_cache_layout: layout.and_then(Layouts::named),
+            ..Default::default()
+        };
+        let prefill = |complete: bool| {
+            let workers = vec![worker(Some(0), None, &["A"]), worker(Some(1), None, &["A"])];
+            NixlIdentity {
+                version: Some("0.33.0".into()),
+                tp_size: Some(2),
+                phase_width: Some(2),
+                metadata: TransferMetadata {
+                    transfer_mode: Some(TransferMode::Push),
+                    ..Default::default()
+                },
+                rosters: complete.then(|| workers.clone()).into_iter().collect(),
+                workers,
+                ..Default::default()
+            }
+        };
+        let decode = |wire: &[&str], packed: bool| {
+            let ranked = |rank| worker(Some(rank), packed.then_some("BLHNC"), &["A"]);
+            NixlIdentity {
+                tp_size: Some(4),
+                phase_width: Some(4),
+                workers: vec![ranked(0), ranked(2), worker(None, None, wire)],
+                ..Default::default()
+            }
+        };
+        for prefill in [prefill(false), prefill(true)] {
+            assert!(prefill.mismatch(&decode(&["A"], true)).is_none());
+            assert!(prefill.mismatch(&decode(&["A", "B"], true)).is_some());
+            assert!(prefill.mismatch(&decode(&["A", "B"], false)).is_none());
+            let physical = |name, minimum_observed| {
+                let mut role = decode(&[name], true);
+                let worker = &mut role.workers[2];
+                worker.backend_name_source = Some(BackendNameSource::StaticContext);
+                worker.first_backend_names = None;
+                worker.backend_selected_names = Some(backend_names::SelectedNames {
+                    minimum_observed,
+                    maximum_unobserved: 1,
+                    class_bounds: None,
+                });
+                role
+            };
+            assert!(prefill.mismatch(&physical("A", 1)).is_none());
+            assert!(prefill.mismatch(&physical("B", 0)).is_none());
+            assert!(prefill.mismatch(&physical("B", 1)).is_some());
+        }
+        let mut wide = prefill(true);
+        wide.tp_size = Some(8);
+        wide.phase_width = Some(32);
+        wide.workers = (0..32)
+            .map(|index| {
+                worker(
+                    None,
+                    Some("BLHNC"),
+                    if index < 15 { &["A"] } else { &["B"] },
+                )
+            })
+            .collect();
+        wide.rosters = vec![wide.workers.clone()];
+        let narrow = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(2),
+            workers: vec![worker(None, None, &["A"])],
+            ..Default::default()
+        };
+        assert_eq!(
+            wide.mismatch(&narrow).map(|result| result.0),
+            Some("attention_backend")
+        );
+    }
+
+    #[test]
+    fn cross_tp_single_head_mla_requires_replicated_token_widths() {
+        let group = |bytes| {
+            serde_json::from_value::<FpmCacheGroup>(json!({
+                "name": "full",
+                "kind": "attention",
+                "num_layers": 1,
+                "block_size_tokens": 64,
+                "page_size_bytes": bytes,
+                "transfer_bytes_per_block": bytes
+            }))
+            .unwrap()
+        };
+        let unknown = NixlIdentity::default();
+        let mla = NixlIdentity {
+            workers: vec![Worker {
+                single_head_mla: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (source, destination) in [(&mla, &unknown), (&unknown, &mla)] {
+            let plan = |width| {
+                crate::replay::CrossTpTransfer::for_observed(
+                    (2, &[group(65536)]),
+                    (4, &[group(width)]),
+                    source,
+                    destination,
+                )
+            };
+            assert!(plan(65536).is_ok());
+            assert!(
+                plan(32768)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("single-head MLA")
+            );
+        }
+    }
+
+    #[test]
+    fn cross_tp_pull_keeps_unranked_backends_with_one_complete_roster() {
+        let worker = |tp_rank, names: &[&str]| Worker {
+            tp_rank,
+            backends: names.iter().map(|name| (*name).to_owned()).collect(),
+            ..Default::default()
+        };
+        let prefill_workers = vec![worker(Some(0), &["a", "b"]), worker(Some(1), &["a", "b"])];
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(2),
+            workers: prefill_workers.clone(),
+            rosters: vec![prefill_workers],
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let decode = |unranked: &[&str]| NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            workers: vec![
+                worker(Some(0), &["a", "c"]),
+                worker(Some(2), &["a", "c"]),
+                worker(None, unranked),
+            ],
+            ..Default::default()
+        };
+        assert!(prefill.mismatch(&decode(&["a", "b", "c"])).is_none());
+        assert_eq!(
+            prefill.mismatch(&decode(&["b", "c"])).unwrap().0,
+            "attention_backend"
+        );
+        let mut prefill = prefill;
+        for worker in &mut prefill.workers {
+            worker.backends.push("c".into());
+        }
+        prefill.rosters[0] = prefill.workers.clone();
+        let unranked = |third: &[&str]| NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            workers: vec![
+                worker(None, &["a"]),
+                worker(None, &["b"]),
+                worker(None, third),
+            ],
+            ..Default::default()
+        };
+        assert!(prefill.mismatch(&unranked(&["a", "b", "c"])).is_none());
+        assert_eq!(
+            prefill.mismatch(&unranked(&["c"])).unwrap().0,
+            "attention_backend"
+        );
+    }
+
+    #[test]
+    fn cross_tp_pull_keeps_phase_less_backends_with_two_complete_rosters() {
+        let worker = |tp_rank, names: &[&str], declared| {
+            let mut worker = Worker {
+                tp_rank,
+                dp_rank: tp_rank.map(|_| 0),
+                backends: names.iter().map(|name| (*name).to_owned()).collect(),
+                ..Default::default()
+            };
+            if declared {
+                worker.backend_name_source = Some(BackendNameSource::Declared);
+                worker.recorded_backend_sets.insert(worker.backends.clone());
+                worker.use_mla = Some(false);
+            }
+            worker
+        };
+        let complete = |tp, backends: &[&str], declared| {
+            let workers: Vec<_> = (0..tp)
+                .map(|rank| worker(Some(rank), backends, declared))
+                .collect();
+            NixlIdentity {
+                tp_size: Some(tp),
+                phase_width: Some(tp),
+                rosters: vec![workers.clone()],
+                workers,
+                ..Default::default()
+            }
+        };
+        for declared in [false, true] {
+            let mut prefill = complete(2, &["a", "b"], declared);
+            prefill.metadata.transfer_mode = Some(TransferMode::Pull);
+            let decode = |names: &[&str]| {
+                let mut role = complete(4, &["a", "c"], declared);
+                role.workers.push(worker(None, names, declared));
+                role
+            };
+            assert!(prefill.mismatch(&decode(&["a", "b", "c"])).is_none());
+            assert_eq!(
+                prefill
+                    .mismatch(&decode(&["b", "c"]))
+                    .map(|result| result.0),
+                Some("attention_backend")
+            );
+        }
+    }
+
+    #[test]
+    fn cross_tp_partial_pull_shares_gpu_order_with_unobserved_senders() {
+        let worker = |tp_rank, backend: &str, host, permute| Worker {
+            tp_rank,
+            backends: vec![backend.into()],
+            backend_name_source: Some(BackendNameSource::Declared),
+            gpu_cache_layout: Layouts::named("LBNHC"),
+            kv_cache_layout: Layouts::named(if host { "LBHNC" } else { "LBNHC" }),
+            host_buffer: Some(host),
+            permit_permute: Some(permute),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        let mut sender = worker(None, "a", false, false);
+        sender.gpu_cache_layout = None;
+        sender.kv_cache_layout = None;
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(2),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            workers: vec![sender],
+            ..Default::default()
+        };
+        let decode = |second_host, second_permute| NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            version: Some("0.33.0".into()),
+            workers: vec![
+                worker(Some(0), "a", true, true),
+                worker(Some(2), "b", second_host, second_permute),
+            ],
+            ..Default::default()
+        };
+        assert!(prefill.mismatch(&decode(true, true)).is_none());
+        assert_eq!(
+            prefill
+                .mismatch(&decode(false, false))
+                .map(|result| result.0),
+            Some("attention_backend and kv_cache_layout")
+        );
+    }
+
+    #[test]
+    fn cross_tp_partial_pull_needs_tp_slots_for_distinct_registrations() {
+        let worker = |backend: &str, host, permute| Worker {
+            backends: vec![backend.into()],
+            backend_name_source: Some(BackendNameSource::Declared),
+            gpu_cache_layout: Layouts::named("LBNHC"),
+            kv_cache_layout: Layouts::named("LBNHC"),
+            host_buffer: host,
+            permit_permute: permute,
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(4),
+            version: Some("0.33.0".into()),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            workers: ["a", "b"]
+                .into_iter()
+                .enumerate()
+                .map(|(rank, backend)| Worker {
+                    tp_rank: Some(rank as u64),
+                    dp_rank: Some(0),
+                    ..worker(backend, Some(false), Some(false))
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut decode = NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(8),
+            workers: vec![
+                worker("a", Some(false), Some(false)),
+                worker("a", Some(false), Some(true)),
+                worker("a", Some(true), Some(false)),
+            ],
+            ..Default::default()
+        };
+        assert!(prefill.mismatch(&decode).is_none());
+        decode.phase_width = Some(4);
+        assert!(prefill.mismatch(&decode).is_some());
+        decode.workers[2] = worker("a", None, Some(false));
+        assert!(prefill.mismatch(&decode).is_none());
+        decode.workers[2] = decode.workers[0].clone();
+        assert!(prefill.mismatch(&decode).is_none());
+
+        // All records allow A on the wire, but each declaration describes a
+        // different worker. Two DP engines provide only four slots on route 0.
+        decode.phase_width = Some(8);
+        decode.workers = (0..5)
+            .map(|i| {
+                let names = vec!["a".into(), format!("aux{i}")];
+                Worker {
+                    backends: names.clone(),
+                    recorded_backend_sets: [names].into_iter().collect(),
+                    ..worker("a", Some(false), Some(false))
+                }
+            })
+            .collect();
+        assert!(prefill.mismatch(&decode).is_some());
+        decode.workers.pop();
+        assert!(prefill.mismatch(&decode).is_none());
+    }
+
+    #[test]
+    fn cross_tp_partial_pull_needs_slots_for_backend_only_declarations() {
+        let declared = |names: &[&str]| {
+            let names: Vec<_> = names.iter().map(|name| (*name).to_owned()).collect();
+            Worker {
+                backends: names.clone(),
+                backend_name_source: Some(BackendNameSource::Declared),
+                recorded_backend_sets: BTreeSet::from([names]),
+                ..Default::default()
+            }
+        };
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(4),
+            workers: vec![
+                Worker {
+                    tp_rank: Some(0),
+                    dp_rank: Some(0),
+                    ..declared(&["a"])
+                },
+                Worker {
+                    tp_rank: Some(1),
+                    dp_rank: Some(0),
+                    ..declared(&["b"])
+                },
+            ],
+            ..Default::default()
+        };
+        let mut decode = NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            workers: vec![
+                declared(&["a", "c"]),
+                declared(&["a", "d"]),
+                declared(&["a", "e"]),
+            ],
+            ..Default::default()
+        };
+        let compare = |decode: &NixlIdentity| {
+            prefill.worker_mismatch(decode, Some(TransferMode::Pull), layout::ALL)
+        };
+        assert!(compare(&decode).is_some());
+        decode.phase_width = None;
+        assert!(compare(&decode).is_none());
+        decode.phase_width = Some(4);
+        decode.workers[2] = decode.workers[0].clone();
+        assert!(compare(&decode).is_none());
+        decode.workers[2] = declared(&["b", "e"]);
+        assert!(compare(&decode).is_none());
+    }
+
+    #[test]
+    fn cross_tp_single_route_uses_the_observed_dp_engines_order() {
+        let choices = || Layouts::from_names(vec!["LBHNC".into(), "LBNHC".into()]);
+        let prefill = NixlIdentity {
+            tp_size: Some(1),
+            phase_width: Some(1),
+            version: Some("0.33.0".into()),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            workers: vec![Worker {
+                gpu_cache_layout: Layouts::named("LBNHC"),
+                kv_cache_layout: Layouts::named("LBHNC"),
+                host_buffer: Some(true),
+                permit_permute: Some(true),
+                use_mla: Some(false),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut decode = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(2),
+            workers: vec![
+                Worker {
+                    tp_rank: Some(0),
+                    dp_rank: Some(0),
+                    gpu_cache_layout: Layouts::named("LBNHC"),
+                    host_buffer: Some(false),
+                    permit_permute: Some(true),
+                    use_mla: Some(false),
+                    ..Default::default()
+                },
+                Worker {
+                    dp_rank: Some(0),
+                    gpu_cache_layout: choices(),
+                    host_buffer: Some(false),
+                    permit_permute: Some(true),
+                    use_mla: Some(false),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(prefill.mismatch(&decode).is_none());
+        decode.workers[1].permit_permute = Some(false);
+        assert!(prefill.mismatch(&decode).is_some());
+    }
+
+    #[test]
+    fn cross_tp_pull_keeps_phase_less_layouts_with_two_complete_rosters() {
+        let both_orders = Layouts::from_names(vec!["BLHNC".into(), "BLNHC".into()]);
+        let worker = |tp_rank, orders: Option<Layouts>| Worker {
+            tp_rank,
+            dp_rank: tp_rank.map(|_| 0),
+            gpu_cache_layout: orders,
+            host_buffer: Some(false),
+            permit_permute: Some(false),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        let complete = |tp, orders: Option<Layouts>| {
+            let workers: Vec<_> = (0..tp)
+                .map(|rank| worker(Some(rank), orders.clone()))
+                .collect();
+            NixlIdentity {
+                tp_size: Some(tp),
+                phase_width: Some(tp),
+                rosters: vec![workers.clone()],
+                workers,
+                ..Default::default()
+            }
+        };
+        let mut prefill = complete(2, both_orders);
+        prefill.metadata.transfer_mode = Some(TransferMode::Pull);
+        let mut decode = complete(4, Layouts::named("BLNHC"));
+        decode.workers.push(worker(None, Layouts::named("BLNHC")));
+        assert!(prefill.mismatch(&decode).is_none());
+        decode.workers[4].gpu_cache_layout = Layouts::named("BLHNC");
+        assert!(prefill.mismatch(&decode).is_some());
+
+        prefill.phase_width = Some(4);
+        prefill.rosters.clear();
+        prefill.workers = vec![Worker::default()];
+        assert_eq!(
+            prefill.mismatch(&decode).map(|m| m.0),
+            Some("kv_cache_layout")
+        );
+        decode.workers[4].gpu_cache_layout = Layouts::named("BLNHC");
+        assert!(prefill.mismatch(&decode).is_none());
+    }
+
+    #[test]
+    fn cross_tp_pull_preserves_folded_first_names_in_supplemental_slots() {
+        let worker = |rank: Option<u64>, name: &str, exact: bool| Worker {
+            tp_rank: rank,
+            dp_rank: rank.map(|_| 0),
+            gpu_cache_layout: Layouts::named("LBNHC"),
+            backends: vec![name.to_ascii_lowercase()],
+            first_backend_names: exact.then(|| BTreeSet::from([name.into()])),
+            ..Default::default()
+        };
+        let complete = |tp, exact| {
+            let workers: Vec<_> = (0..tp)
+                .map(|rank| worker(Some(rank), "FLASH_ATTN", exact))
+                .collect();
+            NixlIdentity {
+                tp_size: Some(tp),
+                phase_width: Some(tp),
+                rosters: vec![workers.clone()],
+                workers,
+                ..Default::default()
+            }
+        };
+        let mut prefill = complete(2, true);
+        prefill.metadata.transfer_mode = Some(TransferMode::Pull);
+        for exact_slot in [true, false] {
+            let mut decode = complete(4, exact_slot);
+            decode.workers.push(worker(None, "flash_attn", false));
+            assert!(prefill.mismatch(&decode).is_none());
+            decode.workers[4] = worker(None, "flashinfer", false);
+            assert_eq!(
+                prefill.mismatch(&decode).map(|m| m.0),
+                Some("attention_backend")
+            );
+            decode.workers[4] = worker(None, "flash_attn", true);
+            assert_eq!(
+                prefill.mismatch(&decode).map(|m| m.0),
+                Some("attention_backend")
+            );
+        }
+        let mut prefill = complete(2, false);
+        prefill.metadata.transfer_mode = Some(TransferMode::Pull);
+        prefill.workers.push(worker(None, "flash_attn", false));
+        assert!(prefill.mismatch(&complete(4, true)).is_none());
+    }
+
+    #[test]
+    fn cross_tp_pull_places_gpu_only_supplemental_registrations_on_gpu_slots() {
+        let complete = |tp, host| {
+            let workers: Vec<_> = (0..tp)
+                .map(|rank| Worker {
+                    tp_rank: Some(rank),
+                    dp_rank: Some(0),
+                    gpu_cache_layout: Layouts::named("BLHNC"),
+                    host_buffer: Some(host),
+                    permit_permute: Some(false),
+                    use_mla: Some(false),
+                    ..Default::default()
+                })
+                .collect();
+            NixlIdentity {
+                tp_size: Some(tp),
+                phase_width: Some(tp),
+                rosters: vec![workers.clone()],
+                workers,
+                ..Default::default()
+            }
+        };
+        let mut prefill = complete(2, false);
+        prefill.metadata.transfer_mode = Some(TransferMode::Pull);
+        for order in [None, Layouts::named("BLHNC")] {
+            let supplemental = Worker {
+                gpu_cache_layout: order,
+                requires_gpu_buffer: true,
+                ..Default::default()
+            };
+            let mut decode = complete(4, true);
+            decode.workers.push(supplemental.clone());
+            assert_eq!(
+                prefill.mismatch(&decode).map(|m| m.0),
+                Some("kv_cache_layout")
+            );
+
+            let mut decode = complete(4, false);
+            decode.workers.push(supplemental);
+            assert!(prefill.mismatch(&decode).is_none());
+        }
+    }
+
+    #[test]
+    fn cross_tp_pull_prunes_impossible_supplemental_layout_on_anonymous_roster() {
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(2),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let registration = |order| Worker {
+            gpu_cache_layout: Layouts::named(order),
+            kv_cache_layout: Layouts::named(order),
+            host_buffer: Some(false),
+            permit_permute: Some(false),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        let workers: Vec<_> = (0..12)
+            .map(|index| Worker {
+                phase: Some("decode".into()),
+                backends: vec![format!("backend-{index}")],
+                ..registration("BLNHC")
+            })
+            .collect();
+        let mut decode = NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(12),
+            metadata: TransferMetadata {
+                enforce_handshake_compat: Some(false),
+                ..Default::default()
+            },
+            workers: workers.clone(),
+            rosters: vec![workers],
+            ..Default::default()
+        };
+        decode.workers.push(registration("BLHNC"));
+        assert_eq!(
+            prefill.mismatch(&decode).map(|m| m.0),
+            Some("kv_cache_layout")
+        );
+        decode.workers[12] = registration("BLNHC");
+        assert!(prefill.mismatch(&decode).is_none());
+    }
+
+    #[test]
+    fn cross_tp_pull_places_supplemental_layout_and_backend_on_one_route() {
+        let worker = |rank: Option<u64>, host, names: &[&str]| Worker {
+            tp_rank: rank,
+            dp_rank: rank.map(|_| 0),
+            gpu_cache_layout: Layouts::named("LBNHC"),
+            kv_cache_layout: Layouts::named(if host { "LBHNC" } else { "LBNHC" }),
+            host_buffer: Some(host),
+            permit_permute: Some(host),
+            use_mla: Some(false),
+            backend_name_source: Some(BackendNameSource::Declared),
+            backends: names.iter().map(|name| (*name).to_owned()).collect(),
+            recorded_backend_sets: [names.iter().map(|name| (*name).to_owned()).collect()]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let complete = |tp| {
+            let workers: Vec<_> = (0..tp)
+                .map(|rank| {
+                    let host = rank < tp / 2;
+                    worker(Some(rank), host, &[if host { "a" } else { "b" }])
+                })
+                .collect();
+            NixlIdentity {
+                tp_size: Some(tp),
+                phase_width: Some(tp),
+                version: Some("0.33.0".into()),
+                workers: workers.clone(),
+                rosters: vec![workers],
+                ..Default::default()
+            }
+        };
+        let mut prefill = complete(2);
+        prefill.metadata.transfer_mode = Some(TransferMode::Pull);
+        let mut decode = complete(4);
+        decode.workers.push(worker(None, true, &["b"]));
+        assert_eq!(
+            prefill.mismatch(&decode).map(|result| result.0),
+            Some("attention_backend")
+        );
+        decode.workers[4] = worker(None, true, &["a", "b"]);
+        assert!(prefill.mismatch(&decode).is_none());
+
+        // The sparse prefill capture supplies no engine. The supplemental
+        // decoder still must match a slot on its own roster.
+        prefill.phase_width = Some(4);
+        prefill.rosters.clear();
+        prefill.workers = vec![Worker::default()];
+        decode.workers = (0..4)
+            .map(|rank| worker(Some(rank), true, &["a"]))
+            .collect();
+        decode.rosters = vec![decode.workers.clone()];
+        decode.workers.push(worker(None, true, &["b"]));
+        assert_eq!(
+            prefill.mismatch(&decode).map(|result| result.0),
+            Some("attention_backend")
+        );
+        decode.workers[4] = worker(None, true, &["a"]);
+        assert!(prefill.mismatch(&decode).is_none());
+    }
+
+    #[test]
+    fn cross_tp_pull_uses_unseen_sender_engines_on_every_route() {
+        let worker = |rank: Option<u64>, layout| Worker {
+            tp_rank: rank,
+            dp_rank: rank.map(|_| 0),
+            gpu_cache_layout: Layouts::named(layout),
+            kv_cache_layout: Layouts::named(layout),
+            host_buffer: Some(false),
+            permit_permute: Some(false),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(4),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            workers: vec![worker(None, "BLHNC")],
+            ..Default::default()
+        };
+        let mut decode = NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(4),
+            version: Some("0.33.0".into()),
+            workers: vec![worker(Some(2), "BLNHC")],
+            ..Default::default()
+        };
+        assert!(prefill.mismatch(&decode).is_some());
+        decode.workers[0] = worker(Some(2), "BLHNC");
+        assert!(prefill.mismatch(&decode).is_none());
+    }
+
+    #[test]
+    fn cross_tp_pull_requires_one_gpu_order_for_an_uncaptured_sender() {
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(2),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let worker = |rank, order| Worker {
+            tp_rank: Some(rank),
+            gpu_cache_layout: Layouts::named(order),
+            kv_cache_layout: Layouts::named(order),
+            host_buffer: Some(false),
+            permit_permute: Some(false),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        let mut decode = NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(8),
+            version: Some("0.33.0".into()),
+            workers: vec![worker(0, "BLHNC"), worker(2, "BLNHC")],
+            ..Default::default()
+        };
+        assert_eq!(
+            prefill.mismatch(&decode).map(|(field, _, _)| field),
+            Some("attention_backend and kv_cache_layout")
+        );
+        decode.workers[1] = worker(2, "BLHNC");
+        assert!(prefill.mismatch(&decode).is_none());
+    }
+
+    #[test]
+    fn cross_tp_partial_pull_requires_one_gpu_order_per_engine() {
+        let prefill = |orders: &[&str]| NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(2),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            workers: ["a", "b"]
+                .into_iter()
+                .enumerate()
+                .map(|(rank, backend)| Worker {
+                    tp_rank: Some(rank as u64),
+                    dp_rank: Some(0),
+                    backends: vec![backend.into()],
+                    gpu_cache_layout: Layouts::from_names(
+                        orders.iter().map(|s| (*s).into()).collect(),
+                    ),
+                    host_buffer: Some(false),
+                    permit_permute: Some(false),
+                    use_mla: Some(false),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let decode = |unranked_order| NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(8),
+            workers: [
+                (Some(2), Some(0), "b", "BLNHC"),
+                (None, None, "a", unranked_order),
+            ]
+            .into_iter()
+            .map(|(tp_rank, dp_rank, backend, order)| Worker {
+                tp_rank,
+                dp_rank,
+                backends: vec![backend.into()],
+                gpu_cache_layout: Layouts::named(order),
+                host_buffer: Some(false),
+                permit_permute: Some(false),
+                use_mla: Some(false),
+                ..Default::default()
+            })
+            .collect(),
+            ..Default::default()
+        };
+        for order in ["BLHNC", "BLNHC"] {
+            assert!(prefill(&[order]).mismatch(&decode("BLHNC")).is_some());
+        }
+        let flexible = prefill(&["BLHNC", "BLNHC"]);
+        assert!(flexible.mismatch(&decode("BLNHC")).is_none());
+        assert_eq!(
+            flexible
+                .mismatch(&decode("BLHNC"))
+                .map(|(field, _, _)| field),
+            Some("attention_backend and kv_cache_layout")
+        );
+        let mut unchecked = decode("BLHNC");
+        unchecked.metadata.enforce_handshake_compat = Some(false);
+        assert_eq!(
+            flexible.mismatch(&unchecked).map(|(field, _, _)| field),
+            Some("kv_cache_layout")
+        );
+        unchecked.workers[1].gpu_cache_layout = Layouts::named("BLNHC");
+        assert!(flexible.mismatch(&unchecked).is_none());
+
+        let mut partial = flexible;
+        partial.workers.pop();
+        assert!(partial.mismatch(&decode("BLNHC")).is_none());
+        assert_eq!(
+            partial.mismatch(&decode("BLHNC")).map(|result| result.0),
+            Some("attention_backend and kv_cache_layout")
+        );
+    }
+
+    #[test]
+    fn cross_tp_partial_pull_checks_dp_less_workers_against_engine_orders() {
+        let worker = |tp_rank, dp_rank, layout, permit_permute| Worker {
+            tp_rank,
+            dp_rank,
+            backends: vec!["a".into()],
+            gpu_cache_layout: Layouts::named(layout),
+            host_buffer: Some(false),
+            permit_permute: Some(permit_permute),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        let mut sender = worker(Some(0), Some(0), "LBNHC", true);
+        sender.host_buffer = Some(true);
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(2),
+            version: Some("0.31.0".into()),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            workers: vec![sender],
+            ..Default::default()
+        };
+        let decode = |tp_rank| NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(8),
+            workers: vec![
+                worker(Some(0), Some(0), "LBNHC", true),
+                worker(Some(0), Some(1), "LBNHC", true),
+                worker(tp_rank, None, "LBHNC", false),
+            ],
+            ..Default::default()
+        };
+        let mismatch = |decode: &NixlIdentity| prefill.mismatch(decode).map(|(field, _, _)| field);
+        for tp_rank in [None, Some(1)] {
+            let mut decode = decode(tp_rank);
+            assert_eq!(
+                mismatch(&decode),
+                Some("attention_backend and kv_cache_layout")
+            );
+            decode.phase_width = Some(12);
+            assert_eq!(mismatch(&decode), None);
+            decode.phase_width = Some(8);
+            decode.workers[1].gpu_cache_layout =
+                Layouts::from_names(vec!["LBHNC".into(), "LBNHC".into()]);
+            assert_eq!(mismatch(&decode), None);
+        }
+        // Each unseen engine supplies only one GPU order.
+        let mut decode = decode(Some(1));
+        decode.workers.push(worker(Some(1), None, "BLHNC", true));
+        decode.phase_width = Some(12);
+        assert_eq!(
+            mismatch(&decode),
+            Some("attention_backend and kv_cache_layout")
+        );
+        decode.phase_width = Some(16);
+        assert_eq!(mismatch(&decode), None);
+        // Three observations use the two unseen engines with different orders.
+        decode.workers.push(worker(Some(0), None, "BLHNC", true));
+        assert_eq!(mismatch(&decode), None);
+    }
+
+    #[test]
+    fn cross_tp_pair_rejects_conflicting_observed_layer_membership() {
+        let worker = |layers: &[&str]| Worker {
+            group_layers: BTreeSet::from([vec![Some(
+                layers.iter().map(|name| (*name).to_owned()).collect(),
+            )]]),
+            ..Default::default()
+        };
+        let mut observed = worker(&["attn.0"]);
+        observed.combine(&worker(&["attn.1"])).unwrap();
+        let prefill = NixlIdentity {
+            workers: vec![observed],
+            ..Default::default()
+        };
+        let decode = NixlIdentity {
+            workers: vec![worker(&["attn.0"])],
+            ..Default::default()
+        };
+        let group = |bytes| {
+            serde_json::from_value::<FpmCacheGroup>(json!({
+                "name": "full", "kind": "attention", "num_layers": 1,
+                "block_size_tokens": 64, "page_size_bytes": bytes,
+                "transfer_bytes_per_block": bytes,
+            }))
+            .unwrap()
+        };
+        let check = |p, d| {
+            crate::replay::CrossTpTransfer::for_observed(
+                (1, &[group(65_536)]),
+                (2, &[group(32_768)]),
+                p,
+                d,
+            )
+        };
+        let missing = NixlIdentity::default();
+        let extra_layer = NixlIdentity {
+            workers: vec![worker(&["attn.0", "attn.1"])],
+            ..Default::default()
+        };
+        assert!(check(&decode, &missing).is_ok());
+        assert!(check(&missing, &decode).is_ok());
+        for error in [
+            check(&prefill, &decode).unwrap_err(),
+            check(&extra_layer, &missing).unwrap_err(),
+            check(&missing, &extra_layer).unwrap_err(),
+        ] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("matching cache group layer memberships")
+            );
+        }
     }
 
     #[test]

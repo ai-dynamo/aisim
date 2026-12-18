@@ -1153,6 +1153,17 @@ No upstream method body is copied. The identified upstream revisions have no
 root NOTICE file. The repository's Apache-2.0 LICENSE supplies the license
 text, and no upstream source file is vendored.
 
+`crates/core/src/replay/cross_tp.rs` adapts shard and block-ratio rules from
+the following vLLM files at `5a6706eb7264f6906bc32e39863abf7625d59605`.
+The source is copyright contributors to the vLLM project and licensed under
+Apache-2.0. The Rust replay model modifies these rules to price link work.
+The grouped NIXL identity checks in `crates/core/src/perfmodel/fpm/nixl.rs`
+also follow the CSA-linear and Push block-geometry checks in `validation.py`.
+
+- https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/utils.py
+- https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py
+- https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/v1/nixl/validation.py
+
 The Rust pool checks in `crates/core/src/perfmodel/fpm/nixl/roster.rs` adapt the scheduler group and hash block rules in [`vllm/v1/core/kv_cache_utils.py`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/kv_cache_utils.py) and the kernel block mapping in [`vllm/v1/worker/utils.py`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/worker/utils.py). Both files are copyright the contributors to the vLLM project and use Apache-2.0.
 
 The vLLM 0.32.0 GPU allocation checks in `crates/core/src/perfmodel/fpm/nixl/roster.rs` and `python/aisim/collector/fpm_forward/runtime_observations.py`, and their cases in `python/aisim/tests/unit/collector/test_runtime_observations.py`, adapt the kernel-block selection and dense-page requirements of the tagged V1 and V2 GPU model runners. The upstream files are copyright the contributors to the vLLM project and use Apache-2.0. [V1 GPU model runner](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/worker/gpu_model_runner.py) · [V2 GPU model runner](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/worker/gpu/model_runner.py#L665-L674) · [V2 cache initialization](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/worker/gpu/attn_utils.py#L395-L425) · [HiSparse GPU and host allocation](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/hisparse/binding.py#L80-L100) · [Allocation and block selection](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/worker/utils.py) · [Cache views](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/kv_cache_interface.py).

@@ -680,6 +680,12 @@ explicit `unavailable_reason`. Malformed runner provenance fails before report
 output with a diagnostic naming the invalid field. These are the executed estimator's values, not the
 requested `auto` mode. The same fields appear in saved `prediction.json`.
 
+Predictions with [grouped cross-TP handoffs](../replay/engine/kv-transfer.md#grouped-cross-tp)
+include `kv_transfer_provenance` when positive prefill bandwidth enables rank-pair timing.
+It records the prefill and decode attention TP sizes, the maximum rank-pair count,
+the modeled block ratio, and the transfer byte widths. Zero or missing prefill bandwidth
+uses scalar handoff timing and omits the field.
+
 <a id="prediction-details"></a>
 
 ### Prediction details
