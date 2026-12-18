@@ -466,8 +466,9 @@ def test_bash_trace_redacts_private_arguments_and_embedded_values(value, locale)
 
 @pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
 @pytest.mark.parametrize("value", ["\x1b", "é\x01", "sample'quote", r"sample\path"])
-def test_bash_ansi_c_argument_redacts_its_escaped_private_value(locale, value):
-    from collector.fpm_forward.private_inputs import redact
+@pytest.mark.parametrize("redactor", ["redact", "redact_ansi_c_words"])
+def test_bash_ansi_c_argument_redacts_its_escaped_private_value(locale, value, redactor):
+    from collector.fpm_forward import private_inputs
 
     def quote(word):
         return subprocess.run(
@@ -488,7 +489,8 @@ def test_bash_ansi_c_argument_redacts_its_escaped_private_value(locale, value):
         assert re.fullmatch(r"\$'(?:\\.|[^'\\])*'", whole)
 
     def sanitize(text):
-        return redact(text, {"SAMPLE_LABEL": value})
+        values = {"SAMPLE_LABEL": value} if redactor == "redact" else (value,)
+        return getattr(private_inputs, redactor)(text, values)
 
     if standalone_ansi:
         assert sanitize(whole) == "<redacted>"

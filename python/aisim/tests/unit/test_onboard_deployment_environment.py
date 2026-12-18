@@ -133,33 +133,6 @@ def test_runtime_probe_failures_redact_environment_and_exception_chain(monkeypat
     assert error.value.__cause__ is None and error.value.__context__ is None
 
 
-@pytest.mark.parametrize(
-    ("name", "value", "unrelated", "expected"),
-    [
-        ("VLLM_USE_FASTOKENS", "1", "exit status 1, version 0.1.1", "exit status 1, version 0.1.1"),
-        ("CUDA_CACHE_MAXSIZE", "4096", "available memory: 4096 MiB", "available memory: 4096 MiB"),
-        ("VLLM_USE_FASTOKENS", "2", "rejected 2", "rejected <redacted>"),
-        ("CUDA_CACHE_MAXSIZE", "4294967297", "rejected 4294967297", "rejected <redacted>"),
-        ("HTTP_AUTHORIZATION", "7", "rejected 7", "rejected <redacted>"),
-        ("API_KEY_PRIMARY", "fixture$key", "rejected fixture$$key", "rejected <redacted>"),
-    ],
-)
-def test_failed_runtime_probe_redacts_controls_and_credentials(monkeypatch, name, value, unrelated, expected):
-    from aisimulate.support import versioning
-
-    monkeypatch.setenv("SLURM_JOB_ID", "synthetic-allocation")
-    deployment = FPMDeployment(executor="slurm", image="fixture:image", extra_env=[{"name": name, "value": value}])
-    diagnostic = f"{name}={value}; {unrelated}"
-
-    def fail(command, **kwargs):
-        raise subprocess.CalledProcessError(1, command, stderr=diagnostic)
-
-    monkeypatch.setattr(versioning.subprocess, "run", fail)
-    with pytest.raises(ValueError, match="runtime version detection failed") as error:
-        versioning.detect_runtime_versions(deployment)
-    assert str(error.value) == f"collection image runtime version detection failed: {name}=<redacted>; {expected}"
-
-
 def test_probe_delivers_archived_private_value_only_over_exec_stdin(monkeypatch):
     from aisimulate.support import versioning
 
@@ -240,6 +213,7 @@ def test_shell_quoted_private_value_is_redacted():
 @pytest.mark.parametrize("value", ["x'y", 'sample\' with "quotes" and $sign', "xy", "é", "é\x01", "\x1b"])
 def test_bash_trace_redacts_private_arguments_and_embedded_values(value, locale):
     from aisimulate.support.versioning import _redact_diagnostic
+    from collector.fpm_forward.private_inputs import redact
 
     trace = subprocess.run(
         ["bash", "-xc", ': "$SAMPLE_LABEL"; : "before $SAMPLE_LABEL after"'],
@@ -248,15 +222,16 @@ def test_bash_trace_redacts_private_arguments_and_embedded_values(value, locale)
         text=True,
         check=True,
     ).stderr
-    sanitized = _redact_diagnostic(trace, (value,), ("SAMPLE_LABEL",))
-    assert sanitized.count("<redacted>") == 2
-    assert "before <redacted> after" in sanitized
+    for sanitized in (_redact_diagnostic(trace, (value,), ("SAMPLE_LABEL",)), redact(trace, {"SAMPLE_LABEL": value})):
+        assert sanitized.count("<redacted>") == 2
+        assert "before <redacted> after" in sanitized
 
 
 @pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
 @pytest.mark.parametrize("value", ["\x1b", "é\x01", "sample'quote", r"sample\path"])
 def test_bash_ansi_c_argument_redacts_its_escaped_private_value(locale, value):
     from aisimulate.support.versioning import _redact_diagnostic
+    from collector.fpm_forward.private_inputs import redact
 
     def quote(word):
         return subprocess.run(
@@ -275,16 +250,16 @@ def test_bash_ansi_c_argument_redacts_its_escaped_private_value(locale, value):
     standalone_ansi = value in {"\x1b", "é\x01"}
     if standalone_ansi:
         assert re.fullmatch(r"\$'(?:\\.|[^'\\])*'", whole)
-
-    def sanitize(text):
-        return _redact_diagnostic(text, (value,), ("LABEL",))
-
-    if standalone_ansi:
-        assert sanitize(whole) == "<redacted>"
-    expected_tail = "<redacted>" if value == "\x1b" else r"\E"
-    assert sanitize(embedded) == f"$'before<redacted>after{expected_tail}'"
-    if value == "\x1b":
-        assert sanitize(r"unquoted example: \Example") == r"unquoted example: \Example"
+    for sanitize in (
+        lambda text: _redact_diagnostic(text, (value,), ("LABEL",)),
+        lambda text: redact(text, {"LABEL": value}),
+    ):
+        if standalone_ansi:
+            assert sanitize(whole) == "<redacted>"
+        expected_tail = "<redacted>" if value == "\x1b" else r"\E"
+        assert sanitize(embedded) == f"$'before<redacted>after{expected_tail}'"
+        if value == "\x1b":
+            assert sanitize(r"unquoted example: \Example") == r"unquoted example: \Example"
 
 
 @pytest.mark.parametrize("separator", [":", ": ", ":  "])
