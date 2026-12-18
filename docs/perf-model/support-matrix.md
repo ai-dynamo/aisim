@@ -160,6 +160,13 @@ builder cannot express the requested identity; it does not authorize probing a
 simpler topology. Missing data, incompatible configurations, build failures,
 and query failures remain distinct.
 
+A checked-in aggregate row retained from an earlier source identity whose
+model/system/backend/version combination the current support-matrix generator no
+longer enumerates is published as `NON_CURRENT`. It keeps its source SHA and
+diagnostic, but the page never presents it as a current result or derives `PASS`
+from it; regenerating that shard under a current source identity replaces the
+status.
+
 GLM-5.3-Flash build-time rejections of unsupported parallelism, non-native
 checkpoint precision, or backends outside vLLM/SGLang are `SDK_UNREPRESENTABLE`.
 The backend rejection describes AISim's modeling coverage; it does not

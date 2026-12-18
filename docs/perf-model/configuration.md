@@ -18,7 +18,17 @@ parallelism, SGLang `--attn-cp-size` / vLLM `-pcp`; extra attention ranks, so
 `tp * attention_dp * cp_size == moe_tp_size * moe_ep_size`) and `dcp`
 (decode context parallelism, vLLM `-dcp` / SGLang `--dcp-size`; stripes the
 decode KV cache across the existing TP ranks and adds no GPUs). Both default to
-one and stay out of the serialized identity when unset.
+one and stay out of the serialized identity when unset. The canonical config
+requires `moe_tp_size` and `moe_ep_size` together: setting exactly one is
+rejected (`moe_tp_size and moe_ep_size must be configured together`), and when
+both are set the attention width must equal their product. An unsharded
+canonical identity records both as unset, which resolves to `1x1`. The SDK KV
+estimator (`estimate_kv_cache`) is more permissive: it infers one omitted width
+from the attention width and rejects an omitted pair above width one (see
+[GPU memory and cache capacity](memory.md#kv-cache-capacity-reservation)). Dense
+topologies never use these widths, so an explicit value is kept and an omitted
+one stays `1`; the exception is a dense Gemma 4 topology, where `moe_ep_size`
+must be omitted or `1` (expert parallelism is rejected).
 
 ```python
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
