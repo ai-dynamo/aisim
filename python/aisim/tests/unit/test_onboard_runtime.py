@@ -5626,6 +5626,49 @@ def test_v2_glm_receipts_before_group_layers_preserve_measured_widths(tmp_path, 
     assert runtime._matches_finalized_resources(final, draft, observations, {}, manifest)
 
 
+@pytest.mark.parametrize("historical", [False, True])
+def test_v2_push_receipts_preserve_the_recorded_block_geometry(tmp_path, capsys, monkeypatch, historical):
+    from aisim import _runtime
+    from aisim.support import runtime
+    from aisim.support.finalization import _finalized_resources
+
+    # Collection imports exclude serving connectors. Simulate the native
+    # projection of a serving capture while exercising the actual receipt writer.
+    native_projection = _runtime.nixl_worker_observations
+
+    def push_projection(*args, **kwargs):
+        workers = json.loads(native_projection(*args, **kwargs))
+        for worker in workers:
+            worker["push_block_geometry"] = [16, 1]
+        return json.dumps(workers)
+
+    monkeypatch.setattr(_runtime, "nixl_worker_observations", push_projection)
+    project = runtime._worker_observations
+    with monkeypatch.context() as writer:
+        if historical:
+            writer.setattr(
+                runtime,
+                "_worker_observations",
+                lambda *args, **kwargs: project(*args, **{**kwargs, "include_push_block_geometry": False}),
+            )
+        _, _, draft, _ = _imported(tmp_path, capsys)
+        observations = [runtime.verify_runtime_profile(draft)["resources"]]
+        manifest = {"observation_provenance": "source_references_v2"}
+        archived, _ = _finalized_resources(draft, observations, manifest, source_references=True)
+
+    snapshots = [runtime.runtime_probe_manifest(draft)["nixl_observation"]]
+    snapshots.extend(json.loads(cell["runtime_memory"]["provenance"]) for cell in manifest["cell_observations"])
+    for snapshot in snapshots:
+        assert {tuple(row.get("push_block_geometry", ())) for row in snapshot["worker_observations"]} == (
+            {()} if historical else {(16, 1)}
+        )
+    assert runtime.verify_runtime_profile(draft)["status"] == "complete"
+    final = draft.model_copy(deep=True)
+    deployment = final.profile_deployment()
+    deployment.resources = type(deployment.resources).model_validate(archived)
+    assert runtime._matches_finalized_resources(final, draft, observations, {}, manifest)
+
+
 @pytest.mark.parametrize("omit", [None, "include_mla_region_sizes", "include_page_or_query_geometry"])
 def test_draft_preserves_prior_mla_gpu_page_projection(tmp_path, capsys, monkeypatch, omit):
     from aisim.support import runtime

@@ -2905,6 +2905,41 @@ fn grouped_cross_tp_handoff_prices_each_rank_link() {
 }
 
 #[test]
+fn grouped_cross_tp_warm_remote_read_includes_state_and_missing_token_pages() {
+    let mut config = grouped_glm_disagg_config("0.33.0", false);
+    config.tensor_parallel_sizes = (1, 2);
+    config.prefill_args.kv_transfer_timing_mode = KvTransferTimingMode::DestinationMissing;
+    config.decode_args.enable_prefix_caching = true;
+    config.decode_args.prefix_match_unit = Some(2176);
+    config.prefill_args.kv_cache_groups[0].transfer_bytes_per_block = Some(64);
+    config.decode_args.kv_cache_groups[0].transfer_bytes_per_block = Some(32);
+    for args in [&mut config.prefill_args, &mut config.decode_args] {
+        // Replicated state totals 64 bytes per decode rank.
+        for (group, bytes) in args.kv_cache_groups[1..].iter_mut().zip([32, 8, 8, 8, 8]) {
+            group.transfer_bytes_per_block = Some(bytes);
+        }
+    }
+    let requests = [
+        request(1, 5000, 2, 0.0),
+        request(2, 5000, 2, 1000.0),
+        request(3, 2177, 2, 2000.0),
+    ];
+    let (_, stats) = run_trace_collect(&config, requests.to_vec(), None, 1.0);
+    let expected = [3 * 32 + 64, 32 + 64, 0];
+    for (request, bytes) in requests.iter().zip(expected) {
+        assert_eq!(
+            stats.destination_transfer_units[&request.uuid.unwrap()],
+            bytes
+        );
+    }
+    let delays = grouped_glm_transfer_ms(&config, &requests);
+    for (delay, bytes) in delays.into_iter().zip(expected) {
+        // Both receivers use the same source link. A complete local resume has no payload.
+        assert!((delay - (2 * bytes) as f64 / 1e6).abs() < 1e-9, "{delay}");
+    }
+}
+
+#[test]
 fn grouped_cross_tp_replicated_state_reaches_every_decode_rank() {
     use super::super::cross_tp::CrossTpTransfer;
     use crate::engine::HandoffTransferTiming;

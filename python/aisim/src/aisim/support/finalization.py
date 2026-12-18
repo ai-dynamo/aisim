@@ -203,6 +203,7 @@ def _merge_resources(
     include_class_bounds: bool = True,
     include_transfer_widths: bool = True,
     include_group_layers: bool = True,
+    include_push_block_geometry: bool = True,
     include_packed_members: bool = True,
     include_packed_group_count: bool = True,
     include_page_or_query_geometry: bool = True,
@@ -303,6 +304,7 @@ def _merge_resources(
                     include_class_bounds=include_class_bounds,
                     include_transfer_widths=include_transfer_widths,
                     include_group_layers=include_group_layers,
+                    include_push_block_geometry=include_push_block_geometry,
                     include_packed_members=include_packed_members,
                     include_packed_group_count=include_packed_group_count,
                     include_page_or_query_geometry=include_page_or_query_geometry,
@@ -408,6 +410,8 @@ def _finalized_resources(
         or not all(_old_worker_projection(rows, ("transfer_widths",)) for rows in saved_workers),
         include_group_layers=not saved_workers
         or not all(_old_worker_projection(rows, ("group_layers",)) for rows in saved_workers),
+        include_push_block_geometry=not saved_workers
+        or not all(_old_worker_projection(rows, ("push_block_geometry",)) for rows in saved_workers),
     )
     if source.profile_deployment().resources.cache_layout != "linear" or probe is None:
         return merged, merged

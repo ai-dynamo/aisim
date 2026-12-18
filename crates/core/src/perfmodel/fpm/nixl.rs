@@ -258,6 +258,10 @@ enum TransferMode {
 
 impl TransferMode {
     fn configured(config: &Value) -> Option<Self> {
+        Self::configured_or(config, None)
+    }
+
+    fn configured_or(config: &Value, fallback: Option<Self>) -> Option<Self> {
         let transfer = &config["kv_transfer_config"];
         // An explicitly configured external module overrides vLLM's connector registry.
         if !matches!(
@@ -269,9 +273,10 @@ impl TransferMode {
         ) {
             return None;
         }
-        match transfer["kv_connector"].as_str()? {
-            "NixlConnector" | "NixlPullConnector" => Some(Self::Pull),
-            "NixlPushConnector" => Some(Self::Push),
+        match transfer["kv_connector"].as_str() {
+            Some("NixlConnector" | "NixlPullConnector") => Some(Self::Pull),
+            Some("NixlPushConnector") => Some(Self::Push),
+            None if transfer["kv_connector"].is_null() => fallback,
             _ => None,
         }
     }
@@ -740,7 +745,10 @@ impl Worker {
     }
 
     fn observed(rank: &Value, architecture: Option<&str>) -> Result<Self, AicError> {
-        Self::observed_with_version(rank, architecture, rank["runtime"]["version"].as_str())
+        let mut worker =
+            Self::observed_with_version(rank, architecture, rank["runtime"]["version"].as_str())?;
+        worker.record_push_blocks(rank, None);
+        Ok(worker)
     }
 
     fn observed_with_version(
@@ -867,14 +875,6 @@ impl Worker {
             return Err(conflict("kv_cache_layout"));
         }
         let layout = named.or(physical);
-        if metadata.transfer_mode == Some(TransferMode::Push)
-            && layout
-                .as_ref()
-                .is_some_and(|layout| layout.names().iter().all(|order| order.starts_with('L')))
-        {
-            metadata.push_block_geometry =
-                Self::observed_push_blocks(rank, groups.map(Vec::as_slice));
-        }
         let mut worker = Self {
             metadata,
             tp_rank: rank["tp_rank"].as_u64(),
@@ -918,8 +918,23 @@ impl Worker {
         Ok(worker)
     }
 
-    fn observed_push_blocks(rank: &Value, groups: Option<&[Value]>) -> Option<(u64, u64)> {
-        let groups = groups?;
+    fn record_push_blocks(&mut self, rank: &Value, envelope_mode: Option<TransferMode>) {
+        let mode = self
+            .metadata
+            .transfer_mode
+            .or_else(|| TransferMode::configured_or(&rank["resolved_config"], envelope_mode));
+        if mode == Some(TransferMode::Push)
+            && self
+                .gpu_cache_layout
+                .as_ref()
+                .is_some_and(|layout| layout.names().iter().all(|order| order.starts_with('L')))
+        {
+            self.metadata.push_block_geometry = Self::observed_push_blocks(rank);
+        }
+    }
+
+    fn observed_push_blocks(rank: &Value) -> Option<(u64, u64)> {
+        let groups = rank.pointer("/cache/groups")?.as_array()?;
         let kernels = rank
             .pointer("/cache/model_runner/kernel_block_sizes")?
             .as_array()?;
@@ -1931,6 +1946,8 @@ impl NixlIdentity {
         previous_layouts: bool,
     ) -> Result<Vec<Worker>, AicError> {
         let source = envelope.filter(|entry| roster::identified_source(entry));
+        let envelope_mode =
+            envelope.and_then(|entry| TransferMode::configured(&entry["runtime_settings"]));
         let field = |row: &'a Value, key: &str| {
             row[key]
                 .as_str()
@@ -2016,7 +2033,6 @@ impl NixlIdentity {
             let mut worker = Worker::observed_with_version(row, architecture, installed)?;
             if previous_layouts {
                 worker.group_layers.clear();
-                worker.metadata.push_block_geometry = None;
             } else if source.is_some() {
                 worker.transfer_widths = transfer_widths::observed(row);
             }
@@ -2108,6 +2124,7 @@ impl NixlIdentity {
                     worker.gpu_cache_layout = Some(layout.clone());
                 }
                 if !previous_layouts {
+                    worker.record_push_blocks(row, envelope_mode);
                     worker.kv_cache_layout = worker.registration_layout();
                     let order = layout::possible_gpu(&worker);
                     if worker.single_head_mla {
@@ -3676,12 +3693,12 @@ impl NixlIdentity {
         {
             return Some(("transfer_mode", format!("{a:?}"), format!("{b:?}")));
         }
-        if mode == Some(TransferMode::Push)
-            && let (Some(a), Some(b)) = (
-                self.metadata.push_block_geometry,
-                decode.metadata.push_block_geometry,
-            )
-            && a != b
+        // Compact captures may retain Push geometry without retaining the
+        // envelope's connector and handshake options.
+        if let (Some(a), Some(b)) = (
+            self.metadata.push_block_geometry,
+            decode.metadata.push_block_geometry,
+        ) && a != b
         {
             return Some((
                 "NIXL Push kernel block geometry",
@@ -7244,8 +7261,8 @@ mod tests {
 
     #[test]
     fn push_compares_observed_kernel_block_geometry() {
-        let observe = |tp, kernel, connector, order, tokens_per_state| {
-            let rank = json!({
+        let rank = |kernel, connector, order, tokens_per_state| {
+            json!({
                 "resolved_config": {
                     "cache_config": {"kv_cache_layout": order},
                     "kv_transfer_config": {"kv_connector": connector}
@@ -7260,7 +7277,10 @@ mod tests {
                     }],
                     "model_runner": {"kernel_block_sizes": kernel},
                 }
-            });
+            })
+        };
+        let observe = |tp, kernel, connector, order, tokens_per_state| {
+            let rank = rank(kernel, connector, order, tokens_per_state);
             let worker = Worker::observed(&rank, None).unwrap();
             let compact = serde_json::to_value(worker).unwrap();
             let worker: Worker = serde_json::from_value(compact).unwrap();
@@ -7296,6 +7316,70 @@ mod tests {
         assert!(
             ordinary(2, json!([32]), pull)
                 .mismatch(&ordinary(4, json!([64]), pull))
+                .is_none()
+        );
+
+        let envelope = json!({"runtime_settings": {
+            "kv_transfer_config": {"kv_connector": push}
+        }});
+        let scheduler = json!({
+            "kind": "scheduler", "phase": "decode", "dp_rank": 0,
+            "resolved_config": {"cache_config": {"kv_cache_layout": "LBNHC"}}
+        });
+        let projected = |kernel, connector: Option<&'static str>| {
+            let mut row = rank(kernel, connector.unwrap_or(push), "LBNHC", 1);
+            row["phase"] = json!("decode");
+            row["dp_rank"] = json!(0);
+            let config = row["resolved_config"].as_object_mut().unwrap();
+            config.remove("cache_config");
+            if connector.is_none() {
+                config.insert("kv_transfer_config".into(), json!({
+                    "kv_connector_module_path": "vllm.distributed.kv_transfer.kv_connector.v1.nixl"
+                }));
+            }
+            let workers = NixlIdentity::project_workers(
+                [&scheduler, &row].into_iter(),
+                None,
+                Some(&envelope),
+                None,
+                false,
+            )
+            .unwrap();
+            let mut identity = NixlIdentity {
+                tp_size: Some(4),
+                ..Default::default()
+            };
+            identity
+                .observation(
+                    &json!({"worker_observations": workers}),
+                    None,
+                    Capture::Full,
+                    false,
+                    None,
+                )
+                .unwrap();
+            identity
+                .select("decode", None, None, None, None, false)
+                .unwrap();
+            identity
+        };
+        let projected_prefill = projected(json!([32]), None);
+        assert_eq!(
+            projected_prefill
+                .mismatch(&projected(json!([64]), None))
+                .unwrap()
+                .0,
+            "NIXL Push kernel block geometry"
+        );
+        assert!(
+            projected_prefill
+                .mismatch(&projected(json!([32]), None))
+                .is_none()
+        );
+        assert!(
+            projected(json!([64]), Some(pull))
+                .metadata
+                .push_block_geometry
                 .is_none()
         );
     }

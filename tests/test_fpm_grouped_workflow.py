@@ -5708,6 +5708,7 @@ def test_grouped_pd_recommendation_replays_every_candidate(
         worker["parallelism"] = {"preset": "default"}
         worker["kv_cache"]["prefix_caching"] = prefill_cache if name == "prefill" else decode_cache
     raw["optimization"] = {"constraints": {"max_candidate_gpus": 4}}
+    # Replay all four compatible TP pairs, including both unequal-TP directions.
     raw["optimizer"] = {"algorithm": "random", "max_trials": 4, "parallelism": 1}
     path = tmp_path / "recommend.yaml"
     path.write_text(yaml.safe_dump(raw))

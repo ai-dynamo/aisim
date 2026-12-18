@@ -226,6 +226,8 @@ impl CrossTpTransfer {
                 p_token_bytes.saturating_mul(shards)
             }
         } else {
+            // GroupedTransferRules includes one running block per state
+            // group in every remote read. A fully local resume reports zero.
             let mut bytes = (destination_bytes as u64).saturating_sub(d_state);
             if ratio > 1 {
                 let source_pages = p_token_bytes / self.prefill_token_block_bytes;
