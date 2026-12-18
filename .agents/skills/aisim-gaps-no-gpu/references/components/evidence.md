@@ -44,7 +44,7 @@ reproduction of the prediction.
   host-cost dataset revision. Read those at the commit that predicted:
   `python/aisim/src/aisim_core/data/op_latency_pin.json` and `host_cost_pin.json`, unless the run
   set `AISIM_OP_LATENCY_DATASET` or `AISIM_HOST_COST_DATASET`. `AISIM_OP_LATENCY_LOCAL`,
-  `AISIM_HOST_COST_LOCAL` or a systems root (`systems_paths`, `AICONFIGURATOR_SYSTEMS_PATH`) read a
+  `AISIM_HOST_COST_LOCAL` or a systems root (`systems_paths`, `AISIM_SYSTEMS_PATH`) read a
   local directory instead, which has no revision. `aisim data status` lists the cached
   revisions. A case-by-case reproduction at those revisions makes them reproduced at your pins
   ([claims](../../SKILL.md#claims)); otherwise label them inferred.

@@ -79,7 +79,7 @@ Bayesian optimizer in `aisim recommend`, run `python3 -m pip install 'aisim[sear
 
 Since 0.15.0, AISim downloads the default operation database from [`ai-dynamo/aisim-data`](https://huggingface.co/datasets/ai-dynamo/aisim-data) on first use. It selects the revision pinned in the release, verifies file hashes and caches the results. The wheel still includes separate [DeepSeek V4.1 operator profiles](python/aisim/src/aisim_core/systems/profiles/dsv41/README.md).
 
-If your code read `aisim_core/systems/data` inside the installed package, use `--systems-paths`, `AICONFIGURATOR_SYSTEMS_PATH` or a composed root instead.
+If your code read `aisim_core/systems/data` inside the installed package, use `--systems-paths`, `AISIM_SYSTEMS_PATH` or a composed root instead.
 
 The first prediction downloads about 241 MiB of operation data and needs network
 access. Later runs reuse the cache. Use a [Hugging Face token](#hugging-face-token) to avoid rate
@@ -98,7 +98,7 @@ limits. Choose when the data arrives:
 For an offline or air-gapped host, prefetch once while connected, copy the cache
 directory, then run with `AISIM_DATA_OFFLINE=1 AISIM_DATA_CACHE=<copy>`. The cache holds
 the operation data and the Hugging Face model configs. Roots you
-supply with `--systems-paths` or `AICONFIGURATOR_SYSTEMS_PATH` never download
+supply with `--systems-paths` or `AISIM_SYSTEMS_PATH` never download
 anything. The [CLI reference](docs/reference/cli.md#default-operation-data) lists
 every setting, and [Choose how data arrives](docs/reference/cli.md#init-status-clear)
 covers `init`, `status` and `clear`.

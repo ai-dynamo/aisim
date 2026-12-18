@@ -127,7 +127,7 @@ published default:
 
 | Data | Read locally with |
 | --- | --- |
-| Op tables | `AISIM_OP_LATENCY_LOCAL=<dir>` on a complete dataset-layout tree (the pinned tables plus the re-collected ones; it replaces the pinned dataset), or a composed systems root in `systems_paths` or `AICONFIGURATOR_SYSTEMS_PATH`, built the way the [consumer check](../aisim-onboard-op-data-collect/SKILL.md#8-verify-that-aisim-consumes-the-data) of `aisim-onboard-op-data-collect` builds it |
+| Op tables | `AISIM_OP_LATENCY_LOCAL=<dir>` on a complete dataset-layout tree (the pinned tables plus the re-collected ones; it replaces the pinned dataset), or a composed systems root in `systems_paths` or `AISIM_SYSTEMS_PATH`, built the way the [consumer check](../aisim-onboard-op-data-collect/SKILL.md#8-verify-that-aisim-consumes-the-data) of `aisim-onboard-op-data-collect` builds it |
 | Host CPU overhead | set `engine.tokenization` and `engine.extra_cpu_overhead` in the config from the new measurement; or, through the Python API, `AISIM_HOST_COST_LOCAL=<dir>` plus `prediction_to_replay_spec(config, cpu_overhead_endpoint=..., cpu_overhead_host_cpu=...)` (the AgentX accuracy harness: `--serving-host-cpu`). `aisim predict` alone reads no host-cost data ([measured CPU overhead](../../../docs/replay/engine/README.md#measured-cpu-overhead)) |
 | FPM profile | `AISIM_DATA_LOCAL=<dir>` with `AISIM_DATA_CATEGORIES=fpm`, or its systems root in `systems_paths` |
 

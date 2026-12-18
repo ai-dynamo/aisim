@@ -138,6 +138,8 @@ def run(args):
         AISIM_DATA_OFFLINE="1",
         AIC_ALLOW_UNLISTED_VERSIONS="1",
         AISIM_DATA_CACHE=str(work / "empty-cache"),
+        # Both names: a checkout archived before the rename reads only the second.
+        AISIM_SYSTEMS_PATH=str(source / "aisim_core/systems"),
         AICONFIGURATOR_SYSTEMS_PATH=str(source / "aisim_core/systems"),
     )
     env = {**os.environ, **settings}

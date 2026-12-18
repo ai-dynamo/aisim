@@ -71,7 +71,8 @@ Rust tests read the same systems directory. Export its path before `cargo test`.
 The script reuses the cache or downloads the pinned dataset on first use.
 
 ```bash
-export AICONFIGURATOR_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"
+unset AICONFIGURATOR_SYSTEMS_PATH
+export AISIM_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"
 cargo test --workspace
 ```
 

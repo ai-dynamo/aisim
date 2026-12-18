@@ -687,6 +687,10 @@ def _ensure_category(out: EnsuredData, category: str, pin: DataPin, transport: T
             loader, category, root, entry, out.config, output_dir, isolate_roots="op-latency" in out.datasets
         )
     except (LoaderError, ValueError) as exc:
+        from aisim_core.sdk.systems_env import ConflictingSystemsPathError
+
+        if isinstance(exc, ConflictingSystemsPathError):
+            raise  # conflicting input roots are not a dataset verification failure
         raise MissingDataError(
             f"{category} data {entry.configuration_id} in {where} failed verification: {exc}",
             selection=selection,
@@ -963,11 +967,12 @@ def _load(
             sources = list(config.get("systems_paths") or ())
             if not isolate_roots:
                 from aisim_core.sdk.perf_database import explicit_systems_paths
+                from aisim_core.sdk.systems_env import systems_path_from_env
 
                 # FPM-only pins must work on a cold offline cache. Overlay only intentionally configured op-data
                 # sources; an earlier default-dataset lookup must not silently add operation tables or policies.
                 active = explicit_systems_paths()
-                env_root = os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
+                env_root = systems_path_from_env() if active is None else None
                 if active is None and env_root is not None and not env_root.strip():
                     raise ValueError("systems_paths entries must be nonempty strings")
                 # Environment roots are literal paths, unlike the SDK's

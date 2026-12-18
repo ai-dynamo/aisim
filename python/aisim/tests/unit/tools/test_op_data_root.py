@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 import pytest
@@ -42,7 +44,7 @@ def composed(tmp_path, monkeypatch):
 
     root = tmp_path / "composed"
     (root / "data").mkdir(parents=True)
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     monkeypatch.setattr(default_systems, "default_systems_path", lambda **_: str(root))
     return root
 
@@ -54,9 +56,55 @@ def test_default_root_is_the_composed_dataset_not_the_source_tree(op_data_root_m
 
 
 def test_environment_root_and_explicit_flag_take_precedence(op_data_root_module, composed, tmp_path, monkeypatch):
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path / "env"))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(tmp_path / "env"))
     assert op_data_root_module.op_data_root() == tmp_path / "env" / "data"
     assert op_data_root_module.op_data_root(tmp_path / "flag") == tmp_path / "flag"
+
+
+@pytest.mark.parametrize("name", ["AISIM_SYSTEMS_PATH", "AICONFIGURATOR_SYSTEMS_PATH"])
+def test_empty_environment_root_fails_without_fetching_default_data(op_data_root_module, monkeypatch, name):
+    import aisim_core.data.default_systems as default_systems
+
+    for variable in ("AISIM_SYSTEMS_PATH", "AICONFIGURATOR_SYSTEMS_PATH"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv(name, "")
+
+    def unexpected_default():
+        pytest.fail("an explicitly empty root must not compose or download default data")
+
+    monkeypatch.setattr(default_systems, "default_systems_path", unexpected_default)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        with pytest.raises(ValueError, match="systems path.*empty"):
+            op_data_root_module.op_data_root()
+    assert op_data_root_module.op_data_root("explicit/data") == Path("explicit/data")
+
+
+@pytest.mark.parametrize("name", ["AISIM_SYSTEMS_PATH", "AICONFIGURATOR_SYSTEMS_PATH"])
+@pytest.mark.parametrize("older_install", [False, True])
+def test_data_checks_read_the_environment_root_without_a_current_aisim(tmp_path, monkeypatch, name, older_install):
+    """Isolate Python imports with ``-S -I``, keeping runtime settings such as the runner's LD_LIBRARY_PATH."""
+    if older_install:
+        sdk = tmp_path / "aisim_core" / "sdk"
+        sdk.mkdir(parents=True)
+        (sdk.parent / "__init__.py").touch()
+        (sdk / "__init__.py").touch()
+    for variable in ("AISIM_SYSTEMS_PATH", "AICONFIGURATOR_SYSTEMS_PATH"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv(name, str(tmp_path / "env"))
+    script = (
+        "import sys, warnings; "
+        f"sys.path[:0] = [{str(PERF_DATABASE)!r}, {str(tmp_path)!r}]; "
+        "warnings.simplefilter('always', FutureWarning); "
+        "import op_data_root; "
+        "assert 'aisim_core' not in sys.modules; "  # importing the tool must not need the package either
+        "op_data_root.op_data_root(); "
+        "print(op_data_root.op_data_root())"
+    )
+    result = subprocess.run([sys.executable, "-S", "-I", "-c", script], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(tmp_path / "env" / "data")
+    assert result.stderr.count("FutureWarning:") == int(name == "AICONFIGURATOR_SYSTEMS_PATH")
 
 
 def test_prediction_gate_discovers_combos_in_the_composed_root(composed, monkeypatch):

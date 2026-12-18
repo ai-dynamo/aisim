@@ -225,7 +225,7 @@ def test_cached_engine_handle_mirrors_database_systems_root(_handle_cache_harnes
         return "{}"
 
     monkeypatch.setattr(core_engine, "build_engine_spec_json", capturing_build)
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", "/env/root")
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", "/env/root")
 
     database.systems_root = "/custom/root"
     rust_engine_step._cached_engine_handle(model("mirrored"), database)
@@ -235,7 +235,7 @@ def test_cached_engine_handle_mirrors_database_systems_root(_handle_cache_harnes
     rust_engine_step._cached_engine_handle(model("fallback"), database)
     assert captured[-1] == "/env/root"
 
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH")
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH")
     systems_root = tmp_path / "systems"
     systems_root.mkdir()
     monkeypatch.setattr(
@@ -244,7 +244,34 @@ def test_cached_engine_handle_mirrors_database_systems_root(_handle_cache_harnes
     )
     rust_engine_step._cached_engine_handle(model("sdk-default"), database)
     assert captured[-1] == str(systems_root)
-    assert "AICONFIGURATOR_SYSTEMS_PATH" not in os.environ
+    assert "AISIM_SYSTEMS_PATH" not in os.environ
+
+
+def test_cached_engine_handle_falls_back_to_the_deprecated_root_name(_handle_cache_harness, monkeypatch) -> None:
+    """A database without a root of its own takes the environment's under the old name too, with the one
+    warning, and two names that disagree stop the compile."""
+    from aisim_core.sdk import engine as core_engine
+    from aisim_core.sdk import systems_env
+
+    model, database, _ = _handle_cache_harness
+    captured: list = []
+
+    def capturing_build(model, **kwargs):
+        captured.append(kwargs["systems_path"])
+        return "{}"
+
+    monkeypatch.setattr(core_engine, "build_engine_spec_json", capturing_build)
+    monkeypatch.setattr(systems_env, "_warned", False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", "/old/root")
+    with pytest.warns(FutureWarning, match="set AISIM_SYSTEMS_PATH instead"):
+        rust_engine_step._cached_engine_handle(model("old-name"), database)
+    assert captured == ["/old/root"]
+
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", "/new/root")
+    with pytest.raises(ValueError, match="AISIM_SYSTEMS_PATH.*AICONFIGURATOR_SYSTEMS_PATH"):
+        rust_engine_step._cached_engine_handle(model("disagree"), database)
+    assert captured == ["/old/root"]
 
 
 def _dense_model() -> SimpleNamespace:
@@ -815,12 +842,12 @@ def test_engine_config_preserves_distinct_humming_moe_identity():
 
 def test_configure_data_roots_passes_systems_path_through(tmp_path, monkeypatch) -> None:
     """Rust reads parquet directly, so the wrapper just hands its
-    ``AICONFIGURATOR_SYSTEMS_PATH`` through unchanged to the Rust crate."""
+    ``AISIM_SYSTEMS_PATH`` through unchanged to the Rust crate."""
     systems_root = tmp_path / "systems"
     systems_root.mkdir(parents=True)
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(systems_root))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(systems_root))
     rust_engine_step._configure_default_data_roots()
-    assert Path(os.environ["AICONFIGURATOR_SYSTEMS_PATH"]) == systems_root
+    assert Path(os.environ["AISIM_SYSTEMS_PATH"]) == systems_root
 
 
 # ---- ForwardPassPerfModel wrapper (PR #1152, re-platformed onto the PyO3 core) ----
@@ -2681,7 +2708,7 @@ def test_unset_roots_expand_unless_a_dataset_is_pinned(monkeypatch, tmp_path, pi
 
     root = tmp_path / "default-systems"
     root.mkdir()
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
 
     def compose(*args, **kwargs):
