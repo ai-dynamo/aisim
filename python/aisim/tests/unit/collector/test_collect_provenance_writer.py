@@ -11,6 +11,8 @@ calls it: checkpoint reading, table/status derivation, and the existing-sidecar
 merge path (including the legacy-tier merge guard).
 """
 
+import ctypes
+import errno
 import hashlib
 import json
 import logging
@@ -1129,6 +1131,76 @@ def test_atomic_checkpoint_replace_failure_preserves_previous_document(tmp_path,
     assert json.loads(checkpoint_path.read_text(encoding="utf-8")) == {"attempted": ["old"]}
     assert (tmp_path / ".checkpoint.json.tmp").is_file()
     assert list(tmp_path.glob(".checkpoint.json.*.tmp")) == []
+
+
+class _NoReplaceRefusingLibc:
+    """C library stand-in whose no-replace rename fails with EINVAL, as Lustre's does."""
+
+    def __init__(self):
+        def refuse(*_args):
+            ctypes.set_errno(errno.EINVAL)
+            return -1
+
+        self.renameat2 = refuse
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="EINVAL means a refused flag only on Linux")
+def test_checkpoint_writer_publishes_and_replaces_when_filesystem_refuses_noreplace(tmp_path, monkeypatch):
+    monkeypatch.setattr(ctypes, "CDLL", lambda *_args, **_kwargs: _NoReplaceRefusingLibc())
+    checkpoint_path = tmp_path / "checkpoint.json"
+
+    collect_mod._atomic_write_json(checkpoint_path, {"attempted": ["first"]})
+    collect_mod._atomic_write_json(checkpoint_path, {"attempted": ["first", "second"]})
+
+    assert json.loads(checkpoint_path.read_text(encoding="utf-8")) == {"attempted": ["first", "second"]}
+    assert checkpoint_path.stat().st_nlink == 1
+    assert not (tmp_path / ".checkpoint.json.tmp.previous").exists()
+    # The retired document stays behind as the reusable reservation, as with renameat2().
+    assert (tmp_path / ".checkpoint.json.tmp").stat().st_nlink == 1
+    snapshot = collect_mod._checkpoint_snapshot(
+        checkpoint_path,
+        None,
+        context_path=checkpoint_path,
+        capture_contents=True,
+    )
+    assert json.loads(snapshot.contents) == {"attempted": ["first", "second"]}
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="EINVAL means a refused flag only on Linux")
+def test_checkpoint_writer_fails_closed_after_interrupted_link_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(ctypes, "CDLL", lambda *_args, **_kwargs: _NoReplaceRefusingLibc())
+    checkpoint_path = tmp_path / "checkpoint.json"
+    reservation_name = ".checkpoint.json.tmp"
+
+    class ProcessKilled(BaseException):
+        pass
+
+    real_unlink = os.unlink
+
+    def die_between_link_and_unlink(path, *args, **kwargs):
+        if path == reservation_name:
+            raise ProcessKilled
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", die_between_link_and_unlink)
+    with pytest.raises(ProcessKilled):
+        collect_mod._atomic_write_json(checkpoint_path, {"attempted": ["first"]})
+    monkeypatch.setattr(os, "unlink", real_unlink)
+
+    # Both names now share one inode. Resume still reads the published document,
+    # but the next write refuses to reuse a temporary that has a second link.
+    reservation_path = tmp_path / reservation_name
+    assert reservation_path.stat().st_ino == checkpoint_path.stat().st_ino
+    snapshot = collect_mod._checkpoint_snapshot(
+        checkpoint_path,
+        None,
+        context_path=checkpoint_path,
+        capture_contents=True,
+    )
+    assert json.loads(snapshot.contents) == {"attempted": ["first"]}
+    with pytest.raises(RuntimeError, match="temporary changed before reuse"):
+        collect_mod._atomic_write_json(checkpoint_path, {"attempted": ["first", "second"]})
+    assert json.loads(checkpoint_path.read_text(encoding="utf-8")) == {"attempted": ["first"]}
 
 
 @pytest.mark.parametrize("operation", ["tag", "close"])
