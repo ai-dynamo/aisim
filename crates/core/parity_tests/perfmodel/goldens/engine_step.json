@@ -659,140 +659,140 @@
     "minimax-m25-b200-sglang-isl1024-osl2": {
       "agg": {
         "values": {
-          "agg_request": 77.65692693856066,
-          "agg_tpot": 26.32438201307141,
-          "agg_ttft": 51.33254492548925
+          "agg_request": 72.82860105056066,
+          "agg_tpot": 24.68766137307141,
+          "agg_ttft": 48.14093967748925
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 56.503,
-          "disagg_tpot": 8.749,
+          "disagg_request": 54.735,
+          "disagg_tpot": 6.981,
           "disagg_ttft": 47.754
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 26.309110824156853
+          "mixed_step": 24.672310824156853
         }
       },
       "static": {
         "values": {
           "static_ctx": 24.118,
-          "static_gen": 6.854,
-          "static_total": 30.971999999999998
+          "static_gen": 5.217,
+          "static_total": 29.334999999999997
         }
       }
     },
     "minimax-m25-b200-vllm-empirical": {
       "agg": {
         "values": {
-          "agg_request": 107.93990632676807,
-          "agg_tpot": 24.536426506714385,
-          "agg_ttft": 83.40347982005369
+          "agg_request": 104.46170632676808,
+          "agg_tpot": 22.899626506714387,
+          "agg_ttft": 81.5620798200537
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 51.654,
-          "disagg_tpot": 7.696,
+          "disagg_request": 49.886,
+          "disagg_tpot": 5.928,
           "disagg_ttft": 43.958
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 24.536426506714385
+          "mixed_step": 22.899626506714384
         }
       },
       "static": {
         "values": {
           "static_ctx": 22.201,
-          "static_gen": 8.172,
-          "static_total": 30.373
+          "static_gen": 6.535,
+          "static_total": 28.736
         }
       }
     },
     "minimax-m25-b200-vllm-isl1024-osl2": {
       "agg": {
         "values": {
-          "agg_request": 112.27734248225111,
-          "agg_tpot": 26.57757293282405,
-          "agg_ttft": 85.69976954942706
+          "agg_request": 109.05131277432963,
+          "agg_tpot": 25.059441305566885,
+          "agg_ttft": 83.99187146876275
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 55.958,
-          "disagg_tpot": 7.889,
+          "disagg_request": 54.19,
+          "disagg_tpot": 6.121,
           "disagg_ttft": 48.069
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 26.57757293282405
+          "mixed_step": 25.05944130556688
         }
       },
       "static": {
         "values": {
           "static_ctx": 24.277,
-          "static_gen": 6.262,
-          "static_total": 30.539
+          "static_gen": 4.625,
+          "static_total": 28.902
         }
       }
     },
     "minimax-m25-b200-vllm-sampled-prefix": {
       "agg": {
         "values": {
-          "agg_request": 169.0009220610482,
-          "agg_tpot": 18.207875574982815,
-          "agg_ttft": 96.16941976111693
+          "agg_request": 160.6125125250482,
+          "agg_tpot": 16.571123190982817,
+          "agg_ttft": 94.32801976111693
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 97.784,
-          "disagg_tpot": 7.891,
+          "disagg_request": 90.712,
+          "disagg_tpot": 6.123,
           "disagg_ttft": 66.22
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 35.898187239363644
+          "mixed_step": 34.261466599363644
         }
       },
       "static": {
         "values": {
           "static_ctx": 52.644,
-          "static_gen": 25.695,
-          "static_total": 78.339
+          "static_gen": 19.148,
+          "static_total": 71.792
         }
       }
     },
     "minimax-m25-b200-vllm-shape-decode-heavy": {
       "agg": {
         "values": {
-          "agg_request": 492.8853608743707,
-          "agg_tpot": 6.670989600461425,
-          "agg_ttft": 72.61301604530092
+          "agg_request": 387.9304043143707,
+          "agg_tpot": 5.034266480461426,
+          "agg_ttft": 70.77161604530092
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 522.167,
-          "disagg_tpot": 7.891,
+          "disagg_request": 410.783,
+          "disagg_tpot": 6.123,
           "disagg_ttft": 25.034
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 14.944903151378597
+          "mixed_step": 13.308103151378596
         }
       },
       "static": {
         "values": {
           "static_ctx": 12.643,
-          "static_gen": 388.609,
-          "static_total": 401.25199999999995
+          "static_gen": 285.49,
+          "static_total": 298.13300000000004
         }
       }
     },
@@ -813,15 +813,15 @@
     "minimax-m25-nvfp4-h200-vllm-hybrid-xprofile": {
       "agg": {
         "values": {
-          "agg_request": 215.5426022454098,
-          "agg_tpot": 75.17298929195753,
-          "agg_ttft": 140.36961295345225
+          "agg_request": 212.06440224540978,
+          "agg_tpot": 73.53618929195754,
+          "agg_ttft": 138.52821295345225
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 154.701,
-          "disagg_tpot": 11.101,
+          "disagg_request": 152.933,
+          "disagg_tpot": 9.333,
           "disagg_ttft": 143.6
         }
       },
@@ -831,36 +831,36 @@
       "static": {
         "values": {
           "static_ctx": 72.526,
-          "static_gen": 8.463,
-          "static_total": 80.98899999999999
+          "static_gen": 6.826,
+          "static_total": 79.35199999999999
         }
       }
     },
     "minimax-m27-b200-vllm-isl1024-osl2": {
       "agg": {
         "values": {
-          "agg_request": 112.27734248225111,
-          "agg_tpot": 26.57757293282405,
-          "agg_ttft": 85.69976954942706
+          "agg_request": 109.05131277432963,
+          "agg_tpot": 25.059441305566885,
+          "agg_ttft": 83.99187146876275
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 55.958,
-          "disagg_tpot": 7.889,
+          "disagg_request": 54.19,
+          "disagg_tpot": 6.121,
           "disagg_ttft": 48.069
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 26.57757293282405
+          "mixed_step": 25.05944130556688
         }
       },
       "static": {
         "values": {
           "static_ctx": 24.277,
-          "static_gen": 6.262,
-          "static_total": 30.539
+          "static_gen": 4.625,
+          "static_total": 28.902
         }
       }
     },
@@ -1203,91 +1203,91 @@
     "qwen3-235b-a22b-b200-sglang-cp8": {
       "mixed": {
         "values": {
-          "mixed_step": 42.56855203660751
+          "mixed_step": 40.08695203660751
         }
       }
     },
     "qwen3-235b-a22b-b200-vllm-empirical": {
       "agg": {
         "values": {
-          "agg_request": 159.98137995897213,
-          "agg_tpot": 35.47359056892807,
-          "agg_ttft": 124.50778939004407
+          "agg_request": 154.70797995897215,
+          "agg_tpot": 32.99199056892807,
+          "agg_ttft": 121.71598939004409
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 74.885,
-          "disagg_tpot": 11.763,
+          "disagg_request": 72.206,
+          "disagg_tpot": 9.084,
           "disagg_ttft": 63.122
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 35.47359056892807
+          "mixed_step": 32.99199056892807
         }
       },
       "static": {
         "values": {
           "static_ctx": 31.88,
-          "static_gen": 9.061,
-          "static_total": 40.941
+          "static_gen": 6.58,
+          "static_total": 38.46
         }
       }
     },
     "qwen3-235b-a22b-b200-vllm-hybrid-xprofile": {
       "agg": {
         "values": {
-          "agg_request": 144.32663152717362,
-          "agg_tpot": 28.106650130434645,
-          "agg_ttft": 116.21998139673897
+          "agg_request": 139.05323152717364,
+          "agg_tpot": 25.625050130434644,
+          "agg_ttft": 113.42818139673898
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 58.072,
-          "disagg_tpot": 9.994,
+          "disagg_request": 55.392,
+          "disagg_tpot": 7.314,
           "disagg_ttft": 48.078
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 28.106650130434645
+          "mixed_step": 25.625050130434644
         }
       },
       "static": {
         "values": {
           "static_ctx": 24.282,
-          "static_gen": 272.323,
-          "static_total": 296.60499999999996
+          "static_gen": 269.841,
+          "static_total": 294.123
         }
       }
     },
     "qwen3-235b-a22b-b200-vllm-hybrid-xquant": {
       "agg": {
         "values": {
-          "agg_request": 286.3677443003028,
-          "agg_tpot": 94.94952672955425,
-          "agg_ttft": 191.41821757074854
+          "agg_request": 281.0943443003028,
+          "agg_tpot": 92.46792672955425,
+          "agg_ttft": 188.62641757074854
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 197.81,
-          "disagg_tpot": 17.261,
+          "disagg_request": 195.13,
+          "disagg_tpot": 14.581,
           "disagg_ttft": 180.549
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 94.94952672955425
+          "mixed_step": 92.46792672955425
         }
       },
       "static": {
         "values": {
           "static_ctx": 91.187,
-          "static_gen": 12.908,
-          "static_total": 104.095
+          "static_gen": 10.427,
+          "static_total": 101.614
         }
       }
     },
@@ -1308,168 +1308,168 @@
     "qwen3-235b-b200-sglang-adp8-etp4ep2": {
       "agg": {
         "values": {
-          "agg_request": 288.8204040582233,
-          "agg_tpot": 97.90522171465197,
-          "agg_ttft": 190.91518234357133
+          "agg_request": 281.5031320856519,
+          "agg_tpot": 95.42479053750911,
+          "agg_ttft": 186.07834154814276
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 206.105,
-          "disagg_tpot": 20.833,
+          "disagg_request": 203.428,
+          "disagg_tpot": 18.156,
           "disagg_ttft": 185.272
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 97.83442382936825
+          "mixed_step": 95.35282382936825
         }
       },
       "static": {
         "values": {
           "static_ctx": 93.572,
-          "static_gen": 15.403,
-          "static_total": 108.97500000000001
+          "static_gen": 12.922,
+          "static_total": 106.494
         }
       }
     },
     "qwen3-30b-a3b-b200-vllm-isl1024-osl2": {
       "agg": {
         "values": {
-          "agg_request": 67.97882816913427,
-          "agg_tpot": 11.660625020769066,
-          "agg_ttft": 56.31820314836521
+          "agg_request": 65.28602816913427,
+          "agg_tpot": 10.393425020769067,
+          "agg_ttft": 54.892603148365204
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 24.158,
-          "disagg_tpot": 4.768,
+          "disagg_request": 22.79,
+          "disagg_tpot": 3.4,
           "disagg_ttft": 19.39
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 11.660625020769066
+          "mixed_step": 10.393425020769067
         }
       },
       "static": {
         "values": {
           "static_ctx": 9.792,
-          "static_gen": 3.926,
-          "static_total": 13.718
+          "static_gen": 2.658,
+          "static_total": 12.45
         }
       }
     },
     "qwen3-30b-a3b-b60-vllm-scan-coverage": {
       "agg": {
         "values": {
-          "agg_request": 363.06971567185485,
-          "agg_tpot": 131.90508338922265,
-          "agg_ttft": 231.16463228263223
+          "agg_request": 361.6412884779975,
+          "agg_tpot": 130.63788338922268,
+          "agg_ttft": 231.0034050887748
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 283.632,
-          "disagg_tpot": 19.844,
+          "disagg_request": 282.271,
+          "disagg_tpot": 18.483,
           "disagg_ttft": 263.788
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 135.78121124198853
+          "mixed_step": 134.51401124198853
         }
       },
       "static": {
         "values": {
           "static_ctx": 133.227,
-          "static_gen": 9.784,
-          "static_total": 143.011
+          "static_gen": 8.517,
+          "static_total": 141.744
         }
       }
     },
     "qwen3-32b-b200-trtllm-shape-prefill-heavy": {
       "agg": {
         "values": {
-          "agg_request": 325.6261653691423,
-          "agg_tpot": 110.38175097259061,
-          "agg_ttft": 215.2444143965517
+          "agg_request": 320.6421560799995,
+          "agg_tpot": 108.69225629830491,
+          "agg_ttft": 211.94989978169457
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 219.985,
-          "disagg_tpot": 6.446,
+          "disagg_request": 218.161,
+          "disagg_tpot": 4.622,
           "disagg_ttft": 213.539
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 110.25481152499175
+          "mixed_step": 108.56521152499175
         }
       },
       "static": {
         "values": {
           "static_ctx": 107.848,
-          "static_gen": 5.838,
-          "static_total": 113.68599999999999
+          "static_gen": 4.148,
+          "static_total": 111.996
         }
       }
     },
     "qwen3-32b-b200-vllm-empirical": {
       "agg": {
         "values": {
-          "agg_request": 99.91150328586713,
-          "agg_tpot": 19.911295663937473,
-          "agg_ttft": 80.00020762192966
+          "agg_request": 96.32110328586714,
+          "agg_tpot": 18.221695663937474,
+          "agg_ttft": 78.09940762192966
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 41.175,
-          "disagg_tpot": 6.572,
+          "disagg_request": 39.351,
+          "disagg_tpot": 4.748,
           "disagg_ttft": 34.603
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 19.911295663937473
+          "mixed_step": 18.22169566393747
         }
       },
       "static": {
         "values": {
           "static_ctx": 17.476,
-          "static_gen": 6.038,
-          "static_total": 23.514
+          "static_gen": 4.348,
+          "static_total": 21.823999999999998
         }
       }
     },
     "qwen3-32b-b200-vllm-isl1024-osl2": {
       "agg": {
         "values": {
-          "agg_request": 101.17716433305787,
-          "agg_tpot": 20.506900862615467,
-          "agg_ttft": 80.6702634704424
+          "agg_request": 97.58676433305787,
+          "agg_tpot": 18.81730086261547,
+          "agg_ttft": 78.7694634704424
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 41.675,
-          "disagg_tpot": 6.116,
+          "disagg_request": 39.85,
+          "disagg_tpot": 4.291,
           "disagg_ttft": 35.559
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 20.506900862615467
+          "mixed_step": 18.81730086261547
         }
       },
       "static": {
         "values": {
           "static_ctx": 17.959,
-          "static_gen": 5.699,
-          "static_total": 23.658
+          "static_gen": 4.01,
+          "static_total": 21.969
         }
       }
     },
@@ -1490,21 +1490,21 @@
     "qwen3-32b-gb200-vllm-power": {
       "agg": {
         "values": {
-          "agg_request": 96.36512260764266,
-          "agg_tpot": 18.242410638890668,
-          "agg_ttft": 78.122711968752
+          "agg_request": 93.0968366458832,
+          "agg_tpot": 16.704393715709745,
+          "agg_ttft": 76.39244293017346
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 36.719,
-          "disagg_tpot": 6.375,
+          "disagg_request": 34.895,
+          "disagg_tpot": 4.551,
           "disagg_ttft": 30.344
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 18.242410638890668
+          "mixed_step": 16.704393715709745
         }
       },
       "static": {
@@ -1512,346 +1512,346 @@
           "static_ctx": 15.325,
           "static_ctx_energy": 0.0,
           "static_ctx_power": 0.0,
-          "static_gen": 5.98,
+          "static_gen": 4.29,
           "static_gen_energy": 0.0,
           "static_gen_power": 0.0,
-          "static_total": 21.305
+          "static_total": 19.615
         }
       }
     },
     "qwen35-27b-b200-sglang-isl1024-osl2": {
       "agg": {
         "values": {
-          "agg_request": 51.792380999633096,
-          "agg_tpot": 17.556739321909525,
-          "agg_ttft": 34.23564167772357
+          "agg_request": 50.54637004649024,
+          "agg_tpot": 17.13436272762381,
+          "agg_ttft": 33.41200731886643
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 37.504,
-          "disagg_tpot": 4.517,
+          "disagg_request": 37.047,
+          "disagg_tpot": 4.06,
           "disagg_ttft": 32.987
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 17.541896485572913
+          "mixed_step": 17.119496485572913
         }
       },
       "static": {
         "values": {
           "static_ctx": 16.66,
-          "static_gen": 4.004,
-          "static_total": 20.664
+          "static_gen": 3.581,
+          "static_total": 20.241
         }
       }
     },
     "qwen35-27b-b200-sglang-lanes-trtllm-mha": {
       "agg": {
         "values": {
-          "agg_request": 49.76251015653088,
-          "agg_tpot": 16.868647510688433,
-          "agg_ttft": 32.89386264584245
+          "agg_request": 48.516499203388015,
+          "agg_tpot": 16.446270916402717,
+          "agg_ttft": 32.0702282869853
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 36.232,
-          "disagg_tpot": 4.408,
+          "disagg_request": 35.776,
+          "disagg_tpot": 3.952,
           "disagg_ttft": 31.824
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 16.854301093848886
+          "mixed_step": 16.431901093848886
         }
       },
       "static": {
         "values": {
           "static_ctx": 16.072,
-          "static_gen": 3.904,
-          "static_total": 19.976
+          "static_gen": 3.482,
+          "static_total": 19.554
         }
       }
     },
     "qwen35-27b-b200-trtllm-isl1024-osl2": {
       "agg": {
         "values": {
-          "agg_request": 60.13583008810166,
-          "agg_tpot": 20.38502714850904,
-          "agg_ttft": 39.750802939592624
+          "agg_request": 58.889819134958785,
+          "agg_tpot": 19.962650554223316,
+          "agg_ttft": 38.92716858073547
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 43.623,
-          "disagg_tpot": 4.865,
+          "disagg_request": 43.166,
+          "disagg_tpot": 4.408,
           "disagg_ttft": 38.758
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 20.38846679124495
+          "mixed_step": 19.96606679124495
         }
       },
       "static": {
         "values": {
           "static_ctx": 19.575,
-          "static_gen": 4.4,
-          "static_total": 23.975
+          "static_gen": 3.978,
+          "static_total": 23.553
         }
       }
     },
     "qwen35-27b-b200-vllm-isl1024-osl2": {
       "agg": {
         "values": {
-          "agg_request": 96.74944598805038,
-          "agg_tpot": 18.423268700258998,
-          "agg_ttft": 78.32617728779138
+          "agg_request": 95.85184598805036,
+          "agg_tpot": 18.000868700258994,
+          "agg_ttft": 77.85097728779137
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 39.15,
-          "disagg_tpot": 4.664,
+          "disagg_request": 38.693,
+          "disagg_tpot": 4.207,
           "disagg_ttft": 34.486
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 18.423268700258998
+          "mixed_step": 18.000868700258998
         }
       },
       "static": {
         "values": {
           "static_ctx": 17.417,
-          "static_gen": 4.202,
-          "static_total": 21.619
+          "static_gen": 3.78,
+          "static_total": 21.197000000000003
         }
       }
     },
     "qwen35-397b-a17b-b200-sglang-isl1024-osl2": {
       "agg": {
         "values": {
-          "agg_request": 84.1739379942609,
-          "agg_tpot": 28.533538303139288,
-          "agg_ttft": 55.64039969112161
+          "agg_request": 83.00581890854662,
+          "agg_tpot": 28.13756573171072,
+          "agg_ttft": 54.8682531768359
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 60.815,
-          "disagg_tpot": 6.277,
+          "disagg_request": 60.387,
+          "disagg_tpot": 5.849,
           "disagg_ttft": 54.538
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 28.522439318209305
+          "mixed_step": 28.126439318209304
         }
       },
       "static": {
         "values": {
           "static_ctx": 27.545,
-          "static_gen": 4.518,
-          "static_total": 32.063
+          "static_gen": 4.122,
+          "static_total": 31.667
         }
       }
     },
     "qwen35-397b-a17b-b200-trtllm-isl1024-osl2": {
       "agg": {
         "values": {
-          "agg_request": 109.45050882712106,
-          "agg_tpot": 37.10186739902409,
-          "agg_ttft": 72.34864142809697
+          "agg_request": 108.28238974140672,
+          "agg_tpot": 36.7058948275955,
+          "agg_ttft": 71.57649491381122
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 81.317,
-          "disagg_tpot": 9.081,
+          "disagg_request": 80.89,
+          "disagg_tpot": 8.654,
           "disagg_ttft": 72.236
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 37.09590737985054
+          "mixed_step": 36.699907379850536
         }
       },
       "static": {
         "values": {
           "static_ctx": 36.483,
-          "static_gen": 6.716,
-          "static_total": 43.199
+          "static_gen": 6.32,
+          "static_total": 42.803
         }
       }
     },
     "qwen35-397b-a17b-b200-vllm-isl1024-osl2": {
       "agg": {
         "values": {
-          "agg_request": 116.39194167617407,
-          "agg_tpot": 29.36091372996426,
-          "agg_ttft": 87.0310279462098
+          "agg_request": 115.76394259456671,
+          "agg_tpot": 29.065384750384343,
+          "agg_ttft": 86.69855784418237
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 62.832,
-          "disagg_tpot": 6.078,
+          "disagg_request": 62.404,
+          "disagg_tpot": 5.65,
           "disagg_ttft": 56.754
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 29.36091372996426
+          "mixed_step": 29.06538475038434
         }
       },
       "static": {
         "values": {
           "static_ctx": 28.664,
-          "static_gen": 4.467,
-          "static_total": 33.131
+          "static_gen": 4.071,
+          "static_total": 32.735
         }
       }
     },
     "qwen35-397b-a17b-gb200-sglang-0514-tp16-scan-coverage": {
       "agg": {
         "values": {
-          "agg_request": 111.46023274741765,
-          "agg_tpot": 37.78312974488734,
-          "agg_ttft": 73.67710300253032
+          "agg_request": 110.29207947541764,
+          "agg_tpot": 37.387145584887335,
+          "agg_ttft": 72.9049338905303
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 84.795,
-          "disagg_tpot": 11.756,
+          "disagg_request": 84.367,
+          "disagg_tpot": 11.328,
           "disagg_ttft": 73.039
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 37.78512803807906
+          "mixed_step": 37.38912803807906
         }
       },
       "static": {
         "values": {
           "static_ctx": 36.888,
-          "static_gen": 10.145,
-          "static_total": 47.033
+          "static_gen": 9.749,
+          "static_total": 46.637
         }
       }
     },
     "qwen38-max-gb300-sglang-0517-fp8-agg": {
       "agg": {
         "values": {
-          "agg_request": 375.4711109205068,
-          "agg_tpot": 84.3755305439341,
-          "agg_ttft": 291.0955803765727
+          "agg_request": 372.76925105650673,
+          "agg_tpot": 83.7683710239341,
+          "agg_ttft": 289.00088003257264
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 187.275,
-          "disagg_tpot": 23.88,
+          "disagg_request": 186.619,
+          "disagg_tpot": 23.224,
           "disagg_ttft": 163.395
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 84.29838953331857
+          "mixed_step": 83.69118953331856
         }
       },
       "static": {
         "values": {
           "static_ctx": 82.523,
-          "static_gen": 18.435,
-          "static_total": 100.958
+          "static_gen": 17.827,
+          "static_total": 100.35
         }
       }
     },
     "qwen38-max-gb300-sglang-0517-nvfp4-disagg": {
       "agg": {
         "values": {
-          "agg_request": 199.22753487292343,
-          "agg_tpot": 67.53475758404184,
-          "agg_ttft": 131.6927772888816
+          "agg_request": 197.43650982172352,
+          "agg_tpot": 66.92763044804187,
+          "agg_ttft": 130.50887937368165
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 147.062,
-          "disagg_tpot": 18.07,
+          "disagg_request": 146.407,
+          "disagg_tpot": 17.415,
           "disagg_ttft": 128.992
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 67.51132142772754
+          "mixed_step": 66.90412142772753
         }
       },
       "static": {
         "values": {
           "static_ctx": 65.147,
-          "static_gen": 12.024,
-          "static_total": 77.171
+          "static_gen": 11.417,
+          "static_total": 76.56400000000001
         }
       }
     },
     "qwen38-max-gb300-vllm-0271-bf16-disagg": {
       "agg": {
         "values": {
-          "agg_request": 277.9964609447181,
-          "agg_tpot": 91.85715809163203,
-          "agg_ttft": 186.13930285308604
+          "agg_request": 276.70616094471814,
+          "agg_tpot": 91.24995809163205,
+          "agg_ttft": 185.45620285308607
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 203.616,
-          "disagg_tpot": 24.696,
+          "disagg_request": 202.96,
+          "disagg_tpot": 24.04,
           "disagg_ttft": 178.92
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 91.85715809163203
+          "mixed_step": 91.24995809163204
         }
       },
       "static": {
         "values": {
           "static_ctx": 90.363,
-          "static_gen": 16.223,
-          "static_total": 106.586
+          "static_gen": 15.615,
+          "static_total": 105.978
         }
       }
     },
     "qwen38-max-gb300-vllm-0271-fp8-agg": {
       "agg": {
         "values": {
-          "agg_request": 339.2099739795715,
-          "agg_tpot": 83.66094246840817,
-          "agg_ttft": 255.54903151116332
+          "agg_request": 337.6192617795715,
+          "agg_tpot": 83.05495686840817,
+          "agg_ttft": 254.5643049111633
         }
       },
       "disagg": {
         "values": {
-          "disagg_request": 179.628,
-          "disagg_tpot": 19.385,
+          "disagg_request": 178.972,
+          "disagg_tpot": 18.729,
           "disagg_ttft": 160.243
         }
       },
       "mixed": {
         "values": {
-          "mixed_step": 82.41069220824143
+          "mixed_step": 81.80349220824142
         }
       },
       "static": {
         "values": {
           "static_ctx": 80.931,
-          "static_gen": 16.455,
-          "static_total": 97.386
+          "static_gen": 15.847,
+          "static_total": 96.77799999999999
         }
       }
     }
@@ -2266,83 +2266,83 @@
     },
     "minimax-m25-b200-sglang-isl1024-osl2::agg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-sglang-isl1024-osl2::disagg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-sglang-isl1024-osl2::mixed": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-sglang-isl1024-osl2::static": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-empirical::agg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-empirical::disagg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-empirical::mixed": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-empirical::static": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-isl1024-osl2::agg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-isl1024-osl2::disagg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-isl1024-osl2::mixed": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-isl1024-osl2::static": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-sampled-prefix::agg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-sampled-prefix::disagg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-sampled-prefix::mixed": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-sampled-prefix::static": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-shape-decode-heavy::agg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-shape-decode-heavy::disagg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-shape-decode-heavy::mixed": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-b200-vllm-shape-decode-heavy::static": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-nvfp4-h200-vllm-hybrid-balanced-miss::agg": {
       "engine": "rust",
@@ -2362,11 +2362,11 @@
     },
     "minimax-m25-nvfp4-h200-vllm-hybrid-xprofile::agg": {
       "engine": "rust",
-      "git_head": "82ff7f371523cf85328fa2a17f420ca30c5d5e52"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-nvfp4-h200-vllm-hybrid-xprofile::disagg": {
       "engine": "rust",
-      "git_head": "82ff7f371523cf85328fa2a17f420ca30c5d5e52"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m25-nvfp4-h200-vllm-hybrid-xprofile::mixed": {
       "engine": "rust",
@@ -2374,23 +2374,23 @@
     },
     "minimax-m25-nvfp4-h200-vllm-hybrid-xprofile::static": {
       "engine": "rust",
-      "git_head": "82ff7f371523cf85328fa2a17f420ca30c5d5e52"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m27-b200-vllm-isl1024-osl2::agg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m27-b200-vllm-isl1024-osl2::disagg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m27-b200-vllm-isl1024-osl2::mixed": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m27-b200-vllm-isl1024-osl2::static": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "minimax-m3-b200-sglang-hybrid-xop::agg": {
       "engine": "rust",
@@ -2586,55 +2586,55 @@
     },
     "qwen3-235b-a22b-b200-sglang-cp8::mixed": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-235b-a22b-b200-vllm-empirical::agg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-235b-a22b-b200-vllm-empirical::disagg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-235b-a22b-b200-vllm-empirical::mixed": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-235b-a22b-b200-vllm-empirical::static": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-235b-a22b-b200-vllm-hybrid-xprofile::agg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-235b-a22b-b200-vllm-hybrid-xprofile::disagg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-235b-a22b-b200-vllm-hybrid-xprofile::mixed": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-235b-a22b-b200-vllm-hybrid-xprofile::static": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-235b-a22b-b200-vllm-hybrid-xquant::agg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-235b-a22b-b200-vllm-hybrid-xquant::disagg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-235b-a22b-b200-vllm-hybrid-xquant::mixed": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-235b-a22b-b200-vllm-hybrid-xquant::static": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-235b-a22b-b200-vllm-sol::mixed": {
       "engine": "rust",
@@ -2646,99 +2646,99 @@
     },
     "qwen3-235b-b200-sglang-adp8-etp4ep2::agg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-235b-b200-sglang-adp8-etp4ep2::disagg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-235b-b200-sglang-adp8-etp4ep2::mixed": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-235b-b200-sglang-adp8-etp4ep2::static": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-30b-a3b-b200-vllm-isl1024-osl2::agg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-30b-a3b-b200-vllm-isl1024-osl2::disagg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-30b-a3b-b200-vllm-isl1024-osl2::mixed": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-30b-a3b-b200-vllm-isl1024-osl2::static": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-30b-a3b-b60-vllm-scan-coverage::agg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-30b-a3b-b60-vllm-scan-coverage::disagg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-30b-a3b-b60-vllm-scan-coverage::mixed": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-30b-a3b-b60-vllm-scan-coverage::static": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-32b-b200-trtllm-shape-prefill-heavy::agg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-32b-b200-trtllm-shape-prefill-heavy::disagg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-32b-b200-trtllm-shape-prefill-heavy::mixed": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-32b-b200-trtllm-shape-prefill-heavy::static": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-32b-b200-vllm-empirical::agg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-32b-b200-vllm-empirical::disagg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-32b-b200-vllm-empirical::mixed": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-32b-b200-vllm-empirical::static": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-32b-b200-vllm-isl1024-osl2::agg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-32b-b200-vllm-isl1024-osl2::disagg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-32b-b200-vllm-isl1024-osl2::mixed": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-32b-b200-vllm-isl1024-osl2::static": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-32b-b200-vllm-sol::mixed": {
       "engine": "rust",
@@ -2750,211 +2750,211 @@
     },
     "qwen3-32b-gb200-vllm-power::agg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-32b-gb200-vllm-power::disagg": {
       "engine": "rust",
-      "git_head": "29d6901feef3c768950ac96795e756a665483bb9"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-32b-gb200-vllm-power::mixed": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen3-32b-gb200-vllm-power::static": {
       "engine": "rust",
-      "git_head": "29d6901feef3c768950ac96795e756a665483bb9"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-27b-b200-sglang-isl1024-osl2::agg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-27b-b200-sglang-isl1024-osl2::disagg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-27b-b200-sglang-isl1024-osl2::mixed": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-27b-b200-sglang-isl1024-osl2::static": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-27b-b200-sglang-lanes-trtllm-mha::agg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-27b-b200-sglang-lanes-trtllm-mha::disagg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-27b-b200-sglang-lanes-trtllm-mha::mixed": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-27b-b200-sglang-lanes-trtllm-mha::static": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-27b-b200-trtllm-isl1024-osl2::agg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-27b-b200-trtllm-isl1024-osl2::disagg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-27b-b200-trtllm-isl1024-osl2::mixed": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-27b-b200-trtllm-isl1024-osl2::static": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-27b-b200-vllm-isl1024-osl2::agg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-27b-b200-vllm-isl1024-osl2::disagg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-27b-b200-vllm-isl1024-osl2::mixed": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-27b-b200-vllm-isl1024-osl2::static": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-397b-a17b-b200-sglang-isl1024-osl2::agg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-397b-a17b-b200-sglang-isl1024-osl2::disagg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-397b-a17b-b200-sglang-isl1024-osl2::mixed": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-397b-a17b-b200-sglang-isl1024-osl2::static": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-397b-a17b-b200-trtllm-isl1024-osl2::agg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-397b-a17b-b200-trtllm-isl1024-osl2::disagg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-397b-a17b-b200-trtllm-isl1024-osl2::mixed": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-397b-a17b-b200-trtllm-isl1024-osl2::static": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-397b-a17b-b200-vllm-isl1024-osl2::agg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-397b-a17b-b200-vllm-isl1024-osl2::disagg": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-397b-a17b-b200-vllm-isl1024-osl2::mixed": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-397b-a17b-b200-vllm-isl1024-osl2::static": {
       "engine": "rust",
-      "git_head": "64c4266462bd35b99ca4dba9ac18b5e357fbb3cf"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-397b-a17b-gb200-sglang-0514-tp16-scan-coverage::agg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-397b-a17b-gb200-sglang-0514-tp16-scan-coverage::disagg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-397b-a17b-gb200-sglang-0514-tp16-scan-coverage::mixed": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen35-397b-a17b-gb200-sglang-0514-tp16-scan-coverage::static": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen38-max-gb300-sglang-0517-fp8-agg::agg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen38-max-gb300-sglang-0517-fp8-agg::disagg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen38-max-gb300-sglang-0517-fp8-agg::mixed": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen38-max-gb300-sglang-0517-fp8-agg::static": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen38-max-gb300-sglang-0517-nvfp4-disagg::agg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen38-max-gb300-sglang-0517-nvfp4-disagg::disagg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen38-max-gb300-sglang-0517-nvfp4-disagg::mixed": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen38-max-gb300-sglang-0517-nvfp4-disagg::static": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen38-max-gb300-vllm-0271-bf16-disagg::agg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen38-max-gb300-vllm-0271-bf16-disagg::disagg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen38-max-gb300-vllm-0271-bf16-disagg::mixed": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen38-max-gb300-vllm-0271-bf16-disagg::static": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen38-max-gb300-vllm-0271-fp8-agg::agg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen38-max-gb300-vllm-0271-fp8-agg::disagg": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen38-max-gb300-vllm-0271-fp8-agg::mixed": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     },
     "qwen38-max-gb300-vllm-0271-fp8-agg::static": {
       "engine": "rust",
-      "git_head": "56cb821e347509711f29fda13c2574e655a57e21"
+      "git_head": "e8b333bacd293f31dcb6512644b9432708725596"
     }
   }
 }
