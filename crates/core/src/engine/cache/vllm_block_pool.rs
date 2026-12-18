@@ -1163,6 +1163,17 @@ impl VllmBlockPool {
         }
     }
 
+    /// Forget matching publications after `mark` without evicting their keys from G1.
+    pub(crate) fn forget_grouped_publications_after_if(
+        &mut self,
+        mark: usize,
+        remove: impl FnMut(&mut GroupedPublication) -> bool,
+    ) {
+        if let Some(log) = &mut self.grouped_publications {
+            log.extract_if(mark.., remove).for_each(drop);
+        }
+    }
+
     pub(crate) fn take_grouped_publications(&mut self) -> Vec<GroupedPublication> {
         self.grouped_publications
             .as_mut()

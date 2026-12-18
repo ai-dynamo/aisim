@@ -4,15 +4,16 @@
 //! G2 of a grouped prefix cache: stores of published blocks, restores that
 //! need every cacheable group, and a pool shared by two ranks.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use uuid::Uuid;
 
 use crate::engine::NativeHostOffloadConfig;
 use crate::engine::common::protocols::{DirectRequest, MockEngineArgs};
 use crate::engine::host_offload::{
-    G2Binding, HostOffloadObservation, HostOffloadObservationData, HostOffloadObserver,
+    G2Binding, HostBlockKey, HostOffloadObservation, HostOffloadObservationData,
+    HostOffloadObserver,
 };
 use crate::perfmodel::{FpmCacheGroup, FpmCacheKind};
 
@@ -47,6 +48,14 @@ fn groups() -> Vec<FpmCacheGroup> {
 }
 
 fn args(pages: u64, host: Option<NativeHostOffloadConfig>) -> MockEngineArgs {
+    args_with_groups(pages, host, groups())
+}
+
+fn args_with_groups(
+    pages: u64,
+    host: Option<NativeHostOffloadConfig>,
+    groups: Vec<FpmCacheGroup>,
+) -> MockEngineArgs {
     MockEngineArgs::builder()
         .block_size(32)
         .num_gpu_blocks(1)
@@ -56,7 +65,7 @@ fn args(pages: u64, host: Option<NativeHostOffloadConfig>) -> MockEngineArgs {
         .enable_prefix_caching(true)
         .prefix_match_unit(Some(16))
         .vllm_version(Some("0.35.0".to_string()))
-        .kv_cache_groups(groups())
+        .kv_cache_groups(groups)
         .kv_cache_capacity_bytes(Some(pages * PAGE))
         .native_host_offload(host)
         .speedup_ratio(0.0)
@@ -896,4 +905,135 @@ fn grouped_g2_does_not_retry_an_oversized_store_when_unrelated_g1_keys_change() 
     assert_ne!(core.kv_manager.grouped_keys(), keys);
     assert!(core.grouped_g2.as_ref().unwrap().has_retry(owner));
     assert_eq!(observer.0.load(Ordering::Relaxed), attempts);
+}
+
+#[test]
+fn grouped_g2_stores_only_prompt_blocks_after_preemption() {
+    #[derive(Default)]
+    struct CompletedStores(Mutex<Vec<HostBlockKey>>);
+
+    impl HostOffloadObserver for CompletedStores {
+        fn record(&self, observation: HostOffloadObservation<'_>) {
+            if let HostOffloadObservationData::StoreCompleted { blocks, .. } = observation.event {
+                self.0.lock().unwrap().extend_from_slice(blocks);
+            }
+        }
+    }
+
+    const PROMPT: usize = 48;
+    const PROMPT_BOUNDARY: usize = 32;
+    const OUTPUT_BOUNDARY: usize = 64;
+    const KNOWN: usize = 81;
+
+    let binding = G2Binding {
+        registry: Arc::default(),
+        tensor_parallel_size: 1,
+    };
+    let host = NativeHostOffloadConfig::new(8)
+        .cluster_shared("grouped-preemption")
+        .with_bandwidths(1.0, 1.0);
+    let args = args_with_groups(16, Some(host), vec![attention("kv"), attention("indexer")]);
+    let rank = |dp_rank| {
+        VllmCore::new_with_worker_rank(args.clone(), 0, dp_rank, 0, false, Some(&binding)).unwrap()
+    };
+    let (mut core, mut peer) = (rank(0), rank(1));
+    let observer = Arc::new(CompletedStores::default());
+    core.grouped_g2
+        .as_ref()
+        .unwrap()
+        .set_observer(observer.clone());
+
+    let id = Uuid::from_u128(1);
+    submit_with_output(&mut core, 1, prompt(1, PROMPT as u32), 80);
+    let mut now = 0.0;
+    for _ in 0..KNOWN {
+        let pass = core.try_execute_hidden_pass(now).unwrap();
+        assert!(pass.output_signals.iter().all(|output| !output.rejected));
+        now = now.max(pass.end_ms) + 1.0;
+        core.complete_engine_boundary(now);
+        if core.state.requests[&id].sequence.len() == KNOWN {
+            break;
+        }
+    }
+    let request = &core.state.requests[&id];
+    assert_eq!(request.sequence.len(), KNOWN);
+    assert_eq!(request.sequence.num_input_tokens(), PROMPT);
+    let keys_at = |end| {
+        let hash = request.sequence.lease.prefix_hash_at(end).unwrap();
+        [HostBlockKey::state(hash, 0), HostBlockKey::state(hash, 1)]
+    };
+    let prompt_keys = keys_at(PROMPT_BOUNDARY);
+    let output_keys = keys_at(OUTPUT_BOUNDARY);
+    let output_hash = request
+        .sequence
+        .lease
+        .prefix_hash_at(OUTPUT_BOUNDARY)
+        .unwrap();
+    let stored = |keys: &[HostBlockKey]| {
+        let stores = observer.0.lock().unwrap();
+        keys.iter().filter(|key| stores.contains(key)).count()
+    };
+    assert_eq!(stored(&prompt_keys), 2);
+    assert_eq!(stored(&output_keys), 0);
+
+    assert!(core.policy_preempt(now).is_some());
+    assert_eq!(core.state.requests[&id].num_preemptions, 1);
+    assert_eq!(core.state.requests[&id].num_computed_tokens, 0);
+    let pool = core.kv_manager.grouped_mut().block_pool_mut().unwrap();
+    assert!(
+        pool.key_hit(0, output_hash).is_some(),
+        "G1 cached the output block"
+    );
+    let reservation = pool.reserve(&[], pool.capacity_blocks()).unwrap();
+    pool.cancel(reservation);
+    assert!(
+        pool.key_hit(0, output_hash).is_none(),
+        "G1 eviction removed the output block"
+    );
+
+    // Each peer prompt contributes six pages to the eight-page shared pool.
+    // Two different prompts evict the original prompt from shared G2.
+    for peer_id in [2u128, 3] {
+        submit_with_output(&mut peer, peer_id, prompt(peer_id as u32, 97), 2);
+        now = drain(&mut peer, now).1;
+    }
+    observer.0.lock().unwrap().clear();
+
+    let mut recompute_start = None;
+    for _ in 0..8 {
+        let pass = core.try_execute_hidden_pass(now).unwrap();
+        assert!(pass.output_signals.iter().all(|output| !output.rejected));
+        now = now.max(pass.end_ms) + 1.0;
+        core.complete_engine_boundary(now);
+        if let Some(admission) = pass
+            .admissions
+            .iter()
+            .find(|admission| admission.uuid == id)
+        {
+            recompute_start = Some(admission.reused_input_tokens);
+            break;
+        }
+        if let Some(deadline) = core.next_internal_deadline_ms() {
+            now = now.max(deadline);
+            core.process_internal_work(now);
+        }
+    }
+    let start = recompute_start.expect("preempted request was readmitted");
+    let end = core.state.requests[&id].num_computed_tokens;
+    assert_eq!((start, end), (0, KNOWN));
+    while let Some(deadline) = core.next_internal_deadline_ms() {
+        now = now.max(deadline);
+        core.process_internal_work(now);
+    }
+
+    assert_eq!(
+        stored(&prompt_keys),
+        2,
+        "G2 stores the recomputed prompt pages"
+    );
+    assert_eq!(
+        stored(&output_keys),
+        0,
+        "G2 stored output pages ending at token {OUTPUT_BOUNDARY} after recompute [{start}, {end}); prompt ends at {PROMPT}"
+    );
 }

@@ -19,7 +19,7 @@
 //! manager owns KV-event metadata, while the pool owns occupancy, duplicate
 //! copies, prefix pins, and eviction.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use uuid::Uuid;
 
 use super::AllocationRequirement;
@@ -2139,19 +2139,32 @@ impl VllmKvManager {
                 });
                 let published = pool.pool.grouped_publication_count();
                 mark_publications(&mut self.grouped_publication_owners, published, None);
+                let prompt_len = sequence.num_input_tokens();
                 coordinator.finalize(
                     pool,
                     &mut block_lease,
                     lease,
-                    sequence.num_input_tokens(),
+                    prompt_len,
                     computed_after,
                     hit,
                     self.grouped_transfer.is_none().then_some(self.step),
                 );
-                // A host tier stores prompt blocks only, as vLLM's CPU
-                // connector does by default (it stores the prompt only).
-                if computed_before >= sequence.num_input_tokens() {
+                // vLLM's CPU connector defaults to storing prompt pages only.
+                // Recompute after preemption can cross the original prompt
+                // boundary, so filter that step's publications by prefix hash.
+                if computed_before >= prompt_len {
                     pool.pool.forget_grouped_publications_after(published);
+                } else if computed_after > prompt_len
+                    && pool.pool.grouped_publication_count() > published
+                    && let Some((unit, hashes)) = &lease.prefix_hashes
+                {
+                    let end = (computed_after / unit).min(hashes.len());
+                    let start = (prompt_len / unit).min(end);
+                    let output_hashes: FxHashSet<_> = hashes[start..end].iter().copied().collect();
+                    pool.pool
+                        .forget_grouped_publications_after_if(published, |publication| {
+                            output_hashes.contains(&publication.hash)
+                        });
                 }
                 mark_publications(
                     &mut self.grouped_publication_owners,
