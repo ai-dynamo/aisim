@@ -18,6 +18,26 @@ def test_private_control_preserves_numbers_in_worker_log(name):
     assert redact(log, {name: "1"}) == f"2026-12-17 11:11:11 rank=1 batch=111 {name}=<redacted>\n"
 
 
+@pytest.mark.parametrize(
+    "assignment,expected",
+    [
+        ("Using VLLM_USE_FASTOKENS=1.", "Using VLLM_USE_FASTOKENS=<redacted>."),
+        ("Is VLLM_USE_FASTOKENS=1?", "Is VLLM_USE_FASTOKENS=<redacted>?"),
+        ("VLLM_USE_FASTOKENS='1'!", "VLLM_USE_FASTOKENS='<redacted>'!"),
+        ("VLLM_USE_FASTOKENS=1\x1b[0m", "VLLM_USE_FASTOKENS=<redacted>\x1b[0m"),
+        (
+            r'{"message":"Using VLLM_USE_FASTOKENS=1.\u001b[0m"}',
+            r'{"message":"Using VLLM_USE_FASTOKENS=<redacted>.\u001b[0m"}',
+        ),
+    ],
+)
+def test_private_control_before_sentence_punctuation_or_terminal_color(assignment, expected):
+    from collector.fpm_forward.private_inputs import redact
+
+    log = f"{assignment}\nratio=1.5 VLLM_USE_FASTOKENS=1.5 VLLM_USE_FASTOKENS=1\x1b[0m.5\n"
+    assert redact(log, {"VLLM_USE_FASTOKENS": "1"}) == expected + log[len(assignment) :]
+
+
 def test_bash_control_assignment_masks_quoted_export_and_ansi_c_assignment():
     from collector.fpm_forward.private_inputs import redact
 
@@ -228,6 +248,33 @@ def test_retained_log_masks_controls_in_nested_json(tmp_path, entry, key):
     redact_diagnostics(tmp_path, {"VLLM_USE_FASTOKENS": "1"})
 
     assert json.loads(path.read_text()) == {"message": json.dumps({**entry, key: "<redacted>"}), "rank": 1}
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"name": "VLLM_USE_FASTOKENS", "source": "env", "value": "1"},
+        {"value": 1, "metadata": {"name": "UNRELATED", "value": 1.5}, "name": "VLLM_USE_FASTOKENS"},
+    ],
+)
+def test_retained_json_log_masks_name_and_value_separated_by_metadata(tmp_path, entry):
+    from collector.fpm_forward.private_inputs import redact_diagnostics
+
+    path = tmp_path / "logs" / "worker.log"
+    path.parent.mkdir()
+    records = [
+        entry,
+        {"name": "OTHER", "source": "env", "value": 1, "ratio": 1.5},
+        {"name": "VLLM_USE_FASTOKENS", "source": "env", "value": 1.5},
+        {"name": "VLLM_USE_FASTOKENS", "source": "env"},
+        {"value": 1, "ratio": 1.5},
+    ]
+    path.write_text("\n".join(f"INFO {json.dumps(record)}" for record in records) + "\n")
+
+    redact_diagnostics(tmp_path, {"VLLM_USE_FASTOKENS": "1"})
+
+    expected = [{**entry, "value": "<redacted>"}, *records[1:]]
+    assert path.read_text() == "\n".join(f"INFO {json.dumps(record)}" for record in expected) + "\n"
 
 
 @pytest.mark.parametrize(

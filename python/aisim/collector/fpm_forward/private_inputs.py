@@ -170,8 +170,12 @@ def _keyed_redactions(text, name, value, *, json_value_quotes):
     # Validated controls are ASCII tokens. Retained shell commands may quote them.
     forms = {value, value.lower()}
     delimiter = r"[\s,;}\])|&<>]"
-    # Shell commands embedded in JSON can end with several nested closing quotes.
-    end = rf"""(?=(?:\\?["'])*(?:$|{delimiter}|\\[nrt]))"""
+    color_escape = r"(?:\x1b|\\u001[bB])\[[0-9;:]*m"
+    # Shell commands embedded in JSON can end with multiple closing quotes.
+    closing = rf"""(?:\\?["']|{color_escape})*"""
+    # Match sentence punctuation without treating a decimal point as a delimiter.
+    sentence_end = rf"[.!?:]+(?={closing}(?:$|{delimiter}|\\[nrt]))"
+    end = rf"(?={closing}(?:$|{delimiter}|\\[nrt]|{sentence_end}))"
     # A truncated record can end after the complete value but before its closing quote.
     line_end = r"(?=[\r\n]|\Z)"
     literal = _literal_alternatives(forms | {f"$'{form}'" for form in forms})
@@ -198,6 +202,49 @@ def _keyed_redactions(text, name, value, *, json_value_quotes):
         yield match.start("token"), match.end("token"), "<redacted>"
 
 
+_JSON_FIELD = re.compile(r'\s*"((?:[^"\\]|\\.)*)"\s*:\s*')
+_JSON_FIELD_END = re.compile(r"\s*([,}])")
+
+
+def _json_env_fields(text, position, decoder):
+    fields = {}
+    while match := _JSON_FIELD.match(text, position):
+        start = match.end()
+        item, stop = decoder.raw_decode(text, start)
+        if match[1] in {"name", "value"}:
+            fields[match[1]] = item, start, stop
+        separator = _JSON_FIELD_END.match(text, stop)
+        if not separator:
+            return None
+        if separator[1] == "}":
+            return fields
+        position = separator.end()
+    return None
+
+
+def _json_env_redactions(text, keyed_values, *, quote_scalars):
+    """Match name and value fields within one JSON object, preserving the log text."""
+    if not keyed_values or '"name"' not in text or '"value"' not in text:
+        return
+    decoder = json.JSONDecoder()
+    for opening in re.finditer(r'\{\s*(?=")', text):
+        try:
+            fields = _json_env_fields(text, opening.end(), decoder)
+        except (ValueError, RecursionError):
+            continue
+        if fields is None or fields.keys() != {"name", "value"}:
+            continue
+        name = fields["name"][0]
+        expected = keyed_values.get(name) if isinstance(name, str) else None
+        item, start, stop = fields["value"]
+        if expected is None or not _matches_keyed_json_value(name, item, expected):
+            continue
+        if isinstance(item, str):
+            yield start + 1, stop - 1, "<redacted>"
+        else:
+            yield start, stop, '"<redacted>"' if quote_scalars else "<redacted>"
+
+
 def redact(text, values, *, compose_escaped=False):
     keyed_values = _keyed_private_values(values)
     if isinstance(values, dict):
@@ -214,6 +261,7 @@ def redact(text, values, *, compose_escaped=False):
         if name in text
         for edit in _keyed_redactions(text, name, value, json_value_quotes=json_value_quotes)
     ]
+    redactions.extend(_json_env_redactions(text, keyed_values, quote_scalars='"' in json_value_quotes))
     # Match both classes against the original text so neither can hide the other's match.
     redactions.extend(_ansi_c_redactions(text, values))
     redactions.extend(_literal_redactions(text, forms))
