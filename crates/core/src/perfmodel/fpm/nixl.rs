@@ -9486,6 +9486,41 @@ mod tests {
     }
 
     #[test]
+    fn cross_tp_pull_requires_one_gpu_order_for_an_uncaptured_sender() {
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(2),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let worker = |rank, order| Worker {
+            tp_rank: Some(rank),
+            gpu_cache_layout: Layouts::named(order),
+            kv_cache_layout: Layouts::named(order),
+            host_buffer: Some(false),
+            permit_permute: Some(false),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        let mut decode = NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(8),
+            version: Some("0.33.0".into()),
+            workers: vec![worker(0, "BLHNC"), worker(2, "BLNHC")],
+            ..Default::default()
+        };
+        assert_eq!(
+            prefill.mismatch(&decode).map(|(field, _, _)| field),
+            Some("attention_backend and kv_cache_layout")
+        );
+        decode.workers[1] = worker(2, "BLHNC");
+        assert!(prefill.mismatch(&decode).is_none());
+    }
+
+    #[test]
     fn cross_tp_partial_pull_requires_one_gpu_order_per_engine() {
         let prefill = |orders: &[&str]| NixlIdentity {
             tp_size: Some(2),

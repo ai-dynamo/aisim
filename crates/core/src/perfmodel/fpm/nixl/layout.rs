@@ -1014,6 +1014,11 @@ fn partial_routes_fit(
                 anonymous_workers += usize::from(engine.is_none());
             }
         }
+        if side == sender_side && engine_orders.len() == first_engine && anonymous_workers == 0 {
+            // The sender still has an engine when its capture has no workers.
+            // One GPU order represents every unobserved sender engine.
+            engine_orders.push(layouts);
+        }
         known_engines[side] = first_engine..engine_orders.len();
         if let Some(dp) = dp_count
             && anonymous_workers > 0
