@@ -250,7 +250,10 @@ This section describes where that power is published.
 ### Supported paths
 
 Numeric FPM watts come from non-speculative `fpm_interpolation` with the SOL
-or direct method over a schema-8 vLLM self-benchmark table, on these paths:
+or direct method over a schema-8 power table. Sources include the vLLM
+self-benchmark and the opt-in stock SGLang 0.5.23 eager dense TP2/DP1
+collector points under the `sglbench_single_sample_power_window_v1` policy.
+Numeric power is available on these paths:
 
 - native Replay and unified `aisim predict` and `aisim recommend`, including
   attention-DP configurations;

@@ -378,8 +378,9 @@ with no Dynamo worker and no etcd. The launcher builds SGLang's engine in its
 own process, plans the points from the limits and CUDA graph sizes that engine
 reports, and writes the rank and merged artifacts of the same result schema as
 the vLLM producer. Staging, the in-pod gate, validation and publication are
-therefore the ones described above, and the rows are published with
-`backend: sglang` under the same measurement policy.
+therefore the ones described above. Rows are published with `backend: sglang`.
+Latency-only rows use schema 7 with `dynamo_native_single_sample_v1`.
+Opt-in power rows use schema 8 with `sglbench_single_sample_power_window_v1`.
 
 Scope of the decode rows. An SGLang table predicts an engine that captures
 the decode graph sizes SGLang chooses by itself, with graph padding on. That
