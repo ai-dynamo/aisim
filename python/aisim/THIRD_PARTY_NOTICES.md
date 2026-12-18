@@ -1157,6 +1157,8 @@ text, and no upstream source file is vendored.
 the following vLLM files at `5a6706eb7264f6906bc32e39863abf7625d59605`.
 The source is copyright contributors to the vLLM project and licensed under
 Apache-2.0. The Rust replay model modifies these rules to price link work.
+The grouped NIXL identity checks in `crates/core/src/perfmodel/fpm/nixl.rs`
+also follow the CSA-linear and Push block-geometry checks in `validation.py`.
 
 - https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/utils.py
 - https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py

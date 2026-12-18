@@ -282,6 +282,8 @@ pub(crate) struct TransferMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_mode: Option<TransferMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    push_block_geometry: Option<(u64, u64)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     enforce_handshake_compat: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     num_hidden_layers: Option<u64>,
@@ -507,6 +509,11 @@ impl TransferMetadata {
             &mut self.transfer_mode,
             other.transfer_mode,
             "transfer_mode",
+        )?;
+        merge_observed(
+            &mut self.push_block_geometry,
+            other.push_block_geometry,
+            "NIXL Push kernel block geometry",
         )?;
         merge_observed(
             &mut self.num_hidden_layers,
@@ -846,6 +853,14 @@ impl Worker {
             return Err(conflict("kv_cache_layout"));
         }
         let layout = named.or(physical);
+        if metadata.transfer_mode == Some(TransferMode::Push)
+            && layout
+                .as_ref()
+                .is_some_and(|layout| layout.names().iter().all(|order| order.starts_with('L')))
+        {
+            metadata.push_block_geometry =
+                Self::observed_push_blocks(rank, groups.map(Vec::as_slice));
+        }
         let mut worker = Self {
             metadata,
             tp_rank: rank["tp_rank"].as_u64(),
@@ -887,6 +902,36 @@ impl Worker {
             worker.unphased_backend_sets.insert(worker.backends.clone());
         }
         Ok(worker)
+    }
+
+    fn observed_push_blocks(rank: &Value, groups: Option<&[Value]>) -> Option<(u64, u64)> {
+        let groups = groups?;
+        let kernels = rank
+            .pointer("/cache/model_runner/kernel_block_sizes")?
+            .as_array()?;
+        if groups.len() != kernels.len() {
+            return None;
+        }
+        // Runner and connector block selection agree for uncompressed ordinary
+        // layer-outer groups with the same logical and initialized kernel sizes.
+        let logical = positive(&groups.first()?["block_size_tokens"])?;
+        let kernel = positive(kernels.first()?)?;
+        (logical.is_multiple_of(kernel)
+            && groups.iter().zip(kernels).all(|(group, value)| {
+                let mut layers = layout::decoder_layers(group).peekable();
+                group["kind"] == "attention"
+                    && positive(&group["block_size_tokens"]) == Some(logical)
+                    && positive(value) == Some(kernel)
+                    && layers.peek().is_some()
+                    && layers.all(|(name, ordinary)| {
+                        ordinary
+                            && group["layer_specs"][name]["tokens_per_state"]
+                                .as_u64()
+                                .or(group["tokens_per_state"].as_u64())
+                                == Some(1)
+                    })
+            }))
+        .then_some((kernel, logical / kernel))
     }
 
     fn registration_layout(&self) -> Option<Layouts> {
@@ -1680,6 +1725,38 @@ impl NixlIdentity {
         })
     }
 
+    pub(crate) fn check_csa_linear_tp(&self, peer: &Self, tp: [u32; 2]) -> Result<(), AicError> {
+        // Circular-buffer captures already preserve the CSA-linear marker as
+        // the requirement to register GPU buffers.
+        for (role, other) in [(self, peer), (peer, self)] {
+            // NIXL uses one effective KV head for MLA, so positive TP sizes
+            // are always on the same side of its boundary.
+            if !role
+                .workers
+                .iter()
+                .any(|worker| worker.requires_gpu_buffer && worker.use_mla != Some(true))
+            {
+                continue;
+            }
+            let heads = [role, other]
+                .into_iter()
+                .filter_map(|role| role.metadata.model_heads.num_kv_heads)
+                .find(|&heads| heads > 0)
+                .ok_or_else(|| {
+                    AicError::InvalidEngineConfig(
+                        "grouped cross-TP CSA-linear caches require the global KV head count"
+                            .into(),
+                    )
+                })?;
+            if (u64::from(tp[0]) < heads) != (u64::from(tp[1]) < heads) {
+                return Err(AicError::InvalidEngineConfig(format!(
+                    "grouped cross-TP CSA-linear caches cannot cross the sharding boundary at {heads} KV heads"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Compare recorded layers and any uniform rank geometry from the role configurations.
     pub(crate) fn check_cross_tp_heads(&self, wide: &Self, shards: u32) -> Result<(), AicError> {
         if shards > 1
@@ -1925,6 +2002,7 @@ impl NixlIdentity {
             let mut worker = Worker::observed_with_version(row, architecture, installed)?;
             if previous_layouts {
                 worker.group_layers.clear();
+                worker.metadata.push_block_geometry = None;
             } else if source.is_some() {
                 worker.transfer_widths = transfer_widths::observed(row);
             }
@@ -3583,6 +3661,19 @@ impl NixlIdentity {
             && a != b
         {
             return Some(("transfer_mode", format!("{a:?}"), format!("{b:?}")));
+        }
+        if mode == Some(TransferMode::Push)
+            && let (Some(a), Some(b)) = (
+                self.metadata.push_block_geometry,
+                decode.metadata.push_block_geometry,
+            )
+            && a != b
+        {
+            return Some((
+                "NIXL Push kernel block geometry",
+                format!("{a:?}"),
+                format!("{b:?}"),
+            ));
         }
         if let (Some(a), Some(b)) = (
             self.metadata.num_hidden_layers,
@@ -7135,6 +7226,125 @@ mod tests {
             compact.architecture = Some("CustomModel".into());
             assert!(compact.mismatch(&measured).is_none());
         }
+    }
+
+    #[test]
+    fn push_compares_observed_kernel_block_geometry() {
+        let observe = |tp, kernel, connector, order, tokens_per_state| {
+            let rank = json!({
+                "resolved_config": {
+                    "cache_config": {"kv_cache_layout": order},
+                    "kv_transfer_config": {"kv_connector": connector}
+                },
+                "cache": {
+                    "groups": [{
+                        "kind": "attention", "block_size_tokens": 64,
+                        "layer_names": ["a"], "layer_specs": {"a": {
+                            "spec_type": "vllm.v1.kv_cache_interface.FullAttentionSpec",
+                            "tokens_per_state": tokens_per_state
+                        }}
+                    }],
+                    "model_runner": {"kernel_block_sizes": kernel},
+                }
+            });
+            let worker = Worker::observed(&rank, None).unwrap();
+            let compact = serde_json::to_value(worker).unwrap();
+            let worker: Worker = serde_json::from_value(compact).unwrap();
+            NixlIdentity {
+                metadata: worker.metadata,
+                tp_size: Some(tp),
+                ..Default::default()
+            }
+        };
+        let push = "NixlPushConnector";
+        let ordinary = |tp, kernel, connector| observe(tp, kernel, connector, "LBNHC", 1);
+        let prefill = ordinary(2, json!([32]), push);
+        for tp in [2, 4] {
+            assert_eq!(
+                prefill
+                    .mismatch(&ordinary(tp, json!([64]), push))
+                    .unwrap()
+                    .0,
+                "NIXL Push kernel block geometry"
+            );
+            assert!(prefill.mismatch(&ordinary(tp, json!([32]), push)).is_none());
+            assert!(prefill.mismatch(&ordinary(tp, Value::Null, push)).is_none());
+        }
+        for (order, tokens_per_state) in [("BLNHC", 1), ("LBNHC", 4)] {
+            assert!(
+                observe(2, json!([64]), push, order, tokens_per_state)
+                    .metadata
+                    .push_block_geometry
+                    .is_none()
+            );
+        }
+        let pull = "NixlPullConnector";
+        assert!(
+            ordinary(2, json!([32]), pull)
+                .mismatch(&ordinary(4, json!([64]), pull))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cross_tp_csa_linear_checks_global_kv_head_boundary() {
+        use crate::perfmodel::FpmCacheGroup;
+        use crate::replay::CrossTpTransfer;
+
+        let observed = |heads, use_mla| {
+            let worker = Worker::observed(
+                &json!({
+                    "resolved_config": {
+                        "model_config": {
+                            "use_mla": use_mla, "model_arch_config": {"total_num_kv_heads": heads}
+                        }
+                    },
+                    "cache": {"groups": [{
+                        "kind": "state",
+                        "spec_type": "vllm.v1.kv_cache_interface.CircularBufferSpec"
+                    }]}
+                }),
+                None,
+            )
+            .unwrap();
+            NixlIdentity {
+                metadata: worker.metadata.clone(),
+                workers: vec![worker],
+                ..Default::default()
+            }
+        };
+        let state = [serde_json::from_value::<FpmCacheGroup>(json!({
+            "name": "ring", "kind": "state", "num_layers": 1,
+            "block_size_tokens": 64, "page_size_bytes": 128,
+            "transfer_bytes_per_block": 128, "blocks_per_request": 1
+        }))
+        .unwrap()];
+        let check = |p, d, heads, use_mla| {
+            CrossTpTransfer::for_observed(
+                (p, &state),
+                (d, &state),
+                &observed(heads, use_mla),
+                &observed(heads, use_mla),
+            )
+        };
+        assert!(check(1, 2, Some(4), false).is_ok());
+        assert!(check(4, 8, Some(4), false).is_ok());
+        assert!(check(2, 4, Some(4), true).is_ok());
+        assert!(check(2, 4, None, true).is_ok());
+        for (p, d) in [(2, 4), (4, 2)] {
+            assert!(
+                check(p, d, Some(4), false)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("sharding boundary")
+            );
+        }
+        assert!(
+            check(2, 4, None, false)
+                .unwrap_err()
+                .to_string()
+                .contains("global KV head count")
+        );
     }
 
     #[test]

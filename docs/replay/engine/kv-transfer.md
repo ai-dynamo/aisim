@@ -285,6 +285,9 @@ Each recorded KV head count on the smaller TP side must be a multiple of the
 shard ratio. Corresponding layers must agree on recorded head widths. For
 historical captures with missing head geometry, the simulator uses the
 recorded group plan and transfer byte widths to model the handoff.
+For non-MLA CSA-linear caches, both TP sizes must be below the recorded global
+KV head count or both must be at least that count. MLA uses one effective KV
+head.
 
 The cross-TP model charges a physical copy of replicated state to each decode
 receiver. With TP1 prefill and TP2 decode, 8 MB of sharded attention, 4 MB of
@@ -293,14 +296,18 @@ sharded state and 1 MB of replicated state move 14 MB over the source link:
 prefill and TP1 decode, only one source rank sends the replicated state.
 
 The model uses the profile's group blocks as transfer blocks. Push requires
-matching block sizes and layouts. Pull can use a larger decode block for full
+matching block sizes and layouts. For ordinary layer-outer Push caches with
+uniform recorded kernel blocks, their kernel sizes and logical-to-kernel
+ratios must also match. Pull can use a larger decode block for full
 attention if the decode block size is a multiple of the prefill block size and
 the decode profile identifies contiguous GPU blocks. A partly filled decode
 block is charged at the prefill block granularity. The model follows the
 [vLLM NIXL shard and block rules](https://github.com/vllm-project/vllm/blob/5a6706eb7264f6906bc32e39863abf7625d59605/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L263-L383).
 It does not infer a separate kernel block size from a logical block size.
 
-The prediction reports `kv_transfer_provenance` for cross-TP grouped pairs.
+The prediction reports `kv_transfer_provenance` when cross-TP grouped transfers
+use a positive prefill `kv_transfer_bandwidth`. Without it, replay uses scalar
+handoff timing and omits that field.
 It includes both TP sizes, the maximum rank-pair count, the block ratio, and the
 modeled byte widths for token and state groups.
 

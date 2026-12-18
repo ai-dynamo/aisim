@@ -473,6 +473,7 @@ _LATER_WORKER_FIELDS = (
     "packed_backend_names_complete",
     "transfer_widths",
     "group_layers",
+    "push_block_geometry",
     "packed_mla_members",
     "packed_mla_group_count",
     "gpu_mla_pages",
@@ -528,6 +529,7 @@ def _worker_observations(
     include_class_bounds: bool = True,
     include_transfer_widths: bool = True,
     include_group_layers: bool = True,
+    include_push_block_geometry: bool = True,
     include_packed_members: bool = True,
     include_packed_group_count: bool = True,
     include_page_or_query_geometry: bool = True,
@@ -594,6 +596,9 @@ def _worker_observations(
     if not include_group_layers:
         for worker in workers:
             worker.pop("group_layers", None)
+    if not include_push_block_geometry:
+        for worker in workers:
+            worker.pop("push_block_geometry", None)
     if not include_class_groups:
         for worker in workers:
             worker.pop("backend_class_groups", None)
@@ -663,6 +668,7 @@ def _observed_transfer_settings(
     include_class_bounds: bool = True,
     include_transfer_widths: bool = True,
     include_group_layers: bool = True,
+    include_push_block_geometry: bool = True,
     include_packed_members: bool = True,
     include_packed_group_count: bool = True,
     include_page_or_query_geometry: bool = True,
@@ -699,6 +705,7 @@ def _observed_transfer_settings(
             include_class_bounds=include_class_bounds,
             include_transfer_widths=include_transfer_widths,
             include_group_layers=include_group_layers,
+            include_push_block_geometry=include_push_block_geometry,
             include_packed_members=include_packed_members,
             include_packed_group_count=include_packed_group_count,
             include_page_or_query_geometry=include_page_or_query_geometry,
@@ -1070,6 +1077,7 @@ def verify_runtime_profile(request: SupportRequest, *, _finalized_source: bool =
                 include_class_bounds=_has_selected_class_bounds(workers),
                 include_transfer_widths=not _old_worker_projection(workers, ("transfer_widths",)),
                 include_group_layers=not _old_worker_projection(workers, ("group_layers",)),
+                include_push_block_geometry=not _old_worker_projection(workers, ("push_block_geometry",)),
                 include_packed_group_count=not _old_worker_projection(workers, ("packed_mla_group_count",)),
                 include_packed_members=not _old_worker_projection(workers, ("packed_mla_members",)),
                 include_page_or_query_geometry=_has_page_or_query_geometry(workers),

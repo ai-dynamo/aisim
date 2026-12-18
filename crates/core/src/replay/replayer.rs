@@ -667,7 +667,7 @@ impl<C: ReplayComposition> Replayer<C> {
     ) -> ReplayResult<ReplayReport> {
         let wall_start = Instant::now();
         let engine_config = ReplayEngineConfig::parse(&self.spec.engine)?;
-        let cross_tp_transfer = engine_config.validate_topology(&self.spec.topology)?;
+        let mut cross_tp_transfer = engine_config.validate_topology(&self.spec.topology)?;
         if should_warn_forced_attention_dp(
             &self.spec.topology,
             &engine_config,
@@ -870,6 +870,12 @@ impl<C: ReplayComposition> Replayer<C> {
                     WorkerStage::Decode,
                     C::Observation::capture_engine_kv_events(WorkerStage::Decode),
                 )?;
+                if !prefill_factory
+                    .kv_transfer_bandwidth()
+                    .is_some_and(|bandwidth| bandwidth > 0.0)
+                {
+                    cross_tp_transfer = None;
+                }
                 let config = OfflineDisaggReplayConfig {
                     prefill_factory,
                     decode_factory,

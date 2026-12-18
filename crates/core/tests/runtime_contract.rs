@@ -1359,6 +1359,25 @@ fn grouped_pd_serializes_cross_tp_transfer_provenance() {
 }
 
 #[test]
+fn grouped_pd_omits_cross_tp_provenance_for_scalar_handoffs() {
+    for bandwidth in [serde_json::Value::Null, 0.0.into()] {
+        let mut spec = disaggregated_grouped_spec(vec![request("cross-tp", 0.0, 1000, 4)]);
+        let mut decode = spec.engine["rank"].clone();
+        spec.engine["tensor_parallel_size"] = 4.into();
+        spec.engine["rank"]["kv_transfer_bandwidth"] = bandwidth;
+        decode["kv_transfer_bandwidth"] = 100.0.into();
+        spec.engine["decode"] = serde_json::json!({"rank": decode, "tensor_parallel_size": 8});
+        let report = Replayer::new(spec, ReplayEngineFactory::new())
+            .unwrap()
+            .run()
+            .unwrap();
+        assert_eq!(report.request_counts.completed_requests, 1);
+        let json = serde_json::to_value(report).unwrap();
+        assert!(json.get("kv_transfer_provenance").is_none());
+    }
+}
+
+#[test]
 fn grouped_pd_rejects_incompatible_blocks_with_explicit_tp_overrides() {
     let mut spec = disaggregated_grouped_spec(vec![request("tp-overrides", 0.0, 1000, 4)]);
     for (role, tp) in [("prefill", 4), ("decode", 8)] {
