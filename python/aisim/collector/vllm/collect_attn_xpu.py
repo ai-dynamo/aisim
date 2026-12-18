@@ -75,6 +75,8 @@ class MockAttentionLayer:
 
 
 def _pack_v1_fa_kv_cache(kv_cache: torch.Tensor, stride_order: tuple[int, ...]) -> torch.Tensor:
+    # FlashAttentionBackend.get_kv_cache_shape and get_kv_cache_stride_order in
+    # vllm/v1/attention/backends/flash_attn.py define the logical and physical layouts.
     # Pack directly in the backend's physical order. Reordering a concatenated
     # cache with contiguous() can keep three full pools live at once.
     key, value = kv_cache.transpose(2, 3).unbind(0)

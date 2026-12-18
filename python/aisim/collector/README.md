@@ -1961,12 +1961,15 @@ downstream by interpolation and fallback. Escalation rules — when a failure
 deserves a `skips.py` entry or a registry `unverified` marker — live in
 `.claude/rules/collector/failure_handling.md`.
 
-`--gpu <type>` resolves the SM version from
-`src/aisim_core/systems/<gpu>.yaml`; use `--sm <version>` on an
-unregistered GPU. Without either, the local device capability is detected
-automatically. XPU has no SM: vLLM XPU collection requires `--gpu` (for
-example `--gpu b60`), which collect.py exports as `COLLECTOR_SYSTEM` to select
-that system's `system` entries in `collector/skips.py`.
+On CUDA, `--gpu <type>` resolves the SM version from
+`src/aisim_core/systems/<gpu>.yaml`. Use `--sm <version>` to override it or
+specify an unregistered CUDA GPU. Without either option, the collector
+detects the local device capability.
+
+vLLM XPU collection rejects `--sm` and requires `--gpu b60`. The collector
+exports the name as `COLLECTOR_SYSTEM` to select the matching `system`
+entries in `collector/skips.py`. These exclusions are counted at run time.
+`--plan-only` does not yet report B60 system exclusions (tracked in #676).
 
 On B60, sliding-window attention with head size 64 requires a sink. The skip
 table excludes the no-sink variant to avoid recording a PyTorch fallback as

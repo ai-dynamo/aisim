@@ -550,7 +550,8 @@ SKIPS: list[dict] = [
         "window_size": lambda window: window > 0,
         "has_sink": False,
     },
-    # B60: as the CUDA vLLM entry above, vLLM never splits routed experts by TP and EP together.
+    # B60: vLLM model_executor/layers/fused_moe/config.py:FusedMoEParallelConfig.make
+    # sets tp_size=1 with EP enabled. A combined TP/EP case would label the EP layout incorrectly.
     {"backend": "vllm", "op": "moe", "system": "b60", "parallel": "tp_ep"},
 ]
 

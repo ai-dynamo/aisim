@@ -6574,8 +6574,8 @@ def main():
         "--sm",
         type=int,
         default=None,
-        help="Explicit SM version collector/skips.py applies, for example 100. "
-        "Overrides --gpu SM resolution; defaults to the local device capability.",
+        help="CUDA only. Override the SM version selected by --gpu or the local device capability, "
+        "for example --sm 100. XPU collection rejects --sm. Use --gpu b60 to select B60 skip entries.",
     )
     parser.add_argument(
         "--case-filter",
