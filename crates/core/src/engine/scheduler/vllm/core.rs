@@ -5436,17 +5436,19 @@ impl VllmCore {
                     (first_admission && self.kv_connector.is_some())
                         .then_some((cached_prefix_tokens, external_tokens))
                 });
-            let g3_tokens = request
-                .host_offload
-                .as_deref_mut()
-                .map_or(0, |host| host.take_g3_loaded_tokens(self.args.block_size));
+            let host_reused = attribution.map_or(0..0, |(g1, host)| g1..g1 + host);
+            let g3_tokens = request.host_offload.as_deref_mut().map_or(0, |host| {
+                host.take_g3_reused_tokens(host_reused.clone(), self.args.block_size)
+            });
+            // One load feeds an admission, so its staged blocks are distinct.
+            debug_assert!(g3_tokens <= host_reused.len());
             Some(AdmissionEvent {
                 uuid,
                 reused_input_tokens,
                 cache_tier_attribution: attribution.map(|(g1, host)| CacheTierAttribution {
                     g1_reused_input_tokens: g1,
                     host_reused_input_tokens: host,
-                    g3_reused_input_tokens: g3_tokens.min(host),
+                    g3_reused_input_tokens: g3_tokens,
                 }),
             })
         } else {
@@ -7947,8 +7949,18 @@ mod g3_rank_progress_tests {
     }
 
     fn core() -> (VllmCore, SharedG3Tier) {
+        seeded_core(&thrash_prompt(), 0..7, 512)
+    }
+
+    /// A core with `g1_blocks` of G1 whose G3 holds the `seeded` full blocks
+    /// of `prompt`, and whose G1 and G2 are empty.
+    fn seeded_core(
+        prompt: &[u32],
+        seeded: std::ops::Range<usize>,
+        g1_blocks: usize,
+    ) -> (VllmCore, SharedG3Tier) {
         let args = MockEngineArgs::builder()
-            .num_gpu_blocks(512)
+            .num_gpu_blocks(g1_blocks)
             .block_size(BLOCK)
             .max_num_batched_tokens(Some(64))
             .max_num_seqs(Some(4))
@@ -7973,7 +7985,7 @@ mod g3_rank_progress_tests {
         .unwrap();
         let (_, identities) = RequestSequence::new(
             Uuid::nil(),
-            thrash_prompt(),
+            prompt.to_vec(),
             1,
             1,
             BLOCK,
@@ -7987,10 +7999,9 @@ mod g3_rank_progress_tests {
             .filter_map(|identity| identity.sequence_hash)
             .map(HostBlockKey::new)
             .collect::<Vec<_>>();
-        assert_eq!(keys.len(), 7);
         {
             let mut g3 = registry.lock().unwrap();
-            g3.submit(0, Direction::Write, &keys, 0.0).unwrap();
+            g3.submit(0, Direction::Write, &keys[seeded], 0.0).unwrap();
             g3.take_completed(0, 1.0);
         }
         core.set_g3_offload(registry.clone(), 0);
@@ -8046,6 +8057,106 @@ mod g3_rank_progress_tests {
     fn waiting(core: &VllmCore, uuid: Uuid) -> bool {
         core.state.waiting_members.contains(&uuid)
             || core.state.connector_waiting_members.contains(&uuid)
+    }
+
+    /// Drive `uuid` to its admission from `now_ms` and return its cache-tier
+    /// attribution; unlike [`drive`], it stops inside the admitting pass.
+    fn admitted_attribution(
+        core: &mut VllmCore,
+        uuid: Uuid,
+        mut now_ms: f64,
+    ) -> CacheTierAttribution {
+        loop {
+            if !core.is_ready() {
+                now_ms = core
+                    .next_internal_deadline_ms()
+                    .expect("the restore stalled before admission");
+                core.process_internal_work(now_ms);
+                continue;
+            }
+            let pass = core.execute_pass(&mut TraceCollector::default(), now_ms);
+            if let Some(admission) = pass.admissions.iter().find(|a| a.uuid == uuid) {
+                return admission
+                    .cache_tier_attribution
+                    .expect("a first native-host admission is attributed");
+            }
+            core.complete_engine_boundary(pass.end_ms);
+            now_ms = pass.end_ms;
+        }
+    }
+
+    #[test]
+    fn a_prompt_restored_from_g3_is_attributed_to_g3() {
+        // Two full blocks and a partial one: both full blocks are admitted.
+        let prompt: Vec<u32> = (0..9).collect();
+        let (mut core, registry) = seeded_core(&prompt, 0..2, 512);
+        let request = submit(&mut core, 2, prompt, 1);
+        assert_eq!(
+            admitted_attribution(&mut core, request, 1.0),
+            CacheTierAttribution {
+                g1_reused_input_tokens: 0,
+                host_reused_input_tokens: 8,
+                g3_reused_input_tokens: 8,
+            }
+        );
+        assert_eq!(registry.lock().unwrap().snapshot().read.completed_jobs, 1);
+    }
+
+    #[test]
+    fn a_recomputed_g3_block_is_not_attributed_to_g3() {
+        // A block-aligned prompt recomputes its last block after the H2D, so
+        // only the first of the two restored blocks is reused.
+        let prompt: Vec<u32> = (0..8).collect();
+        let (mut core, _registry) = seeded_core(&prompt, 0..2, 512);
+        let request = submit(&mut core, 2, prompt, 1);
+        assert_eq!(
+            admitted_attribution(&mut core, request, 1.0),
+            CacheTierAttribution {
+                g1_reused_input_tokens: 0,
+                host_reused_input_tokens: 4,
+                g3_reused_input_tokens: 4,
+            }
+        );
+    }
+
+    #[test]
+    fn a_g3_block_after_a_g2_hit_is_recomputed_not_attributed_to_g3() {
+        // G3 holds only the second block of a block-aligned 8-token prompt.
+        let prompt: Vec<u32> = (0..8).collect();
+        let (mut core, registry) = seeded_core(&prompt, 1..2, 3);
+        // A five-token prompt stores the first block to G2; a nine-token one
+        // then fills the three-block G1 and evicts it.
+        submit(&mut core, 1, vec![0, 1, 2, 3, 100], 1);
+        let (now_ms, _) = drive(
+            &mut core,
+            1.0,
+            |_| {},
+            |core| core.state.requests.is_empty(),
+        );
+        submit(&mut core, 3, (200..209).collect(), 1);
+        let (now_ms, _) = drive(
+            &mut core,
+            now_ms,
+            |_| {},
+            |core| core.state.requests.is_empty(),
+        );
+        let reads = registry.lock().unwrap().snapshot().read.completed_jobs;
+        // The prompt loads G2's block and G3's, then recomputes the last.
+        let request = submit(&mut core, 2, prompt, 1);
+        assert_eq!(
+            admitted_attribution(&mut core, request, now_ms),
+            CacheTierAttribution {
+                g1_reused_input_tokens: 0,
+                host_reused_input_tokens: 4,
+                g3_reused_input_tokens: 0,
+            }
+        );
+        // Without this G3 read the test would not exercise a G3 block.
+        assert_eq!(
+            registry.lock().unwrap().snapshot().read.completed_jobs,
+            reads + 1,
+            "the second block must be restored from G3"
+        );
     }
 
     #[test]

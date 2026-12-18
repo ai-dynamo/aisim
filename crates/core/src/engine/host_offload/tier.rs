@@ -1266,18 +1266,18 @@ impl HostTier {
         counts
     }
 
-    /// Count the `keys` G3 staged and clear their marks, so each such block
-    /// counts once, at its first load.
-    pub(crate) fn take_g3_origin(&mut self, keys: &[HostBlockKey]) -> usize {
-        let mut count = 0;
-        for key in keys {
-            if let Some(entry) = self.entries.get_mut(key)
-                && std::mem::take(&mut entry.g3_origin)
-            {
-                count += 1;
-            }
-        }
-        count
+    /// Positions within `keys` of the blocks G3 staged, clearing their marks
+    /// so each such block counts once, at its first load.
+    pub(crate) fn take_g3_origin(&mut self, keys: &[HostBlockKey]) -> Vec<usize> {
+        keys.iter()
+            .enumerate()
+            .filter(|(_, key)| {
+                self.entries
+                    .get_mut(key)
+                    .is_some_and(|entry| std::mem::take(&mut entry.g3_origin))
+            })
+            .map(|(index, _)| index)
+            .collect()
     }
 
     /// Roll back an unsubmitted reservation.
@@ -2525,9 +2525,9 @@ pub(crate) mod tests {
             panic!("reservation")
         };
         tier.complete_external_from_g3(transfer_id);
-        assert_eq!(tier.take_g3_origin(&[a]), 1);
-        assert_eq!(tier.take_g3_origin(&[a, b, c]), 1); // only `b` was left
-        assert_eq!(tier.take_g3_origin(&[a, b, c]), 0);
+        assert_eq!(tier.take_g3_origin(&[a]), [0]);
+        assert_eq!(tier.take_g3_origin(&[a, b, c]), [1]); // only `b` was left
+        assert!(tier.take_g3_origin(&[a, b, c]).is_empty());
 
         // A completion that G3 did not stage never carries the mark.
         let StoreOutcome::Prepared { transfer_id, .. } =
@@ -2536,7 +2536,7 @@ pub(crate) mod tests {
             panic!("reservation")
         };
         tier.complete_external(transfer_id);
-        assert_eq!(tier.take_g3_origin(&[c]), 0);
+        assert!(tier.take_g3_origin(&[c]).is_empty());
     }
 
     #[test]
@@ -3831,6 +3831,60 @@ pub(crate) mod tests {
         assert!(tier.evict_resident(request_id(), key(3), now));
         assert_eq!(tier.oldest_evictable(passed, kept), Some(key(4)));
         assert_eq!(calls.get(), 4);
+    }
+
+    fn transfer_bytes_of(tier: &HostTier) -> (u64, u64) {
+        let metrics = tier.metrics(crate::engine::G2Scope::DpRankLocal);
+        (metrics.read_bytes, metrics.write_bytes)
+    }
+
+    #[test]
+    fn transfer_bytes_count_submitted_loads_and_stores() {
+        let mut tier = tier(4);
+        let block = tier.block_bytes() as u64;
+        assert_eq!(transfer_bytes_of(&tier), (0, 0));
+
+        let now = make_resident(&mut tier, &[key(1), key(2)], 0.0);
+        assert_eq!(transfer_bytes_of(&tier), (0, 2 * block));
+        let now = load(&mut tier, &[key(1), key(2)], now);
+        assert_eq!(transfer_bytes_of(&tier), (2 * block, 2 * block));
+
+        // A miss queues nothing, and a prepared store moves no bytes until
+        // it is submitted.
+        assert!(matches!(
+            tier.schedule_load(C, request_id(), &[key(9)], now, now),
+            LoadOutcome::Miss
+        ));
+        let StoreOutcome::Prepared { .. } =
+            tier.prepare_store(C, request_id(), &[key(3)], None, now)
+        else {
+            panic!("store must fit")
+        };
+        assert_eq!(transfer_bytes_of(&tier), (2 * block, 2 * block));
+        assert_eq!(tier.submit_prepared_stores(C, now), 1);
+        assert_eq!(transfer_bytes_of(&tier), (2 * block, 3 * block));
+
+        // The counters are cumulative: loading resident blocks again adds.
+        load(&mut tier, &[key(1)], now);
+        assert_eq!(transfer_bytes_of(&tier), (3 * block, 3 * block));
+    }
+
+    #[test]
+    fn merged_store_counts_each_cohort_s_bytes_once() {
+        let mut tier = tier(3);
+        tier.config.eviction = HostEviction::Caller;
+        let block = tier.block_bytes() as u64;
+        for keys in [&[key(1)][..], &[key(2), key(3)][..]] {
+            let StoreOutcome::Prepared { .. } =
+                tier.prepare_store(C, request_id(), keys, None, 0.0)
+            else {
+                panic!("store must fit")
+            };
+        }
+        assert_eq!(tier.submit_prepared_stores_merged(C, 0.0), 2);
+        assert_eq!(transfer_bytes_of(&tier), (0, 3 * block));
+        assert_eq!(tier.submit_prepared_stores_merged(C, 0.0), 0);
+        assert_eq!(transfer_bytes_of(&tier), (0, 3 * block));
     }
 
     #[test]

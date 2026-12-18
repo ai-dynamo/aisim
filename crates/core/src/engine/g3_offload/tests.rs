@@ -44,6 +44,31 @@ fn oversized_writes_retain_the_leading_blocks_that_fit() {
 }
 
 #[test]
+fn a_key_repeated_in_one_write_is_one_pending_block() {
+    let mut cfg = config(G3Scope::WorkerLocal);
+    cfg.write_bandwidth_gbps = 0.001;
+    let shared = G3Tier::new(cfg, 1, 1_000).unwrap();
+    let mut tier = shared.lock().unwrap();
+    tier.submit(0, Direction::Write, &[key(1), key(1)], 0.0)
+        .unwrap();
+    assert_eq!(
+        (
+            tier.snapshot().pending_blocks,
+            tier.snapshot().resident_blocks
+        ),
+        (1, 0)
+    );
+    tier.take_completed(0, 10.0);
+    assert_eq!(
+        (
+            tier.snapshot().pending_blocks,
+            tier.snapshot().resident_blocks
+        ),
+        (0, 1)
+    );
+}
+
+#[test]
 fn partial_writes_preserve_pending_pinned_and_existing_prefix_blocks() {
     for scope in [G3Scope::WorkerLocal, G3Scope::ClusterShared] {
         let mut cfg = config(scope);
