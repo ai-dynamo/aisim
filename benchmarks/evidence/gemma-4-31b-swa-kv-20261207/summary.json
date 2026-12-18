@@ -1,0 +1,63 @@
+{
+  "title": "Gemma 4 31B-it hybrid-SWA KV capacity vs vLLM measured logs",
+  "reviewed_commit": "1eddc43aaa4bfd444e9a91b3824fb940a9c4b94b",
+  "calculation_record": "calculation.json",
+  "models": [
+    {
+      "id": "google/gemma-4-31B-it",
+      "serving": "vLLM 0.24.0+rhaiv.13",
+      "log_file": "gemma-4-31b-it-logs.txt",
+      "log_sha256": "6a1d29c833d456d2b4b6256fcc1097b093260d00396175b5cc3d7fcacccfe486",
+      "measured_available_kv_gib": 64.68,
+      "measured_gpu_kv_tokens": 626949,
+      "aisim_estimate_tokens_bf16_swa_nvidia_geometry_proxy": 626971,
+      "residual_tokens": 22,
+      "residual_note": "NVIDIA packaged 31B geometry vs Google startup budget only; not Google-checkpoint validation.",
+      "kv_cache_dtype_in_log": "auto",
+      "resolved_kv_dtype_assumption": "bfloat16 (unverified beyond token/budget ratio matching BF16 SlidingWindowSpec)",
+      "block_size_assumption": 16,
+      "block_size_in_log": "not printed; estimate uses kv_block_size=16 (assumption)",
+      "num_kv_shared_layers": 0
+    },
+    {
+      "id": "nvidia/Gemma-4-31B-IT-NVFP4",
+      "serving": "vLLM 0.24.0+rhaiv.13",
+      "log_file": "gemma-4-31b-it-nvfp4-logs.txt",
+      "log_sha256": "5003b172eb2012d1381d33eddaff6f214f3d556459feb51be495ebebec9665e0",
+      "measured_available_kv_gib": 103.92,
+      "measured_gpu_kv_tokens": 1007303,
+      "aisim_estimate_tokens_bf16_swa": 1007341,
+      "residual_tokens": 38,
+      "aisim_estimate_tokens_fp8_swa_same_budget": 2014683,
+      "aisim_estimate_tokens_fp8_ideal_same_budget": 2713960,
+      "kv_cache_dtype_in_log": "auto",
+      "resolved_kv_dtype_assumption": "bfloat16 at runtime (token/budget ratio matches BF16 SWA, not FP8); HF kv_cache_scheme still advertises 8-bit float",
+      "block_size_in_log": "not printed; estimate uses kv_block_size=16 (unverified from log)",
+      "num_kv_shared_layers": 0,
+      "nvfp4_delta_decomposition": {
+        "same_inputs": {
+          "checkpoint": "nvidia/Gemma-4-31B-IT-NVFP4",
+          "kvcache_quant_mode": "bfloat16",
+          "budget_gib": 103.92,
+          "max_model_len": 262144,
+          "max_num_batched_tokens": 8192,
+          "kv_block_size": 16
+        },
+        "pre_change_idealized_get_kvcache_max_tokens": 1351860,
+        "revised_sliding_window_spec_get_kvcache_batch_capacity": 1007341,
+        "pr_table_old_estimate": 2389106,
+        "pr_table_new_estimate": 997237,
+        "pr_table_vs_reproducible": "PR-table figures used a different ConfigIQ available-KV budget than the measured 103.92 GiB log; see calculation.json nvfp4_before_after_same_inputs.",
+        "code_path_dtype_change_in_this_pr": false
+      }
+    }
+  ],
+  "post_request_bodies": {
+    "status": "not_retained",
+    "note": "Raw vLLM server logs are present; exact ConfigIQ/AISim POST bodies with full model_config were not captured in these log files."
+  },
+  "compatibility_num_kv_shared_layers": {
+    "supported_packaged_configs_with_shared_gt_0": [],
+    "impact": "None for packaged google/nvidia Gemma 4 configs (all set num_kv_shared_layers=0). If a checkpoint set shared>0, owner-layer exclusion reduces per-token elements / bytes and raises max-token and batch capacity for the same budget."
+  }
+}

@@ -212,6 +212,33 @@ def test_materialize_defaults_context_parallel_knobs_to_one(monkeypatch) -> None
     assert calls[0]["dcp_size"] == 1
 
 
+def test_materialize_forwards_context_length_without_aic_fpm_profile(
+    monkeypatch,
+) -> None:
+    """Analytical (no aic_fpm_profile) path must still pass max_model_len as context_length."""
+    calls = []
+
+    def estimate(**kwargs):
+        calls.append(kwargs)
+        return 1
+
+    monkeypatch.setattr(aic, "estimate_num_gpu_blocks", estimate)
+    aic.materialize_aic_num_gpu_blocks(
+        {
+            "engine_type": "vllm",
+            "aic_backend": "vllm",
+            "aic_system": "h200_sxm",
+            "aic_model_path": "test-model",
+            "block_size": 64,
+            "max_model_len": 4096,
+        }
+    )
+
+    assert "aic_fpm_profile" not in calls[0]
+    assert "fpm_profile" not in calls[0]
+    assert calls[0]["context_length"] == 4096
+
+
 @pytest.mark.parametrize("backend", ["vllm", "sglang", "trtllm"])
 @pytest.mark.parametrize("timing", ["default", "fixed", "polynomial"])
 def test_prediction_omitted_version_uses_current_database_for_capacity(monkeypatch, backend, timing):
@@ -451,3 +478,89 @@ def test_context_length_max_refuses_a_registered_wrapper_with_only_the_other_dec
     with pytest.raises(ValueError) as refusal:
         aic.resolve_model_context_length(str(tmp_path))
     assert str(refusal.value) == f"Hugging Face config for {str(tmp_path)!r}: {problem}"
+
+
+def test_ngram_normalization_leaves_a_failed_request_unchanged() -> None:
+    raw = {
+        "aic_backend": "not-a-backend",
+        "aic_model_path": "test-model",
+        "speculation": {"kind": "ngram"},
+    }
+    original = json.loads(json.dumps(raw))
+    with pytest.raises(ValueError, match="does not support"):
+        aic.materialize_aic_num_gpu_blocks(raw)
+    assert raw == original
+
+
+def test_ngram_materialize_returns_sync_scheduling_without_mutating_input(monkeypatch) -> None:
+    calls = []
+
+    def estimate(**kwargs):
+        calls.append(kwargs)
+        return 8
+
+    monkeypatch.setattr(aic, "estimate_num_gpu_blocks", estimate)
+    raw = {
+        "aic_backend": "vllm",
+        "aic_model_path": "test-model",
+        "speculation": {"kind": "ngram"},
+    }
+    result = aic.materialize_aic_num_gpu_blocks(raw)
+    assert result["async_scheduling"] is False
+    assert "async_scheduling" not in raw
+    assert calls[0]["async_scheduling"] is False
+
+
+def test_canonical_ngram_return_keeps_sync_scheduling(monkeypatch) -> None:
+    import aisim_core.sdk as sdk
+
+    class _Ready:
+        @staticmethod
+        def best_available(_request):
+            return _Ready()
+
+        def diagnostics(self):
+            return {
+                "readiness": "ready",
+                "provenance": {
+                    "config": {
+                        "worker_type": "aggregated",
+                        "tp": 1,
+                        "attention_dp": 1,
+                        "model": "test-model",
+                        "system": "h200_sxm",
+                        "backend": "vllm",
+                        "backend_version": "0.32.0",
+                        "pp": 1,
+                        "moe_tp_size": 1,
+                        "moe_ep_size": 1,
+                        "systems_paths": [],
+                        "gemm_quant_mode": None,
+                        "moe_quant_mode": None,
+                        "fmha_quant_mode": None,
+                        "kvcache_quant_mode": None,
+                        "comm_quant_mode": None,
+                    }
+                },
+            }
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(sdk, "RustForwardPassPerfModel", _Ready)
+    raw = {
+        "aic_backend": "vllm",
+        "aic_model_path": "test-model",
+        "num_gpu_blocks": 4,
+        "speculation": {"kind": "ngram"},
+        "timing_model": {
+            "type": "external",
+            "provider": "aic",
+            "config": {"estimation_mode": "op_level"},
+        },
+    }
+    original = json.loads(json.dumps(raw))
+    result = aic.materialize_aic_num_gpu_blocks(raw)
+    assert result["async_scheduling"] is False
+    assert result["num_gpu_blocks"] == 4
+    assert raw == original

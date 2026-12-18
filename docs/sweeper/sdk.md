@@ -318,6 +318,28 @@ for that worker. When neither is supplied, Sweeper leaves its runtime limit
 unset. See [worker context limits](../replay/engine/workers.md#context-limits)
 for fallback and validation rules.
 
+For native KV sizing of hybrid sliding-window models on vLLM, that same
+`max_model_len` (together with `max_num_batched_tokens`) enables block-aligned
+SlidingWindowSpec capacity via `calc_vllm_swa_batch_cap`. Sweeper load
+resolution and shape feasibility forward `context_length` with the resolved
+engine page size (vLLM **64** by default). When the search lists several role
+block sizes, feasibility keeps a parallel shape that fits at any listed page.
+Reservation is not monotonic in page size, so the smallest page is not a
+capacity bound. Load resolution still prices each sampled page on its own.
+Support planning forwards `context_length` and the resolved page size, and does
+not forward `async_scheduling`. It uses a linear profile's probe-measured block
+size when that evidence supplies one, and keeps the framework default for
+grouped profiles.
+A bare
+`estimate_kv_tokens` call that omits `kv_block_size` still uses the native
+**16**-token SWA default. Without a context bound the estimator keeps the
+idealized SWA inverse. A vLLM SlidingWindowSpec shape with pipeline width
+greater than 1 has no priced reservation. `estimate_kv_tokens` raises that
+rejection. Shape enumeration records the reason and omits the shape, so the
+rest of the sweep continues. Load resolution keeps the same rejection instead
+of reporting an empty KV budget. See
+[native vLLM SlidingWindowSpec token capacity](../perf-model/memory.md#native-vllm-slidingwindowspec-token-capacity).
+
 Each engine role also has lists for `max_num_batched_tokens` and `max_num_seqs`, plus pinned block
 size, GPU-memory-utilization, prefix-caching, and `<role>_forward_model` fields (`op_level` by default,
 or `fpm` for whole-forward timing from a collected FPM cell). Set `<role>_fpm_parquet_path` to the

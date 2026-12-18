@@ -32,10 +32,12 @@ Adding a new model:
 from __future__ import annotations
 
 import logging
+import math
 from typing import ClassVar
 
 from aisim_core.sdk import config
 from aisim_core.sdk.config_builders import normalize_nextn
+from aisim_core.sdk.models.helpers import calc_vllm_swa_batch_cap
 from aisim_core.sdk.speculation.base import NullScheme
 from aisim_core.sdk.speculation.mtp import MTPScheme
 
@@ -679,3 +681,91 @@ class BaseModel:
             else:
                 hi = mid
         return lo
+
+    def _vllm_swa_batch_capacity(
+        self,
+        kv_budget_bytes: float,
+        *,
+        window_size: int,
+        swa_per_token: float,
+        global_per_token: float,
+    ) -> int | None:
+        """Token count assuming the use of vLLM block-aligned SWA, or ``None``
+        if vLLM or a max sequence length isn't specified.
+
+        For a given memory budget, returns the effective token capacity when
+        the model runs on vLLM AND ``max_model_len`` is set; returns ``None``
+        otherwise so the caller falls back to its idealized inverse. Subclasses
+        compute the model-specific ``swa_per_token`` and ``global_per_token``
+        byte rates and call this function to perform the token calculation.
+
+        vLLM ``SlidingWindowSpec`` reserves blocks based on the maximum tokens a
+        single request can present to SWA layers in any iteration:
+        ``sliding_window - 1`` previously cached tokens plus one or two copies of
+        ``max_num_batched_tokens``, capped at ``max_model_len``. Releases before
+        v0.26.0, synchronous scheduling, and an omitted or unparseable release
+        use one copy. v0.26.0 and later, including v0.32.0, use two copies at
+        PP=1 when async scheduling is on or omitted (vLLM's default). ``pp_size``
+        greater than 1 raises ``NotImplementedError`` rather than using the PP=1
+        count. A zero SWA byte rate has no SlidingWindowSpec reservation, so
+        those parallelism rejections do not apply. The model's resolved backend version and
+        ``ModelConfig.async_scheduling`` select that count. Immutable upstream
+        source for the block reservation:
+
+        https://github.com/vllm-project/vllm/blob/b17039bccc17b94a2ea107272ad7bc93508708df/vllm/v1/kv_cache_interface.py
+
+        Copyright contributors to the vLLM project (Apache-2.0); this wiring and
+        ``calc_vllm_swa_batch_cap`` are a modified adaptation — see
+        ``THIRD_PARTY_NOTICES.md``.
+
+        When ``ModelConfig.kv_block_size`` is unset, the reservation uses 16
+        tokens per block — vLLM's common default and the same fallback the
+        scalar estimator uses when neither ``kv_block_size`` nor
+        ``scheduler_block_size`` is supplied. A configured positive
+        ``kv_block_size`` is preserved unchanged.
+        """
+        if getattr(self, "_backend_name", None) != "vllm":
+            return None
+        max_model_len = getattr(self.config, "max_model_len", None)
+        if not max_model_len or window_size < 1:
+            return None
+
+        # A zero SWA rate has no SlidingWindowSpec reservation. Invalid rates
+        # fall through so calc_vllm_swa_batch_cap can reject them.
+        swa_rate = swa_per_token
+        swa_needs_reservation = (
+            type(swa_rate) in (int, float) and swa_rate == swa_rate and math.isfinite(swa_rate) and swa_rate > 0
+        )
+        if swa_needs_reservation:
+            # SlidingWindowSpec reserves a per-request window that is not striped
+            # across DCP ranks; refuse rather than silently under-count the pool.
+            dcp = int(getattr(self.config, "dcp_size", 1) or 1)
+            if dcp > 1:
+                raise NotImplementedError(
+                    "vLLM SlidingWindowSpec KV capacity does not account for decode context parallelism "
+                    f"(dcp_size={dcp})"
+                )
+            # vLLM's in-flight count at PP>1 is pp_size or pp_size+1, depending on
+            # the scheduler generation. This helper prices PP=1 only.
+            pp = int(getattr(self.config, "pp_size", 1) or 1)
+            if pp > 1:
+                raise NotImplementedError(
+                    f"vLLM SlidingWindowSpec KV capacity does not account for pipeline parallelism (pp_size={pp})"
+                )
+
+        configured_block = getattr(self.config, "kv_block_size", None)
+        # Unset -> vLLM's usual 16-token block; never invent a different default.
+        block_size = 16 if configured_block is None else int(configured_block)
+        max_batched = getattr(self.config, "max_num_batched_tokens", None) or max_model_len
+
+        return calc_vllm_swa_batch_cap(
+            window_size,
+            max_batched,
+            max_model_len,
+            global_per_token,
+            swa_per_token,
+            block_size,
+            kv_budget_bytes,
+            backend_version=getattr(self, "_backend_version", None),
+            async_scheduling=getattr(self.config, "async_scheduling", None),
+        )

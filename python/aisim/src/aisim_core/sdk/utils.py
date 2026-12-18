@@ -1213,6 +1213,24 @@ def _check_gemma4_layer_attributes(
                 raise ValueError(f"{backend} cannot read Gemma 4 per_layer_config override for {name}")
 
 
+def validate_gemma4_shared_kv_owners(layer_types: tuple[str, ...] | list[str], num_kv_shared_layers: int) -> None:
+    """Reject a shared suffix whose attention type has no KV owner in the prefix.
+
+    Zero sharing is accepted. A suffix type that also appears before the suffix
+    can reuse that owner's cache. A type that appears only in the suffix has no
+    cache to share.
+    """
+    if num_kv_shared_layers <= 0:
+        return
+    owners = set(layer_types[:-num_kv_shared_layers])
+    missing = [kind for kind in dict.fromkeys(layer_types[-num_kv_shared_layers:]) if kind not in owners]
+    if missing:
+        raise ValueError(
+            "Gemma 4 shared KV layers require a matching owner in the preceding layers; "
+            f"no KV owner for {', '.join(missing)}"
+        )
+
+
 def gemma4_sliding_window(config: dict) -> int | None:
     """Read the serialized Gemma 4 window as its text config constructor does."""
     window = config.get("sliding_window", 512)
@@ -1990,8 +2008,14 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
                 supported_soft_token_budgets=supported_soft_token_budgets,
                 standardize=bool(vision_cfg.get("standardize", False)),
             )
+        raw_shared = config.get("num_kv_shared_layers", 0)
+        if raw_shared is None:
+            raw_shared = 0
+        num_kv_shared_layers = layout_integer(raw_shared, "num_kv_shared_layers", minimum=0, maximum=layers)
+        normalized_layer_types = (*layer_types_raw[:-1], "full_attention")
+        validate_gemma4_shared_kv_owners(normalized_layer_types, num_kv_shared_layers)
         extra_params = common.Gemma4MixConfig(
-            layer_types=(*layer_types_raw[:-1], "full_attention"),
+            layer_types=normalized_layer_types,
             swa_num_kv_heads=swa_num_kv,
             swa_head_dim=swa_hd,
             global_num_kv_heads=global_num_kv,
@@ -2000,6 +2024,7 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
             attention_k_eq_v=bool(config.get("attention_k_eq_v", False)),
             use_bidirectional_vision_attention=config.get("use_bidirectional_attention") == "vision",
             vision_config=gemma4_vision_config,
+            num_kv_shared_layers=num_kv_shared_layers,
         )
         logger.info(
             f"Gemma 4 config: "

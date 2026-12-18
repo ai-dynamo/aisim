@@ -369,6 +369,9 @@ def get_model(
                 )
     if forward_model == "fpm":
         model = _apply_forward_model_fpm(model, backend_name)
+    # Sliding-window KV capacity reads the resolved release. Slot names such
+    # as "current" have already been replaced by the database version above.
+    model._backend_version = backend_version
     return model
 
 
