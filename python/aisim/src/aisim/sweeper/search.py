@@ -45,7 +45,14 @@ from ..aiperf_metrics import AIPerfMetric, NoSamplesError, metric_value
 from ..power import POWER_FIELDS, normalize_power_summary
 from ..resources import ResourceLimitError
 from .afd_parallel import AFDTopology
-from .config import Candidate, OptimizationGoal, OptimizationTarget, SmartSearchConfig, Workload
+from .config import (
+    TRAFFIC_LOAD_SEARCH_FIELDS,
+    Candidate,
+    OptimizationGoal,
+    OptimizationTarget,
+    SmartSearchConfig,
+    Workload,
+)
 from .deploy import InfeasibleEngineSetting, build_backend_deployment
 from .discovery import resolve_providers
 from .epd import add_encoder_choices, apply_encoder_overlay, language_replay_key, resolve_encoder_catalog
@@ -576,8 +583,11 @@ def _candidate_workload(
     workload: Workload,
 ) -> tuple[dict[str, Any], int | None]:
     concurrency = workload.concurrency
-    # The replay workload carries the resolved count, so it must not scale it again.
-    payload = workload.model_dump(mode="json", exclude={"scale_agentic_lanes_by_attention_dp"})
+    # Replay uses the resolved lane count without the search domain or scaling flag.
+    exclude = {"scale_agentic_lanes_by_attention_dp"}
+    if workload.load_search_field == "agentic_lanes":
+        exclude.update(TRAFFIC_LOAD_SEARCH_FIELDS)
+    payload = workload.model_dump(mode="json", exclude=exclude)
     if "traffic_load" in selection:
         value = selection["traffic_load"]
         load_value = _integer_traffic_load(value) if workload.load_integer else float(value)
@@ -611,7 +621,7 @@ def _suggestion_snapshot(suggestion: Suggestion, config: SmartSearchConfig, *, e
             selection=suggestion.selection,
             parallel_config=suggestion.parallel_config,
         )
-        if config.workload.scale_agentic_lanes_by_attention_dp:
+        if config.workload.agentic_lanes is not None:
             _candidate_workload(sample, suggestion.selection, suggestion.parallel_config, config.workload)
     except Exception:
         parallel_config = suggestion.parallel_config
