@@ -20,6 +20,10 @@ on:
       - main
       - "pull-request/*"
       - "release/*"
+  # A merge queue requires `Full CI Success` on each entry's temporary
+  # gh-readonly-queue branch: the pull request applied to the current target
+  # and to the entries ahead of it, which a trusted PR copy does not contain.
+  merge_group:
 
 permissions:
   contents: read
@@ -28,7 +32,8 @@ permissions:
 concurrency:
   # Trusted PR copies share a group across push/manual events. Manual source
   # branches replace their own runs. Unique lifecycle/tag groups preserve
-  # every validation and protected staging run.
+  # every validation and protected staging run; so does each merge queue
+  # entry, whose ref is unique and which the queue itself cancels.
   group: >-
     full-ci-${{ (startsWith(github.ref, 'refs/heads/pull-request/') ||
       (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') &&
@@ -57,6 +62,11 @@ jobs:
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" &&
                 ! "${GITHUB_REF}" =~ ^refs/heads/(main|release/[A-Za-z0-9][A-Za-z0-9._-]*|pull-request/[1-9][0-9]*)$ ]]; then
             echo "::error::manual Full CI requires main, release/<version>, or pull-request/<number>; use /ok to test <sha> for trusted PR CI"
+            exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "merge_group" &&
+                ! "${GITHUB_REF}" =~ ^refs/heads/gh-readonly-queue/(main|release/[A-Za-z0-9][A-Za-z0-9._-]*)/[^/]+$ ]]; then
+            echo "::error::merge queue Full CI requires a gh-readonly-queue entry for main or release/<version>"
             exit 1
           fi
           if [[ -n "${EXPECTED_SHA}" && "${EXPECTED_SHA}" != "${RUN_SHA}" ]]; then
@@ -96,6 +106,7 @@ jobs:
         shell: bash
         env:
           BEFORE_SHA: ${{ github.event.before }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           PR_BASE_SHA: ${{ steps.pr-target.outputs.base }}
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
@@ -105,6 +116,11 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/heads/pull-request/* ]]; then
             # Compare a stacked PR with its validated target, not later main changes.
             comparison_sha="${PR_BASE_SHA}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "merge_group" ]]; then
+            # A queue entry is compared with the commit it is applied to: the
+            # target branch or the entry ahead of it. A missing base fails
+            # closed below; it never falls back to a later main.
+            comparison_sha="${MERGE_GROUP_BASE_SHA}"
           elif [[ "${GITHUB_EVENT_NAME}" == "push" &&
                 ( "${GITHUB_REF}" == "refs/heads/main" || "${GITHUB_REF}" == refs/heads/release/* ) &&
                 -n "${BEFORE_SHA}" && "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]]; then
@@ -154,6 +170,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.sha }}
+          # A merge queue entry is diffed against its parent commit below.
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
@@ -164,6 +182,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
         run: |
           set -euo pipefail
           paths="${RUNNER_TEMP}/full-ci-paths.b64"
@@ -200,6 +219,28 @@ jobs:
               if [[ "${pr_head}" != "${GITHUB_SHA}" ]]; then
                 echo "::error::PR head changed while resolving its changed-file set"
                 exit 1
+              fi
+              ;;
+            merge_group:refs/heads/gh-readonly-queue/*)
+              # A queue entry is one commit on its base (the target branch or
+              # the entry ahead of it), so its own diff is the complete change
+              # set. Any other shape, or an empty diff, runs every component.
+              if [[ "${MERGE_GROUP_BASE_SHA}" =~ ^[0-9a-f]{40}$ &&
+                    "$(git rev-parse --verify --quiet HEAD)" == "${GITHUB_SHA}" &&
+                    "$(git rev-parse --verify --quiet 'HEAD^1')" == "${MERGE_GROUP_BASE_SHA}" ]]; then
+                git diff --name-only --no-renames -z "${MERGE_GROUP_BASE_SHA}" HEAD -- \
+                  | while IFS= read -r -d '' path; do
+                      printf '%s' "${path}" | base64 -w 0
+                      echo
+                    done \
+                  | LC_ALL=C sort -u > "${paths}"
+              else
+                : > "${paths}"
+              fi
+              if [[ ! -s "${paths}" ]]; then
+                echo "::notice::merge queue entry is not one non-empty change on its base; running all components"
+                force_all=true
+                : > "${paths}"
               fi
               ;;
             *)
