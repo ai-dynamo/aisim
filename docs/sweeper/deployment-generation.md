@@ -140,6 +140,11 @@ with `prefill_schedule_interval` other than 1 (vLLM) or
 generation. Replay these candidates with their saved prediction YAML; generated
 serving artifacts would otherwise lose the schedule used to rank them.
 
+The generator also rejects SGLang candidates with a non-default
+[`reserved_decode_tokens`](../replay/engine/workers.md#sglang-pd-decode-reserve)
+because it cannot render the evaluated reserve. An omitted reserve or the
+default of 512 does not block generation.
+
 Deployment token budgets must be multiples of 64. Ordinary generator requests
 round them upward, but an already evaluated candidate with an unaligned budget
 is rejected: changing the budget would invalidate its prediction and ranking.
