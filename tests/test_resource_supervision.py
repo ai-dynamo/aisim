@@ -358,7 +358,7 @@ Path({str(output)!r}).write_text(json.dumps({{key: os.environ[key] for key in ke
 def test_initialization_has_a_separate_deadline(tmp_path):
     result = _run_script(tmp_path, "import time; time.sleep(30)", policy=_policy(initialization_timeout_seconds=0.2))
     assert result["status"] == "timed_out"
-    assert result["reason"] == "execution initialization timed out"
+    assert "execution initialization timed out" in result["reason"]
 
 
 def test_a_dataset_download_restarts_the_initialization_deadline(tmp_path):
@@ -378,8 +378,215 @@ time.sleep(30)
         policy=_policy(initialization_timeout_seconds=1.0),
     )
     assert result["status"] == "timed_out"
-    assert result["reason"] == "execution initialization timed out"
+    assert "execution initialization timed out" in result["reason"]
     assert result["wall_seconds"] > 2.0  # 1.5 s of download, then a fresh 1 s deadline
+
+
+def test_cpu_progress_restarts_the_initialization_deadline(tmp_path):
+    result = _run_script(
+        tmp_path,
+        "import time\n"
+        "end = time.monotonic() + 3\n"
+        "while time.monotonic() < end:\n"
+        "    pass\n"
+        "from aisim.supervision import mark_execution_ready\n"
+        "mark_execution_ready()\n",
+        policy=_policy(initialization_timeout_seconds=1.0),
+    )
+    assert result["status"] == "completed"
+
+
+def test_liveness_counts_cpu_across_the_owned_process_tree(tmp_path):
+    result = _run_script(
+        tmp_path,
+        "import subprocess, sys\n"
+        "child = 'import time\\nend = time.monotonic() + 3\\nwhile time.monotonic() < end:\\n    pass\\n'\n"
+        "subprocess.Popen([sys.executable, '-c', child]).wait()\n"
+        "from aisim.supervision import mark_execution_ready\n"
+        "mark_execution_ready()\n",
+        policy=_policy(initialization_timeout_seconds=1.0),
+        timeout=8,
+    )
+    assert result["status"] == "completed"
+
+
+def test_cpu_progress_survives_a_descendant_exit(tmp_path):
+    # The recommend parse pool exits child-by-child while the parent finalizes:
+    # an exited descendant must not subtract its contribution from progress.
+    result = _run_script(
+        tmp_path,
+        "import subprocess, sys, time\n"
+        "child = 'import time\\nend = time.monotonic() + 1\\nwhile time.monotonic() < end:\\n    pass\\n'\n"
+        "proc = subprocess.Popen([sys.executable, '-c', child])\n"
+        "end = time.monotonic() + 2\n"
+        "while time.monotonic() < end:\n"
+        "    pass\n"
+        "proc.wait()\n"
+        "from aisim.supervision import mark_execution_ready\n"
+        "mark_execution_ready()\n",
+        policy=_policy(initialization_timeout_seconds=1.0),
+        timeout=8,
+    )
+    assert result["status"] == "completed"
+
+
+def test_tree_cpu_accounting_keeps_an_exited_descendants_contribution(tmp_path):
+    import subprocess
+    import time
+
+    from aisim.supervision import OwnedTree
+
+    script = tmp_path / "parent.py"
+    script.write_text(
+        "import subprocess, sys\n"
+        "child = 'import time\\nend = time.monotonic() + 1\\nwhile time.monotonic() < end:\\n    pass\\n'\n"
+        "proc = subprocess.Popen([sys.executable, '-c', child])\n"
+        "proc.wait()\n"
+    )
+    process = subprocess.Popen([sys.executable, str(script)])
+    tree = OwnedTree(process)
+    try:
+        # Sample until a positive contribution is observed; do not require CPU
+        # time to exceed the observation interval, only that work happened.
+        deadline = time.monotonic() + 10
+        tree.sample()  # first sight records baselines only
+        high = 0.0
+        while time.monotonic() < deadline:
+            time.sleep(0.1)
+            tree.sample()
+            if tree.cpu_seconds > 0:
+                high = tree.cpu_seconds
+                break
+        assert high > 0  # the tree did real work
+        process.wait(timeout=10)
+        tree.sample()
+        assert tree.cpu_seconds >= high  # an exit must not erase accrued progress
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        process.wait()
+
+
+def test_subthreshold_cpu_progress_accumulates_until_a_stall(tmp_path, monkeypatch):
+    from aisim import supervision
+
+    # Linux reports CPU time in 0.01 s ticks, so real sub-threshold bursts are
+    # not reliably observable there: drive the supervisor with controlled
+    # samples instead, and let a real sleeping worker stand in for the process.
+    real_tree = supervision.OwnedTree
+
+    class _ScriptedCpuTree:
+        def __init__(self, process):
+            self.tree = real_tree(process)
+            self.cpu_seconds = 0.0
+            self.increments = [0.005] * 16  # below the threshold in any one poll
+
+        def sample(self):
+            rss = self.tree.sample()
+            if self.increments:
+                self.cpu_seconds += self.increments.pop()
+            return rss
+
+        def close(self):
+            self.tree.close()
+
+    monkeypatch.setattr(supervision, "OwnedTree", _ScriptedCpuTree)
+    result = _run_script(tmp_path, "import time; time.sleep(30)", policy=_policy(initialization_timeout_seconds=1.0))
+    assert result["status"] == "timed_out"
+    assert "execution initialization timed out" in result["reason"]
+    # The scripted progress spans many deadlines-worth of polls; only
+    # accumulation across polls keeps the run alive past the first deadline,
+    # and the stall afterwards still stops it before the wall cap.
+    assert result["wall_seconds"] > 1.3
+
+
+def test_the_initialization_wall_cap_stops_a_worker_that_never_finishes(tmp_path, monkeypatch):
+    from aisim import supervision
+
+    monkeypatch.setattr(supervision, "_INITIALIZATION_WALL_CAP_MULTIPLE", 2.0)
+    result = _run_script(
+        tmp_path,
+        "from aisim.supervision import checkpoint\ncheckpoint('trace_load', {'requests': 10})\nwhile True:\n    pass\n",
+        policy=_policy(initialization_timeout_seconds=0.5),
+    )
+    assert result["status"] == "timed_out"
+    assert "absolute wall cap" in result["reason"]
+    assert "last checkpoint: trace_load" in result["reason"]
+
+
+def test_the_wall_cap_waits_for_an_active_dataset_download(tmp_path, monkeypatch):
+    from aisim import supervision
+
+    monkeypatch.setattr(supervision, "_INITIALIZATION_WALL_CAP_MULTIPLE", 2.0)
+    result = _run_script(
+        tmp_path,
+        f"""
+import os, time
+from pathlib import Path
+marker = Path(os.environ[{supervision._DOWNLOAD_MARKER!r}])
+marker.touch()
+time.sleep(1.5)
+marker.unlink()
+while True:
+    pass
+""",
+        policy=_policy(initialization_timeout_seconds=0.5),
+    )
+    assert result["status"] == "timed_out"
+    # The cap is 1.0 s here, so reaching 2.4 s of wall time means the download
+    # was never stopped by it; the cap then fires ~1.0 s after the download ends.
+    assert "absolute wall cap" in result["reason"]
+    assert result["wall_seconds"] > 2.4
+
+
+def test_a_torn_final_checkpoint_record_keeps_the_last_complete_one(tmp_path):
+    result = _run_script(
+        tmp_path,
+        "from aisim.supervision import checkpoint, runtime_budget\n"
+        "from pathlib import Path\n"
+        "checkpoint('trace_load', {'requests': 10})\n"
+        "with Path(runtime_budget()['events_path']).open('a') as events:\n"
+        '    events.write(\'{"event": "trace_lo\')\n'
+        "import time; time.sleep(30)\n",
+        policy=_policy(initialization_timeout_seconds=0.5),
+    )
+    assert result["status"] == "timed_out"
+    assert "last checkpoint: trace_load" in result["reason"]
+
+
+def test_timeout_messages_without_a_complete_checkpoint_still_name_the_setting(tmp_path):
+    partial_only = _run_script(
+        tmp_path,
+        "from aisim.supervision import runtime_budget\n"
+        "from pathlib import Path\n"
+        "with Path(runtime_budget()['events_path']).open('a') as events:\n"
+        '    events.write(\'{"event": "trace_lo\')\n'
+        "import time; time.sleep(30)\n",
+        policy=_policy(initialization_timeout_seconds=0.5),
+    )
+    assert partial_only["status"] == "timed_out"
+    assert "last checkpoint" not in partial_only["reason"]
+    assert "raise execution.resources.initialization_timeout_seconds" in partial_only["reason"]
+
+    no_checkpoint = _run_script(
+        tmp_path, "import time; time.sleep(30)", policy=_policy(initialization_timeout_seconds=0.5)
+    )
+    assert no_checkpoint["status"] == "timed_out"
+    assert "last checkpoint" not in no_checkpoint["reason"]
+    assert "raise execution.resources.initialization_timeout_seconds" in no_checkpoint["reason"]
+
+
+def test_initialization_timeout_names_the_last_checkpoint_and_the_setting(tmp_path):
+    result = _run_script(
+        tmp_path,
+        "from aisim.supervision import checkpoint\n"
+        "checkpoint('trace_load', {'requests': 10})\n"
+        "import time; time.sleep(30)\n",
+        policy=_policy(initialization_timeout_seconds=0.5),
+    )
+    assert result["status"] == "timed_out"
+    assert "last checkpoint: trace_load" in result["reason"]
+    assert "raise execution.resources.initialization_timeout_seconds" in result["reason"]
 
 
 def test_child_exit_code_is_preserved(tmp_path):
