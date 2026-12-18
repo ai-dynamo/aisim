@@ -131,10 +131,14 @@ with no rows. Store per-shape leaves as
 
 ### Missing-file semantics
 
-`resolve_op_data_path` returns the legacy-shaped path even when nothing
-exists, so callers keep their missing-file semantics; family-first layout
-is discovered structurally (any first-level dir under the system data root
-that is not a known backend dir).
+`resolve_op_data_path` returns the backend-first path
+`<backend>/<version>/<table>` when no family directory holds the table, so
+callers keep their missing-file semantics; the family layout is discovered
+structurally (any first-level dir under the system data root that is not a
+known backend dir). Only the FPM table is read from a backend-first
+directory: an operation table that exists there, or a retired marker file
+(`INCOMPLETE.txt`, `SHARED_LAYER_REUSE.txt`) next to the resolved table,
+raises `RetiredPerfDataLayoutError`.
 
 ## Where the retired pieces went
 

@@ -971,19 +971,34 @@ mod tests {
     }
 
     #[test]
-    fn live_resolution_does_not_promote_a_sibling_when_primary_is_vetoed() {
+    fn live_resolution_does_not_promote_a_sibling_when_primary_is_missing() {
         let root = tempfile::tempdir().unwrap();
         let data = write_energy_systems_root(root.path());
-        write_parquet(&data.join(BASENAME), &fixture());
-        std::fs::write(data.join("INCOMPLETE.txt"), "incomplete").unwrap();
         let sibling = root.path().join("data/dsv41/vllm/0.9");
         std::fs::create_dir_all(&sibling).unwrap();
         write_parquet(&sibling.join(BASENAME), &fixture());
-        let resolver = SourceResolver::live(
-            PerfDatabase::resolve_ctx(root.path(), "testsys", "vllm", "1.0", true, false).unwrap(),
-        );
+        let live = || {
+            SourceResolver::live(
+                PerfDatabase::resolve_ctx(root.path(), "testsys", "vllm", "1.0", true, false)
+                    .unwrap(),
+            )
+        };
+        let resolver = live();
+        assert_eq!(resolver.sources_for(BASENAME, &data).unwrap().len(), 2);
         let table = Dsv41Table::with_sources(&data, &resolver).unwrap();
         assert!(lookup(&table, 10).unwrap().is_none());
+
+        // The requested version's own table is read, and a retired marker
+        // file next to it is an error instead of a silent skip.
+        let primary = root.path().join("data/dsv41/vllm/1.0");
+        std::fs::create_dir_all(&primary).unwrap();
+        write_parquet(&primary.join(BASENAME), &fixture());
+        let table = Dsv41Table::with_sources(&data, &live()).unwrap();
+        assert_eq!(lookup(&table, 10).unwrap().unwrap().latency, 1.0);
+        std::fs::write(primary.join("INCOMPLETE.txt"), "incomplete").unwrap();
+        let error = Dsv41Table::with_sources(&data, &live()).err().unwrap();
+        assert!(!error.is_missing_perf_data(), "{error:?}");
+        assert!(error.to_string().contains("INCOMPLETE.txt"), "{error}");
     }
 
     #[test]

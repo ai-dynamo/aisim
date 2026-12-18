@@ -25,7 +25,6 @@ import pytest
 
 from aisim_core.sdk import common
 from aisim_core.sdk.perf_database import (
-    SHARED_LAYER_REUSE_MARKER,
     PerfDatabase,
     databases_cache,
     get_database,
@@ -128,7 +127,7 @@ def env(tmp_path: Path) -> Path:
     systems_root.mkdir()
     _make_system_yaml(systems_root, "h100_sxm")
     # Required nccl data dir (loader reads it even if we don't test nccl)
-    nccl_dir = systems_root / "data" / "h100_sxm" / "nccl" / "2.26.2"
+    nccl_dir = systems_root / "data" / "h100_sxm" / "comm" / "nccl" / "2.26.2"
     nccl_dir.mkdir(parents=True)
     (nccl_dir / "nccl_perf.txt").write_text(
         "framework,version,device,op_name,kernel_source,nccl_dtype,num_gpus,message_size,latency\n"
@@ -138,7 +137,7 @@ def env(tmp_path: Path) -> Path:
 
 
 def _backend_csv(env: Path, backend: str = "trtllm", version: str = "1.0") -> Path:
-    return env / "data" / "h100_sxm" / backend / version / "gemm_perf.parquet"
+    return env / "data" / "h100_sxm" / "gemm" / backend / version / "gemm_perf.parquet"
 
 
 def _build_db(systems_root: Path, *, database_mode: str | None = "HYBRID") -> PerfDatabase:
@@ -235,11 +234,18 @@ def test_get_database_shared_layer_uses_declared_marker_version(env: Path) -> No
 
     The requested backend/version may be a new framework release whose silicon
     rows are intentionally inherited from an older sibling version, but the
-    version still needs an explicit declaration in the data tree.
+    version still needs an explicit declaration (``reuse.yaml``) in the data tree.
     """
     marker_dir = _backend_csv(env).parent
     marker_dir.mkdir(parents=True, exist_ok=True)
-    (marker_dir / SHARED_LAYER_REUSE_MARKER).write_text("declared shared-layer reuse\n", encoding="utf-8")
+    (marker_dir / "reuse.yaml").write_text(
+        "reuse:\n"
+        "  - table: gemm_perf\n"
+        "    from_version: '0.9'\n"
+        "    reason: kernels unchanged\n"
+        "    approved_by: reviewer\n",
+        encoding="utf-8",
+    )
     _write_gemm_csv(_backend_csv(env, version="0.9"), [("trtllm", "torch_flow", 1024, 4096, 4096, 0.7)])
     _make_manifest(env, [("gemm_perf.parquet", "torch_flow", "shared", ["trtllm"])])
 

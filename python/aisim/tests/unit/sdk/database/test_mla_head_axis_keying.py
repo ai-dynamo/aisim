@@ -123,7 +123,7 @@ def _write_parquet(path: Path, rows: list[dict], columns: tuple[str, ...], int_c
 
 
 def _view_over_parquet(tmp_path: Path, basename: str, attribute: str, write_rows) -> dict:
-    """Build a minimal legacy-layout system tree holding ONE parquet, load a
+    """Build a minimal family-layout system tree holding ONE parquet, load a
     real PerfDatabase over it, and fetch the engine table view — the PR-6
     replacement for calling the retired Python loader on a bare file path.
     ``write_rows`` is a callable(path) so callers control schema deviations
@@ -131,7 +131,7 @@ def _view_over_parquet(tmp_path: Path, basename: str, attribute: str, write_rows
     from aisim_core.sdk.engine_table_view import fetch_table_view
 
     systems_root = tmp_path / "systems"
-    data_dir = systems_root / "data" / "vllm" / "test"
+    data_dir = systems_root / "data" / "mla" / "vllm" / "test"
     data_dir.mkdir(parents=True)
     (systems_root / "testsys.yaml").write_text(_SYSTEM_YAML, encoding="utf-8")
     write_rows(data_dir / basename)
