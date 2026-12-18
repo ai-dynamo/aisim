@@ -4,6 +4,7 @@
 """Dynamo-independent Sweeper configuration contracts."""
 
 import json
+from collections import deque
 
 import pytest
 from pydantic import ValidationError
@@ -30,6 +31,17 @@ def _workload(**overrides):
         "osl": 1000,
         "concurrency": 2,
         "num_request_ratio": 10,
+        **overrides,
+    }
+
+
+def _agentic_workload(**overrides):
+    return {
+        "source_type": "trace",
+        "load_type": "trace_timestamps",
+        "trace_format": "weka",
+        "trace_path": "trace.jsonl",
+        "agentic_lanes": 1,
         **overrides,
     }
 
@@ -207,6 +219,96 @@ def test_search_space_preserves_normalized_role_estimator_controls_on_reload(rol
     assert restored.estimation_mode == "auto"
 
 
+@pytest.mark.parametrize("lanes,integer", [(1, False), (None, True)])
+def test_agentic_lane_search_requires_integer_workload_load(lanes, integer):
+    with pytest.raises(ValidationError, match="requires positive agentic_lanes and load_integer=True"):
+        Workload(
+            **_agentic_workload(
+                agentic_lanes=lanes, load_search_field="agentic_lanes", load_choices=[1, 2], load_integer=integer
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "domain,error",
+    [
+        ({}, "exactly one of load_choices or load_range"),
+        ({"load_choices": [1, 2], "load_range": [1, 2]}, "exactly one of load_choices or load_range"),
+        ({"load_choices": [0, 2]}, "positive integers"),
+        ({"load_range": [0, 2]}, "positive integers"),
+        ({"load_choices": [float("inf")]}, "positive integers"),
+        ({"load_choices": [1, 2.5]}, "positive integers"),
+        ({"load_range": [1, 2.5]}, "positive integers"),
+        ({"load_choices": [True, 2]}, "positive integers"),
+        ({"load_range": [True, 2]}, "positive integers"),
+        ({"load_choices": []}, "load_choices must be nonempty"),
+        ({"load_range": [4, 2]}, "min < max"),
+        ({"load_range": [2]}, "min < max"),
+    ],
+)
+def test_agentic_lane_search_rejects_invalid_domains(domain, error):
+    with pytest.raises(ValidationError, match=error):
+        Workload(**_agentic_workload(load_search_field="agentic_lanes", load_integer=True, **domain))
+
+
+@pytest.mark.parametrize("field", ["load_choices", "load_range"])
+@pytest.mark.parametrize("container", [deque, iter])
+def test_agentic_lane_search_checks_raw_domain_items(field, container):
+    workload = _agentic_workload(load_search_field="agentic_lanes", load_integer=True)
+    valid = Workload(**workload, **{field: container([1, 2])})
+    assert getattr(valid, field) == [1, 2]
+    with pytest.raises(ValidationError, match="positive integers"):
+        Workload(**workload, **{field: container([True, 2])})
+
+
+@pytest.mark.parametrize(
+    "lanes,domain,error",
+    [
+        (1, {"load_choices": [4, 8]}, "must be one of load_choices"),
+        (4, {"load_choices": [4, 8]}, None),
+        (1, {"load_range": [4, 8]}, "must be within load_range"),
+        (9, {"load_range": [4, 8]}, "must be within load_range"),
+        (8, {"load_range": [4, 8]}, None),
+    ],
+)
+def test_agentic_lane_search_requires_an_in_domain_base_count(lanes, domain, error):
+    workload = _agentic_workload(agentic_lanes=lanes, load_search_field="agentic_lanes", load_integer=True, **domain)
+    if error is None:
+        assert Workload(**workload).agentic_lanes == lanes
+    else:
+        with pytest.raises(ValidationError, match=error):
+            Workload(**workload)
+
+
+def test_agentic_lane_scaling_requires_a_base_count():
+    with pytest.raises(ValidationError, match="scale_agentic_lanes_by_attention_dp requires positive agentic_lanes"):
+        Workload(**_agentic_workload(agentic_lanes=None, scale_agentic_lanes_by_attention_dp=True))
+
+
+@pytest.mark.parametrize("scale", [False, True])
+def test_agentic_lane_scaling_serializes_only_when_enabled(scale):
+    workload = Workload(**_agentic_workload(scale_agentic_lanes_by_attention_dp=scale))
+    saved = workload.model_dump(mode="json")
+    if scale:
+        assert saved["scale_agentic_lanes_by_attention_dp"] is True
+    else:
+        assert "scale_agentic_lanes_by_attention_dp" not in saved
+    assert Workload.model_validate(saved).scale_agentic_lanes_by_attention_dp is scale
+
+
+@pytest.mark.parametrize(
+    "load",
+    [
+        {"load_search_field": "agentic_lanes", "load_choices": [1, 2], "load_integer": True},
+        {"scale_agentic_lanes_by_attention_dp": True},
+    ],
+)
+def test_agentic_snapshot_selections_require_a_fixed_absolute_lane_count(load):
+    snapshot = {"seed": 42, "initial_selections": [{"source_play_id": "play", "t_star_ms": 0}], "corpus_cursor": 1}
+    with pytest.raises(ValidationError, match="initial_selections requires a fixed agentic_lanes count"):
+        Workload(**_agentic_workload(agentic_snapshot=snapshot, **load))
+
+
 def test_min_gpus_requires_sla_and_rejects_pareto_use():
     with pytest.raises(ValidationError, match="SLA bound"):
         OptimizationGoal(target="min_gpus")
@@ -244,6 +346,7 @@ def test_min_gpus_rejects_invalid_min_goodput(minimum):
             "load_type matching",
         ),
         ({"trace_path": "trace.jsonl", "load_type": "concurrency"}, 1, "load_type matching"),
+        (_agentic_workload(scale_agentic_lanes_by_attention_dp=True), None, "fixed absolute traffic load"),
     ],
 )
 def test_min_gpus_sdk_validates_workload(workload, minimum, error):

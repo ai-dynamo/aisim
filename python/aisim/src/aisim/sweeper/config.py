@@ -21,9 +21,19 @@ from __future__ import annotations
 import math
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationInfo,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from aisim.config.traffic import AgenticProfileOptions, AgenticSnapshotOptions, WekaChatTemplate
 
@@ -50,6 +60,8 @@ from ..config.engine import (
     grouped_prefix_caching_requirements,
 )
 from .ais_perf_model import lower_search_space
+
+TRAFFIC_LOAD_SEARCH_FIELDS = ("load_search_field", "load_choices", "load_range", "load_integer", "load_log_scale")
 
 
 class OptimizationTarget(str, Enum):
@@ -279,6 +291,12 @@ class EncoderSearch(BaseModel):
         return value
 
 
+def _reject_boolean_lane_value(value: object, info: ValidationInfo) -> object:
+    if isinstance(value, bool) and (info.data or {}).get("load_search_field") == "agentic_lanes":
+        raise ValueError("agentic_lanes load search values must be positive integers")
+    return value
+
+
 class Workload(BaseModel):
     """Traffic every candidate is evaluated against (KV load may be searched for Pareto).
 
@@ -332,8 +350,8 @@ class Workload(BaseModel):
     load_type: str | None = None
     # Unified-CLI internal search dimension for a public traffic.load field.
     load_search_field: str | None = None
-    load_choices: list[int | float] | None = None
-    load_range: list[float] | None = None
+    load_choices: list[Annotated[int | float, BeforeValidator(_reject_boolean_lane_value)]] | None = None
+    load_range: list[Annotated[float, BeforeValidator(_reject_boolean_lane_value)]] | None = None
     load_integer: bool = False
     load_log_scale: bool = False
 
@@ -347,6 +365,7 @@ class Workload(BaseModel):
     weka_chat_template: WekaChatTemplate | None = None
     arrival_speedup_ratio: float = 1.0  # scale trace inter-arrival times
     agentic_lanes: int | None = Field(default=None, strict=True, gt=0)
+    scale_agentic_lanes_by_attention_dp: bool = Field(default=False, strict=True)
     agentic_snapshot: AgenticSnapshotOptions | None = None
     agentic_warmup: bool = Field(default=False, strict=True)
     agentic_warmup_requests_per_lane: int | None = Field(default=None, strict=True, gt=0)
@@ -419,6 +438,9 @@ class Workload(BaseModel):
             result.pop("agentic_warmup_requests_per_lane", None)
         if not self.ignore_trace_delays:
             result.pop("ignore_trace_delays", None)
+        # Keep existing search fingerprints when lane scaling is disabled.
+        if not self.scale_agentic_lanes_by_attention_dp:
+            result.pop("scale_agentic_lanes_by_attention_dp", None)
         # Saved workloads without a chat template serialize as before it existed.
         if self.weka_chat_template is None:
             result.pop("weka_chat_template", None)
@@ -474,6 +496,12 @@ class Workload(BaseModel):
             return None
         return 1000.0 / self.request_rate
 
+    def _validate_load_domain(self) -> None:
+        if self.load_choices is not None and not self.load_choices:
+            raise ValueError("load_choices must be nonempty")
+        if self.load_range is not None and (len(self.load_range) != 2 or self.load_range[0] >= self.load_range[1]):
+            raise ValueError("load_range must contain [min, max] with min < max")
+
     @model_validator(mode="after")
     def _validate_workload(self) -> Workload:
         if self.agentic_profile is not None:
@@ -520,12 +548,26 @@ class Workload(BaseModel):
                 raise ValueError("ignore_trace_delays requires weka, agentic_mooncake, or agentic dynamo input")
         if self.agentic_snapshot is not None and self.agentic_lanes is None:
             raise ValueError("agentic_snapshot requires positive agentic_lanes")
-        if (
-            self.agentic_snapshot is not None
-            and self.agentic_snapshot.initial_selections is not None
-            and len(self.agentic_snapshot.initial_selections) != self.agentic_lanes
-        ):
-            raise ValueError("initial_selections must contain exactly one selection per lane")
+        if self.load_search_field == "agentic_lanes":
+            if self.agentic_lanes is None or not self.load_integer:
+                raise ValueError("agentic_lanes load search requires positive agentic_lanes and load_integer=True")
+            if (self.load_choices is None) == (self.load_range is None):
+                raise ValueError("agentic_lanes load search requires exactly one of load_choices or load_range")
+            self._validate_load_domain()
+            for domain in (self.load_choices, self.load_range):
+                if domain is not None and any(not 1 <= value < math.inf or value != int(value) for value in domain):
+                    raise ValueError("agentic_lanes load search values must be positive integers")
+            if self.load_choices is not None and self.agentic_lanes not in self.load_choices:
+                raise ValueError("agentic_lanes must be one of load_choices")
+            if self.load_range is not None and not self.load_range[0] <= self.agentic_lanes <= self.load_range[1]:
+                raise ValueError("agentic_lanes must be within load_range")
+        if self.scale_agentic_lanes_by_attention_dp and self.agentic_lanes is None:
+            raise ValueError("scale_agentic_lanes_by_attention_dp requires positive agentic_lanes")
+        if self.agentic_snapshot is not None and self.agentic_snapshot.initial_selections is not None:
+            if self.load_search_field == "agentic_lanes" or self.scale_agentic_lanes_by_attention_dp:
+                raise ValueError("initial_selections requires a fixed agentic_lanes count")
+            if len(self.agentic_snapshot.initial_selections) != self.agentic_lanes:
+                raise ValueError("initial_selections must contain exactly one selection per lane")
         if self.agentic_lanes is not None:
             if (
                 self.trace_path is None
@@ -578,10 +620,7 @@ class Workload(BaseModel):
             raise ValueError(f"concurrency must be a positive integer, got {self.concurrency!r}")
         if self.request_count is not None and (isinstance(self.request_count, bool) or self.request_count <= 0):
             raise ValueError("request_count must be a positive integer")
-        if self.load_choices is not None and not self.load_choices:
-            raise ValueError("load_choices must be nonempty")
-        if self.load_range is not None and (len(self.load_range) != 2 or self.load_range[0] >= self.load_range[1]):
-            raise ValueError("load_range must contain [min, max] with min < max")
+        self._validate_load_domain()
         if self.kv_load_ratio is not None:
             ratios = self.kv_load_ratio if isinstance(self.kv_load_ratio, list) else [self.kv_load_ratio]
             if isinstance(self.kv_load_ratio, list) and len(ratios) != 2:
@@ -1480,6 +1519,7 @@ class SmartSearchConfig(BaseModel):
             or workload.load_search_field is not None
             or workload.load_choices is not None
             or workload.load_range is not None
+            or workload.scale_agentic_lanes_by_attention_dp
         ):
             raise ValueError("min_gpus requires a fixed absolute traffic load")
         if workload.is_trace_based:
