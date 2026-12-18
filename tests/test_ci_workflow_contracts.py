@@ -18,6 +18,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tomllib
 import zipfile
 from pathlib import Path
@@ -1540,7 +1541,9 @@ def test_release_build_reuses_exact_wheel_but_still_builds_and_verifies_crate(tm
         if command[:2] == ("cargo", "package"):
             target = Path(command[command.index("--target-dir") + 1]) / "package"
             target.mkdir(parents=True)
-            (target / f"aisim-core-{version}.crate").write_bytes(b"crate output")
+            with tarfile.open(target / f"aisim-core-{version}.crate", "w:gz") as crate:
+                for name in release_artifacts.LEGAL_FILES:
+                    crate.add(REPOSITORY_ROOT / name, arcname=f"aisim-core-{version}/{name}")
         else:
             assert "build_manylinux_wheel.py" in command[1]
             shutil.copy2(wheel, Path(command[-1]) / wheel.name)
@@ -1553,6 +1556,26 @@ def test_release_build_reuses_exact_wheel_but_still_builds_and_verifies_crate(tm
     assert (output / f"aisim-core-{version}.crate").is_file()
     assert len(calls) == (1 if reuse else 2)
     assert calls[-1][:2] == ("cargo", "package")
+
+
+@pytest.mark.parametrize("failure", ["missing", "duplicate", "symlink", "stale"])
+@pytest.mark.parametrize("name", release_artifacts.LEGAL_FILES)
+def test_crate_requires_one_self_contained_copy_of_each_legal_file(tmp_path, failure, name):
+    path = tmp_path / "aisim-core-0.16.0-dev.20261215.crate"
+    replacement = tmp_path / name
+    if failure == "symlink":
+        replacement.symlink_to(REPOSITORY_ROOT / name)
+    else:
+        replacement.write_text("stale")
+    with tarfile.open(path, "w:gz") as crate:
+        for member in release_artifacts.LEGAL_FILES:
+            target = f"{path.stem}/{member}"
+            if member != name or failure == "duplicate":
+                crate.add(REPOSITORY_ROOT / member, arcname=target)
+            if member == name and failure != "missing":
+                crate.add(replacement, arcname=target)
+    with pytest.raises(ValueError, match=name):
+        release_artifacts._verify_crate_legal_files(path)
 
 
 def test_release_contract_reuses_the_same_source_architecture_wheel():
@@ -2826,6 +2849,50 @@ def test_jobs_that_read_operation_data_wait_for_the_single_download() -> None:
     assert "op-latency-data/op-latency-data.tar" in compose["run"]
     assert "op_latency_handoff.py unpack" in compose["run"] and "compose_systems_root.py" in compose["run"]
     assert "op_latency_handoff.py pack" in _run_commands(producer)
+
+
+def test_the_single_download_is_skipped_when_the_revision_is_cached() -> None:
+    """The archive of one dataset revision is the same in every run, so only the first run downloads it."""
+    steps = _workflow("ci.yml")["jobs"]["op-latency-data"]["steps"]
+    position = {
+        "restore": next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/cache/restore@")),
+        "download": next(i for i, s in enumerate(steps) if "op_latency_handoff.py pack" in s.get("run", "")),
+        "save": next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/cache/save@")),
+        "upload": next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/upload-artifact@")),
+    }
+    assert list(position.values()) == sorted(position.values())
+    assert position["restore"] > next(
+        i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/checkout@")
+    )
+    restore, download, save, upload = (steps[position[name]] for name in position)
+
+    # One file moves through all four steps.
+    archive = "${{ runner.temp }}/op-latency-data.tar"
+    assert restore["with"]["path"] == save["with"]["path"] == upload["with"]["path"] == archive
+    assert 'archive="${RUNNER_TEMP}/op-latency-data.tar"' in download["run"]
+
+    # The key changes with the pin and with the code that decides what a download holds, and with nothing else.
+    key = restore["with"]["key"]
+    (pattern,) = re.findall(r"hashFiles\(([^)]*)\)", key)
+    assert [part.strip().strip("'") for part in pattern.split(",")] == [
+        "python/aisim/src/aisim_core/data/**",
+        "scripts/ci/op_latency_handoff.py",
+    ]
+    assert (REPOSITORY_ROOT / "python/aisim/src/aisim_core/data/op_latency_pin.json").is_file()
+    assert (REPOSITORY_ROOT / "python/aisim/src/aisim_core/data/default_systems.py").is_file()
+    assert "restore-keys" not in restore["with"]  # an archive of another revision is never a substitute
+    assert save["with"]["key"] == f"${{{{ steps.{restore['id']}.outputs.cache-primary-key }}}}"
+
+    # A hit skips the download and the save; the artifact is uploaded either way, because the readers need it.
+    miss = f"steps.{restore['id']}.outputs.cache-hit != 'true'"
+    assert download["if"] == save["if"] == miss
+    assert "if" not in upload
+    # The cache is an optimization: when it is unavailable the job downloads, and a failed save loses nothing.
+    assert restore["continue-on-error"] == save["continue-on-error"] == "true"
+    assert "continue-on-error" not in download
+    for step in (restore, save):
+        assert re.search(r"@[0-9a-f]{40}$", step["uses"]), step["uses"]
+    assert restore["uses"].rsplit("@", 1)[1] == save["uses"].rsplit("@", 1)[1]
 
 
 def test_full_ci_aggregate_rejects_missing_selection_output() -> None:
@@ -5032,7 +5099,10 @@ def test_python_license_gate_checks_target_environment_before_export(
     tmp_path, monkeypatch, capsys, license_result, manifest_selection
 ):
     manifest = tmp_path / "pyproject.toml"
-    manifest.write_text('[project]\ndependencies = ["prettytable>=3", "wcwidth", "aisim-core==1.0"]\n')
+    manifest.write_text(
+        '[project]\ndependencies = ["prettytable>=3", "wcwidth", "aisim-core==1.0"]\n'
+        '[project.optional-dependencies]\nsearch = ["jax"]\ndev = ["aisim[search]", "pytest"]\n'
+    )
     # A historical source needs only its manifest; the policy/tool lives in
     # the workflow checkout. A missing default detects accidental fallback.
     monkeypatch.setattr(
@@ -5048,7 +5118,7 @@ def test_python_license_gate_checks_target_environment_before_export(
         assert command[0] == python
         if command[1:4] == ["-m", "pip", "install"]:
             requirements = Path(command[command.index("-r") + 1]).read_text().splitlines()
-            assert requirements == ["prettytable>=3", "wcwidth"]
+            assert requirements == ["prettytable>=3", "wcwidth", "jax"]
             assert command[-2:] == ["pip-licenses==5.5.5", "setuptools>=84"]
             assert kwargs["check"]
             return SimpleNamespace(returncode=0)

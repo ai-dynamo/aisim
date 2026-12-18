@@ -72,19 +72,17 @@ python3 -m pip install aisim
 aisim --help
 ```
 
-### Operation data is downloaded, not packaged
+The base install supports prediction and random search. For the default
+Bayesian optimizer in `aisim recommend`, run `python3 -m pip install 'aisim[search]'`.
 
-> **Breaking change in AISim 0.15.0.** The `aisim` wheel no longer contains
-> operation-latency tables (earlier releases still do). AISim now downloads them on
-> first use from the
-> [`ai-dynamo/aisim-data`](https://huggingface.co/datasets/ai-dynamo/aisim-data)
-> Hugging Face dataset at the commit pinned in the release, hash-verifies them, and
-> caches them for later runs. Code that read `aisim_core/systems/data` inside the
-> installed package must use `--systems-paths`, `AICONFIGURATOR_SYSTEMS_PATH` or a
-> composed root instead.
+### Default operation data
 
-The first prediction downloads about 235 MB and needs network access; later runs
-reuse the cache. Use a [Hugging Face token](#hugging-face-token) to avoid rate
+Since 0.15.0, AISim downloads the default operation database from [`ai-dynamo/aisim-data`](https://huggingface.co/datasets/ai-dynamo/aisim-data) on first use. It selects the revision pinned in the release, verifies file hashes and caches the results. The wheel still includes separate [DeepSeek V4.1 operator profiles](python/aisim/src/aisim_core/systems/profiles/dsv41/README.md).
+
+If your code read `aisim_core/systems/data` inside the installed package, use `--systems-paths`, `AICONFIGURATOR_SYSTEMS_PATH` or a composed root instead.
+
+The first prediction downloads about 241 MiB of operation data and needs network
+access. Later runs reuse the cache. Use a [Hugging Face token](#hugging-face-token) to avoid rate
 limits. Choose when the data arrives:
 
 | Command | Effect |
@@ -170,12 +168,14 @@ Use `aisim` and `aisim_core` for new Python imports; `aisimulate` and `aisimulat
 ### With Dynamo
 
 In a fresh Linux environment with Python 3.12, install the published AISim
-and Dynamo wheels together so pip can select compatible releases.
+and Dynamo wheels together so pip can select compatible releases. Dynamo 1.7.1
+is the first release that provides the integration for stable AISim wheels. This example
+includes Bayesian search. For prediction alone, replace `'aisim[search]'` with `aisim`.
 
 <!-- readme-check: dynamo-install -->
 ```bash
 python3 -m pip install --extra-index-url https://pypi.nvidia.com \
-  --only-binary=aisim,ai-dynamo,ai-dynamo-runtime aisim ai-dynamo
+  --only-binary=aisim,ai-dynamo,ai-dynamo-runtime 'aisim[search]' 'ai-dynamo>=1.7.1'
 python3 -m pip check
 aisim predict --help
 ```
@@ -505,17 +505,15 @@ consume AISim through optional adapters.
 
 ### External materials notice and disclaimer
 
+Before the first remote model configuration or dataset request, the CLI and Python API write this notice to standard error once per process. Local reads and AISim cache hits do not trigger it.
+
 **NOTICE AND DISCLAIMER: This software automatically retrieves, accesses or interacts with external materials. Those retrieved materials are not distributed with this software and are governed solely by separate terms, conditions and licenses. You are solely responsible for finding, reviewing and complying with all applicable terms, conditions, and licenses, and for verifying the security, integrity and suitability of any retrieved materials for your specific use case. This software is provided "AS IS", without warranty of any kind. The author makes no representations or warranties regarding any retrieved materials, and assumes no liability for any losses, damages, liabilities or legal consequences from your use or inability to use this software or any retrieved materials. Use this software and the retrieved materials at your own risk.**
 
 ### Packaged legal-file copies
 
-The root [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
-are the canonical repository legal files. Because the Python wheel build is
-rooted at `python/aisim/`, byte-identical copies are retained there so the
-wheel can declare and distribute them. These copies do not create a separate
-licensing boundary, and CI fails if either copy differs from its root original.
-See the [artifact contract](docs/ci/release.md#packaged-license-files) for
-the complete packaging contract.
+The root [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) are the canonical legal files. The wheel uses byte-identical copies in `python/aisim/` because its build starts there. The Rust crate uses links in `crates/core/` that Cargo packages as regular files. These copies do not create separate licensing boundaries.
+
+See the [artifact contract](docs/ci/release.md#packaged-license-files) for the packaging requirements.
 
 ## Develop from source
 
@@ -530,18 +528,18 @@ git checkout "${AISIM_REF:-${AISIMULATE_REF:-main}}"
 
 uv venv --python 3.12 --seed .venv
 source .venv/bin/activate
-uv pip install -e ./python/aisim
+uv pip install -e './python/aisim[search]'
 python -m pip check
 ```
 
 After pulling native Rust changes, rebuild the editable installation with
-`uv pip install --reinstall-package aisim -e ./python/aisim`.
+`uv pip install --reinstall-package aisim -e './python/aisim[search]'`.
 Run the command in the environment that owns your `aisim` executable.
 
-Current performance profiles are checked-in Parquet files, so normal builds
-and usage do not require Git LFS. Install Git LFS and run `git lfs pull` only
-when working with retained legacy `*.txt` performance assets or their
-compatibility tests.
+Normal builds do not require Git LFS. AISim downloads operation tables
+from the pinned Hugging Face dataset on first use, including the
+[DeepSeek-V4.1 SILICON profiles](python/aisim/src/aisim_core/systems/profiles/dsv41/README.md)
+for B300 and GB300. Select the matching profile for each prediction.
 
 ## Accuracy evidence
 

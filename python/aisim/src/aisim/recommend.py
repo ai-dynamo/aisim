@@ -120,6 +120,8 @@ def _run_recommendation(
         raise ValueError("encoder pools require --stack engine without adapters")
     if config.engine.speculation is not None and (stack != "engine" or adapter_configs):
         raise ValueError(f"{config.engine.speculation.kind} speculation requires --stack engine without adapters")
+    if config.engine.tokenization is not None and stack != "engine":
+        raise ValueError("engine.tokenization requires --stack engine")
     smart = recommendation_to_sweeper(config, adapter_configs=adapter_configs, stack=stack)
     if config.traffic is None:
         workload = smart.workload
@@ -328,6 +330,7 @@ def recommendation_to_sweeper(
         "estimation_mode",
         "fallback_policy",
         "estimator_config",
+        "tokenization",
     ):
         if name in engine:
             search_space[name] = deepcopy(engine[name])
@@ -517,6 +520,9 @@ def _role_search_space(
         scheduler = raw.get("scheduler") or {}
         if not isinstance(scheduler, dict):
             raise ValueError(f"engine.workers.{public_role}.scheduler must be a mapping")
+        if scheduler.get("session_affinity"):
+            # EngineRecommendationConfig requires one value for both pools of a disaggregated pair.
+            result["agg_session_affinity" if legacy_role == "agg" else "disagg_session_affinity"] = True
         if legacy_role == "agg":
             intervals = {field: scheduler[field] for field in PREFILL_INTERVAL_FIELDS.values() if field in scheduler}
             if intervals:
@@ -910,10 +916,14 @@ def _recommendation_workload(raw: dict[str, Any] | None) -> dict[str, Any]:
                 result["agentic_snapshot"] = deepcopy(load["agentic_snapshot"])
             if load.get("agentic_warmup"):
                 result["agentic_warmup"] = True
+            if load.get("agentic_warmup_requests_per_lane") is not None:
+                result["agentic_warmup_requests_per_lane"] = load["agentic_warmup_requests_per_lane"]
             if load.get("agentic_warmup_policy", "repeated_prefixes") != "repeated_prefixes":
                 result["agentic_warmup_policy"] = load["agentic_warmup_policy"]
             if load.get("agentic_profile") is not None:
                 result["agentic_profile"] = deepcopy(load["agentic_profile"])
+            if load.get("ignore_trace_delays") is True:
+                result["ignore_trace_delays"] = True
         if isinstance(stop, dict) and stop.get("max_virtual_time_seconds") is not None:
             result["max_sim_time_ms"] = 1_000.0 * float(stop["max_virtual_time_seconds"])
         return result
@@ -1017,6 +1027,8 @@ def _goal(config: CoreRecommendationConfig) -> dict[str, Any]:
         "target": target,
         "strict_sla": config.optimization.strict_sla,
     }
+    if config.optimization.pareto_objectives is not None:
+        payload["pareto_objectives"] = list(config.optimization.pareto_objectives)
     if config.optimization.constraints.metrics:
         payload["metric_constraints"] = [c.model_dump(mode="json") for c in config.optimization.constraints.metrics]
     if config.optimization.constraints.min_goodput_rps is not None:
@@ -1069,6 +1081,8 @@ def _candidate_prediction(
                 engine[name] = deepcopy(raw_engine[name])
     if sample.get("speculation") is not None:
         engine["speculation"] = deepcopy(sample["speculation"])
+    if sample.get("tokenization") is not None:
+        engine["tokenization"] = deepcopy(sample["tokenization"])
     if deployment.encoder is not None:
         from .config.epd import encoder_prediction_fields
 
@@ -1219,6 +1233,7 @@ def _candidate_prediction(
             "scheduler": {
                 "max_batched_tokens": sample[f"{role}_max_num_batched_tokens"],
                 "max_sequences": sample[f"{role}_max_num_seqs"],
+                **({"session_affinity": True} if sample.get("session_affinity") else {}),
                 **{
                     field: sample[field]
                     for field in PREFILL_INTERVAL_FIELDS.values()

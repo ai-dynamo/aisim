@@ -9,6 +9,8 @@
 // immutable sources and license: THIRD_PARTY_NOTICES.md.
 // TensorRT-LLM 7a44720abe0f72f78f45a9db4cf95d1d443aec77 MTP first-token, draft-budget,
 // whole-round and forced-acceptance rules adapted (Apache-2.0); see THIRD_PARTY_NOTICES.md.
+// TensorRT-LLM a9aab9605ab233104355a72770a8cc13ce365280 attention-DP
+// context balancing adapted (Apache-2.0); see THIRD_PARTY_NOTICES.md.
 // MTP slot/admission rules additionally adapted from vLLM v0.32.0, commit
 // 5df63a7203cdb9328d824a27b682e77c7b9928be, vllm/v1/core/sched/scheduler.py
 // and vllm/v1/core/kv_cache_manager.py; see THIRD_PARTY_NOTICES.md.
@@ -370,6 +372,18 @@ pub(super) fn destination_capacity_error<S: PolicySequence>(
     exceeds.then_some(message)
 }
 
+pub(super) fn prefill_eager_sync_overhead_ms(
+    policy: SchedulingPolicy,
+    config: Option<&crate::engine::TrtllmHybridSnapshotConfig>,
+    has_large_prefill: bool,
+) -> f64 {
+    if policy == SchedulingPolicy::TrtllmGuaranteedNoEvict && has_large_prefill {
+        crate::engine::kv_manager::trtllm_kvcm_v2::prefill_eager_sync_overhead_ms(config, true)
+    } else {
+        0.0
+    }
+}
+
 /// TRT-LLM reserves through completion, so admission uses the realizable output
 /// budget. vLLM keeps its requested budget and enforces the limit during decode.
 pub(super) fn cap_output_for_model_len(
@@ -627,7 +641,7 @@ pub(super) fn blocks_needed_to_finish<S: PolicySequence>(
 /// `running` yields the active sequence of each currently-running request;
 /// `num_gpu_blocks` is the KV pool size and `kv_manager` supplies the count of
 /// physically allocated blocks.
-fn available_blocks<'a, S: PolicySequence + 'a>(
+pub(super) fn available_blocks<'a, S: PolicySequence + 'a>(
     running: impl Iterator<Item = &'a S>,
     num_gpu_blocks: usize,
     block_size: usize,
@@ -642,6 +656,33 @@ fn available_blocks<'a, S: PolicySequence + 'a>(
 
 pub(super) fn allows_preemption(policy: SchedulingPolicy) -> bool {
     policy == SchedulingPolicy::Vllm
+}
+
+/// Whether this pass holds back context work while generation runs.
+pub(super) fn defers_prefills(
+    policy: SchedulingPolicy,
+    throttle_prefills: bool,
+    prefill_capacity_bound: bool,
+    has_running_decode: bool,
+) -> bool {
+    throttle_prefills
+        && has_running_decode
+        && match policy {
+            SchedulingPolicy::Vllm => !prefill_capacity_bound,
+            SchedulingPolicy::TrtllmGuaranteedNoEvict => true,
+        }
+}
+
+/// Whether a waiting candidate still needs context work this pass may hold back.
+pub(super) fn defers_waiting_prefill(
+    policy: SchedulingPolicy,
+    new_tokens: usize,
+    external_tokens: usize,
+) -> bool {
+    match policy {
+        SchedulingPolicy::Vllm => new_tokens > 1 + external_tokens,
+        SchedulingPolicy::TrtllmGuaranteedNoEvict => true,
+    }
 }
 
 /// Draft tokens verified in the same token budget as known tokens. Fresh and

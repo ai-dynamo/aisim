@@ -218,4 +218,10 @@ def unroll_sample(
         speculation = speculation.at_depth(sample["mtp_depth"])
     if speculation is not None:
         sample["speculation"] = speculation.model_dump(mode="json", exclude_none=True)
+    if search_space.tokenization is not None:
+        sample["tokenization"] = search_space.tokenization.model_dump(mode="json")
+    if (mode == "agg" and search_space.agg_session_affinity) or (
+        mode == "disagg" and search_space.disagg_session_affinity
+    ):
+        sample["session_affinity"] = True
     return sample
