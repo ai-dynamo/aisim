@@ -210,6 +210,9 @@ pub(super) struct VllmHostRequestState {
     /// Retained prompt boundaries, in blocks, whose sliding-window checkpoint
     /// is not in G2 yet.
     unstored_states: Vec<usize>,
+    /// Prompt block indices of the blocks G3 staged that this request has
+    /// loaded, consumed at admission.
+    g3_loaded_blocks: Vec<usize>,
     /// Set when a store offer found no room. Until the request is readmitted
     /// its cohort only grows, so it finds no room again before the pool's
     /// room changes, or ever if it is larger than the pool.
@@ -285,8 +288,28 @@ impl VllmHostRequestState {
             hit_walk: HitWalk::default(),
             accessed_states: BTreeSet::new(),
             unstored_states: Vec::new(),
+            g3_loaded_blocks: Vec::new(),
             cohort_wait: None,
         }
+    }
+
+    /// Prompt tokens of `host_reused`, the admitted host-reused span, that
+    /// blocks G3 staged supplied; consumes the blocks loaded since the last
+    /// call. A staged block whose tail the admission recomputes counts only
+    /// for its admitted tokens.
+    pub(super) fn take_g3_reused_tokens(
+        &mut self,
+        host_reused: std::ops::Range<usize>,
+        block_size: usize,
+    ) -> usize {
+        std::mem::take(&mut self.g3_loaded_blocks)
+            .into_iter()
+            .map(|block| {
+                let start = (block * block_size).max(host_reused.start);
+                let end = ((block + 1) * block_size).min(host_reused.end);
+                end.saturating_sub(start)
+            })
+            .sum()
     }
 
     /// Append the keys (and router identities) of blocks the lease completed
@@ -968,6 +991,16 @@ impl VllmHostOffloadAdapter {
         }
         if let Some(kvcr) = &self.kvcr {
             kvcr.note_loaded(tier.take_kvcr_origin(&hit.keys));
+        }
+        if self.g3.is_some() {
+            // Clear every mark, but only prompt blocks map to prompt tokens.
+            let staged = tier.take_g3_origin(&hit.keys);
+            request.g3_loaded_blocks.extend(
+                staged
+                    .into_iter()
+                    .filter_map(|index| index.checked_sub(hit.state_slots))
+                    .map(|index| hit.base_g1_blocks + index),
+            );
         }
         drop(tier);
 
@@ -1961,6 +1994,31 @@ mod tests {
         let lease = BlockRequestLease::new(owner, identities);
         let host = VllmHostRequestState::new(&sequence, &lease, 4, false, None);
         (sequence, lease, host)
+    }
+
+    #[test]
+    fn g3_reuse_counts_only_admitted_tokens_of_staged_blocks() {
+        // An 8-token prompt of two 4-token blocks with no G1 hit: ordinary
+        // admission recomputes the last block, MTP only the last token.
+        for (g3_block, host_reused, expected) in [
+            (1, 4, 0), // [G2, G3], ordinary
+            (0, 4, 4), // [G3, G2], ordinary
+            (1, 7, 3), // [G2, G3], MTP
+            (0, 7, 4), // [G3, G2], MTP
+        ] {
+            let (_, _, mut host) = request(Uuid::from_u128(1), (0..8).collect());
+            host.g3_loaded_blocks.push(g3_block);
+            assert_eq!(
+                host.take_g3_reused_tokens(0..host_reused, 4),
+                expected,
+                "G3 block {g3_block}, host reuse {host_reused}"
+            );
+            assert_eq!(host.take_g3_reused_tokens(0..host_reused, 4), 0);
+        }
+        // A block that G1 supplied is not host reuse, even if loaded again.
+        let (_, _, mut host) = request(Uuid::from_u128(1), (0..8).collect());
+        host.g3_loaded_blocks.push(0);
+        assert_eq!(host.take_g3_reused_tokens(4..7, 4), 0);
     }
 
     fn seed_host(adapter: &mut VllmHostOffloadAdapter, key: HostBlockKey) -> f64 {
@@ -3257,6 +3315,11 @@ mod tests {
             adapter.start_load(owner, &mut host, &lease, hit, &mut manager, staged_at),
             StartLoad::Queued
         ));
+        assert_eq!(
+            host.g3_loaded_blocks,
+            [1],
+            "only the second block was staged"
+        );
         assert_eq!(
             manager.num_active_blocks(),
             2,
