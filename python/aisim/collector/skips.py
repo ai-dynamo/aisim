@@ -539,6 +539,17 @@ SKIPS: list[dict] = [
     # (flash_attn_interface.py flash_attn_varlen_func; failing run on B60).
     {"backend": "vllm", "op": _ATTENTION_OPS, "system": "b60", "head_dim": 192},
     {"backend": "vllm", "op": _ATTENTION_OPS, "system": "b60", "head_dim": 256, "q_per_kv": 16},
+    # B60: the Xe2 chunk and decode policies in libattn_kernels_xe_2 have a local head-64
+    # kernel only with sinks. Without one, flash_attn_interface.py:flash_attn_varlen_func
+    # falls back to PyTorch. Head sizes 128 and 256 have native no-sink local kernels.
+    {
+        "backend": "vllm",
+        "op": _ATTENTION_OPS,
+        "system": "b60",
+        "head_dim": 64,
+        "window_size": lambda window: window > 0,
+        "has_sink": False,
+    },
     # B60: as the CUDA vLLM entry above, vLLM never splits routed experts by TP and EP together.
     {"backend": "vllm", "op": "moe", "system": "b60", "parallel": "tp_ep"},
 ]

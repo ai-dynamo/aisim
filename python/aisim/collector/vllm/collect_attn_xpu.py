@@ -12,7 +12,6 @@ __compat__ = "vllm==0.28.0"
 
 import math
 import os
-from typing import NamedTuple
 
 import torch
 import vllm
@@ -49,6 +48,7 @@ from collector.case_generator import (
     get_attention_head_configs,
 )
 from collector.helper import benchmark_with_power, get_device_module, log_perf, xpu_graph_measure_enabled
+from collector.op_plans import XpuAttentionCase
 from collector.vllm.utils_xpu import (
     BatchSpec,
     create_and_prepopulate_kv_cache,
@@ -74,16 +74,12 @@ class MockAttentionLayer:
         self._v_scale_float = 1.0
 
 
-def _apply_kv_cache_stride_order(kv_cache: torch.Tensor, stride_order: tuple[int, ...]) -> torch.Tensor:
-    if stride_order != tuple(range(kv_cache.ndim)):
-        inverse_order = [stride_order.index(i) for i in range(kv_cache.ndim)]
-        return kv_cache.permute(*stride_order).contiguous().permute(*inverse_order)
-    return kv_cache.contiguous()
-
-
 def _pack_v1_fa_kv_cache(kv_cache: torch.Tensor, stride_order: tuple[int, ...]) -> torch.Tensor:
-    logical_cache = torch.cat([kv_cache[0], kv_cache[1]], dim=-1).transpose(1, 2)
-    return _apply_kv_cache_stride_order(logical_cache, stride_order)
+    # Pack directly in the backend's physical order. Reordering a concatenated
+    # cache with contiguous() can keep three full pools live at once.
+    key, value = kv_cache.transpose(2, 3).unbind(0)
+    packed = torch.cat([key.permute(stride_order), value.permute(stride_order)], dim=stride_order.index(3))
+    return packed.permute(tuple(stride_order.index(i) for i in range(4)))
 
 
 def _get_backend_kv_cache_stride_order(backend_cls, ndim: int) -> tuple[int, ...]:
@@ -375,7 +371,7 @@ def run_attention_torch(
     scale = 1.0 / (head_dim**0.5)
     # Serving hands a per-head learned sink bias to Attention: gpt_oss.py:111 (param),
     # :168 (sinks=self.sinks) @ vllm-openai-xpu:v0.28.0. A non-None sinks selects the
-    # with-sink SWA kernel (XPU AOT-compiles only that decode variant). Shape [num_heads]
+    # with-sink SWA kernel (the only local head-64 variant on B60). Shape [num_heads]
     # mirrors serving's num_attention_heads//tp_size; values arbitrary -- the sink is a
     # softmax-denominator bias, so magnitude is latency-invariant and only presence matters.
     sinks = torch.randn(num_heads, dtype=dtype, device=device) if has_sink else None
@@ -517,49 +513,24 @@ def _case_does_not_fit(
     """Why the case's tensors cannot fit the device, or None when they can (allocations of run_attention_torch)."""
     kv_token = num_kv_heads * head_dim * 2
     q_tokens = batch_size * (input_len if is_context_phase else 1)
-    used_blocks = 1 + batch_size * -(-input_len // _KV_BLOCK_SIZE)
-    blocks = max(_KV_POOL_BLOCKS, used_blocks)
-    # k_full/v_full and the context phase's concatenated K/V live throughout; so do the per-sequence
+    used_blocks = batch_size * -(-input_len // _KV_BLOCK_SIZE)
+    blocks = max(_KV_POOL_BLOCKS, 1 + used_blocks)  # block zero is reserved and never permuted
+    # k_full/v_full and concatenated K/V live throughout; so do the per-sequence
     # queries and the concatenated query, joined by the output during the kernel.
-    kv_data = 2 * batch_size * input_len * kv_token + (2 * q_tokens * kv_token if is_context_phase else 0)
+    kv_data = 2 * (batch_size * input_len + q_tokens) * kv_token
     query = q_tokens * num_heads * head_dim * 2
-    # The paged pool; its block permutation adds a copy (fp8: a bf16 copy and the permuted slice).
-    pool = 2 * blocks * _KV_BLOCK_SIZE * kv_token
-    pool_live, pool_prepopulating = (
-        (pool / 2, pool * (1.5 + used_blocks / blocks)) if use_fp8_kv_cache else (pool, 2 * pool)
-    )
-    tensors = max(kv_data + 2 * query + pool_prepopulating, kv_data + 3 * query + pool_live)
+    # Packing holds the original and packed pools. In utils_xpu.create_and_prepopulate_kv_cache
+    # the fp8 permutation holds both the pool and its non-null slice in bf16 and fp8.
+    block_elements = _KV_BLOCK_SIZE * kv_token
+    pool_live = blocks * block_elements * (1 if use_fp8_kv_cache else 2)
+    pool_peak = 3 * (blocks + used_blocks) * block_elements if use_fp8_kv_cache else 2 * pool_live
+    tensors = max(kv_data + 2 * query + pool_peak, kv_data + 3 * query + pool_live)
     if tensors <= total_memory:
         return None
     return (
         f"FIXME(kernel-limit): does not fit: the case needs {tensors / 2**30:.1f} GiB, "
         f"the device has {total_memory / 2**30:.1f} GiB"
     )
-
-
-class XpuAttentionCase(NamedTuple):
-    """One XPU attention case: run_attention_torch's arguments, named so collector/skips.py entries
-    can match them; it prints as the list case IDs, checkpoints and --case-filter use."""
-
-    batch_size: int
-    input_len: int
-    num_heads: int
-    num_kv_heads: int
-    head_dim: int
-    use_fp8_kv_cache: bool
-    is_context_phase: bool
-    window_size: int
-    has_sink: bool
-
-    def __str__(self) -> str:
-        return str(list(self))
-
-    __repr__ = __str__
-
-    @property
-    def q_per_kv(self) -> int:
-        """Query heads per KV head."""
-        return self.num_heads // self.num_kv_heads
 
 
 def get_context_attention_test_cases(if_unit_test=False):

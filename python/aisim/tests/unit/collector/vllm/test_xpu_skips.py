@@ -180,8 +180,8 @@ def test_xpu_rows_are_the_runner_arguments_in_list_form(xpu):
     assert str(MoeCase(moe_row[0], tuple(moe_row[1]), *moe_row[2:])) == str(moe_row)
 
 
-_KEPT = {(8, 8, 128, 0), (8, 2, 64, 128), (8, 8, 256, 1024), (16, 2, 256, 0), (64, 2, 128, 0), (8, 8, 128, 128)}
-_LEFT_OUT = {(8, 8, 512, 0), (8, 8, 100, 0), (8, 8, 192, 0), (16, 1, 256, 0)}
+_KEPT = {(8, 8, 128, 0), (8, 2, 64, 0), (8, 8, 256, 1024), (16, 2, 256, 0), (64, 2, 128, 0), (8, 8, 128, 128)}
+_LEFT_OUT = {(8, 8, 512, 0), (8, 8, 100, 0), (8, 8, 192, 0), (16, 1, 256, 0), (8, 2, 64, 128)}
 _SWEEPS = {
     "context": {
         "batch_sizes": [1, 2],
@@ -220,8 +220,23 @@ def test_b60_skips_leave_out_head_sizes_flash_attention_cannot_run(xpu, monkeypa
     assert skips.filter_cases(cases, backend="vllm", op=f"attention_{phase}", sm_version=None)[0] == cases
 
 
+@pytest.mark.parametrize("op", ["attention_context", "attention_generation"])
+def test_b60_windowed_head64_requires_a_sink(xpu, op):
+    windowed = xpu.attn.XpuAttentionCase(1, 1024, 8, 2, 64, False, op == "attention_context", 128, False)
+    supported = [windowed._replace(has_sink=True), windowed._replace(window_size=0)]
+    cases = [windowed, *supported]
+    kept, skipped = skips.filter_cases(cases, backend="vllm", op=op, sm_version=None, system="b60")
+    assert kept == supported
+    assert [case for case, *_ in skipped] == [windowed]
+    assert skips.filter_cases(cases, backend="vllm", op=op, sm_version=90)[0] == cases
+
+
 def _no_b60_kernel(case):
-    return case.head_dim == 192 or (case.head_dim == 256 and case.q_per_kv == 16)
+    return (
+        case.head_dim == 192
+        or (case.head_dim == 256 and case.q_per_kv == 16)
+        or (case.head_dim == 64 and case.window_size > 0 and not case.has_sink)
+    )
 
 
 def test_b60_attention_plan_leaves_out_only_unsupported_head_sizes(xpu):
@@ -367,3 +382,13 @@ def test_the_kernel_peak_counts_the_output_buffer(xpu):
     case = [1, 65536, 64, 1, 128, False, True]
     assert xpu.attn._case_does_not_fit(*case, int(3.5 * 2**30)) is None
     assert xpu.attn._case_does_not_fit(*case, 3 * 2**30) is not None
+
+
+def test_fp8_permutation_counts_both_temporary_slices(xpu):
+    # 2 GiB of retained K/V, 2 GiB of concatenated K/V, and two 2 GiB queries.
+    # The 8 GiB bf16 pool and 4 GiB fp8 pool coexist with 2 GiB and 1 GiB
+    # slices for the 2,048 non-null blocks. The peak is exactly 23 GiB.
+    case = [32, 4096, 32, 16, 256, True, True]
+    peak = 23 * 2**30
+    assert xpu.attn._case_does_not_fit(*case, peak) is None
+    assert xpu.attn._case_does_not_fit(*case, peak - 1) is not None

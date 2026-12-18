@@ -1968,6 +1968,14 @@ automatically. XPU has no SM: vLLM XPU collection requires `--gpu` (for
 example `--gpu b60`), which collect.py exports as `COLLECTOR_SYSTEM` to select
 that system's `system` entries in `collector/skips.py`.
 
+On B60, sliding-window attention with head size 64 requires a sink. The skip
+table excludes the no-sink variant to avoid recording a PyTorch fallback as
+FlashAttention. Head sizes 128 and 256 have native no-sink windowed kernels.
+The worker checks estimated memory before allocation, including the temporary
+bf16 and fp8 buffers used to permute cache blocks. It packs K/V directly in
+the backend's stride order. Backend workspaces can still cause an allocation
+failure, which the worker records.
+
 To add a new architecture, create one `cases/models/<architecture>_cases.yaml`
 file. To add a new model in an existing architecture, add the model path to
 that architecture's `model_paths` list. Add shared op sweeps to the matching
