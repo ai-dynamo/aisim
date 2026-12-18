@@ -113,14 +113,13 @@ def test_native_binding_wildcard_import_preserves_runtime_identity() -> None:
 
 def test_only_canonical_source_packages_remain() -> None:
     source = APPLICATION_ROOT / "src"
-    assert {path.name for path in source.iterdir() if path.is_dir()} == {
-        "aisim",
-        "aisim_core",
-        "aisimulate",
-        "aisimulate_core",
+    # A checkout that ran an older revision may keep directories that hold only bytecode caches.
+    packages = {
+        path.name
+        for path in source.iterdir()
+        if path.is_dir() and any(child.name != "__pycache__" for child in path.iterdir())
     }
-    for legacy in ("aisimulate", "aisimulate_core"):
-        assert {p.name for p in (source / legacy).iterdir() if p.name != "__pycache__"} == {"__init__.py"}
+    assert packages == {"aisim", "aisim_core"}
     assert not (APPLICATION_ROOT / "aic-core").exists()
 
 
@@ -128,6 +127,14 @@ def test_legacy_import_namespaces_are_not_installed() -> None:
     # Run this in the clean wheel environment too: source-only absence is insufficient.
     assert importlib.util.find_spec("aiconfigurator") is None
     assert importlib.util.find_spec("aiconfigurator_core") is None
+
+
+def test_removed_aisimulate_import_aliases_do_not_import() -> None:
+    # AISim 0.15.0 is the last release that ships the `aisimulate` and `aisimulate_core` import aliases.
+    # Run this in the clean wheel environment too. Modules are probed for the reason given below.
+    for name in ("aisimulate.runner", "aisimulate.config", "aisimulate_core.sdk", "aisimulate_core._native"):
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module(name)
 
 
 def test_removed_sdk_alias_package_does_not_import() -> None:
