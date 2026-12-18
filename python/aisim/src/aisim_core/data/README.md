@@ -47,7 +47,12 @@ HF dataset ──fetch──▶ local cache ──loader──▶ predictor inpu
 
 Other environment variables: `AISIM_DATA_CONFIGURATION`, `AISIM_DATA_MAX_BYTES`, `AISIM_DATA_OFFLINE`, `AISIM_DATA_CACHE`.
 
-## Public links in dataset documentation
+## Dataset documentation
+
+The tree validator treats the paths in `METADATA_FILES` in [mirror.py](mirror.py) as repository metadata.
+These documents can appear without a measurement manifest. Each file must contain UTF-8 text and stay within 4 MiB.
+The validator rejects symlinks, binary signatures and Git LFS pointers. The public profile also scans the text for sensitive content.
+The exception for `docs/dsv41-pr304.md` covers only that file.
 
 The disclosure scanner flags internal hostnames. It permits the public NVIDIA vulnerability reporting and PGP key links in documentation.
 The exception applies only to the hostname in a complete HTTPS link. The scanner still examines the rest of the text and all credential fields.

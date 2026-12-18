@@ -22,6 +22,11 @@ def test_public_security_endpoints_are_allowed(url):
     assert not scan_value(url, DEFAULT_POLICY, "README.md", "metadata")
 
 
+@pytest.mark.parametrize("wrapper", ["<{}>", "'{}'", '"{}"', "`{}`"])
+def test_public_security_endpoint_accepts_paired_delimiters(wrapper):
+    assert not scan_value(wrapper.format(_REPORT_URL), DEFAULT_POLICY, "README.md", "metadata")
+
+
 @pytest.mark.parametrize(
     "url",
     [
@@ -42,6 +47,13 @@ def test_public_security_endpoints_are_allowed(url):
 )
 def test_public_security_endpoint_requires_a_complete_url(url):
     findings = scan_value(f"[Report]({url})", DEFAULT_POLICY, "README.md", "metadata")
+    assert "internal-host" in {f.code for f in findings}
+
+
+@pytest.mark.parametrize("url", [_REPORT_URL, _PGP_URL])
+@pytest.mark.parametrize("suffix", [")private", "'private"])
+def test_public_security_endpoint_rejects_delimiters_inside_a_path(url, suffix):
+    findings = scan_value({"note": url + suffix}, DEFAULT_POLICY, "README.md", "metadata")
     assert "internal-host" in {f.code for f in findings}
 
 

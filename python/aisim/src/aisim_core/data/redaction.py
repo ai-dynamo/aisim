@@ -79,8 +79,12 @@ _PUBLIC_ENDPOINT_PATTERNS = (
     r"www\.nvidia\.com/en-us/support/submit-security-vulnerability/?",
     r"www\.nvidia\.com/en-us/security/pgp-key/?",
 )
-# Require a complete URL in prose, Markdown or a quoted value. A query, fragment or longer path is not exempt.
-_PUBLIC_ENDPOINT = re.compile(rf"""(?:^|[\s(<"'`])https://(?:{"|".join(_PUBLIC_ENDPOINT_PATTERNS)})(?=$|[\s)>"'`])""")
+_PUBLIC_HTTPS_URL = rf"https://(?:{'|'.join(_PUBLIC_ENDPOINT_PATTERNS)})"
+# Pair delimiters so a closing parenthesis or apostrophe inside a longer URL cannot end an exception.
+_PUBLIC_ENDPOINT = re.compile(
+    rf"(?<=\])\({_PUBLIC_HTTPS_URL}\)|<{_PUBLIC_HTTPS_URL}>"
+    rf"""|(?<!\S)(?P<quote>["'`]?){_PUBLIC_HTTPS_URL}(?P=quote)(?!\S)"""
+)
 _PATCH_VALUE = re.compile(r"(?m)^(?:diff --git |--- a/|\+\+\+ b/)|\.(?:patch|diff)\b", re.I)
 _SECRET = re.compile(
     r"(hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_\-]{20,}|bearer\s+[A-Za-z0-9._\-]{16,})", re.I
