@@ -2841,7 +2841,7 @@ fn grouped_glm_shaped_handoff_moves_the_measured_bytes() {
 fn grouped_cross_tp_handoff_prices_each_rank_link() {
     // Synthetic widths with a TP-sharded attention group, four sharded
     // checkpoints and one replicated ring, on a shared logical block size.
-    for (p_tp, d_tp) in [(1, 2), (4, 8), (8, 4)] {
+    for (p_tp, d_tp) in [(1, 2), (1, 4), (4, 8), (8, 4), (2, 1)] {
         for mode in [
             KvTransferTimingMode::FullPrompt,
             KvTransferTimingMode::DestinationMissing,
@@ -2885,18 +2885,65 @@ fn grouped_cross_tp_handoff_prices_each_rank_link() {
             assert_eq!(transfers.len(), p_tp.max(d_tp) as usize);
             assert_eq!(
                 transfers.iter().map(|(_, _, bytes)| *bytes).sum::<u64>(),
-                12_000_000 * narrow as u64 + 1_000_000
+                12_000_000 * narrow as u64 + 1_000_000 * u64::from(d_tp)
             );
             // One block and four checkpoints = 12 MB on the narrower rank.
-            // Its link handles 13 MB with the ring. Other narrower ranks
-            // handle 12 MB. The same accounting applies to fan-in and fan-out.
+            // Fan-out sends one 1 MB ring copy to each decode receiver on
+            // that link: TP1->TP2 moves 14 MB, TP1->TP4 moves 16 MB.
+            // Fan-in sends one ring copy to each decode rank, totaling 13 MB
+            // on its receiving link. Every narrow rank has the same load.
+            let expected_ms = 12.0 + f64::from(d_tp / p_tp.min(d_tp));
             let [delay] = grouped_glm_transfer_ms(&config, &[request(1, 128, 2, 0.0)])[..] else {
                 unreachable!("one request")
             };
             assert!(
-                (delay - 13.0).abs() < 1e-9,
+                (delay - expected_ms).abs() < 1e-9,
                 "{p_tp}->{d_tp} {mode:?} {delay}"
             );
+        }
+    }
+}
+
+#[test]
+fn grouped_cross_tp_replicated_state_reaches_every_decode_rank() {
+    use super::super::cross_tp::CrossTpTransfer;
+    use crate::engine::HandoffTransferTiming;
+
+    for (p_tp, d_tp, pairs) in [
+        (1, 2, vec![(0, 0), (0, 1)]),
+        (2, 4, vec![(0, 0), (0, 1), (1, 2), (1, 3)]),
+        (4, 2, vec![(0, 0), (2, 1)]),
+        (2, 1, vec![(0, 0)]),
+    ] {
+        let config = grouped_glm_disagg_config("0.33.0", false);
+        // A state-only plan with one replicated 1 MB ring per receiver.
+        let mut group = config.prefill_args.kv_cache_groups[1].clone();
+        group.transfer_bytes_per_block = Some(1_000_000);
+        let groups = [group];
+        let plan = CrossTpTransfer::new((p_tp, &groups), (d_tp, &groups), false, true).unwrap();
+        assert_eq!(serde_json::to_value(&plan).unwrap()["max_rank_pairs"], d_tp);
+        for mode in [
+            KvTransferTimingMode::FullPrompt,
+            KvTransferTimingMode::DestinationMissing,
+        ] {
+            let source = HandoffTransferTiming {
+                mode,
+                full_prompt_tokens: 1_000_000,
+                kv_bytes_per_token: Some(1),
+                state_bytes: 0,
+                bandwidth_gb_s: Some(1.0),
+                pipeline_fill_ms: 0.0,
+            };
+            let expected: Vec<_> = pairs.iter().map(|&(p, d)| (p, d, 1_000_000)).collect();
+            assert_eq!(
+                plan.transfers(source, 1_000_000).collect::<Vec<_>>(),
+                expected
+            );
+            let empty = HandoffTransferTiming {
+                full_prompt_tokens: 0,
+                ..source
+            };
+            assert_eq!(plan.transfers(empty, 0).count(), 0);
         }
     }
 }
@@ -2959,8 +3006,9 @@ fn grouped_cross_tp_rejects_incompatible_geometry() {
             d_bytes,
         )
         .collect::<Vec<_>>();
-    // One 256-token page fits in half the decode block. State blocks move whole.
-    assert_eq!(transfers, [(0, 0, 50_157_376), (0, 1, 10_989_248)]);
+    // Each receiver reads half an attention block (10,989,248 bytes), the
+    // 92,288-byte ring and four 9,768,960-byte states: 50,157,376 bytes each.
+    assert_eq!(transfers, [(0, 0, 50_157_376), (0, 1, 50_157_376)]);
 
     decode.rank.kv_cache_groups[0].num_layers += 1;
     assert!(

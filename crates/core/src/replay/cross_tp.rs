@@ -184,14 +184,16 @@ impl CrossTpTransfer {
             } else {
                 d_tp * plan.token_shards
             }
+        } else if plan.replicated_state_bytes > 0 {
+            d_tp
         } else {
-            u32::from(plan.replicated_state_bytes > 0)
+            0
         };
         Ok(plan)
     }
 
     /// Yields (source TP rank, destination TP rank, bytes) for each active
-    /// rank pair. A replicated state contributes once per request.
+    /// rank pair. Each decode rank receives one copy of replicated state.
     pub(super) fn transfers(
         &self,
         source: HandoffTransferTiming,
@@ -247,7 +249,9 @@ impl CrossTpTransfer {
                     self.prefill_sharded_state_bytes,
                 )
             };
-            let replicated = if rank == 0 {
+            // Fan-out supplies a copy to every receiver. In fan-in, only the
+            // first source in each route supplies the receiver's copy.
+            let replicated = if fan_out || rank.is_multiple_of(fan) {
                 self.replicated_state_bytes
             } else {
                 0
@@ -263,11 +267,10 @@ impl CrossTpTransfer {
         destination_bytes: usize,
     ) -> impl Iterator<Item = (u32, u32, u64)> + '_ {
         // Each rank of the narrower TP side and its peers use independent
-        // links. Every handoff has the same lane map, so it suffices to model
-        // one lane group with replicated state and one without it.
-        let groups = 1 + u32::from(self.replicated_state_bytes > 0);
+        // links. Every handoff has the same lane map and replicated-state
+        // load on each narrow rank, so one lane group represents them all.
         self.transfers(source, destination_bytes)
-            .take_while(move |&(p, d, _)| p.min(d) < groups)
+            .take_while(|&(p, d, _)| p.min(d) == 0)
     }
 }
 

@@ -276,7 +276,7 @@ Replay uses the connector payload widths in `transfer_bytes_per_block` and
 leaves allocation padding in each role's pool.
 
 Sharded state conserves total bytes across the participating ranks. A state with
-the same transfer width on both roles contributes one copy per handoff. Token
+the same transfer width on both roles contributes one copy per decode TP rank. Token
 groups must use one shard ratio and block mapping across the plan. Replicated
 attention can supply a copy to each decode rank. The transfer completes when
 all participating rank pairs finish.
@@ -286,8 +286,11 @@ shard ratio. Corresponding layers must agree on recorded head widths. For
 historical captures with missing head geometry, the simulator uses the
 recorded group plan and transfer byte widths to model the handoff.
 
-NIXL can send a physical state copy to each receiver replica. The cross-TP
-model charges a single copy of replicated state across the request.
+The cross-TP model charges a physical copy of replicated state to each decode
+receiver. With TP1 prefill and TP2 decode, 8 MB of sharded attention, 4 MB of
+sharded state and 1 MB of replicated state move 14 MB over the source link:
+6 MB of sharded data and one 1 MB state copy for each receiver. With TP2
+prefill and TP1 decode, only one source rank sends the replicated state.
 
 The model uses the profile's group blocks as transfer blocks. Push requires
 matching block sizes and layouts. Pull can use a larger decode block for full

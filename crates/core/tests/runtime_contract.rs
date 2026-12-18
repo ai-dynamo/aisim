@@ -1352,7 +1352,7 @@ fn grouped_pd_serializes_cross_tp_transfer_provenance() {
         assert_eq!(plan["prefill_tp"], prefill_tp);
         assert_eq!(plan["decode_tp"], decode_tp);
         // Each decode rank reads one attention copy. The five state groups
-        // contribute one copy each because their recorded widths agree.
+        // contribute one copy each per decode rank because their widths agree.
         assert_eq!(plan["max_rank_pairs"], decode_tp);
         assert_eq!(plan["replicated_state_bytes"], 13_045_120 + 4 * 9_768_960);
     }
