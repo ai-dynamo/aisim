@@ -133,6 +133,8 @@ def test_credentials_and_long_values_are_masked_without_environment_names(name, 
         ("X", "1"),
         ("VLLM_USE_FASTOKENS", "demo42"),
         ("VLLM_USE_FASTOKENS", "true"),
+        ("HF_HUB_OFFLINE", "maybe"),
+        ("TRANSFORMERS_OFFLINE", "2"),
         ("CUDA_CACHE_MAXSIZE", "4294967297"),
         ("CUDA_CACHE_MAXSIZE", "\uff14"),
     ],
@@ -174,6 +176,37 @@ def test_retained_worker_diagnostics_preserve_unrelated_short_values(tmp_path):
         "ratio": 0.9,
         "rank": 1,
         "ready": True,
+    }
+
+
+@pytest.mark.parametrize(
+    "name,private_value,archived_value,other_value",
+    [
+        ("HF_HUB_OFFLINE", "YES", "yes", "no"),
+        ("HF_HUB_OFFLINE", "on", True, False),
+        ("TRANSFORMERS_OFFLINE", "OFF", False, True),
+    ],
+)
+def test_retained_json_masks_offline_control_representations(
+    tmp_path, name, private_value, archived_value, other_value
+):
+    from collector.fpm_forward.private_inputs import redact_diagnostics
+
+    path = tmp_path / "logs" / "worker.json"
+    path.parent.mkdir()
+    payload = {
+        name: archived_value,
+        "env": [{"value": archived_value, "name": name}, {"name": name, "value": other_value}],
+        "unrelated": archived_value,
+    }
+    path.write_text(json.dumps(payload))
+
+    redact_diagnostics(tmp_path, {name: private_value})
+
+    assert json.loads(path.read_text()) == {
+        **payload,
+        name: "<redacted>",
+        "env": [{"value": "<redacted>", "name": name}, payload["env"][1]],
     }
 
 

@@ -21,6 +21,16 @@ from .runtime_instrumentation import OBSERVATION_SCHEMA
 
 RECEIPT = ".private-delivery.json"
 _OFFLINE_CONTROL_NAMES = {"HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"}
+_OFFLINE_CONTROL_VALUES = {
+    "0": False,
+    "1": True,
+    "true": True,
+    "false": False,
+    "on": True,
+    "off": False,
+    "yes": True,
+    "no": False,
+}
 # The CUDA Programming Guide caps the JIT cache at 4 GiB.
 # https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html#cuda-cache-maxsize
 _CUDA_CACHE_LIMIT_BYTES = 4 * 1024**3
@@ -44,7 +54,7 @@ def _is_keyed_control(name, value):
     if name == "VLLM_USE_FASTOKENS":
         return value in {"0", "1"}
     if name in _OFFLINE_CONTROL_NAMES:
-        return value.lower() in {"0", "1", "true", "false", "on", "off", "yes", "no"}
+        return value.lower() in _OFFLINE_CONTROL_VALUES
     if name == "CUDA_CACHE_MAXSIZE":
         return re.fullmatch(r"[0-9]{1,10}", value) is not None and int(value) <= _CUDA_CACHE_LIMIT_BYTES
     return False
@@ -55,6 +65,15 @@ def _keyed_private_values(values):
     if not isinstance(values, dict):
         return {}
     return {name: value for name, value in values.items() if value and _is_keyed_control(name, value)}
+
+
+def _matches_keyed_json_value(name, item, expected):
+    if name in _OFFLINE_CONTROL_NAMES:
+        if isinstance(item, str):
+            return item.lower() == expected.lower()
+        if isinstance(item, bool):
+            return item is _OFFLINE_CONTROL_VALUES[expected.lower()]
+    return item == expected or (type(item) in (bool, int, float) and str(item).lower() == expected.lower())
 
 
 def diagnostic_text_values(values):
@@ -342,10 +361,7 @@ def redact_diagnostics(directory, values, *, cell=None, update=None, phase_dir=N
                                 for key, item in value.items():
                                     env_name = value.get("name", key) if key == "value" else key
                                     expected = keyed_values.get(env_name) if isinstance(env_name, str) else None
-                                    if expected is not None and (
-                                        item == expected
-                                        or (type(item) in (bool, int, float) and str(item).lower() == expected.lower())
-                                    ):
+                                    if expected is not None and _matches_keyed_json_value(env_name, item, expected):
                                         result[key] = "<redacted>"
                                 return result
                             return value
