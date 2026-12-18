@@ -11,7 +11,7 @@ import pytest
 
 from aisim import resources
 from aisim.compiler import prediction_to_replay_spec
-from aisim.config import CorePredictionConfig
+from aisim.config import CorePredictionConfig, CoreRecommendationConfig
 from aisim.config.common import ResourceConfig
 from aisim.resources import (
     GB,
@@ -198,6 +198,34 @@ def test_weka_bounds_preserve_source_and_snapshot_configuration(tmp_path):
     assert _peak(bounds) == _peak(
         _workload(trace, agentic_lanes=12, agentic_snapshot={"seed": 42}, agentic_warmup=True)
     )
+
+
+def test_weka_bounds_use_the_largest_lane_count_of_a_search_domain(tmp_path):
+    trace = _write_trace(tmp_path, _play())
+    traffic = {
+        "source": {"type": "trace", "format": "weka", "paths": [str(trace)]},
+        "load": {"type": "trace_timestamps", "agentic_snapshot": {"seed": 42}, "agentic_warmup": True},
+    }
+
+    def bounds(lanes):
+        raw = {
+            "engine": {
+                "mode": "aggregated",
+                "model": "example/model",
+                "hardware": "h200_sxm",
+                "context_length": 1024,
+                "workers": {"aggregated": {}},
+            },
+            "traffic": {**traffic, "load": {**traffic["load"], "agentic_lanes": lanes}},
+            "optimization": {"target": "pareto"},
+        }
+        return workload_bounds(CoreRecommendationConfig.model_validate(raw))
+
+    fixed = bounds(12)
+    assert fixed["agentic_lanes"] == 12
+    assert bounds({"choices": [12, 2]}) == fixed
+    assert bounds({"range": {"min": 1, "max": 12, "scale": "log"}}) == fixed
+    assert _peak(fixed) > _peak(bounds(2))
 
 
 @pytest.mark.parametrize("allocation", ["planned_outputs", "normalized_hashes"])

@@ -289,7 +289,7 @@ class TrafficRecommendationLoad(StrictModel):
     seed: NonNegativeInt | None = None
     fraction: PositiveFloat | Choices[PositiveFloat] | NumericRange | None = None
     speedup: PositiveFloat | Choices[PositiveFloat] | NumericRange | None = None
-    agentic_lanes: PositiveInt | None = None
+    agentic_lanes: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
     agentic_snapshot: AgenticSnapshotOptions | None = None
     agentic_warmup: bool = Field(default=False, strict=True)
     agentic_warmup_requests_per_lane: int | None = Field(default=None, strict=True, gt=0)
@@ -307,6 +307,10 @@ class TrafficRecommendationLoad(StrictModel):
     @model_validator(mode="after")
     def _validate_fields_for_type(self) -> TrafficRecommendationLoad:
         _validate_load_fields(self)
+        lanes_domain = isinstance(self.agentic_lanes, (Choices, IntegerRange))
+        if lanes_domain and isinstance(self.speedup, (Choices, NumericRange)):
+            # The Sweeper searches one traffic load dimension per recommendation.
+            raise ValueError("traffic.load accepts one search domain: speedup or agentic_lanes, not both")
         for name in (
             "concurrency",
             "requests_per_second",
@@ -407,6 +411,12 @@ class _TrafficConfigBase(StrictModel):
                 raise ValueError("ignore_trace_delays requires weka, agentic_mooncake, or agentic dynamo input")
         if load.agentic_snapshot is not None and load.agentic_lanes is None:
             raise ValueError("agentic_snapshot requires positive agentic_lanes")
+        if (
+            load.agentic_snapshot is not None
+            and load.agentic_snapshot.initial_selections is not None
+            and not isinstance(load.agentic_lanes, int)
+        ):
+            raise ValueError("initial_selections requires one fixed agentic_lanes value, not a search domain")
         if (
             load.agentic_snapshot is not None
             and load.agentic_snapshot.initial_selections is not None
