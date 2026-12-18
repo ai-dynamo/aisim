@@ -68,11 +68,14 @@ NO for combinations AISim handles).
 
 ## Prerequisites
 
-- `aisim` 0.14.x in a Python 3.11 to 3.13 environment. Before the first
-  AISim command, run this once, as one command. It installs AISim only
-  when it is missing, into a virtual environment in the working
-  directory. AISim is a CPU-only package, so this needs no separate
-  approval; carry on with the task afterwards:
+- `aisim` 0.14.x in a Python 3.11 to 3.13 environment. If `aisim` is
+  missing, the command below installs it into a virtual environment in
+  the working directory. Before running it, tell the user what it does:
+  it creates `.venv-aisim`, may download and run `get-pip.py` from
+  bootstrap.pypa.io, and installs `aisim==0.14.0` from the index pip is
+  configured with. Once the user agrees, run it as one command before
+  the first AISim command, with the index they name if any, then carry
+  on with the task:
 
   ```bash
   command -v aisim >/dev/null || {
@@ -91,8 +94,9 @@ NO for combinations AISim handles).
   with `export PATH="$PWD/.venv-aisim/bin:$PATH"` when AISim was
   installed this way; the scripts then find `aisim` and PyYAML. Tell the
   user what you installed. The PyPI installer fetches the wheel from
-  `pypi.nvidia.com`. If setup fails, report the error and stop; it says
-  nothing about the model or hardware.
+  `pypi.nvidia.com`, so the host needs that index as well as PyPI. If
+  setup fails, report the error and stop; it says nothing about the
+  model or hardware.
 - Network: none for the roughly 95 models whose configs ship with AISim.
   For other models, AISim fetches `config.json` from huggingface.co over
   HTTPS, and `HF_HUB_OFFLINE` does not stop that fetch. Gated models also

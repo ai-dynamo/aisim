@@ -1490,10 +1490,12 @@ class BenchmarkRun:
         Dynamo's vLLM self-benchmark has one driver inside each rank's scheduler and aligns the ranks with a
         barrier of its own (``_BenchmarkSynchronizer``), whose wait ends before the timed step starts. Here
         one driver stages all ranks and SGLang's blocker is the barrier.
-        Direction of the error: for a prefill batch none known. For decode, the blocker asks all ranks
-        whether a release is due in every scheduler step, for the whole life of the engine
-        (``SchedulerInputBlocker.handle``), and serving does not. That lies inside every timed decode step
-        and can only make it longer. Measured in the spike of 2026-11-18 on the model named in the module
+        Direction of the error, the same for prefill and decode: the blocker asks all ranks whether a release
+        is due in every scheduler step, for the whole life of the engine (``SchedulerInputBlocker.handle``,
+        called from ``SchedulerRequestReceiver.recv_requests``), and serving does not. In the overlap loop
+        (``Scheduler.event_loop_overlap``) that call comes from the next step's ``ingest_requests``, before
+        the result of the batch just launched is processed, so it lies inside every timed step, prefill or
+        decode, and can only make it longer. Measured in the spike of 2026-11-18 on the model named in the module
         docstring, with free-running requests of 48 output tokens at context 1,024, the variable on and off:
         a steady decode step of 32 requests per rank took 6.45 to 6.60 ms in all eight launches, with no
         difference; one of 4 requests per rank took 3.32 to 3.50 ms, and 3.72 ms in one launch with the

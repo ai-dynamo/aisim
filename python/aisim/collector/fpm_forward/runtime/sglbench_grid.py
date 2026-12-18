@@ -607,15 +607,11 @@ def graph_axis(graph_sizes: Iterable[int], limit: int) -> list[int]:
     A graph of size ``c`` serves every value up to ``c`` by padding, so latency jumps between ``c`` and
     ``c + 1``. Sampling both sides of each size shows the reader where the steps are. Above the largest size
     nothing is padded and the rule adds a doubling tail without the ``+ 1`` values. That is the rule of Dynamo's
-    vLLM self-benchmark (``_cudagraph_axis_points``) and it is kept, but for the decode batch axis it is not
-    enough for AISim's reader in its default interpolation. The reader treats a collected batch as a rung only
-    when ``batch + 1`` was collected too (crates/core/src/perfmodel/perf_database/fpm_forward.rs,
-    ``decode_rungs`` of ``FpmForwardCell``), and it prices a batch above the last rung from the row after the
-    last rung and the LAST collected row (crates/core/src/perfmodel/operators/fpm_forward.rs
-    ``FpmForwardOp::decode_bracket_rows``). In that mode a tail row in between therefore answers a query at
-    exactly its own batch size and no other; direct interpolation (``FpmForwardOp::direct_decode_rows``) does
-    bracket with the tail rows. Collecting ``batch + 1`` beside each tail value, or a change in the reader,
-    would remove this; neither is made here.
+    vLLM self-benchmark (``_cudagraph_axis_points``) and it is kept. AISim's reader treats a collected batch as
+    a rung only when ``batch + 1`` was collected too (crates/core/src/perfmodel/perf_database/fpm_forward.rs,
+    ``decode_rungs`` of ``FpmForwardCell``), and it prices a batch above the last rung from the collected rows
+    on either side (crates/core/src/perfmodel/operators/fpm_forward.rs ``FpmForwardOp::decode_bracket_rows``),
+    as direct interpolation (``FpmForwardOp::direct_decode_rows``) does. So the tail needs no ``+ 1`` values.
 
     - ``limit < 1``: no values.
     - No graph size (entries below 1 are ignored): the powers of two up to ``limit``, and ``limit``.

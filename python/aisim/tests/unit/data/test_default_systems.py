@@ -3,8 +3,10 @@
 
 """The default systems root is composed from the pinned dataset, never from packaged tables."""
 
+import hashlib
 import importlib.util
 import re
+import shlex
 import shutil
 import tomllib
 from pathlib import Path
@@ -13,6 +15,7 @@ import pytest
 
 from aisim_core.data import default_systems as ds
 from aisim_core.data.ensure import MissingDataError
+from aisim_core.data.fetch import Cache, PlannedFile, TransferError
 
 pytestmark = pytest.mark.unit
 
@@ -145,6 +148,60 @@ def test_default_download_transport_is_a_base_dependency():
         for requirement in project["dependencies"]
     }
     assert "huggingface_hub" in base
+
+
+def test_a_failed_transfer_keeps_a_file_another_process_verified(published, tmp_path):
+    """Two cold caches can plan the same file; the transfer that fails must not delete the copy the other verified."""
+    ds.default_systems_path(transport=DirTransport(published))  # the process that finished first
+    cache = Cache(tmp_path / "cache")
+    commit = cache.commit_root("o/n", SHA)
+    target = sorted(commit.rglob("*.parquet"))[0]
+    before = target.read_bytes()
+    planned = PlannedFile(
+        target.relative_to(commit).as_posix(), len(before), hashlib.sha256(before).hexdigest(), "artifact", False
+    )
+
+    class Reset(DirTransport):
+        def open_file(self, repo, sha, path):
+            yield before[:16]
+            raise ConnectionResetError("connection reset by peer")
+
+    with pytest.raises(TransferError):
+        ds._download(Reset(published), cache, "o/n", SHA, planned)  # the process that planned it before
+    assert target.read_bytes() == before
+    assert cache.valid("o/n", SHA, planned.path, planned)
+
+
+def test_an_over_budget_download_counts_every_hardware_and_hints_a_command_that_fetches_it(
+    published, tree, tmp_path, monkeypatch
+):
+    from aisim.cli_args import build_parser
+    from aisim.data_cli import build_selection
+    from aisim_core.data.ensure import DataTooLargeError
+
+    monkeypatch.setenv("AISIM_DATA_MAX_BYTES", "1")
+
+    def refused(source: Path, cache: Path) -> DataTooLargeError:
+        monkeypatch.setenv("AISIM_DATA_CACHE", str(cache))
+        ds.clear_default_systems_cache()
+        with pytest.raises(DataTooLargeError) as caught:
+            ds.default_systems_path(transport=DirTransport(source))
+        return caught.value
+
+    one = refused(published, tmp_path / "cache-one")
+    shutil.copytree(tree / "data/h200_sxm", tree / "data/b200_sxm")  # a second hardware, sorted first
+    two_published = tmp_path / "published-two"
+    _build(tree, two_published)
+    two = refused(two_published, tmp_path / "cache-two")
+
+    added = sum(path.stat().st_size for path in (two_published / "data/op-latency/b200_sxm").rglob("*.parquet"))
+    assert added and two.uncached_bytes - one.uncached_bytes >= added
+    argv = shlex.split(two.command)
+    assert argv[:3] == ["aisim", "data", "fetch"]
+    args = build_parser().parse_args(argv[1:])
+    assert build_selection(args).select_all
+    # The pin that was refused, without the cap that refused it, into the same cache.
+    assert (args.repo, args.revision, args.no_limit, args.cache_dir) == ("o/n", SHA, True, str(tmp_path / "cache-two"))
 
 
 def test_a_first_use_download_is_announced_and_marked_for_the_supervisor(published, tmp_path, monkeypatch, capsys):

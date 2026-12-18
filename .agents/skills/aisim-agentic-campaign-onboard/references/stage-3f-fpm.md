@@ -109,7 +109,21 @@ same onboarding checkpoint.
 ## Limits to state, not work around
 
 - `aisim onboard` supports only the frameworks, worker roles and executors its help lists.
-  Anything else takes route `op` or is scoped out at S0.
+  Anything else takes route `op` or is scoped out at S0. When a cell is scoped out because its
+  framework is SGLang, name the two routes the guide offers outside this card, so the user can
+  choose one: the collector entry point for an SGLang self-benchmark
+  ([Example E](../../../../docs/perf-model/fpm-self-service/examples.md#example-e-collect-an-sglang-profile-with-the-collector))
+  and native capture for a GBDT. A deployment on Dynamo's workers captures and trains through the
+  [collection and GBDT chapter](../../../../docs/perf-model/fpm-self-service/e2e-gbdt.md#1-collect),
+  whose helpers read only Dynamo's capture envelopes. A plain SGLang server without Dynamo is
+  recorded with the
+  [`aisim_core.fpm_hooks` recorder](../../../../docs/perf-model/fpm_ml/design.md#recording-without-dynamo)
+  and trained with the
+  [learned-model trainer](../../../../docs/perf-model/fpm_ml/learned-forward-pass-model.md#2-train).
 - Self-benchmarking runs through the executors `aisim onboard collect-fpm --help` lists; there is
-  no local executor. Collection runs on a cluster the collection route can reach.
+  no local executor. Collection runs on a cluster the collection route can reach. When the user
+  can use only a pod or host they already hold and may not create workloads, no executor can run
+  the self-benchmark there: say so at S0 rather than starting the stage. Native capture can still
+  run on that pod, because it records an engine the user starts themselves
+  ([recording without Dynamo](../../../../docs/perf-model/fpm_ml/design.md#recording-without-dynamo)).
 - `aisim onboard` results are not eval records. S4 and S5 write the records.

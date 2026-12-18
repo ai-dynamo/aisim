@@ -44,10 +44,18 @@ SGLang, with backend-specific qualification boundaries. [TRT-LLM](native-trtllm-
 uses the same capture, training and evaluation steps, with TRT-LLM's iteration
 timer as the label. The capture checks and scores recorded for it come from one
 pinned Blackwell deployment.
-Replay with a TRT-LLM model has not been run. Use your own cluster tools
-or start from completed captures; no particular cluster service is required. Native
-FPM capture supplies these measurements; per-request data hooks are a future
-extension. The `onboard` collection, import and finalization commands operate on
+Replay with a TRT-LLM model has not been run. The chapter's recipes capture through
+Dynamo's workers (`DYN_FPM_*` on `dynamo.vllm`, `dynamo.sglang` or `dynamo.trtllm`)
+behind a Dynamo frontend with etcd and NATS, and its validation and preparation
+helpers read only the `dynamo.fpm.trace.v1` envelopes those workers write. A plain
+SGLang server can be captured without Dynamo by the
+[`aisim_core.fpm_hooks` recorder](../fpm_ml/design.md#recording-without-dynamo),
+whose stream the [learned-model trainer](../fpm_ml/learned-forward-pass-model.md#2-train)
+reads but those helpers do not. Use your own cluster tools, or start from completed
+captures; Kubernetes and Slurm are not required. Native FPM capture supplies these
+measurements, and `aisim_core.fpm_hooks` adds the
+[per-request fields](../fpm_ml/learned-forward-pass-model.md#per-request-fields)
+that the opt-in per-request presets need. The `onboard` collection, import and finalization commands operate on
 self-benchmark artifacts: they do not accept native JSONL or train a GBDT.
 
 If matching measurements already exist, reuse their verified data and provenance
@@ -119,7 +127,7 @@ For online learning from per-iteration telemetry, continue with
 | Area | Current support and boundary |
 | --- | --- |
 | End-to-end offline profiling | [Manual collection and training](e2e-gbdt.md) using your deployment tools or completed native captures; see the [native collection examples](examples.md#example-c-collect-native-fpm-with-separate-prefill-and-decode-workers). Capture integrity, required-store coverage and measured accuracy are separate checks. |
-| Self-benchmark backend | vLLM configurations that pass model/runtime qualification, through the guided `onboard` commands. SGLang 0.5.22 and 0.5.23 through the collector entry point only ([Example E](examples.md#example-e-collect-an-sglang-profile-with-the-collector)): each cell runs on one node and measures no power, and the guided request, repeatability validation, runtime probe, memory finalization and Replay validation do not accept SGLang yet. TensorRT-LLM is not supported by this collection workflow yet. Neither statement describes the broader AISim modeling support of these backends. |
+| Self-benchmark backend | vLLM configurations that pass model/runtime qualification, through the guided `onboard` commands. SGLang 0.5.22 and 0.5.23 through the collector entry point only ([Example E](examples.md#example-e-collect-an-sglang-profile-with-the-collector)): each cell runs on one node and measures no power, models with an FPM execution identity (DeepSeek V4.1, GLM-5.3-Flash) are not supported, and the guided request, repeatability validation, runtime probe, memory finalization and Replay validation do not accept SGLang yet. TensorRT-LLM is not supported by this collection workflow yet. Neither statement describes the broader AISim modeling support of these backends. |
 | Model metadata | A local pinned `config.json` or an existing FPM profile. Direct interpolation can use a verified architecture without a registered analytical class. New architectures may need benchmark state preparation, measurement hooks or an audited resource-observation adapter. |
 | Parallelism | Whole-pass timing can capture intra-iteration computation and communication. Exact topology/resource identity and query coverage remain required; see [current guided CLI coverage](implementation.md#parallelism-support-and-guided-cli-coverage) for collection automation limits. |
 | Self-benchmark serving roles | Aggregated workers collect both prefill and decode. Prefill and decode can also be collected independently with separate accepted configurations. Their role exports must be composed separately for serving; `onboard validate-fpm` currently validates aggregated replay. |
@@ -146,7 +154,12 @@ python -m aisim_core.sdk.fpm_dataset --list
 python -m aisim_core.sdk.fpm_dataset --list kimi_k3_fpm
 ```
 
-Listing includes each profile's admission and, when recorded, `admission_reason`.
+Listing includes each profile's admission, when recorded its `admission_reason`, and
+its recorded `identity`: the model, system, backend version, parallelism and
+quantization the profile measured. A key such as `b200-tp4-full` names the profile;
+the identity says what it covers. `--list` without an argument also lists
+additional manifests such as `dsv41_fpm/four_gpu_hf_dataset.json`; a directory ID
+names only its `hf_dataset.json`.
 Review that reason before opting in: some entries provide original artifacts that
 the native consumer cannot load. The opt-in warning also reports this reason.
 

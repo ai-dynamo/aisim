@@ -64,7 +64,9 @@ Dynamo dependency. Use a fresh virtual environment for each installation profile
 This branch builds the renamed `aisim` distribution. The following commands
 require an `aisim` release on your selected index; until that publication is
 available, use a historical `aisimulate` release in its own environment or
-[develop from source](#develop-from-source).
+[develop from source](#develop-from-source). The release files on pypi.org download
+their wheel from `https://pypi.nvidia.com` while pip builds them; see
+[Published packages](docs/getting-started/installation.md#published-packages).
 
 <!-- readme-check: release-install -->
 ```bash
