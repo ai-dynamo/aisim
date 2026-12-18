@@ -570,6 +570,10 @@ fields report their nested paths. The supported namespaces are:
   evidence from actual direct-FPM lookups, as described below. It requires
   explicit `estimation_mode: fpm_interpolation`, resolved `method: direct`, and
   `fallback_policy: deny`. It is omitted from normalized serialization when false.
+- `fpm_interpolation.batch_bracket_fallback`: `false` (default). Search farther
+  for two covering prefill batch sizes if the normal lookup fails. This needs
+  explicit `estimation_mode: fpm_interpolation`, `method: direct`, and
+  `fallback_policy: deny`. Normalized configurations omit this option when false.
 - `fpm_interpolation.tgp_cap_w`: absent by default. A finite positive
   requested power cap in W per GPU. Requires explicit direct FPM interpolation
   with fallback denied and a cap-aware schema-8 profile. The canonical

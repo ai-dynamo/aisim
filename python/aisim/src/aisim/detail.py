@@ -168,6 +168,7 @@ def _validate_performance_diagnostics(record: dict[str, Any]) -> None:
                 "kv_first_interpolation",
                 "tgp_interpolation",
                 "batch_bracket_interpolation",
+                "batch_bracket_fallback",
             ),
             f"{path}.resolution",
             "a supported direct resolution",

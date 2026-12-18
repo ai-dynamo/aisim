@@ -758,6 +758,7 @@ pub(crate) mod tests {
             tgp_cap_w: None,
             interpolation: Default::default(),
             dcp_size: None,
+            batch_bracket_fallback: false,
             name: "fpm_forward_prefill".into(),
             phase: crate::operators::FpmPhase::Prefill,
             model_path: "org/model-a".into(),

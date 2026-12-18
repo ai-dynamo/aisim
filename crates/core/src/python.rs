@@ -4627,6 +4627,7 @@ fn replay_fpm_coverage(
         queries.interpolated += coverage.queries.interpolated;
         queries.unsupported += coverage.queries.unsupported;
         queries.batch_bracket += coverage.queries.batch_bracket;
+        queries.batch_bracket_fallback += coverage.queries.batch_bracket_fallback;
         roles.push(serde_json::json!({"worker_type": role, "coverage": coverage}));
     }
     let replay_completed = report.is_some_and(|report| {
@@ -7348,6 +7349,7 @@ mod tests {
             Op::FpmForward(FpmForwardOp {
                 tgp_cap_w: None,
                 dcp_size: None,
+                batch_bracket_fallback: false,
                 interpolation: Default::default(),
                 name: "missing".into(),
                 phase,
