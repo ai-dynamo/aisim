@@ -25,10 +25,21 @@ pub struct EstimatorConfig {
     /// Kept outside learned fitting controls to preserve their binary checkpoints.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temporary_mixed_composition: Option<TemporaryMixedCompositionConfig>,
+    /// Exact CUDA measurements for a visual language workload and its clock.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visual_language_steps: Option<VisualLanguageStepConfig>,
     /// Restore tuned state written by `ForwardPassPerfModel::save_state_snapshot`.
     /// Absent for ordinary construction and omitted from serialization.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_snapshot: Option<StateSnapshotConfig>,
+}
+
+/// Exact visual language-step library pinned by the canonical estimator config.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VisualLanguageStepConfig {
+    pub path: PathBuf,
+    pub sha256: String,
 }
 
 /// Saved model state restored by
