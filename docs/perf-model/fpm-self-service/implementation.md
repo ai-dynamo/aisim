@@ -644,7 +644,7 @@ These settings define the runtime envelope used for profile sizing, collection a
 
 | Setting | Scope and initial value |
 | --- | --- |
-| `--context-length` | Maximum input plus output tokens for one request. Fresh config/profile-based setup uses `min(declared context, 256000)`; identifier-only setup uses 256,000 until reviewed. The saved field remains `search.context_length`. |
+| `--context-length` | Maximum input plus output tokens for one request. Fresh config/profile-based setup uses `min(declared context, 256000)`; identifier-only setup uses 256,000 until reviewed. Pass a larger value explicitly, for example `--context-length 1048576`, to collect timings for traces with requests up to about 1M tokens; see the [long-context grid](#long-context-collection-grid). The saved field remains `search.context_length`. |
 | `--max-num-tokens` | Scheduled token budget per attention-DP rank. Use the supplied profile's bound, or an initial policy of 8,192. Saved as `collection.max_num_tokens` when explicitly set. |
 | `--max-batch-size` | Scheduler sequence bound per attention-DP rank. Use the supplied profile's bound, or an initial policy of 256. It is independent of validation concurrency and does not request every prefill batch up to the bound. Saved as `collection.max_batch_size` when explicitly set. |
 | `--gpu-memory-utilization` | Finite fraction of total GPU memory in `(0, 1]`, initially `0.90`. Used consistently for topology/resource admission, collection and generated prediction/recommendation/replay memory budgets. Saved as `collection.gpu_memory_utilization`; it does not establish fit or reserve GPUs. |
@@ -1597,6 +1597,53 @@ New collection campaigns request KV preparation in both phases by default: `DYN_
 Decode warm-up still depends on the deployed runtime's eligibility and available cache capacity. An enabled switch does not prove real KV was used for every point: inspect raw `kv_seed_regime`, warm-up eligibility, skip reasons and fallback evidence. The current formal table labels ordinary prefill seeding `n/a` for a cell without an execution identity. Retain the raw artifacts to distinguish `real_prefix` from `fake_prefix`. No successful collection establishes prediction accuracy by itself.
 
 Benchmark prefix seeding and replay cache reuse have different purposes. The collector may retain prefixes to prepare timing points outside the measured forward pass. Cold replay starts from an empty cache. A profile of `backend_version` 0.31.0, 0.32.0 or 0.33.0 with prefix-caching evidence of that version can turn `prefix_caching` on in its plan. The plan of a grouped profile that records vLLM 0.33.0 as the version of its evidence, as the runtime probe import does, can turn it on under the label `0.33.0`, and `validate-fpm` keeps it off. Do not copy that replay flag into benchmark launches. Smoke sampling is diagnostic and uses small caps; it does not establish the formal runtime capture list or point count.
+
+#### Long-context collection grid
+
+Direct-FPM interpolation never extrapolates. A trace request of up to `C` tokens of context needs points up to `C` in
+both phases, so set `--context-length` to at least the longest trace request, for example 1,048,576. AISim forwards it
+as `--fpm-max-model-len` and vLLM `--max-model-len`; Dynamo derives the KV-read axes from it and from the initialized
+KV capacity:
+
+| Phase | Axis | Points (Dynamo self-benchmark) |
+| --- | --- | --- |
+| Prefill | New tokens `N` per rank | If CUDA graph captures are available after initialization, Dynamo samples around their boundaries and includes the eager tail when it fits. Otherwise, it samples powers of two up to `--max-num-tokens` and the limit itself. Dynamo caps the count with `prefill_max_new_token_samples` (default 64). |
+| Prefill | Requests `B` | Dynamo sorts the feasible powers of two and the maximum batch size. It keeps the smallest `prefix_max_batch_size_samples` candidates (default 3), so the maximum can be omitted. |
+| Prefill | KV read `K` | Zero, `B`, every power of two from `B` blocks up, and the maximum `min(sum of (C - n_i - 1), KV capacity)`, in hash-block units. For `B = 1` and 16-token blocks at 1M: 0, 16, 32, ..., 524,288 and about 1,040,000 tokens (18 points). |
+| Decode | Requests `B` | CUDA graph capture boundaries up to the feasible batch, capped by `decode_max_batch_size_samples` (default 128). |
+| Decode | KV read `K` | `B`, every power of two from `B` up, and the maximum `min(B * (C - 1), KV capacity)` tokens: about 21 points for `B = 1` at 1M, under the default cap of 128. |
+
+AISim sets `prefill_max_kv_read_token_samples` to at least `bit_length(C) + 3`, 24 at 1M, so Dynamo's uniform limiter
+keeps every log-spaced KV point; the cap never falls below the earlier scheduler-derived value. The grid is
+log-spaced, so its size grows by one point per doubling of `C`, not with `C`. A plan records
+`kv_read_sample_policy: context_v1` in its prefill sampling only when this raises the cap. Plans saved before
+this policy keep their frozen cap: `--resume` reads the policy from the plan that the checkpoint names, and
+`finalize`, `validate-collection`, and `validate-serving` check the plan against it.
+If the archive is missing, the collector tries the legacy cap and checks the rebuilt plan hash against the checkpoint.
+For Slurm, this also requires explicit `--fpm-slurm-cpus-per-task` and `--fpm-slurm-cpu-bind` values.
+If a fresh formal plan uses a higher cap than its saved smoke plan, repeat the smoke run before formal collection.
+
+Each prefill row with `N` new tokens reaches at most `C - N - 1` cached tokens. A query within one chunk of `C`
+whose new-token count lies between two rows can therefore exceed the upper row's maximum, for example
+`N = 511` and `K = 1,048,064` at 1M with a 512-token budget, where the 512-token row stops at 1,048,048. Direct-FPM
+interpolation does not extrapolate, so the replay coverage report lists such queries as uncovered.
+
+Cached prefill computes real prefixes outside the timed pass. Dynamo keeps one seeded chain per prefill batch size and
+computes only the increment for deeper points, and decode warm-up runs its grid by decreasing batch and KV so that
+shallower points reuse seeded prefixes. Seeding therefore costs about `sum over B of min(B * C, KV capacity)` prompt
+tokens per prefill cell, at most `C + 2 * KV capacity` with three batch samples, plus re-seeding when the prefix cache
+evicts a chain. At a long-context prefill rate `R`, that is `(C + 2 * capacity) / R`: for example about 8 minutes for
+`C` = 1M, a capacity of 4M tokens and `R` = 20,000 tokens per second. Measure `R` and the actual point count in the smoke
+run before budgeting a campaign; the power window adds about 2 seconds per point. `validate-fpm` reports the longest
+one-request context that the published rows of the replayed cell measure (`context_extent`). That cell has the
+system, backend, version and native identity of the profile deployment, including its execution suffix and DCP.
+If the profile deployment or its timing table is missing, the report records the extent as `unavailable`. The report
+also uses `unavailable` for an unreadable table, an invalid schema, or invalid latency values. The `reaches_context`
+threshold allows one token for Dynamo's reserve. For prefill, if the profile records a hash block smaller than the
+reviewed context, the threshold allows one hash block for the reserve and alignment. If the hash block size is unknown
+and prefill falls short of the one-token threshold, the report records `reaches_context: null`. A phase with no
+one-request measurement also gets `reaches_context: null`. A measured shortfall with a known threshold gets
+`reaches_context: false`. The replay coverage report checks the queries in the trace and remains the pass criterion.
 
 ## Resolve cache geometry with a runtime probe
 
