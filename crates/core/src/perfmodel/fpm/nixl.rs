@@ -286,7 +286,11 @@ impl TransferMode {
 pub(crate) struct TransferMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_mode: Option<TransferMode>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "TransferMetadata::deserialize_push_block_geometry",
+        skip_serializing_if = "Option::is_none"
+    )]
     push_block_geometry: Option<(u64, u64)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     enforce_handshake_compat: Option<bool>,
@@ -323,6 +327,22 @@ pub(crate) struct TransferMetadata {
 }
 
 impl TransferMetadata {
+    fn deserialize_push_block_geometry<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<(u64, u64)>, D::Error> {
+        let geometry = Option::<(u64, u64)>::deserialize(deserializer)?;
+        if geometry.is_some_and(|(kernel, blocks)| {
+            kernel
+                .checked_mul(blocks)
+                .is_none_or(|logical| logical == 0)
+        }) {
+            return Err(serde::de::Error::custom(
+                "invalid NIXL Push kernel block geometry",
+            ));
+        }
+        Ok(geometry)
+    }
+
     fn configured(
         config: &Value,
         use_mla: Option<bool>,
@@ -634,7 +654,11 @@ pub(crate) struct Worker {
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_widths: Option<transfer_widths::Evidence>,
     // A missing entry keeps the group index without asserting its membership.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "Worker::deserialize_group_layers",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
     group_layers: BTreeSet<Vec<Option<BTreeSet<String>>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     packed_mla_members: Option<BTreeMap<String, (u64, u64)>>,
@@ -697,6 +721,33 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
+    fn check_group_layer_names(names: Vec<String>) -> Result<BTreeSet<String>, &'static str> {
+        let count = names.len();
+        let distinct: BTreeSet<_> = names.into_iter().collect();
+        if distinct.len() != count || distinct.iter().any(|name| name.trim().is_empty()) {
+            return Err("layer_names must be unique and nonempty");
+        }
+        Ok(distinct)
+    }
+
+    fn deserialize_group_layers<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeSet<Vec<Option<BTreeSet<String>>>>, D::Error> {
+        Vec::<Vec<Option<Vec<String>>>>::deserialize(deserializer)?
+            .into_iter()
+            .map(|plan| {
+                plan.into_iter()
+                    .map(|layers| {
+                        layers
+                            .map(Self::check_group_layer_names)
+                            .transpose()
+                            .map_err(serde::de::Error::custom)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     fn names(value: &Value) -> Vec<String> {
         let values = value
             .as_array()
@@ -775,19 +826,11 @@ impl Worker {
                         ))
                     })?;
                 let layers = layers
-                    .map(|names| {
-                        let count = names.len();
-                        let distinct: BTreeSet<_> = names.into_iter().collect();
-                        if distinct.len() != count
-                            || distinct.iter().any(|name| name.trim().is_empty())
-                        {
-                            return Err(AicError::InvalidEngineConfig(format!(
-                                "cache group {index} layer_names must be unique and nonempty"
-                            )));
-                        }
-                        Ok(distinct)
-                    })
-                    .transpose()?;
+                    .map(Self::check_group_layer_names)
+                    .transpose()
+                    .map_err(|message| {
+                        AicError::InvalidEngineConfig(format!("cache group {index} {message}"))
+                    })?;
                 group_layers.push(layers);
                 layout::check_layer_specs(group)?;
                 mamba |= Self::contains_spec(group, "vllm.v1.kv_cache_interface.MambaSpec");
@@ -881,9 +924,7 @@ impl Worker {
             dp_rank: rank["dp_rank"].as_u64(),
             phase: rank["phase"].as_str().map(str::to_owned),
             gpu_cache_layout: layout,
-            group_layers: group_layers
-                .iter()
-                .any(Option::is_some)
+            group_layers: (!group_layers.is_empty())
                 .then_some(group_layers)
                 .into_iter()
                 .collect(),
@@ -1747,11 +1788,17 @@ impl NixlIdentity {
     }
 
     pub(crate) fn group_layer_counts_match(&self, groups: &[FpmCacheGroup]) -> bool {
-        self.observed_group_layers().all(|(index, layers)| {
-            groups
-                .get(index)
-                .is_some_and(|group| group.num_layers as usize == layers.len())
-        })
+        self.workers
+            .iter()
+            .flat_map(|w| &w.group_layers)
+            .all(|plan| {
+                plan.len() == groups.len()
+                    && plan.iter().zip(groups).all(|(layers, group)| {
+                        layers
+                            .as_ref()
+                            .is_none_or(|names| names.len() == group.num_layers as usize)
+                    })
+            })
     }
 
     pub(crate) fn check_csa_linear_tp(&self, peer: &Self, tp: [u32; 2]) -> Result<(), AicError> {
@@ -8257,6 +8304,17 @@ mod tests {
             workers: vec![serde_json::from_value(worker).unwrap()],
             ..Default::default()
         };
+        let group = serde_json::from_value::<FpmCacheGroup>(json!({
+            "name": "full", "kind": "attention", "num_layers": 1,
+            "block_size_tokens": 16, "page_size_bytes": 128
+        }))
+        .unwrap();
+        let groups = [group.clone(), group];
+        for identity in [&restored, &observed(json!([{}, {}]))] {
+            assert!(identity.group_layer_counts_match(&groups));
+            assert!(!identity.group_layer_counts_match(&groups[..1]));
+        }
+        assert!(observed(Value::Null).group_layer_counts_match(&groups[..1]));
         assert!(restored.check_group_layer_membership(&matching).is_ok());
         assert!(restored.check_group_layer_membership(&conflicting).is_err());
         assert!(conflicting.check_group_layer_membership(&restored).is_err());
@@ -8273,6 +8331,26 @@ mod tests {
                 .to_string()
                 .contains("layer \"a\" is recorded in groups 0 and 1")
         );
+    }
+
+    #[test]
+    fn compact_worker_checks_group_names_and_push_geometry() {
+        let worker = serde_json::to_value(Worker::default()).unwrap();
+        assert!(serde_json::from_value::<Worker>(worker.clone()).is_ok());
+        for names in [json!(["a", "a"]), json!([" "])] {
+            let mut malformed = worker.clone();
+            malformed["group_layers"] = json!([[names]]);
+            assert!(serde_json::from_value::<Worker>(malformed).is_err());
+        }
+        for geometry in [json!([0, 2]), json!([32, 0]), json!([u64::MAX, 2])] {
+            let mut malformed = worker.clone();
+            malformed["push_block_geometry"] = geometry;
+            assert!(serde_json::from_value::<Worker>(malformed).is_err());
+        }
+        let mut good = worker;
+        good["group_layers"] = json!([[["a"], null]]);
+        good["push_block_geometry"] = json!([32, 2]);
+        assert!(serde_json::from_value::<Worker>(good).is_ok());
     }
 
     #[test]
@@ -9387,6 +9465,52 @@ mod tests {
             decode.workers.push(supplemental);
             assert!(prefill.mismatch(&decode).is_none());
         }
+    }
+
+    #[test]
+    fn cross_tp_pull_prunes_impossible_supplemental_layout_on_anonymous_roster() {
+        let prefill = NixlIdentity {
+            tp_size: Some(2),
+            phase_width: Some(2),
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Pull),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let registration = |order| Worker {
+            gpu_cache_layout: Layouts::named(order),
+            kv_cache_layout: Layouts::named(order),
+            host_buffer: Some(false),
+            permit_permute: Some(false),
+            use_mla: Some(false),
+            ..Default::default()
+        };
+        let workers: Vec<_> = (0..12)
+            .map(|index| Worker {
+                phase: Some("decode".into()),
+                backends: vec![format!("backend-{index}")],
+                ..registration("BLNHC")
+            })
+            .collect();
+        let mut decode = NixlIdentity {
+            tp_size: Some(4),
+            phase_width: Some(12),
+            metadata: TransferMetadata {
+                enforce_handshake_compat: Some(false),
+                ..Default::default()
+            },
+            workers: workers.clone(),
+            rosters: vec![workers],
+            ..Default::default()
+        };
+        decode.workers.push(registration("BLHNC"));
+        assert_eq!(
+            prefill.mismatch(&decode).map(|m| m.0),
+            Some("kv_cache_layout")
+        );
+        decode.workers[12] = registration("BLNHC");
+        assert!(prefill.mismatch(&decode).is_none());
     }
 
     #[test]

@@ -636,6 +636,25 @@ impl<'a> RosterPlacement<'a> {
         engines & possible_gpu(w)
     }
 
+    fn may_place_registration(&self, observation: &Worker, tp: usize) -> bool {
+        let layouts = possible_gpu(observation);
+        if observation.tp_rank.is_some_and(|rank| rank >= tp as u64) {
+            return false;
+        }
+        self.orders.iter().enumerate().any(|(dp, &orders)| {
+            let orders = orders & layouts;
+            orders != 0
+                && observation.dp_rank.is_none_or(|rank| rank == dp as u64)
+                && self.workers.iter().any(|w| {
+                    w.dp_rank.is_none_or(|rank| rank == dp as u64)
+                        && w.tp_rank
+                            .zip(observation.tp_rank)
+                            .is_none_or(|(rank, observed)| rank == observed)
+                        && possible_gpu(w) & orders != 0
+                })
+        })
+    }
+
     fn assigned(&self, tp: usize) -> Option<Deployment> {
         let mut ranks = Vec::with_capacity(self.workers.len());
         for (slot, index) in self.slots.iter().enumerate() {
@@ -1722,11 +1741,20 @@ pub(super) fn anonymous_layout_mismatch(
                 {
                     return false;
                 }
+                let placements = [
+                    RosterPlacement::new(p, &prefill.workers, tp[0], layouts),
+                    RosterPlacement::new(d, &decode.workers, tp[1], layouts),
+                ];
+                // A registration needs at least one eligible engine and a roster
+                // worker with a common GPU order. Check before enumerating slots.
+                if supplemental.iter().any(|slot| {
+                    registration_observed(slot.worker)
+                        && !placements[slot.side].may_place_registration(slot.worker, tp[slot.side])
+                }) {
+                    return false;
+                }
                 place_rosters(
-                    [
-                        RosterPlacement::new(p, &prefill.workers, tp[0], layouts),
-                        RosterPlacement::new(d, &decode.workers, tp[1], layouts),
-                    ],
+                    placements,
                     tp,
                     factors,
                     &|p, d, a, b| compatible(p, d, a, b, check_backend),
