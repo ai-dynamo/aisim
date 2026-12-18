@@ -28,6 +28,12 @@ pub enum FpmQueryResolution {
     CrossBatchInterpolation,
     /// Prefill fallback that interpolates KV at each supported token count first.
     KvFirstInterpolation,
+    /// Prefill at a batch count without rows: a linear blend of the nearest
+    /// measured batch counts on each side, each resolved at the same batch.
+    BatchBracketInterpolation,
+    /// Prefill blends a different measured batch on each side after the
+    /// usual lookup fails.
+    BatchBracketFallback,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -143,6 +149,16 @@ mod tests {
                 FpmQueryResolution::KvFirstInterpolation,
                 "kv_first_interpolation",
                 4,
+            ),
+            (
+                FpmQueryResolution::BatchBracketInterpolation,
+                "batch_bracket_interpolation",
+                5,
+            ),
+            (
+                FpmQueryResolution::BatchBracketFallback,
+                "batch_bracket_fallback",
+                6,
             ),
         ] {
             let json = serde_json::to_string(&resolution).unwrap();
