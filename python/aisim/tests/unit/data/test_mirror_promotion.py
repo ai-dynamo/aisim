@@ -576,6 +576,22 @@ def test_public_root_metadata_receives_content_checks(tmp_path, name, content, c
     assert any(f.code == code and f.path == name for f in report.errors)
 
 
+def test_public_dataset_card_accepts_security_links_but_still_scans_the_card(tmp_path):
+    root, _ = _mirror(tmp_path, repo=PUBLIC)
+    card = root / "README.md"
+    links = (
+        "[Report](https://www.nvidia.com/en-us/support/submit-security-vulnerability/) "
+        "or use the [PGP key](https://www.nvidia.com/en-us/security/pgp-key/)."
+    )
+    card.write_text(links)
+    report = validate_tree(root, repo=PUBLIC, profile="public")
+    assert report.ok, report.errors
+
+    card.write_text(f"{links} See https://node7.corp.nvidia.com/report")
+    report = validate_tree(root, repo=PUBLIC, profile="public")
+    assert any(f.code == "internal-host" and f.path == "README.md" for f in report.errors)
+
+
 def test_root_metadata_does_not_bypass_bootstrap_or_disclosure_rules(tmp_path):
     (tmp_path / "README.md").write_text("Bearer " + "a" * 24)
     assert not validate_tree(tmp_path).ok  # metadata does not replace the dataset index
