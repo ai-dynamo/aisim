@@ -5,27 +5,36 @@ from __future__ import annotations
 
 import copy
 import functools
+import hashlib
 import json
 import logging
 import os
+import time
 import traceback
-from collections import UserDict, defaultdict
+from collections import OrderedDict, UserDict, defaultdict
 from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from typing import ClassVar, Optional
+from contextlib import contextmanager
+from contextvars import ContextVar
+from stat import S_ISDIR, S_ISLNK, S_ISREG
+from threading import Lock
+from typing import ClassVar, NamedTuple, Optional
 
 import yaml
 
 from aisim_core.sdk import common
 from aisim_core.sdk.common import PerfDataFilename
-from aisim_core.sdk.errors import PerfDataNotAvailableError
+from aisim_core.sdk.errors import InvalidEngineConfigurationError, PerfDataNotAvailableError
 from aisim_core.sdk.system_spec import SystemSpec, parse_system_spec_yaml
 
 databases_cache = defaultdict(lambda: defaultdict(lambda: defaultdict()))
+_DATABASE_CACHE_LOCK = Lock()
 logger = logging.getLogger(__name__)
 
 # Explicit SDK overrides only. The default root is cached by data.default_systems, not here.
 _SYSTEMS_PATHS: list[str] | None = None
+# Consumers caching resolved aliases must observe explicit fleet refreshes too.
+_SYSTEMS_CACHE_GENERATION = 0
 
 # Ad-hoc probe shapes must fit the op-list FFI's u32 token count; comm shims
 # factor an element count into ``x * per_token_elements`` with both in range
@@ -97,6 +106,14 @@ def _default_systems_path() -> str:
     return default_systems_path()
 
 
+class _DefaultSystemsPath(str):
+    """Resolved SDK default token. Keep its origin across save/restore of SDK overrides."""
+
+
+def _has_named_systems_paths() -> bool:
+    return any(not isinstance(root, _DefaultSystemsPath) for root in _SYSTEMS_PATHS or ())
+
+
 def _normalize_systems_paths(raw_paths: str | Iterable[str] | None) -> list[str]:
     if raw_paths is None:
         return [_default_systems_path()]
@@ -105,11 +122,11 @@ def _normalize_systems_paths(raw_paths: str | Iterable[str] | None) -> list[str]
     else:
         entries = [os.fspath(entry) for entry in raw_paths if entry is not None]
     if not entries:
-        return [_default_systems_path()]
+        return [_DefaultSystemsPath(_default_systems_path())]
     resolved: list[str] = []
     for entry in entries:
         if str(entry).lower() == "default":
-            resolved.append(_default_systems_path())
+            resolved.append(_DefaultSystemsPath(_default_systems_path()))
         else:
             resolved.append(os.fspath(entry))
     return resolved
@@ -145,8 +162,14 @@ def set_systems_paths(raw_paths: str | Iterable[str] | None) -> None:
 
 
 def _drop_systems_caches() -> None:
+    global _SYSTEMS_CACHE_GENERATION
+    _SYSTEMS_CACHE_GENERATION += 1
+    _STRICT_VALIDATED_REQUESTS.clear()
     _load_system_spec_from_paths.cache_clear()
+    # New measurements can change the fleet's next release without a policy edit.
+    _derive_fleet_next.cache_clear()
     _cached_configured_database_view.cache_clear()
+    _mutable_database_with_dirless_eligibility.cache_clear()
     from aisim_core.sdk.operations.base import clear_all_op_caches
 
     clear_all_op_caches()
@@ -181,7 +204,7 @@ def resolve_deployment_systems_paths(systems_path: str | list[str] | None) -> li
 
 def get_systems_paths() -> list[str]:
     # Resolving the default must not turn it into an override for later hardware-only lookups or staging.
-    return [_default_systems_path()] if _SYSTEMS_PATHS is None else list(_SYSTEMS_PATHS)
+    return [_default_systems_path()] if _SYSTEMS_PATHS is None else [str(root) for root in _SYSTEMS_PATHS]
 
 
 def hardware_systems_paths() -> list[str]:
@@ -262,6 +285,10 @@ class StrictProvenanceError(ValueError):
     """The requested collection failed its strict provenance checks."""
 
 
+class _CompanionRelease(str):
+    """A snapshot release used only for fixed/polynomial peer memory sizing."""
+
+
 class UnlistedQueryVersionError(ValueError):
     """A requested backend version exists outside the queryable slots.
 
@@ -270,21 +297,129 @@ class UnlistedQueryVersionError(ValueError):
     """
 
 
-@functools.cache
-def _load_query_slots_doc(systems_paths: tuple[str, ...]) -> dict | None:
+class VersionPolicyError(InvalidEngineConfigurationError):
+    """A selected version policy is broken; estimator fallback must not hide it."""
+
+
+class InvalidVersionPolicyError(VersionPolicyError):
+    """The policy contents violate the YAML or version-slot schema."""
+
+
+def _hardware_digest(hardware_yaml: str) -> str:
+    return hashlib.sha256(hardware_yaml.encode()).hexdigest()
+
+
+@contextmanager
+def _bound_hardware_load(systems_path: str | None, system: str, identity: str | None):
+    """Rust reopens the YAML on a cold load. Do not bind new hardware to an old cache key."""
+    if not identity or not systems_path:
+        yield
+        return
+    path = os.path.join(systems_path, f"{system}.yaml")
+    with open(path) as source:
+        revision = _stat_revision(os.fstat(source.fileno()))
+        if _hardware_digest(source.read()) == identity:
+            yield
+            if _file_revision(path) == revision:
+                return
+    raise ValueError(f"hardware definition changed at {path}. Obtain a fresh database view.")
+
+
+def _stat_revision(stat: os.stat_result) -> tuple[int, ...]:
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+class _VersionPolicyChanged(Exception):
+    """Retry discovery without caching data under another revision."""
+
+
+def _policy_contents(path: str, revision: tuple[int, ...]) -> tuple[bytes, int]:
+    try:
+        with open(path, "rb") as f:
+            # The descriptor identifies the target, not the optional link.
+            opened = _stat_revision(os.fstat(f.fileno()))
+            if revision[: len(opened)] != opened:
+                raise _VersionPolicyChanged
+            contents = f.read()
+            if _stat_revision(os.fstat(f.fileno())) != opened:
+                raise _VersionPolicyChanged
+    except FileNotFoundError as exc:
+        raise _VersionPolicyChanged from exc
+    except OSError as exc:
+        raise VersionPolicyError(f"cannot read version policy {path}: {exc}") from exc
+    # A same-size rewrite can leave both timestamps unchanged for one clock tick.
+    return contents, int.from_bytes(hashlib.sha256(contents).digest(), "big")
+
+
+def _version_policy_revision(systems_paths: list[str]) -> tuple[str, tuple[int, ...]] | None:
+    for _ in range(3):
+        try:
+            return _discover_version_policy(systems_paths)
+        except _VersionPolicyChanged:
+            continue
+    raise VersionPolicyError(f"version policy changed repeatedly while reading {systems_paths}")
+
+
+def _discover_version_policy(systems_paths: list[str]) -> tuple[str, tuple[int, ...]] | None:
+    # Recheck precedence on every lookup, but parse and scan the fleet only
+    # once per policy revision, including in-place edits and replacements.
     for systems_root in systems_paths:
         path = os.path.join(systems_root, _QUERY_VERSIONS_BASENAME)
-        if os.path.isfile(path):
+        # A broken link must not silently select a lower-priority policy.
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise VersionPolicyError(f"cannot inspect version policy {path}: {exc}") from exc
+        link_revision = ()
+        if S_ISLNK(info.st_mode):
+            # A link can switch targets and switch back between two pool
+            # probes. The target's metadata alone misses that replacement.
+            link_revision = _stat_revision(info)
             try:
-                with open(path, encoding="utf-8") as f:
-                    return yaml.load(f, Loader=_SLOT_YAML_LOADER) or {}
-            except Exception as e:
-                logger.warning(f"failed to parse {path}: {e}; version slots disabled")
-                return None
+                info = os.stat(path)
+            except OSError as exc:
+                raise VersionPolicyError(f"cannot resolve version policy {path}: {exc}") from exc
+        if not S_ISREG(info.st_mode):
+            raise VersionPolicyError(f"version policy {path} must be a regular file")
+        revision = _stat_revision(info) + link_revision
+        _, fingerprint = _policy_contents(path, revision)
+        return path, (*revision, fingerprint)
     return None
 
 
-def get_version_slots(system: str, backend: str, systems_paths: str | list[str] | None = None) -> dict[str, str] | None:
+@functools.lru_cache(maxsize=256)
+def _load_query_slots_doc(path: str, revision: tuple[int, ...]) -> dict:
+    from aisim_core.data.ensure import _validate_version_policy
+    from aisim_core.data.hygiene import yaml_sidecar_value
+
+    # Only an absent file disables the policy. A corrupt revision must not
+    # admit arbitrary literals or pick the last of two conflicting aliases.
+    try:
+        contents, fingerprint = _policy_contents(path, revision)
+        if fingerprint != revision[-1]:
+            raise _VersionPolicyChanged
+        doc = yaml_sidecar_value(contents)
+        _validate_version_policy(doc)
+        for backends in (doc.get("defaults", {}), *doc.get("overrides", {}).values()):
+            for backend, slots in backends.items():
+                for name, version in slots.items():
+                    if version is not None and version.strip() in {"", "current", "previous", "next"}:
+                        raise ValueError(f"invalid {name} slot for {backend}")
+        return doc
+    except ValueError as exc:
+        raise InvalidVersionPolicyError(f"invalid version policy {path}: {exc}") from exc
+
+
+def get_version_slots(
+    system: str,
+    backend: str,
+    systems_paths: str | list[str] | None = None,
+    *,
+    snapshot_backed: bool = False,
+    include_next: bool = True,
+) -> dict[str, str] | None:
     """Resolved slots for (system, backend): {'current': v[, 'previous': v][, 'next': v]}.
 
     Defaults-governed systems always carry 'next': the fleet's highest
@@ -292,38 +427,72 @@ def get_version_slots(system: str, backend: str, systems_paths: str | list[str] 
     newer has data. Override-governed systems (frozen baselines) carry no
     'next'.
 
+    A system normally needs operation data for the backend. With
+    ``snapshot_backed=True``, the snapshot supplies timings, so the hardware
+    YAML and a matching policy entry suffice. Set ``include_next=False`` to
+    read only authored slots without scanning or caching fleet data.
+
     None when the slots file is absent (gate off) or the combination has no
     authored entry (e.g. a framework never maintained on that system).
     """
+    return _version_slots(system, backend, systems_paths, snapshot_backed=snapshot_backed, include_next=include_next)
+
+
+def _version_slots(
+    system: str,
+    backend: str,
+    systems_paths: str | list[str] | None,
+    *,
+    snapshot_backed: bool = False,
+    include_next: bool = True,
+    dirless_version: str | None = None,
+    admit_next: bool = False,
+    discovery: bool = False,
+) -> dict[str, str] | None:
     if systems_paths is None:
         systems_paths = get_systems_paths()
     elif isinstance(systems_paths, str):
         systems_paths = [systems_paths]
-    doc = _load_query_slots_doc(tuple(systems_paths))
-    if not doc:
-        return None
+    for _ in range(3):
+        policy = _version_policy_revision(systems_paths)
+        if policy is None:
+            return None
+        try:
+            doc = _load_query_slots_doc(*policy)
+            break
+        except _VersionPolicyChanged:
+            continue
+    else:
+        raise VersionPolicyError(f"version policy {policy[0]} changed repeatedly while reading")
     override_entry = (doc.get("overrides") or {}).get(system, {}).get(backend)
     entry = override_entry if override_entry is not None else (doc.get("defaults") or {}).get(backend)
-    if not entry or not entry.get("current"):
+    if entry is None:
         return None
-    # Slots only govern systems that actually hold data for this backend:
-    # estimate-only spec yamls (no data tree) and synthetic test systems keep
-    # the ungated behavior even though the framework defaults exist.
-    has_any_version_dir = False
+    # A null slot in another backend or hardware override is irrelevant.
+    # A present policy for this target must still gate literal versions.
+    if entry.get("current") is None:
+        if discovery and "current" in entry:
+            # The empty set disables this pair in the fleet listing. None
+            # would expose all measured versions as if no policy existed.
+            return {}
+        raise InvalidVersionPolicyError(f"invalid version policy {policy[0]}: expected a current slot for {backend}")
+    # Regular lookups require operation data. A snapshot supplies its own
+    # timings, so the hardware YAML and version policy suffice.
     for systems_root in systems_paths:
         system_yaml_path = os.path.join(systems_root, f"{system}.yaml")
         if not os.path.isfile(system_yaml_path):
             continue
+        if snapshot_backed:
+            break
         try:
             with open(system_yaml_path) as f:
                 system_spec = yaml.load(f, Loader=_SLOT_YAML_LOADER) or {}
             data_dir = os.path.join(systems_root, system_spec.get("data_dir", ""))
             if any(True for _ in _iter_backend_version_dirs(data_dir, backend)):
-                has_any_version_dir = True
                 break
         except Exception:
             continue
-    if not has_any_version_dir:
+    else:
         return None
     slots = {"current": str(entry["current"])}
     if entry.get("previous"):
@@ -334,36 +503,132 @@ def get_version_slots(system: str, backend: str, systems_paths: str | list[str] 
     # its own next-version data serves next queries through backward fill (exactly the
     # rows the retired reuse markers used to graft). Override systems
     # (frozen baselines like a100/b60) expose no next.
-    if override_entry is None:
+    if override_entry is None and include_next:
+        # A missing older release cannot be next, even when no newer data exists.
+        if (
+            dirless_version is not None
+            and not admit_next
+            and _version_sort_tuple(dirless_version) < _version_sort_tuple(slots["current"])
+        ):
+            return slots
         # Override-governed systems (frozen baselines like a100/b60) are a
         # separate compatibility domain: their data drops must not advertise
         # a fleet-wide next that defaults-governed systems cannot load.
         override_systems = frozenset(
             name for name, per_backend in (doc.get("overrides") or {}).items() if (per_backend or {}).get(backend)
         )
-        nxt = _derive_fleet_next(tuple(systems_paths), backend, slots["current"], override_systems)
-        # next is the in-development version. When no version newer than
-        # current has data anywhere on the fleet, there is nothing in
-        # development and next resolves to current (query_versions.yaml).
-        slots["next"] = nxt if nxt is not None else slots["current"]
+        nxt = _derive_fleet_next(
+            tuple(systems_paths),
+            backend,
+            slots["current"],
+            override_systems,
+            policy=policy,
+            dirless_version=dirless_version,
+            admit_next=admit_next,
+        )
+        if nxt is not None:
+            slots["next"] = nxt
     return slots
 
 
-@functools.cache
-def _derive_fleet_next(
-    systems_paths: tuple[str, ...], backend: str, current: str, exclude_systems: frozenset[str] = frozenset()
-) -> str | None:
+class _MeasuredDrop(NamedTuple):
+    version: str
+    system_path: str
+    revision: tuple[int, ...]
+    version_path: str
+    hardware_digest: str
+
+    def still_measured(self) -> bool:
+        try:
+            with open(self.system_path) as source:
+                if _stat_revision(os.fstat(source.fileno())) != self.revision:
+                    return False
+                if _hardware_digest(source.read()) != self.hardware_digest:
+                    return False
+            return _database_version_dir_has_perf_files(self.version_path)
+        except (OSError, UnicodeError):
+            return False
+
+
+class _FleetObservation(dict):
+    """Filesystem dependencies of a negative fleet probe, without parsed YAMLs."""
+
+    complete = True
+    # Filesystems can round directory timestamps to a clock tick (up to two
+    # seconds on FAT). Keep checking entries while a recorded mutation is this
+    # recent, so a second mutation in the same tick cannot become a stale miss.
+    _DIRECTORY_SETTLE_NS = 2_000_000_000
+
+    def observe(self, path: str) -> None:
+        try:
+            info = os.stat(path)
+            revision = (_stat_revision(info), tuple(sorted(os.listdir(path))) if S_ISDIR(info.st_mode) else None)
+        except FileNotFoundError:
+            revision = None
+        except OSError:
+            # Observation only controls cache reuse. An unreadable sibling
+            # must not interrupt discovery of readable measured releases.
+            self.complete = False
+            return
+        self.setdefault(path, revision)
+
+    def unchanged(self) -> bool:
+        if not self.complete:
+            return False
+        now = time.time_ns()
+        try:
+            for path, observed in self.items():
+                try:
+                    info = os.stat(path)
+                except FileNotFoundError:
+                    if observed is not None:
+                        return False
+                    continue
+                if observed is None or _stat_revision(info) != observed[0]:
+                    return False
+                evidence = observed[1]
+                if evidence is not None:
+                    # Compare once more after the timestamp tick, including a
+                    # same-size YAML rewrite that selects another data root.
+                    if isinstance(evidence, str):
+                        with open(path) as source:
+                            if _hardware_digest(source.read()) != evidence:
+                                return False
+                    elif tuple(sorted(os.listdir(path))) != evidence:
+                        return False
+                    if now - max(info.st_mtime_ns, info.st_ctime_ns) > self._DIRECTORY_SETTLE_NS:
+                        self[path] = (observed[0], None)
+        except (OSError, UnicodeError):
+            return False
+        return True
+
+
+def _scan_fleet_next(
+    systems_paths: tuple[str, ...],
+    backend: str,
+    current: str,
+    exclude_systems: frozenset[str],
+    observation: _FleetObservation | None = None,
+) -> _MeasuredDrop | None:
     """Highest DATA-BACKED version strictly newer than `current`, across all
     defaults-governed systems in the tree (override-governed systems are
     excluded — their frozen baselines are not part of the fleet upgrade
     cadence). Marker-only directories do not qualify — next means a developer
     actually dropped measurements somewhere."""
     current_key = _version_sort_tuple(current)
-    candidates: set[str] = set()
+    candidates: dict[str, _MeasuredDrop] = {}
+    observe = observation.observe if observation is not None else lambda path: None
+
+    def incomplete():
+        if observation is not None:
+            observation.complete = False
+
     for systems_root in systems_paths:
         try:
+            observe(systems_root)
             entries = os.listdir(systems_root)
         except Exception:
+            incomplete()
             continue
         for entry in entries:
             if not entry.endswith(".yaml"):
@@ -371,19 +636,139 @@ def _derive_fleet_next(
             if entry[: -len(".yaml")] in exclude_systems:
                 continue
             try:
-                with open(os.path.join(systems_root, entry)) as f:
-                    system_spec = yaml.load(f, Loader=_SLOT_YAML_LOADER) or {}
+                system_path = os.path.join(systems_root, entry)
+                with open(system_path) as f:
+                    revision = _stat_revision(os.fstat(f.fileno()))
+                    source = f.read()
+                digest = _hardware_digest(source)
+                if observation is not None:
+                    observation[system_path] = (revision, digest)
+                system_spec = yaml.load(source, Loader=_SLOT_YAML_LOADER) or {}
                 data_dir = os.path.join(systems_root, system_spec.get("data_dir", ""))
-                if not os.path.isdir(data_dir):
+                observe(data_dir)
+                if not S_ISDIR(_path_mode(data_dir, on_error=incomplete)):
                     continue
-                for version, version_path in _iter_backend_version_dirs(data_dir, backend):
-                    if _version_sort_tuple(version) > current_key and _database_version_dir_has_perf_files(
-                        version_path
-                    ):
-                        candidates.add(version)
+                for version, version_path in _iter_backend_version_dirs(
+                    data_dir, backend, observe=observe, on_error=incomplete
+                ):
+                    if _version_sort_tuple(version) <= current_key:
+                        continue
+                    observe(version_path)
+                    if _database_version_dir_has_perf_files(version_path, observe=observe, on_error=incomplete):
+                        candidates[version] = _MeasuredDrop(version, system_path, revision, version_path, digest)
             except Exception as e:
+                incomplete()
                 logger.warning("could not derive next slot from %s: %s", entry, e)
-    return max(candidates, key=_version_sort_tuple) if candidates else None
+    return candidates[max(set(candidates), key=_version_sort_tuple)] if candidates else None
+
+
+# A partial fleet scan can return a usable release without pinning it.
+# Notify only the selection in progress, leaving unrelated warm caches alone.
+_provisional_next: ContextVar[object | None] = ContextVar("aisim_provisional_next", default=None)
+
+
+class _FleetNextCache:
+    """Explicit next pins live until refresh. Only discovery probes use bounded caches."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._entries: OrderedDict[tuple, str] = OrderedDict()
+        self._explicit_pins: dict[tuple, str] = {}
+        self._drops: OrderedDict[tuple, _MeasuredDrop] = OrderedDict()
+        self._negative: OrderedDict[tuple, tuple[str, _FleetObservation]] = OrderedDict()
+        # Concrete admissions live until an explicit systems-cache refresh,
+        # independently of discovery's bounded working set. Retention scales
+        # with explicitly admitted releases, like the loaded database cache.
+        self._admissions: dict[tuple, set[str]] = {}
+
+    def cache_clear(self) -> None:
+        with self._lock:
+            self._entries = OrderedDict()
+            self._explicit_pins.clear()
+            self._drops.clear()
+            self._negative.clear()
+            self._admissions.clear()
+
+    def __call__(
+        self,
+        systems_paths: tuple[str, ...],
+        backend: str,
+        current: str,
+        exclude_systems: frozenset[str] = frozenset(),
+        *,
+        policy: tuple[str, tuple[int, ...]],
+        dirless_version: str | None = None,
+        admit_next: bool = False,
+    ) -> str | None:
+        """Pin next on explicit admission. A directory-less probe only needs a match."""
+        key = (systems_paths, backend, current, exclude_systems, policy)
+        with self._lock:
+            entries = self._entries
+            if dirless_version in self._admissions.get(key, ()):
+                return dirless_version
+            if key in self._explicit_pins:
+                return self._explicit_pins[key]
+            if key in entries:
+                entries.move_to_end(key)
+                if dirless_version is None:
+                    self._explicit_pins[key] = entries[key]
+                return entries[key]
+            drop = self._drops.get(key) if dirless_version == current else None
+            negative = self._negative.get(key) if dirless_version is not None else None
+
+        if negative is not None and negative[1].unchanged():
+            with self._lock:
+                if entries is self._entries and not (admit_next and dirless_version == negative[0]):
+                    return entries.get(key, negative[0])
+
+        # One live newer measurement proves current cannot be next. Its precise
+        # rank can change as more drops arrive, so never use it to select next.
+        if drop is not None and drop.still_measured():
+            with self._lock:
+                if entries is self._entries:
+                    return entries.get(key)
+
+        # Scan outside the lock. Reuse a concurrent admission, and never
+        # repopulate a cleared cache with an in-flight scan.
+        observation = _FleetObservation()
+        drop = _scan_fleet_next(systems_paths, backend, current, exclude_systems, observation)
+        # With no newer measurements, current doubles as next.
+        value = drop.version if drop is not None else current
+        with self._lock:
+            if entries is not self._entries:
+                return value
+            if not observation.complete:
+                # A transient read failure can hide a newer drop. Return what was
+                # visible without pinning this provisional answer or admitting a literal.
+                if key not in entries:
+                    _provisional_next.set(object())
+                return entries.get(key, value)
+            if dirless_version is not None and not (admit_next and dirless_version == value):
+                # A non-admitting literal probe also needs a fresh cached
+                # answer when it differs from current. Its local directory
+                # does not establish eligibility; another SKU can change next.
+                if drop is None or dirless_version != current:
+                    self._negative[key] = (value, observation)
+                    self._negative.move_to_end(key)
+                    if len(self._negative) > 256:
+                        self._negative.popitem(last=False)
+                else:
+                    self._negative.pop(key, None)
+                if drop is not None and dirless_version == current:
+                    self._drops[key] = drop
+                    if len(self._drops) > 256:
+                        self._drops.popitem(last=False)
+                return entries.get(key, value)
+            admitted = entries.setdefault(key, value)
+            self._admissions.setdefault(key, set()).add(admitted)
+            if dirless_version is None:
+                self._explicit_pins[key] = admitted
+            if len(entries) > 256:
+                entries.popitem(last=False)
+            return admitted
+
+
+_derive_fleet_next = _FleetNextCache()
 
 
 def resolve_query_version(
@@ -397,7 +782,12 @@ def resolve_query_version(
 
     Raises ValueError for versions outside the slots unless allow_unlisted.
     """
-    slots = get_version_slots(system, backend, systems_paths=systems_paths)
+    # Most callers already name an authored release, including fixed timing
+    # companions sizing memory at a peer snapshot's release. Do not discover
+    # (and cache) fleet data until a request actually needs the next slot.
+    slots = get_version_slots(system, backend, systems_paths=systems_paths, include_next=version == "next")
+    if slots is not None and version not in _SLOT_ALIASES and version not in slots.values() and not allow_unlisted:
+        slots = _version_slots(system, backend, systems_paths, dirless_version=version, admit_next=True)
     if slots is None:
         if version in _SLOT_ALIASES:
             raise ValueError(
@@ -432,6 +822,16 @@ def resolve_query_version(
         f"variable AIC_ALLOW_UNLISTED_VERSIONS=1, or pass "
         f"allow_unlisted_version=True in SDK code."
     )
+
+
+def hardware_capacity_paths(system_name: str, systems_paths: Iterable[str]) -> list[str]:
+    """Pin memory sizing to ordered hardware lookup, independently of timing tables.
+
+    Callers resolve aliases with the full roots before narrowing to this path.
+    Keep missing-hardware inputs intact so the sizing consumer reports its usual error.
+    """
+    roots = list(systems_paths)
+    return next(([root] for root in roots if os.path.exists(os.path.join(root, f"{system_name}.yaml"))), roots)
 
 
 def _read_system_spec_from_paths(systems_paths: tuple[str, ...], system_name: str) -> dict:
@@ -716,7 +1116,9 @@ def get_supported_databases(
             # With version slots active, the queryable surface is the slot set
             # (current / previous / derived next), not every declared directory —
             # directories outside the slots are fill sources, not versions.
-            slots = get_version_slots(system, backend, systems_paths=systems_paths)
+            slots = _version_slots(system, backend, systems_paths, discovery=True)
+            if slots == {}:
+                continue
             if slots is not None:
                 supported_dict[system][backend] = sorted(set(slots.values()), key=_version_sort_tuple)
             else:
@@ -753,15 +1155,44 @@ def _iter_database_version_paths(
                 yield version_path, data_dir
 
 
-def _database_version_dir_has_perf_files(version_path: str) -> bool:
+def _directory_entries(path, on_error):
+    """A failed read need not hide readable siblings, but its scan cannot pin next."""
     try:
-        entries = os.listdir(version_path)
+        return os.listdir(path)
     except Exception:
-        return False
-    for entry in entries:
+        if on_error is not None:
+            on_error()
+        return ()
+
+
+def _path_mode(path, *, follow_symlinks=True, on_error=None):
+    """Like isfile/isdir, but distinguish absent entries from unreadable metadata."""
+    try:
+        return os.stat(path, follow_symlinks=follow_symlinks).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+    except OSError:
+        if on_error is not None:
+            on_error()
+        return 0
+
+
+def _observed_path_mode(path, *, observe=None, on_error=None):
+    mode = _path_mode(path, follow_symlinks=False, on_error=on_error)
+    if S_ISLNK(mode):
+        # An external target can change without changing the parent directory.
+        if observe is not None:
+            observe(path)
+        return _path_mode(path, on_error=on_error)
+    return mode
+
+
+def _database_version_dir_has_perf_files(version_path: str, *, observe=None, on_error=None) -> bool:
+    for entry in _directory_entries(version_path, on_error):
         if entry.startswith(".") or entry in _DATABASE_VERSION_METADATA_FILES:
             continue
-        if os.path.isfile(os.path.join(version_path, entry)):
+        path = os.path.join(version_path, entry)
+        if S_ISREG(_observed_path_mode(path, observe=observe, on_error=on_error)):
             return True
     return False
 
@@ -822,8 +1253,7 @@ def _parse_reuse_yaml(path: str) -> dict:
 
 
 def _file_revision(path: str | os.PathLike) -> tuple[int, ...]:
-    stat = os.stat(path)
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+    return _stat_revision(os.stat(path))
 
 
 def _load_collection_meta_yaml(path: str, *, cache: bool = False) -> dict:
@@ -1088,7 +1518,7 @@ def _has_legacy_op_layout(version_path: str) -> bool:
     )
 
 
-def _iter_backend_version_dirs(data_dir: str, backend: str):
+def _iter_backend_version_dirs(data_dir: str, backend: str, *, observe=None, on_error=None):
     """Yield (version, version_path) for a backend across BOTH tree layouts.
 
     Family layout: <data_dir>/<family>/<backend>/<version> — any first-level
@@ -1098,16 +1528,14 @@ def _iter_backend_version_dirs(data_dir: str, backend: str):
     A (backend, version) may yield several paths — one per family dir holding
     it — and callers aggregate.
     """
-    try:
-        entries = os.listdir(data_dir)
-    except Exception:
-        return
-    for entry in entries:
+    for entry in _directory_entries(data_dir, on_error):
         entry_path = os.path.join(data_dir, entry)
-        if entry.startswith(".") or not os.path.isdir(entry_path):
+        if entry.startswith(".") or not S_ISDIR(_observed_path_mode(entry_path, observe=observe, on_error=on_error)):
             continue
         if entry == backend:  # canonical FPM or legacy OP layout
-            for version, version_path in _iter_version_subdirs(entry_path):
+            if observe is not None:
+                observe(entry_path)
+            for version, version_path in _iter_version_subdirs(entry_path, observe=observe, on_error=on_error):
                 if data_dir not in _LEGACY_LAYOUT_WARNED and _has_legacy_op_layout(version_path):
                     _LEGACY_LAYOUT_WARNED.add(data_dir)
                     logger.warning(
@@ -1118,18 +1546,18 @@ def _iter_backend_version_dirs(data_dir: str, backend: str):
                 yield version, version_path
         elif entry not in KNOWN_BACKEND_DIRS:  # family dir
             backend_path = os.path.join(entry_path, backend)
-            if os.path.isdir(backend_path):
-                yield from _iter_version_subdirs(backend_path)
+            if observe is not None:
+                observe(backend_path)
+            if S_ISDIR(_path_mode(backend_path, on_error=on_error)):
+                yield from _iter_version_subdirs(backend_path, observe=observe, on_error=on_error)
 
 
-def _iter_version_subdirs(backend_path: str):
-    try:
-        versions = os.listdir(backend_path)
-    except Exception:
-        return
-    for version in versions:
+def _iter_version_subdirs(backend_path: str, *, observe=None, on_error=None):
+    for version in _directory_entries(backend_path, on_error):
         version_path = os.path.join(backend_path, version)
-        if not version.startswith((".", "_")) and os.path.isdir(version_path):
+        if not version.startswith((".", "_")) and S_ISDIR(
+            _observed_path_mode(version_path, observe=observe, on_error=on_error)
+        ):
             yield version, version_path
 
 
@@ -1558,8 +1986,11 @@ def get_database(
         logger.error(f"No database version available for {system=}, {backend=}")
         return None
 
+    companion = allow_missing_data and isinstance(version, _CompanionRelease)
+    if companion:
+        version = str(version)
     version = resolve_query_version(
-        system, backend, version, systems_paths=systems_paths, allow_unlisted=allow_unlisted_version
+        system, backend, version, systems_paths=systems_paths, allow_unlisted=allow_unlisted_version or companion
     )
 
     shared_flag = _shared_layer_enabled(database_mode) if shared_layer is None else bool(shared_layer)
@@ -1572,8 +2003,6 @@ def get_database(
         extra_database_kwargs["strict_provenance"] = strict_provenance
     effective_strict = _strict_provenance_enabled(strict_provenance)
     missing_data_candidate = None
-    dirless_next_candidate = None
-    is_advertised_next = None
     for systems_root in systems_paths:
         system_yaml_path = os.path.join(systems_root, f"{system}.yaml")
         if not os.path.isfile(system_yaml_path):
@@ -1581,7 +2010,8 @@ def get_database(
         cache_key = (systems_root, system, shared_flag, effective_strict)
         try:
             with open(system_yaml_path) as f:
-                system_spec = yaml.load(f, Loader=yaml.SafeLoader)
+                hardware_yaml = f.read()
+            system_spec = yaml.load(hardware_yaml, Loader=yaml.SafeLoader)
             data_dir = system_spec["data_dir"]
         except Exception:
             logger.warning(f"failed to read system spec at {system_yaml_path}, continuing searching")
@@ -1592,7 +2022,29 @@ def get_database(
         is_incomplete = bool(paths) and all(
             _version_dir_unusable_for_request(p, data_dir_abs, strict=effective_strict) for p in paths
         )
-        if paths and not is_incomplete:
+
+        # Publication and withdrawal both change the underlying tables,
+        # independently of eligibility for directory-less next.
+        has_exact = bool(paths) and not is_incomplete
+        # Adding a family to an already measured release changes its operation
+        # tables and probe lanes even when the hardware YAML stays identical.
+        try:
+            data_revision = tuple(_file_revision(p) for p in sorted(paths)) if has_exact else ()
+        except FileNotFoundError:
+            # A publication was withdrawn during discovery.
+            continue
+        with _DATABASE_CACHE_LOCK:
+            backend_cache = databases_cache.get(cache_key, {}).get(backend, {})
+            cached = backend_cache.get(version)
+            if cached is not None and (
+                getattr(cached, "system_spec", system_spec) != system_spec
+                or getattr(cached, "_hardware_identity", None) not in (None, _hardware_digest(hardware_yaml))
+                or getattr(cached, "_missing_exact_data", False) != (not has_exact)
+                or getattr(cached, "_data_revision", data_revision) != data_revision
+            ):
+                _retire_database_views(backend_cache.pop(version))
+
+        if has_exact:
             request_key = (tuple(sorted(paths)), backend)
             try:
                 database = databases_cache[cache_key][backend][version]
@@ -1610,7 +2062,12 @@ def get_database(
                         database_mode=database_mode,
                         **extra_database_kwargs,
                     )
-                    databases_cache[cache_key][backend][version] = database
+                    database.dirless_next_load = False
+                    # A withdrawn release can be republished at the same paths.
+                    # Preserve independent tables for holders of the old view.
+                    database._data_revision = data_revision
+                    with _DATABASE_CACHE_LOCK:
+                        databases_cache[cache_key][backend][version] = database
                     return database
                 except Exception:
                     if effective_strict:
@@ -1627,7 +2084,7 @@ def get_database(
                 if effective_strict and request_key not in _STRICT_VALIDATED_REQUESTS:
                     _check_strict_provenance_for_request(paths, backend, data_dir_abs, strict=True)
                     _STRICT_VALIDATED_REQUESTS.add(request_key)
-                return database
+                return _database_with_dirless_eligibility(database, False)
         else:
             # Directory-less NEXT candidate (design §14): the fleet-derived
             # next may be data-backed on other default-governed systems only;
@@ -1639,16 +2096,8 @@ def get_database(
             # exactly the advertised next slot — raw versions and the
             # authored current/previous keep the loud missing-directory gate,
             # and provenance labeling is untouched.
-            if is_advertised_next is None:
-                slots = get_version_slots(system, backend, systems_paths=list(systems_paths))
-                is_advertised_next = slots is not None and version == slots.get("next")
-            if is_advertised_next:
-                if dirless_next_candidate is None:
-                    dirless_next_candidate = (systems_root, cache_key)
-            elif allow_missing_data:
-                if missing_data_candidate is None:
-                    missing_data_candidate = (systems_root, cache_key)
-                continue
+            if missing_data_candidate is None:
+                missing_data_candidate = (systems_root, cache_key)
             if is_incomplete:
                 logger.warning(
                     f"data for {system=}, {backend=}, {version=} is marked incomplete in either layout, "
@@ -1659,15 +2108,22 @@ def get_database(
                     f"no data found for {system=}, {backend=}, {version=} in either layout, continuing searching"
                 )
 
-    if dirless_next_candidate is not None:
-        systems_root, cache_key = dirless_next_candidate
+    # All exact roots have missed. Only now check backward-fill eligibility;
+    # a hardware-only earlier root must not scan (or pin) the fleet on a warm
+    # exact lookup. A memory-only companion never needs directory-less timing.
+    if missing_data_candidate is not None and not companion:
+        slots = _version_slots(system, backend, list(systems_paths), dirless_version=version)
+        is_advertised_next = slots is not None and version == slots.get("next")
+    else:
+        is_advertised_next = False
+    if is_advertised_next:
+        systems_root, cache_key = missing_data_candidate
         try:
             database = databases_cache[cache_key][backend][version]
         except KeyError:
             pass
         else:
-            database.dirless_next_load = True
-            return database
+            return _database_with_dirless_eligibility(database, True)
         logger.info(
             f"Loading directory-less next database for {system=}, {backend=}, {version=} "
             "(no exact directory in any configured root; all ops ride backward fill)"
@@ -1680,7 +2136,9 @@ def get_database(
             # gate; the spec builders read this marker to carry the
             # dir-less-next tolerance on the wire.
             database.dirless_next_load = True
-            databases_cache[cache_key][backend][version] = database
+            database._missing_exact_data = True
+            with _DATABASE_CACHE_LOCK:
+                databases_cache[cache_key][backend][version] = database
             return database
         except Exception:
             if effective_strict:
@@ -1690,18 +2148,21 @@ def get_database(
                 exc_info=True,
             )
 
-    if missing_data_candidate is not None:
+    if missing_data_candidate is not None and allow_missing_data:
         systems_root, cache_key = missing_data_candidate
         try:
             database = databases_cache[cache_key][backend][version]
-            return database
+            # Eligibility belongs to this lookup, not a past policy promotion.
+            return _database_with_dirless_eligibility(database, False)
         except KeyError:
             logger.info(f"Loading estimate-only database for {system=}, {backend=}, {version=}")
             try:
                 database = PerfDatabase(
                     system, backend, version, systems_root, database_mode=database_mode, **extra_database_kwargs
                 )
-                databases_cache[cache_key][backend][version] = database
+                database._missing_exact_data = True
+                with _DATABASE_CACHE_LOCK:
+                    databases_cache[cache_key][backend][version] = database
                 return database
             except Exception:
                 if effective_strict:
@@ -1744,31 +2205,94 @@ def _reject_retired_database_mode(mode: common.DatabaseMode) -> None:
         )
 
 
-@functools.cache
+class _DatabaseViewCache:
+    """Group views by template so replacing one revision leaves unrelated views warm."""
+
+    def __init__(self, factory):
+        self._factory = factory
+        self._views = {}
+
+    def __call__(self, template, *key):
+        with _DATABASE_CACHE_LOCK:
+            # A reader might still hold a retired template after get_database returned.
+            if getattr(template, "_retired_template", False):
+                return self._factory(template, *key)
+            views = self._views.setdefault(template, {})
+            if key not in views:
+                views[key] = self._factory(template, *key)
+            return views[key]
+
+    def cache_clear(self):
+        with _DATABASE_CACHE_LOCK:
+            self._views.clear()
+
+    def discard(self, template):
+        # Caller holds _DATABASE_CACHE_LOCK during retirement.
+        return self._views.pop(template, {}).values()
+
+
+def _retire_database_views(template):
+    for database in (template, *_mutable_database_with_dirless_eligibility.discard(template)):
+        database._retired_template = True
+        _cached_configured_database_view.discard(database)
+
+
+@_DatabaseViewCache
 def _cached_configured_database_view(
     root_template: PerfDatabase,
     mode: common.DatabaseMode,
     policy: frozenset[common.TransferKind],
+    dirless_next_load: bool,
 ) -> PerfDatabase:
     """Build one lightweight immutable query view per normalized configuration."""
-    view = copy.copy(root_template)
+    view = _copy_database_with_dirless_eligibility(root_template, dirless_next_load)
     view._root_database_template = root_template
     view._default_database_mode = mode
     view._transfer_policy = policy
     view._is_query_view = True
 
-    # Lazy support resolution binds loaded op tables onto its database. Rebind
-    # it to the configured copy while preserving already-resolved values; the
-    # loaded table objects themselves remain shared and read-only.
-    supported = getattr(root_template, "supported_quant_mode", None)
-    if isinstance(supported, _LazySupportMatrix):
-        lazy_support = _LazySupportMatrix(view)
-        lazy_support._resolved = {key: list(value) for key, value in supported._resolved.items()}
-        view.supported_quant_mode = lazy_support
-    elif isinstance(supported, dict):
-        view.supported_quant_mode = copy.deepcopy(supported)
-
     return view
+
+
+@_DatabaseViewCache
+def _mutable_database_with_dirless_eligibility(database: PerfDatabase, eligible: bool) -> PerfDatabase:
+    """A separate mutable template for a different lookup eligibility."""
+    return _copy_database_with_dirless_eligibility(database, eligible)
+
+
+def _copy_database_with_dirless_eligibility(database: PerfDatabase, eligible: bool) -> PerfDatabase:
+    """Share immutable tables only while their source selection stays the same."""
+    template = copy.copy(database)
+    template.dirless_next_load = eligible
+    changed = bool(getattr(database, "dirless_next_load", False)) != eligible
+    if changed:
+        for name in list(vars(template)):
+            if name == "_missing_exact_data":
+                # Keep the source identity when dropping materialized tables.
+                continue
+            if name.endswith("_data") or name in {
+                "_table_view_probe_spec",
+                "_source_reports_materialized",
+                "_attention_lane_density_cache",
+            }:
+                delattr(template, name)
+        template.data_provenance = {}
+        template._fallback_warned = set()
+    supported = getattr(database, "supported_quant_mode", None)
+    if changed or isinstance(supported, _LazySupportMatrix):
+        template.supported_quant_mode = _LazySupportMatrix(template)
+        if not changed:
+            template.supported_quant_mode._resolved = {key: list(value) for key, value in supported._resolved.items()}
+    elif isinstance(supported, dict):
+        template.supported_quant_mode = copy.deepcopy(supported)
+    return template
+
+
+def _database_with_dirless_eligibility(database: PerfDatabase, eligible: bool) -> PerfDatabase:
+    """Keep lookup policy off a template another caller may already hold."""
+    if bool(getattr(database, "dirless_next_load", False)) == eligible:
+        return database
+    return _mutable_database_with_dirless_eligibility(database, eligible)
 
 
 def _get_configured_database_view(
@@ -1790,7 +2314,9 @@ def _get_configured_database_view(
             "so the correct data template is selected."
         )
 
-    return _cached_configured_database_view(root_template, normalized_mode, policy)
+    return _cached_configured_database_view(
+        root_template, normalized_mode, policy, bool(getattr(database, "dirless_next_load", False))
+    )
 
 
 def get_database_view(
@@ -1978,6 +2504,7 @@ def _store_loaded_database(
 
     engine._clear_probe_handle_cache()
     _cached_configured_database_view.cache_clear()
+    _mutable_database_with_dirless_eligibility.cache_clear()
     database_dict[system][backend][version] = database
     # get_all_databases() constructs the default (shared-enabled) view. Preserve
     # that identity when importing a database from a worker; putting it in the
@@ -2017,6 +2544,7 @@ def clear_database_runtime_caches(system: str, backend: str, version: str) -> No
 
     clear_all_op_caches()
     _cached_configured_database_view.cache_clear()
+    _mutable_database_with_dirless_eligibility.cache_clear()
 
 
 def unload_database(system: str, backend: str, version: str) -> None:
@@ -2051,6 +2579,7 @@ def unload_database(system: str, backend: str, version: str) -> None:
 
     clear_all_op_caches()
     _cached_configured_database_view.cache_clear()
+    _mutable_database_with_dirless_eligibility.cache_clear()
     # A future get_database() for this triple must re-validate under strict
     # mode; the memo is coarse (keyed by primary paths), so drop it wholesale.
     _STRICT_VALIDATED_REQUESTS.clear()
@@ -2659,7 +3188,11 @@ class PerfDatabase:
         # the (cached, shared) instance like the default database mode.
         self._transfer_policy: frozenset[common.TransferKind] = common.ALL_TRANSFERS
         with open(os.path.join(systems_root, system + ".yaml")) as f:
-            self.system_spec = SystemSpec(yaml.load(f, Loader=yaml.SafeLoader))
+            hardware_yaml = f.read()
+            self.system_spec = SystemSpec(yaml.load(hardware_yaml, Loader=yaml.SafeLoader))
+        # Bind every compiled consumer to the hardware this template loaded.
+        # Compute once at construction, never on the engine-step hot path.
+        self._hardware_identity = _hardware_digest(hardware_yaml)
         self._default_database_mode = common.DatabaseMode.SILICON  # default mode is SILICON
 
         # Per-op-file source diagnostics (design §6.5 guardrail), lazily populated

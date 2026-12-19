@@ -345,7 +345,7 @@ fn validate_public_agentic_engine(
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AicTimingConfig {
+pub(crate) struct AicTimingConfig {
     #[serde(alias = "model_path")]
     model: String,
     backend: String,
@@ -467,7 +467,7 @@ const fn one() -> u32 {
 }
 
 impl AicTimingConfig {
-    fn estimator_request(
+    pub(crate) fn estimator_request(
         &self,
         worker_type: ForwardPassWorkerType,
     ) -> Result<ForwardPassPerfModelConfig> {
@@ -2645,6 +2645,53 @@ fn aic_capacity_kwargs<'py>(
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     let kwargs = PyDict::new(py);
     kwargs.set_item("backend_version", config.resolved_backend_version())?;
+    // Frozen timing can bind an alias without selecting an operation-table
+    // root. Size memory from its resolved dataset roots, independently of the
+    // artifact spelling that canonical timing must retain.
+    // The SDK accepts string roots and keys its fleet cache by that exact tuple.
+    let roots: Vec<String> = if let Some(root) = &config.systems_path {
+        vec![root.clone()]
+    } else {
+        config
+            .systems_paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect()
+    };
+    if !roots.is_empty() {
+        // Frozen timing does not select an operation root. Match ordered
+        // hardware lookup, including when an earlier root lacks this SKU.
+        let root = roots
+            .iter()
+            .find(|root| {
+                std::path::Path::new(root)
+                    .join(format!("{}.yaml", config.system))
+                    .exists()
+            })
+            .unwrap_or(&roots[0]);
+        kwargs.set_item("systems_path", root)?;
+    } else {
+        kwargs.set_item("systems_path", py.None())?;
+    }
+    if matches!(
+        config.resolved_backend_version(),
+        "current" | "previous" | "next"
+    ) && !roots.is_empty()
+    {
+        let database = PyModule::import(py, "aisim_core.sdk.perf_database")?;
+        let options = PyDict::new(py);
+        options.set_item("snapshot_backed", true)?;
+        options.set_item("include_next", config.resolved_backend_version() == "next")?;
+        let slots = database
+            .getattr("get_version_slots")?
+            .call((&config.system, &config.backend, &roots), Some(&options))?;
+        if !slots.is_none() {
+            kwargs.set_item(
+                "backend_version",
+                slots.get_item(config.resolved_backend_version())?,
+            )?;
+        }
+    }
     kwargs.set_item("scheduler_block_size", role.rank.block_size)?;
     kwargs.set_item("max_num_tokens", role.rank.max_num_batched_tokens)?;
     kwargs.set_item("max_batch_size", role.rank.max_num_seqs)?;
@@ -2713,7 +2760,6 @@ fn aic_capacity_kwargs<'py>(
     if config.fpm_profile.is_some() && config.nextn > 0 {
         kwargs.set_item("nextn", config.nextn)?;
     }
-    kwargs.set_item("systems_path", config.systems_path.as_deref())?;
     Ok(kwargs)
 }
 
@@ -8812,6 +8858,36 @@ mod tests {
             };
             materialize_aic_capacity(&config, &mut role, true, |_, _| unreachable!()).unwrap();
         }
+    }
+
+    #[test]
+    fn capacity_kwargs_follow_ordered_hardware_roots() {
+        pyo3::Python::initialize();
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first");
+        let second = directory.path().join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let mut config = aic_config();
+        config.backend_version = Some("0.32.0".into());
+        config.systems_paths = vec![first.clone(), second.clone()];
+        std::fs::write(second.join("test-system.yaml"), "gpu: {}\n").unwrap();
+        let role = aggregated_role(&ReplayEngineConfig::default());
+        Python::attach(|py| {
+            for expected in [&second, &first] {
+                let kwargs = aic_capacity_kwargs(py, &config, &role).unwrap();
+                assert_eq!(
+                    kwargs
+                        .get_item("systems_path")
+                        .unwrap()
+                        .unwrap()
+                        .extract::<String>()
+                        .unwrap(),
+                    expected.to_string_lossy()
+                );
+                std::fs::write(first.join("test-system.yaml"), "gpu: {}\n").unwrap();
+            }
+        });
     }
 
     #[test]

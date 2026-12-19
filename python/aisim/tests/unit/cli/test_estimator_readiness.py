@@ -53,8 +53,10 @@ def test_a100_bf16_remains_ready():
 def vllm_slots(monkeypatch):
     """Pin queryable versions so the tests do not depend on shipped data."""
 
-    def slots(system, backend, systems_paths=None):
-        return dict(SLOTS) if (system, backend) == ("h200_sxm", "vllm") else None
+    def slots(system, backend, systems_paths=None, *, include_next=True):
+        if (system, backend) != ("h200_sxm", "vllm"):
+            return None
+        return {key: value for key, value in SLOTS.items() if include_next or key != "next"}
 
     monkeypatch.setattr(perf_database, "get_version_slots", slots)
     monkeypatch.setattr(
@@ -271,3 +273,110 @@ def test_prediction_lowering_reports_cause_instead_of_untrained_regression(tmp_p
 
     with pytest.raises(ValueError, match=r"^no timing data for sglang on gb300; backends with data on gb300: none$"):
         materialize_aic_num_gpu_blocks(raw)
+
+
+def _write_policy_test_model(tmp_path):
+    import json
+
+    # Exercise readiness even when the private model fixtures are unavailable.
+    model = {
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "hidden_size": 256,
+        "intermediate_size": 512,
+        "max_position_embeddings": 4096,
+        "vocab_size": 1024,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(model))
+
+
+def test_best_available_preserves_invalid_version_policy_from_native_compile(tmp_path):
+    _write_policy_test_model(tmp_path)
+    policy = tmp_path / "query_versions.yaml"
+    policy.write_text("defaults: [")
+    config = ForwardPassPerfModelConfig(
+        model=str(tmp_path),
+        system="gb300",
+        backend="sglang",
+        backend_version="0.5.17",
+        worker_type="prefill",
+        systems_paths=[str(tmp_path)],
+    )
+
+    with pytest.raises(perf_database.InvalidVersionPolicyError) as failure:
+        RustForwardPassPerfModel.best_available(config)
+
+    # PyO3 flattens the compile failure. The SDK must recover the input
+    # error without losing the policy path or the underlying exception.
+    native = failure.value.__cause__
+    assert isinstance(native, ValueError)
+    assert str(native).startswith("invalid engine config: compile_engine: InvalidVersionPolicyError: ")
+    assert str(policy) in str(failure.value)
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        "defaults: [",
+        "defaults: {sglang: {current: null}}",
+        "defaults: {sglang: {current: !!int ''}}",
+        "defaults: {sglang: {current: !!timestamp 0.32.0}}",
+        None,
+    ],
+    ids=["yaml", "schema", "integer-constructor", "timestamp-constructor", "dangling"],
+)
+def test_predict_reports_unusable_version_policy(tmp_path, capsys, contents):
+    import json
+
+    from aisim.main import main
+
+    policy = tmp_path / "query_versions.yaml"
+    if contents is None:
+        policy.symlink_to(tmp_path / "missing.yaml")
+    else:
+        policy.write_text(contents)
+    _write_policy_test_model(tmp_path)
+    config = {
+        "engine": {
+            "mode": "aggregated",
+            "model": str(tmp_path),
+            "hardware": "gb300",
+            "backend": "sglang",
+            "backend_version": "0.5.17",
+            "context_length": 2048,
+            "systems_paths": [str(tmp_path)],
+            "workers": {"aggregated": {}},
+        },
+        "traffic": {
+            "source": {"type": "synthetic", "input_tokens": 8, "output_tokens": 7},
+            "load": {"type": "concurrency", "concurrency": 1},
+            "stop": {"requests": 1},
+        },
+    }
+    path = tmp_path / "predict.json"
+    path.write_text(json.dumps(config))
+    argv = ["predict", "-c", str(path), "--output-dir", str(tmp_path / "out")]
+    if contents is None:
+        assert main(argv) == 1
+    else:
+        with pytest.raises(SystemExit) as failure:
+            main(argv)
+        assert failure.value.code == 2
+    err = capsys.readouterr().err
+    assert str(policy) in err
+    assert ("cannot resolve version policy" if contents is None else "invalid version policy") in err
+    assert "Traceback" not in err
+
+
+@pytest.mark.parametrize("formatter", ["_unavailable_version_message", "_version_label"])
+def test_readiness_preserves_policy_change_during_resolution(vllm_slots, monkeypatch, formatter):
+    from aisim import estimator_readiness
+
+    def changed(*args, **kwargs):
+        raise perf_database.InvalidVersionPolicyError("invalid version policy after refresh")
+
+    monkeypatch.setattr(perf_database, "resolve_query_version", changed)
+    with pytest.raises(perf_database.InvalidVersionPolicyError, match="after refresh"):
+        getattr(estimator_readiness, formatter)("h200_sxm", "vllm", "current", [])

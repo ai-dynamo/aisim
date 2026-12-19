@@ -152,7 +152,8 @@ def test_role_context_limits_work_without_shared_model_context(monkeypatch):
 
     def feasible(shapes, **kwargs):
         seen[kwargs["max_seq_len"]] = True
-        return dict.fromkeys(shapes, 1)
+        # feasible_shape_tokens returns usable capacities above the role limit.
+        return dict.fromkeys(shapes, kwargs["max_seq_len"] + 1)
 
     monkeypatch.setattr(model_hw, "feasible_shape_tokens", feasible)
 
@@ -172,10 +173,16 @@ def test_role_context_limits_work_without_shared_model_context(monkeypatch):
 @pytest.mark.parametrize("environment_root", [False, True])
 @pytest.mark.parametrize("roots", [None, ["default"]])
 @pytest.mark.parametrize("pinned", [False, True])
-def test_compiled_timing_carries_the_pinned_dataset_roots(monkeypatch, tmp_path, roots, pinned, environment_root):
+def test_compiled_timing_carries_the_pinned_dataset_roots(
+    monkeypatch, tmp_path, roots, pinned, environment_root, request
+):
     import aisim_core.data.ensure as ensure
+    from aisim_core.data import default_systems
     from aisim_core.sdk import perf_database
 
+    local_default = tmp_path / "default"
+    local_default.mkdir()
+    monkeypatch.setattr(default_systems, "default_systems_path", lambda: str(local_default))
     pinned_root = tmp_path / "pinned"
     pinned_root.mkdir()
     selected = []
@@ -188,7 +195,9 @@ def test_compiled_timing_carries_the_pinned_dataset_roots(monkeypatch, tmp_path,
     pin = ensure.DataPin(local_root=tmp_path, saved_source=True)
     monkeypatch.setattr(ensure, "pin_from_environment", lambda: pin if pinned else None)
     monkeypatch.setattr(ensure, "ensure_data", ensure_data)
-    monkeypatch.setattr(perf_database, "explicit_systems_paths", lambda: None)  # no set_systems_paths override
+    previous_paths = perf_database.explicit_systems_paths()
+    perf_database.restore_systems_paths(None)
+    request.addfinalizer(lambda: perf_database.restore_systems_paths(previous_paths))
     if environment_root:
         monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
     else:
@@ -208,10 +217,10 @@ def test_compiled_timing_carries_the_pinned_dataset_roots(monkeypatch, tmp_path,
         # Selection runs on the unexpanded request roots; native replay then reads the pinned roots it compiled.
         assert selected == [[]]
         assert compiled == [str(pinned_root)]
-    elif pinned:
-        # The saved source yields to named roots, which stay as requested so a literal `default` stays visible.
+    elif roots or environment_root:
+        # An explicit default outranks both the saved source and the environment, then compiles to a directory.
         assert selected == []
-        assert compiled == (["default"] if roots else [str(tmp_path)])
+        assert compiled == ([str(local_default)] if roots else [str(tmp_path)])
     else:
         # Without a pin the roots are expanded to directories as before; consumers such as Dynamo replay read them.
         assert compiled and all(os.path.isabs(path) and os.path.isdir(path) for path in compiled)

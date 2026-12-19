@@ -19,9 +19,11 @@ Field names are snake_case.
 from __future__ import annotations
 
 import math
+import os
+from copy import deepcopy
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer, model_validator
 
@@ -632,6 +634,13 @@ SEARCH_CHOICES: dict[str, tuple] = {
 FORWARD_MODEL_CHOICES: tuple[str, ...] = ("op_level", "fpm")
 
 
+_BlockSizeSearch = PositiveInt | Annotated[list[PositiveInt], Field(min_length=1)]
+
+
+class ExternalSnapshotVersionConflict(ValueError):
+    """A single deployment mode requires incompatible saved releases."""
+
+
 class SearchSpace(BaseModel):
     """Dynamo-independent backend inputs to one search run.
 
@@ -706,7 +715,7 @@ class SearchSpace(BaseModel):
     prefill_max_num_seqs: list[int] = [1, 2, 4, 8, 16, 32, 64, 128, 256]
     # pinned
     prefill_chunked_prefill_size: PositiveInt | list[PositiveInt] | None = None
-    prefill_block_size: int | list[int] | None = 64
+    prefill_block_size: _BlockSizeSearch | None = 64
     prefill_gpu_memory_utilization: float | list[float] | None = 0.9
     prefill_enable_prefix_caching: bool = True
     prefill_kv_bytes_per_token: int | str = "auto"
@@ -723,7 +732,7 @@ class SearchSpace(BaseModel):
     decode_max_num_seqs: list[int] = [256, 512, 1024]
     # pinned
     decode_chunked_prefill_size: PositiveInt | list[PositiveInt] | None = None
-    decode_block_size: int | list[int] | None = 64
+    decode_block_size: _BlockSizeSearch | None = 64
     decode_gpu_memory_utilization: float | list[float] | None = 0.9
     decode_enable_prefix_caching: bool = False
     decode_radix_cache: bool = False  # SGLang --disaggregation-decode-enable-radix-cache
@@ -742,7 +751,7 @@ class SearchSpace(BaseModel):
     agg_max_num_seqs: list[int] = [256, 512, 1024]
     # pinned
     agg_chunked_prefill_size: PositiveInt | list[PositiveInt] | None = None
-    agg_block_size: int | list[int] | None = 64
+    agg_block_size: _BlockSizeSearch | None = 64
     agg_gpu_memory_utilization: float | list[float] | None = 0.9
     agg_enable_prefix_caching: bool = True
     agg_kv_bytes_per_token: int | str = "auto"
@@ -773,6 +782,8 @@ class SearchSpace(BaseModel):
     engine_integer_log_ranges: dict[str, list[int]] = Field(default_factory=dict)
     # Validated snapshots of roles whose estimator controls name one.
     _state_snapshots: dict[str, Any] = PrivateAttr(default_factory=dict)
+    _external_snapshot_versions: dict[str, tuple[str, str]] = PrivateAttr(default_factory=dict)
+    _external_snapshot_references: dict[str, dict[str, Any]] = PrivateAttr(default_factory=dict)
 
     @model_validator(mode="before")
     @classmethod
@@ -967,10 +978,67 @@ class SearchSpace(BaseModel):
             return self.decode_hardware_sku or self.hardware_sku
         raise ValueError(f"unknown engine role {role!r}")
 
+    def cuda_graph_reserved_bytes_for(self, role: str) -> int:
+        """Rank-local reservation carried by external AIC replay timing."""
+        timing = getattr(self, f"{role}_timing_model") or {}
+        config = timing.get("config")
+        if timing.get("type") == "external" and timing.get("provider") == "aic" and isinstance(config, dict):
+            return config.get("cuda_graph_reserved_bytes", 0)
+        return 0
+
+    def external_data_config(self, role: str) -> dict[str, Any] | None:
+        """External AIC timing that still needs to select its own measurement source."""
+        from .state_snapshot import state_snapshot_reference
+
+        model = getattr(self, f"{role}_timing_model") or {}
+        config = model.get("config")
+        if (
+            model.get("type") == "external"
+            and model.get("provider") == "aic"
+            and isinstance(config, dict)
+            and state_snapshot_reference(config) is None
+        ):
+            # Operations and interpolation both select a measurement root,
+            # independently of whether operation fallback is permitted.
+            mode = config.get("estimation_mode", config.get("forward_model"))
+            if (
+                mode in (None, "auto", "op_level", "fpm", "fpm_interpolation")
+                or config.get("fallback_policy") == "allow"
+            ):
+                return config
+        return None
+
+    def hardware_paths_for(self, role: str) -> list[str] | None:
+        """Use the restored hardware for sizing without changing the caller's release policy."""
+        # AFD can replace a validated companion without rebuilding its search space.
+        model = getattr(self, f"{role}_timing_model") or {}
+        timing = model.get("config")
+        if model.get("type") == "external" and model.get("provider") == "aic" and isinstance(timing, dict):
+            from .state_snapshot import packed_systems_root
+
+            packed = packed_systems_root(timing.get("estimator_config"))
+            if packed is not None:
+                return [packed]
+        return self.systems_paths_for(role)
+
     def systems_paths_for(self, role: str) -> list[str] | None:
         snapshot = self._state_snapshots.get(role)
         if snapshot is not None and snapshot.packed_root is not None:
             return [snapshot.packed_root]
+        # Capacity enumeration must distinguish an external AIC estimator's
+        # requested roots from its companion's operation catalog.
+        model = getattr(self, f"{role}_timing_model") or {}
+        timing = model.get("config")
+        if model.get("type") == "external" and model.get("provider") == "aic" and isinstance(timing, dict):
+            if timing.get("systems_paths"):
+                return timing["systems_paths"]
+            if timing.get("systems_path"):
+                path = timing["systems_path"]
+                # The singular legacy field always names a directory; only
+                # the plural field reserves "default" for the composed data.
+                if isinstance(path, str) and path.lower() == "default":
+                    path = os.path.join(os.curdir, path)
+                return [path]
         return self.role_estimator_controls.get(role, {}).get("systems_paths", self.systems_paths)
 
     def state_snapshot_role(self, role: str) -> Any:
@@ -1110,13 +1178,34 @@ class SearchSpace(BaseModel):
     def _bind_state_snapshots(self) -> SearchSpace:
         """Keep each snapshot role's validated snapshot for estimator construction."""
         from .forward_pass_estimator import resolve_systems_paths
-        from .state_snapshot import load_snapshot_role, state_snapshot_reference
+        from .state_snapshot import load_snapshot_role, saved_snapshot_config, state_snapshot_reference
 
         if self._uses_legacy_estimator_provider():
             return self
         roles = ({"agg"} if "agg" in self.deployment_mode else set()) | (
             {"prefill", "decode"} if "disagg" in self.deployment_mode else set()
         )
+        # Direct SDK external AIC timing bypasses role_estimator_controls.
+        # Read the saved release once, even when the timing field is null.
+        self._external_snapshot_versions = {}
+        self._external_snapshot_references = {}
+        for role in roles:
+            timing = getattr(self, f"{role}_timing_model") or {}
+            if timing.get("type") != "external" or timing.get("provider") != "aic":
+                continue
+            config = timing.get("config")
+            if isinstance(config, dict):
+                saved = saved_snapshot_config(config.get("estimator_config"))
+                version = saved.get("backend_version")
+                if (reference := state_snapshot_reference(config)) is not None:
+                    self._external_snapshot_references[role] = deepcopy(reference)
+                if saved.get("backend") in self.backend and version not in (None, "unknown"):
+                    self._external_snapshot_versions[role] = (saved["backend"], version)
+                    if config.get("backend_version") is None:
+                        # Restoration requires the original spelling, independently
+                        # of the concrete release chosen for capacity.
+                        restored = {**timing, "config": {**config, "backend_version": version}}
+                        setattr(self, f"{role}_timing_model", restored)
         self._state_snapshots = {
             role: load_snapshot_role(role, reference)
             for role, controls in self.role_estimator_controls.items()
@@ -1199,6 +1288,89 @@ class SearchSpace(BaseModel):
         """Return the version pin for ``backend``; ``None`` means resolve latest."""
 
         return requested_backend_version(self.backend_version, backend)
+
+    def for_deployment_mode(self, mode: str) -> SearchSpace:
+        """Select snapshot releases for capacity on branches without active AFD pools."""
+        from .state_snapshot import state_snapshot_reference
+
+        active = ("aggregated",) if mode == "agg" else ("prefill", "decode")
+        # AFD resolves the live timing alongside the selected pools and
+        # does not use the cached snapshot release fallback below.
+        if any(role in self.afd_roles for role in active):
+            return self
+        roles = ("agg",) if mode == "agg" else active
+        for role in roles:
+            model = getattr(self, f"{role}_timing_model") or {}
+            current = None
+            if model.get("type") == "external" and model.get("provider") == "aic":
+                current = state_snapshot_reference(model.get("config"))
+            if current != self._external_snapshot_references.get(role):
+                raise ValueError(f"external {role} snapshot reference changed; revalidate SearchSpace")
+        if self._external_snapshot_versions:
+            from .state_snapshot import resolve_hardware_version_alias, resolve_snapshot_version
+
+            versions = {}
+            for role in roles:
+                if role not in self._external_snapshot_versions:
+                    continue
+                backend, saved = self._external_snapshot_versions[role]
+                requested = self.requested_backend_version(backend)
+                roots = self.systems_paths_for(role)
+                recorded = saved
+                if saved in ("current", "previous", "next"):
+                    saved = resolve_hardware_version_alias(
+                        saved, system=self.hardware_sku_for(role), backend=backend, roots=roots, role=role
+                    )
+                if requested in ("current", "previous", "next"):
+                    if requested != recorded:
+                        resolve_snapshot_version(
+                            requested,
+                            saved,
+                            system=self.hardware_sku_for(role),
+                            backend=backend,
+                            roots=roots,
+                            role=role,
+                        )
+                    # Only a custom companion can borrow this release. Ordinary
+                    # estimators must select their own alias before comparison.
+                    if any(
+                        getattr(self, f"{peer}_timing_model") is None or self.external_data_config(peer) is not None
+                        for peer in roles
+                    ):
+                        continue
+                elif requested is not None:
+                    continue
+                if versions.setdefault(backend, saved) != saved:
+                    raise ExternalSnapshotVersionConflict(
+                        f"external snapshots require different backend versions for {backend}: "
+                        f"{versions[backend]} and {saved}"
+                    )
+            if versions:
+                pins = self.backend_version if isinstance(self.backend_version, dict) else {}
+                return self.model_copy(update={"backend_version": {**pins, **versions}})
+        if not self.backend_version and self.afd_roles:
+            # Snapshot validation already requires all known releases to agree.
+            # An inactive AFD worker must not remove this ordinary branch's pin;
+            # an active pool still probes its own omitted default independently.
+            from .state_snapshot import resolve_hardware_version_alias
+
+            for role, snapshot in self._state_snapshots.items():
+                if role not in roles:
+                    continue
+                version = snapshot.identity["backend_version"]
+                if version in ("current", "previous", "next"):
+                    # Resolve on the snapshot owner. Its peer can have a
+                    # different default for the same saved spelling.
+                    version = resolve_hardware_version_alias(
+                        version,
+                        system=self.hardware_sku_for(role),
+                        backend=snapshot.identity["backend"],
+                        roots=self.role_estimator_controls[role].get("systems_paths", self.systems_paths),
+                        role=role,
+                    )
+                if version != "unknown":
+                    return self.model_copy(update={"backend_version": version})
+        return self
 
     @model_validator(mode="after")
     def _validate_gpu_budget(self) -> SearchSpace:

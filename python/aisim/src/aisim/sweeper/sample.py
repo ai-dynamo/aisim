@@ -94,6 +94,48 @@ def _shape_fields(shape: ParallelShape) -> dict[str, Any]:
     }
 
 
+def sample_capacity_version(sample: dict[str, Any], role: str, version: str, peer_config: dict[str, Any] | None) -> str:
+    """A fixed or polynomial worker shares its validated peer release only for memory."""
+    timing = sample.get(f"{role}_timing_model")
+    if role in ("prefill", "decode") and isinstance(timing, dict) and timing.get("type") in ("fixed", "polynomial"):
+        from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
+
+        from .state_snapshot import saved_snapshot_config, state_snapshot_reference
+
+        other = "decode" if role == "prefill" else "prefill"
+        if other in sample.get("afd_roles", {}):
+            return _companion_capacity_version(version, version) or version
+        peer_timing = sample.get(f"{other}_timing_model")
+        if peer_timing is not None:
+            if not (
+                isinstance(peer_timing, dict)
+                and peer_timing.get("type") == "external"
+                and peer_timing.get("provider") == "aic"
+            ):
+                return version
+            # Prefer the active snapshot's resolved release. A serialized
+            # sample can omit the estimator or carry a stale peer instead.
+            authored = peer_timing.get("config")
+            if peer_config is None or state_snapshot_reference(authored) != state_snapshot_reference(peer_config):
+                peer_config = authored
+        if peer_config and state_snapshot_reference(peer_config) is not None:
+            saved = peer_config.get("backend_version")
+            if saved is None:
+                saved = saved_snapshot_config(peer_config.get("estimator_config")).get("backend_version")
+            if saved in ("current", "previous", "next"):
+                # Candidate resolution already checked this deployment release
+                # against the snapshot's requested policy. Its config retains
+                # the saved alias solely for restoration.
+                saved = version
+            return _companion_capacity_version(version, saved) or version
+        if peer_config:
+            saved = peer_config.get("backend_version")
+            if saved in ("current", "previous", "next"):
+                saved = version
+            return _companion_capacity_version(version, saved) or version
+    return version
+
+
 def sample_systems_paths(sample: dict[str, Any], role: str) -> list[str] | None:
     """Return this role's system roots, including AFD timing settings saved on existing samples."""
     settings = (sample.get("afd_worker_settings") or {}).get("aggregated" if role == "agg" else role) or {}
@@ -127,6 +169,28 @@ def _unroll_parallel(
             out.update({f"{prefix}{k}": v for k, v in _shape_fields(config.shape).items()})
             out[f"{prefix}replicas"] = config.replicas
     return out
+
+
+def afd_search_timing(search_space: SearchSpace):
+    """Use the same timing controls for pool selection and sampled replay."""
+    estimator = {
+        k: getattr(search_space, k)
+        for k in (
+            "database_mode",
+            "systems_paths",
+            "transfer_policy",
+            "estimation_mode",
+            "fallback_policy",
+            "estimator_config",
+        )
+        if getattr(search_space, k) is not None
+    }
+    quant = {
+        k: getattr(search_space, k)
+        for k in ("gemm_quant_mode", "moe_quant_mode", "fmha_quant_mode", "kvcache_quant_mode", "comm_quant_mode")
+        if getattr(search_space, k) is not None
+    }
+    return {"estimator": estimator, "quant": quant}
 
 
 def unroll_sample(
@@ -180,23 +244,7 @@ def unroll_sample(
         if raw["afd"].get("chunked_prefill_size") is not None:
             sample["afd_roles"][role]["chunked_prefill_size"] = raw["afd"]["chunked_prefill_size"]
     if afd_roles:
-        sample["estimator"] = {
-            k: getattr(search_space, k)
-            for k in (
-                "database_mode",
-                "systems_paths",
-                "transfer_policy",
-                "estimation_mode",
-                "fallback_policy",
-                "estimator_config",
-            )
-            if getattr(search_space, k) is not None
-        }
-        sample["quant"] = {
-            k: getattr(search_space, k)
-            for k in ("gemm_quant_mode", "moe_quant_mode", "fmha_quant_mode", "kvcache_quant_mode", "comm_quant_mode")
-            if getattr(search_space, k) is not None
-        }
+        sample.update(afd_search_timing(search_space))
     if mode == "agg" and sample.get("attention_dp", 1) > 1:
         interval = PREFILL_INTERVAL_FIELDS.get(sample["backend"])
         if interval in selection:

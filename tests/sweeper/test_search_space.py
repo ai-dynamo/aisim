@@ -249,6 +249,7 @@ def test_runner_incompatible_backend_is_removed_before_perf_lookup(monkeypatch):
         max_seq_len=None,
         role_runtime=None,
         role_max_seq_len=None,
+        role_block_sizes=None,
         systems_paths=None,
     ):
         calls.append((deployment_mode, backend))
@@ -287,9 +288,11 @@ def test_heterogeneous_disagg_enumerates_each_role_on_its_effective_hardware(mon
         max_seq_len=None,
         role_runtime=None,
         role_max_seq_len=None,
+        role_block_sizes=None,
         systems_paths=None,
         config_filter=None,
     ):
+        assert set(role_block_sizes) == set(role_runtime) == {"agg"}
         calls.append((hardware, deployment_mode, backend_version, role_runtime, role_max_seq_len, worker_type))
         candidates = [_AGG_CFG if hardware == "h200_sxm" else _DP8_CFG]
         return [candidate for candidate in candidates if config_filter is None or config_filter(candidate)]
@@ -901,6 +904,20 @@ def tiny_dense_model(tmp_path):
         )
     )
     return model
+
+
+@pytest.mark.parametrize("capacity,expected", [(100, False), (128, True), (float("inf"), True)])
+def test_companion_supplied_capacity_rounds_to_whole_pages(tiny_dense_model, capacity, expected):
+    space = _config(
+        model_name=str(tiny_dense_model),
+        backend=["vllm"],
+        context_length=90,
+        agg_block_size=[64],
+        agg_timing_model={"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+    ).search_space
+    fits = search_space_module._companion_capacity_check(space, "vllm", 90, (), lambda *_: capacity, mode="agg")
+    # 100 raw tokens hold one 64-token page; 128 hold two pages.
+    assert fits(_AGG_CFG) is expected
 
 
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
@@ -1571,16 +1588,15 @@ def test_presets_skip_a_quantized_shard_for_its_backend_only(tiny_fp8_moe_model,
 @pytest.mark.parametrize("fpm_role", ["prefill", "decode"])
 @pytest.mark.parametrize("capacity_source", ["blocks", "resolver"])
 @pytest.mark.parametrize("systems_paths", [None, ["default"]])
+@pytest.mark.parametrize("estimation_mode", ["fpm_interpolation", "op_level"])
 def test_mixed_presets_select_the_catalog_as_without_presets(
-    monkeypatch, tmp_path, tiny_dense_model, pinned_role, fpm_role, capacity_source, systems_paths
+    monkeypatch, tmp_path, tiny_dense_model, pinned_role, fpm_role, capacity_source, systems_paths, estimation_mode
 ):
-    """The prefill role's timing selects the catalog of a shared-hardware P/D
-    search, whichever role carries the preset.
+    """Each role selects its source independently of which role carries a preset.
 
     The revision saved by ``aisim init`` is not cached; the release default is.
-    FPM-interpolation prefill timing or the literal ``default`` root reads the
-    release default. Otherwise the saved revision is required and nothing else
-    replaces it, although fixed pools need no measurement.
+    Fixed timing and FPM interpolation need no operation-data pin. Op-level
+    timing still requires the saved revision unless ``default`` is explicit.
     """
     from aisim_core.data import default_systems
     from aisim_core.data.config import InitConfig, save_config
@@ -1612,7 +1628,7 @@ def test_mixed_presets_select_the_catalog_as_without_presets(
     monkeypatch.setattr(default_systems, "_resolved", {})
     fixed_role = "decode" if fpm_role == "prefill" else "prefill"
     workers = {
-        fpm_role: {"timing": {"estimation_mode": "fpm_interpolation"}},
+        fpm_role: {"timing": {"estimation_mode": estimation_mode}},
         fixed_role: {"timing": {"type": "fixed", "prefill_ms": 1, "decode_ms": 1}},
     }
     for role, worker in workers.items():
@@ -1641,10 +1657,12 @@ def test_mixed_presets_select_the_catalog_as_without_presets(
     )
     lowered = recommendation_to_sweeper(public)
     kwargs = {"fixed_capacity_resolver": lambda backend, role, shape: 8192} if capacity_source == "resolver" else {}
-    if fpm_role == "decode" and systems_paths is None:
+    if estimation_mode == "op_level" and systems_paths is None:
         with pytest.raises(MissingDataError, match="ai-dynamo/aisim-data"):
             enumerate_branches(lowered, **kwargs)
-        assert not composed
+        # The fixed peer may already have read its default hardware; the
+        # op-level worker still refuses the missing saved timing source.
+        assert set(composed) <= {default_systems.op_latency_pin()[1]}
         return
     (branch,) = enumerate_branches(lowered, **kwargs)
     assert branch.parallel_configs == (_DISAGG_DP1_CFG,)
@@ -1689,6 +1707,109 @@ def dp1_only_builder(monkeypatch):
 
     monkeypatch.setattr(KVCacheEstimator, "from_request", classmethod(build))
     return cause
+
+
+@pytest.mark.parametrize("pins", ["automatic", "explicit", "all_refused", "different_alias"])
+def test_selected_release_capacity_keeps_automatic_shape_group(monkeypatch, tmp_path, dp1_only_builder, pins):
+    from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolver
+    from aisim.sweeper.replay import ForwardPassEstimatorSpec
+
+    # Real enumeration/capacity classification with a synthetic DP1-only builder.
+    # Timing selection is isolated: it always chooses the last requested root.
+    root = tmp_path / "systems"
+    root.mkdir()
+    shutil.copy(PACKAGED_SYSTEMS_DIR / "gb300.yaml", root)
+    current = "0.5.25" if pins == "different_alias" else "0.5.23"
+    (root / "query_versions.yaml").write_text(f"defaults: {{sglang: {{current: {current}}}}}\n")
+
+    from aisim.sweeper import kv_estimate
+
+    sized = []
+    estimate = kv_estimate.estimate_kv_cache
+
+    def record(*args, **kwargs):
+        sized.append(kwargs["backend_version"])
+        return estimate(*args, **kwargs)
+
+    monkeypatch.setattr(kv_estimate, "estimate_kv_cache", record)
+
+    def resolve(self, request, role, **kwargs):
+        config = request.to_dict(resolve_systems_paths=False)
+        config.update(backend_version="0.5.23", systems_paths=[str(root)])
+        return ForwardPassEstimatorSpec(config=config, options=None, diagnostics={})
+
+    monkeypatch.setattr(ForwardPassEstimatorResolver, "_resolve", resolve)
+    parallel = {
+        "preset": False,
+        "tensor": 1,
+        "pipeline": 1,
+        "attention_data": {"choices": [1, 2]},
+        "moe_tensor": 1,
+        "moe_expert": {"choices": [1, 2]},
+        "replicas": 1,
+    }
+    if pins == "explicit":
+        parallel = {
+            "preset": [
+                {
+                    "tensor": 1,
+                    "pipeline": 1,
+                    "attention_data": 2,
+                    "moe_tensor": 1,
+                    "moe_expert": 2,
+                    "replicas": 1,
+                }
+            ]
+        }
+    elif pins == "all_refused":
+        parallel.update(attention_data=2, moe_expert=2)
+    public = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                "mode": "disaggregated",
+                "model": "model",
+                "hardware": "gb300",
+                "backend": "sglang",
+                "backend_version": "current",
+                "context_length": 4096,
+                "systems_paths": [str(root)],
+                "workers": {
+                    "prefill": {
+                        "parallelism": parallel,
+                        "timing": {"type": "fixed", "prefill_ms": 1, "decode_ms": 1},
+                    },
+                    "decode": {
+                        "parallelism": {
+                            "preset": False,
+                            "tensor": 1,
+                            "attention_data": 1,
+                            "moe_tensor": 1,
+                            "moe_expert": 1,
+                            "replicas": 1,
+                        },
+                        "kv_cache": {
+                            "block_size": 1,
+                            "capacity": {"type": "fixed", "blocks": 8192},
+                        },
+                        "timing": {"systems_paths": [str(root), str(PACKAGED_SYSTEMS_DIR)]},
+                    },
+                },
+            },
+            "optimization": {"constraints": {"max_candidate_gpus": 3}},
+        }
+    )
+    lowered = recommendation_to_sweeper(public)
+    if pins in ("explicit", "all_refused"):
+        with pytest.raises(ModelBuildRefusal, match="requires attention_dp_size=1"):
+            enumerate_branches(lowered)
+    else:
+        (branch,) = enumerate_branches(lowered)
+        if pins == "different_alias":
+            # Final sizing must use the selected estimator's release, even if
+            # the companion hardware's own policy now names another version.
+            assert sized and sized[-1] == "0.5.23"
+        assert branch.parallel_configs
+        assert all(config.prefill.shape.dp == 1 for config in branch.parallel_configs)
 
 
 @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
@@ -2304,6 +2425,7 @@ def test_infeasible_mode_is_skipped_while_viable_mode_remains(monkeypatch):
         max_seq_len=None,
         role_runtime=None,
         role_max_seq_len=None,
+        role_block_sizes=None,
         systems_paths=None,
     ):
         if deployment_mode == "disagg":
@@ -2353,6 +2475,7 @@ def test_backend_without_perf_database_is_dropped(monkeypatch):
         max_seq_len=None,
         role_runtime=None,
         role_max_seq_len=None,
+        role_block_sizes=None,
         systems_paths=None,
     ):
         if backend == "vllm":

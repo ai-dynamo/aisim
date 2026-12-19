@@ -1765,6 +1765,37 @@ def test_grouped_capacity_preserves_graph_reservation_and_rejects_fixed_blocks(g
         materialize_aic_num_gpu_blocks(args)
 
 
+def test_legacy_grouped_profile_charges_nested_graph_reservation(grouped_case):
+    profile, root = grouped_case
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(_prediction(profile, root)))
+    args = deepcopy(spec.backend_deployment.agg_engine_args)
+    config = args["timing_model"]["config"]
+    config.pop("estimation_mode", None)
+    config.pop("estimator_config", None)
+    args.pop("cuda_graph_reserved_bytes", None)
+    config["cuda_graph_reserved_bytes"] = 1000
+    args.update(
+        aic_model_path=config["model"],
+        aic_system=config["system"],
+        aic_fpm_profile=profile,
+        aic_backend=config["backend"],
+        aic_backend_version=config["backend_version"],
+        aic_tp_size=config["tp"],
+        aic_pp_size=config["pp"],
+        aic_attention_dp_size=config["attention_dp"],
+        aic_moe_tp_size=config["moe_tp_size"],
+        aic_moe_ep_size=config["moe_ep_size"],
+        systems_path=str(root),
+    )
+    nested = materialize_aic_num_gpu_blocks(args)
+    args["cuda_graph_reserved_bytes"] = config.pop("cuda_graph_reserved_bytes")
+    flat = materialize_aic_num_gpu_blocks(args)
+    assert nested["kv_cache_capacity_bytes"] == flat["kv_cache_capacity_bytes"] == 2486
+    config["cuda_graph_reserved_bytes"] = 999
+    with pytest.raises(ValueError, match="cuda_graph_reserved_bytes conflicts"):
+        materialize_aic_num_gpu_blocks(args)
+
+
 def test_grouped_topology_admission_uses_each_rank_byte_budget_before_collection(grouped_case, monkeypatch):
     from aisim_core.sdk import RustForwardPassPerfModel
 
@@ -8877,3 +8908,48 @@ def test_cold_scheduler_domain_keeps_the_smaller_fitting_chunk(grouped_case):
         assert suggestion.selection["decode_max_num_batched_tokens"] == 64
         deployment = _materialize_grouped_suggestion(config.search_space, suggestion)
         assert deployment.prefill_engine_args["max_num_batched_tokens"] == 64
+
+
+@pytest.mark.parametrize("domain", ["fixed", "choices", "range", "outside_choices", "outside_range"])
+def test_measured_grouped_memory_domain(grouped_case, domain):
+    from aisim.recommend import recommendation_to_sweeper
+    from aisim.sweeper.model_hw import NoViableParallelConfig
+    from aisim.sweeper.search_space import enumerate_branches
+
+    profile, root = grouped_case
+    for deployment in profile["deployments"]:
+        resources = deployment["resources"]
+        for name in ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes"):
+            resources.pop(name)
+        resources.update(
+            max_batch_size=4,
+            runtime_memory={
+                "kv_cache_bytes": 3486,
+                "max_model_len": 2048,
+                "gpu_memory_utilization": 0.9,
+                "provenance": "Synthetic initialized cache pool; no GPU qualification.",
+            },
+        )
+    raw = _prediction(profile, root)
+    worker = raw["engine"]["workers"]["aggregated"]
+    worker["parallelism"] = {"preset": "default"}
+    fraction = {
+        "fixed": 0.9,
+        "choices": {"choices": [0.7, 0.9, 0.95]},
+        "range": {"range": {"min": 0.7, "max": 0.95}},
+        "outside_choices": {"choices": [0.7, 0.95]},
+        "outside_range": {"range": {"min": 0.7, "max": 0.85}},
+    }[domain]
+    worker["kv_cache"]["capacity"] = {"memory_fraction": fraction}
+    raw["optimization"] = {"constraints": {"max_candidate_gpus": 2}}
+    config = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+    if domain.startswith("outside"):
+        with pytest.raises(NoViableParallelConfig, match="runtime memory requires the exact recorded"):
+            enumerate_branches(config)
+        return
+    [branch] = enumerate_branches(config)
+    if domain == "fixed":
+        assert config.search_space.agg_gpu_memory_utilization == 0.9
+    else:
+        assert branch.knob_choices["agg_gpu_memory_utilization"] == [0.9]
+    assert "agg_gpu_memory_utilization" not in branch.float_ranges

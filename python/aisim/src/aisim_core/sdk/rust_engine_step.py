@@ -21,9 +21,10 @@ import math
 import os
 import threading
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields
 from dataclasses import field as dataclass_field
+from functools import lru_cache
 from importlib import resources as pkg_resources
 from pathlib import Path
 from typing import Any
@@ -262,7 +263,7 @@ class ForwardPassPerfModelConfig:
         return cls(**json.loads(payload))
 
     def to_dict(self, *, resolve_systems_paths: bool = True) -> dict[str, Any]:
-        """Wire form. ``resolve_systems_paths=False`` leaves an empty ``systems_paths`` for a dataset pin to fill."""
+        """Keep omitted roots empty when a dataset pin owns selection."""
         payload = asdict(self)
         # Additive identity stays out of payloads that do not set it.
         for name in (
@@ -275,9 +276,16 @@ class ForwardPassPerfModelConfig:
             if payload[name] is None:
                 payload.pop(name)
         payload["transfer_policy"] = _resolve_forward_pass_transfer_policy(self.transfer_policy)
-        if resolve_systems_paths and (
-            self.estimation_mode not in {"fpm_regression", "fpm_learned"} or self.systems_paths
-        ):
+        # Standalone fitted identities do not consume operation datasets.
+        if not self.systems_paths and self.estimation_mode in {"fpm_regression", "fpm_learned"}:
+            resolve_systems_paths = False
+        if resolve_systems_paths and not _names_systems_paths(self):
+            from aisim_core.data.ensure import pin_from_environment
+
+            # A pin (including a saved source) selects omitted roots. Without
+            # one, preserve the SDK's usual default resolution and validation.
+            resolve_systems_paths = pin_from_environment() is None
+        if resolve_systems_paths:
             payload["systems_paths"] = _resolve_forward_pass_systems_paths(
                 self.systems_paths, require_directories=not _carries_state_snapshot(self.estimator_config)
             )
@@ -497,7 +505,19 @@ class RustForwardPassPerfModel:
         ensured = _ensure_dataset(config, dataset) if state_snapshot is None else None
         if ensured is not None:
             config = ensured.config
-        model = cls(aisim_core.RustForwardPassPerfModel.best_available(_forward_pass_config_json(config)))
+        payload = _forward_pass_config_json(config)
+        try:
+            model = cls(aisim_core.RustForwardPassPerfModel.best_available(payload))
+        except ValueError as exc:
+            # Core stops selection on an invalid policy but its PyO3 boundary
+            # flattens the compile error to ValueError. Preserve the SDK input
+            # error so Predict reports malformed YAML as a configuration error.
+            from aisim_core.sdk.perf_database import InvalidVersionPolicyError
+
+            prefix = f"invalid engine config: compile_engine: {InvalidVersionPolicyError.__name__}: "
+            if str(exc).startswith(prefix):
+                raise InvalidVersionPolicyError(str(exc).removeprefix(prefix)) from exc
+            raise
         model.dataset_revisions = {} if ensured is None else ensured.revisions
         return model
 
@@ -545,18 +565,63 @@ class RustForwardPassPerfModel:
         )
 
     @staticmethod
+    def normalize_replay_config(config: Mapping[str, Any], worker_type: str) -> dict[str, Any]:
+        """Adapt external AIC timing, retaining memory fields and request-scoped data choices."""
+        import aisim_core
+
+        payload = dict(config)
+        legacy = payload.get("systems_path")
+        if isinstance(legacy, str) and legacy.lower() == "default":
+            # The singular legacy spelling is a directory, unlike the plural
+            # SDK token. Rust folds it into systems_paths during adaptation.
+            payload["systems_path"] = os.path.join(os.curdir, legacy)
+        entries = payload.get("systems_paths")
+        symbolic = isinstance(entries, (list, tuple)) and any(
+            isinstance(entry, str) and entry.strip().lower() == "default" for entry in entries
+        )
+        if symbolic:
+            # Native normalization validates filesystem paths. Keep the SDK
+            # token until best_available applies the dataset pin and defaults.
+            payload.pop("systems_paths")
+            payload.pop("systems_path", None)
+        normalized = json.loads(
+            aisim_core.RustForwardPassPerfModel.normalize_replay_config(_json_dumps(payload), worker_type)
+        )
+        if symbolic:
+            normalized["systems_paths"] = [
+                "default" if isinstance(entry, str) and entry.strip().lower() == "default" else entry
+                for entry in entries
+            ]
+        return normalized
+
+    @staticmethod
     def normalize_config(config: ForwardPassPerfModelConfig | Mapping[str, Any]) -> dict[str, Any]:
         """Validate the Rust-owned configuration.
 
-        Unset data roots expand to the configured roots as before, except under a dataset pin, where they stay unset
-        for dataset selection to fill (expanding them would compose, and on a cold cache fetch, the default dataset).
+        Unset data roots stay unset when dataset selection owns them, including a
+        saved init source with SDK defaults. Explicit roots retain their identity.
         """
         import aisim_core
         from aisim_core.data.ensure import pin_from_environment
 
+        pin = pin_from_environment()
+        payload = (
+            config.to_dict(resolve_systems_paths=False) if isinstance(config, ForwardPassPerfModelConfig) else config
+        )
+        saved_source_eligible = (
+            pin is not None
+            and pin.saved_source
+            and payload.get("estimation_mode") not in _FPM_ESTIMATION_MODES
+            and not _carries_state_snapshot(payload.get("estimator_config"))
+            and not _names_systems_paths(config)
+        )
         return json.loads(
             aisim_core.RustForwardPassPerfModel.normalize_config(
-                _forward_pass_config_json(config, resolve_default_systems_paths=pin_from_environment() is None)
+                _forward_pass_config_json(
+                    payload,
+                    resolve_default_systems_paths=pin is None,
+                    resolve_systems_paths=not saved_source_eligible,
+                )
             )
         )
 
@@ -1077,6 +1142,32 @@ def _carries_state_snapshot(estimator_config: Any) -> bool:
 _FPM_ESTIMATION_MODES = frozenset({"fpm_interpolation", "fpm_regression", "fpm_learned"})
 
 
+@lru_cache(maxsize=64)
+def _frozen_artifact_version(path: str, artifact: bool, revision: tuple) -> str | None:
+    # Cache only the spelling for this file revision. Core remains responsible
+    # for validating the full identity, including topology and model controls.
+    with open(path, encoding="utf-8") as source:
+        payload = json.load(source)
+    metadata = payload.get("metadata") if artifact else payload
+    identity = metadata.get("identity") if isinstance(metadata, dict) else None
+    return identity.get("backend_version") if isinstance(identity, dict) else None
+
+
+def _frozen_bound_version(config: Mapping[str, Any]) -> str | None:
+    """Read a frozen artifact's release spelling separately from the operation dataset."""
+    learned = (config.get("estimator_config") or {}).get("fpm_learned") or {}
+    if config.get("estimation_mode") != "fpm_learned" or learned.get("adaptation") != "frozen":
+        return None
+    artifact = learned.get("artifact_path")
+    checkpoint = learned.get("checkpoint_path")
+    if not artifact and not checkpoint:
+        return None
+    path = os.path.abspath(os.path.expanduser(artifact or os.path.join(checkpoint, "manifest.json")))
+    stat = os.stat(path)
+    revision = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return _frozen_artifact_version(path, bool(artifact), revision)
+
+
 def _ensure_dataset(config: ForwardPassPerfModelConfig | Mapping[str, Any], pin: Any | None):
     """Resolve and load pinned dataset inputs; ``None`` (a no-op) when no pin is configured."""
     from aisim_core.data.ensure import ensure_data, ensuring, pin_from_environment
@@ -1097,33 +1188,56 @@ def _ensure_dataset(config: ForwardPassPerfModelConfig | Mapping[str, Any], pin:
         # carry the FPM tables of these modes and of the FPM candidates of ``auto``. The saved source is a default
         # for runs that name no roots; only a source the caller or environment names overrides them.
         return None
-    return ensure_data(payload, pin)
+    ensured = ensure_data(payload, pin)
+    bound = _frozen_bound_version(payload)
+    if bound in ("current", "previous", "next"):
+        # Select the dataset by release, but let Core validate the exact
+        # spelling bound into this artifact. Never mask a policy conflict.
+        from aisim_core.data.ensure import DataConflictError
+        from aisim_core.sdk.perf_database import get_version_slots, resolve_deployment_systems_paths
+
+        selected = ensured.config["backend_version"]
+        # Exported configurations name a literal release. They must still
+        # check the artifact's bound alias on the original worker policy,
+        # before the selected dataset replaces those roots.
+        for roots in (payload.get("systems_paths") or payload.get("systems_path"), ensured.config.get("systems_paths")):
+            if not roots:
+                continue
+            roots = resolve_deployment_systems_paths(roots)
+            slots = get_version_slots(
+                payload["system"], payload["backend"], roots, snapshot_backed=True, include_next=bound == "next"
+            )
+            if slots is not None and bound not in slots:
+                raise DataConflictError(
+                    f"frozen backend_version {bound!r} has no {bound!r} version on the worker policy"
+                )
+            if slots is not None and slots[bound] != selected:
+                raise DataConflictError(
+                    f"frozen backend_version {bound!r} resolves to {slots[bound]!r}, "
+                    f"but the dataset selects {selected!r}"
+                )
+        ensured.config["backend_version"] = bound
+    return ensured
 
 
 def _names_systems_paths(config: ForwardPassPerfModelConfig | Mapping[str, Any]) -> bool:
     """Whether the roots of ``config`` were chosen by someone: its ``systems_paths``, ``set_systems_paths`` or the
     ``AICONFIGURATOR_SYSTEMS_PATH`` environment variable.
 
-    Callers such as the Sweeper expand an unset ``systems_paths`` before construction, so the roots they hand over
-    may be that expansion rather than a choice. Only the default root is a default: any other roots, however
-    they were set, outrank the source saved by ``aisim init``.
+    Callers keep unset roots empty until selection. A concrete directory is a choice, including a default root
+    pinned by an earlier construction; it must survive reconstruction without consulting ambient defaults again.
     """
     named = config.systems_paths if isinstance(config, ForwardPassPerfModelConfig) else config.get("systems_paths")
-    # The literal ``default`` token is an explicit request for the default tables, not an unset value.
-    if any(isinstance(entry, str) and entry.strip().lower() == "default" for entry in named or ()):
+    if named:
         return True
     # Default setup never writes this variable, so even an explicit default-root path is a caller choice.
     if os.environ.get("AICONFIGURATOR_SYSTEMS_PATH") is not None:
         return True
-    # An unset value expands to ``set_systems_paths`` or the default root. Compare without composing the default
-    # dataset: a saved source answers these runs, and offline hosts may have none cached.
-    if named:
-        roots = _resolve_forward_pass_systems_paths(tuple(named), require_directories=False)
-    else:
-        from aisim_core.sdk.perf_database import explicit_systems_paths
+    # SDK default tokens remain eligible for the saved source, even though
+    # they expand to the same path as a directory the caller could have named.
+    from aisim_core.sdk.perf_database import _has_named_systems_paths
 
-        roots = explicit_systems_paths() or []
-    return bool(roots) and not _is_default_systems_roots(roots)
+    return _has_named_systems_paths()
 
 
 def _forward_pass_config_json(
@@ -1188,19 +1302,6 @@ def _default_systems_root() -> str:
     return default_systems_path()
 
 
-def _is_default_systems_roots(roots: Iterable[str]) -> bool:
-    """Whether ``roots`` are only the default root this process has already composed.
-
-    Never composes or downloads it: a root list that was not expanded from the default cannot equal a root this
-    process has not built, and a comparison must not make a custom root depend on the dataset cache.
-    """
-    from aisim_core.data.default_systems import resolved_default_systems_path
-
-    default = resolved_default_systems_path()
-    roots = tuple(roots)
-    return default is not None and bool(roots) and all(root == default for root in roots)
-
-
 def _resolve_forward_pass_systems_paths(
     entries: tuple[str, ...], *, require_directories: bool = True, resolve_default: bool = True
 ) -> list[str]:
@@ -1210,17 +1311,12 @@ def _resolve_forward_pass_systems_paths(
 
         # Unset roots follow the SDK's configured roots. With no override held, an environment root is used before
         # the default dataset is composed (and, on a cold cache, fetched).
-        if env_root is not None and perf_database.explicit_systems_paths() is None:
+        if env_root is not None and not perf_database._has_named_systems_paths():
             entries = (env_root,)
         else:
             if not resolve_default and perf_database.explicit_systems_paths() is None:
                 return []  # dataset selection owns the default; schema validation must not fetch it
             entries = tuple(perf_database.get_systems_paths())
-    if env_root is not None and _is_default_systems_roots(entries):
-        # The default root alone is a caller's expansion of unset roots; preserve the environment's choice. A literal
-        # ``default`` is an explicit request for the default data (the sweeper keeps the token), so it never equals
-        # the root and the environment variable never replaces it.
-        entries = (env_root,)
     resolved: list[str] = []
     for entry in entries:
         if not isinstance(entry, str) or not entry.strip():
@@ -1997,6 +2093,7 @@ def _cached_engine_handle(model: Any, database: Any) -> Any:
     # here would be a circular import.
     import aisim_core
     from aisim_core.sdk.engine import EngineHandle, OpConversionError, build_engine_spec_json
+    from aisim_core.sdk.perf_database import _bound_hardware_load
 
     # Mirror the root the paired database actually resolved from: with
     # multi-root ``--systems-paths`` the Python PerfDatabase searches every
@@ -2026,7 +2123,8 @@ def _cached_engine_handle(model: Any, database: Any) -> Any:
         _engine_handle_cache_put(key, _CachedUnsupported(str(exc)))
         raise RustEngineUnsupportedError(str(exc)) from exc
     spec_bytes = bytes(aisim_core.engine_spec_bincode_from_json(spec_json))
-    handle = EngineHandle(spec_bytes, systems_path=systems_path)
+    with _bound_hardware_load(systems_path, database.system, getattr(database, "_hardware_identity", None)):
+        handle = EngineHandle(spec_bytes, systems_path=systems_path)
     _engine_handle_cache_put(key, handle)
     return handle
 
@@ -2102,6 +2200,7 @@ def _engine_config_json(model: Any, database: Any) -> str:
         "extra": {
             "identity": json.dumps(
                 {
+                    "hardware_identity": getattr(database, "_hardware_identity", None),
                     "raw_quant_modes": {
                         "gemm": _raw_quant_name(getattr(model_config, "gemm_quant_mode", None)),
                         "moe": _raw_quant_name(getattr(model_config, "moe_quant_mode", None)),
@@ -2142,13 +2241,14 @@ def _engine_config_json(model: Any, database: Any) -> str:
                     # these flags into the compiled handle and the engine
                     # resolves per-op sources from them (schema v13), so two
                     # views of the same on-disk identity that differ only in
-                    # shared-layer or strict-provenance policy must not share
+                    # shared-layer, provenance or directory-less load policy must not share
                     # a cached handle — a warmed primary-only handle would
                     # otherwise answer (or fail) for the reuse-carrying view
                     # depending on call order.
                     "database_policy": {
                         "enable_shared_layer": bool(getattr(database, "enable_shared_layer", False)),
                         "strict_provenance": bool(getattr(database, "strict_provenance", False)),
+                        "dirless_next_load": bool(getattr(database, "dirless_next_load", False)),
                     },
                 },
                 sort_keys=True,

@@ -41,6 +41,7 @@ from .sweeper.replay import (
     RunnerCapabilities,
     resolve_afd_replay_identity,
 )
+from .sweeper.state_snapshot import is_frozen_forest
 from .traffic import materialize_configured_traffic
 
 logger = logging.getLogger(__name__)
@@ -871,19 +872,167 @@ def _materialize_afd_engine_role(
     return {"rank": engine}
 
 
-def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics):
+def _standalone_forest_system(raw, alias):
+    """Only homogeneous, explicitly sized forests can share an unresolved alias."""
+    rank = raw.get("rank") or raw
+    if not isinstance(rank, Mapping) or not isinstance(timing := rank.get("timing_model"), Mapping):
+        return None
+    config = timing.get("config")
+    if (
+        timing.get("type") != "external"
+        or timing.get("provider") != "aic"
+        or not isinstance(config, Mapping)
+        or not is_frozen_forest(config)
+        or config.get("estimator_config", {}).get("state_snapshot")
+        or config.get("backend_version") != alias
+        or config.get("systems_paths")
+        or config.get("systems_path")
+        or any(rank.get(key) for key in _AIC_TIMING_FIELD_ALIASES["systems_path"])
+        or any(rank.get(key) not in (None, alias) for key in _AIC_TIMING_FIELD_ALIASES["backend_version"])
+        or rank.get("num_gpu_blocks") is None
+        or not rank.get("num_gpu_blocks_is_explicit", True)
+    ):
+        return None
+    system = config.get("system")
+    return raw.get("aic_system") if system in (None, UNKNOWN_IDENTITY) else system
+
+
+def _memory_only_timing(raw):
+    return (raw.get("timing_model") or {}).get("type") in ("fixed", "polynomial")
+
+
+def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics, shared_versions=None):
     if role in deployment.afd_roles:
         if "rank" in raw:
             raise InvalidRunnerError(f"AFD {role} requires flat role arguments, not a nested rank descriptor")
-        return _materialize_afd_engine_role(deployment, spec, role)
-    return _materialize_engine_role(
+        worker = _materialize_afd_engine_role(deployment, spec, role)
+        if shared_versions is not None:
+            from .sweeper.forward_pass_estimator import afd_pool_requests, resolve_afd_selection
+
+            timing = worker["rank"]["timing_model"]["config"]
+            requested = deployment.backend_version or None
+            if requested not in (None, "current", "previous", "next"):
+                # Compilation pinned the pool roots and release. Native AFD
+                # validates those pools; selecting a dataset here could replace
+                # them with an ambient pin while sizing a memory-only peer.
+                shared_versions[role] = requested
+                return worker
+            pools = afd_pool_requests(
+                model=timing["model"],
+                backend=deployment.backend,
+                version=requested,
+                topology={
+                    **raw["afd"],
+                    "a_system": worker["rank"]["afd"]["a_pool"]["system"],
+                    "f_system": worker["rank"]["afd"]["f_pool"]["system"],
+                    "routing_location": worker["rank"]["afd"]["routing_location"],
+                    "f_moe_ep_size": worker["rank"]["afd"]["f_pool"]["f_moe_ep_size"],
+                },
+                hardware=deployment.performance_model_metadata[role].get("hardware"),
+                quant=timing["quant"],
+                estimator=timing["estimator"],
+                nextn=worker["rank"].get("aic_nextn", 0),
+                attention_backend=timing.get("attention_backend"),
+                moe_kernel_source=timing.get("moe_kernel_source"),
+            )
+            version, roots, _ = resolve_afd_selection(deployment.backend, requested, (), pool_requests=pools)
+            timing["backend_version"] = version
+            timing["estimator"] = {**timing["estimator"], "systems_paths": list(roots[0])}
+            shared_versions[role] = version
+        return worker
+    version = deployment.backend_version
+    capacity_version = None
+    if shared_versions is not None and _memory_only_timing(raw):
+        # Only a timing-bearing peer supplies a release. Two memory-only
+        # workers must resolve and compare their own automatic geometry.
+        versions = {
+            selected
+            for peer, selected in shared_versions.items()
+            if selected is not None and not _memory_only_timing(getattr(deployment, f"{peer}_engine_args"))
+        }
+        if len(versions) == 1:
+            from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
+
+            from .capacity import _DEFAULT_AIC_SYSTEM
+            from .sweeper.state_snapshot import resolve_hardware_version_alias
+
+            # Only the timing peer needs operation tables for the shared release.
+            # A different explicit alias still has to match on this worker's policy.
+            peer = next(iter(versions))
+            version = _companion_capacity_version(peer, peer)
+            raw = dict(raw)
+            for name in ("aic_backend_version", "backend_version"):
+                configured = raw.get(name)
+                if configured is None:
+                    continue
+                if configured != deployment.backend_version:
+                    if configured in ("current", "previous", "next"):
+                        roots = raw.get("systems_path")
+                        configured = resolve_hardware_version_alias(
+                            configured,
+                            system=raw.get("aic_system") or _DEFAULT_AIC_SYSTEM,
+                            backend=deployment.backend,
+                            roots=[roots] if isinstance(roots, str) else roots,
+                            role=role,
+                        )
+                    if configured != peer:
+                        raise ValueError(
+                            f"engine provider {role} backend version {configured!r} "
+                            f"conflicts with BackendDeploymentSpec backend_version={peer!r}"
+                        )
+                raw[name] = version
+        elif (
+            "rank" not in raw
+            and raw.get("num_gpu_blocks") is None
+            and raw.get("state_cache") is None
+            and raw.get("aic_backend") is not None
+        ):
+            from .capacity import _DEFAULT_AIC_SYSTEM
+            from .sweeper.state_snapshot import resolve_hardware_version_alias
+
+            # With no deployment request, a worker pin takes precedence over its policy default.
+            capacity_version = version or raw.get("aic_backend_version") or raw.get("backend_version")
+            roots = raw.get("systems_path")
+            policy = {
+                "system": raw.get("aic_system") or _DEFAULT_AIC_SYSTEM,
+                "backend": deployment.backend,
+                "roots": [roots] if isinstance(roots, str) else roots,
+                "role": role,
+            }
+            if capacity_version is None:
+                from aisim_core.sdk.perf_database import get_version_slots
+
+                from .sweeper.forward_pass_estimator import resolve_systems_paths
+                from .sweeper.kv_estimate import resolve_backend_version
+
+                roots = list(resolve_systems_paths(policy["roots"]))
+                slots = get_version_slots(
+                    policy["system"], deployment.backend, roots, snapshot_backed=True, include_next=False
+                )
+                capacity_version = (
+                    slots["current"]
+                    if slots
+                    else resolve_backend_version(policy["system"], deployment.backend, systems_paths=roots)
+                )
+            elif capacity_version in ("current", "previous", "next"):
+                capacity_version = resolve_hardware_version_alias(capacity_version, **policy)
+            raw = dict(raw)
+            for name in ("aic_backend_version", "backend_version"):
+                if raw.get(name) in ("current", "previous", "next"):
+                    raw[name] = resolve_hardware_version_alias(raw[name], **policy)
+            version = capacity_version
+    worker = _materialize_engine_role(
         deployment.backend,
-        deployment.backend_version,
+        version,
         deployment.parallel_config,
         raw,
         role,
         memory_diagnostics=memory_diagnostics,
+        shared_versions=shared_versions,
     )
+    if capacity_version is not None:
+        shared_versions[role] = capacity_version
+    return worker
 
 
 def _materialize_engine_execution_spec(
@@ -926,8 +1075,54 @@ def _materialize_engine_execution_spec(
         for raw, role in ((raw_prefill, "prefill"), (raw_decode, "decode")):
             if role not in deployment.afd_roles:
                 _reject_role_pipeline_parallelism(deployment.parallel_config, raw, role, deployment.backend)
-        prefill = _materialize_deployment_role(deployment, spec, raw_prefill, "prefill", memory_diagnostics)
-        decode = _materialize_deployment_role(deployment, spec, raw_decode, "decode", memory_diagnostics)
+        # Only skip joint release resolution when both frozen workers
+        # can preserve the same alias without reading a hardware policy.
+        shared_versions = None
+        if (
+            not deployment.backend_version
+            or deployment.backend_version in {"current", "previous", "next"}
+            # Even a literal must come from the timing peer for memory-only capacity:
+            # the local timing catalog may only contain unrelated releases.
+            or (
+                _memory_only_timing(raw_prefill) != _memory_only_timing(raw_decode)
+                and any(
+                    _memory_only_timing(raw) and raw.get("num_gpu_blocks") is None for raw in (raw_prefill, raw_decode)
+                )
+            )
+        ):
+            system = _standalone_forest_system(raw_prefill, deployment.backend_version)
+            if (
+                deployment.afd_roles
+                or not system
+                or system != _standalone_forest_system(raw_decode, deployment.backend_version)
+            ):
+                shared_versions = {}
+        # Timing-bearing peers establish the release before a fixed worker
+        # estimates capacity from its own hardware and that shared release.
+        roles = [("prefill", raw_prefill), ("decode", raw_decode)]
+        if shared_versions is not None:
+            roles.sort(key=lambda item: _memory_only_timing(item[1]))
+        workers = {
+            role: _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics, shared_versions)
+            for role, raw in roles
+        }
+        prefill, decode = workers["prefill"], workers["decode"]
+        if shared_versions:
+            versions = set(shared_versions.values()) - {None}
+            if len(versions) > 1:
+                raise ValueError(
+                    f"split replay requires one concrete backend_version for both roles, got {sorted(versions)}"
+                )
+            # Only generated layouts on fixed, versionless snapshots borrow
+            # their peer's release. The timing config must still restore unknown.
+            if versions and None in shared_versions.values():
+                version = versions.pop()
+                for role, worker, raw in (("prefill", prefill, raw_prefill), ("decode", decode, raw_decode)):
+                    if role in shared_versions and shared_versions[role] is None:
+                        rank = worker["rank"]
+                        rank["native_host_offload"]["kv_layout_id"] = _kv_layout_id(
+                            rank, raw.get("aic_model_path"), worker["tensor_parallel_size"], backend_version=version
+                        )
         _require_parallel_match(
             deployment.parallel_config,
             "prefill_replicas",
@@ -1452,6 +1647,7 @@ def _materialize_engine_role(
     role: str,
     *,
     memory_diagnostics: dict[str, Any] | None = None,
+    shared_versions: dict[str, str | None] | None = None,
 ) -> dict[str, JSONValue]:
     """Materialize one single-rank or attention-DP generalized engine."""
 
@@ -1758,9 +1954,23 @@ def _materialize_engine_role(
             "timing model when nested rank capacity is inferred; set "
             "rank.num_gpu_blocks explicitly or use AIC timing"
         )
+
+    def version_roots(identity):
+        # Canonical capacity lowering can consume the flat deployment root
+        # before a fitted worker resolves its saved release spelling.
+        if roots := identity.get("systems_paths"):
+            return roots
+        for source in (identity, aic_timing_overrides, raw_config):
+            if (root := source.get("systems_path")) is not None:
+                return [root]
+        return None
+
+    versionless_snapshot = False
     if deployment_backend_version:
 
         def resolved_version(value):
+            nonlocal versionless_snapshot
+
             if value not in {"current", "previous", "next"}:
                 return value
             from aisim_core.sdk.perf_database import resolve_query_version
@@ -1768,11 +1978,44 @@ def _materialize_engine_role(
             from .sweeper.forward_pass_estimator import resolve_systems_paths
 
             identity = timing_model.get("config", {}) if isinstance(timing_model, dict) else {}
-            roots = identity.get("systems_paths")
-            if roots is None and identity.get("systems_path") is not None:
-                roots = [identity["systems_path"]]
-            if roots is None and aic_timing_overrides.get("systems_path") is not None:
-                roots = [aic_timing_overrides["systems_path"]]
+            roots = version_roots(identity)
+            from .sweeper.state_snapshot import resolve_hardware_version_alias, saved_snapshot_config
+
+            frozen = is_frozen_forest(identity)
+            saved = saved_snapshot_config(identity.get("estimator_config"))
+            if (
+                (
+                    num_gpu_blocks_is_explicit
+                    or (identity.get("deployment_limits") or {}).get("max_kv_tokens", UNKNOWN_IDENTITY)
+                    != UNKNOWN_IDENTITY
+                )
+                and saved.get("backend_version") == UNKNOWN_IDENTITY
+                and identity.get("backend_version") == UNKNOWN_IDENTITY
+            ):
+                # Explicit or snapshot-recorded capacity needs no version-dependent sizing. Keep the
+                # snapshot identity unknown and let its peer resolve the alias.
+                versionless_snapshot = True
+                return value
+            if (
+                shared_versions is None
+                and frozen
+                and not saved
+                and num_gpu_blocks_is_explicit
+                and not roots
+                and not identity.get("systems_path")
+                and not aic_timing_overrides.get("systems_path")
+                and identity.get("backend_version") == deployment_backend_version == value
+                and aic_timing_overrides.get("backend_version") in (None, value)
+            ):
+                return value
+            if saved or frozen:
+                return resolve_hardware_version_alias(
+                    value,
+                    system=system if identity.get("system") in (None, UNKNOWN_IDENTITY) else identity["system"],
+                    backend=backend,
+                    roots=roots,
+                    role=role,
+                )
             return resolve_query_version(
                 identity.get("system", system),
                 backend,
@@ -1794,8 +2037,18 @@ def _materialize_engine_role(
         if uses_aic_timing:
             timing_config = timing_model.get("config") if isinstance(timing_model, dict) else None
             timing_backend_version = timing_config.get("backend_version") if isinstance(timing_config, dict) else None
+            from aisim_core.sdk.rust_engine_step import _frozen_bound_version
+
+            from .sweeper.state_snapshot import saved_snapshot_config
+
+            restore_alias = False
+            if timing_backend_version in {"current", "previous", "next"}:
+                saved = saved_snapshot_config(timing_config.get("estimator_config"))
+                bound_version = saved.get("backend_version") if saved else _frozen_bound_version(timing_config)
+                restore_alias = bound_version == timing_backend_version
+            restoration_version = timing_backend_version
             timing_backend_version = resolved_version(timing_backend_version)
-            if timing_backend_version is not None:
+            if timing_backend_version is not None and not restore_alias:
                 timing_model = {**timing_model, "config": {**timing_config, "backend_version": timing_backend_version}}
                 rank["timing_model"] = timing_model
             # A regression or learned identity may not know the version, which
@@ -1810,7 +2063,21 @@ def _materialize_engine_role(
                     f"{deployment_backend_version!r}"
                 )
             if timing_backend_version != UNKNOWN_IDENTITY:
-                aic_timing_overrides["backend_version"] = deployment_backend_version
+                aic_timing_overrides["backend_version"] = (
+                    restoration_version if restore_alias else deployment_backend_version
+                )
+
+    if state_cache is not None and uses_aic_timing and isinstance(timing_model, dict):
+        # Manual state geometry skips capacity materialization. Resolve the
+        # request token here, after version selection and before native replay.
+        config = timing_model.get("config") or {}
+        roots = config.get("systems_paths") or ()
+        if any(isinstance(path, str) and path.strip().lower() == "default" for path in roots):
+            from .sweeper.forward_pass_estimator import resolve_systems_paths
+
+            config = {**config, "systems_paths": list(resolve_systems_paths(roots))}
+            timing_model = {**timing_model, "config": config}
+            rank["timing_model"] = timing_model
 
     # Identity and capacity inputs may coexist with a fixed/polynomial timing
     # model. They have already served their non-timing purposes and must not be
@@ -2033,13 +2300,78 @@ def _materialize_engine_role(
             raise ValueError(f"{speculation.kind} speculation requires external AIC timing")
 
     host_offload = rank.get("native_host_offload")
-    if (
+    generated = (
         nested_rank is None
         and isinstance(host_offload, dict)
         and host_offload.get("scope") == "cluster_shared"
         and host_offload.get("kv_layout_id") is None
-    ):
-        rank["native_host_offload"] = {**host_offload, "kv_layout_id": _kv_layout_id(rank, model, tensor_parallel_size)}
+    )
+    # Check both releases even without a shared cache. Nested and explicit-ID
+    # peers contribute their release but never have their layout rewritten.
+    if shared_versions is not None and uses_aic_timing and not deployment_backend_version:
+        from aisim_core.sdk import RustForwardPassPerfModel
+
+        from .estimator_readiness import unready_estimator_message
+
+        timing = rank["timing_model"]
+        memory_fields = {
+            name: value
+            for name, value in timing["config"].items()
+            if name
+            in (
+                "gpu_memory_utilization",
+                "mem_fraction_static",
+                "free_gpu_memory_fraction",
+                "cuda_graph_reserved_bytes",
+            )
+        }
+        config = RustForwardPassPerfModel.normalize_replay_config(
+            {name: value for name, value in timing["config"].items() if name not in memory_fields}, role
+        )
+        # Canonical capacity lowering already selected this identity. Legacy
+        # flat roles with fixed blocks still need their ordinary default selected.
+        # Frozen/saved timing has no operation-root choice to repeat; preserve
+        # its validated restoration spelling without reloading the artifact.
+        from .sweeper.state_snapshot import state_snapshot_reference
+
+        if config.get("backend_version") is None or (
+            config.get("backend_version") in ("current", "previous", "next")
+            and not is_frozen_forest(config)
+            and state_snapshot_reference(config) is None
+        ):
+            model = RustForwardPassPerfModel.best_available(config)
+            try:
+                diagnostics = model.diagnostics()
+            finally:
+                model.close()
+            if diagnostics["readiness"] != "ready":
+                raise ValueError(unready_estimator_message(diagnostics))
+            config = diagnostics["provenance"]["config"]
+        rank["timing_model"] = {**timing, "config": {**config, **memory_fields}}
+        deployment_backend_version = config.get("backend_version")
+        if deployment_backend_version in ("current", "previous", "next"):
+            from .sweeper.state_snapshot import resolve_hardware_version_alias
+
+            deployment_backend_version = resolve_hardware_version_alias(
+                deployment_backend_version,
+                system=system if config.get("system") in (None, UNKNOWN_IDENTITY) else config["system"],
+                backend=backend,
+                roots=version_roots(config),
+                role=role,
+            )
+    if shared_versions is not None and uses_aic_timing and deployment_backend_version:
+        versionless_snapshot |= deployment_backend_version == UNKNOWN_IDENTITY
+        if not versionless_snapshot:
+            shared_versions[role] = deployment_backend_version
+        elif generated:
+            shared_versions[role] = None
+    if generated:
+        rank["native_host_offload"] = {
+            **host_offload,
+            "kv_layout_id": _kv_layout_id(
+                rank, model, tensor_parallel_size, backend_version=deployment_backend_version
+            ),
+        }
 
     timing = rank.get("timing_model", {})
     timing_config = timing.get("config", {}) if isinstance(timing, dict) and timing.get("provider") == "aic" else {}
@@ -2058,7 +2390,9 @@ def _materialize_engine_role(
     }
 
 
-def _kv_layout_id(rank: Mapping[str, JSONValue], model: JSONValue, tensor_parallel_size: int) -> str:
+def _kv_layout_id(
+    rank: Mapping[str, JSONValue], model: JSONValue, tensor_parallel_size: int, *, backend_version: str | None = None
+) -> str:
     """Identity of stored KV bytes: ranks may share a G2 pool only when equal.
 
     Uses the resolved timing identity, so per-worker quantization and attention
@@ -2077,6 +2411,8 @@ def _kv_layout_id(rank: Mapping[str, JSONValue], model: JSONValue, tensor_parall
             for name in ("backend_version", "pp", "dcp", "kvcache_quant_mode", "attention_backend")
         },
     }
+    if backend_version:
+        identity["backend_version"] = backend_version
     return json.dumps({k: v for k, v in identity.items() if v is not None}, sort_keys=True, separators=(",", ":"))
 
 

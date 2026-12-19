@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from functools import cache
+from functools import lru_cache
 from typing import Any
 
 from .config import ENGINE_MODEL_CONTROL_FIELDS, Workload
-from .forward_pass_estimator import resolve_systems_paths
+from .forward_pass_estimator import AliasPolicyRevision, alias_policy_revision, resolve_systems_paths
+from .forward_pass_estimator import hardware_revision as _hardware_revision
 from .kv_estimate import (
     DEFAULT_MEMORY_FRACTION,
     NoGroupedKVCapacity,
@@ -20,7 +21,7 @@ from .kv_estimate import (
     estimate_kv_tokens,
 )
 from .parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
-from .sample import sample_systems_paths
+from .sample import sample_capacity_version, sample_systems_paths
 
 
 class InfeasibleKVCapacity(ValueError):
@@ -50,7 +51,9 @@ class KVLoadResolution:
     role_request_cache_bytes: dict[str, int] = field(default_factory=dict)
 
 
-@cache
+# A snapshot companion and ordinary timing can request the same literal.
+# Never reuse the former's estimate to skip the latter's version gate.
+@lru_cache(maxsize=4096, typed=True)
 def _per_rank_capacity_tokens(
     shape: ParallelShape,
     *,
@@ -67,6 +70,9 @@ def _per_rank_capacity_tokens(
     worker_type: str = "aggregated",
     context_length: int | None = None,
     model_controls: tuple[tuple[str, str | int | bool], ...] = (),
+    policy_revision: AliasPolicyRevision | None = None,
+    systems_generation: int = 0,
+    hardware_revision: tuple[bytes | None, ...] | None = (),
 ) -> int:
     try:
         tokens = estimate_kv_tokens(
@@ -92,12 +98,38 @@ def _per_rank_capacity_tokens(
         # Enumeration must distinguish a rejected build from an estimated
         # capacity. A selected trial still has the historical KV outcome.
         raise InfeasibleKVCapacity(str(exc)) from exc
+    # Check inside the cached call so a racing edit cannot publish a
+    # capacity belonging to a different hardware description.
+    if hardware_revision and hardware_revision != _hardware_revision(hardware_sku, systems_paths):
+        raise InfeasibleKVCapacity("hardware changed while sizing KV capacity; retry the request")
+    if policy_revision is not None and policy_revision != alias_policy_revision(backend_version, systems_paths):
+        raise InfeasibleKVCapacity("version policy changed while sizing KV capacity; retry the request")
     if tokens is None:
         raise InfeasibleKVCapacity(
             f"no KV budget for backend={backend}, shape={shape}, "
             f"max_num_batched_tokens={max_num_tokens}, max_num_seqs={max_batch_size}"
         )
     return tokens
+
+
+def _cuda_graph_controls(sample: dict[str, Any], role: str) -> dict[str, int]:
+    timing = sample.get(f"{role}_timing_model") or {}
+    if timing.get("type") == "external" and timing.get("provider") == "aic":
+        config = timing.get("config")
+        if isinstance(config, dict) and "cuda_graph_reserved_bytes" in config:
+            return {"cuda_graph_reserved_bytes": config["cuda_graph_reserved_bytes"]}
+    return {}
+
+
+def _load_roots(sample: dict[str, Any], role: str, resolved: dict[str, Any]) -> tuple[str, ...]:
+    roots = resolved.get("systems_paths")
+    if not roots and resolved.get("systems_path"):
+        roots = [resolved["systems_path"]]
+    # An estimator pins a concrete directory. Re-expansion can exchange an
+    # explicit default for an unrelated environment root.
+    if roots and (sample.get("forward_pass_estimators") or {}).get(role):
+        return tuple(roots)
+    return resolve_systems_paths(roots or sample_systems_paths(sample, role))
 
 
 def _role_capacity_tokens(
@@ -109,6 +141,7 @@ def _role_capacity_tokens(
 ) -> int:
     """Aggregate scheduler-visible KV tokens across attention-DP ranks and replicas."""
     from ..config.engine import resolve_block_size
+    from .state_snapshot import is_frozen_forest, state_snapshot_reference
 
     block_size = resolve_block_size(sample["backend"], sample[f"{role}_block_size"])
     if block_size <= 0:
@@ -117,7 +150,10 @@ def _role_capacity_tokens(
     if fixed_blocks is not None:
         per_rank_tokens = int(fixed_blocks) * block_size
     else:
-        resolved = sample.get("forward_pass_estimators", {}).get(role, {}).get("config")
+        estimators = sample.get("forward_pass_estimators") or {}
+        resolved = estimators.get(role, {}).get("config")
+        peer = "decode" if role == "prefill" else "prefill"
+        peer_config = (estimators.get(peer) or {}).get("config")
         if resolved is None:
             timing = sample.get(f"{role}_timing_model")
             if isinstance(timing, dict) and timing.get("type") == "external" and timing.get("provider") == "aic":
@@ -126,11 +162,22 @@ def _role_capacity_tokens(
                     raise ValueError(f"{role} external AIC timing config must be a mapping")
             else:
                 resolved = {}
-        roots = resolved.get("systems_paths")
-        if not roots and resolved.get("systems_path"):
-            roots = [resolved["systems_path"]]
-        if not roots:
-            roots = sample_systems_paths(sample, role)
+        from ..capacity import _recorded_kv_blocks
+
+        # Replay prefers a fitted identity's recorded per-rank capacity over
+        # GPU-memory estimates. Price the same whole blocks before scaling.
+        recorded = _recorded_kv_blocks(resolved, {"block_size": block_size})
+        if recorded is not None:
+            return recorded * block_size * config.shape.dp * config.replicas
+        paths = _load_roots(sample, role, resolved)
+        version = resolved.get("backend_version") or backend_version
+        if version in ("current", "previous", "next") and (
+            state_snapshot_reference(resolved) is not None or is_frozen_forest(resolved)
+        ):
+            # Restoration keeps the saved spelling. Capacity consumes the
+            # deployment release already validated against that snapshot.
+            version = backend_version
+        version = sample_capacity_version(sample, role, version, peer_config)
         profile = resolved.get("fpm_profile", sample.get("fpm_profile"))
         model_controls = {
             name: resolved.get(name, sample.get(name))
@@ -138,6 +185,7 @@ def _role_capacity_tokens(
             if resolved.get(name, sample.get(name)) is not None
             and not (name == "enable_eplb" and resolved.get(name, sample.get(name)) is False)
         }
+        model_controls.update(_cuda_graph_controls(sample, role))
         vision = sample.get(f"{role}_vision")
         if vision is not None:
             # The runtime deducts the tower weights and the embedding cache from the
@@ -147,13 +195,31 @@ def _role_capacity_tokens(
                 reserved_bytes=int(vision["cache_mib"]) << 20,
                 encoder_parallel=str(vision["encoder_parallel"]),
             )
-        per_rank_tokens = _per_rank_capacity_tokens(
+        from aisim_core.sdk.perf_database import _SYSTEMS_CACHE_GENERATION
+
+        hardware = str(resolved.get("system", sample.get(f"{role}_hardware_sku") or sample["hardware_sku"]))
+        if state_snapshot_reference(resolved) is not None or is_frozen_forest(resolved):
+            from aisim_core.sdk.perf_database import hardware_capacity_paths
+
+            paths = tuple(hardware_capacity_paths(hardware, paths))
+        revision = _hardware_revision(hardware, paths)
+        # With multiple roots a new exact table can change the selected
+        # hardware even if neither the YAML nor the version policy changed.
+        capacity = (
+            _per_rank_capacity_tokens
+            if revision is not None and len(paths) <= 1
+            else _per_rank_capacity_tokens.__wrapped__
+        )
+        per_rank_tokens = capacity(
             config.shape,
             model_name=str(resolved.get("model", resolved.get("model_path", sample["model_name"]))),
-            hardware_sku=str(resolved.get("system", sample.get(f"{role}_hardware_sku") or sample["hardware_sku"])),
+            hardware_sku=hardware,
             backend=str(resolved.get("backend", sample["backend"])),
-            backend_version=resolved.get("backend_version") or backend_version,
-            systems_paths=resolve_systems_paths(roots),
+            backend_version=version,
+            systems_paths=paths,
+            policy_revision=alias_policy_revision(version, paths),
+            systems_generation=_SYSTEMS_CACHE_GENERATION,
+            hardware_revision=revision,
             max_num_tokens=int(sample[f"{role}_max_num_batched_tokens"]),
             max_batch_size=int(sample[f"{role}_max_num_seqs"]),
             memory_fraction=float(
@@ -223,15 +289,13 @@ def _role_grouped_budget(
         return None
     if sample.get(f"{role}_num_gpu_blocks") is not None:
         raise ValueError("grouped FPM cache requires replay without fixed scalar blocks")
-    roots = resolved.get("systems_paths")
-    if not roots and resolved.get("systems_path"):
-        roots = [resolved["systems_path"]]
     controls = {
         name: resolved.get(name, sample.get(name))
         for name in ENGINE_MODEL_CONTROL_FIELDS
         if resolved.get(name, sample.get(name)) is not None
         and not (name == "enable_eplb" and resolved.get(name, sample.get(name)) is False)
     }
+    controls.update(_cuda_graph_controls(sample, role))
     try:
         budget = estimate_grouped_cache_budget(
             shape,
@@ -251,7 +315,7 @@ def _role_grouped_budget(
                 if sample.get(f"{role}_gpu_memory_utilization") is not None
                 else DEFAULT_MEMORY_FRACTION
             ),
-            systems_paths=list(resolve_systems_paths(roots or sample_systems_paths(sample, role))),
+            systems_paths=list(_load_roots(sample, role, resolved)),
             model_controls=controls,
             nextn=int(resolved.get("nextn", sample.get("aic_nextn")) or 0),
         )

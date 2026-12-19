@@ -68,7 +68,7 @@ from aisim_core.sdk.models.helpers import (
 )
 from aisim_core.sdk.operations import FPMForwardOp
 from aisim_core.sdk.operations.base import Operation
-from aisim_core.sdk.perf_database import load_system_spec
+from aisim_core.sdk.perf_database import _bound_hardware_load, load_system_spec
 
 PerOpValue = tuple[str, float, float, str]
 _MoeCommFallbackPayload = tuple[str, str, int, int, int, int]
@@ -351,7 +351,9 @@ def _literal_backend_version(
         return str(resolved)
     from aisim_core.sdk import perf_database
 
-    slots = perf_database.get_version_slots(system, backend, systems_paths=systems_path)
+    # Only check whether a policy applies. resolve_query_version handles next
+    # when the caller actually requests it.
+    slots = perf_database.get_version_slots(system, backend, systems_paths=systems_path, include_next=False)
     if slots is None:
         return (
             backend_version
@@ -780,16 +782,22 @@ def compile_engine(
         apply_nextn(model_config, nextn)
     except (ValueError, TypeError, KeyError) as exc:
         raise InvalidEngineConfigurationError(str(exc)) from exc
+    afd_hardware = None
     if afd_pool_role is not None:
         from aisim_core.sdk.models.afd import _resolve_afd_execution_quantization
+        from aisim_core.sdk.perf_database import (
+            _normalize_systems_paths,
+            _read_system_spec_from_paths,
+            get_systems_paths,
+        )
 
         try:
-            _resolve_afd_execution_quantization(
-                model_config,
-                model_path,
-                load_system_spec(system, systems_path),
-                backend_name=backend,
+            # Read the current revision once for both quantization and MLA.
+            afd_hardware = _read_system_spec_from_paths(
+                tuple(_normalize_systems_paths(systems_path)) if systems_path else tuple(get_systems_paths()),
+                system,
             )
+            _resolve_afd_execution_quantization(model_config, model_path, afd_hardware, backend_name=backend)
         except (ValueError, RuntimeError) as exc:
             raise InvalidEngineConfigurationError(
                 f"AFD {afd_pool_role.upper()} pool on {system!r}, requested "
@@ -810,14 +818,23 @@ def compile_engine(
     literal_version = _literal_backend_version(system, backend, backend_version, systems_path, None)
     if backend == "sglang" and literal_version == "0.5.14":
         resolve_sglang_mla_compute(
-            model_config, model_path, backend, literal_version, load_system_spec(system, systems_path)
+            model_config,
+            model_path,
+            backend,
+            literal_version,
+            afd_hardware if afd_hardware is not None else load_system_spec(system, systems_path),
         )
     if (
         backend == "trtllm"
         and model_config.forward_model != "fpm"
         and model_config.fmha_quant_mode == common.FMHAQuantMode.bfloat16
     ):
-        resolve_trtllm_mla_compute(model_config, model_path, backend, load_system_spec(system, systems_path))
+        resolve_trtllm_mla_compute(
+            model_config,
+            model_path,
+            backend,
+            afd_hardware if afd_hardware is not None else load_system_spec(system, systems_path),
+        )
     database = _maybe_load_database(
         system,
         backend,
@@ -1188,7 +1205,11 @@ def build_database_probe_spec_json(
         # get_database returned as valid must stay valid through the probe
         # handle (table views, ad-hoc op-list evaluation).
         "tolerate_dirless_version": bool(getattr(database, "dirless_next_load", False)),
-        "extra": {},
+        "extra": {
+            "hardware_identity": getattr(database, "_hardware_identity", ""),
+            "missing_exact_data": str(bool(getattr(database, "_missing_exact_data", False))).lower(),
+            "data_revision": str(getattr(database, "_data_revision", ())),
+        },
     }
     spec = {
         "schema_version": ENGINE_SPEC_SCHEMA_VERSION,
@@ -1258,7 +1279,9 @@ def _probe_handle_from_key(key: str, systems_path: str | None) -> EngineHandle:
     eviction levers govern every pinned Rust perf-DB load."""
     handle = _PROBE_HANDLE_CACHE.get(key)
     if handle is None:
-        handle = EngineHandle(aisim_core.engine_spec_bincode_from_json(key), systems_path=systems_path)
+        config = json.loads(key)["engine"]
+        with _bound_hardware_load(systems_path, config["system_name"], config["extra"]["hardware_identity"]):
+            handle = EngineHandle(aisim_core.engine_spec_bincode_from_json(key), systems_path=systems_path)
         while len(_PROBE_HANDLE_CACHE) >= _PROBE_HANDLE_CACHE_MAX:
             _PROBE_HANDLE_CACHE.pop(next(iter(_PROBE_HANDLE_CACHE)))
         _PROBE_HANDLE_CACHE[key] = handle
@@ -1394,9 +1417,12 @@ class EngineHandle:
         lists — see :func:`build_database_probe_spec_json`). Serves ad-hoc
         op-list evaluation only (``evaluate_ops_json`` /
         ``evaluate_ops_sol_json``); the whole-run methods return zeros."""
+        if systems_path is None and getattr(database, "_hardware_identity", None):
+            systems_path = os.fspath(database.systems_root)
         spec_json = build_database_probe_spec_json(database, systems_path=systems_path)
         spec_bytes = aisim_core.engine_spec_bincode_from_json(spec_json)
-        return cls(spec_bytes, systems_path=systems_path)
+        with _bound_hardware_load(systems_path, database.system, getattr(database, "_hardware_identity", None)):
+            return cls(spec_bytes, systems_path=systems_path)
 
     @property
     def spec_bytes(self) -> bytes:

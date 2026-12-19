@@ -103,10 +103,17 @@ def materialize_aic_num_gpu_blocks(
     lowered = dict(raw)
     timing = lowered.get("timing_model")
     timing_system_roots = None
+    graph_reservation = lowered.get("cuda_graph_reserved_bytes", 0)
     if isinstance(timing, dict) and timing.get("type") == "external" and timing.get("provider") == "aic":
         authored = timing.get("config")
         if not isinstance(authored, dict):
             raise ValueError("external AIC timing config must be a mapping")
+        # Replay keeps legacy AIC controls nested. Both spellings reserve
+        # the same rank-local memory even when no estimator is constructed.
+        if "cuda_graph_reserved_bytes" in authored:
+            if "cuda_graph_reserved_bytes" in lowered and authored["cuda_graph_reserved_bytes"] != graph_reservation:
+                raise ValueError("cuda_graph_reserved_bytes conflicts with canonical timing configuration")
+            graph_reservation = authored["cuda_graph_reserved_bytes"]
         timing_system_roots = authored.get("systems_paths")
         if not timing_system_roots and authored.get("systems_path") is not None:
             timing_system_roots = [authored["systems_path"]]
@@ -232,7 +239,9 @@ def materialize_aic_num_gpu_blocks(
                 if resolved.get(name) is not None and not (name == "enable_eplb" and resolved[name] is False):
                     lowered[f"aic_{name}"] = resolved[name]
             if resolved["systems_paths"]:
-                lowered["systems_path"] = resolved["systems_paths"][0]
+                from aisim_core.sdk.perf_database import hardware_capacity_paths
+
+                lowered["systems_path"] = hardware_capacity_paths(resolved["system"], resolved["systems_paths"])[0]
             for name, value in memory_fields.items():
                 if name in lowered and lowered[name] != value:
                     raise ValueError(f"{name} conflicts with canonical timing configuration")
@@ -254,7 +263,7 @@ def materialize_aic_num_gpu_blocks(
     if attention_dp is not None and dp > 1:
         lowered["dp_size"] = dp
 
-    if _materialize_profile_cache_groups(lowered, memory_diagnostics):
+    if _materialize_profile_cache_groups(lowered, memory_diagnostics, graph_reservation=graph_reservation):
         return finish_lowering(lowered)
     if lowered.get("num_gpu_blocks") is not None:
         return finish_lowering(lowered)
@@ -271,6 +280,55 @@ def materialize_aic_num_gpu_blocks(
         raise ValueError("AIC KV cache capacity estimation requires aic_model_path in engine args")
 
     capacity_systems_path = lowered.get("systems_path")
+    capacity_version = lowered.get("aic_backend_version")
+    if capacity_version is None:
+        capacity_version = lowered.get("backend_version")
+    from .sweeper.state_snapshot import is_frozen_forest, resolve_hardware_version_alias
+
+    if (
+        capacity_version in ("current", "previous", "next")
+        and isinstance(timing, dict)
+        and is_frozen_forest(timing.get("config") or {})
+    ):
+        # Frozen timing keeps its identity-bound alias. Capacity only needs
+        # the concrete policy release, including on hardware-only roots.
+        capacity_version = resolve_hardware_version_alias(
+            capacity_version,
+            system=lowered.get("aic_system") or _DEFAULT_AIC_SYSTEM,
+            backend=backend,
+            roots=timing_system_roots
+            or ([capacity_systems_path] if isinstance(capacity_systems_path, str) else capacity_systems_path),
+            role=lowered.get("worker_type", "aggregated"),
+        )
+        # A restored alias is a timing identity, not a replacement for
+        # the concrete deployment version passed to this materializer.
+        deployment = raw.get("aic_backend_version") or raw.get("backend_version")
+        if deployment and deployment not in ("current", "previous", "next", UNKNOWN_IDENTITY):
+            if deployment != capacity_version:
+                raise ValueError(
+                    f"frozen backend version resolves to {capacity_version!r}, conflicts with deployment {deployment!r}"
+                )
+            capacity_version = deployment
+    if isinstance(timing, dict) and timing.get("type") in ("fixed", "polynomial"):
+        from aisim_core.sdk.perf_database import get_version_slots
+
+        from .sweeper.forward_pass_estimator import resolve_systems_paths
+
+        # An explicit default has already been expanded by the caller.
+        if capacity_systems_path is None:
+            capacity_systems_path = list(resolve_systems_paths(None))
+        # The worker supplies its own timings. Hardware and policy suffice for
+        # sizing even when this root has no operation tables for the backend.
+        if capacity_version in (None, "current", "previous", "next"):
+            slots = get_version_slots(
+                lowered.get("aic_system") or _DEFAULT_AIC_SYSTEM,
+                backend,
+                capacity_systems_path,
+                snapshot_backed=True,
+                include_next=capacity_version == "next",
+            )
+            if slots:
+                capacity_version = slots.get(capacity_version or "current", capacity_version)
     if timing_system_roots and canonical_result is None:
         from .sweeper.forward_pass_estimator import resolve_systems_paths
 
@@ -278,7 +336,11 @@ def materialize_aic_num_gpu_blocks(
         if resolved_roots:
             # Native timing gives systems_paths precedence over systems_path;
             # canonical lowering has already pinned the selected root above.
-            capacity_systems_path = resolved_roots[0]
+            from aisim_core.sdk.perf_database import hardware_capacity_paths
+
+            capacity_systems_path = hardware_capacity_paths(
+                lowered.get("aic_system") or _DEFAULT_AIC_SYSTEM, resolved_roots
+            )[0]
 
     speculative_profile_kwargs = {}
     if lowered.get("aic_fpm_profile") is not None:
@@ -323,11 +385,7 @@ def materialize_aic_num_gpu_blocks(
         gpu_memory_utilization=lowered.get("gpu_memory_utilization"),
         mem_fraction_static=lowered.get("mem_fraction_static"),
         free_gpu_memory_fraction=lowered.get("free_gpu_memory_fraction"),
-        backend_version=(
-            lowered.get("aic_backend_version")
-            if lowered.get("aic_backend_version") is not None
-            else lowered.get("backend_version")
-        ),
+        backend_version=capacity_version,
         pp_size=(lowered.get("aic_pp_size") if lowered.get("aic_pp_size") is not None else 1),
         moe_tp_size=lowered.get("aic_moe_tp_size"),
         moe_ep_size=lowered.get("aic_moe_ep_size"),
@@ -345,7 +403,7 @@ def materialize_aic_num_gpu_blocks(
             if lowered.get(f"aic_{name}") is not None
         },
         systems_path=capacity_systems_path,
-        cuda_graph_reserved_bytes=lowered.get("cuda_graph_reserved_bytes", 0),
+        cuda_graph_reserved_bytes=graph_reservation,
         **(
             {"fpm_profile": lowered["aic_fpm_profile"], "worker_type": lowered.get("worker_type", "aggregated")}
             if lowered.get("aic_fpm_profile") is not None
@@ -361,7 +419,9 @@ def materialize_aic_num_gpu_blocks(
     return finish_lowering(lowered)
 
 
-def _materialize_profile_cache_groups(raw: dict[str, Any], diagnostics: dict[str, Any] | None) -> bool:
+def _materialize_profile_cache_groups(
+    raw: dict[str, Any], diagnostics: dict[str, Any] | None, *, graph_reservation: int
+) -> bool:
     """Transport the canonical grouped byte budget without a scalar capacity."""
     profile = raw.get("aic_fpm_profile")
     if profile is None:
@@ -412,7 +472,7 @@ def _materialize_profile_cache_groups(raw: dict[str, Any], diagnostics: dict[str
         context_length=raw.get("max_model_len"),
         memory_fraction_kind="of_total",
         memory_fraction_value=raw.get("gpu_memory_utilization", DEFAULT_GPU_MEMORY_UTILIZATION),
-        cuda_graph_reserved_bytes=raw.get("cuda_graph_reserved_bytes", 0),
+        cuda_graph_reserved_bytes=graph_reservation,
         systems_path=raw.get("systems_path"),
         fpm_profile=profile,
         nextn=depth,

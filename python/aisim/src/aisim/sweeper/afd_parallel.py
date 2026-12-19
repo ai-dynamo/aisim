@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
@@ -532,8 +532,10 @@ def _validate_pinned(config: AFDSearchConfig) -> tuple[AFDTopology, ...]:
     return tuple(candidates)
 
 
-def enumerate_afd_topologies(config: AFDSearchConfig) -> AFDEnumeration:
-    """Enumerate pinned or searched AFD shapes in deterministic order."""
+def enumerate_afd_topologies(
+    config: AFDSearchConfig, *, candidate_filter: Callable[[AFDTopology], bool] | None = None
+) -> AFDEnumeration:
+    """Enumerate AFD shapes, counting only selectable layouts toward the limit."""
 
     validate_afd_routing_location(config.routing_location)
     for a_tp_size in config.a_tp_size_candidates:
@@ -550,10 +552,17 @@ def enumerate_afd_topologies(config: AFDSearchConfig) -> AFDEnumeration:
     }
     if config.pinned_topologies:
         pinned = _validate_pinned(config)
+        if candidate_filter is not None:
+            count = len(pinned)
+            pinned = tuple(t for t in pinned if candidate_filter(t))
+            rejections["candidate_filter"] = count - len(pinned)
         if not pinned:
             raise AFDInfeasible(
                 AFDReasonCategory.NO_FEASIBLE_TOPOLOGY,
-                "pinned_topologies did not contain a usable AFD topology",
+                "candidate_filter rejected all pinned AFD topologies"
+                if rejections.get("candidate_filter")
+                else "pinned_topologies did not contain a usable AFD topology",
+                provenance={"rejection_counts": dict(rejections)},
             )
         return AFDEnumeration(
             candidates=pinned,
@@ -616,23 +625,25 @@ def enumerate_afd_topologies(config: AFDSearchConfig) -> AFDEnumeration:
                             if num_microbatches > batch_size_per_a_replica:
                                 rejections["microbatch_geometry"] += 1
                                 continue
-                            candidates.append(
-                                AFDTopology(
-                                    n_a_nodes=n_a_nodes,
-                                    n_f_nodes=n_f_nodes,
-                                    gpus_per_node=config.gpus_per_node,
-                                    f_gpus_per_node=config.f_gpus_per_node,
-                                    a_tp_size=a_tp_size,
-                                    batch_size_per_a_replica=batch_size_per_a_replica,
-                                    f_moe_ep_size=ep,
-                                    num_microbatches=num_microbatches,
-                                    pipeline_layout=config.pipeline_layout,
-                                    comm_overhead_factor=config.comm_overhead_factor,
-                                    routing_location=config.routing_location,
-                                    is_moe=config.is_moe,
-                                    num_experts=config.num_experts,
-                                )
+                            topology = AFDTopology(
+                                n_a_nodes=n_a_nodes,
+                                n_f_nodes=n_f_nodes,
+                                gpus_per_node=config.gpus_per_node,
+                                f_gpus_per_node=config.f_gpus_per_node,
+                                a_tp_size=a_tp_size,
+                                batch_size_per_a_replica=batch_size_per_a_replica,
+                                f_moe_ep_size=ep,
+                                num_microbatches=num_microbatches,
+                                pipeline_layout=config.pipeline_layout,
+                                comm_overhead_factor=config.comm_overhead_factor,
+                                routing_location=config.routing_location,
+                                is_moe=config.is_moe,
+                                num_experts=config.num_experts,
                             )
+                            if candidate_filter is not None and not candidate_filter(topology):
+                                rejections["candidate_filter"] = rejections.get("candidate_filter", 0) + 1
+                                continue
+                            candidates.append(topology)
                             if len(candidates) > config.max_candidates:
                                 raise AFDInfeasible(
                                     AFDReasonCategory.CANDIDATE_LIMIT,
@@ -651,7 +662,9 @@ def enumerate_afd_topologies(config: AFDSearchConfig) -> AFDEnumeration:
     if not candidates:
         raise AFDInfeasible(
             AFDReasonCategory.NO_FEASIBLE_TOPOLOGY,
-            "AFD search produced no valid topology; check GPU budget, TP/EP divisibility, "
+            "candidate_filter rejected all geometrically valid AFD topologies"
+            if rejections.get("candidate_filter")
+            else "AFD search produced no valid topology; check GPU budget, TP/EP divisibility, "
             "A:F ratio, and microbatch filters",
             provenance={"rejection_counts": dict(rejections)},
         )

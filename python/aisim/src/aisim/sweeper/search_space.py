@@ -24,6 +24,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from functools import cache
 from heapq import merge
+from pathlib import Path
 from typing import Any
 
 from aisim.config.engine import PREFILL_INTERVAL_FIELDS
@@ -38,11 +39,12 @@ from .afd_parallel import (
     enumerate_afd_topologies,
     validate_afd_model,
 )
-from .config import ENGINE_MODEL_CONTROL_FIELDS, SmartSearchConfig
+from .config import ENGINE_MODEL_CONTROL_FIELDS, ExternalSnapshotVersionConflict, SmartSearchConfig
 from .kv_estimate import NoPerfDatabase, ShapeTokenEstimates, resolve_backend_version
 from .model_hw import (
     FixedCapacityResolver,
     NoViableParallelConfig,
+    _block_capacity,
     _profile_parallel_configs,
     parallel_configs_for,
     resolve_model_hardware,
@@ -452,21 +454,69 @@ def _runner_supports_parallel_config(
     )
 
 
-def _engine_memory_kwargs(search_space):
+def _engine_memory_kwargs(search_space, role="agg"):
     model_controls = {
         name: getattr(search_space, name)
         for name in ENGINE_MODEL_CONTROL_FIELDS
         if getattr(search_space, name) not in (None, False)
     }
+    external = getattr(search_space, f"{role}_timing_model") or {}
+    timing = (
+        external.get("config") if external.get("type") == "external" and external.get("provider") == "aic" else None
+    )
+    if isinstance(timing, dict) and timing:
+        from .forward_pass_estimator import replay_memory_controls
+        from .state_snapshot import saved_snapshot_config, state_snapshot_reference
+
+        # Read the saved memory controls before choosing a deployment release.
+        # Restoring a snapshot here would compare a still-unresolved alias.
+        if state_snapshot_reference(timing) is not None:
+            normalized = saved_snapshot_config(timing.get("estimator_config"))
+        else:
+            normalized = replay_memory_controls(timing, "aggregated" if role == "agg" else role)
+        for name in ENGINE_MODEL_CONTROL_FIELDS:
+            if normalized.get(name) not in (None, False):
+                model_controls[name] = normalized[name]
+    reservation = search_space.cuda_graph_reserved_bytes_for(role)
+    if reservation:
+        model_controls["cuda_graph_reserved_bytes"] = reservation
     return {
         **({"model_controls": model_controls} if model_controls else {}),
         **({"nextn": search_space.aic_nextn} if search_space.aic_nextn else {}),
     }
 
 
+def _uses_worker_hardware(search_space, role):
+    from .state_snapshot import state_snapshot_reference
+
+    timing = getattr(search_space, f"{role}_timing_model") or {}
+    return (
+        search_space.state_snapshot_role(role) is not None
+        or timing.get("type") in ("fixed", "polynomial")
+        or (
+            timing.get("type") == "external"
+            and timing.get("provider") == "aic"
+            and state_snapshot_reference(timing.get("config")) is not None
+        )
+    )
+
+
 def _estimator_root_kwargs(search_space, role, backend):
-    paths = search_space.systems_paths_for(role)
-    from .forward_pass_estimator import resolve_systems_paths
+    paths = search_space.hardware_paths_for(role)
+    from .forward_pass_estimator import policy_systems_paths, resolve_systems_paths
+
+    if _uses_worker_hardware(search_space, role):
+        # Memory-only workers and restored snapshots use their own hardware.
+        # Operation-data pins select timing sources, not these capacity roots.
+        if paths is None and getattr(search_space, f"{role}_num_gpu_blocks") is not None:
+            timing = getattr(search_space, f"{role}_timing_model") or {}
+            # A versionless external companion can use offline topology.
+            # Planner snapshots still need the selected dataset for transfer sizing.
+            if timing.get("type") in ("fixed", "polynomial") or (
+                timing.get("type") == "external" and (timing.get("config") or {}).get("backend_version") == "unknown"
+            ):
+                return {"systems_paths": list(policy_systems_paths(None, "current"))}
+        return {"systems_paths": list(resolve_systems_paths(paths))}
 
     controls = search_space.role_estimator_controls.get(role, {})
     dataset_config = {
@@ -485,31 +535,72 @@ def _estimator_root_kwargs(search_space, role, backend):
     return {"systems_paths": list(resolve_systems_paths(paths, dataset_config=dataset_config))}
 
 
-def _role_runtime(search_space, backend: str, role: str) -> tuple[int, int, float, int | None]:
+def _capacity_root_kwargs(search_space, role, backend):
+    return _capacity_hardware_roots(search_space, role, _estimator_root_kwargs(search_space, role, backend))
+
+
+def _capacity_hardware_roots(search_space, role, roots):
+    if _uses_worker_hardware(search_space, role) or _frozen_estimator(search_space, role):
+        from aisim_core.sdk.perf_database import hardware_capacity_paths
+
+        roots = {"systems_paths": hardware_capacity_paths(search_space.hardware_sku_for(role), roots["systems_paths"])}
+    return roots
+
+
+def _role_runtime(
+    search_space, backend: str, role: str, *, for_capacity: bool = False
+) -> tuple[int, int, float, int | None]:
     token_name = f"{role}_max_num_batched_tokens"
     sequence_name = f"{role}_max_num_seqs"
     tokens = getattr(search_space, token_name)
     sequences = getattr(search_space, sequence_name)
     memory = getattr(search_space, f"{role}_gpu_memory_utilization")
-    block_size = getattr(search_space, f"{role}_block_size")
     blocks = getattr(search_space, f"{role}_num_gpu_blocks")
     memory_values = memory if isinstance(memory, list) else [memory]
-    concrete_memory = [float(value) for value in memory_values if value is not None]
     default_memory = 0.88 if backend == "sglang" else 0.9
-    block_values = block_size if isinstance(block_size, list) else [block_size]
-    concrete_blocks = [int(value) for value in block_values if value is not None]
-    fixed_tokens = int(blocks) * min(concrete_blocks) if blocks is not None and concrete_blocks else None
+    fixed_tokens = int(blocks) * _largest_block_size(search_space, role, backend) if blocks is not None else None
+    timing = getattr(search_space, f"{role}_timing_model") or {}
+    config = timing.get("config")
+    if (
+        fixed_tokens is None
+        and timing.get("type") == "external"
+        and timing.get("provider") == "aic"
+        and isinstance(config, dict)
+    ):
+        from ..capacity import _recorded_kv_blocks
+        from .model_hw import _block_capacity
+
+        sizes = _capacity_block_sizes(search_space, role, backend)
+        # Read and validate the recorded raw token bound independently of a
+        # trial's page size. Enumeration is existential over the whole domain;
+        # exact trials still reject a page larger than the recorded pool.
+        recorded = _recorded_kv_blocks(config, {"block_size": 1})
+        if recorded is not None:
+            fixed_tokens = _block_capacity(recorded, sizes)
+
+    # Keep a shape if any scheduler reservation can fit. The trial
+    # pins both limits before repeating the whole-block capacity check.
+    minimum = for_capacity and search_space.fpm_profile is None
+
+    def limit(name, values):
+        if bounds := search_space.engine_integer_log_ranges.get(name):
+            return int(bounds[0 if minimum else 1])
+        return int(min(values) if minimum else max(values))
+
     return (
-        int(search_space.engine_integer_log_ranges.get(token_name, [0, max(tokens)])[1]),
-        int(search_space.engine_integer_log_ranges.get(sequence_name, [0, max(sequences)])[1]),
-        min(concrete_memory) if concrete_memory else default_memory,
+        limit(token_name, tokens),
+        limit(sequence_name, sequences),
+        search_space.engine_float_ranges.get(
+            f"{role}_gpu_memory_utilization",
+            [0, max(default_memory if value is None else float(value) for value in memory_values)],
+        )[1],
         fixed_tokens,
     )
 
 
 def _runtime_by_role(search_space, backend: str, mode: str) -> dict[str, tuple[int, int, float, int | None]]:
     roles = ("agg",) if mode == "agg" else ("prefill", "decode")
-    return {role: _role_runtime(search_space, backend, role) for role in roles}
+    return {role: _role_runtime(search_space, backend, role, for_capacity=True) for role in roles}
 
 
 def _context_by_role(search_space, mode: str, max_seq_len: int | None) -> dict[str, int] | None:
@@ -523,6 +614,583 @@ def _context_by_role(search_space, mode: str, max_seq_len: int | None) -> dict[s
         elif max_seq_len is not None:
             result[role] = max_seq_len
     return result or None
+
+
+def _has_external_data_timing(search_space, roles) -> bool:
+    """External timing selects its own release, including its root's default."""
+    return any(
+        search_space.external_data_config(role) is not None for role in roles if role not in search_space.afd_roles
+    )
+
+
+def _prune_snapshot_branch(search_space, roles) -> bool:
+    # A forced split has no competing branch. Keep the candidate so the
+    # resolver can report both disagreeing versions instead of a GPU error.
+    if len(search_space.deployment_mode) == len(search_space.backend) == 1:
+        return False
+    return any(
+        search_space.state_snapshot_role(role) is not None or role in search_space._external_snapshot_versions
+        for role in roles
+    )
+
+
+def _frozen_estimator(space, role):
+    from .state_snapshot import is_frozen_forest
+
+    timing = getattr(space, f"{role}_timing_model") or {}
+    return is_frozen_forest(space.role_estimator_controls.get(role, {})) or (
+        timing.get("type") == "external"
+        and timing.get("provider") == "aic"
+        and isinstance(timing.get("config"), dict)
+        and is_frozen_forest(timing["config"])
+    )
+
+
+def _defer_capacity_to_ordinary_peer(search_space, role: str, backend: str) -> bool:
+    """Ordinary timing selects the roots/release before either pool is sized."""
+    requested = search_space.requested_backend_version(backend)
+    roles = ("agg",) if role == "agg" else ("prefill", "decode")
+    if (
+        search_space.afd_roles
+        and role in ("prefill", "decode")
+        and ("decode" if role == "prefill" else "prefill") in search_space.afd_roles
+        and role not in search_space.afd_roles
+        and getattr(search_space, f"{role}_num_gpu_blocks") is None
+        and (getattr(search_space, f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
+        and requested in (None, "current", "previous", "next")
+    ):
+        return True
+    # An ordinary peer may select a pinned default even when the
+    # memory-only worker has no local operation tables.
+    if (
+        requested is None
+        and (peer := _capacity_peer(search_space, role)) is not None
+        and search_space.state_snapshot_role(peer) is None
+        and getattr(search_space, f"{peer}_timing_model") is None
+    ):
+        return getattr(search_space, f"{role}_num_gpu_blocks") is None
+    if requested not in ("current", "previous", "next"):
+        if not _has_external_data_timing(search_space, roles):
+            return False
+        # A literal still needs timing selection across roots. Once selection
+        # pins one root and a literal, size it directly rather than deferring
+        # the selected space recursively.
+        if requested is not None and not any(
+            search_space.external_data_config(other) is not None
+            and len(_estimator_root_kwargs(search_space, other, backend)["systems_paths"]) > 1
+            for other in roles
+        ):
+            return False
+    if getattr(search_space, f"{role}_num_gpu_blocks") is not None:
+        return False
+    snapshot = search_space.state_snapshot_role(role)
+    if snapshot is not None and snapshot.identity.get("backend_version") not in (None, "unknown"):
+        return False
+    custom = snapshot is not None or getattr(search_space, f"{role}_timing_model") is not None
+    if role == "agg":
+        if search_space.external_data_config(role) is not None:
+            return True
+        return not custom and len(_estimator_root_kwargs(search_space, role, backend)["systems_paths"]) > 1
+    return any(
+        other not in search_space.afd_roles
+        and (
+            getattr(search_space, f"{other}_timing_model") is None
+            or (
+                (getattr(search_space, f"{other}_timing_model") or {}).get("type") == "external"
+                and (getattr(search_space, f"{other}_timing_model") or {}).get("provider") == "aic"
+            )
+        )
+        and search_space.state_snapshot_role(other) is None
+        and (custom or len(_estimator_root_kwargs(search_space, other, backend)["systems_paths"]) > 1)
+        for other in ("prefill", "decode")
+    )
+
+
+def _saved_capacity_version(search_space, role: str, backend: str) -> str | None:
+    snapshot = search_space.state_snapshot_role(role)
+    saved = snapshot.identity.get("backend_version") if snapshot is not None else None
+    controls = search_space.role_estimator_controls.get(role, {})
+    roots = controls.get("systems_paths", search_space.systems_paths)
+    if snapshot is None:
+        external = search_space._external_snapshot_versions.get(role)
+        timing_model = getattr(search_space, f"{role}_timing_model") or {}
+        if (
+            external is None
+            or external[0] != backend
+            or timing_model.get("type") != "external"
+            or timing_model.get("provider") != "aic"
+        ):
+            return None
+        saved = external[1]
+        roots = search_space.systems_paths_for(role)
+    if saved in ("current", "previous", "next"):
+        from .state_snapshot import resolve_hardware_version_alias
+
+        return resolve_hardware_version_alias(
+            saved,
+            system=search_space.hardware_sku_for(role),
+            backend=backend,
+            roots=roots,
+            role=role,
+        )
+    return saved
+
+
+def _capacity_version(search_space, role: str, requested: str | None, backend: str) -> str | None:
+    # A validated snapshot supplies its release even when the referenced
+    # root has no operation tables. A fixed or polynomial peer shares it.
+    if requested is None:
+        # A direct external forest may carry its own pin even when the search
+        # leaves the deployment version unset. Use it before shape pruning.
+        external = getattr(search_space, f"{role}_timing_model") or {}
+        if external.get("type") == "external" and external.get("provider") == "aic":
+            requested = external.get("config", {}).get("backend_version")
+    if requested in ("current", "previous", "next"):
+        # Explicit block counts need no release for shape filtering. Timing
+        # and automatic transfer still resolve their own active roles later.
+        if getattr(search_space, f"{role}_num_gpu_blocks") is not None:
+            return requested
+        source_role = role
+        timing = getattr(search_space, f"{role}_timing_model")
+        if role in ("prefill", "decode") and timing is not None:
+            peer = "decode" if role == "prefill" else "prefill"
+            if search_space.state_snapshot_role(peer) is not None:
+                source_role = peer
+        snapshot = search_space.state_snapshot_role(source_role)
+        if snapshot is not None:
+            saved = _saved_capacity_version(search_space, source_role, backend)
+            if saved not in (None, "unknown"):
+                return saved
+            if source_role in ("prefill", "decode"):
+                peer_saved = _saved_capacity_version(
+                    search_space, "decode" if source_role == "prefill" else "prefill", backend
+                )
+                if peer_saved not in (None, "unknown"):
+                    return peer_saved
+        if (
+            snapshot is not None
+            or (timing or {}).get("type") in ("fixed", "polynomial")
+            or _frozen_estimator(search_space, role)
+        ):
+            from .state_snapshot import resolve_hardware_version_alias
+
+            # Use the version supplied by an ordinary estimator before
+            # consulting a companion's hardware-only policy.
+            if source_role in ("prefill", "decode"):
+                other = "decode" if source_role == "prefill" else "prefill"
+                if (
+                    other not in search_space.afd_roles
+                    and getattr(search_space, f"{other}_timing_model") is None
+                    and search_space.state_snapshot_role(other) is None
+                ):
+                    from aisim_core.sdk.perf_database import resolve_query_version
+
+                    return resolve_query_version(
+                        search_space.hardware_sku_for(other),
+                        backend,
+                        requested,
+                        **_estimator_root_kwargs(search_space, other, backend),
+                    )
+
+            # Match candidate materialization when only transfer needs
+            # decode's release and the versionless snapshot lacks this slot.
+            fallback = None
+            if (
+                role == "prefill"
+                and source_role == "decode"
+                and search_space.kv_transfer_bytes_per_token == "auto"
+                and search_space.decode_num_gpu_blocks is not None
+                and not (
+                    search_space.decode_native_host_offload is not None
+                    and search_space.decode_kv_bytes_per_token == "auto"
+                )
+            ):
+                fallback = (search_space.hardware_sku_for(role), search_space.systems_paths_for(role))
+            controls = search_space.role_estimator_controls.get(source_role, {})
+            return resolve_hardware_version_alias(
+                requested,
+                system=search_space.hardware_sku_for(source_role),
+                backend=backend,
+                roots=(
+                    controls.get("systems_paths", search_space.systems_paths)
+                    if snapshot is not None
+                    else search_space.systems_paths_for(source_role)
+                ),
+                role=source_role,
+                prefill_fallback=fallback,
+            )
+    return requested
+
+
+def _capacity_peer(space, role):
+    """A fixed or polynomial companion sizes its own pool at the peer's release."""
+    timing = getattr(space, f"{role}_timing_model")
+    if role in ("prefill", "decode") and isinstance(timing, dict) and timing.get("type") in ("fixed", "polynomial"):
+        peer = "decode" if role == "prefill" else "prefill"
+        peer_timing = getattr(space, f"{peer}_timing_model") or {}
+        if peer not in space.afd_roles and (
+            not peer_timing or (peer_timing.get("type") == "external" and peer_timing.get("provider") == "aic")
+        ):
+            return peer
+    return None
+
+
+def _largest_block_size(space, role, backend):
+    """Fixed blocks can hold the most tokens at the upper end of the search domain."""
+    from ..config.engine import resolve_block_size
+
+    name = f"{role}_block_size"
+    if bounds := space.engine_integer_log_ranges.get(name):
+        return bounds[1]
+    sizes = getattr(space, name)
+    values = sizes if isinstance(sizes, list) else [sizes]
+    return max(resolve_block_size(backend, value) for value in values)
+
+
+def _capacity_block_sizes(space, role, backend):
+    """Retain every allowed page size for automatic-pool rounding."""
+    from ..config.engine import resolve_block_size
+
+    name = f"{role}_block_size"
+    if bounds := space.engine_integer_log_ranges.get(name):
+        return tuple(bounds)
+    sizes = getattr(space, name)
+    values = sizes if isinstance(sizes, list) else [sizes]
+    return [resolve_block_size(backend, value) for value in values]
+
+
+def _selected_capacity_space(space, resolved, version, *, sample=None, backend=None):
+    """Pin each estimator's own roots without replacing its companion's hardware."""
+    controls = {role: dict(value) for role, value in space.role_estimator_controls.items()}
+    updates = {"backend_version": version, "role_estimator_controls": controls}
+    for role, spec in resolved.items():
+        if roots := spec.config.get("systems_paths"):
+            controls.setdefault(role, {})["systems_paths"] = list(roots)
+            timing = getattr(space, f"{role}_timing_model")
+            if timing is not None:
+                updates[f"{role}_timing_model"] = {
+                    **timing,
+                    "config": {**timing["config"], "systems_paths": list(roots)},
+                }
+    ranges = dict(space.engine_integer_log_ranges)
+    float_ranges = dict(space.engine_float_ranges)
+    backend = sample["backend"] if sample is not None else backend or space.backend[0]
+    for role in ("agg", "prefill", "decode"):
+        for knob in ("max_num_batched_tokens", "max_num_seqs", "gpu_memory_utilization", "block_size"):
+            name = f"{role}_{knob}"
+            values = getattr(space, name)
+            if sample is not None:
+                value = sample.get(name)
+                if value is None and knob == "gpu_memory_utilization":
+                    value = 0.88 if backend == "sglang" else 0.9
+            else:
+                choices = values if isinstance(values, list) else [values]
+                concrete = [value for value in choices if value is not None]
+                # Existential preflight: independent runtime domains can use
+                # the least scheduler reservation and largest memory budget.
+                if knob == "gpu_memory_utilization":
+                    if name in space.engine_float_ranges:
+                        value = space.engine_float_ranges[name][1]
+                    else:
+                        default = 0.88 if backend == "sglang" else 0.9
+                        value = max(default if choice is None else choice for choice in choices)
+                elif knob == "block_size":
+                    if getattr(space, f"{role}_num_gpu_blocks") is None:
+                        continue  # Round each raw capacity across the original page domain.
+                    value = _largest_block_size(space, role, backend)
+                else:
+                    value = ranges.get(name, [min(concrete)])[0]
+            if value is not None:
+                updates[name] = [value] if isinstance(values, list) else value
+                ranges.pop(name, None)
+                float_ranges.pop(name, None)
+    updates["engine_integer_log_ranges"] = ranges
+    updates["engine_float_ranges"] = float_ranges
+    return space.model_copy(update=updates)
+
+
+def _companion_capacity_check(
+    space, backend, max_seq_len, ordinary, fixed_capacity_resolver, *, mode, ordinary_role=None
+):
+    """Prepare bounds once per search when an ordinary estimator is unavailable.
+
+    Unknown bounds preserve the timing diagnostic. Only reject a shape when
+    every possible release proves its companion cannot serve the context.
+    """
+    from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
+    from aisim_core.sdk.perf_database import VersionPolicyError, get_version_slots
+    from aisim_core.sdk.utils import get_model_config_from_model_path
+
+    from .forward_pass_estimator import resolve_systems_paths
+    from .kv_estimate import IllegalParallelShape, estimate_kv_tokens
+
+    roles = (
+        ("agg",)
+        if mode == "agg"
+        else tuple(
+            role
+            for role in ("prefill", "decode")
+            if (
+                role in ordinary
+                or (getattr(space, f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
+            )
+        )
+    )
+    if not roles:
+        return lambda config: True  # Explicit token bounds were already applied.
+
+    def capacity_version(hardware, root, version):
+        # A partial fleet may identify a default release even if it cannot
+        # supply timing. Each root must answer using its own catalog.
+        try:
+            if version is None:
+                return resolve_backend_version(hardware, backend, systems_paths=[root])
+            if not isinstance(version, str) or version in ("", "unknown"):
+                return None
+            if version not in ("previous", "current", "next"):
+                return version
+            slots = get_version_slots(hardware, backend, [root], snapshot_backed=True, include_next=version == "next")
+            return (slots or {}).get(version)
+        except (NoPerfDatabase, VersionPolicyError):
+            return None  # An indeterminate root cannot prove the shape infeasible.
+
+    options_by_role = {}
+    peer_options = set()
+    requested = space.requested_backend_version(backend)
+    for role in ordinary:
+        options_by_role[role] = set()
+        timing = space.external_data_config(role) or {}
+        version = timing.get("backend_version") or requested
+        hardware = space.hardware_sku_for(role)
+        for root in _estimator_root_kwargs(space, role, backend)["systems_paths"]:
+            # An unused root without this SKU cannot supply timing or capacity.
+            if not (Path(root) / f"{hardware}.yaml").is_file():
+                continue
+            selected = capacity_version(hardware, root, version)
+            options_by_role[role].add((selected, (root,)))
+            # Only fixed/polynomial companions may size against the peer's
+            # resolved release. A bare literal has not passed slot admission.
+            admitted = selected if version in (None, "current", "previous", "next") else None
+            peer_options.add((_companion_capacity_version(selected, admitted), (root,)))
+    best = _selected_capacity_space(space, {}, requested, backend=backend)
+
+    @cache
+    def fits(role, shape):
+        tokens, sequences, fraction, _ = _role_runtime(best, backend, role)
+        minimum = None if role == "agg" else getattr(space, f"{role}_context_length")
+        minimum = minimum or max_seq_len or space.context_length
+        if minimum is None:
+            minimum = get_model_config_from_model_path(space.model_name).get("context")
+            if minimum is None:
+                raise ValueError(f"max_seq_len is required: {space.model_name} config exposes no max context length")
+        if fixed_capacity_resolver is not None:
+            capacity = fixed_capacity_resolver(backend, "aggregated" if role == "agg" else role, shape)
+            if capacity is not None:
+                return (
+                    capacity == math.inf
+                    or _block_capacity(capacity, _capacity_block_sizes(best, role, backend)) > minimum
+                )
+        blocks = getattr(space, f"{role}_num_gpu_blocks")
+        if blocks is not None:
+            return blocks * _largest_block_size(space, role, backend) > minimum
+        capacities = []
+        for version, roots in options_by_role[role] if role in ordinary else peer_options:
+            if version is None:
+                capacities.append(math.inf)
+                continue
+            try:
+                capacity = estimate_kv_tokens(
+                    shape,
+                    model_name=space.model_name,
+                    hardware_sku=space.hardware_sku_for(role),
+                    backend=backend,
+                    backend_version=version,
+                    systems_paths=list(
+                        roots if role in ordinary else resolve_systems_paths(space.hardware_paths_for(role))
+                    ),
+                    max_num_tokens=tokens,
+                    max_batch_size=sequences,
+                    memory_fraction=fraction,
+                    **_engine_memory_kwargs(space, role),
+                )
+            except VersionPolicyError:
+                raise
+            except IllegalParallelShape:
+                capacity = None  # This release definitively rejects the shape.
+            except ValueError:
+                capacity = math.inf  # An unsupported bound leaves this release unknown.
+            capacities.append(capacity)
+        block_sizes = _capacity_block_sizes(best, role, backend)
+        return not capacities or any(
+            capacity is not None and (math.isinf(capacity) or _block_capacity(capacity, block_sizes) > minimum)
+            for capacity in capacities
+        )
+
+    return lambda config: all(
+        fits(role, config.shape if mode == "agg" or ordinary_role else getattr(config, role).shape)
+        for role in roles
+        if ordinary_role is None or role == ordinary_role
+    )
+
+
+def _filter_ordinary_peer_capacity(
+    space,
+    backend,
+    max_seq_len,
+    configs,
+    fixed_capacity_resolver,
+    *,
+    mode="disagg",
+    check_capacity=True,
+    ordinary_role=None,
+):
+    """Resolve the ordinary peer before these pairs consume a branch or trial."""
+    from aisim_core.sdk.perf_database import UnlistedQueryVersionError, VersionPolicyError
+
+    from .forward_pass_estimator import ForwardPassEstimatorResolutionError, ForwardPassEstimatorResolver
+    from .kv_estimate import _TP_DIVISIBILITY
+    from .sample import unroll_sample
+
+    resolver = ForwardPassEstimatorResolver(space)
+    selection = {"deployment_mode": mode, "backend": backend}
+    roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+    for role in roles:
+        tokens, sequences, _, _ = _role_runtime(space, backend, role, for_capacity=True)
+        selection[f"{role}_max_num_batched_tokens"] = tokens
+        selection[f"{role}_max_num_seqs"] = sequences
+        blocks = getattr(space, f"{role}_block_size")
+        if isinstance(blocks, list):
+            selection[f"{role}_block_size"] = min(blocks)
+    if space.speculation is not None and space.speculation.kind == "mtp":
+        selection["mtp_depth"] = max(space.speculation.depth.choices)
+    ordinary = tuple(
+        role
+        for role in roles
+        if ordinary_role is None or role == ordinary_role
+        if role not in space.afd_roles
+        and (
+            getattr(space, f"{role}_timing_model") is None
+            or (
+                (getattr(space, f"{role}_timing_model") or {}).get("type") == "external"
+                and (getattr(space, f"{role}_timing_model") or {}).get("provider") == "aic"
+            )
+        )
+        and space.state_snapshot_role(role) is None
+    )
+
+    groups = {}
+    kept = set()
+    selected_by_shapes = {}
+    kept_shapes = set()
+    companion_fits = None
+    illegal_shapes = set()
+    conflicts = set()
+    for config in configs:
+        shapes = (config.shape,) if mode == "agg" or ordinary_role else (config.prefill.shape, config.decode.shape)
+        if shapes in illegal_shapes:
+            continue
+        if shapes in kept_shapes:
+            kept.add(config)
+            continue
+        try:
+            if shapes not in selected_by_shapes:
+                # An AFD branch has not paired its pools yet. Only the ordinary
+                # role is queried; its other sample shape is unused.
+                sample_config = DisaggParallelConfig(config, config) if ordinary_role else config
+                sample = unroll_sample(search_space=space, selection=selection, parallel_config=sample_config)
+                resolved = {
+                    role: resolver._resolve(resolver._candidate_request(sample, role), role) for role in ordinary
+                }
+                versions = {resolver.resolved_role_version(sample, role, spec) for role, spec in resolved.items()} - {
+                    "unknown"
+                }
+                # Fitted timing does not need operation tables, but its known
+                # release still constrains the ordinary worker in the pair.
+                versions.update(
+                    saved
+                    for role in roles
+                    if role not in ordinary
+                    and (saved := _saved_capacity_version(space, role, backend)) not in (None, "unknown")
+                )
+                if len(versions) > 1:
+                    # Both releases are known. This shape cannot form a
+                    # deployment, even if each worker has enough memory.
+                    conflict = tuple(sorted(versions))
+                    if conflict not in conflicts:
+                        warnings.warn(
+                            f"smart-sweep: excluding {mode} shapes with conflicting {backend} releases {conflict}",
+                            stacklevel=2,
+                        )
+                        conflicts.add(conflict)
+                    illegal_shapes.add(shapes)
+                    continue
+                if not check_capacity:
+                    kept_shapes.add(shapes)
+                    kept.add(config)
+                    continue
+                version = (
+                    next(iter(versions))
+                    if versions
+                    else resolver.resolve_deployment_alias(
+                        sample, space.requested_backend_version(backend), roles=ordinary
+                    )
+                )
+                key = (
+                    version,
+                    tuple((role, tuple(spec.config.get("systems_paths", ()))) for role, spec in resolved.items()),
+                )
+                selected_by_shapes[shapes] = (key, _selected_capacity_space(space, resolved, version, backend=backend))
+            key, selected = selected_by_shapes[shapes]
+            groups.setdefault(key, (selected, []))[1].append(config)
+        except (ForwardPassEstimatorResolutionError, UnlistedQueryVersionError) as exc:
+            # Inspect only the selection's actual failure. Opening unused roots
+            # here can turn an unrelated fallback policy into a global failure.
+            cause = exc.__cause__
+            while cause is not None:
+                if isinstance(cause, VersionPolicyError) and not isinstance(cause, UnlistedQueryVersionError):
+                    raise cause from None
+                cause = cause.__cause__
+            # The builder's TP-divisibility refusal is structural, even when
+            # release-dependent memory sizing has been deferred.
+            if _TP_DIVISIBILITY.search(str(exc)):
+                illegal_shapes.add(shapes)
+                continue
+            # An unavailable estimator or release says nothing about capacity.
+            # Let the trial report its error without losing other viable branches.
+            if not check_capacity:
+                kept_shapes.add(shapes)
+                kept.add(config)
+                continue
+            if companion_fits is None:
+                companion_fits = _companion_capacity_check(
+                    space,
+                    backend,
+                    max_seq_len,
+                    ordinary,
+                    fixed_capacity_resolver,
+                    mode=mode,
+                    ordinary_role=ordinary_role,
+                )
+            if companion_fits(config):
+                kept_shapes.add(shapes)
+                kept.add(config)
+            else:
+                illegal_shapes.add(shapes)
+    for selected, group in groups.values():
+        try:
+            if ordinary_role:
+                kept.update(
+                    _ordinary_afd_configs(selected, ordinary_role, backend, max_seq_len, group, fixed_capacity_resolver)
+                )
+            else:
+                kept.update(
+                    _legal_parallel_configs(selected, mode, backend, max_seq_len, group, fixed_capacity_resolver)
+                )
+        except NoViableParallelConfig:
+            pass
+        except UnlistedQueryVersionError:
+            kept.update(group)
+    return [config for config in configs if config in kept]
 
 
 def _heterogeneous_disagg_configs(
@@ -543,11 +1211,18 @@ def _heterogeneous_disagg_configs(
     """
     role_hardware = {role: search_space.hardware_sku_for(role) for role in ("prefill", "decode")}
     backend_version = search_space.requested_backend_version(backend)
-    # Shared roots resolve the version lazily in KV sizing, which fixed pools
-    # can bypass entirely. Distinct roots still require a common version.
-    if backend_version is None and (
-        role_hardware["prefill"] != role_hardware["decode"]
-        or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
+    deferred_peer = any(_defer_capacity_to_ordinary_peer(search_space, role, backend) for role in ("prefill", "decode"))
+    # A fixed peer has no timing release requirement. Compare the
+    # estimator's actual release after resolving external timing.
+    if (
+        backend_version is None
+        and not any(_capacity_peer(search_space, role) is not None for role in role_hardware)
+        and not deferred_peer
+        and not _has_external_data_timing(search_space, role_hardware)
+        and (
+            role_hardware["prefill"] != role_hardware["decode"]
+            or search_space.hardware_paths_for("prefill") != search_space.hardware_paths_for("decode")
+        )
     ):
         role_versions = {
             role: resolve_backend_version(hardware, backend, **_estimator_root_kwargs(search_space, role, backend))
@@ -567,21 +1242,26 @@ def _heterogeneous_disagg_configs(
     bounds = search_space.parallel_independent_log_ranges_by_mode.get("disagg", {})
     per_role: dict[str, list[ReplicaParallelConfig]] = {}
 
-    shared_roots = role_hardware["prefill"] == role_hardware["decode"] and search_space.systems_paths_for(
-        "prefill"
-    ) == search_space.systems_paths_for("decode")
+    shared_roots = (
+        role_hardware["prefill"] == role_hardware["decode"]
+        and search_space.hardware_paths_for("prefill") == search_space.hardware_paths_for("decode")
+        and _uses_worker_hardware(search_space, "prefill") == _uses_worker_hardware(search_space, "decode")
+    )
 
     @cache
     def resolved_roots(role):
         return _estimator_root_kwargs(search_space, role, backend)
 
+    @cache
     def role_roots(role):
         # Data roots resolve exactly as they do without role presets, whatever
         # the capacity or timing source: once, from the prefill role, when both
         # roles share hardware and roots (the single-call search), and per role
         # otherwise. Do not defer, skip or re-derive this per role: a selected
         # dataset, a saved source and the release default must keep one precedence.
-        return resolved_roots("prefill" if shared_roots else role)
+        roots = resolved_roots("prefill" if shared_roots else role)
+        # Only the worker's capacity lookup narrows those shared roots.
+        return _capacity_hardware_roots(search_space, role, roots)
 
     @cache
     def role_allocation_domains(role):
@@ -712,6 +1392,32 @@ def _heterogeneous_disagg_configs(
             index = bisect_left(peer_totals, lower)
             return index < len(peer_totals) and peer_totals[index] + config.total_gpus <= search_space.gpu_budget
 
+        capacity_version = (
+            backend_version if deferred_peer else _capacity_version(search_space, role, backend_version, backend)
+        )
+        if (capacity_peer := _capacity_peer(search_space, role)) is not None:
+            from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
+
+            capacity_version = _companion_capacity_version(
+                capacity_version,
+                _saved_capacity_version(search_space, capacity_peer, backend) or capacity_version,
+            )
+
+        blocks = getattr(search_space, f"{role}_num_gpu_blocks")
+        block_size = _largest_block_size(search_space, role, backend)
+        fixed_tokens = blocks * block_size if blocks is not None and block_size is not None else None
+        if fixed_tokens is None:
+            fixed_tokens = _role_runtime(search_space, backend, role)[3]
+
+        def deferred_capacity(backend, worker, shape):
+            if fixed_capacity_resolver is not None:
+                capacity = fixed_capacity_resolver(backend, worker, shape)
+                if capacity is not None:
+                    return capacity
+            if fixed_tokens is not None:
+                return fixed_tokens
+            return math.inf
+
         try:
             configs = parallel_configs_for(
                 search_space.model_name,
@@ -724,15 +1430,22 @@ def _heterogeneous_disagg_configs(
                     if shape_estimates_by_role is not None
                     else {}
                 ),
-                **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
+                **(
+                    {"fixed_capacity_resolver": deferred_capacity}
+                    if deferred_peer
+                    else {"fixed_capacity_resolver": fixed_capacity_resolver}
+                    if fixed_capacity_resolver
+                    else {}
+                ),
                 backend=backend,
-                backend_version=backend_version,
+                backend_version=capacity_version,
                 min_gpu_budget=None,
                 max_seq_len=max_seq_len,
-                role_runtime={"agg": _role_runtime(search_space, backend, role)},
+                role_runtime={"agg": _role_runtime(search_space, backend, role, for_capacity=True)},
+                role_block_sizes={"agg": _capacity_block_sizes(search_space, role, backend)},
                 **(
                     {"pinned_shapes_by_role": {"agg": {_shape_from_dict(entry) for entry in pinned_entries}}}
-                    if pinned_roles and not complete_pins
+                    if not complete_pins and (pinned_roles or candidate_configs is not None)
                     else {}
                 ),
                 role_max_seq_len=(
@@ -740,7 +1453,7 @@ def _heterogeneous_disagg_configs(
                     if getattr(search_space, f"{role}_context_length") is not None or max_seq_len is not None
                     else None
                 ),
-                **_engine_memory_kwargs(search_space),
+                **_engine_memory_kwargs(search_space, role),
                 **role_roots(role),
                 **(
                     {"config_filter": eligible_allocation}
@@ -809,6 +1522,15 @@ def _heterogeneous_disagg_configs(
             for decode in per_role["decode"]
             if minimum <= prefill.total_gpus + decode.total_gpus <= search_space.gpu_budget
         ]
+    # Fixed KV pools can skip memory sizing, but not release agreement.
+    if configs and (
+        deferred_peer
+        or _has_external_data_timing(search_space, role_hardware)
+        or _prune_snapshot_branch(search_space, role_hardware)
+    ):
+        configs = _filter_ordinary_peer_capacity(
+            search_space, backend, max_seq_len, configs, fixed_capacity_resolver, check_capacity=deferred_peer
+        )
     if not configs:
         raise NoViableParallelConfig(
             f"heterogeneous P/D roles have no legal pair within gpu_budget={search_space.gpu_budget}"
@@ -904,7 +1626,7 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len):
                         max_batch_size=min(batch, resources.max_batch_size),
                         memory_fraction=capacity_fraction,
                         **_estimator_root_kwargs(space, role, "vllm"),
-                        **_engine_memory_kwargs(space),
+                        **_engine_memory_kwargs(space, role),
                     )
 
                 if exceeds(options[-1]):
@@ -946,6 +1668,7 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len):
     for settings, topologies in groups.items():
         updates = {}
         ranges = dict(space.engine_integer_log_ranges)
+        float_ranges = dict(space.engine_float_ranges)
         allowed = {}
         for name, envelope, measured in settings:
             if name.endswith("_gpu_memory_utilization"):
@@ -963,6 +1686,9 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len):
                 if not present:
                     mismatch = f"runtime memory requires the exact recorded {name}={envelope} in the search domain"
                     break
+                # A measured fraction constrains this topology to a single
+                # value. Do not let enumeration reuse the original upper bound.
+                float_ranges.pop(name, None)
                 updates[name] = envelope
                 allowed[name] = (envelope,)
                 continue
@@ -988,7 +1714,13 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len):
             allowed[name] = options
         else:
             result.append(
-                (space.model_copy(update={**updates, "engine_integer_log_ranges": ranges}), topologies, allowed)
+                (
+                    space.model_copy(
+                        update={**updates, "engine_integer_log_ranges": ranges, "engine_float_ranges": float_ranges}
+                    ),
+                    topologies,
+                    allowed,
+                )
             )
     if not result:
         raise NoViableParallelConfig(mismatch)
@@ -1010,7 +1742,11 @@ def _legal_parallel_configs(
     complete_pins = search_space.parallel_configs_by_mode.get(deployment_mode, search_space.parallel_configs)
     if deployment_mode == "disagg" and (
         search_space.hardware_sku_for("prefill") != search_space.hardware_sku_for("decode")
-        or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
+        or search_space.hardware_paths_for("prefill") != search_space.hardware_paths_for("decode")
+        or _engine_memory_kwargs(search_space, "prefill") != _engine_memory_kwargs(search_space, "decode")
+        # Even on a shared root, only the companion can skip timing admission.
+        or any(_capacity_peer(search_space, worker) is not None for worker in ("prefill", "decode"))
+        or any(_defer_capacity_to_ordinary_peer(search_space, worker, backend) for worker in ("prefill", "decode"))
         or (pinned_roles and not complete_pins and search_space.fpm_profile is None)
     ):
         return _heterogeneous_disagg_configs(
@@ -1025,23 +1761,43 @@ def _legal_parallel_configs(
     role = "agg" if deployment_mode == "agg" else "prefill"
     choices = search_space.parallel_independent_by_mode.get(deployment_mode, {})
     bounds = search_space.parallel_independent_log_ranges_by_mode.get(deployment_mode, {})
-    return parallel_configs_for(
+    version = search_space.requested_backend_version(backend)
+    if deployment_mode == "agg":
+        version = _capacity_version(search_space, role, version, backend)
+    else:
+        # Shared P/D roots size both workers in one call. Keep the alias for
+        # an ordinary estimator, otherwise either snapshot can know the release.
+        workers = ("prefill", "decode")
+        if all(
+            getattr(search_space, f"{worker}_timing_model") is not None
+            or search_space.state_snapshot_role(worker) is not None
+            or _frozen_estimator(search_space, worker)
+            for worker in workers
+        ):
+            for worker in workers:
+                version = _capacity_version(search_space, worker, version, backend)
+    deferred_aggregate = deployment_mode == "agg" and _defer_capacity_to_ordinary_peer(search_space, role, backend)
+    configs = parallel_configs_for(
         search_space.model_name,
         search_space.hardware_sku_for(role),
         gpu_budget=search_space.gpu_budget,
         deployment_mode=deployment_mode,
         backend=backend,
-        backend_version=search_space.requested_backend_version(backend),
+        backend_version=version,
         min_gpu_budget=search_space.min_gpu_budget,
         max_seq_len=max_seq_len,
         role_runtime=_runtime_by_role(search_space, backend, deployment_mode),
+        role_block_sizes={
+            worker: _capacity_block_sizes(search_space, worker, backend)
+            for worker in (("agg",) if deployment_mode == "agg" else ("prefill", "decode"))
+        },
         **(
             {
                 "pinned_shapes_by_role": {
                     role: {_shape_from_dict(entry) for entry in entries} for role, entries in pinned_roles.items()
                 }
             }
-            if pinned_roles and not complete_pins
+            if not complete_pins and (pinned_roles or candidate_configs is not None)
             else {}
         ),
         role_max_seq_len=_context_by_role(search_space, deployment_mode, max_seq_len),
@@ -1050,9 +1806,15 @@ def _legal_parallel_configs(
             if choices or bounds
             else {}
         ),
-        **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
-        **_engine_memory_kwargs(search_space),
-        **_estimator_root_kwargs(search_space, role, backend),
+        **(
+            {"fixed_capacity_resolver": lambda *_: math.inf}
+            if deferred_aggregate
+            else {"fixed_capacity_resolver": fixed_capacity_resolver}
+            if fixed_capacity_resolver
+            else {}
+        ),
+        **_engine_memory_kwargs(search_space, role),
+        **_capacity_root_kwargs(search_space, role, backend),
         **(
             {
                 "fpm_profile": search_space.fpm_profile,
@@ -1064,9 +1826,220 @@ def _legal_parallel_configs(
         ),
         **({"candidate_configs": candidate_configs} if candidate_configs is not None else {}),
     )
+    if deferred_aggregate:
+        configs = _filter_ordinary_peer_capacity(
+            search_space, backend, max_seq_len, configs, fixed_capacity_resolver, mode="agg"
+        )
+        if not configs:
+            raise NoViableParallelConfig("ordinary aggregate has no legal shape at its selected release")
+    elif deployment_mode == "disagg" and (
+        _has_external_data_timing(search_space, ("prefill", "decode"))
+        or _prune_snapshot_branch(search_space, ("prefill", "decode"))
+    ):
+        # A shared hardware root does not imply shared literal timing pins.
+        configs = _filter_ordinary_peer_capacity(
+            search_space, backend, max_seq_len, configs, fixed_capacity_resolver, check_capacity=False
+        )
+        if not configs:
+            raise NoViableParallelConfig("external P/D roles have no compatible release")
+    return configs
 
 
-def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
+def _ordinary_afd_configs(space, role, backend, max_seq_len, candidates, fixed_capacity_resolver=None):
+    """Size only an ordinary companion; A/F pool topology belongs to native AFD."""
+    runtime = _role_runtime(space, backend, role, for_capacity=True)
+    capacity_resolver = fixed_capacity_resolver
+    deferred = _defer_capacity_to_ordinary_peer(space, role, backend)
+    version = space.requested_backend_version(backend)
+    if (
+        not deferred
+        and role in ("prefill", "decode")
+        and ("decode" if role == "prefill" else "prefill") in space.afd_roles
+        and (getattr(space, f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
+    ):
+        from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
+
+        version = _companion_capacity_version(version, version)
+    if deferred:
+        # Enumeration has not selected this worker's timing root yet. Keep
+        # topology and explicit capacity bounds, then size automatic memory
+        # after selecting the estimator's release and directory below.
+        def capacity_resolver(backend, worker, shape):
+            capacity = fixed_capacity_resolver(backend, worker, shape) if fixed_capacity_resolver else None
+            if capacity is not None:
+                return capacity
+            # A fitted worker's recorded limit applies even when its timing
+            # source cannot be selected during preflight.
+            return runtime[3] if runtime[3] is not None else math.inf
+
+    configs = parallel_configs_for(
+        space.model_name,
+        space.hardware_sku_for(role),
+        backend=backend,
+        backend_version=(version if deferred else _capacity_version(space, role, version, backend)),
+        deployment_mode="agg",
+        worker_type=role,
+        gpu_budget=space.gpu_budget,
+        min_gpu_budget=None,
+        max_seq_len=max_seq_len,
+        role_runtime={"agg": runtime},
+        role_block_sizes={"agg": _capacity_block_sizes(space, role, backend)},
+        fixed_capacity_resolver=capacity_resolver,
+        role_max_seq_len={"agg": getattr(space, f"{role}_context_length") or max_seq_len},
+        **_engine_memory_kwargs(space, role),
+        **_capacity_root_kwargs(space, role, backend),
+        **({"candidate_configs": candidates} if candidates else {}),
+    )
+    if deferred and (getattr(space, f"{role}_timing_model") or {}).get("type") not in ("fixed", "polynomial"):
+        configs = _filter_ordinary_peer_capacity(
+            space, backend, max_seq_len, configs, fixed_capacity_resolver, ordinary_role=role
+        )
+        if not configs:
+            raise NoViableParallelConfig(f"ordinary AFD {role} companion has no legal shape at its selected release")
+    return configs
+
+
+def _afd_pool_domain(space, role, systems, paths, config, requested_tp, tp_bounds, attention_heads):
+    """Price nodes from each pool's timing source before combining role budgets."""
+    from itertools import product
+
+    from aisim_core.sdk.perf_database import _read_system_spec_from_paths
+
+    from ..afd_config import afd_worker_timing
+    from .forward_pass_estimator import UnreadyAFDPool, afd_pool_requests, resolve_afd_selection, resolve_systems_paths
+    from .sample import afd_search_timing
+
+    def bounded_tp(width):
+        lo, hi = tp_bounds
+        return tuple(tp for tp in range(max(1, lo), min(width, hi) + 1) if width % tp == 0)
+
+    def supports_attention_tp(topology):
+        # Discard incompatible shapes before pool probes and candidate counting.
+        return attention_heads is None or attention_heads % topology.a_tp_size == 0
+
+    def single_layout(layout):
+        choices = requested_tp
+        if tp_bounds is not None:
+            choices = bounded_tp(layout.gpus_per_node)
+            if not choices:
+                raise NoViableParallelConfig(f"{role} AFD pool has no tensor parallel size within the requested bounds")
+        return enumerate_afd_topologies(
+            replace(layout, a_tp_size_candidates=choices), candidate_filter=supports_attention_tp
+        )
+
+    roots_by_system = {
+        system: resolve_systems_paths(
+            paths,
+            dataset_config={
+                "model": space.model_name,
+                "system": system,
+                "backend": "sglang",
+                "backend_version": space.requested_backend_version("sglang"),
+            },
+        )
+        for system in dict.fromkeys(systems)
+    }
+
+    @cache
+    def system_spec(system, pool):
+        # Reuse within this plan only. A later plan must see YAML edits.
+        return _read_system_spec_from_paths(pool, system)
+
+    def widths(system):
+        sizes = set()
+        for root in roots_by_system[system]:
+            try:
+                spec = system_spec(system, (root,))
+                if not spec:
+                    continue
+                width = int(spec["node"]["num_gpus_per_node"])
+            except (OSError, ValueError, TypeError, KeyError, OverflowError):
+                # Discovery is speculative. Core still validates the source
+                # selected for a concrete pool, including its node geometry.
+                continue
+            if width > 0:
+                sizes.add(width)
+        return sizes
+
+    layouts = sorted(product(*(widths(system) for system in systems)))
+    if len(layouts) == 1:
+        a_width, f_width = layouts[0]
+        config = replace(config, gpus_per_node=a_width, f_gpus_per_node=f_width)
+    if len(layouts) <= 1:
+        return single_layout(config)
+
+    # Only a multi-root SKU with conflicting hardware descriptions needs
+    # probes here. A different TP or EP can select different source tables.
+    timing = afd_worker_timing(
+        space.afd_roles[role],
+        **afd_search_timing(space),
+        attention_backend=space.attention_backend,
+    )
+    version = space.requested_backend_version("sglang")
+
+    @cache
+    def selected_layout(tp, width, ep):
+        requests = afd_pool_requests(
+            model=space.model_name,
+            hardware=space.hardware_sku,
+            backend="sglang",
+            version=version,
+            topology={
+                "a_system": systems[0],
+                "f_system": systems[1],
+                "routing_location": config.routing_location,
+                "a_tp_size": tp,
+                "f_rank_count": width,
+                "f_moe_ep_size": ep,
+            },
+            nextn=space.aic_nextn or 0,
+            moe_kernel_source=space.moe_kernel_source,
+            **timing,
+        )
+        try:
+            _, _, selected = resolve_afd_selection("sglang", version, (), pool_requests=requests)
+        except UnreadyAFDPool:
+            # Reject only this topology. Malformed policies and source edits remain fatal.
+            return None
+        return tuple(
+            int(system_spec(system, pool)["node"]["num_gpus_per_node"])
+            for system, pool in zip(systems, selected, strict=True)
+        )
+
+    candidates = []
+    accepted = []
+    for a_width, f_width in layouts:
+        tp_choices = (
+            bounded_tp(a_width) if tp_bounds is not None else tuple(tp for tp in requested_tp if a_width % tp == 0)
+        )
+        if (tp_bounds is not None or requested_tp) and not tp_choices:
+            continue
+        try:
+            domain = enumerate_afd_topologies(
+                replace(config, gpus_per_node=a_width, f_gpus_per_node=f_width, a_tp_size_candidates=tp_choices),
+                candidate_filter=lambda t: supports_attention_tp(t)
+                and selected_layout(t.a_tp_size, t.f_rank_count, t.f_moe_ep_size) == (a_width, f_width),
+            )
+        except AFDInfeasible as exc:
+            if exc.category not in (AFDReasonCategory.GPU_BUDGET, AFDReasonCategory.NO_FEASIBLE_TOPOLOGY):
+                raise
+            continue
+        if domain.candidates:
+            candidates.extend(domain.candidates)
+            accepted.append(domain)
+            if len(candidates) > config.max_candidates:
+                raise AFDInfeasible(
+                    AFDReasonCategory.CANDIDATE_LIMIT, "selected AFD layouts exceed max_topology_candidates"
+                )
+    if not candidates:
+        raise NoViableParallelConfig(f"{role} AFD pools have no measured layout within the GPU budget")
+    provenance = dict(accepted[0].provenance)
+    if len(accepted) > 1:
+        provenance["gpu_budget"] = {"layouts": [domain.provenance["gpu_budget"] for domain in accepted]}
+    return replace(accepted[0], candidates=tuple(candidates), generated_count=len(candidates), provenance=provenance)
+
+
+def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities, fixed_capacity_resolver=None):
     """Compose independently enumerated roles without materializing a Cartesian product."""
     from ..afd_config import matches_integer_domain
     from ..recommend import _choices, _integer_domain
@@ -1086,7 +2059,7 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
             validate_afd_routing_location(afd["routing_location"])
             for tp in _choices(afd.get("tp_a"), default=[1]):
                 validate_afd_attention_tp(tp)
-    validate_afd_model(ss.model_name)
+    attention_heads = validate_afd_model(ss.model_name).get("n")
     for role in roles:
         legacy_role = "agg" if role == "aggregated" else role
         if role in ss.afd_roles:
@@ -1102,23 +2075,25 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
             facts = facts_cache[(systems[0], tuple(paths or ()))]
             prefix = "" if mode == "agg" else f"{role}_"
             requested_tp = afd.get("tp_a")
+            tp_bounds = None
             if requested_tp is None:
                 requested_tp = ss.parallel_independent_by_mode.get(mode, {}).get(prefix + "tp")
                 pins_for_role = ss.parallel_custom_configs_by_mode.get(mode, {}).get(legacy_role, [])
                 if requested_tp is None and pins_for_role:
                     requested_tp = sorted({p["tp"] for p in pins_for_role})
-                if requested_tp is None and prefix + "tp" in ss.parallel_independent_log_ranges_by_mode.get(mode, {}):
-                    requested_tp = [tp for tp in range(1, facts.gpus_per_node + 1) if facts.gpus_per_node % tp == 0]
-            domain = enumerate_afd_topologies(
+                if requested_tp is None:
+                    tp_bounds = ss.parallel_independent_log_ranges_by_mode.get(mode, {}).get(prefix + "tp")
+            domain = _afd_pool_domain(
+                ss,
+                role,
+                systems,
+                paths,
                 AFDSearchConfig(
                     total_gpus=ss.gpu_budget,
                     gpus_per_node=facts.gpus_per_node,
                     f_gpus_per_node=facts_cache[(systems[1], tuple(paths or ()))].gpus_per_node,
                     is_moe=facts.is_moe,
                     num_experts=facts.num_experts,
-                    a_tp_size_candidates=tuple(
-                        requested_tp if isinstance(requested_tp, list) else _choices(requested_tp, default=[])
-                    ),
                     batch_size_per_a_replica_candidates=tuple(_choices(afd["a_batch_size"], default=[])),
                     f_moe_ep_size_candidates=tuple(_choices(afd.get("f_moe_ep_size"), default=[])),
                     microbatch_candidates=tuple(_choices(afd["num_microbatches"], default=[2, 3, 4])),
@@ -1128,7 +2103,14 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
                     max_af_ratio=afd["max_af_ratio"],
                     max_candidates=ss.max_topology_candidates,
                     min_gpu_budget=ss.min_gpu_budget if mode == "agg" else None,
-                )
+                ),
+                # AFDSearchConfig checks divisibility on construction. A
+                # hardware-only first root need not match the measured node.
+                requested_tp=tuple(
+                    requested_tp if isinstance(requested_tp, list) else _choices(requested_tp, default=[])
+                ),
+                tp_bounds=tp_bounds,
+                attention_heads=attention_heads,
             )
             choices = {
                 name: frozenset(values) if values is not None else None
@@ -1190,24 +2172,7 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
         else:
             entries = ss.parallel_custom_configs_by_mode.get(mode, {}).get(legacy_role, [])
             pinned = [_replica_from_dict(entry) for entry in entries] if entries else None
-            domain = parallel_configs_for(
-                ss.model_name,
-                ss.hardware_sku_for(legacy_role),
-                backend=backend,
-                backend_version=ss.requested_backend_version(backend),
-                deployment_mode="agg",
-                worker_type=legacy_role,
-                gpu_budget=ss.gpu_budget,
-                min_gpu_budget=None,
-                max_seq_len=max_seq_len,
-                role_runtime={"agg": _role_runtime(ss, backend, legacy_role)},
-                role_max_seq_len={"agg": getattr(ss, f"{legacy_role}_context_length") or max_seq_len}
-                if legacy_role != "agg"
-                else None,
-                **_engine_memory_kwargs(ss),
-                **_estimator_root_kwargs(ss, legacy_role, backend),
-                **({"candidate_configs": pinned} if pinned else {}),
-            )
+            domain = _ordinary_afd_configs(ss, legacy_role, backend, max_seq_len, pinned, fixed_capacity_resolver)
             if pinned:
                 pinned_set = set(pinned)
                 domain = [c for c in domain if c in pinned_set]
@@ -1251,6 +2216,56 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
             # Merge original domain ordinals to preserve stable P-major / D-minor ordering.
             for index in merge(*(buckets[g] for g in gpu_counts[start:stop])):
                 add(DisaggParallelConfig(prefill=prefill, decode=domains["decode"][index]))
+    if mode == "disagg":
+        # A memory-only companion borrows the selected A/F release. Resolve
+        # the active pair before an impossible branch consumes the trial budget.
+        deferred_roles = [
+            role
+            for role in ("prefill", "decode")
+            if role not in ss.afd_roles
+            and (getattr(ss, f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
+            and _defer_capacity_to_ordinary_peer(ss, role, backend)
+        ]
+        if deferred_roles:
+            from .forward_pass_estimator import ForwardPassEstimatorResolver, UnreadyAFDPool
+            from .sample import unroll_sample
+
+            resolver = ForwardPassEstimatorResolver(ss)
+            selection = {name: values[0] for name, values in branch_knob_choices(ss, mode).items() if values}
+            selection.update(deployment_mode=mode, backend=backend)
+            fits = {}
+            releases = {}
+            selected_spaces = {}
+            for candidate in tuple(support):
+                pool = candidate.prefill if "prefill" in ss.afd_roles else candidate.decode
+                if pool not in releases:
+                    sample = unroll_sample(search_space=ss, selection=selection, parallel_config=candidate)
+                    try:
+                        releases[pool] = resolver.resolve_afd_version(sample, {})
+                    except UnreadyAFDPool:
+                        releases[pool] = None
+                version = releases[pool]
+                if version is None:
+                    # Missing timing does not prove insufficient capacity.
+                    continue
+                if version not in selected_spaces:
+                    selected_spaces[version] = _selected_capacity_space(ss, {}, version, backend=backend)
+                selected = selected_spaces[version]
+                for role in deferred_roles:
+                    ordinary = getattr(candidate, role)
+                    key = (role, ordinary, version)
+                    if key not in fits:
+                        try:
+                            fits[key] = bool(
+                                _ordinary_afd_configs(
+                                    selected, role, backend, max_seq_len, [ordinary], fixed_capacity_resolver
+                                )
+                            )
+                        except NoViableParallelConfig:
+                            fits[key] = False
+                    if not fits[key]:
+                        del support[candidate]
+                        break
     if not support:
         raise NoViableParallelConfig("no viable AFD role composition within GPU budget")
     knobs = branch_knob_choices(ss, mode)
@@ -1338,10 +2353,26 @@ def enumerate_branches(
         if backends
     )
     for deployment_mode in deployment_modes:
+        try:
+            ss = config.search_space.for_deployment_mode(deployment_mode)
+        except ExternalSnapshotVersionConflict as exc:
+            space = config.search_space
+            if (
+                len(deployment_modes) == 1
+                or space.backend_version
+                or space.parallel_configs_by_mode.get(deployment_mode, space.parallel_configs)
+                or any(space.parallel_custom_configs_by_mode.get(deployment_mode, {}).values())
+            ):
+                raise
+            skipped.append(deployment_mode)
+            skip_warnings.append(f"smart-sweep: deployment_mode={deployment_mode!r} skipped — {exc}")
+            continue
         active = ("aggregated",) if deployment_mode == "agg" else ("prefill", "decode")
         if any(role in ss.afd_roles for role in active):
             try:
-                branch = _afd_roles_branch(config, deployment_mode, max_seq_len, runner_capabilities)
+                branch = _afd_roles_branch(
+                    config, deployment_mode, max_seq_len, runner_capabilities, fixed_capacity_resolver
+                )
             except (AFDInfeasible, NoPerfDatabase, NoViableParallelConfig) as exc:
                 # Natural infeasibility may leave another mode viable. Keep
                 # configuration/pin errors fatal and preserve the diagnostic

@@ -23,6 +23,7 @@ entry-point group.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import multiprocessing as mp
@@ -45,13 +46,13 @@ from ..aiperf_metrics import AIPerfMetric, NoSamplesError, metric_value
 from ..power import POWER_FIELDS, normalize_power_summary
 from ..resources import ResourceLimitError
 from .config import Candidate, OptimizationGoal, OptimizationTarget, SmartSearchConfig
-from .deploy import InfeasibleEngineSetting, build_backend_deployment
+from .deploy import InfeasibleEngineSetting, _role_hardware_sku, build_backend_deployment
 from .discovery import resolve_providers
 from .epd import add_encoder_choices, apply_encoder_overlay, language_replay_key, resolve_encoder_catalog
-from .forward_pass_estimator import ForwardPassEstimatorResolver
+from .forward_pass_estimator import ForwardPassEstimatorResolver, hardware_revision
 from .kv_estimate import resolve_backend_version
 from .kv_load import InfeasibleKVCapacity, check_grouped_window_startup, resolve_kv_load
-from .model_hw import FixedCapacityResolver
+from .model_hw import FixedCapacityResolver, NoViableParallelConfig
 from .provider import (
     SEARCH_SPACE_FRAGMENT_API_VERSION,
     AdapterReplaySpec,
@@ -92,7 +93,16 @@ from .result import (
 from .sample import unroll_sample
 from .sampler import BranchSampler, InvalidSuggestionError, Suggestion, make_branch_sampler
 from .score import aggregate_sla_violations, analyze_candidates, is_feasible, make_candidate, minimum_goodput_violations
-from .search_space import BranchSpace, ConditionalDimensionSpace, enumerate_branches
+from .search_space import (
+    BranchSpace,
+    ConditionalDimensionSpace,
+    _defer_capacity_to_ordinary_peer,
+    _legal_parallel_configs,
+    _ordinary_afd_configs,
+    _selected_capacity_space,
+    enumerate_branches,
+)
+from .state_snapshot import is_frozen_forest, state_snapshot_reference
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +111,6 @@ logger = logging.getLogger(__name__)
 _CACHEABLE_FAILURES = frozenset(
     {
         ReasonCategory.GPU_BUDGET,
-        ReasonCategory.KV_CAPACITY,
         ReasonCategory.SLA_CONSTRAINT,
         ReasonCategory.LOAD_CONSTRAINT,
     }
@@ -139,6 +148,54 @@ class _PreparedCandidate:
     prediction_config: dict[str, Any] | None = None
     # With a deferred encoder overlay: the language replay this pool shares.
     language_key: str | None = None
+    language_source: tuple | None = None
+
+
+def _replay_source_identity(prepared: _PreparedCandidate) -> tuple | None:
+    """Bind both scoring and analytical language reuse to the selected hardware and SDK generation."""
+    from aisim_core.sdk.perf_database import _SYSTEMS_CACHE_GENERATION
+
+    replay = prepared.replay_spec
+    sources = {
+        (estimator.system, estimator.systems_paths)
+        for estimator in replay.backend_deployment.forward_pass_estimators.values()
+        if estimator.systems_paths
+    }
+    sample = prepared.sample
+    encoder = replay.backend_deployment.encoder
+    if encoder is not None and encoder.mode == "analytical":
+        # The legacy encoder path has no forward_pass_estimators. Its language
+        # workers use SDK or environment roots, with separate P/D hardware.
+        from aisim_core.data.default_systems import resolved_default_systems_path
+        from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+        from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
+
+        # A cache check must never fetch the default operation dataset.
+        paths = _resolve_forward_pass_systems_paths((), require_directories=False, resolve_default=False)
+        roots = tuple(paths) or (resolved_default_systems_path() or str(PACKAGED_SYSTEMS_DIR),)
+        roles = ("agg",) if sample["deployment_mode"] == "agg" else ("prefill", "decode")
+        sources.update((_role_hardware_sku(sample, role), roots) for role in roles)
+    for role, topology in sample.get("afd_roles", {}).items():
+        roots = sample.get("afd_selected_systems_paths", {}).get(role)
+        if not roots:
+            return None
+        for pool in ("a_system", "f_system"):
+            sources.add((topology.get(pool) or _role_hardware_sku(sample, role), tuple(roots)))
+
+    revisions = []
+    for system, roots in sorted(sources):
+        revision = hardware_revision(system, roots)
+        if revision is None or not any(revision):
+            return None
+        revisions.append((system, roots, revision))
+    return _SYSTEMS_CACHE_GENERATION, tuple(revisions)
+
+
+def _replay_score_identity(prepared: _PreparedCandidate) -> tuple | None:
+    source = _replay_source_identity(prepared)
+    if source is None:
+        return None
+    return hashlib.sha256(canonical_json(prepared.replay_spec).encode()).digest(), source
 
 
 @dataclass
@@ -592,6 +649,7 @@ def _materialize_one(
     prediction_config_factory: Callable[[dict[str, Any], ReplaySpec], dict[str, Any]] | None = None,
     encoder_catalog: Mapping[str, Any] | None = None,
     estimator_resolver: ForwardPassEstimatorResolver | None = None,
+    fixed_capacity_resolver: FixedCapacityResolver | None = None,
 ) -> tuple[_PreparedCandidate | None, _EvalResult | None]:
     """Build a complete replay specification on the main process."""
     epd_snapshot = None
@@ -625,18 +683,76 @@ def _materialize_one(
         if sample.get("afd_roles"):
             backend_version = estimator_resolver.resolve_afd_version(sample, forward_pass_estimators)
         else:
+            # Standalone frozen forests need no operation dataset. Preserve
+            # their agreed alias unless capacity or transfer consumes a release.
+            aliases = {"current", "previous", "next"}
+            keep_alias = (
+                any(spec.backend_version in aliases for spec in forward_pass_estimators.values())
+                and estimator_resolver.preserves_standalone_alias(sample, forward_pass_estimators)
+                and all(
+                    sample.get(f"{role}_num_gpu_blocks") is not None
+                    and not (
+                        sample.get(f"{role}_kv_bytes_per_token", "auto") == "auto"
+                        and sample.get(f"{role}_native_host_offload") is not None
+                    )
+                    for role in forward_pass_estimators
+                )
+                and not (sample["deployment_mode"] == "disagg" and sample.get("kv_transfer_bytes_per_token") == "auto")
+            )
             # A role whose regression or learned model does not know the version
             # leaves it to another role, or to the candidate's own resolution.
             known_versions = [
-                spec.backend_version for spec in forward_pass_estimators.values() if spec.backend_version != "unknown"
+                spec.backend_version
+                if keep_alias or spec.backend_version not in aliases
+                else estimator_resolver.resolved_role_version(sample, role, spec)
+                for role, spec in forward_pass_estimators.items()
+                if spec.backend_version != "unknown"
             ]
+            if len(set(known_versions)) > 1:
+                raise ValueError(f"inconsistent backend versions across resolved workers: {known_versions}")
             backend_version = (
-                next(iter(known_versions), None)
-                if forward_pass_estimators
-                else config.search_space.requested_backend_version(selection["backend"])
+                known_versions[0]
+                if known_versions
+                else config.search_space.for_deployment_mode(sample["deployment_mode"]).requested_backend_version(
+                    selection["backend"]
+                )
             )
-            if backend_version is None and forward_pass_estimators:
-                backend_version = config.search_space.requested_backend_version(selection["backend"])
+            if not known_versions and backend_version in {"current", "previous", "next"}:
+                # Unknown estimator identities resolve on their own hardware. Fixed/polynomial peers do not
+                # contribute a timing release; with no estimators, capacity and automatic transfer consume it.
+                roles = tuple(forward_pass_estimators)
+                if not roles:
+                    active = ("agg",) if sample["deployment_mode"] == "agg" else ("prefill", "decode")
+                    roles = tuple(
+                        role
+                        for role in active
+                        if (sample.get(f"{role}_timing_model") or {}).get("type") in {"fixed", "polynomial"}
+                        and (
+                            sample.get(f"{role}_num_gpu_blocks") is None
+                            or (
+                                sample.get(f"{role}_kv_bytes_per_token", "auto") == "auto"
+                                and sample.get(f"{role}_native_host_offload") is not None
+                            )
+                        )
+                    )
+                    if sample["deployment_mode"] == "disagg" and sample.get("kv_transfer_bytes_per_token") == "auto":
+                        roles = tuple(dict.fromkeys((*roles, "prefill")))
+                if roles:
+                    # Preserve the estimator policy when it has the slot. If
+                    # only transfer needs a release, prefill can supply a slot
+                    # absent from the fixed-capacity, versionless decode role.
+                    transfer_fallback = (
+                        roles == ("decode",)
+                        and sample.get("kv_transfer_bytes_per_token") == "auto"
+                        and sample.get("decode_num_gpu_blocks") is not None
+                        and not (
+                            sample.get("decode_native_host_offload") is not None
+                            and sample.get("decode_kv_bytes_per_token", "auto") == "auto"
+                        )
+                    )
+                    backend_version = estimator_resolver.resolve_deployment_alias(
+                        sample, backend_version, roles=roles, prefill_fallback=transfer_fallback
+                    )
         if backend_version is None:
             if sample["deployment_mode"] == "disagg":
                 role_hardware = {role: sample[f"{role}_hardware_sku"] for role in ("prefill", "decode")}
@@ -668,12 +784,98 @@ def _materialize_one(
                     selection["backend"],
                     systems_paths=config.search_space.systems_paths_for("agg"),
                 )
+        space = config.search_space
         # The resolved perf-model version is part of the evaluated contract. Keep it
         # on the candidate so downstream artifact generation cannot independently
         # select a different backend version.
         sample["backend_version"] = backend_version
         sample["forward_pass_estimators"] = {role: asdict(value) for role, value in forward_pass_estimators.items()}
         check_grouped_window_startup(sample, config.search_space, parallel_config, backend_version)
+        # Recheck the exact trial with its selected release and roots: policy
+        # or runtime settings can differ from the enumeration preflight.
+        mode = sample["deployment_mode"]
+        active_roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+
+        # FPM profiles validate scheduler limits against the selected
+        # shape's recorded envelope during load and engine preparation.
+        def capacity_knobs(role):
+            yield "gpu_memory_utilization"
+            yield "block_size"
+            if (
+                space.fpm_profile is None
+                and getattr(space, f"{role}_num_gpu_blocks") is None
+                and (
+                    role in forward_pass_estimators
+                    # Encoder deployments bypass estimator resolution, but
+                    # the language worker still reserves scheduler memory.
+                    or space.encoder is not None
+                    or (sample.get(f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
+                )
+            ):
+                yield "max_num_batched_tokens"
+                yield "max_num_seqs"
+
+        if any(
+            ("aggregated" if role == "agg" else role) not in space.afd_roles
+            and (
+                fixed_capacity_resolver is not None
+                # Even a single root can now select a different release or hardware.
+                or (
+                    role in forward_pass_estimators
+                    and sample.get(f"{role}_num_gpu_blocks") is None
+                    and (
+                        forward_pass_estimators[role].performance_data_root
+                        # An external frozen forest can select its own release
+                        # without ever loading operation tables.
+                        or is_frozen_forest(forward_pass_estimators[role].config)
+                    )
+                )
+                or (
+                    sample.get(f"{role}_num_gpu_blocks") is None
+                    and (sample.get(f"{role}_timing_model") or {}).get("type") in ("fixed", "polynomial")
+                )
+                or _defer_capacity_to_ordinary_peer(space, role, selection["backend"])
+                or f"{role}_gpu_memory_utilization" in space.engine_float_ranges
+                or any(
+                    f"{role}_{knob}" in space.engine_integer_log_ranges
+                    or (isinstance(choices := getattr(space, f"{role}_{knob}"), list) and len(choices) > 1)
+                    for knob in capacity_knobs(role)
+                )
+            )
+            for role in active_roles
+        ):
+            try:
+                selected_space = _selected_capacity_space(
+                    space, forward_pass_estimators, backend_version, sample=sample
+                )
+                if mode == "disagg" and sample.get("afd_roles"):
+                    # AFD pools retain their native capacity validation. Recheck
+                    # only the ordinary companion through ordinary shape sizing.
+                    legal = all(
+                        _ordinary_afd_configs(
+                            selected_space,
+                            role,
+                            selection["backend"],
+                            space.context_length,
+                            [getattr(parallel_config, role)],
+                            fixed_capacity_resolver,
+                        )
+                        for role in ("prefill", "decode")
+                        if role not in space.afd_roles
+                    )
+                else:
+                    legal = _legal_parallel_configs(
+                        selected_space,
+                        mode,
+                        selection["backend"],
+                        space.context_length,
+                        [parallel_config],
+                        fixed_capacity_resolver,
+                    )
+            except NoViableParallelConfig as exc:
+                raise InfeasibleKVCapacity("no viable capacity at the selected timing release") from exc
+            if not legal:
+                raise InfeasibleKVCapacity("no viable capacity at the selected timing release")
         concurrency = config.workload.concurrency
         workload_payload = config.workload.model_dump(mode="json")
         if "traffic_load" in selection:
@@ -722,6 +924,35 @@ def _materialize_one(
         backend_deployment = build_backend_deployment(
             sample, backend_version=backend_version, encoder=encoder, forward_pass_estimators=forward_pass_estimators
         )
+        # Save the external timing identity actually sent to replay, including
+        # its selected measurement root. Rebuilding with a literal release and
+        # the original root list could select a different table than the alias.
+        for role in ("agg", "prefill", "decode"):
+            authored = sample.get(f"{role}_timing_model") or {}
+            if authored.get("type") != "external" or authored.get("provider") != "aic":
+                continue
+            args = getattr(backend_deployment, f"{role}_engine_args") or {}
+            timing = args.get("timing_model")
+            if timing:
+                sample[f"{role}_timing_model"] = deepcopy(timing)
+                if sample.get(f"{role}_kv_bytes_per_token", "auto") == "auto" and args.get("kv_cache_bytes_per_token"):
+                    sample[f"{role}_kv_bytes_per_token"] = args["kv_cache_bytes_per_token"]
+                # A saved candidate has no live estimator to recover the
+                # prefill KV dtype. Persist the transfer size used for scoring.
+                if (
+                    role == "prefill"
+                    and sample.get("kv_transfer_bytes_per_token") == "auto"
+                    and args.get("kv_transfer_bytes_per_token") is not None
+                ):
+                    sample["kv_transfer_bytes_per_token"] = args["kv_transfer_bytes_per_token"]
+                # Capacity is rebuilt before the timing payload is inspected.
+                spec = forward_pass_estimators.get(role)
+                if (
+                    spec is not None
+                    and spec.performance_data_root
+                    and state_snapshot_reference(timing.get("config")) is None
+                ):
+                    sample[f"{role}_systems_paths"] = [str(spec.performance_data_root)]
         # No compile-time measurement freeze — the native afd
         # provider measures at replay time (infeasible candidates fail there,
         # e.g. via the per-pool memory gate).
@@ -1380,7 +1611,7 @@ class Sweeper:
         capabilities.require_session_affinity(config.search_space.session_affinity_active())
         encoder_catalog = None
         output_requirements = self._output_requirements
-        language_replays: dict[str, _ReplayEvaluation] | None = None
+        language_replays: dict[str, tuple[tuple | None, _ReplayEvaluation]] | None = None
         if config.search_space.encoder is not None:
             mode = config.search_space.encoder.mode
             supported = capabilities.supports_native_epd if mode == "native" else capabilities.supports_analytical_epd
@@ -1469,6 +1700,7 @@ class Sweeper:
             }
         )
         replay_cache: dict[Any, tuple[dict[str, float | None] | None, str]] = {}
+        replay_identities: dict[Any, tuple | None] = {}
         suggest_seconds = 0.0
 
         def _best() -> float | None:
@@ -1547,10 +1779,13 @@ class Sweeper:
             )
 
         def _finish(prepared: _PreparedCandidate, result: _ReplayEvaluation) -> _EvalResult:
-            if language_replays is not None and prepared.language_key is not None:
-                # A deferred language replay: keep it for the pools that share it, then overlay this one.
-                if result.outcome == "replayed":
-                    language_replays[prepared.language_key] = result
+            if language_replays is not None:
+                if prepared.language_key is not None and result.outcome == "replayed":
+                    # A queued replay may have crossed a callback that changed the source.
+                    source = _replay_source_identity(prepared)
+                    if source != prepared.language_source:
+                        source = None
+                    language_replays[prepared.language_key] = source, result
                 result = _overlay_language_replay(result, prepared.replay_spec)
             return _score_prepared(prepared, result, config=config, goal=goal)
 
@@ -1565,25 +1800,33 @@ class Sweeper:
             groups: dict[str, list[tuple[Suggestion, _PreparedCandidate]]] = {}
             for suggestion, prepared in todo:
                 key = language_replay_key(prepared.replay_spec)
-                groups.setdefault(key, []).append((suggestion, replace(prepared, language_key=key)))
-            replays: list[tuple[Suggestion, _PreparedCandidate]] = []
-            siblings: dict[int, list[tuple[Suggestion, _PreparedCandidate]]] = {}
-            for key, members in groups.items():
-                if key in language_replays:
-                    for suggestion, prepared in members:
-                        yield suggestion, _finish(prepared, language_replays[key])
-                    continue
-                replays.append(members[0])
-                siblings[id(members[0][0])] = members[1:]
-            for suggestion, evaluation in _replay_batch(replays):
-                yield suggestion, evaluation
-                for sibling, prepared in siblings[id(suggestion)]:
-                    language = language_replays.get(prepared.language_key)
-                    if language is not None:
-                        yield sibling, _finish(prepared, language)
+                groups.setdefault(key, []).append((suggestion, prepared))
+            while groups:
+                replays = []
+                siblings = {}
+                for key, members in groups.items():
+                    for index, (suggestion, prepared) in enumerate(members):
+                        source = _replay_source_identity(prepared)
+                        cached = language_replays.get(key)
+                        if cached is not None and source is not None and cached[0] == source:
+                            yield suggestion, _finish(prepared, cached[1])
+                            continue
+                        language_replays.pop(key, None)
+                        replays.append((suggestion, replace(prepared, language_key=key, language_source=source)))
+                        siblings[id(suggestion)] = key, members[index + 1 :]
+                        break
+                groups = {}
+                for suggestion, evaluation in _replay_batch(replays):
+                    yield suggestion, evaluation
+                    key, pending = siblings[id(suggestion)]
+                    if key in language_replays:
+                        # Recheck the source after on_candidate, even for siblings in this batch.
+                        if pending:
+                            groups[key] = pending
                     else:
                         # A failed, timed-out or refused language replay fails every pool alike.
-                        yield sibling, replace(evaluation, runner_metadata=deepcopy(evaluation.runner_metadata))
+                        for sibling, _ in pending:
+                            yield sibling, replace(evaluation, runner_metadata=deepcopy(evaluation.runner_metadata))
 
         def _replay_batch(todo: list[tuple[Suggestion, _PreparedCandidate]]):
             """Yield ``(suggestion, _EvalResult)`` for each supported suggestion — across worker
@@ -1901,12 +2144,11 @@ class Sweeper:
 
                         key = _suggestion_cache_key(suggestion, cache_context)
                         cached = replay_cache.get(key)
-                        if cached is not None:
-                            cached_metrics, cached_reason = cached
-                            if cached_metrics is None:
-                                sampler.observe_infeasible(suggestion, cached_reason)
-                            else:
-                                sampler.observe(suggestion, cached_metrics)
+                        # Only pre-materialization static failures can return
+                        # here. Scores require a freshly resolved replay identity
+                        # and a supplied capacity resolver must run again.
+                        if cached is not None and cached[0] is None and key not in replay_identities:
+                            sampler.observe_infeasible(suggestion, cached[1])
                             _cache_hits(1)
                             continue
                         if key in primary_by_key:
@@ -1921,6 +2163,7 @@ class Sweeper:
                             suggestion.selection,
                             suggestion.parallel_config,
                             estimator_resolver=estimator_resolver,
+                            fixed_capacity_resolver=self._fixed_capacity_resolver,
                             config=config,
                             goal=goal,
                             providers=resolved_providers,
@@ -1955,6 +2198,21 @@ class Sweeper:
                             _cache_hits(len(duplicates))
                             continue
                         assert prepared is not None
+                        identity = _replay_score_identity(prepared)
+                        if identity is not None and key in replay_cache and replay_identities.get(key) == identity:
+                            cached_metrics, cached_reason = replay_cache[key]
+                            duplicates = duplicates_by_key.get(key, [])
+                            for repeated in (suggestion, *duplicates):
+                                if cached_metrics is None:
+                                    sampler.observe_infeasible(repeated, cached_reason)
+                                else:
+                                    sampler.observe(repeated, cached_metrics)
+                            _cache_hits(1 + len(duplicates))
+                            continue
+                        # Do not leave an older score paired with the new
+                        # identity if this replay fails transiently.
+                        replay_cache.pop(key, None)
+                        replay_identities[key] = identity
                         todo.append((suggestion, prepared))
                         prepared_by_key[key] = prepared
 
@@ -1964,6 +2222,10 @@ class Sweeper:
                         outcome = evaluation.outcome
                         reason = evaluation.reason
                         key = _suggestion_cache_key(suggestion, cache_context)
+                        # Queued trials may run after a callback edits their
+                        # sources. Never label that score with the old inputs.
+                        identity = replay_identities[key]
+                        cacheable = identity is not None and identity == _replay_score_identity(prepared_by_key[key])
                         duplicates = duplicates_by_key.get(key, [])
                         if outcome in ("failed", "infeasible", "resource_limited"):
                             if evaluation.reason_category in {
@@ -1981,7 +2243,8 @@ class Sweeper:
                             )
                             if preserve_ranked_observation:
                                 sampler.observe(suggestion, observe_metrics)
-                                replay_cache[key] = (dict(observe_metrics), "")
+                                if cacheable:
+                                    replay_cache[key] = (dict(observe_metrics), "")
                                 for duplicate in duplicates:
                                     sampler.observe(duplicate, observe_metrics)
                                 # A no-sample result still completed one unique
@@ -1989,7 +2252,7 @@ class Sweeper:
                                 unique_this_round += 1
                             else:
                                 sampler.observe_infeasible(suggestion, reason)
-                                if evaluation.reason_category in _CACHEABLE_FAILURES:
+                                if cacheable and evaluation.reason_category in _CACHEABLE_FAILURES:
                                     replay_cache[key] = (None, reason)
                                 for duplicate in duplicates:
                                     sampler.observe_infeasible(duplicate, reason)
@@ -2016,7 +2279,8 @@ class Sweeper:
                                 "must include both a candidate and observation metrics"
                             )
                         sampler.observe(suggestion, observe_metrics)
-                        replay_cache[key] = (dict(observe_metrics), "")
+                        if cacheable:
+                            replay_cache[key] = (dict(observe_metrics), "")
                         for duplicate in duplicates:
                             sampler.observe(duplicate, observe_metrics)
                             _cache_hits(1)

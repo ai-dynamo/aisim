@@ -13,7 +13,8 @@ from ..capacity import estimate_kv_bytes_per_token, materialize_aic_num_gpu_bloc
 from ..config.common import ENGINE_MODEL_CONTROL_FIELDS, is_active_engine_model_control, omit_inactive_moe_controls
 from ..config.engine import PREFILL_INTERVAL_FIELDS, SPECULATION_ADAPTER, TokenizationConfig, resolve_block_size
 from .replay import BackendDeploymentSpec, EncoderPoolSpec, ForwardPassEstimatorSpec
-from .sample import sample_systems_paths
+from .sample import sample_capacity_version, sample_systems_paths
+from .state_snapshot import state_snapshot_reference
 
 # `--chunked-prefill-size` when SGLang is launched without one.
 SGLANG_DEFAULT_CHUNKED_PREFILL_SIZE = 8192
@@ -72,6 +73,7 @@ def _engine_args_payload(
     backend_version: str,
     forward_pass_estimator: ForwardPassEstimatorSpec | None = None,
     prefill_estimator: ForwardPassEstimatorSpec | None = None,
+    decode_estimator: ForwardPassEstimatorSpec | None = None,
     fpm_profile=None,
 ) -> dict[str, Any]:
     """Build the runner-neutral engine argument payload for one role."""
@@ -123,11 +125,6 @@ def _engine_args_payload(
         if sample.get("aic_nextn") or sample.get("speculation") is not None:
             raise ValueError("decode_radix_cache is incompatible with speculative decoding for SGLang decode")
         payload["sglang"] = {"disaggregation_decode_enable_radix_cache": True}
-    paths = sample_systems_paths(sample, role)
-    if paths is not None and sample.get(f"{role}_timing_model") is not None:
-        from .forward_pass_estimator import resolve_systems_paths
-
-        payload["systems_path"] = list(resolve_systems_paths(paths))
     if role in ("agg", "prefill") and backend == "sglang":
         # Ahead of the capacity materialization below, which deducts the tower and cache.
         payload.update(_native_vl_engine_args(sample, role))
@@ -174,8 +171,85 @@ def _engine_args_payload(
         payload.pop(memory_fraction_field, None)
     if sample.get(f"{role}_timing_model") is not None:
         payload["timing_model"] = dict(sample[f"{role}_timing_model"])
+        timing = payload["timing_model"]
+        external_aic = timing.get("type") == "external" and timing.get("provider") == "aic"
+        snapshot = external_aic and state_snapshot_reference(timing.get("config")) is not None
+        if (
+            external_aic
+            and not snapshot
+            and forward_pass_estimator is not None
+            and forward_pass_estimator.performance_data_root
+        ):
+            # Capacity and replay share the selected root. Expanding the
+            # authored default again could load an unrelated offline dataset.
+            payload["systems_path"] = [str(forward_pass_estimator.performance_data_root)]
+        elif (paths := sample_systems_paths(sample, role)) is not None:
+            from .forward_pass_estimator import resolve_systems_paths
+
+            if timing.get("type") in ("fixed", "polynomial"):
+                # The default hardware ships with AISim. A memory-only role
+                # must not stage operation data just to resolve this token.
+                from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+                paths = [
+                    str(PACKAGED_SYSTEMS_DIR) if isinstance(path, str) and path.strip().lower() == "default" else path
+                    for path in paths
+                ]
+            payload["systems_path"] = list(resolve_systems_paths(paths))
+        if external_aic:
+            config = timing.get("config")
+            if snapshot:
+                # Keep the restoration identity separate from the deployment
+                # release, including a saved unknown version beside an AFD pool.
+                config = dict(config)
+                if config.get("backend_version") is None and forward_pass_estimator is not None:
+                    config["backend_version"] = forward_pass_estimator.backend_version
+                if not config.get("systems_paths") and not config.get("systems_path") and payload.get("systems_path"):
+                    config["systems_paths"] = payload["systems_path"]
+                payload["timing_model"] = {**timing, "config": config}
+            elif forward_pass_estimator is not None and forward_pass_estimator.performance_data_root:
+                # Replay the same measurements as the resolved estimator. A
+                # literal version alone can select an earlier root than its
+                # alias. Preserve replay-only memory fields and legacy names.
+                config = dict(config)
+                config.pop("systems_path", None)
+                config["systems_paths"] = payload["systems_path"]
+                config["backend_version"] = forward_pass_estimator.backend_version
+                payload["timing_model"] = {**timing, "config": config}
         if sample.get(f"{role}_num_gpu_blocks") is None:
+            # Use the estimator selected for this deployment, even when the
+            # serialized sample carries a different or absent estimator map.
+            peer = decode_estimator if role == "prefill" else prefill_estimator
+            payload["aic_backend_version"] = sample_capacity_version(
+                sample, role, backend_version, peer.config if peer is not None else None
+            )
+            if external_aic and not snapshot and isinstance(config, dict):
+                from .forward_pass_estimator import replay_memory_controls
+
+                # Rebuilding a saved candidate need not supply the live estimator.
+                # Use the same replay adapter for its legacy dtype spelling.
+                resolved = (
+                    forward_pass_estimator.config
+                    if forward_pass_estimator is not None
+                    else replay_memory_controls(config, payload["worker_type"])
+                )
+                quant_names = {
+                    "gemm_quant_mode": "gemm_dtype",
+                    "moe_quant_mode": "moe_dtype",
+                    "fmha_quant_mode": "fmha_dtype",
+                    "kvcache_quant_mode": "kv_cache_dtype",
+                    "comm_quant_mode": "comm_dtype",
+                }
+                for name in ENGINE_MODEL_CONTROL_FIELDS:
+                    target = quant_names.get(name, name)
+                    if is_active_engine_model_control(name, resolved.get(name)):
+                        payload[f"aic_{target}"] = resolved[name]
             payload = materialize_aic_num_gpu_blocks(payload)
+            if external_aic and not snapshot and isinstance(config, dict):
+                # These rank fields were only inputs to sizing. Timing keeps
+                # the controls nested; duplicating them at replay is invalid.
+                for name in ENGINE_MODEL_CONTROL_FIELDS:
+                    payload.pop(f"aic_{quant_names.get(name, name)}", None)
         for name in (
             "systems_path",
             "aic_backend_version",
@@ -186,13 +260,16 @@ def _engine_args_payload(
             "aic_nextn",
             "aic_forward_model",
             "aic_fpm_parquet_path",
+            "aic_kv_cache_dtype",
         ):
             payload.pop(name, None)
     if forward_pass_estimator is not None and sample.get(f"{role}_timing_model") is None:
+        config = omit_inactive_moe_controls(forward_pass_estimator.config)
+        # Timing retains the artifact's identity; sizing uses backend_version.
         payload["timing_model"] = {
             "type": "external",
             "provider": "aic",
-            "config": omit_inactive_moe_controls(forward_pass_estimator.config),
+            "config": config,
         }
         if memory_fraction_field in payload:
             payload["timing_model"]["config"][memory_fraction_field] = payload[memory_fraction_field]
@@ -203,6 +280,16 @@ def _engine_args_payload(
         for key in tuple(payload):
             if key.startswith("aic_") and key != "aic_nextn":
                 payload.pop(key)
+    timing = payload.get("timing_model") or {}
+    if timing.get("type") == "external" and timing.get("provider") == "aic":
+        config = timing.get("config")
+        if (
+            isinstance(config, dict)
+            and config.get("system") == "unknown"
+            and config.get("backend_version") in {"current", "previous", "next"}
+        ):
+            # Preserve deployed hardware separately from snapshot identity.
+            payload["aic_system"] = _role_hardware_sku(sample, role)
     if sample.get("enable_chunked_prefill") is not None and role != "decode":
         payload["enable_chunked_prefill"] = sample["enable_chunked_prefill"]
     if sample.get("nextn_accepted") is not None:
@@ -283,9 +370,15 @@ def _kv_geometry_args(
         "kvcache_quant_mode": resolved.get("kvcache_quant_mode", sample.get("kvcache_quant_mode")),
     }
     # Snapshot sentinels pin restoration identity, not physical cache geometry.
+    if result["system"] == "unknown":
+        result["system"] = _role_hardware_sku(sample, role)
+    # Use the release already validated across roles. A saved alias is for
+    # restoration and may have no operation tables on the snapshot worker.
+    if result["backend_version"] in ("unknown", "current", "previous", "next"):
+        result["backend_version"] = backend_version
     for name in ("attention_backend", "kvcache_quant_mode"):
         if result[name] == "unknown":
-            result[name] = None
+            result[name] = sample.get(name)
     profile = resolved.get("fpm_profile", sample.get("fpm_profile"))
     if profile is not None:
         result["fpm_profile"] = profile
@@ -480,6 +573,7 @@ def build_backend_deployment(
         "prefill",
         backend_version=backend_version,
         forward_pass_estimator=forward_pass_estimators.get("prefill"),
+        decode_estimator=forward_pass_estimators.get("decode"),
         prefill_estimator=forward_pass_estimators.get("prefill"),
         fpm_profile=fpm_profile,
     )
@@ -519,7 +613,7 @@ def _build_afd_roles_deployment(sample, backend_version, estimators, encoder):
             backend=sample["backend"],
             backend_version=backend_version,
             system=topology.get("a_system") or _role_hardware_sku(sample, "prefill"),
-            systems_paths=sample_systems_paths(sample, "prefill"),
+            systems_paths=sample.get("afd_prefill_attention_systems_paths") or sample_systems_paths(sample, "prefill"),
             pp_size=1,
             moe_tp_size=1,
             moe_ep_size=1,  # Per-request A-replica geometry, not the F-pool width.
@@ -533,6 +627,8 @@ def _build_afd_roles_deployment(sample, backend_version, estimators, encoder):
         if role in sample["afd_roles"]:
             topology = dict(sample["afd_roles"][role])
             settings = sample.get("afd_worker_settings", {}).get(role, {})
+            if roots := sample.get("afd_selected_systems_paths", {}).get(role):
+                settings = {**settings, "timing": {**(settings.get("timing") or {}), "systems_paths": list(roots)}}
             identity = AFDTopology.from_mapping({k: v for k, v in topology.items() if k != "chunked_prefill_size"})
             parallel[role] = {"type": "afd", **identity.provenance()}
             parallel[f"{prefix}replicas"] = 1
@@ -597,6 +693,7 @@ def _build_afd_roles_deployment(sample, backend_version, estimators, encoder):
                 backend_version=backend_version,
                 forward_pass_estimator=estimator,
                 prefill_estimator=estimators.get("prefill"),
+                decode_estimator=estimators.get("decode"),
             )
             count = int(sample[f"{prefix}replicas"])
         kwargs["agg_engine_args" if role == "aggregated" else f"{role}_engine_args"] = raw

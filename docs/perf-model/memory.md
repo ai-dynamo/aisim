@@ -42,9 +42,17 @@ For native SDK estimates, `estimate_kv_cache`, `estimate_num_gpu_blocks`, and
 `KVCacheEstimator.from_request` resolve an omitted `backend_version` (or `None`)
 through the backend's `current` data alias for the requested system and data
 roots. Config-only transfer sizing uses the named system’s authored slots for
-explicit aliases such as `previous`. Literal releases can size a checkpoint
-offline. FPM profile estimates still
-require the profile's literal backend version.
+explicit aliases such as `previous`. When an alias matches a snapshot's saved
+release, `predict` and `recommend` use that release for shared KV transfer
+sizing. Each ordinary timing estimator still checks its own version policy.
+Literal releases can size a checkpoint offline. FPM profile estimates require
+the profile's literal backend version.
+
+Fixed or polynomial timing sizes automatic KV pools from that worker's hardware
+roots, without substituting an operation-data pin. A release validated by an
+ordinary or frozen timing peer can size these pools even when the fixed worker
+has no timing tables for it. Recommendation rechecks automatic pools at each
+candidate's resolved release, including frozen estimators.
 
 When a fully windowed native cache stops growing with sequence length, a byte
 budget that holds the entire window gives capacity up to the checkpoint's

@@ -300,7 +300,9 @@ def test_invalid_discovered_roots_are_configuration_errors(monkeypatch, tmp_path
     import aisim_core
     from aisim_core.sdk import perf_database
 
-    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [default_systems_path()])
+    # A concrete directory would override discovery, even at the default path.
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    perf_database.set_systems_paths("default")
     root = str(tmp_path / invalid_root) if invalid_root else ""
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", root)
     for policy in ["deny", "allow"]:
@@ -853,3 +855,41 @@ def test_explicit_default_moe_backend_compiles_and_preserves_canonical_identity(
     assert resolved["moe_backend"] == "default"
     reloaded = RustForwardPassPerfModel.best_available(resolved).diagnostics()["provenance"]["config"]
     assert reloaded == resolved
+
+
+def test_afd_pool_requests_preserve_distinct_role_widths_and_roots():
+    from aisim.sweeper.forward_pass_estimator import afd_pool_requests
+
+    attention, experts = afd_pool_requests(
+        model="example/model",
+        hardware="default_sku",
+        backend="sglang",
+        version="current",
+        topology={
+            "a_tp_size": 2,
+            "n_f_nodes": 2,
+            "gpus_per_node": 8,
+            "f_gpus_per_node": 4,
+            "f_moe_ep_size": 4,
+            "f_system": "expert_sku",
+            "routing_location": "f",
+        },
+        quant={},
+        estimator={"systems_paths": ["/first", "/second"]},
+    )
+    assert (attention.afd_pool_role, attention.system, attention.tp, attention.moe_ep_size) == (
+        "a",
+        "default_sku",
+        2,
+        1,
+    )
+    assert (experts.afd_pool_role, experts.system, experts.tp, experts.moe_tp_size, experts.moe_ep_size) == (
+        "f",
+        "expert_sku",
+        8,
+        2,
+        4,
+    )
+    for request in (attention, experts):
+        assert request.backend_version == "current"
+        assert list(request.systems_paths) == ["/first", "/second"]

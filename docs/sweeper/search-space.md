@@ -211,6 +211,25 @@ replicas keep their domain. A width a [regression or learned snapshot](../perf-m
 records as `"unknown"` must be one explicit value, and its recorded `deployment_limits` fix the
 role's KV capacity and cap its scheduler domains.
 
+In Python, snapshot checks for `current` and `previous` read the authored
+policy without caching the fleet's `next` version. If you add or replace
+measurements after looking up `next` in the same process, refresh the cached
+versions before the next search. This also applies to explicit roots. To
+keep the current root selection, call
+`perf_database.restore_systems_paths(perf_database.explicit_systems_paths())`
+from `aisim_core.sdk`. Changing `query_versions.yaml` itself triggers a reload.
+The refresh invalidates cached alias-based estimator and KV-load results.
+If you replace measurement files in place without changing the hardware YAML
+or release, a live native model can keep the old tables available to new
+models. Close all models using those tables and release their handles before
+refreshing and rebuilding. If you cannot release every handle, run the
+search in a fresh process.
+
+At startup, roles bound through `role_estimator_controls` validate their
+snapshot aliases. Each candidate rechecks the active roles on its selected
+hardware. Direct external AIC timing configurations are checked during branch
+selection or candidate materialization, including deployments with AFD pools.
+
 Grouped FPM scheduler domains stay attached to each selected topology through
 sampling and deployment. Measured memory requires the recorded token and sequence
 limits. An explicit GPU memory fraction domain must include the recorded
@@ -283,7 +302,8 @@ already queued in the same round still run. This guarantees the smallest counts 
 small budget, but does not prove global optimality across all scheduler/workload combinations.
 
 Bayesian duplicates reuse cached measurements and still consume the suggestion budget.
-Deterministic KV-capacity, SLA and load-constraint failures are also cached. Random search
+GPU-budget, SLA and load-constraint failures are also cached. KV capacity is checked again
+because a new timing selection can change the available memory. Random search
 interleaves host-resource and timeout retries with new configurations within the same trial
 budget, including continuous domains. Single-slot asks alternate between pending retries and
 new configurations so neither starves; unexpected runtime failures are not cached. The CLI folds selected
@@ -384,6 +404,13 @@ A disaggregated entry contains `prefill` and `decode` shapes. Every pinned shape
 KV-feasible, supported by at least one selected backend, and accepted by the configured Replay
 runner. If every selected backend/topology pair is runner-incompatible, preflight raises
 `aisim.sweeper.RunnerIncompatibleError` with the rejected mode and backend names.
+
+## SDK KV cache block sizes
+
+In `SmartSearchConfig.search_space`, `agg_block_size`, `prefill_block_size` and
+`decode_block_size` each default to 64 tokens. Use a positive integer to fix the
+block size or a nonempty list of positive integers such as `[16, 32]` to search
+multiple sizes. The SDK accepts `None` and rejects booleans, zero and negative values.
 
 ## SDK: Prefill Intervals
 

@@ -103,12 +103,12 @@ def test_a_saved_source_never_replaces_the_roots_the_caller_named(monkeypatch, t
 
 
 @pytest.mark.parametrize("mode", ["auto", "op_level"])
-def test_a_saved_source_never_replaces_the_literal_default_roots(monkeypatch, mode):
-    # The literal token explicitly asks for the bundled tables, so the saved source must not replace them.
+def test_a_saved_source_never_replaces_explicit_default_roots(monkeypatch, mode):
+    # A token or a previously selected directory explicitly asks for the default tables.
     assert main(["init", "--on-demand", "--repo", REPO, "--revision", SHA]) == 0
     seen = []
     monkeypatch.setattr(ensure_mod, "ensure_data", lambda payload, pin: seen.append(payload) or "ensured")
-    for spelling in ("default", "Default"):
+    for spelling in ("default", "Default", default_systems.default_systems_path()):
         explicit = {"estimation_mode": mode, "system": "h200_sxm", "systems_paths": [spelling]}
         assert res._ensure_dataset(explicit, None) is None and seen == []
     assert res._ensure_dataset({"estimation_mode": mode, "system": "h200_sxm"}, None) == "ensured"
@@ -172,6 +172,111 @@ def replay_dataset(native_dataset, tmp_path):  # noqa: F811
     published = tmp_path / "replay-published"
     _build(systems, published)
     return published, systems, config
+
+
+@pytest.mark.parametrize("choice", ["token", "request", "sdk"])
+def test_saved_source_precedes_sdk_default_in_sdk_predict_and_sweeper(replay_dataset, monkeypatch, choice):
+    import pyarrow.parquet as pq
+
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.config import CorePredictionConfig
+    from aisim.runner import EngineReplayRunnerFactory
+
+    published, systems, config = replay_dataset
+    monkeypatch.setattr(default_systems, "_resolved", {})
+    monkeypatch.setattr(default_systems, "_compose", lambda *args, **kwargs: systems)
+    explicit = choice != "token"
+    perf_database.set_systems_paths(default_systems.default_systems_path() if choice == "sdk" else "default")
+    previous = perf_database.explicit_systems_paths()
+    perf_database.set_systems_paths(None)
+    perf_database.restore_systems_paths(previous)
+    transport = FakeTransport(_tree(published))
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    assert main(["init", "--on-demand", "--repo", REPO, "--revision", SHA]) == 0
+    # The saved source still has 7 ms attention. The SDK default and a directory
+    # explicitly pinning that default have a separate 70 ms measurement.
+    path = systems / "data/h200_sxm/attention/vllm/1.0/context_attention_perf.parquet"
+    table = pq.read_table(path).to_pydict()
+    table["latency"] = [70.0] * len(table["latency"])
+    import pyarrow as pa
+
+    pq.write_table(pa.table(table), path)
+    roots = [str(systems)] if choice == "request" else None
+    direct = res.RustForwardPassPerfModel.best_available(
+        replace(config, backend_version="current", systems_paths=tuple(roots or ()), worker_type="aggregated")
+    )
+    try:
+        expected = direct.predict_prefill_latency(1, 4)
+        assert (expected >= 70.0) if explicit else (7.0 <= expected < 70.0)
+        request_config = replace(
+            config, backend_version="current", systems_paths=tuple(roots or ()), worker_type="aggregated"
+        )
+        normalized = res.RustForwardPassPerfModel.normalize_config(request_config)
+        assert bool(normalized["systems_paths"]) == explicit
+        serialized = request_config.to_dict()
+        assert bool(serialized["systems_paths"]) == explicit
+        serialized_model = res.RustForwardPassPerfModel.best_available(serialized)
+        try:
+            assert serialized_model.predict_prefill_latency(1, 4) == expected
+        finally:
+            serialized_model.close()
+        round_trip = res.RustForwardPassPerfModel.best_available(normalized)
+        try:
+            assert round_trip.predict_prefill_latency(1, 4) == expected
+        finally:
+            round_trip.close()
+        resolver, request = _sweeper_request(config.model, systems_paths=roots)
+        selected = resolver._resolve(replace(request, backend_version="current"), "prefill")
+        model = res.RustForwardPassPerfModel.best_available(selected.config)
+        try:
+            assert model.predict_prefill_latency(1, 4) == expected
+        finally:
+            model.close()
+        # Reuse one resolver in both orders: omitted roots and a concrete default
+        # directory select different measurements even when SDK defaults agree.
+        other = replace(request, backend_version="current", systems_paths=() if explicit else (str(systems),))
+        alternate = resolver._resolve(other, "prefill")
+        model = res.RustForwardPassPerfModel.best_available(alternate.config)
+        try:
+            alternate_ms = model.predict_prefill_latency(1, 4)
+            assert (7.0 <= alternate_ms < 70.0) if choice == "request" else (alternate_ms >= 70.0)
+        finally:
+            model.close()
+        assert resolver._resolve(replace(request, backend_version="current"), "prefill").config == selected.config
+        prediction = CorePredictionConfig.model_validate(
+            {
+                "engine": {
+                    "model": config.model,
+                    "hardware": "h200_sxm",
+                    "backend": "vllm",
+                    "backend_version": "current",
+                    "context_length": 128,
+                    "enable_shared_layer": False,
+                    **({"systems_paths": roots} if roots else {}),
+                    "workers": {
+                        "aggregated": {
+                            "kv_cache": {"capacity": {"type": "fixed", "blocks": 16}},
+                            "scheduler": {"max_batched_tokens": 4},
+                        }
+                    },
+                },
+                "traffic": {
+                    "source": {"type": "synthetic", "input_tokens": 4, "output_tokens": 1},
+                    "load": {"type": "concurrency", "concurrency": 1},
+                    "stop": {"requests": 1},
+                },
+            }
+        )
+        replay = prediction_to_replay_spec(prediction)
+        runner = EngineReplayRunnerFactory().create(0)
+        try:
+            report = runner.run(replay)
+            assert report.metrics["completed_requests"] == 1
+            assert report.metrics["mean_ttft_ms"] == pytest.approx(expected)
+        finally:
+            runner.close()
+    finally:
+        direct.close()
 
 
 @pytest.mark.parametrize("mode", ["op_level", "auto"])
@@ -401,8 +506,8 @@ def test_configured_roots_outrank_the_saved_source_whether_or_not_the_request_na
 
 @pytest.mark.parametrize("mode", ["op_level", "auto"])
 @pytest.mark.parametrize("as_mapping", [False, True])
-@pytest.mark.parametrize("roots", ["expanded", "unset"])
-def test_environment_root_reaches_prediction_for_packaged_only_paths(
+@pytest.mark.parametrize("roots", ["sdk-default", "unset"])
+def test_environment_root_reaches_prediction_for_omitted_paths(
     native_dataset,  # noqa: F811
     monkeypatch,
     mode,
@@ -414,9 +519,10 @@ def test_environment_root_reaches_prediction_for_packaged_only_paths(
     monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
     assert main(["init", "--on-demand", "--repo", REPO, "--revision", SHA]) == 0
     perf_database.set_systems_paths(None)
-    entries = {"expanded": tuple(perf_database.get_systems_paths()), "unset": ()}[roots]
+    if roots == "sdk-default":
+        perf_database.set_systems_paths("default")
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(systems))
-    config = replace(config, estimation_mode=mode, systems_paths=entries)
+    config = replace(config, estimation_mode=mode, systems_paths=())
     request = asdict(config) if as_mapping else config
 
     assert res._ensure_dataset(request, None) is None
@@ -434,7 +540,7 @@ def test_a_literal_default_stays_the_default_data_when_the_environment_names_a_r
     assert perf_database.get_systems_paths() == [default_root]
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
     assert res._resolve_forward_pass_systems_paths(("default",)) == [default_root]  # an explicit request for it
-    assert res._resolve_forward_pass_systems_paths((default_root,)) == [str(tmp_path)]  # the expansion of unset roots
+    assert res._resolve_forward_pass_systems_paths((default_root,)) == [default_root]  # a pinned directory
     assert res._resolve_forward_pass_systems_paths(()) == [str(tmp_path)]
 
 
@@ -827,3 +933,100 @@ def test_an_explicit_default_root_does_not_compose_the_default_before_pinned_sel
     compiled = prediction_to_replay_spec(prediction).backend_deployment.agg_engine_args["timing_model"]["config"]
     materialized = Path(os.environ["AISIM_DATA_CACHE"]) / "materialized"
     assert compiled["systems_paths"] and all(Path(r).is_relative_to(materialized) for r in compiled["systems_paths"])
+
+
+_COMPOSE_OFFLINE = default_systems._compose
+
+
+@pytest.mark.parametrize("version", ["current", "1.0"])
+@pytest.mark.parametrize(
+    "paths",
+    [
+        "omitted",
+        "token",
+        "legacy",
+        "legacy_empty",
+        "legacy_relative",
+        "pinned_token",
+        "pinned_legacy",
+        "pinned_legacy_empty",
+        "pinned_legacy_relative",
+    ],
+)
+def test_external_timing_selects_offline_dataset_before_default(replay_dataset, tmp_path, monkeypatch, paths, version):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from aisim.runner import EngineReplayRunnerFactory
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search import Sweeper
+
+    published, systems, config = replay_dataset
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    general_pin = paths == "omitted" or paths.startswith("pinned_")
+    monkeypatch.setenv("AISIM_DATA_LOCAL" if general_pin else "AISIM_OP_LATENCY_LOCAL", str(published))
+    paths = paths.removeprefix("pinned_")
+
+    # The legacy singular field names a directory even when it is called
+    # "default". Give it a distinct latency from the published 7 ms fixture.
+    local = tmp_path / "default"
+    shutil.copytree(systems, local)
+    table = local / "data/h200_sxm/attention/vllm/1.0/context_attention_perf.parquet"
+    rows = pq.read_table(table).to_pydict()
+    rows["latency"] = [70.0] * len(rows["latency"])
+    pq.write_table(pa.table(rows), table)
+    monkeypatch.chdir(tmp_path)
+
+    def no_default(*args, **kwargs):
+        pytest.fail("external timing must use the selected offline dataset")
+
+    if general_pin:
+        monkeypatch.setattr(default_systems, "_compose", no_default)
+    else:
+        monkeypatch.setattr(default_systems, "_compose", _COMPOSE_OFFLINE)
+    timing = {
+        "model": config.model,
+        "system": "h200_sxm",
+        "backend": "vllm",
+        "estimation_mode": "op_level",
+        "worker_type": "aggregated",
+        "kv_block_size": 64,
+        "estimator_config": {"correction": {"enabled": False}},
+    }
+    if paths == "token":
+        timing["systems_paths"] = ["default"]
+    legacy = paths.startswith("legacy")
+    if legacy:
+        timing["systems_path"] = "./default" if paths == "legacy_relative" else "default"
+    if paths == "legacy_empty":
+        timing["systems_paths"] = []
+    sweep = SmartSearchConfig(
+        search_space={
+            "model_name": config.model,
+            "hardware_sku": "h200_sxm",
+            "backend": ["vllm"],
+            "backend_version": version,
+            "deployment_mode": ["agg"],
+            "gpu_budget": 1,
+            "context_length": 128,
+            "parallel_configs": [{"tp": 1, "replicas": 1}],
+            "agg_max_num_batched_tokens": [4],
+            "agg_max_num_seqs": [1],
+            "agg_num_gpu_blocks": 16,
+            "agg_block_size": 64,
+            "agg_timing_model": {"type": "external", "provider": "aic", "config": timing},
+        },
+        workload={"isl": 4, "osl": 1, "request_count": 1, "concurrency": 1},
+        sweep={"max_trials": 1, "seed": 42},
+    )
+    result = Sweeper(runner_factory=EngineReplayRunnerFactory(), show_progress=False).run(sweep)
+    assert result.counts.feasible == 1, [candidate.reason for candidate in result.candidates]
+    [selected] = result.selected_candidates
+    assert selected.metrics["completed_requests"] == 1
+    assert selected.config["backend_version"] == "1.0"
+    # An explicit AISIM_DATA_LOCAL pin overrides even a named directory.
+    # AISIM_OP_LATENCY_LOCAL only supplies the data behind the default token.
+    if legacy and not general_pin:
+        assert selected.metrics["mean_ttft_ms"] >= 70.0
+    else:
+        assert 7.0 <= selected.metrics["mean_ttft_ms"] < 70.0

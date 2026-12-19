@@ -1363,6 +1363,13 @@ def _apply_tolerance(estimate: dict[str, Any], tolerance_fraction: float | None)
 # --------------------------------------------------------------------------- #
 
 
+def _companion_capacity_version(version: str | None, saved: str | None) -> str | None:
+    """Only the exact peer release can size memory without local operation timings."""
+    if not saved or saved in ("unknown", "current", "previous", "next") or version != saved:
+        return version
+    return perf_database._CompanionRelease(saved)
+
+
 class KVCacheEstimator:
     """Native KV-cache estimator: AIC's full backend memory model.
 
@@ -4181,8 +4188,12 @@ def estimate_kv_cache(
             reserved_bytes=reserved_bytes,
             encoder_parallel=encoder_parallel,
         )
-    except (perf_database.UnlistedQueryVersionError, perf_database.StrictProvenanceError):
-        # A selected catalog explicitly rejected the request. Fallback cannot qualify a different root.
+    except (
+        perf_database.UnlistedQueryVersionError,
+        perf_database.StrictProvenanceError,
+        perf_database.VersionPolicyError,
+    ):
+        # Fallback cannot override a catalog refusal or recover an invalid version policy.
         raise
     except Exception as exc:  # native model build unsupported (model/backend/perf DB)
         if sparse_kv_offload is not None or spec_state_mode is not None:

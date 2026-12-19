@@ -177,6 +177,13 @@ Omitted roots preserve configured SDK discovery (or the systems-path environment
 override when the SDK uses its default root, composed from the pinned op-latency
 dataset); an explicit `default` entry selects that default root.
 The resolved paths are shared by preflight, construction and capacity estimation.
+Concrete directories, including a resolved default root, remain pinned through
+replay and recommendation export; later environment or cache settings do not
+replace them. This includes an active `default` used for a fitted worker's
+hardware. Export raises `MissingDataError` if that root is unavailable offline.
+Cache the default dataset first or specify a local hardware directory in the
+worker's `systems_paths`. An overridden engine default is unused and need not
+be cached. Keep roots omitted to request configured discovery on a new run.
 Selection occurs
 at construction; queries do not silently switch estimators on a data-domain error.
 
@@ -1445,9 +1452,15 @@ warning then says to remove the old field; see
   same holds for a search with `afd_roles`, with `encoder`, or with a
   `<role>_timing_model`.
 - **Snapshot entries in `predict`.** The entry only re-spells the per-worker
-  field. `predict` still needs every saved estimator control written out, and
-  `engine.backend_version` equal to the saved one. `recommend` takes them from
-  the snapshot.
+  field. Write out every saved estimator control. For a known saved release,
+  set `engine.backend_version` to that release or an alias such as `previous`
+  that resolves to it on the worker's hardware. In a disaggregated prediction
+  without AFD, omitting `engine.backend_version` selects the known snapshot
+  release before catalog defaults. Both snapshots must agree if both know a
+  release, and a worker using ordinary timing must support that release.
+  An `ais_perf_model` entry may repeat `backend_version` only when the engine
+  sets it explicitly, using the same spelling. `recommend` takes omitted
+  values from the snapshot.
 - **Identity keys in `recommend`.** Only the keys in the table above can be
   checked. Every other identity key is an error.
 - **Generated files.** Candidate files written by `recommend`
@@ -1879,6 +1892,12 @@ and deny. Newly authored requests without a selection use auto. `ForwardPassPerf
 is retained as a legacy migration value type; new construction has one complete
 config and no separate options argument. The raw PyO3 class also exposes
 `normalize_config` and migration helpers for JSON-oriented consumers.
+
+For external AIC replay timing, `normalize_replay_config(config, worker_type)`
+uses replay's Rust adapter to migrate legacy spellings and separate replay memory
+settings from the canonical estimator request. Keep the original replay memory
+settings for capacity sizing and conflict validation; construct the returned
+estimator request through `best_available`.
 
 ## Decode context parallelism
 

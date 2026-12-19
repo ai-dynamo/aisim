@@ -24,15 +24,25 @@ from __future__ import annotations
 import copy
 import os
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from pydantic import TypeAdapter, ValidationError
 
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY as UNKNOWN
 
-from ..config.common import ENGINE_MODEL_CONTROL_FIELDS, is_active_engine_model_control
+from ..config.common import ENGINE_MODEL_CONTROL_FIELDS, SystemsPath, SystemsRoot, is_active_engine_model_control
 from ..config.engine import MtpDepthSearch
+
+if TYPE_CHECKING:
+    from .config import SearchSpace
 
 _WORKER_TYPES = {"agg": "aggregated", "prefill": "prefill", "decode": "decode"}
 _PUBLIC_ROLES = {"agg": "aggregated", "prefill": "prefill", "decode": "decode"}
+_VERSION_ALIASES = ("current", "previous", "next")
+_DEPLOYMENT_MODES = TypeAdapter(list[str])
+_HARDWARE_SKU = TypeAdapter(str)
+_SYSTEMS_PATH = TypeAdapter(SystemsPath)
+_SYSTEMS_ROOTS = TypeAdapter(list[SystemsRoot])
 # Correction stores replay applies for each worker role; replay times each rank
 # alone, so cross-rank stores never apply.
 _REPLAY_QUERIES = {"agg": {"prefill", "decode", "mixed"}, "prefill": {"prefill"}, "decode": {"decode"}}
@@ -90,6 +100,31 @@ SNAPSHOT_CONTROL_FIELDS = (
     "strict_provenance",
     "fpm_fmha_quant_mode",
 )
+
+
+def is_frozen_forest(config) -> bool:
+    return (
+        config.get("estimation_mode") == "fpm_learned"
+        and ((config.get("estimator_config") or {}).get("fpm_learned") or {}).get("adaptation") == "frozen"
+    )
+
+
+def afd_companion_version(config: dict[str, Any], *, roots: list[str] | None, role: str) -> str | None:
+    """Use the forest's exact spelling when its release agrees with the AFD request."""
+    requested = config.get("backend_version")
+    if not is_frozen_forest(config) or state_snapshot_reference(config) is not None:
+        return requested
+    from aisim_core.sdk.rust_engine_step import _frozen_bound_version
+
+    bound = _frozen_bound_version(config)
+    policy = dict(system=config["system"], backend=config["backend"], roots=roots, role=role)
+    if isinstance(bound, str) and bound != UNKNOWN:
+        if requested is not None:
+            resolve_snapshot_version(requested, bound, **policy)
+        return bound
+    if requested in _VERSION_ALIASES:
+        return resolve_hardware_version_alias(requested, **policy)
+    return requested
 
 
 def state_snapshot_reference(controls: Any) -> dict[str, Any] | None:
@@ -160,8 +195,22 @@ class SnapshotRole:
     def describe(self) -> str:
         return f"the {self.role} role's state snapshot {self.path}"
 
-    def saved_spellings(self, request: dict[str, Any]) -> dict[str, Any]:
-        return spell_as_saved(self.identity, request)
+    def saved_spellings(self, request: dict[str, Any], *, roots: list[str] | None) -> dict[str, Any]:
+        result = spell_as_saved(self.identity, request)
+        # Omission restores the saved release; explicit aliases were validated
+        # against the requested policy. Other estimators resolve independently.
+        if request.get("backend_version") is None or request.get("backend_version") in _VERSION_ALIASES:
+            result["backend_version"] = self.identity["backend_version"]
+        elif self.identity["backend_version"] in _VERSION_ALIASES:
+            result["backend_version"] = resolve_snapshot_version(
+                request["backend_version"],
+                self.identity["backend_version"],
+                system=request["system"],
+                backend=request["backend"],
+                roots=roots,
+                role=self.role,
+            )
+        return result
 
 
 def spell_as_saved(saved: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
@@ -377,9 +426,8 @@ def _conflict(snapshot: SnapshotRole, setting: str, value: Any, saved: Any) -> V
     )
 
 
-def _modes(value: dict[str, Any]) -> list[Any]:
-    modes = value.get("deployment_mode", ["disagg", "agg"])
-    return list(modes) if isinstance(modes, (list, tuple)) else [modes]
+def _modes(value: dict[str, Any]) -> list[str]:
+    return value.get("deployment_mode", ["disagg", "agg"])
 
 
 def _active_roles(value: dict[str, Any]) -> set[str]:
@@ -406,6 +454,12 @@ def derive_snapshot_roles(value: dict[str, Any]) -> dict[str, Any]:
 
     reject_engine_wide_snapshot(value)
     controls = value.get("role_estimator_controls") or {}
+    if not any(state_snapshot_reference(settings) is not None for settings in controls.values()):
+        return value
+    # Match SearchSpace's list coercion before deciding which snapshots to
+    # pin. Keep the normalized list for one-shot iterables too.
+    if "deployment_mode" in value:
+        value["deployment_mode"] = _DEPLOYMENT_MODES.validate_python(value["deployment_mode"])
     active = _active_roles(value)
     snapshots: dict[str, SnapshotRole] = {}
     for role, settings in controls.items():
@@ -474,9 +528,14 @@ def _check_role_identity(value: dict[str, Any], snapshot: SnapshotRole) -> None:
 
 
 def _pin_block_size(value: dict[str, Any], snapshot: SnapshotRole) -> None:
+    from .config import _BlockSizeSearch
+
     name = f"{snapshot.role}_block_size"
     saved = int(snapshot.identity["kv_block_size"])
     current = value.get(name)
+    if current is not None:
+        # Narrowing must not erase invalid members (or coerce bool to int).
+        TypeAdapter(_BlockSizeSearch).validate_python(current)
     ranges = value.get("engine_integer_log_ranges") or {}
     if name in ranges:
         low, high = ranges[name]
@@ -677,6 +736,142 @@ def _agreed(snapshots: list[SnapshotRole], read) -> tuple[Any, SnapshotRole]:
     return read(first), first
 
 
+def resolve_hardware_version_alias(
+    alias: str,
+    *,
+    system: str,
+    backend: str,
+    roots: list[str] | None,
+    role: str,
+    prefill_fallback: tuple[str, list[str] | None] | None = None,
+) -> str:
+    """Resolve deployment geometry on hardware whose timing needs no operation tables."""
+    from aisim_core.sdk.perf_database import UnlistedQueryVersionError, get_version_slots
+
+    from .forward_pass_estimator import policy_systems_paths
+
+    slots = get_version_slots(
+        system, backend, list(policy_systems_paths(roots, alias)), snapshot_backed=True, include_next=alias == "next"
+    )
+    if not slots or alias not in slots:
+        if prefill_fallback is not None:
+            hardware, paths = prefill_fallback
+            return resolve_hardware_version_alias(alias, system=hardware, backend=backend, roots=paths, role="prefill")
+        message = f"cannot resolve engine.backend_version={alias!r} for the {role} worker on {system}/{backend}"
+        if slots:
+            raise UnlistedQueryVersionError(
+                f"{message}: {backend} on {system} has no {alias!r} version; available slots: {slots}"
+            )
+        raise ValueError(message)
+    return slots[alias]
+
+
+def resolve_snapshot_version(
+    alias: str, saved: str | None, *, system: str, backend: str, roots: list[str] | None, role: str
+) -> str:
+    """Compare releases on the requested policy, returning the snapshot's saved spelling."""
+    if saved in (None, UNKNOWN):
+        return alias
+    # Use the requested policy. A packed snapshot only contains one system
+    # and cannot establish the fleet-wide next version.
+    resolved = (
+        resolve_hardware_version_alias(alias, system=system, backend=backend, roots=roots, role=role)
+        if alias in _VERSION_ALIASES
+        else alias
+    )
+    if alias == saved:
+        return saved
+    recorded = (
+        resolve_hardware_version_alias(saved, system=system, backend=backend, roots=roots, role=role)
+        if saved in _VERSION_ALIASES
+        else saved
+    )
+    if resolved != recorded:
+        raise ValueError(
+            f"engine.backend_version={alias!r} resolves to {resolved!r} for {system}/{backend}, "
+            f"but the {role} snapshot records {saved!r}"
+        )
+    return saved
+
+
+def validate_snapshot_aliases(space: SearchSpace, sample: dict[str, Any] | None = None) -> None:
+    """Check effective role policies because SDK callers can edit a validated search space."""
+    from .deploy import _role_hardware_sku
+
+    roles = (
+        _WORKER_TYPES if sample is None else (("agg",) if sample["deployment_mode"] == "agg" else ("prefill", "decode"))
+    )
+    for role in roles:
+        snapshot = space.state_snapshot_role(role)
+        if snapshot is None:
+            continue
+        backend = snapshot.identity["backend"]
+        alias = space.requested_backend_version(backend)
+        if alias in _VERSION_ALIASES:
+            # systems_paths_for may return the packed data instead of the requested policy.
+            controls = space.role_estimator_controls[role]
+            resolve_snapshot_version(
+                alias,
+                snapshot.identity["backend_version"],
+                system=space.hardware_sku_for(role) if sample is None else _role_hardware_sku(sample, role),
+                backend=backend,
+                roots=controls.get("systems_paths", space.systems_paths),
+                role=role,
+            )
+
+
+def _agreed_snapshot_version(
+    value: dict[str, Any], snapshots: list[SnapshotRole], backend: str, current: str | None
+) -> tuple[Any, SnapshotRole]:
+    versions = {snapshot.role: snapshot.identity["backend_version"] for snapshot in snapshots}
+    known = set(versions.values()) - {UNKNOWN}
+    if (
+        len(known) > 1
+        or (current is not None and known - {current})
+        # Even an identically spelled alias needs an applicable role policy.
+        or known.intersection(_VERSION_ALIASES)
+    ):
+        # This runs before field validation. The singular SDK path always
+        # names a directory, whereas a plural "default" selects the dataset.
+        roots = value.get("systems_paths")
+        if roots is not None:
+            # Preserve one-shot iterables for every role and later field validation.
+            roots = value["systems_paths"] = _SYSTEMS_ROOTS.validate_python(roots)
+        elif value.get("systems_path") is not None:
+            roots = [_SYSTEMS_PATH.validate_python(value["systems_path"])]
+        for snapshot in snapshots:
+            if versions[snapshot.role] == UNKNOWN:
+                continue
+            system = value.get(f"{snapshot.role}_hardware_sku")
+            if system is None:
+                system = value.get("hardware_sku")
+            try:
+                system = _HARDWARE_SKU.validate_python(system)
+            except ValidationError:
+                # Let SearchSpace report the missing or invalid hardware field.
+                continue
+            controls = value["role_estimator_controls"][snapshot.role]
+            role_roots = roots
+            if "systems_paths" in controls:
+                role_roots = _SYSTEMS_ROOTS.validate_python(controls["systems_paths"])
+            # A saved alias and a literal may name the same release. Compare
+            # concrete versions without changing either restoration identity.
+            if versions[snapshot.role] in _VERSION_ALIASES:
+                versions[snapshot.role] = resolve_hardware_version_alias(
+                    versions[snapshot.role], system=system, backend=backend, roots=role_roots, role=snapshot.role
+                )
+            if current in _VERSION_ALIASES and current != snapshot.identity["backend_version"]:
+                resolve_snapshot_version(
+                    current,
+                    versions[snapshot.role],
+                    system=system,
+                    backend=backend,
+                    roots=role_roots,
+                    role=snapshot.role,
+                )
+    return _agreed(snapshots, lambda snapshot: versions[snapshot.role])
+
+
 def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -> None:
     backend, owner = _agreed(snapshots, lambda snapshot: snapshot.identity["backend"])
     if "backend" in value:
@@ -687,14 +882,26 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
 
     # A version or model control no snapshot knows stays the caller's for the
     # engine; each such role's estimator identity spells it unknown.
-    version, owner = _agreed(snapshots, lambda snapshot: snapshot.identity["backend_version"])
     current = value.get("backend_version")
     if isinstance(current, dict):
         current = current.get(backend)
+    if isinstance(current, str):
+        current = current.strip()
+    version, owner = _agreed_snapshot_version(value, snapshots, backend, current)
     if version != UNKNOWN:
-        if current is not None and str(current).strip() != version:
+        if current in _VERSION_ALIASES and current != version:
+            # Keep the alias for revalidation when an SDK caller changes the
+            # hardware or policy. Each snapshot request takes its saved release;
+            # fixed/polynomial peers use that release for capacity only.
+            version = current
+        elif current is not None and current != version:
             raise _conflict(owner, "engine.backend_version", current, version)
-        value["backend_version"] = version
+        # An omitted AFD version must reach pool probing as omitted, just as
+        # in Predict. Snapshot requests already restore their saved release;
+        # resolve_afd_version compares it with the selected pool release.
+        # SearchSpace.for_deployment_mode restores the pin on ordinary branches.
+        if current is not None or not value.get("afd_roles"):
+            value["backend_version"] = version
 
     for name in ENGINE_MODEL_CONTROL_FIELDS:
         saved, owner = _agreed(

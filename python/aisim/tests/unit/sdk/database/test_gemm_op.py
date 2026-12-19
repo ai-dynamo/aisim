@@ -38,13 +38,20 @@ class TestGEMMCacheStructure:
         assert isinstance(GEMM._compute_scale_cache, dict)
         assert isinstance(GEMM._scale_matrix_cache, dict)
 
-    def test_cache_key_includes_systems_root_and_shared_layer(self, stub_perf_db):
+    @pytest.mark.parametrize(("eligible", "missing"), [(False, False), (False, True), (True, True)])
+    def test_cache_key_includes_systems_root_shared_layer_and_hardware(self, stub_perf_db, eligible, missing):
+        stub_perf_db.dirless_next_load = eligible
+        stub_perf_db._missing_exact_data = missing
         assert GEMM._cache_key(stub_perf_db) == (
             stub_perf_db.systems_root,
             stub_perf_db.system,
             stub_perf_db.backend,
             stub_perf_db.version,
             stub_perf_db.enable_shared_layer,
+            stub_perf_db._hardware_identity,
+            eligible,
+            missing,
+            getattr(stub_perf_db, "_data_revision", ()),
         )
 
 

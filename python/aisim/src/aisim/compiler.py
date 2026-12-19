@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 import os
 import warnings
+from collections.abc import Callable
 from dataclasses import replace
+from functools import cache
 from typing import Any
 
 from pydantic import ValidationError
@@ -104,7 +106,6 @@ def prediction_to_replay_spec(
     deployment = _deployment(
         config.engine, workload=workload, estimate_missing_state_cache=estimate_missing_state_cache
     )
-    deployment = _pin_estimator_version_aliases(deployment, config.engine)
     if cpu_overhead_endpoint is not None and not adapter_specs:
         deployment = _apply_measured_cpu_overhead(
             deployment, config.engine, cpu_overhead_endpoint, cpu_overhead_host_cpu
@@ -171,15 +172,29 @@ def prediction_to_replay_spec(
 
 
 def _pin_estimator_version_aliases(
-    deployment: BackendDeploymentSpec, engine: EnginePredictionConfig
+    deployment: BackendDeploymentSpec,
+    engine: EnginePredictionConfig,
+    *,
+    sized_version: str | None = None,
+    snapshot_default: str | None = None,
 ) -> BackendDeploymentSpec:
-    if deployment.backend_version not in {"current", "previous", "next"}:
+    alias = deployment.backend_version in {"current", "previous", "next"}
+    # An omitted version is serialized as an empty string. Pin the release
+    # selected for automatic geometry just as for an explicit alias.
+    sized_default = not deployment.backend_version and sized_version is not None
+    if not alias and snapshot_default is None and not sized_default:
         return deployment
     from aisim_core.sdk import RustForwardPassPerfModel
 
+    from .sweeper.state_snapshot import state_snapshot_reference
+
     updates = {}
     metadata = dict(deployment.performance_model_metadata)
-    versions = set()
+    # A policy promotion after sizing must not relabel blocks from the old
+    # release. Fixed-only timing can retain it; ordinary timing must agree.
+    versions = {sized_version} if sized_version not in (None, "current", "previous", "next") else set()
+    if snapshot_default is not None:
+        versions.add(snapshot_default)
     unversioned = []
     for role, field in (
         ("aggregated", "agg_engine_args"),
@@ -191,6 +206,10 @@ def _pin_estimator_version_aliases(
         if timing.get("provider") != "aic" or "estimation_mode" not in timing.get("config", {}):
             continue
         config = dict(timing["config"])
+        # For an omitted version, only the ordinary peer needs selection.
+        # Snapshot restoration must retain the exact saved spelling.
+        if snapshot_default is not None and state_snapshot_reference(config):
+            continue
         memory = {
             name: config.pop(name)
             for name in (
@@ -212,28 +231,46 @@ def _pin_estimator_version_aliases(
         # A regression or learned identity may not know its version; it then
         # neither resolves the alias nor conflicts with a role that does.
         if resolved["backend_version"] != UNKNOWN_IDENTITY:
-            versions.add(resolved["backend_version"])
+            version = resolved["backend_version"]
+            if version in {"current", "previous", "next"}:
+                from .sweeper.state_snapshot import resolve_hardware_version_alias
+
+                worker = getattr(engine.workers, role)
+                version = resolve_hardware_version_alias(
+                    version,
+                    system=worker.hardware or engine.hardware,
+                    backend=deployment.backend,
+                    roots=resolved["systems_paths"] or worker.timing.systems_paths or engine.systems_paths,
+                    role=role,
+                )
+                # Frozen artifacts bind this spelling into their identity.
+                # Only the deployment and sizing use the concrete release.
+            versions.add(version)
         else:
             unversioned.append(role)
-        updates[field] = {**args, "timing_model": {**timing, "config": {**resolved, **memory}}}
+        replay_config = {**resolved, **memory}
+        updates[field] = {**args, "timing_model": {**timing, "config": replay_config}}
         metadata[role] = {**metadata.get(role, {}), "provider": "aic", "config": resolved, "selection": diagnostics}
     if not versions and unversioned:
         # No role knows its version: the alias resolves on the hardware those
         # roles run on, which their identities do not record.
-        from aisim_core.sdk.perf_database import resolve_query_version
-
-        from .sweeper.forward_pass_estimator import resolve_systems_paths
+        from .sweeper.state_snapshot import resolve_hardware_version_alias
 
         for role in unversioned:
             worker = getattr(engine.workers, role)
             versions.add(
-                resolve_query_version(
-                    worker.hardware or engine.hardware,
-                    deployment.backend,
+                resolve_hardware_version_alias(
                     deployment.backend_version,
-                    systems_paths=list(resolve_systems_paths(worker.timing.systems_paths or engine.systems_paths)),
+                    system=worker.hardware or engine.hardware,
+                    backend=deployment.backend,
+                    roots=worker.timing.systems_paths or engine.systems_paths,
+                    role=role,
                 )
             )
+    if not versions:
+        geometry = _kv_geometry_version(engine)
+        if geometry not in (None, "current", "previous", "next"):
+            versions.add(geometry)
     if len(versions) > 1:
         raise ValueError(
             f"estimator version alias resolves to different backend versions across roles: {sorted(versions)}"
@@ -395,15 +432,33 @@ def _deployment(
                 raise ValueError(
                     f"pipeline parallelism on {role} requires an AIC timing model, not {worker.timing.type!r} timing"
                 )
+    resolve_role_versions = False
+    snapshot_default = None
     if mode == "disagg":
         from aisim_core.sdk.perf_database import load_system_spec
 
         from .sweeper.forward_pass_estimator import request_systems_paths, resolve_systems_paths
 
         workers = (engine.workers.prefill, engine.workers.decode)
+        memory_only_roles = all(peer is None or peer.timing.type in ("fixed", "polynomial") for peer in workers)
+        if engine.backend_version is None:
+            # A known snapshot release constrains the whole deployment before
+            # catalog defaults or capacity estimates can choose another one.
+            saved = {
+                version
+                for role, worker in zip(("prefill", "decode"), workers, strict=True)
+                if worker is not None and (version := _snapshot_alias_version(engine, worker, role)) is not None
+            }
+            if len(saved) > 1:
+                raise ValueError(f"P/D snapshots require one common backend_version, got {sorted(saved)}")
+            if saved:
+                snapshot_default = saved.pop()
+                engine = engine.model_copy(update={"backend_version": snapshot_default})
         resolve_role_versions = engine.backend_version is None and any(
-            worker is not None and (worker.hardware is not None or worker.timing.systems_paths is not None)
-            for worker in workers
+            worker is not None
+            and (worker.timing.type == "default" or (memory_only_roles and _needs_kv_geometry(engine, worker, role)))
+            and (worker.hardware is not None or worker.timing.systems_paths is not None)
+            for role, worker in zip(("prefill", "decode"), workers, strict=True)
         )
         root_kwargs = {}
         for role, worker in zip(("prefill", "decode"), workers, strict=True):
@@ -424,19 +479,7 @@ def _deployment(
             # Only AIC timing reads operation tables; fixed and polynomial roles keep directory-only resolution.
             dataset_config = None
             if worker is not None and worker.timing.type == "default":
-                dataset_config = {
-                    "model": engine.model,
-                    "system": worker.hardware or engine.hardware,
-                    "backend": engine.backend,
-                    "backend_version": engine.backend_version,
-                    "estimation_mode": worker.timing.estimation_mode or engine.estimation_mode,
-                    "estimator_config": worker.timing.estimator_config
-                    if worker.timing.estimator_config is not None
-                    else engine.estimator_config,
-                }
-                # Dataset selection must honor the same shared-layer choice as construction.
-                if engine.enable_shared_layer is not None:
-                    dataset_config["enable_shared_layer"] = engine.enable_shared_layer
+                dataset_config = _worker_dataset_config(engine, worker)
             root_kwargs[role] = {"systems_paths": list(resolve_systems_paths(paths, dataset_config=dataset_config))}
             if (
                 worker is not None
@@ -445,18 +488,78 @@ def _deployment(
             ):
                 raise ValueError(f"unknown workers.{role}.hardware {worker.hardware!r}: no system configuration found")
         if resolve_role_versions:
-            versions = {
-                role: resolve_backend_version(worker.hardware or engine.hardware, engine.backend, **root_kwargs[role])
-                for role, worker in zip(("prefill", "decode"), workers, strict=True)
-                if worker is not None
-            }
-            if len(set(versions.values())) != 1:
+            from aisim_core.sdk.perf_database import get_version_slots
+
+            from .sweeper.state_snapshot import is_frozen_forest
+
+            versions = {}
+            # Ordinary timing establishes an omitted release before a frozen
+            # identity is constructed or compared with the deployment.
+            ordered = sorted(
+                zip(("prefill", "decode"), workers, strict=True),
+                key=lambda item: item[1] is not None and is_frozen_forest(_worker_dataset_config(engine, item[1])),
+            )
+            for role, worker in ordered:
+                if worker is None or (
+                    worker.timing.type != "default"
+                    and (not memory_only_roles or not _needs_kv_geometry(engine, worker, role))
+                ):
+                    continue
+                system = worker.hardware or engine.hardware
+                if worker.timing.type == "default":
+                    timing_engine = engine
+                    if is_frozen_forest(_worker_dataset_config(engine, worker)) and len(set(versions.values())) == 1:
+                        timing_engine = engine.model_copy(update={"backend_version": next(iter(versions.values()))})
+                    selected = _ready_timing_config(
+                        _worker_timing_config(timing_engine, worker, role, version_inferred=timing_engine is not engine)
+                    )
+                    version = selected["backend_version"]
+                    if version in {"current", "previous", "next"}:
+                        from .sweeper.state_snapshot import resolve_hardware_version_alias
+
+                        version = resolve_hardware_version_alias(
+                            version,
+                            system=system,
+                            backend=engine.backend,
+                            roots=selected["systems_paths"] or worker.timing.systems_paths or engine.systems_paths,
+                            role=role,
+                        )
+                    if version not in (None, UNKNOWN_IDENTITY):
+                        versions[role] = version
+                    worker = worker.model_copy(
+                        update={"timing": worker.timing.model_copy(update={"systems_paths": selected["systems_paths"]})}
+                    )
+                    engine = engine.model_copy(update={"workers": engine.workers.model_copy(update={role: worker})})
+                    continue
+                slots = get_version_slots(
+                    system, engine.backend, **root_kwargs[role], snapshot_backed=True, include_next=False
+                )
+                versions[role] = (
+                    slots["current"] if slots else resolve_backend_version(system, engine.backend, **root_kwargs[role])
+                )
+            if len(set(versions.values())) > 1:
                 raise ValueError(
                     "heterogeneous P/D hardware requires one common backend_version; "
                     f"latest versions for backend={engine.backend!r} are {versions}. "
                     "Set engine.backend_version to a version supported by both SKUs."
                 )
-            engine = engine.model_copy(update={"backend_version": next(iter(versions.values()))})
+            if versions:
+                engine = engine.model_copy(update={"backend_version": next(iter(versions.values()))})
+
+    vision: VisionPredictionConfig | None = None
+
+    @cache
+    def geometry_version() -> str | None:
+        return _kv_geometry_version(engine, vision=vision)
+
+    def finish(deployment: BackendDeploymentSpec) -> BackendDeploymentSpec:
+        return _pin_estimator_version_aliases(
+            deployment,
+            engine,
+            sized_version=geometry_version() if geometry_version.cache_info().currsize else None,
+            snapshot_default=snapshot_default,
+        )
+
     common: dict[str, Any] = {
         "deployment_mode": mode,
         "backend": engine.backend,
@@ -473,14 +576,23 @@ def _deployment(
         worker, state_size = _resolve_state_cache(
             engine, worker, "aggregated", default_estimate="aggregated" in estimated_roles
         )
-        return BackendDeploymentSpec(
-            parallel_config=parallel,
-            performance_model_metadata={"aggregated": {**_state_metadata(engine, worker, state_size), **vl_metadata}},
-            agg_engine_args=_worker_engine_args(
-                engine, worker, "aggregated", transfer_bytes_per_token=None, vision=vision
-            ),
-            num_workers=worker.parallelism.replicas,
-            **common,
+        return finish(
+            BackendDeploymentSpec(
+                parallel_config=parallel,
+                performance_model_metadata={
+                    "aggregated": {**_state_metadata(engine, worker, state_size), **vl_metadata}
+                },
+                agg_engine_args=_worker_engine_args(
+                    engine,
+                    worker,
+                    "aggregated",
+                    transfer_bytes_per_token=None,
+                    vision=vision,
+                    geometry_version=geometry_version,
+                ),
+                num_workers=worker.parallelism.replicas,
+                **common,
+            )
         )
     assert engine.workers.prefill is not None and engine.workers.decode is not None
     prefill, vl_metadata, vision = _host_worker(engine, engine.workers.prefill, workload)
@@ -506,26 +618,40 @@ def _deployment(
             prefill,
             configured,
             role="prefill",
+            geometry_version=geometry_version,
         )
     parallel = {
         **_parallel_mapping(prefill, prefix="prefill_"),
         **_parallel_mapping(decode, prefix="decode_"),
     }
-    return BackendDeploymentSpec(
-        parallel_config=parallel,
-        performance_model_metadata={
-            "prefill": {**_state_metadata(engine, prefill, prefill_state), **vl_metadata},
-            "decode": _state_metadata(engine, decode, decode_state),
-        },
-        prefill_engine_args=_worker_engine_args(
-            engine, prefill, "prefill", transfer_bytes_per_token=transfer_bytes_per_token, vision=vision
-        ),
-        decode_engine_args=_worker_engine_args(
-            engine, decode, "decode", transfer_bytes_per_token=transfer_bytes_per_token
-        ),
-        num_prefill_workers=prefill.parallelism.replicas,
-        num_decode_workers=decode.parallelism.replicas,
-        **common,
+    return finish(
+        BackendDeploymentSpec(
+            parallel_config=parallel,
+            performance_model_metadata={
+                "prefill": {**_state_metadata(engine, prefill, prefill_state), **vl_metadata},
+                "decode": _state_metadata(engine, decode, decode_state),
+            },
+            prefill_engine_args=_worker_engine_args(
+                engine,
+                prefill,
+                "prefill",
+                transfer_bytes_per_token=transfer_bytes_per_token,
+                vision=vision,
+                version_inferred=resolve_role_versions or snapshot_default is not None,
+                geometry_version=geometry_version,
+            ),
+            decode_engine_args=_worker_engine_args(
+                engine,
+                decode,
+                "decode",
+                transfer_bytes_per_token=transfer_bytes_per_token,
+                version_inferred=resolve_role_versions or snapshot_default is not None,
+                geometry_version=geometry_version,
+            ),
+            num_prefill_workers=prefill.parallelism.replicas,
+            num_decode_workers=decode.parallelism.replicas,
+            **common,
+        )
     )
 
 
@@ -705,23 +831,69 @@ def _state_metadata(
     return metadata
 
 
-def _afd_role(engine, worker, role, workload, *, model_config):
-    from .afd_config import afd_worker_runtime, afd_worker_timing
+def _afd_timing(engine, settings):
+    from .afd_config import afd_worker_timing
+
+    return afd_worker_timing(
+        settings,
+        attention_backend=engine.attention_backend,
+        # Estimator policy passthrough for the afd provider: the
+        # native path honors these verbatim.
+        estimator={
+            key: value
+            for key, value in {
+                "database_mode": engine.database_mode,
+                "transfer_policy": engine.transfer_policy,
+                "systems_paths": engine.systems_paths,
+                "estimation_mode": engine.estimation_mode,
+                "fallback_policy": engine.fallback_policy,
+                "estimator_config": engine.estimator_config,
+                "enable_shared_layer": engine.enable_shared_layer,
+                "strict_provenance": engine.strict_provenance,
+            }.items()
+            if value not in (None, "SILICON", "auto", "deny", {})
+        },
+        quant={
+            key: value
+            for key, value in {
+                "gemm_quant_mode": engine.gemm_quant_mode,
+                "moe_quant_mode": engine.moe_quant_mode,
+                "fmha_quant_mode": engine.fmha_quant_mode,
+                "kvcache_quant_mode": engine.kvcache_quant_mode,
+                "comm_quant_mode": engine.comm_quant_mode,
+            }.items()
+            if value is not None
+        },
+    )
+
+
+def _afd_node_width(system, paths):
+    from aisim_core.sdk.perf_database import _read_system_spec_from_paths
+
+    from .sweeper.forward_pass_estimator import resolve_systems_paths
+
+    # A plan can narrow to a root used by an earlier plan. Its hardware YAML
+    # may have changed since that root entered load_system_spec's cache.
+    spec = _read_system_spec_from_paths(resolve_systems_paths(paths), system)
+    if not spec:
+        raise ValueError(f"unknown hardware_sku {system!r}: no system config found on the selected AFD paths")
+    return int(spec["node"]["num_gpus_per_node"])
+
+
+def _afd_role(engine, worker, role, workload, *, model_config, pool_roots=None):
+    from .afd_config import afd_worker_runtime
 
     afd = worker.afd
     settings = worker.model_dump(mode="python", exclude_none=True)
     systems_paths = worker.timing.systems_paths if worker.timing is not None else None
     systems_paths = systems_paths or engine.systems_paths
-    facts = resolve_model_hardware(
-        engine.model, afd.a_system or engine.hardware, backend=engine.backend, systems_paths=systems_paths
-    )
     a_system, f_system = afd.a_system or engine.hardware, afd.f_system or engine.hardware
-    pool_facts = [
-        facts
-        if system == (afd.a_system or engine.hardware)
-        else resolve_model_hardware(engine.model, system, backend=engine.backend, systems_paths=systems_paths)
-        for system in (a_system, f_system)
-    ]
+    a_paths, f_paths = map(list, pool_roots) if pool_roots else (systems_paths, systems_paths)
+    if pool_roots:
+        settings.setdefault("timing", {})["systems_paths"] = list(dict.fromkeys((*a_paths, *f_paths)))
+    facts = resolve_model_hardware(engine.model, a_system, backend=engine.backend, systems_paths=a_paths)
+    a_width = _afd_node_width(a_system, a_paths)
+    f_width = a_width if a_system == f_system and a_paths == f_paths else _afd_node_width(f_system, f_paths)
     topology = AFDTopology.from_mapping(
         {
             **afd.model_dump(
@@ -729,8 +901,8 @@ def _afd_role(engine, worker, role, workload, *, model_config):
             ),
             "a_tp_size": afd.tp_a,
             "batch_size_per_a_replica": afd.a_batch_size,
-            "gpus_per_node": pool_facts[0].gpus_per_node,
-            "f_gpus_per_node": pool_facts[1].gpus_per_node,
+            "gpus_per_node": a_width,
+            "f_gpus_per_node": f_width,
             "is_moe": facts.is_moe,
             "num_experts": facts.num_experts,
             "a_system": a_system,
@@ -770,44 +942,14 @@ def _afd_role(engine, worker, role, workload, *, model_config):
             # Keep the public model ceiling and default batching budget even
             # when the KV declaration is workload-sized.
             **({"default_context_length": default_context_length} if context_length is None else {}),
-            # Estimator policy passthrough for the afd provider: the
-            # native path honors these verbatim.
-            "estimator": {
-                key: value
-                for key, value in {
-                    "database_mode": engine.database_mode,
-                    "transfer_policy": engine.transfer_policy,
-                    "systems_paths": engine.systems_paths,
-                    "estimation_mode": engine.estimation_mode,
-                    "fallback_policy": engine.fallback_policy,
-                    "estimator_config": engine.estimator_config,
-                    "enable_shared_layer": engine.enable_shared_layer,
-                    "strict_provenance": engine.strict_provenance,
-                }.items()
-                if value not in (None, "SILICON", "auto", "deny", {})
-            },
-            "quant": {
-                key: value
-                for key, value in {
-                    "gemm_quant_mode": engine.gemm_quant_mode,
-                    "moe_quant_mode": engine.moe_quant_mode,
-                    "fmha_quant_mode": engine.fmha_quant_mode,
-                    "kvcache_quant_mode": engine.kvcache_quant_mode,
-                    "comm_quant_mode": engine.comm_quant_mode,
-                }.items()
-                if value is not None
-            },
+            **_afd_timing(engine, settings),
             # MTP draft depth for the native verify-width cost + sampler
             # acceptance; 0 when MTP is off. nextn_accepted feeds
             # the rank's burst sampler (the runner lowers it to conditional
             # accept rates); EnginePredictionConfig validates it is non-None
             # and within [0, nextn] whenever nextn > 0.
             "nextn": engine.nextn or 0,
-            **{
-                name: getattr(engine, name)
-                for name in ("attention_backend", "moe_kernel_source")
-                if getattr(engine, name) is not None
-            },
+            **{name: getattr(engine, name) for name in ("moe_kernel_source",) if getattr(engine, name) is not None},
             **({"nextn_accepted": engine.nextn_accepted} if engine.nextn else {}),
         }
     }
@@ -820,15 +962,6 @@ def _afd_role(engine, worker, role, workload, *, model_config):
         "aic_model_path": engine.model,
         **afd_worker_runtime(settings),
     }
-    metadata = performance_metadata[role]
-    metadata.update(
-        afd_worker_timing(
-            settings,
-            quant=metadata["quant"],
-            estimator=metadata["estimator"],
-            attention_backend=metadata.get("attention_backend"),
-        )
-    )
     return raw, performance_metadata[role], topology
 
 
@@ -842,27 +975,247 @@ def _roles_with_afd_deployment(engine, *, workload):
             raise ValueError(f"AFD companion ({role}) workers do not support context parallelism; set both to 1")
     model_config = validate_afd_model(engine.model)
     # All role hardware uses one literal backend version. Check each unique data root.
-    from .sweeper.forward_pass_estimator import resolve_afd_backend_version, resolve_systems_paths
+    from .sweeper.forward_pass_estimator import (
+        ForwardPassEstimatorResolutionError,
+        afd_pool_requests,
+        alias_policy_revision,
+        policy_systems_paths,
+        resolve_afd_selection,
+        resolve_systems_paths,
+    )
 
-    systems = set()
+    def needs_policy(worker):
+        if is_afd_worker(worker):
+            return True
+        if worker.timing.type != "default":
+            return False
+        timing = worker.timing
+        if timing.systems_paths or engine.systems_paths:
+            return True
+        # A rootless, unversioned fitted companion cannot constrain the A/F
+        # release. Do not compose the default dataset just to watch its policy.
+        from .sweeper.state_snapshot import saved_snapshot_config
+
+        controls = timing.estimator_config if timing.estimator_config is not None else engine.estimator_config
+        saved = saved_snapshot_config(controls)
+        if not saved and engine.backend_version is None:
+            return (timing.estimation_mode or engine.estimation_mode) not in {"fpm_regression", "fpm_learned"}
+        return saved.get("backend_version") != UNKNOWN_IDENTITY
+
+    # A local operation pin supersedes even an explicit "default". Choose it
+    # before probing policies, reading hardware or assembling timing metadata.
+    from aisim_core.data.ensure import pin_from_environment
+
+    pin = pin_from_environment()
+    operation_pin = pin is not None and pin.categories == ("op-latency",)
+    afd_roots = {}
     for role in roles:
         worker = getattr(engine.workers, role)
         if is_afd_worker(worker):
-            role_paths = list(
+            requested_roots = (
+                worker.timing.systems_paths if worker.timing is not None else None
+            ) or engine.systems_paths
+            # A saved source yields to explicit roots. Resolve both SKUs from
+            # the original request before making their selected roots explicit.
+            pool_roots = [
                 resolve_systems_paths(
-                    worker.timing.systems_paths
-                    if worker.timing is not None and worker.timing.systems_paths
-                    else engine.systems_paths
+                    requested_roots,
+                    dataset_config={
+                        "model": engine.model,
+                        "system": system,
+                        "backend": engine.backend,
+                        "backend_version": engine.backend_version,
+                        **(
+                            {"enable_shared_layer": engine.enable_shared_layer}
+                            if engine.enable_shared_layer is not None
+                            else {}
+                        ),
+                    },
+                )
+                for system in dict.fromkeys(
+                    (worker.afd.a_system or engine.hardware, worker.afd.f_system or engine.hardware)
+                )
+            ]
+            afd_roots[role] = tuple(dict.fromkeys(root for roots in pool_roots for root in roots))
+
+    # Bind the entire selection, including the ordinary companion chosen
+    # before the A/F probes. The pool resolver alone cannot detect that race.
+    def companion_policy_paths(worker):
+        paths = worker.timing.systems_paths or engine.systems_paths
+        if engine.backend_version is not None:
+            return policy_systems_paths(paths, engine.backend_version)
+        if worker.timing.type == "default":
+            from .sweeper.state_snapshot import saved_snapshot_config
+
+            controls = worker.timing.estimator_config
+            saved = saved_snapshot_config(controls if controls is not None else engine.estimator_config)
+            if saved:
+                version = saved.get("backend_version")
+                return policy_systems_paths(paths, version) if version in {"current", "previous", "next"} else ()
+        return resolve_systems_paths(paths)
+
+    policy_roots = tuple(
+        afd_roots[role] if role in afd_roots else companion_policy_paths(worker)
+        for role in roles
+        if engine.backend_version in (None, "current", "previous", "next")
+        for worker in (getattr(engine.workers, role),)
+        if needs_policy(worker)
+    )
+    revisions = tuple(alias_policy_revision(engine.backend_version, roots) for roots in policy_roots)
+
+    systems = set()
+    snapshot_version = None
+    companion_kind = "snapshot"
+    prepared_afd = {}
+    companion_versions = {}
+    direct_roots = {}
+    pool_requests = []
+    for role in roles:
+        worker = getattr(engine.workers, role)
+        if is_afd_worker(worker):
+            roots = afd_roots[role]
+            if len(roots) <= 1 and not operation_pin:
+                # Even one implicit SDK root can change after compilation.
+                direct_roots[role] = roots
+                systems.update(
+                    (system or engine.hardware, roots) for system in (worker.afd.a_system, worker.afd.f_system)
+                )
+                continue
+            # Pure EP makes an authored F-EP count the only supported
+            # F width. Do not validate it against a shadow hardware file
+            # before Core has selected the actual measurement sources.
+            afd = worker.afd
+            width = afd.f_moe_ep_size
+            if width is None:
+                width = afd.n_f_nodes * _afd_node_width(afd.f_system or engine.hardware, list(roots))
+            settings = worker.model_dump(mode="python", exclude_none=True)
+            settings.setdefault("timing", {})["systems_paths"] = list(roots)
+            meta = _afd_timing(engine, settings)
+            prepared_afd[role] = None
+            pool_requests.extend(
+                afd_pool_requests(
+                    model=engine.model,
+                    backend=engine.backend,
+                    version=engine.backend_version,
+                    topology={
+                        "a_system": afd.a_system,
+                        "f_system": afd.f_system,
+                        "routing_location": afd.routing_location,
+                        "a_tp_size": afd.tp_a,
+                        "f_rank_count": width,
+                        "f_moe_ep_size": width,
+                    },
+                    hardware=engine.hardware,
+                    nextn=engine.nextn or 0,
+                    moe_kernel_source=engine.moe_kernel_source,
+                    **meta,
                 )
             )
-            systems.update(
-                (system, tuple(role_paths))
-                for system in (worker.afd.a_system or engine.hardware, worker.afd.f_system or engine.hardware)
+        elif worker.timing.type == "default":
+            # A fitted snapshot can validate its alias without operation
+            # tables. Resolve the A/F pools independently and compare below.
+            snapshot_version = _snapshot_alias_version(engine, worker, role)
+            if (
+                snapshot_version is None
+                and worker.timing.type == "default"
+                and (
+                    engine.backend_version in (None, "current", "previous", "next")
+                    or (worker.timing.estimation_mode or engine.estimation_mode) in {"fpm_regression", "fpm_learned"}
+                )
+            ):
+                from aisim_core.sdk import RustForwardPassPerfModel
+
+                from .sweeper.state_snapshot import afd_companion_version
+
+                # Compare the concrete request with the worker's hardware policy
+                # before restoring an alias from the staged timing dataset.
+                config = _worker_timing_config(engine, worker, role, restore_forest_alias=False)
+                config["backend_version"] = afd_companion_version(
+                    config, roots=worker.timing.systems_paths or engine.systems_paths, role=role
+                )
+                model = RustForwardPassPerfModel.best_available(config)
+                try:
+                    diagnostics = model.diagnostics()
+                finally:
+                    model.close()
+                if diagnostics["readiness"] != "ready":
+                    raise ValueError(unready_estimator_message(diagnostics))
+                selected = diagnostics["provenance"]["config"]
+                if selected["backend_version"] not in (None, UNKNOWN_IDENTITY):
+                    companion_versions[role] = selected["backend_version"]
+                    snapshot_version = selected["backend_version"]
+                    if snapshot_version in {"current", "previous", "next"}:
+                        from .sweeper.state_snapshot import resolve_hardware_version_alias
+
+                        # Frozen estimators can retain an alias without reading
+                        # operation tables. Compare the companion's deployed
+                        # release with the A/F pools, using its effective policy.
+                        snapshot_version = resolve_hardware_version_alias(
+                            snapshot_version,
+                            system=worker.hardware or engine.hardware,
+                            backend=engine.backend,
+                            roots=selected["systems_paths"] or worker.timing.systems_paths or engine.systems_paths,
+                            role=role,
+                        )
+                    companion_kind = "estimator"
+                worker = worker.model_copy(
+                    update={"timing": worker.timing.model_copy(update={"systems_paths": selected["systems_paths"]})}
+                )
+                engine = engine.model_copy(update={"workers": engine.workers.model_copy(update={role: worker})})
+                # A ready estimator saved without a version cannot constrain
+                # the pools. Its hardware need not have any operation tables.
+                if snapshot_version is None:
+                    continue
+            if snapshot_version is None:
+                paths = resolve_systems_paths(worker.timing.systems_paths or engine.systems_paths)
+                systems.add((worker.hardware or engine.hardware, paths))
+    version, roots_by_role, pool_roots = resolve_afd_selection(
+        engine.backend, engine.backend_version, tuple(sorted(systems)), pool_requests=tuple(pool_requests)
+    )
+    prefill_attention_roots = direct_roots.get("prefill")
+    for index, (role, roots) in enumerate(zip(prepared_afd, roots_by_role, strict=True)):
+        if role == "prefill":
+            # Transfer geometry belongs to the selected A pool. An F-only
+            # source can precede it even in the exported literal root order.
+            prefill_attention_roots = pool_roots[2 * index]
+        # A literal export can reorder roots. Resolve geometry from the same
+        # source as each pool's operation tables, even for a repeated SKU.
+        prepared_afd[role] = _afd_role(
+            engine,
+            getattr(engine.workers, role),
+            role,
+            workload,
+            model_config=model_config,
+            pool_roots=pool_roots[2 * index : 2 * index + 2],
+        )
+        _, meta, topology = prepared_afd[role]
+        meta["estimator"]["systems_paths"] = list(roots)
+        original = pool_requests[2 * index : 2 * index + 2]
+        if original[1].tp != topology.f_rank_count:
+            # Omitted EP follows the measured hardware. Re-probe the final
+            # width and literal root order before exporting that topology.
+            from .sweeper.forward_pass_estimator import preserves_afd_selection
+
+            final = afd_pool_requests(
+                model=engine.model,
+                backend=engine.backend,
+                version=version,
+                topology=topology.provenance()["topology"],
+                hardware=engine.hardware,
+                quant=meta["quant"],
+                estimator=meta["estimator"],
+                nextn=meta["nextn"],
+                attention_backend=meta.get("attention_backend"),
+                moe_kernel_source=meta.get("moe_kernel_source"),
             )
-        else:
-            role_paths = list(resolve_systems_paths(worker.timing.systems_paths or engine.systems_paths))
-            systems.add((worker.hardware or engine.hardware, tuple(role_paths)))
-    version = resolve_afd_backend_version(engine.backend, engine.backend_version, tuple(sorted(systems)))
+            if not preserves_afd_selection(final, pool_roots[2 * index : 2 * index + 2], version, roots):
+                raise ForwardPassEstimatorResolutionError("AFD selected pool roots changed at the final F width")
+    if revisions != tuple(alias_policy_revision(engine.backend_version, roots) for roots in policy_roots):
+        raise ForwardPassEstimatorResolutionError("version policy changed while resolving AFD roles; retry the request")
+    if snapshot_version is not None and version != snapshot_version:
+        raise ValueError(
+            f"AFD pools resolve to {version!r}, but the companion {companion_kind} records {snapshot_version!r}"
+        )
     # Literal-version availability is validated by each pool's canonical Rust
     # model constructor. Rechecking it through the global Python catalog scans
     # unrelated platforms and duplicates the same validation at replay startup.
@@ -882,11 +1235,7 @@ def _roles_with_afd_deployment(engine, *, workload):
                     backend=engine.backend,
                     backend_version=version,
                     system=worker.afd.a_system or engine.hardware,
-                    systems_paths=list(
-                        resolve_systems_paths(
-                            (worker.timing.systems_paths if worker.timing else None) or engine.systems_paths
-                        )
-                    ),
+                    systems_paths=list(prefill_attention_roots),
                     pp_size=1,
                     moe_tp_size=worker.afd.tp_a,
                     moe_ep_size=1,  # KV belongs to one A replica, independently of F-pool EP.
@@ -900,7 +1249,14 @@ def _roles_with_afd_deployment(engine, *, workload):
     for role in roles:
         worker = getattr(engine.workers, role)
         if is_afd_worker(worker):
-            raw, meta, topology = _afd_role(engine, worker, role, workload, model_config=model_config)
+            if role in direct_roots:
+                roots = direct_roots[role]
+                raw, meta, topology = _afd_role(
+                    engine, worker, role, workload, model_config=model_config, pool_roots=(roots, roots)
+                )
+                meta["estimator"]["systems_paths"] = list(roots)
+            else:
+                raw, meta, topology = prepared_afd[role]
             metadata[role] = meta
             parallel[role] = {"type": "afd", **topology.provenance()}
             counts[role] = 1
@@ -923,8 +1279,15 @@ def _roles_with_afd_deployment(engine, *, workload):
             _require_exclusive_context_parallelism(worker)
             prefix = "" if role == "aggregated" else f"{role}_"
             parallel.update(_parallel_mapping(worker, prefix=prefix))
-            metadata[role] = _worker_performance_model_metadata(engine, worker)
-            raw = _worker_engine_args(engine, worker, role, transfer_bytes_per_token=transfer_bytes)
+            timing_engine = (
+                engine.model_copy(update={"backend_version": companion_versions[role]})
+                if role in companion_versions
+                else engine
+            )
+            metadata[role] = _worker_performance_model_metadata(timing_engine, worker)
+            raw = _worker_engine_args(
+                timing_engine, worker, role, transfer_bytes_per_token=transfer_bytes, geometry_version=lambda: version
+            )
             counts[role] = worker.parallelism.replicas
         args["agg_engine_args" if role == "aggregated" else f"{role}_engine_args"] = raw
     return BackendDeploymentSpec(
@@ -1165,6 +1528,237 @@ def _worker_performance_model_metadata(
     }
 
 
+def _worker_timing_config(
+    engine: EnginePredictionConfig,
+    worker: WorkerPredictionConfig,
+    role: str,
+    *,
+    vision: VisionPredictionConfig | None = None,
+    version_inferred: bool = False,
+    restore_forest_alias: bool = True,
+) -> dict[str, Any]:
+    """Build the same canonical request for timing selection and geometry preflight."""
+    from aisim_core.data.ensure import pin_from_environment
+    from aisim_core.sdk import ForwardPassPerfModelConfig
+    from aisim_core.sdk.rust_engine_step import _ensure_dataset
+
+    from .sweeper.forward_pass_estimator import request_systems_paths, resolve_systems_paths
+    from .sweeper.state_snapshot import (
+        resolve_snapshot_version,
+        saved_snapshot_config,
+        snapshot_pinned_controls,
+        spell_as_saved,
+    )
+
+    backend = engine.backend
+    parallel = worker.parallelism
+    block_size = resolve_block_size(backend, worker.kv_cache.block_size)
+    timing = worker.timing
+    sharded_moe = parallel.moe_tensor * parallel.moe_expert > 1
+    estimator_config = timing.estimator_config if timing.estimator_config is not None else engine.estimator_config
+    # A role timed by a state snapshot reads controls the sweeper never
+    # searches from the snapshot unless the engine states them, and its
+    # packed data from the snapshot wherever the configuration places it.
+    saved = saved_snapshot_config(estimator_config)
+    snapshot = snapshot_pinned_controls(saved)
+    # With a dataset pinned (AISIM_DATASET, AISIM_DATA_LOCAL or `aisim init`), select it from the request roots
+    # here, as construction would: expanding them first would freeze the packaged default, and native replay of a
+    # role that skips capacity materialization (an explicit state cache) builds from the compiled roots.
+    dataset_pinned = pin_from_environment() is not None
+    roots = timing.systems_paths or engine.systems_paths
+    if not roots and saved:
+        from .sweeper.state_snapshot import packed_systems_root
+
+        packed = packed_systems_root(estimator_config)
+        if packed is not None:
+            roots = [packed]
+    explicit_default = any(path.strip().lower() == "default" for path in roots or ())
+    fitted_companion = (
+        has_afd(engine.workers)
+        and not roots
+        and (timing.estimation_mode or engine.estimation_mode) in {"fpm_regression", "fpm_learned"}
+    )
+    roots_for = (
+        request_systems_paths if dataset_pinned or explicit_default or fitted_companion else resolve_systems_paths
+    )
+    canonical = ForwardPassPerfModelConfig(
+        model=engine.model,
+        fpm_profile=engine.fpm_profile.model_dump(mode="json") if engine.fpm_profile is not None else None,
+        system=worker.hardware or engine.hardware,
+        backend=backend,
+        backend_version=engine.backend_version,
+        worker_type=role,
+        decoder_replay=engine.decoder_replay
+        if "decoder_replay" in engine.model_fields_set
+        else bool(snapshot.get("decoder_replay")),
+        enable_shared_layer=engine.enable_shared_layer
+        if engine.enable_shared_layer is not None
+        else snapshot.get("enable_shared_layer"),
+        strict_provenance=bool(
+            engine.strict_provenance if engine.strict_provenance is not None else snapshot.get("strict_provenance")
+        ),
+        fpm_fmha_quant_mode=snapshot.get("fpm_fmha_quant_mode"),
+        tp=parallel.tensor,
+        pp=parallel.pipeline,
+        attention_dp=parallel.attention_data,
+        dcp=parallel.decode_context,
+        moe_tp_size=parallel.moe_tensor if sharded_moe else None,
+        moe_ep_size=parallel.moe_expert if sharded_moe else None,
+        **_prefill_cp_knob(parallel, "cp_size"),
+        kv_block_size=block_size,
+        nextn=engine.nextn,
+        **{name: _worker_model_control(engine, worker, name, saved) for name in ENGINE_MODEL_CONTROL_FIELDS},
+        speculation=engine.speculation.cost_config() if engine.speculation is not None else None,
+        estimation_mode=timing.estimation_mode or engine.estimation_mode,
+        fallback_policy=timing.fallback_policy or engine.fallback_policy,
+        estimator_config=estimator_config,
+        database_mode=timing.database_mode or engine.database_mode,
+        transfer_policy=timing.transfer_policy if timing.transfer_policy is not None else engine.transfer_policy,
+        systems_paths=roots_for(roots, require_directories=not snapshot),
+        # A rank hosting the vision tower prices encoder calls through the same estimator.
+        encoder_parallel=vision.encoder_parallel if vision is not None else None,
+    )
+    timing_config = omit_inactive_moe_controls(canonical.to_dict(resolve_systems_paths=not dataset_pinned))
+    if saved:
+        # Restoration compares the saved identity exactly, including how
+        # it spells unset context parallelism, MoE and model controls.
+        timing_config.update(spell_as_saved(saved, timing_config))
+    # An entry must repeat the requested version, even when the snapshot
+    # restores an unknown version or the dataset resolves an alias.
+    requested = timing_config
+    if version_inferred or saved.get("backend_version") == UNKNOWN_IDENTITY:
+        # A common release inferred from both roles was never stated by the caller.
+        requested = {**timing_config, "backend_version": None if version_inferred else engine.backend_version}
+    check_entry_identity(engine.ais_perf_model, role, requested)
+    if saved and timing_config.get("backend_version") in {"current", "previous", "next"}:
+        timing_config["backend_version"] = resolve_snapshot_version(
+            timing_config["backend_version"],
+            saved.get("backend_version"),
+            system=worker.hardware or engine.hardware,
+            backend=backend,
+            roots=timing.systems_paths or engine.systems_paths,
+            role=role,
+        )
+    elif saved.get("backend_version") in {"current", "previous", "next"}:
+        from .sweeper.state_snapshot import resolve_hardware_version_alias
+
+        saved_version = saved["backend_version"]
+        resolved = resolve_hardware_version_alias(
+            saved_version,
+            system=worker.hardware or engine.hardware,
+            backend=backend,
+            roots=timing.systems_paths or engine.systems_paths,
+            role=role,
+        )
+        if timing_config.get("backend_version") == resolved:
+            timing_config["backend_version"] = saved_version
+
+    # A pin that yields (a saved `aisim init` source under named roots or an FPM mode) keeps the request roots,
+    # so a literal `default` stays visible and native construction resolves unset roots to the default data. A
+    # state snapshot restores its own inputs, so a snapshot's saved spelling never meets a selected dataset.
+    def with_fpm_parquet_path(config: dict) -> dict:
+        if timing.fpm_parquet_path is not None:
+            interpolation = config["estimator_config"].setdefault("fpm_interpolation", {})
+            if interpolation.get("fpm_parquet_path", timing.fpm_parquet_path) != timing.fpm_parquet_path:
+                raise ValueError("conflicting fpm_parquet_path and estimator_config.fpm_interpolation.fpm_parquet_path")
+            interpolation["fpm_parquet_path"] = timing.fpm_parquet_path
+        return config
+
+    timing_config = with_fpm_parquet_path(timing_config)
+    if dataset_pinned:
+        # Selection sees the user's library path, which staging keeps instead of supplying its own.
+        from aisim_core.data.ensure import DataConflictError
+
+        request = with_fpm_parquet_path(canonical.to_dict(resolve_systems_paths=False))
+        try:
+            ensured = _ensure_dataset(request, None)
+        except DataConflictError as exc:
+            # AFD validates a literal deployment against the frozen companion
+            # before restoring its alias. Keep the role in that validation error.
+            if not restore_forest_alias and engine.backend_version not in (None, "current", "previous", "next"):
+                from aisim_core.sdk.rust_engine_step import _frozen_bound_version
+
+                bound = _frozen_bound_version(request)
+                if bound in ("current", "previous", "next"):
+                    raise ValueError(f"{role} snapshot records {bound!r}. {exc}") from exc
+            raise
+        if ensured is not None:
+            timing_config = omit_inactive_moe_controls(ensured.config)
+    if (
+        restore_forest_alias
+        and not saved
+        and timing_config.get("backend_version") not in (None, "current", "previous", "next")
+    ):
+        from aisim_core.sdk.rust_engine_step import _frozen_bound_version
+
+        from .sweeper.state_snapshot import resolve_hardware_version_alias
+
+        bound = _frozen_bound_version(timing_config)
+        if bound in {"current", "previous", "next"}:
+            selected = resolve_hardware_version_alias(
+                bound,
+                system=worker.hardware or engine.hardware,
+                backend=backend,
+                roots=timing_config.get("systems_paths") or timing.systems_paths or engine.systems_paths,
+                role=role,
+            )
+            if selected != timing_config["backend_version"]:
+                raise ValueError(
+                    f"{role} frozen backend version {bound!r} resolves to {selected!r}, "
+                    f"conflicts with deployment {timing_config['backend_version']!r}"
+                )
+            timing_config["backend_version"] = bound
+    # Selection has finished. Native replay (including explicit state-cache paths) requires directories,
+    # and a later environment/cache change must not select a different default dataset.
+    if "default" in (timing_config.get("systems_paths") or ()):
+        timing_config["systems_paths"] = list(
+            resolve_systems_paths(timing_config["systems_paths"], require_directories=not snapshot)
+        )
+    return timing_config
+
+
+def _ready_timing_config(config):
+    """Return the release and roots selected by the actual timing provider."""
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    model = RustForwardPassPerfModel.best_available(config)
+    try:
+        diagnostics = model.diagnostics()
+    finally:
+        model.close()
+    if diagnostics["readiness"] != "ready":
+        raise ValueError(unready_estimator_message(diagnostics))
+    return diagnostics["provenance"]["config"]
+
+
+def _check_timing_peer_release(engine, peer, role, version):
+    """Admit a literal on the timing worker before bypassing the memory worker's policy."""
+    from aisim_core.sdk.perf_database import UnlistedQueryVersionError, resolve_query_version
+
+    from .sweeper.state_snapshot import is_frozen_forest
+
+    config = _worker_timing_config(engine, peer, role)
+    if is_frozen_forest(config):
+        return
+    if config.get("estimation_mode") == "fpm_interpolation":
+        # Let the library validate the requested release and the SDK enforce
+        # any applicable query policy before sizing a memory-only companion.
+        selected = _ready_timing_config(config)["backend_version"]
+        if selected != version:
+            raise ValueError(f"{role} interpolation selected {selected!r}, expected backend_version={version!r}")
+        return
+    # Core tries timing roots independently. A hardware-only first root
+    # cannot veto the selected second root's release.
+    roots = config.get("systems_paths") or [None]
+    for index, root in enumerate(roots):
+        try:
+            resolve_query_version(peer.hardware or engine.hardware, engine.backend, version, systems_paths=root)
+            return
+        except UnlistedQueryVersionError:
+            if index == len(roots) - 1:
+                raise
+
+
 def _worker_engine_args(
     engine: EnginePredictionConfig,
     worker: WorkerPredictionConfig,
@@ -1172,6 +1766,8 @@ def _worker_engine_args(
     *,
     transfer_bytes_per_token: int | None,
     vision: VisionPredictionConfig | None = None,
+    version_inferred: bool = False,
+    geometry_version: Callable[[], str | None] | None = None,
 ) -> dict[str, JSONValue]:
     backend = engine.backend
     parallel = worker.parallelism
@@ -1326,6 +1922,36 @@ def _worker_engine_args(
         payload["timing_model"] = {"type": "polynomial"}
     if worker.timing.type != "default":
         if capacity.type == "default" and cache.state_cache is None:
+            # Fixed and polynomial timing have no estimator to pin this release.
+            version = geometry_version() if geometry_version is not None else _kv_geometry_version(engine)
+            if version is not None:
+                if role in ("prefill", "decode") and worker.timing.type in ("fixed", "polynomial"):
+                    from aisim_core.sdk.memory.kv_cache import _companion_capacity_version
+
+                    from .sweeper.state_snapshot import resolve_hardware_version_alias, saved_snapshot_config
+
+                    peer_role = "decode" if role == "prefill" else "prefill"
+                    peer = getattr(engine.workers, peer_role)
+                    if is_afd_worker(peer):
+                        # A/F selection has already admitted this release. The
+                        # companion's catalog supplies no timing for the pair.
+                        version = _companion_capacity_version(version, version)
+                    elif peer is not None and peer.timing.type == "default":
+                        controls = peer.timing.estimator_config
+                        saved = saved_snapshot_config(controls if controls is not None else engine.estimator_config)
+                        saved_version = saved.get("backend_version")
+                        if saved_version in ("current", "previous", "next"):
+                            saved_version = resolve_hardware_version_alias(
+                                saved_version,
+                                system=peer.hardware or engine.hardware,
+                                backend=backend,
+                                roots=peer.timing.systems_paths or engine.systems_paths,
+                                role=peer_role,
+                            )
+                        if not saved and engine.backend_version not in {None, "current", "previous", "next"}:
+                            _check_timing_peer_release(engine, peer, peer_role, version)
+                        version = _companion_capacity_version(version, saved_version or version)
+                payload["aic_backend_version"] = version
             payload = materialize_aic_num_gpu_blocks(payload)
         for name in (
             "systems_path",
@@ -1339,93 +1965,7 @@ def _worker_engine_args(
         ):
             payload.pop(name, None)
     if worker.timing.type == "default" and engine.workers.encoder is None:
-        from aisim_core.data.ensure import pin_from_environment
-        from aisim_core.sdk import ForwardPassPerfModelConfig
-        from aisim_core.sdk.rust_engine_step import _ensure_dataset
-
-        from .sweeper.forward_pass_estimator import request_systems_paths, resolve_systems_paths
-        from .sweeper.state_snapshot import saved_snapshot_config, snapshot_pinned_controls, spell_as_saved
-
-        timing = worker.timing
-        sharded_moe = parallel.moe_tensor * parallel.moe_expert > 1
-        estimator_config = timing.estimator_config if timing.estimator_config is not None else engine.estimator_config
-        # A role timed by a state snapshot reads controls the sweeper never
-        # searches from the snapshot unless the engine states them, and its
-        # packed data from the snapshot wherever the configuration places it.
-        saved = saved_snapshot_config(estimator_config)
-        snapshot = snapshot_pinned_controls(saved)
-        # With a dataset pinned (AISIM_DATASET, AISIM_DATA_LOCAL or `aisim init`), select it from the request roots
-        # here, as construction would: expanding them first would freeze the packaged default, and native replay of a
-        # role that skips capacity materialization (an explicit state cache) builds from the compiled roots. Without
-        # a pin both resolve to the same roots, so keep the expanded form existing consumers read.
-        dataset_pinned = pin_from_environment() is not None
-        roots_for = request_systems_paths if dataset_pinned else resolve_systems_paths
-        canonical = ForwardPassPerfModelConfig(
-            model=engine.model,
-            fpm_profile=engine.fpm_profile.model_dump(mode="json") if engine.fpm_profile is not None else None,
-            system=worker.hardware or engine.hardware,
-            backend=backend,
-            backend_version=engine.backend_version,
-            worker_type=role,
-            decoder_replay=engine.decoder_replay
-            if "decoder_replay" in engine.model_fields_set
-            else bool(snapshot.get("decoder_replay")),
-            enable_shared_layer=engine.enable_shared_layer
-            if engine.enable_shared_layer is not None
-            else snapshot.get("enable_shared_layer"),
-            strict_provenance=bool(
-                engine.strict_provenance if engine.strict_provenance is not None else snapshot.get("strict_provenance")
-            ),
-            fpm_fmha_quant_mode=snapshot.get("fpm_fmha_quant_mode"),
-            tp=parallel.tensor,
-            pp=parallel.pipeline,
-            attention_dp=parallel.attention_data,
-            dcp=parallel.decode_context,
-            moe_tp_size=parallel.moe_tensor if sharded_moe else None,
-            moe_ep_size=parallel.moe_expert if sharded_moe else None,
-            **_prefill_cp_knob(parallel, "cp_size"),
-            kv_block_size=block_size,
-            nextn=engine.nextn,
-            **{name: _worker_model_control(engine, worker, name, saved) for name in ENGINE_MODEL_CONTROL_FIELDS},
-            speculation=engine.speculation.cost_config() if engine.speculation is not None else None,
-            estimation_mode=timing.estimation_mode or engine.estimation_mode,
-            fallback_policy=timing.fallback_policy or engine.fallback_policy,
-            estimator_config=estimator_config,
-            database_mode=timing.database_mode or engine.database_mode,
-            transfer_policy=timing.transfer_policy if timing.transfer_policy is not None else engine.transfer_policy,
-            systems_paths=roots_for(timing.systems_paths or engine.systems_paths, require_directories=not snapshot),
-            # A rank hosting the vision tower prices encoder calls through the same estimator.
-            encoder_parallel=vision.encoder_parallel if vision is not None else None,
-        )
-        timing_config = omit_inactive_moe_controls(canonical.to_dict(resolve_systems_paths=not dataset_pinned))
-        if saved:
-            # Restoration compares the saved identity exactly, including how
-            # it spells unset context parallelism, MoE and model controls.
-            timing_config.update(spell_as_saved(saved, timing_config))
-        # The unified key may restate what this config already fixes. A value
-        # that says something else would be ignored, so it is an error. Compare
-        # the requested identity: dataset selection may resolve a version alias.
-        check_entry_identity(engine.ais_perf_model, role, timing_config)
-
-        # A pin that yields (a saved `aisim init` source under named roots or an FPM mode) keeps the request roots,
-        # so a literal `default` stays visible and native construction resolves unset roots to the default data. A
-        # state snapshot restores its own inputs, so a snapshot's saved spelling never meets a selected dataset.
-        def with_fpm_parquet_path(config: dict) -> dict:
-            if timing.fpm_parquet_path is not None:
-                interpolation = config["estimator_config"].setdefault("fpm_interpolation", {})
-                if interpolation.get("fpm_parquet_path", timing.fpm_parquet_path) != timing.fpm_parquet_path:
-                    raise ValueError(
-                        "conflicting fpm_parquet_path and estimator_config.fpm_interpolation.fpm_parquet_path"
-                    )
-                interpolation["fpm_parquet_path"] = timing.fpm_parquet_path
-            return config
-
-        timing_config = with_fpm_parquet_path(timing_config)
-        if dataset_pinned:
-            # Selection sees the user's library path, which staging keeps instead of supplying its own.
-            ensured = _ensure_dataset(with_fpm_parquet_path(canonical.to_dict(resolve_systems_paths=False)), None)
-            if ensured is not None:
-                timing_config = omit_inactive_moe_controls(ensured.config)
+        timing_config = _worker_timing_config(engine, worker, role, vision=vision, version_inferred=version_inferred)
         for key in (
             "gpu_memory_utilization",
             "mem_fraction_static",
@@ -1440,6 +1980,14 @@ def _worker_engine_args(
         for key in tuple(payload):
             if key.startswith("aic_") and key != "aic_nextn":
                 payload.pop(key)
+        if timing_config.get("system") == UNKNOWN_IDENTITY and timing_config.get("backend_version") in {
+            "current",
+            "previous",
+            "next",
+        }:
+            # The restoration sentinel cannot resolve a saved release alias
+            # at replay startup. Keep the deployed SKU outside that identity.
+            payload["aic_system"] = worker.hardware or engine.hardware
     if engine.enable_chunked_prefill is not None and role != "decode":
         payload["enable_chunked_prefill"] = engine.enable_chunked_prefill
     if engine.nextn:
@@ -1454,6 +2002,7 @@ def _worker_engine_args(
             worker,
             cache.bytes_per_token,
             role=role,
+            geometry_version=geometry_version,
         )
     if transfer_bytes_per_token is not None:
         payload["kv_transfer_bytes_per_token"] = transfer_bytes_per_token
@@ -1596,12 +2145,209 @@ def _kv_geometry_controls(engine, worker) -> dict[str, str | None]:
     return {name: control(name) for name in ("attention_backend", "kvcache_quant_mode")}
 
 
+def _snapshot_alias_version(engine: EnginePredictionConfig, worker: WorkerPredictionConfig, role: str) -> str | None:
+    """Validate a known snapshot release without requiring local operation tables."""
+    if worker.timing.type != "default":
+        return None
+    from .sweeper.state_snapshot import resolve_hardware_version_alias, resolve_snapshot_version, saved_snapshot_config
+
+    timing = worker.timing
+    controls = timing.estimator_config if timing.estimator_config is not None else engine.estimator_config
+    saved = saved_snapshot_config(controls).get("backend_version")
+    if saved in (None, UNKNOWN_IDENTITY):
+        return None
+    if engine.backend_version is not None:
+        resolve_snapshot_version(
+            engine.backend_version,
+            saved,
+            system=worker.hardware or engine.hardware,
+            backend=engine.backend,
+            roots=timing.systems_paths or engine.systems_paths,
+            role=role,
+        )
+    # Release comparisons need a concrete version even when the request and
+    # snapshot use different aliases. Only restoration takes the saved spelling.
+    if saved in {"current", "previous", "next"}:
+        return resolve_hardware_version_alias(
+            saved,
+            system=worker.hardware or engine.hardware,
+            backend=engine.backend,
+            roots=timing.systems_paths or engine.systems_paths,
+            role=role,
+        )
+    return saved
+
+
+def _worker_dataset_config(engine: EnginePredictionConfig, worker: WorkerPredictionConfig) -> dict[str, Any]:
+    dataset_config = {
+        "model": engine.model,
+        "system": worker.hardware or engine.hardware,
+        "backend": engine.backend,
+        "backend_version": engine.backend_version,
+        "estimation_mode": worker.timing.estimation_mode or engine.estimation_mode,
+        "estimator_config": worker.timing.estimator_config
+        if worker.timing.estimator_config is not None
+        else engine.estimator_config,
+    }
+    # Dataset selection must honor the same shared-layer choice as construction.
+    if engine.enable_shared_layer is not None:
+        dataset_config["enable_shared_layer"] = engine.enable_shared_layer
+    return dataset_config
+
+
+def _needs_kv_geometry(engine, worker, role) -> bool:
+    """Whether this worker consumes release-dependent automatic KV geometry."""
+    return (
+        worker.kv_cache.capacity.type != "fixed"
+        or (
+            worker.kv_cache.bytes_per_token == "auto"
+            and (worker.kv_cache.host_offload is not None or worker.kv_cache.hicache is not None)
+        )
+        or (role == "prefill" and engine.kv_transfer is not None and engine.kv_transfer.bytes_per_token == "auto")
+    )
+
+
+def _kv_geometry_version(engine: EnginePredictionConfig, *, vision: VisionPredictionConfig | None = None) -> str | None:
+    """Use the validated release for shared transfer and both workers' caches.
+
+    Resolve timing sources before sizing. A fixed or unversioned peer cannot
+    choose a different release. Keep the alias on the engine so ordinary
+    estimators still resolve it independently and conflicts are rejected.
+    """
+    requested = engine.backend_version
+    if requested is None:
+        # Only an ordinary timing peer can supply the omitted release
+        # for a fixed or polynomial worker. Keep standalone defaults lazy.
+        if engine.mode != "disaggregated":
+            return None
+        workers = (engine.workers.prefill, engine.workers.decode)
+        if not (
+            any(worker.timing.type == "default" for worker in workers)
+            and any(worker.timing.type in ("fixed", "polynomial") for worker in workers)
+        ):
+            return None
+    elif requested not in {"current", "previous", "next"}:
+        return requested
+    versions = set()
+    for role in ("aggregated", "prefill", "decode"):
+        worker = getattr(engine.workers, role)
+        if worker is not None and not is_afd_worker(worker):
+            version = _snapshot_alias_version(engine, worker, role)
+            if version is not None:
+                versions.add(version)
+    if len(versions) > 1:
+        raise ValueError(
+            f"estimator version alias resolves to different backend versions across roles: {sorted(versions)}"
+        )
+    if versions:
+        return versions.pop()
+    # A fitted identity with an unknown version defers to an ordinary
+    # estimator. Only fall back to hardware policy if neither knows a release.
+    from .sweeper.state_snapshot import resolve_hardware_version_alias, saved_snapshot_config
+
+    fitted = {}
+    memory_only_peer = False
+    ordinary = []
+    roles = ("aggregated",) if engine.mode == "aggregated" else ("prefill", "decode")
+    for role in roles:
+        worker = getattr(engine.workers, role)
+        if worker is None or is_afd_worker(worker):
+            continue
+        if worker.timing.type != "default":
+            memory_only_peer |= worker.timing.type in ("fixed", "polynomial")
+            continue
+        controls = worker.timing.estimator_config
+        if saved_snapshot_config(controls if controls is not None else engine.estimator_config):
+            fitted[role] = worker
+        else:
+            ordinary.append((role, worker))
+    for ordinary_role, worker in ordinary:
+        # Core tries each root independently. A combined policy lookup can
+        # choose a release from a hardware-only root that timing skips.
+        resolved = _ready_timing_config(
+            _worker_timing_config(engine, worker, ordinary_role, vision=vision if ordinary_role != "decode" else None)
+        )
+        selected = resolved["backend_version"]
+        if selected in {"current", "previous", "next"}:
+            # A frozen forest can retain the request's alias. Resolve it on
+            # that worker before a memory-only peer consumes the release.
+            selected = resolve_hardware_version_alias(
+                selected,
+                system=worker.hardware or engine.hardware,
+                backend=engine.backend,
+                roots=resolved["systems_paths"] or worker.timing.systems_paths or engine.systems_paths,
+                role=ordinary_role,
+            )
+        if selected not in (None, UNKNOWN_IDENTITY):
+            versions.add(selected)
+    if len(versions) > 1:
+        raise ValueError(
+            f"estimator version alias resolves to different backend versions across roles: {sorted(versions)}"
+        )
+    if versions:
+        return versions.pop()
+    if requested is None:
+        return None
+    geometry_roles = dict(fitted)
+    if not fitted and memory_only_peer:
+        # Fixed timing has no release identity. Resolve only workers whose
+        # automatic cache geometry (or transfer payload) actually consumes it.
+        geometry_roles = {
+            role: getattr(engine.workers, role)
+            for role in roles
+            if getattr(engine.workers, role) is not None
+            and _needs_kv_geometry(engine, getattr(engine.workers, role), role)
+        }
+    for role, worker in geometry_roles.items():
+        if (
+            role == "decode"
+            and len(geometry_roles) == 1
+            and engine.kv_transfer is not None
+            and engine.kv_transfer.bytes_per_token == "auto"
+            and worker.kv_cache.capacity.type == "fixed"
+            and (
+                worker.kv_cache.bytes_per_token != "auto"
+                or (worker.kv_cache.host_offload is None and worker.kv_cache.hicache is None)
+            )
+        ):
+            from aisim_core.sdk.perf_database import get_version_slots
+
+            from .sweeper.forward_pass_estimator import resolve_systems_paths
+
+            slots = get_version_slots(
+                worker.hardware or engine.hardware,
+                engine.backend,
+                list(resolve_systems_paths(worker.timing.systems_paths or engine.systems_paths)),
+                snapshot_backed=True,
+                include_next=requested == "next",
+            )
+            if not slots or requested not in slots:
+                # Decode needs no release for its fixed, fully sized cache.
+                # Only the source's automatic P/D transfer consumes this slot.
+                role, worker = "prefill", engine.workers.prefill
+        versions.add(
+            resolve_hardware_version_alias(
+                requested,
+                system=worker.hardware or engine.hardware,
+                backend=engine.backend,
+                roots=worker.timing.systems_paths or engine.systems_paths,
+                role=role,
+            )
+        )
+    if len(versions) > 1:
+        raise ValueError(
+            f"estimator version alias resolves to different backend versions across roles: {sorted(versions)}"
+        )
+    return versions.pop() if versions else requested
+
+
 def _resolve_kv_bytes_per_token(
     engine: EnginePredictionConfig,
     worker: WorkerPredictionConfig,
     configured: int | str,
     *,
     role: str,
+    geometry_version: Callable[[], str | None] | None = None,
 ) -> int:
     if configured != "auto":
         return configured
@@ -1615,7 +2361,7 @@ def _resolve_kv_bytes_per_token(
         moe_tp_size=parallel.moe_tensor if sharded_moe else None,
         moe_ep_size=parallel.moe_expert if sharded_moe else None,
         backend=engine.backend,
-        backend_version=engine.backend_version,
+        backend_version=geometry_version() if geometry_version is not None else _kv_geometry_version(engine),
         attention_dp_size=parallel.attention_data,
         cp_size=_prefill_cp(parallel),
         dcp_size=_decode_cp(parallel),

@@ -29,7 +29,7 @@ from .config_adapter import (
 from .output_adapter import RecommendationOutputAdapter, RecommendationOutputContext, resolve_output_callbacks
 from .resources import GuardedRunnerFactory, discover_host, resolve_budget
 from .sweeper.config import SmartSearchConfig
-from .sweeper.forward_pass_estimator import request_systems_paths
+from .sweeper.forward_pass_estimator import resolve_systems_paths
 from .sweeper.model_hw import FixedCapacityResolver
 from .sweeper.provider import InfeasibleCandidate, SweepContext
 from .sweeper.replay import ReplayOutputRequirements, ReplaySpec, RunnerFactory
@@ -1039,6 +1039,23 @@ def _goal(config: CoreRecommendationConfig) -> dict[str, Any]:
     return payload
 
 
+def _export_systems_paths(paths: list[str]) -> list[str]:
+    """Pin active hardware roots so replay cannot silently select a different default."""
+    from aisim_core.data.ensure import MissingDataError
+
+    try:
+        return list(resolve_systems_paths(paths))
+    except MissingDataError as exc:
+        if "default" not in paths:
+            raise
+        raise MissingDataError(
+            "Cannot export the active default systems root. Cache the default dataset "
+            "or specify a local systems_paths directory for this worker. " + str(exc),
+            selection=exc.selection,
+            source=exc.source,
+        ) from exc
+
+
 def _candidate_prediction(
     source: CoreRecommendationConfig,
     sample: dict[str, Any],
@@ -1126,6 +1143,15 @@ def _candidate_prediction(
                     if k != "parallelism"
                 },
             }
+            # Preserve the directories supplied to both pools without resolving an unused engine default.
+            worker = engine["workers"][public_role]
+            timing = worker.get("timing") or {}
+            roots = timing.get("systems_paths")
+            if selected := sample.get("afd_selected_systems_paths", {}).get(public_role):
+                worker["timing"] = {**timing, "systems_paths": list(selected)}
+            elif "default" in (roots or engine.get("systems_paths") or ()):
+                selected = deployment.performance_model_metadata[public_role]["estimator"]["systems_paths"]
+                worker["timing"] = {**timing, "systems_paths": list(selected)}
             continue
         block_size = resolve_block_size(sample["backend"], sample[f"{role}_block_size"])
         memory_fraction = sample[f"{role}_gpu_memory_utilization"]
@@ -1144,6 +1170,7 @@ def _candidate_prediction(
             timing = {"type": "default", "forward_model": sample.get(f"{role}_forward_model") or "op_level"}
             if sample.get(f"{role}_fpm_parquet_path") is not None:
                 timing["fpm_parquet_path"] = sample[f"{role}_fpm_parquet_path"]
+        uses_engine_roots = timing.get("type") in {"fixed", "polynomial"}
         estimator = deployment.forward_pass_estimators.get(role)
         if estimator is not None:
             resolved = estimator.config
@@ -1159,9 +1186,14 @@ def _candidate_prediction(
             # definitions the caller selected for deployment.
             if resolved["estimation_mode"] in _FITTED_MODES:
                 configured = (raw_worker.get("timing") or {}).get("systems_paths")
+                uses_engine_roots = not configured
                 if configured:
-                    timing["systems_paths"] = list(request_systems_paths(configured))
-            elif resolved["systems_paths"] and packed_systems_root(resolved["estimator_config"]) is None:
+                    timing["systems_paths"] = _export_systems_paths(configured)
+            elif packed_systems_root(resolved["estimator_config"]) is not None:
+                # Replay still expands an explicitly configured engine default
+                # for packed snapshots. Preserve the directory used by this run.
+                uses_engine_roots = True
+            elif resolved["systems_paths"]:
                 timing["systems_paths"] = list(resolved["systems_paths"])
             timing["database_mode"] = resolved["database_mode"]
             policy = resolved["transfer_policy"]
@@ -1182,6 +1214,10 @@ def _candidate_prediction(
                     if resolved.get(field) not in (None, UNKNOWN_IDENTITY)
                 }
             )
+        # Fixed and fitted workers can still need hardware for capacity. Pin an explicit default
+        # only when a worker uses it. Overridden roots may be unavailable on an offline host.
+        if uses_engine_roots and deployment.encoder is None and "default" in (engine.get("systems_paths") or ()):
+            engine["systems_paths"] = _export_systems_paths(engine["systems_paths"])
         kv_cache = {
             "block_size": block_size,
             "prefix_caching": sample[f"{role}_enable_prefix_caching"],
