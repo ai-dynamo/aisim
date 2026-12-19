@@ -31,6 +31,8 @@ from typing import Literal
 
 import yaml
 
+# Publication discovers these documents by name, even without an index entry.
+MANIFEST_SUFFIX = "/manifest.json"
 PARQUET_MAGIC = b"PAR1"
 LFS_POINTER_PREFIX = b"version https://git-lfs.github.com/spec/"
 # Executable and archive magics that never belong in a data candidate.
@@ -60,6 +62,9 @@ class CandidatePolicy:
     allowed_roots: tuple[str, ...] = ("data/", "catalog/")
     allowed_suffixes: frozenset[str] = frozenset({".parquet", ".json"})
     max_path_length: int = 240
+    # A declared FPM sidecar or provenance artifact holds measured samples, so it gets a wider limit.
+    # The tree validator applies it only after a verified manifest names the file, and still parses it whole.
+    max_payload_json_bytes: int = 128 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -170,11 +175,28 @@ def check_listing(policy: CandidatePolicy, files: Iterable[CandidateFile]) -> li
     return out
 
 
-def check_content(policy: CandidatePolicy, file: CandidateFile, head: bytes, tail: bytes = b"") -> list[Finding]:
+def is_snapshot_path(path: str) -> bool:
+    """Snapshot discovery recognizes this filename even without a schema marker."""
+    return posixpath.basename(path).lower() == "snapshot.json"
+
+
+def oversized_snapshot(value: object, size: int, limit: int) -> bool:
+    """A custom-named snapshot is a document even when a manifest calls it FPM provenance."""
+    if size <= limit or not isinstance(value, dict):
+        return False
+    from aisim_core.data.e2e import SNAPSHOT_SCHEMA
+
+    return value.get("schema_version") == SNAPSHOT_SCHEMA
+
+
+def check_content(
+    policy: CandidatePolicy, file: CandidateFile, head: bytes, tail: bytes = b"", *, allow_large_json: bool = False
+) -> list[Finding]:
     """Check magic bytes and structured text from the first and last bytes of a file.
 
     ``head`` is the first bytes (at least 16 when available), ``tail`` the last
-    four bytes. JSON/YAML must fit ``max_json_bytes`` and be complete in ``head``.
+    four bytes. JSON/YAML must be complete in ``head``. Only verified, non-document
+    JSON payloads can use the wider size limit.
     """
     path = file.path
     suffix = posixpath.splitext(path)[1].lower()
@@ -191,8 +213,9 @@ def check_content(policy: CandidatePolicy, file: CandidateFile, head: bytes, tai
             out.append(Finding("parquet-magic", "not a Parquet file (missing PAR1 magic)", path))
     elif suffix in {".json", ".yaml"}:
         kind = suffix[1:]
-        if file.size > policy.max_json_bytes:
-            out.append(Finding(f"{kind}-too-large", f"{kind.upper()} over {policy.max_json_bytes} bytes", path))
+        limit = policy.max_payload_json_bytes if suffix == ".json" and allow_large_json else policy.max_json_bytes
+        if file.size > limit:
+            out.append(Finding(f"{kind}-too-large", f"{kind.upper()} over {limit} bytes", path))
         elif len(head) < file.size:
             out.append(Finding(f"{kind}-incomplete", f"full {kind.upper()} content is needed for the check", path))
         else:
@@ -200,15 +223,22 @@ def check_content(policy: CandidatePolicy, file: CandidateFile, head: bytes, tai
                 if suffix == ".yaml":
                     yaml_sidecar_value(head)
                 else:
-                    json_sidecar_value(head)
+                    value = json_sidecar_value(head)
+                    if oversized_snapshot(value, file.size, policy.max_json_bytes):
+                        out.append(Finding("json-too-large", f"Snapshot over {policy.max_json_bytes} bytes", path))
             except (UnicodeDecodeError, ValueError, RecursionError) as exc:
                 out.append(Finding(f"{kind}-invalid", f"not strict UTF-8 {kind.upper()}: {exc}", path))
     return out
 
 
-def bounded_json_bytes(path: Path) -> bytes:
-    """Read structured JSON within the shared limit, including files exempt from blob limits."""
-    limit = CandidatePolicy().max_json_bytes
+def bounded_json_bytes(path: Path, limit: int | None = None) -> bytes:
+    """Read structured JSON within the shared limit, including files exempt from blob limits.
+
+    ``limit`` replaces the shared limit for a file that a caller has already classified, such as a declared
+    FPM payload artifact.
+    """
+    if limit is None:
+        limit = CandidatePolicy().max_json_bytes
     with path.open("rb") as handle:
         data = handle.read(limit + 1)
     if len(data) > limit:

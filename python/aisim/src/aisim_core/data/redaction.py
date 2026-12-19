@@ -41,7 +41,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from aisim_core.data import Artifact, CategoryIndex, DatasetIndex, Manifest, _verify
+from aisim_core.data import Artifact, CategoryIndex, DatasetIndex, Manifest, _verify, configuration_id
 from aisim_core.data.catalog import CATALOG_DIR, COVERAGE_FILE, catalog_files, read_catalog_coverage
 from aisim_core.data.e2e import (
     OBSERVATIONS_SCHEMA,
@@ -52,13 +52,18 @@ from aisim_core.data.e2e import (
     read_snapshot,
 )
 from aisim_core.data.eval import load_record, record_paths
+from aisim_core.data.fpm_layout import PHYSICAL_PREFIX, storage_path
 from aisim_core.data.hygiene import (
+    MANIFEST_SUFFIX,
+    CandidatePolicy,
     DuplicateJsonKeyError,
     Finding,
     _unique_json_keys,
     bounded_json_bytes,
     checked_path,
+    is_snapshot_path,
     json_sidecar_value,
+    oversized_snapshot,
     yaml_sidecar_value,
 )
 from aisim_core.data.parquet import SCHEMA_METADATA_KEY, ParquetSchemaError, read_parquet
@@ -305,9 +310,18 @@ def scan_value(value: Any, policy: RedactionPolicy, path: str, where: str, *, _k
     return out
 
 
-def scan_json_file(path: Path, policy: RedactionPolicy, rel: str, where: str) -> list[Finding]:
-    """Scan a JSON file with the shared bounded, strict parser; ambiguous JSON raises ``ValueError``."""
-    return scan_value(json_sidecar_value(bounded_json_bytes(path)), policy, rel, where)
+def scan_json_file(
+    path: Path, policy: RedactionPolicy, rel: str, where: str, *, limit: int | None = None
+) -> list[Finding]:
+    """Scan a JSON file with the shared bounded, strict parser; ambiguous JSON raises ``ValueError``.
+
+    ``limit`` widens the size bound for a declared FPM payload artifact. The scan itself is the same.
+    """
+    data = bounded_json_bytes(path, limit)
+    value = json_sidecar_value(data)
+    if limit is not None and oversized_snapshot(value, len(data), CandidatePolicy().max_json_bytes):
+        return [Finding("json-too-large", "Snapshot exceeds the structured-content size limit", rel)]
+    return scan_value(value, policy, rel, where)
 
 
 def scan_yaml(data: bytes, policy: RedactionPolicy, path: str, where: str) -> list[Finding]:
@@ -352,7 +366,14 @@ def _is_native_phase_copy(source: pa.Table, library: pa.Table) -> bool:
 
 
 def _check_manifest(
-    root: Path, rel: str, manifest: Manifest, policy: RedactionPolicy, infx_ids: set[str]
+    root: Path,
+    rel: str,
+    manifest: Manifest,
+    policy: RedactionPolicy,
+    infx_ids: set[str],
+    *,
+    category_roots: Mapping[str, str] | None = None,
+    documents: set[str] | frozenset[str] = frozenset(),
 ) -> list[Finding]:
     out: list[Finding] = []
     body: E2eManifestBody | None = None
@@ -373,7 +394,7 @@ def _check_manifest(
                 )
             elif not info.redacted:
                 out.append(Finding("unredacted-provenance", f"{info.artifact_id} is not redacted", rel))
-    from aisim_core.data.fpm_library import LIBRARY_SCHEMA_IDS, ROLE_LIBRARY, ROLE_METADATA
+    from aisim_core.data.fpm_library import LARGE_JSON_ROLES, LIBRARY_SCHEMA_IDS, ROLE_LIBRARY, ROLE_METADATA
 
     primary = None
     primary_table = None
@@ -386,6 +407,12 @@ def _check_manifest(
             a.role == "measurement-provenance" and a.artifact_schema in LIBRARY_SCHEMA_IDS for a in manifest.artifacts
         ):
             primary = next(a for a in manifest.artifacts if a.role == ROLE_LIBRARY)
+    # A standalone provenance-only owner may not have passed the index or library checks.
+    valid_fpm_owner = (
+        manifest.category == "fpm"
+        and manifest.purpose == "execution-profile"
+        and manifest.configuration_id == configuration_id(manifest.category, manifest.purpose, manifest.identity)
+    )
     for artifact in manifest.artifacts:
         suffixes = {"parquet": ".parquet", "json": ".json", "yaml": ".yaml", "gzip": ".gz"}
         if artifact.format not in suffixes or Path(artifact.path).suffix.lower() != suffixes[artifact.format]:
@@ -397,8 +424,8 @@ def _check_manifest(
             continue
         if artifact.format == "gzip" and not policy.allow_provenance_artifacts:
             out.append(Finding("provenance-withheld", "logs and raw output are withheld", artifact.path))
-        # Legacy keys can locate files in the unified FPM layout. Scan the exact bytes we verified.
-        if manifest.category == "fpm":
+        # Other categories can also own artifacts moved under data/fpm. Never scan a legacy shadow.
+        if manifest.category == "fpm" or storage_path(artifact.path, category_roots or {}) != artifact.path:
             try:
                 path = _verify(root, artifact)
             except (OSError, ValueError, pa.ArrowException) as exc:
@@ -454,7 +481,18 @@ def _check_manifest(
                 continue
             out.extend(_check_table_text(table, artifact.path, policy, "column", path=path))
         elif artifact.format == "json":
-            out.extend(scan_json_file(path, policy, artifact.path, "JSON sidecar"))
+            # Same rule as the tree validator: only a declared FPM sidecar or provenance artifact may be large.
+            physical = path.relative_to(root).as_posix()
+            large = (
+                valid_fpm_owner
+                and physical.startswith(PHYSICAL_PREFIX)
+                and not physical.endswith(MANIFEST_SUFFIX)
+                and not is_snapshot_path(physical)
+                and physical not in documents
+                and artifact.role in LARGE_JSON_ROLES
+            )
+            limit = CandidatePolicy().max_payload_json_bytes if large else None
+            out.extend(scan_json_file(path, policy, artifact.path, "JSON sidecar", limit=limit))
         elif artifact.format == "yaml":
             data = path.read_bytes()
             out.extend(scan_yaml(data, policy, artifact.path, "YAML sidecar"))
@@ -469,14 +507,14 @@ def _check_support(root: Path, artifact: Artifact, policy: RedactionPolicy) -> l
         return [
             Finding("artifact-format", f"unsupported or mismatched support format: {artifact.format}", artifact.path)
         ]
+    # The catalog may retain a legacy key. Scan the same physical file whose digest we verified.
+    path = _verify(root, artifact)
+    rel = path.relative_to(root).as_posix()
     if artifact.format == "parquet":
-        path = root / artifact.path
-        return _check_table_text(
-            read_parquet(path, artifact.artifact_schema), artifact.path, policy, "support column", path=path
-        )
+        return _check_table_text(read_parquet(path, artifact.artifact_schema), rel, policy, "support column", path=path)
     if artifact.format == "json":
-        return scan_json_file(checked_path(root, artifact.path), policy, artifact.path, "support JSON")
-    return scan_yaml(checked_path(root, artifact.path).read_bytes(), policy, artifact.path, "support YAML")
+        return scan_json_file(path, policy, rel, "support JSON")
+    return scan_yaml(path.read_bytes(), policy, rel, "support YAML")
 
 
 def _check_observations(path: Path, rel: str, policy: RedactionPolicy) -> list[Finding]:
@@ -929,9 +967,9 @@ def check_publishable(
         return snapshot_members.get(snapshot_id)
 
     for rel in chosen:
-        if rel.endswith("/manifest.json") and rel not in loaded:
+        if rel.endswith(MANIFEST_SUFFIX) and rel not in loaded:
             try:
-                loaded[rel] = Manifest.model_validate_json((root / rel).read_bytes())
+                loaded[rel] = Manifest.model_validate_json(bounded_json_bytes(checked_path(root, rel)))
             except (OSError, ValidationError, ValueError, RecursionError) as exc:
                 findings.append(Finding("document-invalid", str(exc).splitlines()[0], rel))
     infx_ids = set()
@@ -950,34 +988,49 @@ def check_publishable(
             findings.append(Finding("document-invalid", str(exc).splitlines()[0], rel))
             invalid.add(rel)
     chosen_set = set(chosen)
+    category_roots: dict[str, str] = {}
     index_rel = "catalog/dataset.json"
+    documents = {index_rel}
     if (root / index_rel).is_file():
         try:
             dataset = DatasetIndex.model_validate_json(bounded_json_bytes(checked_path(root, index_rel)))
             indexes = {index_rel: dataset}
+            category_roots = {name: ref.root for name, ref in dataset.categories.items()}
             for ref in dataset.categories.values():
-                if ref.index.path not in payload_paths:
+                category_path = storage_path(ref.index.path, category_roots)
+                documents.add(category_path)
+                if category_path not in payload_paths:
                     raise ValueError("category index must be a listed dataset payload file")
-                checked_path(root, ref.index.path)
-                indexes[ref.index.path] = CategoryIndex.model_validate_json(
-                    bounded_json_bytes(_verify(root, ref.index))
-                )
+                checked_path(root, category_path)
+                category = CategoryIndex.model_validate_json(bounded_json_bytes(_verify(root, ref.index)))
+                indexes[category_path] = category
+                documents.update(storage_path(entry.manifest.path, category_roots) for entry in category.entries)
             for rel, index in indexes.items():
                 if rel in chosen_set:
                     findings.extend(scan_value(index.model_dump(mode="json", by_alias=True), policy, rel, "index"))
                 for artifact in getattr(index, "support", ()):  # lookup tables no manifest declares
-                    if artifact.path in chosen_set:
+                    if storage_path(artifact.path, category_roots) in chosen_set:
                         findings.extend(_check_support(root, artifact, policy))
         except (OSError, ValueError, RecursionError) as exc:
             findings.append(Finding("document-invalid", str(exc).splitlines()[0], index_rel))
     catalog_shards = {p.relative_to(root).as_posix() for p in catalog_files(root)}
     snapshots = snapshot_documents(root, chosen)
     for rel, manifest in sorted(loaded.items()):
-        if (rel in chosen_set or any(a.path in chosen_set for a in manifest.artifacts)) and rel not in invalid:
-            try:
-                findings.extend(_check_manifest(root, rel, manifest, policy, infx_ids))
-            except (OSError, ValidationError, ValueError, RecursionError) as exc:
-                findings.append(Finding("document-invalid", str(exc).splitlines()[0], rel))
+        if rel in invalid:
+            continue
+        # A promotion can select a moved artifact without selecting its owning manifest.
+        if rel not in chosen_set and not any(
+            storage_path(a.path, category_roots) in chosen_set for a in manifest.artifacts
+        ):
+            continue
+        try:
+            findings.extend(
+                _check_manifest(
+                    root, rel, manifest, policy, infx_ids, category_roots=category_roots, documents=documents
+                )
+            )
+        except (OSError, ValidationError, ValueError, RecursionError) as exc:
+            findings.append(Finding("document-invalid", str(exc).splitlines()[0], rel))
     for rel in chosen:
         if rel == f"{CATALOG_DIR}/{COVERAGE_FILE}":
             try:

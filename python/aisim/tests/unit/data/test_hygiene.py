@@ -10,6 +10,7 @@ import pytest
 from aisim_core.data.hygiene import (
     CandidateFile,
     CandidatePolicy,
+    bounded_json_bytes,
     check_candidate,
     check_content,
     check_creator,
@@ -32,6 +33,12 @@ def test_creator_allowlist_fails_closed():
     assert codes(check_creator(POLICY, "mallory")) == {"creator-not-allowed"}
     assert codes(check_creator(POLICY, None)) == {"creator-unknown"}
     assert codes(check_creator(CandidatePolicy(), "alice")) == {"creator-not-allowed"}
+
+
+def test_candidate_policy_preserves_positional_root_restriction():
+    policy = CandidatePolicy(frozenset(), 100, 1_000_000, 100_000, 1000, ("data/",))
+    assert "path-root" in codes(check_listing(policy, [CandidateFile("catalog/a.json", 1)]))
+    assert policy.max_payload_json_bytes == CandidatePolicy().max_payload_json_bytes
 
 
 def test_listing_accepts_valid():
@@ -124,6 +131,18 @@ def test_content_parquet_and_json():
     assert "json-invalid" in codes(check_content(POLICY, CandidateFile("data/a.json", 4), b"{NaN"))
     assert "json-incomplete" in codes(check_content(POLICY, CandidateFile("data/a.json", 50), b"{}"))
     assert "json-too-large" in codes(check_content(CandidatePolicy(max_json_bytes=1), ok, b"{}"))
+
+
+def test_bounded_json_read_takes_a_wider_limit_only_when_given(tmp_path):
+    policy = CandidatePolicy()
+    assert policy.max_json_bytes < policy.max_payload_json_bytes
+    path = tmp_path / "samples.json"
+    path.write_bytes(b"[" + b" " * policy.max_json_bytes + b"]")
+    with pytest.raises(ValueError, match=f"exceeds the {policy.max_json_bytes}-byte limit"):
+        bounded_json_bytes(path)
+    assert bounded_json_bytes(path, policy.max_payload_json_bytes) == path.read_bytes()
+    with pytest.raises(ValueError, match="exceeds the 8-byte limit"):
+        bounded_json_bytes(path, 8)
 
 
 @pytest.mark.parametrize(

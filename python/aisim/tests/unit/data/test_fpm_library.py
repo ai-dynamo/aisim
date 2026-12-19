@@ -1284,12 +1284,21 @@ def test_library_schema_must_match_sidecar(root, profile, declared_version, side
 
 
 @pytest.mark.parametrize("sensitive", [False, True])
-def test_disclosure_scans_moved_fpm_bytes(root, profile, sensitive):
+@pytest.mark.parametrize("large_sidecar", [False, True])
+def test_disclosure_scans_moved_fpm_bytes(root, json_limit_profile, sensitive, large_sidecar):
+    from aisim_core.data.hygiene import CandidatePolicy
     from aisim_core.data.redaction import check_publishable
 
-    make_entry(root, profile, version=7)
+    extra = None
+    if large_sidecar:
+        extra = {"samples": [0] * (CandidatePolicy().max_json_bytes // 6)}
+        if sensitive:
+            extra["diagnostic"] = "/home/private/source"
+    make_entry(root, json_limit_profile, version=7, sidecar_extra=extra)
+    if large_sidecar:
+        assert (root / ENTRY / "fpm/fpm_forward_perf.metadata.json").stat().st_size > CandidatePolicy().max_json_bytes
     table = pq.read_table(root / ENTRY / "fpm/fpm_forward_perf.parquet")
-    if sensitive:
+    if sensitive and not large_sidecar:
         # A footer-only value must be scanned from the verified physical file, even if a clean shadow exists.
         table = table.replace_schema_metadata({b"diagnostic": b"/home/private/source"})
         _republish_library(root, table)
@@ -1301,6 +1310,8 @@ def test_disclosure_scans_moved_fpm_bytes(root, profile, sensitive):
         shadow = root / manifest["artifacts"][0]["path"]
         shadow.parent.mkdir(parents=True)
         pq.write_table(table.replace_schema_metadata(None), shadow)
+        if large_sidecar:
+            (root / manifest["artifacts"][1]["path"]).write_text("{}")
     (root / MANIFEST).write_text(json.dumps(manifest))
     index = "data/fpm/index.json"
     (root / index).write_text(
@@ -1325,7 +1336,9 @@ def test_disclosure_scans_moved_fpm_bytes(root, profile, sensitive):
     )
     findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(manifest)})
     if sensitive:
-        assert any(f.code == "local-path" and f.path == manifest["artifacts"][0]["path"] for f in findings)
+        artifact = manifest["artifacts"][1 if large_sidecar else 0]
+        assert any(f.code == "local-path" and f.path == artifact["path"] for f in findings)
+        assert not any(f.code == "document-invalid" for f in findings)
     else:
         assert findings == []
 
@@ -2730,6 +2743,545 @@ def test_dataset_check_reports_index_digest_and_entry_mismatches(root, profile):
     (root / MANIFEST).write_text(json.dumps(document))
     assert [f.code for f in check_fpm_dataset(root)] == ["hash-mismatch"]
     assert reference["sha256"] != _sha((root / MANIFEST).read_bytes())
+
+
+LARGE_JSON = f"{ENTRY}/fpm/provenance/launch-01.json"
+
+
+@pytest.fixture
+def json_limit_profile(monkeypatch):
+    """Synthetic library-writing input; JSON validation needs no private checkpoint or native estimator."""
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
+    return {
+        "schema_version": 1,
+        "model": CONFIG["model"],
+        "model_revision": PROFILE_REVISION,
+        "architecture": "MiniMaxM2ForCausalLM",
+        "context_length": 4096,
+        "num_experts": 64,
+        "provenance": "Synthetic JSON validation fixture; not a measurement.",
+        "deployments": [
+            {
+                "system": CONFIG["system"],
+                "backend": CONFIG["backend"],
+                "backend_version": CONFIG["backend_version"],
+                "tp": 4,
+                "dp": 1,
+                "moe_tp": 4,
+                "moe_ep": 1,
+                "gemm_quant_mode": "fp8_block",
+                "moe_quant_mode": "fp8_block",
+                "fmha_quant_mode": "bfloat16",
+                "comm_quant_mode": "half",
+                "kv_cache_dtype": "fp8",
+            }
+        ],
+    }
+
+
+@pytest.mark.parametrize("logical_index", [False, True])
+@pytest.mark.parametrize("sensitive", [None, "support", "index"])
+def test_publication_scans_moved_fpm_support_and_index(tmp_path, logical_index, sensitive):
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.mirror import validate_tree
+    from aisim_core.data.redaction import check_publishable
+    from aisim_core.data.schemas import write_snapshots
+
+    root = tmp_path
+    (root / "catalog").mkdir()
+    (root / "data/fpm").mkdir(parents=True)
+    support_path = "data/fpm/support.json"
+    index_path = "data/fpm/index.json"
+    content = {"password": "fixture"} if sensitive == "support" else {"note": "public"}
+    (root / support_path).write_text(json.dumps(content))
+    support = _artifact(root, support_path, "lookup", "json", "unversioned")
+    support["path"] = "data/support.json"
+    if sensitive == "index":
+        support["artifact_id"] = "node7.corp.nvidia.com"
+    category = {"schema_version": "aisim-category-index/v1", "category": "fpm", "entries": [], "support": [support]}
+    (root / index_path).write_text(json.dumps(category))
+    index = _artifact(root, index_path, "category-index", "json", "aisim-category-index/v1")
+    if logical_index:
+        index["path"] = "data/index.json"
+    dataset = {
+        "schema_version": "aisim-dataset-index/v1",
+        "dataset_id": REPO,
+        "categories": {"fpm": {"root": "data/fpm", "layout": "category", "index": index}},
+    }
+    (root / "catalog/dataset.json").write_text(json.dumps(dataset))
+    build_catalog(root)
+    write_snapshots(root / "catalog/schemas")
+
+    report = validate_tree(root, repo=REPO, profile="public")
+    expected = {"support": [("secret", support_path)], "index": [("internal-host", index_path)]}
+    assert [(f.code, f.path) for f in report.errors] == expected.get(sensitive, [])
+
+    # Standalone selection must scan the verified physical file even when a clean logical shadow exists.
+    (root / support["path"]).write_text("{}")
+    findings = check_publishable(root, [support_path])
+    assert [(f.code, f.path) for f in findings] == (expected["support"] if sensitive == "support" else [])
+
+
+def _declare_other_json(root, profile, relative, *, content=None, logical=False):
+    """Pin a large provenance file outside its owning entry. By default it is also a valid manifest."""
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.hygiene import CandidatePolicy
+    from aisim_core.data.schemas import write_snapshots
+
+    make_entry(root, profile, version=7)
+    owner = json.loads((root / MANIFEST).read_text())
+    owner["artifacts"] = [a for a in owner["artifacts"] if a["role"] in PREDICTION_ROLES]
+    path = root / relative
+    path.parent.mkdir(parents=True)
+    document = owner if content is None else content
+    path.write_bytes(json.dumps(document).encode().ljust(CandidatePolicy().max_json_bytes + 1))
+    artifact = _artifact(root, relative, "fpm-provenance", "json", "unversioned")
+    if logical:
+        artifact["path"] = relative.replace("data/fpm/", "data/", 1)
+    owner["artifacts"].append(artifact)
+    (root / MANIFEST).write_text(json.dumps(owner))
+    _entry_catalog(root)
+    build_catalog(root)
+    write_snapshots(root / "catalog/schemas")
+
+
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_promotion_scans_selected_physical_file_outside_owner(root, json_limit_profile, sensitive):
+    from aisim_core.data.promote import plan_promotion
+    from tests.unit.data.test_mirror_promotion import _public, _request, _reviewers
+
+    path = "data/fpm/other/launch.json"
+    content = {"note": "/home/private/source" if sensitive else "public"}
+    _declare_other_json(root, json_limit_profile, path, content=content, logical=True)
+    _public(root, "data/fpm/other")
+    request = _request(root, ["data/fpm/other"], source_repo=REPO)
+    plan = plan_promotion(root, request, _reviewers())
+    assert set(plan.files) == {path}
+    assert plan.content_ok is not sensitive, plan.findings
+    assert any(f.code == "local-path" for f in plan.findings) is sensitive
+
+
+@pytest.mark.parametrize("mode", ["mirror", "public", "discovery", "owner"])
+def test_discovered_manifest_keeps_document_limit(root, json_limit_profile, monkeypatch, mode):
+    from aisim_core.data.hygiene import CandidatePolicy
+    from aisim_core.data.mirror import validate_tree
+    from aisim_core.data.redaction import check_publishable
+
+    path = "data/fpm/other/manifest.json"
+    _declare_other_json(root, json_limit_profile, path)
+    parse = Manifest.model_validate_json
+
+    def guarded_parse(data, *args, **kwargs):
+        assert len(data) <= CandidatePolicy().max_json_bytes, "parsed an oversized manifest"
+        return parse(data, *args, **kwargs)
+
+    monkeypatch.setattr(Manifest, "model_validate_json", guarded_parse)
+    if mode in ("mirror", "public"):
+        report = validate_tree(root, repo=REPO, profile=mode)
+        assert _codes(report, path) == ["json-too-large"]
+        return
+    if mode == "discovery":
+        findings = check_publishable(root, [path])
+        assert [(f.code, f.path) for f in findings] == [("document-invalid", path)]
+    else:
+        owner = Manifest.model_validate_json((root / MANIFEST).read_bytes())
+        findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: owner})
+        assert [(f.code, f.path) for f in findings] == [("document-invalid", MANIFEST)]
+    assert "byte limit" in findings[0].message
+
+
+@pytest.mark.parametrize("filename", ["snapshot.json", "SNAPSHOT.JSON"])
+@pytest.mark.parametrize("mode", ["promotion", "owner"])
+def test_named_snapshot_keeps_document_limit(root, json_limit_profile, monkeypatch, filename, mode):
+    from aisim_core.data import promote
+    from aisim_core.data.redaction import check_publishable
+    from tests.unit.data.test_mirror_promotion import _public, _request, _reviewers
+
+    path = f"data/fpm/other/{filename}"
+    _declare_other_json(root, json_limit_profile, path, content={"note": "launch"})
+    if mode == "promotion":
+        _public(root, "data/fpm/other")
+        request = _request(root, ["data/fpm/other"], source_repo=REPO)
+        monkeypatch.setattr(promote, "read_snapshot", lambda *args: pytest.fail("reopened oversized snapshot"))
+        plan = promote.plan_promotion(root, request, _reviewers())
+        assert any(f.code == "source-json-too-large" and f.path == path for f in plan.findings)
+        return
+    owner = Manifest.model_validate_json((root / MANIFEST).read_bytes())
+    findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: owner})
+    assert [(f.code, f.path) for f in findings] == [("document-invalid", MANIFEST)]
+    assert "byte limit" in findings[0].message
+
+
+@pytest.mark.parametrize("case", ["valid", "wrong-id", "wrong-purpose"])
+def test_standalone_large_provenance_requires_valid_owner(root, json_limit_profile, case):
+    from aisim_core.data.hygiene import CandidatePolicy
+    from aisim_core.data.redaction import check_publishable
+
+    make_entry(root, json_limit_profile, version=7)
+    path = "data/fpm/launch.json"
+    (root / path).write_bytes(b"{}".ljust(CandidatePolicy().max_json_bytes + 1))
+    owner = json.loads((root / MANIFEST).read_text())
+    owner["artifacts"] = [_artifact(root, path, "fpm-provenance", "json", "unversioned")]
+    if case == "wrong-id":
+        owner["configuration_id"] = "cfg-" + "0" * 64
+    elif case == "wrong-purpose":
+        owner["purpose"] = "evaluation-record"
+        owner["configuration_id"] = configuration_id(
+            "fpm", owner["purpose"], Identity.model_validate(owner["identity"])
+        )
+    rel = "data/fpm/manifest.json"
+    (root / rel).write_text(json.dumps(owner))
+    findings = check_publishable(root, [rel])
+    assert [(f.code, f.path) for f in findings] == ([] if case == "valid" else [("document-invalid", rel)])
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_custom_snapshot_keeps_document_limit_during_promotion(root, json_limit_profile, extra):
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.e2e import SnapshotMember, load_e2e, write_configuration, write_snapshot
+    from aisim_core.data.hygiene import CandidatePolicy
+    from aisim_core.data.promote import plan_promotion, register_manifests
+    from aisim_core.data.redaction import check_publishable
+    from tests.unit.data.test_mirror_promotion import _config, _public, _request, _reviewers
+
+    member = write_configuration(root, _config(), prefix="data")
+    members = [SnapshotMember.from_observation(o, member) for o in load_e2e(root, member).observations]
+    path = "data/fpm/other/frozen.json"
+    snapshot = write_snapshot(
+        root, path, members, source_scope={"kind": "synthetic"}, selection_policy="p", completeness="complete"
+    )
+    size = CandidatePolicy().max_json_bytes + extra
+    (root / path).write_bytes((root / path).read_bytes().ljust(size))
+    make_entry(root, json_limit_profile, version=7)
+    owner = json.loads((root / MANIFEST).read_text())
+    owner["artifacts"] = [a for a in owner["artifacts"] if a["role"] in PREDICTION_ROLES]
+    owner["artifacts"].extend(
+        [_artifact(root, path, "fpm-provenance", "json", "unversioned"), snapshot.members.model_dump(by_alias=True)]
+    )
+    (root / MANIFEST).write_text(json.dumps(owner))
+    register_manifests(root, [MANIFEST, member], REPO)
+    build_catalog(root)
+    _public(root, "data/fpm")
+    plan = plan_promotion(root, _request(root, ["data/fpm"], source_repo=REPO), _reviewers())
+    expected = "source-json-too-large" if extra else "snapshot-spans"
+    assert expected in {f.code for f in plan.findings}, plan.findings
+    assert not plan.content_ok
+
+    findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(owner)})
+    assert [(f.code, f.path) for f in findings] == ([("json-too-large", path)] if extra else [])
+
+
+def test_standalone_index_cannot_be_scanned_as_a_large_payload(root, json_limit_profile, monkeypatch):
+    from aisim_core.data import redaction
+    from aisim_core.data.hygiene import CandidatePolicy
+
+    path = "data/fpm/other/index.json"
+    content = {"schema_version": "aisim-category-index/v1", "category": "e2e", "entries": []}
+    _declare_other_json(root, json_limit_profile, path, content=content)
+    owner = Manifest.model_validate_json((root / MANIFEST).read_bytes())
+    # The bytes qualify as an ordinary payload until the dataset declares the logical index reference.
+    assert redaction.check_publishable(root, [MANIFEST], manifests={MANIFEST: owner}) == []
+    index = _artifact(root, path, "category-index", "json", "aisim-category-index/v1")
+    index["path"] = "data/other/index.json"
+    catalog = root / "catalog/dataset.json"
+    dataset = json.loads(catalog.read_text())
+    dataset["categories"]["e2e"] = {"root": "data/e2e", "index": index, "layout": "category"}
+    catalog.write_text(json.dumps(dataset))
+    parse = redaction.json_sidecar_value
+
+    def guarded_parse(data):
+        assert len(data) <= CandidatePolicy().max_json_bytes, "parsed an oversized category index"
+        return parse(data)
+
+    monkeypatch.setattr(redaction, "json_sidecar_value", guarded_parse)
+    findings = redaction.check_publishable(root, [MANIFEST], manifests={MANIFEST: owner})
+    assert any(f.code == "document-invalid" and f.path == "catalog/dataset.json" for f in findings)
+
+
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_promotion_scans_moved_artifact_for_non_fpm_owner(tmp_path, json_limit_profile, sensitive):
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.mirror import INTERNAL_REPO
+    from aisim_core.data.promote import plan_promotion, register_manifests
+    from tests.unit.data.test_mirror_promotion import _op_mirror, _public, _request, _reviewers
+
+    root, directory, _ = _op_mirror(tmp_path, "kernel_source", "synthetic")
+    make_entry(root, json_limit_profile, version=7)
+    fpm = json.loads((root / MANIFEST).read_text())
+    fpm["artifacts"] = [a for a in fpm["artifacts"] if a["role"] in PREDICTION_ROLES]
+    (root / MANIFEST).write_text(json.dumps(fpm))
+    physical, logical = "data/fpm/reports/launch.json", "data/reports/launch.json"
+    for path, dirty in ((physical, sensitive), (logical, not sensitive)):
+        (root / path).parent.mkdir(parents=True)
+        (root / path).write_text(json.dumps({"note": "/home/private/source" if dirty else "public"}))
+    artifact = _artifact(root, physical, "report", "json", "unversioned")
+    artifact["path"] = logical
+    owner = f"{directory}/manifest.json"
+    manifest = json.loads((root / owner).read_text())
+    manifest["artifacts"].append(artifact)
+    (root / owner).write_text(json.dumps(manifest))
+    register_manifests(root, [MANIFEST, owner], INTERNAL_REPO)
+    build_catalog(root)
+    _public(root, "data/fpm/reports")
+    plan = plan_promotion(root, _request(root, ["data/fpm/reports"]), _reviewers())
+    assert set(plan.files) == {physical}
+    assert plan.content_ok is not sensitive, plan.findings
+    assert any(f.code == "local-path" for f in plan.findings) is sensitive
+
+
+@pytest.mark.parametrize("validation_profile", ["mirror", "public"])
+@pytest.mark.parametrize("layout", ["physical", "logical", "logical-shadow"])
+@pytest.mark.parametrize("declaration_first", [False, True])
+@pytest.mark.parametrize("too_large", [False, True])
+def test_indexed_manifests_keep_document_limit(
+    root, json_limit_profile, monkeypatch, validation_profile, layout, declaration_first, too_large
+):
+    from aisim_core.data import mirror, redaction
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.hygiene import CandidatePolicy
+    from aisim_core.data.schemas import write_snapshots
+
+    make_entry(root, json_limit_profile, version=7)
+    declaring = json.loads((root / MANIFEST).read_text())
+    declaring["artifacts"] = [a for a in declaring["artifacts"] if a["role"] in PREDICTION_ROLES]
+    oversized_rel = "data/fpm/other/aisim-manifest.json"
+    oversized = root / oversized_rel
+    oversized.parent.mkdir(parents=True)
+    document = copy.deepcopy(declaring)
+    document["identity"]["effective_settings"]["fixture_variant"] = "other"
+    identity = Identity.model_validate(document["identity"])
+    document["configuration_id"] = configuration_id("fpm", "execution-profile", identity)
+    oversized.write_text(json.dumps(document))
+    limit = CandidatePolicy().max_json_bytes
+    with oversized.open("ab") as stream:
+        stream.write(b" " * (limit + int(too_large) - oversized.stat().st_size))
+    assert oversized.stat().st_size == limit + int(too_large)
+    indexed = _artifact(root, oversized_rel, "manifest", "json", "aisim-artifact-manifest/v1")
+    if layout != "physical":
+        indexed["path"] = oversized_rel.replace("data/fpm/", "data/", 1)
+        if layout == "logical-shadow":
+            shadow = root / indexed["path"]
+            shadow.parent.mkdir(parents=True)
+            shadow.write_text("{}")
+    # A different, valid configuration pins the indexed manifest as a provenance artifact.
+    declaring["artifacts"].append({**indexed, "artifact_id": "other-provenance", "role": "fpm-provenance"})
+    (root / MANIFEST).write_text(json.dumps(declaring))
+    _entry_catalog(root)
+    index_path = root / "catalog/fpm/index.json"
+    index = json.loads(index_path.read_text())
+    other = {
+        "configuration_id": document["configuration_id"],
+        "purpose": document["purpose"],
+        "identity": document["identity"],
+        "manifest": indexed,
+    }
+    index["entries"].insert(1 if declaration_first else 0, other)
+    index_path.write_text(json.dumps(index))
+    dataset_path = root / "catalog/dataset.json"
+    dataset = json.loads(dataset_path.read_text())
+    dataset["categories"]["fpm"]["index"] = _artifact(root, "catalog/fpm/index.json", "index", "json", "x")
+    dataset_path.write_text(json.dumps(dataset))
+    build_catalog(root)
+    write_snapshots(root / "catalog/schemas")
+    # A standalone check can select only the declaring owner. The other manifest is still a document.
+    findings = redaction.check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(declaring)})
+    assert [(f.code, f.path) for f in findings] == ([("document-invalid", MANIFEST)] if too_large else [])
+    if not too_large:
+        report = mirror.validate_tree(root, repo=REPO, profile=validation_profile)
+        assert report.configurations == 2
+        expected = (
+            [("orphan-file", indexed["path"])] if layout == "logical-shadow" and validation_profile == "public" else []
+        )
+        assert [(f.code, f.path) for f in report.errors] == expected
+        return
+    read_bytes, read_text = Path.read_bytes, Path.read_text
+
+    def guarded_bytes(path, *args, **kwargs):
+        assert path != oversized, "a reader consumed the oversized indexed manifest"
+        return read_bytes(path, *args, **kwargs)
+
+    def guarded_text(path, *args, **kwargs):
+        assert path != oversized, "a reader consumed the oversized indexed manifest"
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_bytes", guarded_bytes)
+    monkeypatch.setattr(Path, "read_text", guarded_text)
+    monkeypatch.setattr(
+        mirror, "_check_catalog_drift", lambda *args: pytest.fail("rebuilding with an oversized manifest")
+    )
+    monkeypatch.setattr(
+        redaction, "check_publishable", lambda *args, **kwargs: pytest.fail("publishing an oversized manifest")
+    )
+    report = mirror.validate_tree(root, repo=REPO, profile=validation_profile)
+    assert not report.ok
+    assert _codes(report, oversized_rel) == ["json-too-large", "manifest-invalid"]
+    assert report.configurations == 1
+
+
+def _large_json_entry(root, profile, *, role="fpm-provenance", declare=True, text="measured", size=None):
+    """One indexed FPM entry with a JSON file just over the structured-document limit; returns the file size."""
+    from aisim_core.data.hygiene import CandidatePolicy
+
+    make_entry(root, profile, version=7, with_measurements=True)
+    (root / ENTRY / "manifest.json").write_bytes(b"{}")  # declared by make_entry, verified by the tree validator
+    limit = CandidatePolicy().max_json_bytes if size is None else size
+    path = root / LARGE_JSON
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"note": text, "points": [0] * (limit // 3 + 1)}))
+    assert path.stat().st_size > limit
+    if declare:
+        document = json.loads((root / MANIFEST).read_text())
+        document["artifacts"].append(_artifact(root, LARGE_JSON, role, "json", "unversioned"))
+        (root / MANIFEST).write_text(json.dumps(document))
+    _entry_catalog(root)
+    return path.stat().st_size
+
+
+def _codes(report, path):
+    return sorted(f.code for f in report.errors if f.path == path)
+
+
+def _publication_findings(root, *, roles):
+    """Publish selected artifacts without the synthetic measurement table, which has no schema."""
+    from aisim_core.data.redaction import check_publishable
+
+    document = json.loads((root / MANIFEST).read_text())
+    document["artifacts"] = [a for a in document["artifacts"] if a["role"] in roles]
+    (root / MANIFEST).write_text(json.dumps(document))
+    findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(document)})
+    return [(f.code, f.path) for f in findings], findings
+
+
+@pytest.mark.parametrize("legacy_keys", [False, True])
+def test_tree_validator_accepts_a_declared_large_fpm_json(root, json_limit_profile, legacy_keys):
+    from aisim_core.data.mirror import validate_tree
+
+    _large_json_entry(root, json_limit_profile)
+    if legacy_keys:
+        document = json.loads((root / MANIFEST).read_text())
+        for artifact in document["artifacts"]:
+            artifact["path"] = artifact["path"].replace("data/fpm/", "data/", 1)
+        (root / MANIFEST).write_text(json.dumps(document))
+        reference = _artifact(root, MANIFEST, "manifest", "json", "aisim-artifact-manifest/v1")
+        reference["path"] = MANIFEST.replace("data/fpm/", "data/", 1)
+        _entry_catalog(root, manifest=reference)
+    report = validate_tree(root, repo=REPO)
+    assert report.configurations == 1
+    assert not any(f.code == "json-too-large" for f in report.errors)
+    assert _codes(report, LARGE_JSON) == []
+
+
+def test_large_library_metadata_passes_tree_and_publication_checks(root, json_limit_profile):
+    from aisim_core.data.hygiene import CandidatePolicy
+    from aisim_core.data.mirror import validate_tree
+
+    limit = CandidatePolicy().max_json_bytes
+    make_entry(
+        root, json_limit_profile, version=7, with_measurements=True, sidecar_extra={"samples": [0] * (limit // 6)}
+    )
+    (root / ENTRY / "manifest.json").write_bytes(b"{}")
+    sidecar = f"{ENTRY}/fpm/fpm_forward_perf.metadata.json"
+    assert (root / sidecar).stat().st_size > limit
+    _entry_catalog(root)
+    report = validate_tree(root, repo=REPO)
+    assert report.configurations == 1
+    assert _codes(report, sidecar) == []
+    found, _ = _publication_findings(root, roles=PREDICTION_ROLES)
+    assert found == []
+
+
+def test_tree_validator_still_parses_a_declared_large_fpm_json(root, json_limit_profile):
+    from aisim_core.data.mirror import validate_tree
+
+    _large_json_entry(root, json_limit_profile)
+    path = root / LARGE_JSON
+    path.write_text(path.read_text().replace('"note": "measured"', '"note": NaN'))
+    document = json.loads((root / MANIFEST).read_text())
+    document["artifacts"][-1].update(sha256=_sha(path.read_bytes()), bytes=path.stat().st_size)
+    (root / MANIFEST).write_text(json.dumps(document))
+    _entry_catalog(root)
+    report = validate_tree(root, repo=REPO)
+    assert report.configurations == 1
+    assert _codes(report, LARGE_JSON) == ["json-invalid"]
+
+
+@pytest.mark.parametrize("case", ["undeclared", "other-role", "other-category-root"])
+def test_tree_validator_rejects_other_large_json(root, json_limit_profile, case):
+    from aisim_core.data.mirror import validate_tree
+
+    _large_json_entry(root, json_limit_profile, role="measurement-provenance", declare=case == "other-role")
+    rel = LARGE_JSON
+    if case == "other-category-root":
+        rel = "data/e2e/launch-01.json"
+        (root / rel).parent.mkdir(parents=True)
+        (root / LARGE_JSON).rename(root / rel)
+    report = validate_tree(root, repo=REPO)
+    assert _codes(report, rel) == ["json-too-large"]
+    # The preflight outside the FPM area runs before any index is read.
+    assert report.configurations == (0 if case == "other-category-root" else 1)
+    assert not any(f.code == "orphan-file" for f in report.findings)  # validation stopped at the size finding
+
+
+def test_tree_validator_bounds_a_declared_large_fpm_json(root, json_limit_profile, monkeypatch):
+    import functools
+
+    from aisim_core.data import mirror
+    from aisim_core.data.hygiene import CandidatePolicy
+
+    size = _large_json_entry(root, json_limit_profile)
+    monkeypatch.setattr(mirror, "CandidatePolicy", functools.partial(CandidatePolicy, max_payload_json_bytes=size - 1))
+    report = mirror.validate_tree(root, repo=REPO)
+    assert [(f.code, f.path) for f in report.errors] == [("json-too-large", LARGE_JSON)]
+    assert report.configurations == 0
+
+
+def test_tree_validator_never_loads_an_oversized_fpm_manifest(root, json_limit_profile, monkeypatch):
+    from aisim_core.data import mirror
+    from aisim_core.data.hygiene import CandidatePolicy
+
+    make_entry(root, json_limit_profile, version=7, with_measurements=True)
+    (root / ENTRY / "manifest.json").write_bytes(b"{}")
+    manifest = root / MANIFEST
+    manifest.write_text(manifest.read_text() + " " * CandidatePolicy().max_json_bytes)
+    _entry_catalog(root)
+    monkeypatch.setattr(mirror, "_check_manifest_any", lambda *args: pytest.fail("read an oversized manifest"))
+    report = mirror.validate_tree(root, repo=REPO)
+    assert _codes(report, MANIFEST) == ["json-too-large", "manifest-invalid"]
+    assert report.configurations == 0
+
+
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_disclosure_scans_a_declared_large_fpm_json(root, json_limit_profile, sensitive):
+    _large_json_entry(root, json_limit_profile, text="/home/private/source" if sensitive else "measured")
+    found, _ = _publication_findings(root, roles=(*PREDICTION_ROLES, "fpm-provenance"))
+    assert found == ([("local-path", LARGE_JSON)] if sensitive else [])
+
+
+def test_disclosure_keeps_the_document_limit_for_other_roles(root, json_limit_profile):
+    _large_json_entry(root, json_limit_profile, role="measurement-provenance")
+    found, findings = _publication_findings(root, roles=(*PREDICTION_ROLES, "measurement-provenance"))
+    assert found == [("document-invalid", MANIFEST)]
+    assert "byte limit" in findings[0].message
+
+
+@pytest.mark.parametrize("directory", ["data/fpm", "data/e2e"])
+def test_publication_requires_fpm_path_for_large_provenance(root, json_limit_profile, directory):
+    from aisim_core.data.hygiene import CandidatePolicy
+    from aisim_core.data.redaction import check_publishable
+
+    make_entry(root, json_limit_profile, version=7)
+    rel = f"{directory}/launch.json"
+    (root / directory).mkdir(parents=True, exist_ok=True)
+    (root / rel).write_bytes(b"{}" + b" " * CandidatePolicy().max_json_bytes)
+    document = json.loads((root / MANIFEST).read_text())
+    document["artifacts"] = [_artifact(root, rel, "fpm-provenance", "json", "unversioned")]
+    (root / MANIFEST).write_text(json.dumps(document))
+    findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(document)})
+    if directory == "data/fpm":
+        assert findings == []
+    else:
+        assert [(f.code, f.path) for f in findings] == [("document-invalid", MANIFEST)]
+        assert "byte limit" in findings[0].message
 
 
 @pytest.mark.parametrize("valid", [True, False])
