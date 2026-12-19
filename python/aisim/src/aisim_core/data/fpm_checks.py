@@ -15,7 +15,7 @@ Each function returns findings and never raises for a bad entry, so a validator 
 from __future__ import annotations
 
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -183,7 +183,11 @@ def _check_fpm_manifest(
     if sidecar_path is None or any(f.code == "hash-mismatch" for f in found):
         return found
     try:
-        columns = set(pq.ParquetFile(_file(root, library.path)).schema_arrow.names)
+        names = pq.ParquetFile(_file(root, library.path)).schema_arrow.names
+        if duplicates := sorted(name for name, count in Counter(names).items() if count > 1):
+            add("library-columns", f"duplicate library columns: {', '.join(duplicates)}")
+            return found
+        columns = set(names)
     except (OSError, ValueError) as exc:
         add("library-columns", f"cannot read the library columns: {exc}")
         columns = None
@@ -223,9 +227,6 @@ def _check_fpm_manifest(
     ):
         try:
             parquet = pq.ParquetFile(_file(root, library.path))
-            for name in ("power_w", "measurement_policy", "backend"):
-                if parquet.schema_arrow.names.count(name) != 1:
-                    raise ValueError(f"schema-8 requires exactly one {name} column")
             if not pa.types.is_float64(parquet.schema_arrow.field("power_w").type):
                 raise ValueError("power_w must be a nullable Parquet DOUBLE column")
             for batch in parquet.iter_batches(batch_size=4096, columns=["power_w", "measurement_policy", "backend"]):
@@ -242,6 +243,17 @@ def _check_fpm_manifest(
                         raise ValueError("every schema-8 row must declare a measurement_policy matching its backend")
         except (OSError, ValueError, pa.ArrowException) as exc:
             add("library-power", str(exc))
+    if columns is not None and library.artifact_schema.endswith(("/v6", "/v7")) and "measurement_policy" in columns:
+        try:
+            parquet = pq.ParquetFile(_file(root, library.path))
+            for batch in parquet.iter_batches(batch_size=4096, columns=["measurement_policy"]):
+                if any(
+                    isinstance(policy, str) and policy in POWER_WINDOW_BACKENDS
+                    for policy in batch.column("measurement_policy").to_pylist()
+                ):
+                    raise ValueError("power-window row policies require a schema-8 library")
+        except (OSError, ValueError, pa.ArrowException) as exc:
+            add("library-measurement-policy", str(exc))
     if columns is not None and "latency_ms" in columns:
         try:
             parquet = pq.ParquetFile(_file(root, library.path))
