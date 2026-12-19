@@ -4011,23 +4011,69 @@ def test_release_qualification_pins_source_and_tooling_across_all_jobs():
     assert "if" not in upload  # Never publish a partially failed qualification.
 
 
-def test_release_probes_restore_the_prepared_wheels_dataset_offline():
-    jobs = _workflow("fpe-release-qualify.yml")["jobs"]
-    prepare = jobs["prepare"]
-    discover = next(s for s in prepare["steps"] if s.get("id") == "discover")
+@pytest.mark.parametrize(
+    "workflow,producer,discovery",
+    [
+        ("fpe-release-qualify.yml", "prepare", "discover"),
+        ("fpe-support-matrix.yml", "discover-shards", "shards"),
+    ],
+)
+def test_fpe_probes_restore_the_prepared_wheels_dataset_offline(workflow, producer, discovery):
+    jobs = _workflow(workflow)["jobs"]
+    prepare = jobs[producer]
+    discover = next(s for s in prepare["steps"] if s.get("id") == discovery)
     upload = next(s for s in prepare["steps"] if s.get("id") == "upload-data")
     assert discover["run"].index("run_release_fpe.py discover") < discover["run"].index("pack --no-download")
-    assert upload["if"] == "steps.discover.outputs.has_dataset == 'true'"
+    assert upload["if"] == f"steps.{discovery}.outputs.has_dataset == 'true'"
+    assert upload["with"]["path"] == "${{ runner.temp }}/op-latency-data.tar"
+    assert "${{ github.run_attempt }}" in upload["with"]["name"]
     assert prepare["outputs"]["op-latency-artifact"] == "${{ steps.upload-data.outputs.artifact-id }}"
 
     steps = jobs["generate"]["steps"]
     restore = next(s for s in steps if "artifact-ids" in s.get("with", {}))
     probe = next(s for s in steps if "run_release_fpe.py probe" in s.get("run", ""))
-    assert restore["with"]["artifact-ids"] == "${{ needs.prepare.outputs.op-latency-artifact }}"
+    artifact = f"needs.{producer}.outputs.op-latency-artifact"
+    assert restore["if"] == f"{artifact} != ''"
+    assert restore["with"]["artifact-ids"] == "${{ " + artifact + " }}"
     assert steps.index(restore) < steps.index(probe)
     assert probe["run"].index("op_latency_handoff.py unpack") < probe["run"].index("run_release_fpe.py probe")
     assert probe["env"]["AISIM_DATA_CACHE"] == discover["env"]["AISIM_DATA_CACHE"]
     assert probe["env"]["AISIM_DATA_OFFLINE"] == "1"
+
+
+@pytest.mark.parametrize("selected_has_pin", [False, True])
+def test_main_fpe_packs_only_when_the_selected_source_has_a_pin(tmp_path, selected_has_pin):
+    steps = _workflow("fpe-support-matrix.yml")["jobs"]["discover-shards"]["steps"]
+    discover = next(step for step in steps if step.get("id") == "shards")
+    # Give the tooling and selected checkouts opposite packaging layouts.
+    selected = tmp_path / "release-source/python/aisim"
+    selected.mkdir(parents=True)
+    pin = (selected if selected_has_pin else tmp_path / "python/aisim") / "src/aisim_core/data/op_latency_pin.json"
+    pin.parent.mkdir(parents=True)
+    pin.write_text("{}")
+
+    scripts = tmp_path / "scripts"
+    (scripts / "fpe").mkdir(parents=True)
+    (scripts / "fpe/run_release_fpe.py").write_text("import sys\nassert sys.argv[1] == 'discover'\n")
+    for name in ("ci", "release"):
+        (scripts / name).symlink_to(REPOSITORY_ROOT / "scripts" / name, target_is_directory=True)
+    cache = tmp_path / "cache"
+    if selected_has_pin:
+        dataset = cache / "ai-dynamo__aisim-data" / "revision"
+        dataset.mkdir(parents=True)
+        (dataset / "table").write_bytes(b"data")
+    output = tmp_path / "output"
+    output.touch()
+    result = subprocess.run(
+        ["sh", "-e", "-c", discover["run"]],
+        cwd=tmp_path,
+        env={**os.environ, "AISIM_DATA_CACHE": str(cache), "GITHUB_OUTPUT": str(output), "RUNNER_TEMP": str(tmp_path)},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "op-latency-data.tar").is_file() == selected_has_pin
+    assert output.read_text().splitlines() == (["has_dataset=true"] if selected_has_pin else [])
 
 
 def test_release_artifact_handoffs_cannot_mix_versions():
