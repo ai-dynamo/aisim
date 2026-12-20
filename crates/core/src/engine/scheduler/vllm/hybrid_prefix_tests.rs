@@ -317,7 +317,7 @@ fn linear_state_cache_capacity_check_prices_the_current_chunk_state_write() {
 
 #[test]
 fn linear_state_cache_with_a_host_tier_releases_a_previous_copy_at_the_next_allocation() {
-    // An aggregated rank with a host tier or a KV connector keeps the release
+    // An aggregated rank with a host tier keeps the release
     // at the next allocation: the scheduler leaves its in-flight flag off, so
     // with two batches the prompt above holds the blocks of one batch.
     let run = |max_concurrent_batches| {
@@ -516,5 +516,82 @@ fn linear_state_cache_output_only_recompute_keeps_its_previous_copy_in_flight() 
         assert!(next.output_signals.is_empty());
         assert_eq!(core.kv_manager.num_active_blocks(), expected_blocks);
         run_to_completion(&mut core);
+    }
+}
+
+#[test]
+fn linear_state_cache_with_a_connector_releases_at_the_next_allocation() {
+    use crate::engine::external_kv_connector::tests::worker;
+
+    let run = |batches| {
+        let mut config = args(false, false);
+        config.max_num_batched_tokens = Some(B);
+        config.max_concurrent_batches = batches;
+        config.worker_type = WorkerType::Aggregated;
+        assert!(config.native_host_offload.is_none());
+        let mut core = VllmCore::new(config);
+        let (connector, peer) = worker(|_| 0);
+        core.set_kv_connector(connector.clone());
+        let id = submit(&mut core, 1, (0..13).collect(), 3);
+        let mut now = 0.0;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let mut trace = TraceCollector::default();
+            let pass = core.execute_pass(&mut trace, now);
+            if connector.has_step().unwrap() {
+                assert!(connector.start_load().unwrap());
+                connector.wait_for_save().unwrap();
+            }
+            core.complete_engine_boundary(pass.end_ms);
+            now = pass.end_ms;
+            seen.push((
+                core.kv_manager.previous_pass_in_flight(),
+                core.state.requests[&id].num_computed_tokens,
+                core.kv_manager.num_active_blocks(),
+            ));
+        }
+        drop(core);
+        connector.close().unwrap();
+        drop(connector);
+        peer.join().unwrap();
+        seen
+    };
+    // The connector keeps the computed-count release: two batches have the
+    // same four prefill allocations as one batch, without a host tier.
+    let expected = vec![(false, 4, 2), (false, 8, 4), (false, 12, 5), (false, 13, 6)];
+    assert_eq!(run(1), expected);
+    assert_eq!(run(2), expected);
+}
+
+#[test]
+fn linear_state_cache_sliding_window_keeps_the_old_release_and_prefill_stop() {
+    let config = |budget, batches| {
+        let mut config = args(false, false);
+        config.max_num_batched_tokens = Some(budget);
+        config.max_concurrent_batches = batches;
+        config.worker_type = WorkerType::Aggregated;
+        config.state_cache.as_mut().unwrap().sliding_window =
+            Some(crate::engine::SlidingWindowStateConfig {
+                retention_interval: None,
+                lookahead_tokens: B,
+            });
+        config
+    };
+    for batches in [1, 2] {
+        let mut core = VllmCore::new(config(B, batches));
+        let id = submit(&mut core, 1, (0..13).collect(), 3);
+        let seen = back_to_back_passes(&mut core, id, 4);
+        // Sliding-window state copies keep next-allocation release even
+        // when the scheduler records a pass in flight.
+        assert_eq!(
+            seen.iter().map(|pass| (pass.1, pass.2)).collect::<Vec<_>>(),
+            [(4, 2), (8, 4), (12, 5), (13, 6)]
+        );
+        let mut core = VllmCore::new(config(16, batches));
+        let id = submit(&mut core, 2, (0..16).collect(), 3);
+        let seen = back_to_back_passes(&mut core, id, 2);
+        // Known-block stopping would run through 16 at once. Sliding-window
+        // mode instead retains the old (P - 1) / B * B = 12 resend boundary.
+        assert_eq!(seen.iter().map(|pass| pass.1).collect::<Vec<_>>(), [12, 16]);
     }
 }

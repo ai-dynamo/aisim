@@ -548,9 +548,9 @@ which requests can be preempted:
   async grouped decode worker, replay releases the copy source at the end of
   the scheduling pass that takes the copy. A [state cache](kv-cache.md#state-cache)
   frees a previous state copy when pass k+1 is formed, except on an aggregated
-  worker without MTP, `prefill_checkpoint`, a sliding window, a CPU tier or a
-  KV connector. That worker frees it on the processed token count, as vLLM
-  does.
+  worker without MTP or speculative states, `prefill_checkpoint`, a sliding
+  window, a CPU tier or a KV connector. That worker frees it on the processed
+  token count, as vLLM does.
 - With a CPU tier (`kv_cache.host_offload`), vLLM does not free the blocks of a
   request that the pass in flight runs until that pass ends, so it does not
   preempt that request. A running request that needs its blocks waits for the

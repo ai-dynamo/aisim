@@ -1059,7 +1059,8 @@ block, the cached state of a hit on a block boundary, and the
 the request whose processed token count lies past the block. The processed
 count is the computed token count less the tokens of a step in flight. Replay
 frees the copies on the processed count too on an aggregated worker without
-MTP, `prefill_checkpoint`, a sliding window, a host tier or a KV connector.
+MTP or speculative states, `prefill_checkpoint`, a sliding window, a host tier
+or a KV connector.
 Elsewhere it releases each of them at the request's next allocation, with and
 without async scheduling, on aggregated, prefill and decode workers. See vLLM
 v0.29.0
@@ -1209,7 +1210,11 @@ Two align-mode behaviors of vLLM are opt-in and off by default:
   block boundary and spans at least one block before
   `c = (P - 1) // block_size * block_size`, the chunk runs to the prompt end and
   its forward exports the state at `c` into one extra state reserved for that
-  pass. Without it the chunk stops at `c`, which costs one more pass.
+  pass. Without MTP or a sliding window, disabling this switch stops the
+  chunk at the known sequence's last full block. An unaligned prompt still
+  needs its tail pass, but an aligned prompt does not: with `P = 16` and
+  `block_size = 4`, the chunk runs through token 16 instead of stopping at 12.
+  MTP and sliding-window layouts retain their existing resend boundaries.
   With this switch, replay and vLLM differ in the order in which one allocation
   releases two cached states. A request that resumes from a cached state on a
   block boundary holds that state for its first step. When that step is also
@@ -2006,8 +2011,8 @@ full-state scratch count.
     groups has no such stop in replay, except with a CPU tier (see
     [vLLM async scheduling](workers.md#vllm-async-scheduling)). A
     [state cache](#state-cache) holds a previous state copy for one step on
-    every worker, except on an aggregated worker without MTP,
-    `prefill_checkpoint`, a sliding window, a host tier or a KV connector.
+    every worker, except on an aggregated worker without MTP or speculative
+    states, `prefill_checkpoint`, a sliding window, a host tier or a KV connector.
     That worker holds it until the processed count passes it, as vLLM does.
   - Replay tests a waiting transferred request again between two passes: at
     the end of the forward of a pass, before it schedules the next pass. P/D
