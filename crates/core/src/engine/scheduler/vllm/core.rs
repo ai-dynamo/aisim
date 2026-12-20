@@ -1632,7 +1632,7 @@ impl VllmCore {
             } else {
                 remaining_budget
             };
-            if !self.can_compute_running(request, capacity_budget) {
+            if !self.can_compute_running(request, capacity_budget, true) {
                 continue;
             }
             let remaining_known = request
@@ -4195,7 +4195,7 @@ impl VllmCore {
                 .state
                 .requests
                 .get(&uuid)
-                .is_some_and(|request| !self.can_compute_running(request, token_budget))
+                .is_some_and(|request| !self.can_compute_running(request, token_budget, false))
             {
                 tracing::warn!(%uuid, "request exceeds the cache allocation limit");
                 rejected_uuids.push(uuid);
@@ -5618,7 +5618,12 @@ impl VllmCore {
 
     /// Keep the whole known sequence's token reservation, but price only
     /// the state write of the aligned chunk this pass can actually run.
-    fn can_compute_running(&self, request: &VllmRequestState, token_budget: usize) -> bool {
+    fn can_compute_running(
+        &self,
+        request: &VllmRequestState,
+        token_budget: usize,
+        next_step: bool,
+    ) -> bool {
         if !self.kv_manager.requires_write_preparation() {
             return true;
         }
@@ -5634,8 +5639,13 @@ impl VllmCore {
         } else {
             known
         };
-        self.kv_manager
-            .can_compute(&request.sequence.lease, computed_after, known)
+        if next_step {
+            self.kv_manager
+                .can_compute_next_step(&request.sequence.lease, computed_after, known)
+        } else {
+            self.kv_manager
+                .can_compute(&request.sequence.lease, computed_after, known)
+        }
     }
 
     fn aligned_prefill_tokens(

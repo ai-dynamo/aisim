@@ -1107,23 +1107,45 @@ impl VllmKvManager {
         computed_tokens: usize,
         slot_tokens: usize,
     ) -> bool {
+        self.can_compute_at_step(lease, computed_tokens, slot_tokens, self.step)
+    }
+
+    /// Read-only capacity projection before the scheduler calls begin_step.
+    pub(crate) fn can_compute_next_step(
+        &self,
+        lease: &BlockRequestLease,
+        computed_tokens: usize,
+        slot_tokens: usize,
+    ) -> bool {
+        self.can_compute_at_step(
+            lease,
+            computed_tokens,
+            slot_tokens,
+            self.step.checked_add(1).expect("scheduler step overflow"),
+        )
+    }
+
+    fn can_compute_at_step(
+        &self,
+        lease: &BlockRequestLease,
+        computed_tokens: usize,
+        slot_tokens: usize,
+        step: u64,
+    ) -> bool {
         let Some(state) = &self.state_cache else {
             return true;
         };
         // The request's next allocation frees the copies that this count
         // passes before it writes, so they take no capacity.
-        let processed = self.processed_tokens(lease, lease.allocated_tokens);
+        let processed = self.processed_tokens_at_step(lease, lease.allocated_tokens, step);
         slot_tokens
             .div_ceil(self.block_size)
             .saturating_add(state.blocks_per_state)
             .saturating_add(state.speculative_blocks)
             .saturating_add(self.state_write_blocks(lease, computed_tokens))
-            .saturating_add(
-                lease
-                    .state
-                    .as_ref()
-                    .map_or(0, |request| state.current_source_blocks(request, processed)),
-            )
+            .saturating_add(lease.state.as_ref().map_or(0, |request| {
+                state.current_source_blocks(request, processed, step)
+            }))
             .saturating_add(if lease.prefill_checkpoint.is_some() {
                 state.blocks_per_state
             } else {
@@ -1202,9 +1224,18 @@ impl VllmKvManager {
         lease: &BlockRequestLease,
         computed_before: usize,
     ) -> usize {
+        self.processed_tokens_at_step(lease, computed_before, self.step)
+    }
+
+    fn processed_tokens_at_step(
+        &self,
+        lease: &BlockRequestLease,
+        computed_before: usize,
+        step: u64,
+    ) -> usize {
         match lease.scheduled_step {
-            Some(record) if record.step == self.step => record.processed,
-            Some(record) if self.previous_pass_in_flight && record.step + 1 == self.step => {
+            Some(record) if record.step == step => record.processed,
+            Some(record) if self.previous_pass_in_flight && record.step + 1 == step => {
                 record.computed_before
             }
             _ => computed_before,

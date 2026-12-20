@@ -271,6 +271,16 @@ impl G1Manager {
         self.inner.can_compute(lease, computed_tokens, slot_tokens)
     }
 
+    pub(crate) fn can_compute_next_step(
+        &self,
+        lease: &BlockRequestLease,
+        computed_tokens: usize,
+        slot_tokens: usize,
+    ) -> bool {
+        self.inner
+            .can_compute_next_step(lease, computed_tokens, slot_tokens)
+    }
+
     pub(crate) fn decode_requirement(
         &self,
         lease: &BlockRequestLease,

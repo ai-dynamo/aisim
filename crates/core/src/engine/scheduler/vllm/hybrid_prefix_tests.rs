@@ -291,11 +291,9 @@ fn linear_state_cache_capacity_check_prices_the_current_chunk_state_write() {
             if core.state.requests.is_empty() {
                 break;
             }
-            // Probe the new non-MTP path too. MTP retains its step-based
-            // release, advanced by begin_step in execute_pass below.
-            if !mtp {
-                assert!(core.adp_balance_status(now).has_ctx_work);
-            }
+            // The read-only probe projects begin_step for processed-count
+            // and step-based release, including disabled-drop MTP.
+            assert!(core.adp_balance_status(now).has_ctx_work);
             let mut trace = TraceCollector::default();
             let pass = core.execute_pass(&mut trace, now);
             core.complete_engine_boundary(pass.end_ms);
@@ -594,4 +592,89 @@ fn linear_state_cache_sliding_window_keeps_the_old_release_and_prefill_stop() {
         // mode instead retains the old (P - 1) / B * B = 12 resend boundary.
         assert_eq!(seen.iter().map(|pass| pass.1).collect::<Vec<_>>(), [12, 16]);
     }
+}
+
+#[test]
+fn linear_state_cache_balance_projects_the_next_step_release() {
+    for (capacity, passes, runnable) in [(6, 2, false), (7, 3, true)] {
+        let mut config = args(false, false);
+        config.num_gpu_blocks = capacity;
+        config.max_num_batched_tokens = Some(B);
+        config.max_concurrent_batches = 2;
+        config.worker_type = WorkerType::Aggregated;
+        let mut core = VllmCore::new(config);
+        let id = submit(&mut core, 1, (0..13).collect(), 3);
+        let mut now = 0.0;
+        let mut trace = TraceCollector::default();
+        for _ in 0..passes {
+            let pass = core.execute_pass(&mut trace, now);
+            core.complete_engine_boundary(pass.end_ms);
+            now = pass.end_ms;
+        }
+        assert_eq!(core.state.requests[&id].num_computed_tokens, passes * B);
+        let before = core.kv_manager.num_active_blocks();
+        assert_eq!(core.adp_balance_status(now).has_ctx_work, runnable);
+        assert_eq!(
+            core.kv_manager.num_active_blocks(),
+            before,
+            "probe must not allocate"
+        );
+        let mut trace = TraceCollector::default();
+        let pass = core.execute_pass(&mut trace, now);
+        assert_eq!(
+            pass.output_signals
+                .iter()
+                .any(|output| output.uuid == id && output.rejected),
+            !runnable
+        );
+        if runnable {
+            assert_eq!(core.state.requests[&id].num_computed_tokens, 13);
+            assert_eq!(core.kv_manager.num_active_blocks(), 7);
+        }
+    }
+}
+
+#[test]
+fn linear_state_cache_retracted_decode_does_not_keep_an_empty_pass_in_flight() {
+    let mut config = args(false, false);
+    config.num_gpu_blocks = 7;
+    config.max_num_batched_tokens = Some(8);
+    config.max_concurrent_batches = 2;
+    config.worker_type = WorkerType::Aggregated;
+    config.preemption_mode = crate::engine::common::protocols::PreemptionMode::Fifo;
+    config.aic_nextn = Some(2);
+    config.aic_nextn_accept_rates = Some("1,1".into());
+    config.disable_eagle_block_drop = true;
+    let mut core = VllmCore::new(config);
+    let a = submit(&mut core, 1, (0..4).collect(), 48);
+    let b = submit(&mut core, 2, (100..104).collect(), 48);
+    let mut trace = TraceCollector::default();
+    let first = core.execute_pass(&mut trace, 0.0);
+    core.complete_engine_boundary(first.end_ms);
+    assert_eq!(first.output_signals.len(), 2);
+    core.args.max_num_batched_tokens = Some(3);
+    let second = core.execute_pass(&mut trace, first.end_ms);
+    core.complete_engine_boundary(second.end_ms);
+    assert_eq!(core.state.requests[&a].sequence.len(), 8);
+    assert_eq!(
+        core.state.requests[&a].status,
+        super::core::RequestStatus::Running
+    );
+    let b_before = core.state.requests[&b].num_computed_tokens;
+    // B stays resident but gets no budget. A's verification fits; its next
+    // emission reservation does not, so FIFO retracts the scheduled decode.
+    let retracted = core.execute_pass(&mut trace, second.end_ms);
+    core.complete_engine_boundary(retracted.end_ms);
+    assert!(retracted.output_signals.is_empty());
+    assert!(retracted.committed_requests.is_empty());
+    assert!(retracted.fpm.as_ref().unwrap().num_decode_requests > 0);
+    assert_eq!(
+        core.state.requests[&a].status,
+        super::core::RequestStatus::Preempted
+    );
+    assert_eq!(core.state.requests[&a].num_preemptions, 1);
+    assert_eq!(core.state.requests[&b].num_preemptions, 0);
+    assert_eq!(core.state.requests[&b].num_computed_tokens, b_before);
+    core.adp_balance_status(retracted.end_ms);
+    assert!(!core.kv_manager.previous_pass_in_flight());
 }

@@ -653,17 +653,22 @@ impl StateCacheManager {
     /// allocation, and a copy that waits for the processed count only once
     /// `processed`, the count that allocation passes to
     /// [`Self::release_previous`], lies past its block.
-    pub(crate) fn current_source_blocks(&self, state: &StateRequest, processed: usize) -> usize {
+    pub(crate) fn current_source_blocks(
+        &self,
+        state: &StateRequest,
+        processed: usize,
+        step: u64,
+    ) -> usize {
         let previous = state
             .blocks
             .previous
             .iter()
             .filter(|(_, until)| match until {
-                PreviousRelease::AfterStep(step) => *step == self.step,
+                PreviousRelease::AfterStep(until) => *until == step,
                 PreviousRelease::Above(end) => processed <= *end,
             })
             .count();
-        let copies = if state.copy_step == self.step {
+        let copies = if state.copy_step == step {
             state.copy_holds.len()
         } else {
             0
