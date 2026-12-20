@@ -1037,10 +1037,12 @@ Kimi K3's recurrent state resumes only from a stored snapshot, so it does not
 land on every matching token. With `block_size: 1536` and `prefix_match_unit: 128`, a cold
 24,300-token prompt keeps snapshots at 23,040 and 24,192 tokens. A later request
 sharing 23,700 tokens resumes at 23,040. This follows vLLM v0.29.0 align mode.
-Without MTP, `prefill_checkpoint` or a sliding window, a prefill chunk stops at
-the last full block of the request's known tokens, as in vLLM, also when a
-preempted request computes its output
-tokens again. A hit inside a block whose first chunk runs into a later block
+Without MTP, `prefill_checkpoint` or a sliding window, a proposed prefill
+chunk that would cross the last full block of the request's known tokens is
+shortened to that boundary, as in vLLM. Smaller chunks still follow the token
+budget: with a 13-token prompt, four-token blocks and a four-token budget,
+the first chunk ends at token 4, not 12. This also applies when a preempted
+request computes its output tokens again. A hit inside a block whose first chunk runs into a later block
 takes one more state: vLLM copies the hit's state into the hit's own block and
 writes the new state in a later block, and frees the copy like a previous
 state.
@@ -1112,7 +1114,8 @@ the request in such a pool, and the request completes. Where it holds them on
 the processed count, it rejects the request once its blocks no longer fit the
 pool, as it does without async scheduling.
 
-Outside the case above, replay keeps the hold of one step for a state cache.
+Outside the processed-count case above, which applies at any pool size,
+replay keeps the hold of one step for a state cache.
 The comparison above is for requests without speculative decoding. A
 [grouped cache](#other-cache-modes) uses the processed token count on prefill
 and decode workers. Aggregated workers use the computed count for a state hit
@@ -1210,8 +1213,9 @@ Two align-mode behaviors of vLLM are opt-in and off by default:
   block boundary and spans at least one block before
   `c = (P - 1) // block_size * block_size`, the chunk runs to the prompt end and
   its forward exports the state at `c` into one extra state reserved for that
-  pass. Without MTP or a sliding window, disabling this switch stops the
-  chunk at the known sequence's last full block. An unaligned prompt still
+  pass. Without MTP or a sliding window, disabling this switch clips a
+  proposed chunk only if it would cross the known sequence's last full block.
+  With enough token budget to reach the prompt end, an unaligned prompt still
   needs its tail pass, but an aligned prompt does not: with `P = 16` and
   `block_size = 4`, the chunk runs through token 16 instead of stopping at 12.
   MTP and sliding-window layouts retain their existing resend boundaries.
