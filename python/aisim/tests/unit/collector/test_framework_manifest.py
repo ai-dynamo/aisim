@@ -55,25 +55,6 @@ def test_manifest_exposes_pinned_vllm_xpu_runtime_identity():
     assert runtime.image().startswith("vllm/vllm-openai-xpu:v0.28.0@sha256:")
 
 
-def test_active_cuda_vllm_collectors_are_exactly_pinned_to_manifest_version():
-    assert all(not entry.versions for entry in VLLM_REGISTRY)
-
-    # Each module pins exactly the runtime that collects it: the manifest
-    # default, or its family override (frameworks.vllm.families, e.g. gemm on
-    # 0.31.0). One release per file: no ranges.
-    module_versions: dict[str, set[str]] = {}
-    for entry in VLLM_REGISTRY:
-        module_versions.setdefault(entry.module, set()).add(resolve_op_runtime("vllm", entry.op).version)
-
-    for module, versions in sorted(module_versions.items()):
-        assert len(versions) == 1, (module, versions)
-        resolved_version = next(iter(versions))
-        source = (REPO_ROOT / f"{module.replace('.', '/')}.py").read_text(encoding="utf-8")
-        declarations = [line.strip() for line in source.splitlines() if line.startswith("__compat__")]
-        assert len(declarations) == 1, module
-        assert declarations[0] == f'__compat__ = "vllm=={resolved_version}"', (module, declarations[0])
-
-
 # Known exception, not a pattern: collect_dsv41_module carries the pre-existing
 # source-build pin (sglang@1aa0e962...). framework_manifest.yaml never
 # declares that build, so the module cannot run on any manifest-resolved runtime;
@@ -83,12 +64,12 @@ _SOURCE_BUILD_PIN_EXCEPTIONS = {
 }
 
 
-@pytest.mark.parametrize("backend", ["sglang", "trtllm"])
+@pytest.mark.parametrize("backend", ["sglang", "trtllm", "vllm"])
 def test_stock_collectors_are_exactly_pinned_to_their_resolved_runtime(backend):
     # One release per file: every registry module
     # declares exactly the runtime the manifest resolves for its op (default or
     # family pin). Earlier releases' code is `git log` away, never a range.
-    registry = {"sglang": SGLANG_REGISTRY, "trtllm": TRTLLM_REGISTRY}[backend]
+    registry = {"sglang": SGLANG_REGISTRY, "trtllm": TRTLLM_REGISTRY, "vllm": VLLM_REGISTRY}[backend]
     module_versions: dict[str, set[str]] = {}
     for entry in registry:
         if entry.versions:

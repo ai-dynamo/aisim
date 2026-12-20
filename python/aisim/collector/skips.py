@@ -66,14 +66,25 @@ SKIPS: list[dict] = [
         "op": ["gdp", "nvsa_context_module", "nvsa_generation_module", "nemotron_shortcut_moe"],
         "sm_except": [100, 103],
     },
-    # Nemotron Shortcut native op collectors (collector/trtllm/collect_{gdp,nvsa_module,
-    # nemotron_shortcut_moe}.py) are TRT-LLM-only; vLLM refuses op-level modeling
-    # (sdk/models/nemotron_shortcut.py OP_LEVEL_REFUSAL) and SGLang has no implementation.
+    # Nemotron Shortcut native op collectors exist for TRT-LLM (collector/trtllm/) and vLLM
+    # (collector/vllm/collect_{gdp,nvsa_module,nemotron_shortcut_moe}.py); SGLang has no implementation.
     {
-        "backend": ["vllm", "sglang"],
+        "backend": "sglang",
         "op": ["gdp", "nvsa_context_module", "nvsa_generation_module", "nemotron_shortcut_moe"],
     },
-    {"backend": ["vllm", "sglang"], "model": "Nemotron4ForConditionalGeneration"},
+    {"backend": "sglang", "model": "Nemotron4ForConditionalGeneration"},
+    # vLLM converts NVFP4 K/V to FP8 and attends in FP8 (nemotron_shortcut/nvidia/sdsa/backend.py:
+    # SdsaAttentionImpl), so an (nvfp4, bfloat16) NVSA case would be mislabelled; collect_nvsa_module builds
+    # bfloat16 K/V only.
+    {"backend": "vllm", "op": ["nvsa_context_module", "nvsa_generation_module"], "kv_cache_dtype": "nvfp4"},
+    # collect_nemotron_shortcut_moe builds BF16 experts and raises for any other precision, so the whole NVFP4
+    # block would fail; the NVFP4 experts (moe/flashinfer.py: NemotronShortcutCuteDslNvFp4Experts) need their
+    # own build first.
+    {"backend": "vllm", "op": "nemotron_shortcut_moe", "dtype": "nvfp4"},
+    # vLLM never splits the shortcut's routed experts by TP and EP together: with EP on, FusedMoEParallelConfig
+    # turns the whole TP x DP world into EP (as for the stock moe entry below), so a case with tp > 1 and ep > 1
+    # would time that EP layout under the wrong key.
+    {"backend": "vllm", "op": "nemotron_shortcut_moe", "parallel": "tp_ep"},
     # The native launcher rejects all other physical SMs before spawning TP ranks
     # (sglang/collect_kimi_k31_dsa_v1.py). Every case in that block would fail.
     {

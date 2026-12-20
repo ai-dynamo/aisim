@@ -413,7 +413,7 @@ def test_vllm_moe_plan_leaves_out_tensor_and_expert_parallel_together(monkeypatc
     assert any(tp > 1 for tp, ep in topologies) and any(ep > 1 for tp, ep in topologies)
     from collector.skips import SKIPS
 
-    tp_ep = next(entry for entry in SKIPS if entry.get("parallel") == "tp_ep")
+    tp_ep = next(entry for entry in SKIPS if entry.get("op") == "moe" and entry.get("parallel") == "tp_ep")
     assert ("parallel=tp_ep", repr(tp_ep)) in [(region.region, region.reason) for region in vllm.removed]
 
 

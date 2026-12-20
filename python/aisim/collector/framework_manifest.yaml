@@ -227,6 +227,18 @@ frameworks:
       # vLLM 0.32.0 serves it from vllm/models/glm5next/common/ with the
       # transformers Glm5NextConfig; the 0.31.0 tables stay under their key.
       "zai-org/GLM-5.3-Flash": *vllm_0320_runtime
+      # Nemotron shortcut (Nemotron4ForConditionalGeneration): vllm/models/nemotron_shortcut/nvidia/ first ships in
+      # a public image at v0.35.0. The native GDP, NVSA and shortcut MoE collectors route only to this runtime.
+      "nvidia/nemotron4-super-nvfp4-aggressive-nvsa-20261118":
+        version: "0.35.0"
+        source_commit: "4cc0dd4cb95e7cbe783e2532778520cfda95b914"
+        # As the arm64 image reports them; collection_meta.yaml records this under runtime.abi.
+        abi:
+          build_mode: "official-v0.35.0-image"
+          torch: "2.14.0+cu132"
+          flashinfer: "0.7.6.post1"
+        images:
+          default: "vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56"
       "nvidia/GLM-5.3-Flash-NVFP4": *vllm_0320_runtime
       # Qwen3.8-Flash-Next (Qwen4ExpForConditionalGeneration) has no model pin:
       # its QSA route shares the `msa` module with MiniMax-M3, whose family pin
