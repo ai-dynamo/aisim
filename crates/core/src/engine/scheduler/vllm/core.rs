@@ -1361,6 +1361,7 @@ impl VllmCore {
             args.state_cache.filter(|_| state_slots.is_none()),
             args.kv_cache_bytes_per_token,
             eagle_block_drop,
+            args.aic_nextn.is_some(),
         );
         if !args.kv_cache_groups.is_empty() {
             let capacity_bytes = args
@@ -1626,7 +1627,12 @@ impl VllmCore {
             {
                 continue;
             }
-            if !self.can_compute_running(request, remaining_budget) {
+            let capacity_budget = if request.prompt_is_prebuilt() {
+                decode_budget
+            } else {
+                remaining_budget
+            };
+            if !self.can_compute_running(request, capacity_budget) {
                 continue;
             }
             let remaining_known = request
@@ -5140,6 +5146,21 @@ impl VllmCore {
                 self.in_flight_requests.clear();
                 self.in_flight_requests.extend(scheduled.keys().copied());
                 self.pass_ran_work = !self.in_flight_requests.is_empty();
+            } else if self.args.worker_type == WorkerType::Aggregated
+                && self.args.state_cache.is_some()
+                && self.args.prefix_match_unit.is_some()
+            {
+                // A nonterminal output-only recompute chunk runs a forward
+                // without emitting a token. Keep its processed-count hold.
+                // A speculative candidate retracted after scheduling is no
+                // longer running and must not keep an empty pass in flight.
+                self.pass_ran_work |= scheduled.iter().any(|(uuid, work)| {
+                    work.total_tokens > 0
+                        && self.state.requests.get(uuid).is_some_and(|request| {
+                            request.status == RequestStatus::Running
+                                && request.num_computed_tokens < request.sequence.len()
+                        })
+                });
             }
         } else if self.kv_manager.grouped_prefix_rules().is_some()
             && self.args.worker_type == WorkerType::Decode

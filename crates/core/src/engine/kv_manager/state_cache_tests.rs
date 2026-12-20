@@ -861,6 +861,7 @@ fn waiting_speculative_drop_lookup_never_memoizes_a_state_miss() {
         }),
         Some(1),
         true,
+        true,
     );
     manager.configure_prefix_match_unit(Some(4));
     assert!(manager.state_cache.as_ref().unwrap().speculative_drop());
@@ -1782,6 +1783,7 @@ fn whole_prompt_state_admission_and_chunk_allocation_charge_physical_width() {
             }),
             Some(1),
             true,
+            true,
         );
         manager.configure_prefix_match_unit(Some(4));
         let owner = Uuid::from_u128(801);
@@ -1831,6 +1833,7 @@ fn speculative_state_capacity_is_atomic_and_survives_slot_turnover() {
             junction_checkpoints: false,
         }),
         Some(1),
+        true,
         true,
     );
     manager.configure_prefix_match_unit(Some(4));
@@ -1882,6 +1885,7 @@ fn mtp_fine_prefix_uses_earlier_state_and_later_attention_tail() {
             junction_checkpoints: false,
         }),
         Some(1),
+        true,
         true,
     );
     manager.configure_prefix_match_unit(Some(2));

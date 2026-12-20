@@ -1004,6 +1004,7 @@ impl VllmKvManager {
         &mut self,
         config: Option<crate::engine::StateCacheConfig>,
         bytes_per_token: Option<usize>,
+        eagle_block_drop: bool,
         mtp_enabled: bool,
     ) {
         if let Some(config) = config {
@@ -1013,8 +1014,9 @@ impl VllmKvManager {
                     bytes_per_token.expect("validated state-cache token bytes"),
                 )
                 .expect("validated state cache geometry");
-            self.enable_state_cache(blocks, mtp_enabled);
+            self.enable_state_cache(blocks, eagle_block_drop);
             let manager = self.state_cache.as_mut().unwrap();
+            manager.mtp_enabled = mtp_enabled;
             manager.sliding_window = config.sliding_window;
             manager.speculative_blocks = blocks
                 .checked_mul(config.num_speculative_states.unwrap_or(0))
@@ -3406,7 +3408,7 @@ impl VllmKvManager {
             // vLLM drops the MTP block from the hit. For a sliding window the
             // MTP group's dropped block must lie inside the block-aligned token
             // hit, so the state hit also lands one block lower.
-            if needs_logits && manager.mtp_enabled {
+            if needs_logits && manager.eagle_block_drop {
                 overlap_blocks = overlap_blocks.saturating_sub(1);
             }
             overlap_blocks = landed.unwrap_or_else(|| find(overlap_blocks));

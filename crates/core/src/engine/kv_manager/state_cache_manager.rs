@@ -221,6 +221,8 @@ pub(crate) struct StateCacheManager {
     pub(crate) speculative_blocks: usize,
     /// MTP applies vLLM's trailing-block drop; false under
     /// `disable_eagle_block_drop`.
+    pub(crate) eagle_block_drop: bool,
+    /// Actual MTP enablement, independent of the trailing-block drop switch.
     pub(crate) mtp_enabled: bool,
     pub(crate) align_block_size: Option<usize>,
     pub(crate) sliding_window: Option<SlidingWindowStateConfig>,
@@ -241,13 +243,14 @@ pub(crate) struct StateCacheManager {
 }
 
 impl StateCacheManager {
-    pub(crate) fn new(blocks_per_state: usize, mtp_enabled: bool) -> Self {
+    pub(crate) fn new(blocks_per_state: usize, eagle_block_drop: bool) -> Self {
         assert!(blocks_per_state > 0);
         Self {
             groups: Vec::new(),
             blocks_per_state,
             speculative_blocks: 0,
-            mtp_enabled,
+            eagle_block_drop,
+            mtp_enabled: eagle_block_drop,
             align_block_size: None,
             sliding_window: None,
             prefill_checkpoint: false,
@@ -429,7 +432,7 @@ impl StateCacheManager {
     ) -> impl Iterator<Item = usize> {
         let window = self.sliding_window.expect("sliding-window state");
         // The MTP group must also cache the block after the boundary.
-        let lookahead = if self.mtp_enabled {
+        let lookahead = if self.eagle_block_drop {
             window.lookahead_tokens
         } else {
             0
@@ -438,7 +441,7 @@ impl StateCacheManager {
         // prompt resumes. With MTP vLLM keeps one block below each, so the
         // MTP group's dropped block stays inside the prompt.
         let resend = prompt_tokens.saturating_sub(1) / block_size * block_size;
-        let replay = if self.mtp_enabled {
+        let replay = if self.eagle_block_drop {
             [
                 resend.saturating_sub(block_size),
                 (prompt_tokens / block_size * block_size).saturating_sub(block_size),
@@ -528,7 +531,7 @@ impl StateCacheManager {
     /// (`use_eagle_block_drop`). Speculative scratch capacity is independent of
     /// this rule.
     pub(crate) fn speculative_drop(&self) -> bool {
-        self.speculative_blocks > 0 && self.mtp_enabled
+        self.speculative_blocks > 0 && self.eagle_block_drop
     }
 
     /// Blocks a request's state takes: the working state and its speculative

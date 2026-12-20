@@ -271,12 +271,17 @@ fn linear_state_cache_capacity_check_prices_the_current_chunk_state_write() {
     // held slot 0 = six blocks; there is no write into slot 3 on this pass.
     // Actual allocation peaks at six: four token blocks, working slot 3,
     // and held slot 2 on the last prefill pass. Both modes must finish.
-    for max_concurrent_batches in [1, 2] {
+    // Disabling EAGLE's trailing-block drop does not disable MTP. Those
+    // requests retain the old next-allocation release, not plain-align holds.
+    for (max_concurrent_batches, mtp) in [(1, false), (2, false), (1, true), (2, true)] {
         let mut config = args(false, false);
         config.num_gpu_blocks = 6;
         config.max_num_batched_tokens = Some(1);
         config.max_concurrent_batches = max_concurrent_batches;
         config.worker_type = WorkerType::Aggregated;
+        config.aic_nextn = mtp.then_some(1);
+        config.disable_eagle_block_drop = mtp;
+        config.aic_nextn_accept_rates = mtp.then(|| "1".to_owned());
         let mut core = VllmCore::new(config);
         let id = submit(&mut core, 1, (0..13).collect(), 1);
         let mut now = 0.0;
@@ -285,6 +290,11 @@ fn linear_state_cache_capacity_check_prices_the_current_chunk_state_write() {
         for _ in 0..32 {
             if core.state.requests.is_empty() {
                 break;
+            }
+            // Probe the new non-MTP path too. MTP retains its step-based
+            // release, advanced by begin_step in execute_pass below.
+            if !mtp {
+                assert!(core.adp_balance_status(now).has_ctx_work);
             }
             let mut trace = TraceCollector::default();
             let pass = core.execute_pass(&mut trace, now);
@@ -463,5 +473,48 @@ fn resumed_request_keeps_no_state_at_a_junction_inside_its_output_tokens() {
             Some(12),
             "readmission {round}"
         );
+    }
+}
+
+#[test]
+fn linear_state_cache_output_only_recompute_keeps_its_previous_copy_in_flight() {
+    // The 9-token prompt restores at token 8. The 8..12 chunk still has a
+    // prompt token; 12..16 is output-only recompute and emits no token.
+    // At the following allocation, async processed=12 must keep slot 2's
+    // previous state alongside slot 3: five token blocks + working state +
+    // two held copies = eight blocks. Synchronous processed=16 needs seven.
+    for (batches, expected_blocks) in [(1, 7), (2, 8)] {
+        let mut config = args(false, false);
+        config.max_num_batched_tokens = Some(B);
+        config.worker_type = WorkerType::Aggregated;
+        let mut core = VllmCore::new(config);
+        let id = submit(&mut core, 1, (0..9).collect(), 40);
+        for _ in 0..64 {
+            if core.state.requests[&id].num_computed_tokens >= 21 {
+                break;
+            }
+            step(&mut core);
+        }
+        assert_eq!(core.state.requests[&id].num_computed_tokens, 21);
+        assert!(core.policy_preempt(0.0).is_some());
+        core.args.max_concurrent_batches = batches;
+        let mut trace = TraceCollector::default();
+        let resumed = core.execute_pass(&mut trace, 0.0);
+        core.complete_engine_boundary(resumed.end_ms);
+        assert_eq!(reused(&resumed, id), 8);
+        assert_eq!(core.state.requests[&id].num_computed_tokens, 12);
+        assert!(resumed.output_signals.is_empty());
+        let recompute = core.execute_pass(&mut trace, resumed.end_ms);
+        core.complete_engine_boundary(recompute.end_ms);
+        assert_eq!(core.state.requests[&id].num_computed_tokens, 16);
+        assert!(recompute.output_signals.is_empty());
+        assert!(recompute.committed_requests.is_empty());
+        let next = core.execute_pass(&mut trace, recompute.end_ms);
+        core.complete_engine_boundary(next.end_ms);
+        assert_eq!(core.kv_manager.previous_pass_in_flight(), batches == 2);
+        assert_eq!(core.state.requests[&id].num_computed_tokens, 20);
+        assert!(next.output_signals.is_empty());
+        assert_eq!(core.kv_manager.num_active_blocks(), expected_blocks);
+        run_to_completion(&mut core);
     }
 }

@@ -202,10 +202,11 @@ impl G1Manager {
         mut self,
         config: Option<crate::engine::StateCacheConfig>,
         bytes_per_token: Option<usize>,
+        eagle_block_drop: bool,
         mtp_enabled: bool,
     ) -> Self {
         self.inner
-            .configure_state_cache(config, bytes_per_token, mtp_enabled);
+            .configure_state_cache(config, bytes_per_token, eagle_block_drop, mtp_enabled);
         self
     }
 
