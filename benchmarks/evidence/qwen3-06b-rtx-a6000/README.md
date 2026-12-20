@@ -79,13 +79,28 @@ are retained outside Git. To request access, tag @kacytran1122 on
 TP setting and seeds, or request the full set listed in [SHA256SUMS](SHA256SUMS).
 Access is arranged privately.
 
-For a full audit, copy `SHA256SUMS` and the committed `models/`
-into a working copy of the retained evidence. Run the following in Bash from
-that copy, with `AISIM_SRC` pointing to the AISim checkout at `a42d532b`.
-Verify the original files before changing any machine-specific paths.
+Copy `SHA256SUMS` and the committed `models/` into a working copy of the
+retained evidence. Run all blocks from that directory in the same Bash
+session. Use a separate AISim checkout for the original experiment revision.
+The [source build](https://github.com/ai-dynamo/aisim/blob/a42d532b00457f03ae730c03428706d13327c8de/docs/getting-started/installation.md#use-current-source)
+requires uv, Rust/Cargo and a C/C++ toolchain. The `learned` extra installs
+the trainer.
 
 ```bash
+set -e
 shasum -a 256 -c SHA256SUMS
+work=$(mktemp -d)
+AISIM_SRC="$work/aisim"
+git clone --filter=blob:none --no-checkout https://github.com/ai-dynamo/aisim.git "$AISIM_SRC"
+git -C "$AISIM_SRC" checkout --detach a42d532b00457f03ae730c03428706d13327c8de
+unset PYTHONPATH UV_PROJECT_ENVIRONMENT
+uv sync --project "$AISIM_SRC/python/aisim" --locked --python 3.13 --extra learned
+source "$AISIM_SRC/python/aisim/.venv/bin/activate"
+test "$(command -v python)" = "$VIRTUAL_ENV/bin/python"
+test "$(command -v aisim)" = "$VIRTUAL_ENV/bin/aisim"
+export AICONFIGURATOR_MODEL_CONFIGS_PATH="$work/model_configs"
+mkdir "$AICONFIGURATOR_MODEL_CONFIGS_PATH"
+cp config.json "$AICONFIGURATOR_MODEL_CONFIGS_PATH/Qwen--Qwen3-0.6B_config.json"
 ```
 
 Each run's `aggregated.selection.json` starts after the first 64 busy rows.
@@ -93,8 +108,6 @@ To reproduce the alternating exports without overwriting the originals,
 stage each trace with its selection ranges and capture report in a fresh directory.
 
 ```bash
-set -e
-work=$(mktemp -d)
 for run in server-evidence/collection/tp{1,2}/seed{41,42,51,52}; do
     dest="$work/$run"
     mkdir -p "$dest/receipts"
@@ -121,9 +134,10 @@ the selected files reproduced both committed models byte for byte.
 Use the pinned Qwen configuration (`config.json`) for replay.
 Both exports from seeds 41 and 42 feed the fit. Seeds 51 and 52 are held out.
 The commands below write new models and replay outputs under `$work`.
-Replay uses the committed models. The loop rewrites the original evidence
-root in a temporary copy of each YAML so the request trace, system and
-model paths resolve locally. Match replay `requests.jsonl` rows to the
+Replay uses the committed models. Replay traces live under `validation/tpN/`,
+separate from the training captures under `server-evidence/collection/`.
+The loop updates only the three local paths in a temporary YAML copy.
+Match replay `requests.jsonl` rows to the
 held-out client logs by session ID and compare `e2e_latency_ms` with
 `elapsed_seconds * 1000`.
 
@@ -140,15 +154,26 @@ for t in 1 2; do
     python -m aisim_core.sdk.fpm_learned evaluate --model "models/tp$t.learned.json" \
         --fpm "$root"/seed{51,52}/selected/aggregated.{train,test}.jsonl --join-ranks none
     for s in 51 52; do
-        python - "validation/tp$t/seed$s.yaml" "$work/tp$t-seed$s.yaml" <<'PYTHON'
+        python - "$t" "$s" "$work/tp$t-seed$s.yaml" <<'PYTHON'
 from pathlib import Path
 import sys
 import yaml
 
-source, target = map(Path, sys.argv[1:])
-config = source.read_text()
-trace = yaml.safe_load(config)["traffic"]["source"]["paths"][0]
-target.write_text(config.replace(str(Path(trace).parents[2]), str(Path.cwd())))
+tp, seed, target = sys.argv[1:]
+base = Path.cwd()
+source = base / "validation" / f"tp{tp}" / f"seed{seed}.yaml"
+config = yaml.safe_load(source.read_text())
+trace = source.with_suffix(".requests.jsonl")
+systems = base / "systems"
+model = base / "models" / f"tp{tp}.learned.json"
+for path in (trace, systems / "rtx_a6000_nvlink.yaml", model):
+    if not path.is_file():
+        raise FileNotFoundError(path)
+config["traffic"]["source"]["paths"] = [str(trace)]
+config["engine"]["systems_paths"] = [str(systems)]
+timing = config["engine"]["workers"]["aggregated"]["timing"]
+timing["estimator_config"]["fpm_learned"]["artifact_path"] = str(model)
+Path(target).write_text(yaml.safe_dump(config, sort_keys=False))
 PYTHON
         aisim predict --stack engine -c "$work/tp$t-seed$s.yaml" \
             --output-dir "$work/replay-tp$t-seed$s" --capture-per-request --detail source
