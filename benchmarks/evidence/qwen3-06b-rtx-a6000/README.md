@@ -74,9 +74,12 @@ This directory includes the trained models [TP1](models/tp1.learned.json)
 and [TP2](models/tp2.learned.json). Their source paths are relative to the
 evidence directory. Captures, worker logs, launch records, job timings,
 selection inputs and outputs, replay configurations and evaluation results
-are retained outside Git.
+are retained outside Git. To request access, tag @kacytran1122 on
+[PR #1393](https://github.com/ai-dynamo/aisim/pull/1393) and specify the
+TP setting and seeds, or request the full set listed in [SHA256SUMS](SHA256SUMS).
+Access is arranged privately.
 
-For a full audit, copy [SHA256SUMS](SHA256SUMS) and the committed `models/`
+For a full audit, copy `SHA256SUMS` and the committed `models/`
 into a working copy of the retained evidence. Run the following in Bash from
 that copy, with `AISIM_SRC` pointing to the AISim checkout at `a42d532b`.
 Verify the original files before changing any machine-specific paths.
@@ -105,6 +108,16 @@ for run in server-evidence/collection/tp{1,2}/seed{41,42,51,52}; do
 done
 ```
 
+On an M5 Pro with Python 3.13.14 and scikit-learn 1.9.1, both models passed
+AISim’s schema checks and loaded in Rust at `8b826756`. Each tree had
+finite values and exactly one parent per non-root node. Refitting from
+the selected files reproduced both committed models byte for byte.
+
+| Model | Trees | Nodes |
+|---|---:|---:|
+| TP1 | 1,800 | 84,056 |
+| TP2 | 1,800 | 84,600 |
+
 Use the pinned Qwen configuration (`config.json`) for replay.
 Both exports from seeds 41 and 42 feed the fit. Seeds 51 and 52 are held out.
 The commands below write new models and replay outputs under `$work`.
@@ -115,6 +128,7 @@ held-out client logs by session ID and compare `e2e_latency_ms` with
 `elapsed_seconds * 1000`.
 
 ```bash
+export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4
 for t in 1 2; do
     root=server-evidence/collection/tp$t
     python -m aisim_core.sdk.fpm_learned train \
@@ -122,6 +136,7 @@ for t in 1 2; do
         --worker-type aggregated --features fpm5 --join-ranks none \
         --identity "tp$t.identity.json" --holdout-frac 0 --seed 42 \
         --out "$work/tp$t.learned.json"
+    cmp "$work/tp$t.learned.json" "models/tp$t.learned.json"
     python -m aisim_core.sdk.fpm_learned evaluate --model "models/tp$t.learned.json" \
         --fpm "$root"/seed{51,52}/selected/aggregated.{train,test}.jsonl --join-ranks none
     for s in 51 52; do
