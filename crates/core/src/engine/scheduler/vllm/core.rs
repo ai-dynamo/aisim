@@ -1626,13 +1626,7 @@ impl VllmCore {
             {
                 continue;
             }
-            if self.kv_manager.requires_write_preparation()
-                && !self.kv_manager.can_compute(
-                    &request.sequence.lease,
-                    request.sequence.len(),
-                    request.sequence.len(),
-                )
-            {
+            if !self.can_compute_running(request, remaining_budget) {
                 continue;
             }
             let remaining_known = request
@@ -4191,14 +4185,11 @@ impl VllmCore {
         let mut req_index = 0usize;
         while req_index < self.state.running.len() && token_budget > 0 {
             let uuid = self.state.running[req_index];
-            if self.kv_manager.requires_write_preparation()
-                && self.state.requests.get(&uuid).is_some_and(|request| {
-                    !self.kv_manager.can_compute(
-                        &request.sequence.lease,
-                        request.sequence.len(),
-                        request.sequence.len(),
-                    )
-                })
+            if self
+                .state
+                .requests
+                .get(&uuid)
+                .is_some_and(|request| !self.can_compute_running(request, token_budget))
             {
                 tracing::warn!(%uuid, "request exceeds the cache allocation limit");
                 rejected_uuids.push(uuid);
@@ -5602,6 +5593,28 @@ impl VllmCore {
     /// (`use_eagle_block_drop`).
     fn eagle_block_drop(&self) -> bool {
         self.args.aic_nextn.is_some() && !self.args.disable_eagle_block_drop
+    }
+
+    /// Keep the whole known sequence's token reservation, but price only
+    /// the state write of the aligned chunk this pass can actually run.
+    fn can_compute_running(&self, request: &VllmRequestState, token_budget: usize) -> bool {
+        if !self.kv_manager.requires_write_preparation() {
+            return true;
+        }
+        let known = request.sequence.len();
+        let computed_after = if self.args.aic_nextn.is_none() {
+            let start = request.num_computed_tokens;
+            let desired = known.saturating_sub(start).min(token_budget);
+            let (chunk, _) = self.aligned_prefill_tokens(request, start, desired);
+            if chunk == 0 {
+                return true;
+            }
+            start.saturating_add(chunk)
+        } else {
+            known
+        };
+        self.kv_manager
+            .can_compute(&request.sequence.lease, computed_after, known)
     }
 
     fn aligned_prefill_tokens(

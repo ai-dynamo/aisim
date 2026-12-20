@@ -264,6 +264,48 @@ fn linear_state_cache_capacity_check_leaves_out_copies_the_processed_count_passe
 }
 
 #[test]
+fn linear_state_cache_capacity_check_prices_the_current_chunk_state_write() {
+    // With one-token chunks the writes end in slots 0,0,0,0,1,1,1,1,2,2,2,2,3.
+    // At the sixth async pass processed=4 still holds slot 0, but writing
+    // token 6 stays in slot 1. Four reserved token blocks + working state +
+    // held slot 0 = six blocks; there is no write into slot 3 on this pass.
+    // Actual allocation peaks at six: four token blocks, working slot 3,
+    // and held slot 2 on the last prefill pass. Both modes must finish.
+    for max_concurrent_batches in [1, 2] {
+        let mut config = args(false, false);
+        config.num_gpu_blocks = 6;
+        config.max_num_batched_tokens = Some(1);
+        config.max_concurrent_batches = max_concurrent_batches;
+        config.worker_type = WorkerType::Aggregated;
+        let mut core = VllmCore::new(config);
+        let id = submit(&mut core, 1, (0..13).collect(), 1);
+        let mut now = 0.0;
+        let mut peak = 0;
+        let mut passes = 0;
+        for _ in 0..32 {
+            if core.state.requests.is_empty() {
+                break;
+            }
+            let mut trace = TraceCollector::default();
+            let pass = core.execute_pass(&mut trace, now);
+            core.complete_engine_boundary(pass.end_ms);
+            now = pass.end_ms;
+            assert!(
+                pass.output_signals
+                    .iter()
+                    .all(|output| { output.uuid != id || !output.rejected }),
+                "{max_concurrent_batches}"
+            );
+            peak = peak.max(core.kv_manager.num_active_blocks());
+            passes += 1;
+        }
+        assert!(core.state.requests.is_empty(), "{max_concurrent_batches}");
+        assert_eq!(passes, 13, "{max_concurrent_batches}");
+        assert!(peak <= 6, "{max_concurrent_batches}: {peak}");
+    }
+}
+
+#[test]
 fn linear_state_cache_with_a_host_tier_releases_a_previous_copy_at_the_next_allocation() {
     // An aggregated rank with a host tier or a KV connector keeps the release
     // at the next allocation: the scheduler leaves its in-flight flag off, so
