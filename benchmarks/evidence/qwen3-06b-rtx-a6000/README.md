@@ -70,14 +70,49 @@ concurrencies and should not be used to infer a fixed-workload speedup.
 
 ## Audit
 
-[SHA256SUMS](SHA256SUMS) identifies the original captures, worker logs,
-launch records, job timings, learned models and evaluation outputs retained
-outside Git. The inputs are not bundled. From the original evidence directory,
-verify the hashes with `shasum -a 256 -c SHA256SUMS` after copying the manifest there.
+This directory includes the trained models [TP1](models/tp1.learned.json)
+and [TP2](models/tp2.learned.json). Their source paths are relative to the
+evidence directory. Captures, worker logs, launch records, job timings,
+selection inputs and outputs, replay configurations and evaluation results
+are retained outside Git.
 
-The commands below use paths relative to that directory. The seed-specific
-replay YAML files require local artifact paths. The public dataset format
-and system registration remain open for review.
+For a full audit, copy [SHA256SUMS](SHA256SUMS) and the committed `models/`
+into a working copy of the retained evidence. Run the following in Bash from
+that copy, with `AISIM_SRC` pointing to the AISim checkout at `a42d532b`.
+Verify the original files before changing any machine-specific paths.
+
+```bash
+shasum -a 256 -c SHA256SUMS
+```
+
+Each run's `aggregated.selection.json` starts after the first 64 busy rows.
+To reproduce the alternating exports without overwriting the originals,
+stage each trace with its selection ranges and capture report in a fresh directory.
+
+```bash
+set -e
+work=$(mktemp -d)
+for run in server-evidence/collection/tp{1,2}/seed{41,42,51,52}; do
+    dest="$work/$run"
+    mkdir -p "$dest/receipts"
+    cp -RL "$run/traces" "$run/aggregated.selection.json" "$dest/"
+    cp "$run/receipts/aggregated.capture.json" "$dest/receipts/"
+    python "$AISIM_SRC/scripts/fpm_accuracy/prepare_native_training.py" \
+        --run-dir "$dest" --role aggregated
+    for file in selected/aggregated.{train,test}.jsonl receipts/aggregated.selection.json; do
+        cmp "$run/$file" "$dest/$file"
+    done
+done
+```
+
+Use the pinned Qwen configuration (`config.json`) for replay.
+Both exports from seeds 41 and 42 feed the fit. Seeds 51 and 52 are held out.
+The commands below write new models and replay outputs under `$work`.
+Replay uses the committed models. The loop rewrites the original evidence
+root in a temporary copy of each YAML so the request trace, system and
+model paths resolve locally. Match replay `requests.jsonl` rows to the
+held-out client logs by session ID and compare `e2e_latency_ms` with
+`elapsed_seconds * 1000`.
 
 ```bash
 for t in 1 2; do
@@ -86,12 +121,22 @@ for t in 1 2; do
         --fpm "$root"/seed{41,42}/selected/aggregated.{train,test}.jsonl \
         --worker-type aggregated --features fpm5 --join-ranks none \
         --identity "tp$t.identity.json" --holdout-frac 0 --seed 42 \
-        --out "models/tp$t.learned.json"
+        --out "$work/tp$t.learned.json"
     python -m aisim_core.sdk.fpm_learned evaluate --model "models/tp$t.learned.json" \
         --fpm "$root"/seed{51,52}/selected/aggregated.{train,test}.jsonl --join-ranks none
     for s in 51 52; do
-        aisim predict --stack engine -c "validation/tp$t/seed$s.yaml" \
-            --output-dir "replay-tp$t-seed$s" --capture-per-request --detail source
+        python - "validation/tp$t/seed$s.yaml" "$work/tp$t-seed$s.yaml" <<'PYTHON'
+from pathlib import Path
+import sys
+import yaml
+
+source, target = map(Path, sys.argv[1:])
+config = source.read_text()
+trace = yaml.safe_load(config)["traffic"]["source"]["paths"][0]
+target.write_text(config.replace(str(Path(trace).parents[2]), str(Path.cwd())))
+PYTHON
+        aisim predict --stack engine -c "$work/tp$t-seed$s.yaml" \
+            --output-dir "$work/replay-tp$t-seed$s" --capture-per-request --detail source
     done
 done
 ```
