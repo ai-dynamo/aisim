@@ -1037,8 +1037,9 @@ Kimi K3's recurrent state resumes only from a stored snapshot, so it does not
 land on every matching token. With `block_size: 1536` and `prefix_match_unit: 128`, a cold
 24,300-token prompt keeps snapshots at 23,040 and 24,192 tokens. A later request
 sharing 23,700 tokens resumes at 23,040. This follows vLLM v0.29.0 align mode.
-Without MTP, a prefill chunk stops at the last full block of the request's
-known tokens, as in vLLM, also when a preempted request computes its output
+Without MTP, `prefill_checkpoint` or a sliding window, a prefill chunk stops at
+the last full block of the request's known tokens, as in vLLM, also when a
+preempted request computes its output
 tokens again. A hit inside a block whose first chunk runs into a later block
 takes one more state: vLLM copies the hit's state into the hit's own block and
 writes the new state in a later block, and frees the copy like a previous
@@ -2005,7 +2006,9 @@ full-state scratch count.
     groups has no such stop in replay, except with a CPU tier (see
     [vLLM async scheduling](workers.md#vllm-async-scheduling)). A
     [state cache](#state-cache) holds a previous state copy for one step on
-    every worker, an aggregated worker too.
+    every worker, except on an aggregated worker without MTP,
+    `prefill_checkpoint`, a sliding window, a host tier or a KV connector.
+    That worker holds it until the processed count passes it, as vLLM does.
   - Replay tests a waiting transferred request again between two passes: at
     the end of the forward of a pass, before it schedules the next pass. P/D
     replay does this for every KV cache type. vLLM tests such a request in

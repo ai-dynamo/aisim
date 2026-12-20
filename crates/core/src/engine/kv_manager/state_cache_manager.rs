@@ -647,15 +647,17 @@ impl StateCacheManager {
 
     /// Sources from this pass cannot be reclaimed to satisfy sampled-token
     /// headroom. Earlier previous-state refs are released by the next
-    /// allocation, unless they wait for the processed count.
-    pub(crate) fn current_source_blocks(&self, state: &StateRequest) -> usize {
+    /// allocation, and a copy that waits for the processed count only once
+    /// `processed`, the count that allocation passes to
+    /// [`Self::release_previous`], lies past its block.
+    pub(crate) fn current_source_blocks(&self, state: &StateRequest, processed: usize) -> usize {
         let previous = state
             .blocks
             .previous
             .iter()
             .filter(|(_, until)| match until {
                 PreviousRelease::AfterStep(step) => *step == self.step,
-                PreviousRelease::Above(_) => true,
+                PreviousRelease::Above(end) => processed <= *end,
             })
             .count();
         let copies = if state.copy_step == self.step {

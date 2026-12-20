@@ -216,6 +216,74 @@ fn linear_state_cache_holds_a_previous_copy_until_the_processed_count_passes_it(
     }
 }
 
+#[test]
+fn linear_state_cache_capacity_check_leaves_out_copies_the_processed_count_passes() {
+    // The prompt above in a 6-block pool. Before a running request's pass the
+    // scheduler checks its whole known sequence: 4 token blocks, the working
+    // copy, the state the chunk writes and the held copies that the pass's
+    // allocation keeps. With one batch the processed count of the third
+    // chunk, 8, lies past the copy of slot 0, which ends at token 4, so that
+    // allocation frees it and the check counts 6 blocks. The prompt then
+    // finishes with the 2, 4, 5 and 6 blocks above. With two batches the
+    // processed count is 4 and the copy stays, so the third pass needs 7
+    // blocks and rejects the request.
+    for (max_concurrent_batches, rejected_on) in [(1, None), (2, Some(2))] {
+        let mut config = args(false, false);
+        config.num_gpu_blocks = 6;
+        config.max_num_batched_tokens = Some(B);
+        config.max_concurrent_batches = max_concurrent_batches;
+        config.worker_type = WorkerType::Aggregated;
+        let mut core = VllmCore::new(config);
+        let id = submit(&mut core, 1, (0..13).collect(), 3);
+        let mut now = 0.0;
+        let mut rejected = None;
+        let mut blocks = Vec::new();
+        for pass_index in 0..16 {
+            if core.state.requests.is_empty() {
+                break;
+            }
+            let mut trace = TraceCollector::default();
+            let pass = core.execute_pass(&mut trace, now);
+            core.complete_engine_boundary(pass.end_ms);
+            now = pass.end_ms;
+            if pass
+                .output_signals
+                .iter()
+                .any(|output| output.uuid == id && output.rejected)
+            {
+                rejected.get_or_insert(pass_index);
+            }
+            blocks.push(core.kv_manager.num_active_blocks());
+        }
+        assert!(core.state.requests.is_empty(), "{max_concurrent_batches}");
+        assert_eq!(rejected, rejected_on, "{max_concurrent_batches}");
+        if rejected_on.is_none() {
+            assert_eq!(blocks[..4], [2, 4, 5, 6], "{max_concurrent_batches}");
+        }
+    }
+}
+
+#[test]
+fn linear_state_cache_with_a_host_tier_releases_a_previous_copy_at_the_next_allocation() {
+    // An aggregated rank with a host tier or a KV connector keeps the release
+    // at the next allocation: the scheduler leaves its in-flight flag off, so
+    // with two batches the prompt above holds the blocks of one batch.
+    let run = |max_concurrent_batches| {
+        let mut config = args(false, false);
+        config.max_num_batched_tokens = Some(B);
+        config.max_concurrent_batches = max_concurrent_batches;
+        config.worker_type = WorkerType::Aggregated;
+        config.native_host_offload =
+            Some(crate::engine::NativeHostOffloadConfig::new(64).with_bandwidths(0.0, 0.0));
+        let mut core = VllmCore::new(config);
+        let id = submit(&mut core, 1, (0..13).collect(), 3);
+        back_to_back_passes(&mut core, id, 4)
+    };
+    let two = run(2);
+    assert!(two.iter().all(|pass| !pass.0), "{two:?}");
+    assert_eq!(two, run(1));
+}
+
 /// The in-flight flag, the computed tokens of `id` and the active blocks
 /// after each of `count` passes that follow one another back to back.
 fn back_to_back_passes(core: &mut VllmCore, id: Uuid, count: usize) -> Vec<(bool, usize, usize)> {

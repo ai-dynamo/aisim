@@ -1108,6 +1108,9 @@ impl VllmKvManager {
         let Some(state) = &self.state_cache else {
             return true;
         };
+        // The request's next allocation frees the copies that this count
+        // passes before it writes, so they take no capacity.
+        let processed = self.processed_tokens(lease, lease.allocated_tokens);
         slot_tokens
             .div_ceil(self.block_size)
             .saturating_add(state.blocks_per_state)
@@ -1117,7 +1120,7 @@ impl VllmKvManager {
                 lease
                     .state
                     .as_ref()
-                    .map_or(0, |request| state.current_source_blocks(request)),
+                    .map_or(0, |request| state.current_source_blocks(request, processed)),
             )
             .saturating_add(if lease.prefill_checkpoint.is_some() {
                 state.blocks_per_state
