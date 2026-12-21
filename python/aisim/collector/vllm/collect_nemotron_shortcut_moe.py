@@ -77,11 +77,6 @@ def run_nemotron_shortcut_moe(
     init_workspace_manager(device)
 
     experts, inter = num_experts // moe_ep_size, inter_size // moe_tp_size
-    if inter % 128 or hidden_size % 128:
-        # flashinfer.py:_check_aligned: the FlashInfer grouped GEMMs tile K and N by 128.
-        raise ValueError(
-            "FIXME(kernel-limit): Shortcut expert hidden and per-rank intermediate sizes must be multiples of 128"
-        )
     weights = 4 * experts * hidden_size * inter
     # mem_get_info counts torch's cached blocks as used: release an earlier case's first.
     gc.collect()

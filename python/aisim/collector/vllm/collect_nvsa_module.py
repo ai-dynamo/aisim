@@ -67,13 +67,19 @@ class _OneRank:
         self.world_size = world_size
         self.rank_in_group = rank
         self._gathered = None
+        self._gathered_v = {}
 
     def all_gatherv(self, tensors, sizes):
         # Like GroupCoordinator.all_gatherv: a tensor or a list of tensors in, the same out (prefill.py:940, 945).
+        # Built by the first (untimed) call of each shape and returned as-is afterwards, so no copy is timed.
+        single = isinstance(tensors, torch.Tensor)
+        parts = [tensors] if single else tensors
         total = int(sum(sizes))
-        if isinstance(tensors, torch.Tensor):
-            return _tile(tensors, total)
-        return [_tile(tensor, total) for tensor in tensors]
+        key = (single, total, *((tuple(part.shape), part.dtype) for part in parts))
+        if key not in self._gathered_v:
+            gathered = [_tile(part, total) for part in parts]
+            self._gathered_v[key] = gathered[0] if single else gathered
+        return self._gathered_v[key]
 
     def sp_all_gather(self, tensor):
         # Built by the first (eager) call and returned as-is afterwards, so a captured decode graph holds no gather.
