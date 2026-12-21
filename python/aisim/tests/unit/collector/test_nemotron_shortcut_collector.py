@@ -59,6 +59,18 @@ def test_vllm_model_plans(sm):
     assert Counter(runner for runs in moe.dispatches for runner in runs) == {"vllm_flashinfer_cutlass_bf16": 1218}
 
 
+def test_vllm_moe_runs_tp_8_16_32():
+    # The BF16 experts (NemotronShortcutFlashInferExperts) have no 128-alignment check, unlike the MXFP8 CuTe-DSL
+    # experts: MoE TP 8, 16 and 32 stay in the plan, and the worker refuses a case only when it does not fit, so a
+    # kernel limit at TP 16 or 32 fails and is recorded.
+    cases = plan("nemotron_shortcut_moe", "vllm", 103).cases
+    per_rank = Counter(case.inter_size // case.moe_tp_size for case in cases if case.moe_tp_size in (8, 16, 32))
+    assert set(per_rank) == {896, 448, 224}
+    assert per_rank[448] + per_rank[224] == 174
+    source = (ROOT / "collector/vllm/collect_nemotron_shortcut_moe.py").read_text()
+    assert set(re.findall(r"FIXME\(kernel-limit\): [a-z ]+", source)) == {"FIXME(kernel-limit): does not fit"}
+
+
 @pytest.mark.parametrize(("backend", "sm"), [("trtllm", 90), ("trtllm", 120), ("vllm", 90), ("sglang", 103)])
 @pytest.mark.parametrize("op", OPS)
 def test_native_cases_are_skipped_elsewhere(op, backend, sm):
