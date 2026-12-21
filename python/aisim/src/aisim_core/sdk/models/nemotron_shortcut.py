@@ -137,11 +137,12 @@ class NemotronShortcutModel(BaseModel):
             self._init_vllm(raw_config)
             if self._op_level_refusal is not None:
                 return
-            # A layout outside the graph refuses only op_level, so the fitted estimators keep this registration.
+            # A layout vLLM serves outside the graph refuses only op_level, so the fitted estimators keep this
+            # registration; an invalid configuration raises.
             try:
                 self._validate_graph_layout()
                 modes = self._vllm_expert_modes()
-            except ValueError as error:
+            except NotImplementedError as error:
                 self._op_level_refusal = f"Nemotron shortcut vLLM op-level graph: {error}"
                 return
             if len(modes) > 1 and self.config.moe_kernel_source is not None:
@@ -199,10 +200,6 @@ class NemotronShortcutModel(BaseModel):
         cfg, tp = self.extra_params, self.config.tp_size
         if self._backend_name == "vllm":
             # vLLM serves every parsed layer type, BF16 or FP32 residual streams and both MTP blocks.
-            if cfg.index_topk is None:
-                raise InvalidEngineConfigurationError(
-                    "without index_topk vLLM serves dense attention, which this graph does not price"
-                )
             if cfg.gdp_num_heads % tp or cfg.gdp_num_groups % tp or self._num_heads % tp:
                 raise InvalidEngineConfigurationError(
                     "Nemotron Shortcut GDP groups, GDP heads and attention heads must divide TP"
@@ -221,7 +218,13 @@ class NemotronShortcutModel(BaseModel):
         ):
             raise InvalidEngineConfigurationError("unsupported Nemotron Shortcut parallelism")
         if cfg.num_experts % self.config.moe_ep_size or cfg.moe_inter_size % self.config.moe_tp_size:
+            if self._backend_name == "vllm":
+                # vLLM splits experts and their rows unevenly, and the busiest rank sizes the weights; the graph
+                # prices even splits only.
+                raise NotImplementedError("this graph does not price an uneven expert split")
             raise InvalidEngineConfigurationError("Nemotron Shortcut expert dimensions must divide MoE parallelism")
+        if self._backend_name == "vllm" and cfg.index_topk is None:
+            raise NotImplementedError("without index_topk vLLM serves dense attention, which this graph does not price")
 
     def _build_ops(self) -> None:
         self.context_ops = self._trunk_ops(True)

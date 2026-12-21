@@ -687,13 +687,13 @@ def checkpoint(tmp_path):
     return tmp_path
 
 
-def _trtllm_model(checkpoint, tp=1, ep=1, adp=1, nextn=0, language_only=True, backend="trtllm", **overrides):
+def _trtllm_model(checkpoint, tp=1, ep=1, adp=1, nextn=0, language_only=True, backend="trtllm", pp=1, **overrides):
     from aisim_core.sdk.config import ModelConfig
     from aisim_core.sdk.models import get_model
 
     config = ModelConfig(
         tp_size=tp,
-        pp_size=1,
+        pp_size=pp,
         attention_dp_size=adp,
         moe_tp_size=tp * adp // ep,
         moe_ep_size=ep,
@@ -1476,6 +1476,8 @@ def test_vllm_mtp_head_embeds_and_gathers_its_projection(tmp_path, tp):
 
 
 def test_vllm_mtp_shortcut_block_and_its_own_expert_precision(tmp_path):
+    from aisim_core.sdk.errors import InvalidEngineConfigurationError
+
     # Two MTP blocks without moe_shortcut_disable_mtp, their experts kept in BF16.
     blocks = [f"model.language_model.mtp.layers.{index}.block.moe.experts" for index in (0, 1)]
     layout = {"moe_shortcut_disable_mtp": False, "mtp_use_repeated_layer": False}
@@ -1489,8 +1491,52 @@ def test_vllm_mtp_shortcut_block_and_its_own_expert_precision(tmp_path):
     assert _op(model, "draft_context_shortcut_norm")._scale_factor == 4
     assert _op(model, "draft_generation_next_shortcut_norm", True)._draft_token_width == (1, 3)
     split = _vllm_checkpoint(tmp_path / "split", "MXFP8", blocks[:1], **layout)
-    with pytest.raises(NotImplementedError, match="inconsistent checkpoint precision for the MTP routed experts"):
-        _ = _vllm_model(split, nextn=2).context_ops
+    with pytest.raises(InvalidEngineConfigurationError, match="inconsistent checkpoint precision for the MTP routed"):
+        _vllm_model(split, nextn=2)
+
+
+@pytest.mark.parametrize(
+    ("layout", "parallel", "message"),
+    [
+        ({}, {"pp": 2}, "unsupported Nemotron Shortcut parallelism"),
+        # 40 GDP heads over TP 16; the 32 attention heads divide it.
+        ({}, {"tp": 16}, "heads must divide TP"),
+        ({"num_nextn_predict_layers": 0}, {"nextn": 1}, "no MTP layers"),
+    ],
+)
+def test_vllm_invalid_configuration_raises(tmp_path, layout, parallel, message):
+    # As on TensorRT-LLM, an invalid configuration raises instead of leaving auto to the fitted estimators.
+    from aisim_core.sdk.errors import InvalidEngineConfigurationError
+
+    with pytest.raises(InvalidEngineConfigurationError, match=message):
+        _vllm_model(_vllm_checkpoint(tmp_path, **layout), **parallel)
+
+
+def test_vllm_auto_stops_on_an_invalid_configuration(tmp_path):
+    from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+
+    config = ForwardPassPerfModelConfig(
+        model=str(_vllm_checkpoint(tmp_path)),
+        system="gb200",
+        backend="vllm",
+        worker_type="aggregated",
+        tp=2,
+        pp=2,
+        moe_tp_size=1,
+        moe_ep_size=2,
+        database_mode="SOL",
+        estimation_mode="auto",
+    )
+    with pytest.raises(ValueError, match="unsupported Nemotron Shortcut parallelism"):
+        RustForwardPassPerfModel.best_available(config)
+
+
+def test_vllm_uneven_expert_split_refuses_op_level_only(tmp_path):
+    # vLLM serves 512 experts over EP 3; the graph prices even splits only.
+    model = _vllm_model(_vllm_checkpoint(tmp_path), adp=3, ep=3)
+    with pytest.raises(NotImplementedError, match="uneven expert split"):
+        _ = model.context_ops
+    assert model.get_resident_weights_bytes() > 0
 
 
 @pytest.mark.parametrize("norm", [True, False])
