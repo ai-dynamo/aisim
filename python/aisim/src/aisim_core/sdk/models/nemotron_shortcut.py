@@ -507,9 +507,11 @@ class NemotronShortcutModel(BaseModel):
             )
         elif tp > 1:
             layers.append(self._ar(f"{prefix}_latent_ar", count, latent, context, draft))
+        # vLLM moe/layer.py: fc2_norm is an Identity unless the checkpoint sets moe_use_norm_before_up_proj.
+        if self._backend_name == "trtllm" or cfg.moe_use_norm_before_up_proj:
+            layers.append(self._unfused_ew(f"{prefix}_fc2_norm", count, 2 * latent, 2 * latent, 4))
         layers.extend(
             [
-                self._unfused_ew(f"{prefix}_fc2_norm", count, 2 * latent, 2 * latent, 4),
                 ops.GEMM(f"{prefix}_fc2_latent", count, h, latent, self._gemm_mode("moe.fc2_latent_proj", draft=draft)),
                 ops.GEMM(
                     f"{prefix}_shared_up", count, shared, h, self._gemm_mode("moe.shared_experts.up_proj", draft=draft)

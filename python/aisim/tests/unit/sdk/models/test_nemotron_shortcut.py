@@ -1396,11 +1396,13 @@ def _vllm_checkpoint(path, quant_algo=None, exclude=(), **text_changes):
     text = _trtllm_text_config()
     text["layer_types"] = ["linear_attention"] * 2 + ["shortcut_moe_gdp"] * 3 + ["shortcut_moe_attn"] * 2 + ["mlp"]
     text.update(
-        tie_word_embeddings=False,
-        wide_residual_learned_retention=True,
-        moe_use_norm_before_up_proj=True,
-        moe_shortcut_post_norm=False,
-        **text_changes,
+        {
+            "tie_word_embeddings": False,
+            "wide_residual_learned_retention": True,
+            "moe_use_norm_before_up_proj": True,
+            "moe_shortcut_post_norm": False,
+        }
+        | text_changes
     )
     (path / "config.json").write_text(json.dumps({"architectures": [ARCHITECTURE], "text_config": text}))
     if quant_algo:
@@ -1489,6 +1491,37 @@ def test_vllm_mtp_shortcut_block_and_its_own_expert_precision(tmp_path):
     split = _vllm_checkpoint(tmp_path / "split", "MXFP8", blocks[:1], **layout)
     with pytest.raises(NotImplementedError, match="inconsistent checkpoint precision for the MTP routed experts"):
         _ = _vllm_model(split, nextn=2).context_ops
+
+
+@pytest.mark.parametrize("norm", [True, False])
+def test_vllm_prices_fc2_norm_only_when_the_checkpoint_has_it(tmp_path, norm):
+    model = _vllm_model(_vllm_checkpoint(tmp_path, moe_use_norm_before_up_proj=norm))
+    assert any(op._name == "context_moe_fc2_norm" for op in model.context_ops) is norm
+
+
+@pytest.mark.parametrize("backend", ["vllm", "trtllm"])
+def test_empirical_refuses_op_level_and_keeps_the_estimator_search(tmp_path, checkpoint, backend):
+    from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+
+    config = ForwardPassPerfModelConfig(
+        model=str(_vllm_checkpoint(tmp_path / "vllm") if backend == "vllm" else checkpoint),
+        system="gb200",
+        backend=backend,
+        worker_type="aggregated",
+        tp=2,
+        moe_tp_size=1,
+        moe_ep_size=2,
+        database_mode="EMPIRICAL",
+        estimation_mode="auto",
+    )
+    # GDP and NVSA have no empirical estimate, so auto goes on from op_level to the fitted estimators.
+    perf = RustForwardPassPerfModel.best_available(config)
+    try:
+        provenance = perf.diagnostics()["provenance"]
+        assert provenance["selected_estimation_mode"] != "op_level"
+        assert any("has no empirical estimate" in failure for failure in provenance["selection_failures"])
+    finally:
+        perf.close()
 
 
 def test_vllm_op_level_reaches_the_perf_model(tmp_path):
