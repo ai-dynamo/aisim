@@ -1,0 +1,11 @@
+# 2x H100 80GB HBM3, gpt-oss-120b, InferenceX gptoss-fp4-h100-vllm serve flags, TP2 (serve_h100.sh)
+# v0210_marlin
+INFO 12-01 23:51:02 [cuda.py:372] Using FLASH_ATTN attention backend out of potential backends: ['FLASH_ATTN', 'TRITON_ATTN'].
+INFO 12-01 23:51:02 [mxfp4.py:338] Using 'MARLIN' Mxfp4 MoE backend.
+# v0210_triton
+INFO 12-02 00:22:56 [cuda.py:372] Using FLASH_ATTN attention backend out of potential backends: ['FLASH_ATTN', 'TRITON_ATTN'].
+INFO 12-02 00:22:56 [mxfp4.py:443] Using 'TRITON' Mxfp4 MoE backend.
+# v0320_default
+WARNING 12-02 00:09:39 [interface.py:1457] Unknown vLLM environment variable detected: VLLM_MXFP4_USE_MARLIN
+INFO 12-02 00:10:17 [cuda.py:506] Using FLASH_ATTN attention backend out of potential backends: ['FLASH_ATTN', 'FLASHINFER', 'TRITON_ATTN'].
+INFO 12-02 00:10:17 [mxfp4.py:709] Using 'TRITON' Mxfp4 MoE backend.
