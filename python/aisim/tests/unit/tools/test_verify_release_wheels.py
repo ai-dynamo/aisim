@@ -237,6 +237,7 @@ def test_release_verifier_ignores_local_operation_data_but_requires_profile_spec
         "aisim/sdk/task_v1_compat.py",
         "aisim/sdk/task_v2.py",
         "aisim/generator/module_bridge.py",
+        "aisim/generator/enumerate.py",
     ],
 )
 def test_release_verifier_rejects_retired_aic_archive_members(verifier, monkeypatch, tmp_path, retired):

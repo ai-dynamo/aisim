@@ -34,6 +34,7 @@ OP_LATENCY_PIN = "aisim_core/data/op_latency_pin.json"
 OP_DATA_PREFIX = "aisim_core/systems/data/"
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 RETIRED_AIC_FILES = {
+    "aisim/generator/enumerate.py",
     "aisim/generator/module_bridge.py",
     "aisim/sdk/inference_session.py",
     "aisim/sdk/moe_comm_resolver.py",

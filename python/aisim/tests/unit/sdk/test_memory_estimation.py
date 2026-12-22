@@ -5277,18 +5277,6 @@ def test_naive_generator_frozen_hardware_controls_raw_config_dtype(
         )
 
 
-def test_profiling_weight_estimate_receives_the_target_system(mocker):
-    from aisim.generator import enumerate as profiling
-
-    weights = mocker.spy(profiling, "_estimate_model_weight_bytes")
-    prefill, decode, fits, required_tp = profiling.enumerate_profiling_configs(
-        "Qwen/Qwen3-235B-A22B", "h100_sxm", "vllm", backend_version="0.28.0", total_gpus=1
-    )
-    assert (prefill, decode, fits) == ([], [], False)
-    assert required_tp > 1
-    assert weights.call_args.kwargs["system"] == "h100_sxm"
-
-
 def test_borrowed_gemma_and_gpt_neo_construct_before_vllm_dispatch(tmp_path):
     opt = dict(
         architectures=["OPTForCausalLM"],
