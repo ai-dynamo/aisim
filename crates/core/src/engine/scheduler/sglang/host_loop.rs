@@ -63,6 +63,11 @@ pub(super) struct ForwardOutputs {
     /// Requests whose prefix the radix cache learns when this batch is observed,
     /// with the sequence length the forward materialized for them.
     pub(super) cache_commits: Vec<(Uuid, usize)>,
+    /// Requests this forward runs: its prefill rows, intermediate chunks
+    /// included, and its decode rows. A cancellation leaves this membership
+    /// alone, since the forward is observed whether or not a request it ran
+    /// is still live.
+    pub(super) launched_requests: Vec<Uuid>,
     /// Cancelled running requests whose KV cannot be cached or released before observation.
     pub(super) cancelled_requests: Vec<SglangRequest>,
 }
@@ -171,6 +176,23 @@ impl HostLoop {
         };
         batch.outputs.cancelled_requests.push(request);
         None
+    }
+
+    /// Whether the forward in flight ran the cancelled `uuid`, or keeps its
+    /// KV, and has not been observed yet. A request cancelled between its
+    /// prefill chunks is such a request although its KV is already released:
+    /// SGLang's `process_pending_chunked_abort` frees it at the top of the
+    /// next scheduling step and drains the launched chunk when its result is
+    /// resolved.
+    pub(super) fn has_deferred_cancellation(&self, uuid: Uuid) -> bool {
+        self.in_flight.as_ref().is_some_and(|batch| {
+            batch.outputs.launched_requests.contains(&uuid)
+                || batch
+                    .outputs
+                    .cancelled_requests
+                    .iter()
+                    .any(|request| request.uuid == uuid)
+        })
     }
 
     /// Lay this iteration's forward and result observation on the GPU timeline.
