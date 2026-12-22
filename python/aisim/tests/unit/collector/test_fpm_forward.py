@@ -352,6 +352,39 @@ def test_parallel_topologies_are_delegated_to_aic_enumerator():
     )
 
 
+def test_prefill_kv_sample_cap_keeps_every_power_of_two_up_to_the_context():
+    context = {"max_model_len": 1048576, "kv_read_sample_policy": "context_v1"}
+    legacy = PrefillSamplingProfile.build(max_isl=8192, max_batch_size=256)
+    assert legacy.max_kv_read_token_samples == 24
+    # A 1M context needs zero, B, 2^0..2^20 blocks and the maximum; the scheduler bound already covers it, so the
+    # profile and its frozen identity stay unchanged.
+    assert PrefillSamplingProfile.build(max_isl=8192, max_batch_size=256, **context) == legacy
+    small = PrefillSamplingProfile.build(max_isl=512, max_batch_size=32, max_model_len=1048576)
+    long_context = PrefillSamplingProfile.build(max_isl=512, max_batch_size=32, **context)
+    # The legacy policy keeps the cap that plans saved before the context-bounded cap froze.
+    assert small.max_kv_read_token_samples == 17
+    assert "kv_read_sample_policy" not in small.to_dict()
+    assert long_context.max_kv_read_token_samples == 24
+    assert long_context.to_dict()["kv_read_sample_policy"] == "context_v1"
+    # vLLM auto-fit (-1) leaves the scheduler-derived cap.
+    assert (
+        PrefillSamplingProfile.build(
+            max_isl=512, max_batch_size=32, max_model_len=-1, kv_read_sample_policy="context_v1"
+        )
+        == small
+    )
+
+
+def test_collection_options_forward_the_context_to_prefill_sampling():
+    options = FPMCollectionOptions.from_args(
+        _args(fpm_max_model_len=1048576, fpm_max_num_batched_tokens=512, fpm_max_num_seqs=32)
+    )
+    assert options.vllm_max_model_len == 1048576
+    assert options.prefill_kv_read_sample_policy == "context_v1"
+    assert options.prefill_sampling.max_kv_read_token_samples == 24
+    assert options.to_dict()["prefill_sampling"]["kv_read_sample_policy"] == "context_v1"
+
+
 def test_pure_tp_requires_explicit_model_runtime_capability():
     options = FPMCollectionOptions.from_args(
         _args(
