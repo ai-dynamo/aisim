@@ -346,6 +346,8 @@ def _recommend(args: argparse.Namespace, raw: dict[str, Any], factory) -> int:
             "all evaluated candidates remain in recommendation.json and recommendation.csv\n"
         )
     if not selected:
+        if args.format == "json":
+            sys.stdout.write(format_recommendation_stdout([], args.format) + "\n")
         sys.stderr.write(f"no feasible candidate found; saved full result to: {result_path}\n")
         return 3 if getattr(result.counts, "resource_limited", 0) else 1
     paths = write_recommendations(root, [config for _, _, config in selected], exclusive=True)
