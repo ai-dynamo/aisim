@@ -1036,6 +1036,13 @@ class ShortcutMoeCase(NamedTuple):
 
     __str__ = __repr__ = _list_form
 
+    @property
+    def parallel(self) -> str:
+        """How the routed experts are split: ``tp``, ``ep``, or ``tp_ep`` when both exceed 1."""
+        if self.moe_tp_size > 1 and self.moe_ep_size > 1:
+            return "tp_ep"
+        return "ep" if self.moe_ep_size > 1 else "tp"
+
 
 def _expand_shortcut_moe() -> list[ShortcutMoeCase]:
     sweep = get_base_common_case_values("moe")
@@ -1074,6 +1081,12 @@ def _shortcut_moe_dispatch(case: ShortcutMoeCase, _sm: int | None) -> str | tupl
         # (or version-gate it) instead of splitting eager/graph masked lanes.
         return "flashinfer_masked_nvfp4_eager", "flashinfer_masked_nvfp4_graph"
     return "torch_grouped_mm_bf16"
+
+
+def _vllm_shortcut_moe_dispatch(_case: ShortcutMoeCase, _sm: int | None) -> str:
+    # The BF16 experts vLLM selects (nemotron_shortcut/nvidia/moe/flashinfer.py: NemotronShortcutMoEMethod);
+    # collect_nemotron_shortcut_moe refuses any other selection.
+    return "vllm_flashinfer_cutlass_bf16"
 
 
 def _shortcut_moe_batch_rows(runs: list[_Run], _sm: int | None) -> list[tuple[object, tuple]]:
@@ -2688,8 +2701,8 @@ OP_PLANS: dict[str, OpPlan] = {
         _expand_gdp,
         dtype_field=(),
         group_fields=GdpCase._fields,
-        dispatch={"trtllm": _gdp_dispatch},
-        rows={"trtllm": _append_runner},
+        dispatch={"trtllm": _gdp_dispatch, "vllm": _gdp_dispatch},
+        rows={"trtllm": _append_runner, "vllm": _append_runner},
     ),
     "nvsa_context_module": OpPlan(
         NvsaCase,
@@ -2708,8 +2721,8 @@ OP_PLANS: dict[str, OpPlan] = {
         _expand_shortcut_moe,
         dtype_field="moe_dtype",
         group_fields=ShortcutMoeCase._fields,
-        dispatch={"trtllm": _shortcut_moe_dispatch},
-        batch_rows={"trtllm": _shortcut_moe_batch_rows},
+        dispatch={"trtllm": _shortcut_moe_dispatch, "vllm": _vllm_shortcut_moe_dispatch},
+        batch_rows={"trtllm": _shortcut_moe_batch_rows, "vllm": _shortcut_moe_batch_rows},
     ),
     "gemm": OpPlan(GemmCase, _expand_gemm, dtype_field="gemm_type", group_fields=("gemm_type", "n", "k")),
     "attention_context": _attention_plan("context"),

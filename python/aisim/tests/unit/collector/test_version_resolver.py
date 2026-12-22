@@ -636,16 +636,18 @@ class TestRegistryIntegrity:
         """Version forks use _vN; model-scoped, single-route modules keep their requested names."""
         reg, backend = registry
         native = {
-            "gdp": "collector.trtllm.collect_gdp",
-            "nvsa_context_module": "collector.trtllm.collect_nvsa_module",
-            "nvsa_generation_module": "collector.trtllm.collect_nvsa_module",
-            "nemotron_shortcut_moe": "collector.trtllm.collect_nemotron_shortcut_moe",
+            "gdp": "collect_gdp",
+            "nvsa_context_module": "collect_nvsa_module",
+            "nvsa_generation_module": "collect_nvsa_module",
+            "nemotron_shortcut_moe": "collect_nemotron_shortcut_moe",
         }
+        native_version = {"trtllm": "1.4.0rc7.dev202612120007", "vllm": "0.35.0"}
         for entry in reg:
             if not entry.versions:
                 continue
-            if backend == "trtllm" and entry.op in native:
-                assert entry.versions == (VersionRoute("1.4.0rc7.dev202612120007", native[entry.op]),)
+            if backend in native_version and entry.op in native:
+                module = f"collector.{backend}.{native[entry.op]}"
+                assert entry.versions == (VersionRoute(native_version[backend], module),)
                 continue
             for route in entry.versions:
                 assert self._VN_SUFFIX_RE.search(route.module), (

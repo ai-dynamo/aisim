@@ -12,6 +12,7 @@ from collector.case_generator import get_gemm_case_specs
 from collector.framework_manifest import require_collector_runtime, resolve_op_runtime
 from collector.op_plans import plan
 from collector.trtllm.registry import REGISTRY
+from collector.vllm.registry import REGISTRY as VLLM_REGISTRY
 from collector.version_resolver import build_collections, resolve_module
 
 pytestmark = pytest.mark.unit
@@ -47,7 +48,30 @@ def test_model_plans(sm):
     assert sum(len(row[1]) for row in moe.rows) == 10179
 
 
-@pytest.mark.parametrize(("backend", "sm"), [("trtllm", 90), ("trtllm", 120), ("vllm", 100), ("sglang", 103)])
+@pytest.mark.parametrize("sm", [100, 103])
+def test_vllm_model_plans(sm):
+    gdp, context, generation, moe = (plan(op, "vllm", sm) for op in OPS)
+    assert [len(p.cases) for p in (gdp, context, generation, moe)] == [300, 945, 594, 1218]
+    assert gdp.cases == plan("gdp", "trtllm", sm).cases and not gdp.removed
+    for nvsa in (context, generation):
+        assert [(region.region, region.cases) for region in nvsa.removed] == [("kv_cache_dtype=nvfp4", len(nvsa.cases))]
+    assert [region.region for region in moe.removed] == ["dtype=nvfp4", "parallel=tp_ep"]
+    assert Counter(runner for runs in moe.dispatches for runner in runs) == {"vllm_flashinfer_cutlass_bf16": 1218}
+
+
+def test_vllm_moe_runs_tp_8_16_32():
+    # The BF16 experts (NemotronShortcutFlashInferExperts) have no 128-alignment check, unlike the MXFP8 CuTe-DSL
+    # experts: MoE TP 8, 16 and 32 stay in the plan, and the worker refuses a case only when it does not fit, so a
+    # kernel limit at TP 16 or 32 fails and is recorded.
+    cases = plan("nemotron_shortcut_moe", "vllm", 103).cases
+    per_rank = Counter(case.inter_size // case.moe_tp_size for case in cases if case.moe_tp_size in (8, 16, 32))
+    assert set(per_rank) == {896, 448, 224}
+    assert per_rank[448] + per_rank[224] == 174
+    source = (ROOT / "collector/vllm/collect_nemotron_shortcut_moe.py").read_text()
+    assert set(re.findall(r"FIXME\(kernel-limit\): [a-z ]+", source)) == {"FIXME(kernel-limit): does not fit"}
+
+
+@pytest.mark.parametrize(("backend", "sm"), [("trtllm", 90), ("trtllm", 120), ("vllm", 90), ("sglang", 103)])
 @pytest.mark.parametrize("op", OPS)
 def test_native_cases_are_skipped_elsewhere(op, backend, sm):
     result = plan(op, backend, sm)
@@ -60,6 +84,7 @@ def test_only_native_ops_activated_and_gemm_shapes_join_stock_plan():
     model = yaml.safe_load(path.read_text())
     assert model["include_base"] is False
     assert set(model["framework_specific_op_cases"]["trtllm"]) == set(OPS)
+    assert set(model["framework_specific_op_cases"]["vllm"]) == set(OPS)
     shapes = {(case.n, case.k) for case in get_gemm_case_specs()}
     expected = {
         *((n, 5632) for n in (30880, 15440, 7720, 22528, 11264, 5632, 7168, 3584, 1792)),
@@ -93,6 +118,16 @@ def test_model_runtime_and_stock_runtime_are_isolated():
     assert not ({collection["type"] for collection in collections} & set(OPS))
 
 
+def test_vllm_model_runtime_and_stock_runtime_are_isolated():
+    assert require_collector_runtime("vllm", "0.35.0", requested_ops=set(OPS), model_path=MODEL).version == "0.35.0"
+    native = [entry for entry in VLLM_REGISTRY if entry.op in OPS]
+    assert all(not entry.unverified and entry.unverified_sms == (100,) for entry in native)
+    assert {entry["type"] for entry in build_collections(VLLM_REGISTRY, "vllm", "0.35.0", list(OPS))} == set(OPS)
+    for version in {resolve_op_runtime("vllm", op).version for op in OPS}:
+        assert not {entry["type"] for entry in build_collections(VLLM_REGISTRY, "vllm", version)} & set(OPS)
+
+
+@pytest.mark.parametrize("backend", ["trtllm", "vllm"])
 @pytest.mark.parametrize(
     ("module", "required"),
     [
@@ -153,8 +188,9 @@ def test_model_runtime_and_stock_runtime_are_isolated():
         ),
     ],
 )
-def test_persisted_row_columns(module, required):
-    source = (ROOT / f"collector/trtllm/{module}.py").read_text()
+def test_persisted_row_columns(module, required, backend):
+    # Each backend's rows carry the same columns, which the Rust loaders read.
+    source = (ROOT / f"collector/{backend}/{module}.py").read_text()
     tree = ast.parse(source)
     rows = [
         {key.value for key in node.keys if isinstance(key, ast.Constant) and isinstance(key.value, str)}
