@@ -2596,7 +2596,8 @@ def test_model_config_content_changes_the_frozen_plan_hash(monkeypatch, tmp_path
         ("vllm", True, "extra_env", "random"),
         ("vllm", True, "worker_extra_pod_spec", "random"),
         ("vllm", False, None, None),
-        ("sglang", True, None, "''"),
+        # An SGLang cell is rendered from its request, which names the content; its files set no such variable.
+        ("sglang", True, None, None),
     ],
 )
 def test_prefill_content_default(monkeypatch, tmp_path, backend, is_moe, declaration, expected):
@@ -2642,13 +2643,14 @@ def test_prefill_content_default(monkeypatch, tmp_path, backend, is_moe, declara
     assert plan.capability.is_moe is is_moe
     default_content = "sharegpt_chain" if expected == "sharegpt_chain" else None
     assert plan.to_dict()["options"].get("default_prefill_content") == default_content
-    _render_cell(plan, plan.cells[0], tmp_path, overrides)
-    startup = expected if backend == "vllm" and declaration != "worker_extra_pod_spec" else None
-    for filename, content in ((RUNTIME_ENV_FILENAME, startup), ("run.sh", expected)):
-        exports = (tmp_path / filename).read_text().splitlines()
-        assert [line for line in exports if line.startswith(f"export {name}=")] == (
-            [] if content is None else [f"export {name}={content}"]
-        )
+    if backend == "vllm":
+        _render_cell(plan, plan.cells[0], tmp_path, overrides)
+        startup = expected if declaration != "worker_extra_pod_spec" else None
+        for filename, content in ((RUNTIME_ENV_FILENAME, startup), ("run.sh", expected)):
+            exports = (tmp_path / filename).read_text().splitlines()
+            assert [line for line in exports if line.startswith(f"export {name}=")] == (
+                [] if content is None else [f"export {name}={content}"]
+            )
 
     # Rebuild with the same inputs and the previous default to isolate its effect on plan identity.
     monkeypatch.setattr(FPMCollectionOptions, "resolve_prefill_content", lambda self, **kwargs: self)

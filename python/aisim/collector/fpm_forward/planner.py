@@ -47,9 +47,7 @@ from .glm53flash_points import (
 )
 from .memory_admission import TopologyMemoryDecision, filter_memory_infeasible_topologies
 from .model_capability import kimi_k31_native_attention_backend, validate_kimi_k31_checkpoint_compute
-from .runtime import sglbench_grid
 from .runtime.fpm_memory_observer import MEMORY_SUPPORTED_VERSIONS, audited_release
-from .runtime.sglbench_compat import TESTED_VERSIONS as SGLANG_TESTED_VERSIONS
 from .topology import enumerate_fpm_topologies, topology_strategy
 from .types import ParallelTopology
 
@@ -475,10 +473,7 @@ def _backend_policies(
         expected_markers["config.engine_args.attention_config.backend"] = f"AttentionBackendEnum.{native_attention}"
         expected_markers["config.engine_args.attention_config.indexer_kv_dtype"] = "fp8"
     if options.enforce_eager:
-        eager_marker = (
-            "config.server_args.disable_cuda_graph" if backend == "sglang" else "config.engine_args.enforce_eager"
-        )
-        expected_markers[eager_marker] = "True"
+        expected_markers["config.engine_args.enforce_eager"] = "True"
     if moe != "auto":
         extra_cli_args += ["--kernel-config", json.dumps({"moe_backend": moe})]
         expected_markers["config.engine_args.kernel_config.moe_backend"] = moe
@@ -656,10 +651,15 @@ class FPMCollectionPlan(CollectionEvidence):
         return json.loads(spec) if spec is not None else None
 
     def to_dict(self) -> dict[str, object]:
+        from .selfbench_registry import selfbench_backend
+
         prefill_sampling = self.options.prefill_sampling.to_dict()
         explicit_points = (
             json.loads(self.options.benchmark_points_json) if self.options.benchmark_points_json is not None else None
         )
+        # A backend of the self-benchmark registry gives the words about its points (selfbench_api.py,
+        # ``PointGeneration``). The words of Dynamo's vLLM scheduler stand for every other plan.
+        selfbench = selfbench_backend(self.backend)
         payload = {
             "schema_name": "aic_fpm_collection_plan",
             "schema_version": 11,
@@ -673,8 +673,8 @@ class FPMCollectionPlan(CollectionEvidence):
             "dtype_profile": self.dtype_profile.to_dict(),
             "point_generation": {
                 "owner": (
-                    "collector.fpm_forward.runtime.sglbench_launcher"
-                    if self.backend == "sglang"
+                    selfbench.point_generation.owner
+                    if selfbench is not None
                     else "dynamo.vllm.instrumented_scheduler.InstrumentedScheduler"
                 ),
                 "method": "native_self_benchmark",
@@ -692,12 +692,12 @@ class FPMCollectionPlan(CollectionEvidence):
                     "total_kv_read_tokens",
                 ],
                 "partition_policy": "balanced_v1",
-                # An SGLang cell has no Dynamo scheduler: the launcher's grid admits a point by its feasibility
-                # rules over the limits the engine reports (runtime/sglbench_grid.py).
                 "point_admission": (
-                    "sglbench_feasibility_rules" if self.backend == "sglang" else "dynamo_live_scheduler"
+                    selfbench.point_generation.point_admission if selfbench is not None else "dynamo_live_scheduler"
                 ),
-                "precondition": "sglang_engine_initialized" if self.backend == "sglang" else "vllm_engine_initialized",
+                "precondition": (
+                    selfbench.point_generation.precondition if selfbench is not None else "vllm_engine_initialized"
+                ),
                 "prefill_sampling": prefill_sampling,
                 "planned_point_count": (
                     sum(len(explicit_points.get(phase, [])) for phase in ("prefill", "decode"))
@@ -1152,177 +1152,6 @@ def _observed_k31_capability(
     return replace(capability, dtype=replace(capability.dtype, moe_quant_mode=modes.pop()))
 
 
-def _require_sglang_launcher_inputs(
-    *,
-    options: FPMCollectionOptions,
-    collector_config: dict[str, Any],
-    fpm_profile: object,
-    runtime_instrumentation: object,
-    runtime_launch: object,
-    runtime_configuration: str,
-) -> None:
-    """Refuse the inputs an SGLang plan must give and may not give, before anything is resolved.
-
-    An SGLang cell starts ``runtime/sglbench_launcher.py`` in an SGLang image with no Dynamo worker. Whatever
-    only Dynamo's vLLM worker implements is refused here by its option, not later in the pod.
-    """
-    tested = ", ".join(SGLANG_TESTED_VERSIONS)
-    # Deviation note (two SGLang releases, neither of them the operator pin).
-    # What differs: the collector pins one release per backend and op (framework_manifest.yaml; 0.5.21 for the
-    # SGLang operators). The launcher accepts the two releases of sglbench_compat.TESTED_VERSIONS, and the
-    # formal FPM path consults that manifest for no backend. A plan therefore names its one release here: the
-    # release is part of the plan hash, and the pod refuses another installed version before the engine starts
-    # (runner.py, _attempt_provenance_command), on every system.
-    # Direction of the error: none in a table, whose rows carry the release that ran. The operator tables of
-    # the same system describe another SGLang release.
-    # How to retire it: test the launcher at the operator pin, or move that pin to a release it accepts.
-    runtime_version = collector_config.get("runtime_backend_version")
-    if runtime_version is None:
-        raise ValueError(
-            f"SGLang FPM collection requires --fpm-runtime-backend-version, the SGLang release of the image ({tested})"
-        )
-    if runtime_version not in SGLANG_TESTED_VERSIONS:
-        raise ValueError(
-            f"--fpm-runtime-backend-version {runtime_version!r} is not an SGLang release the launcher was tested "
-            f"with ({tested})"
-        )
-    if collector_config.get("aic_database_version") is None:
-        # Without the label the plan takes the newest curated SGLang version as its database version
-        # (capability.aic_database_version, which is in the plan hash and in every published row) and checks
-        # precision against that version's operator tables. The rows and the table directory would still carry
-        # the release the pod reports. With the label, precision comes from the checkpoint and one name stands in
-        # the plan, the rows and the directory.
-        raise ValueError(
-            "SGLang FPM collection requires --fpm-backend-version: without it the plan's database version would "
-            "be the newest curated SGLang version, and precision would be checked against that version's operator "
-            "tables instead of the checkpoint"
-        )
-    if fpm_profile is not None:
-        raise ValueError(
-            "--fpm-model-profile is not supported with --backend sglang: an FPM profile describes vLLM deployments"
-        )
-    for flag, given in (
-        ("--fpm-runtime-instrumentation", runtime_instrumentation is not None),
-        ("--fpm-runtime-launch", runtime_launch is not None),
-        ("--fpm-runtime-configuration", runtime_configuration != "collection"),
-    ):
-        if given:
-            raise ValueError(f"{flag} is not supported with --backend sglang: runtime observation is vLLM only")
-    if options.prefill_cudagraph_policy != "runtime":
-        raise ValueError(
-            "SGLang FPM collection requires --fpm-prefill-cudagraph-policy runtime: an explicit capture list is a "
-            "vLLM list, and SGLang captures its own sizes, which the launcher reads from the engine"
-        )
-    for flag, given in (
-        ("--fpm-cudagraph-mode", options.cudagraph_mode is not None),
-        ("--fpm-cudagraph-capture-sizes", options.cudagraph_capture_sizes is not None),
-        ("--fpm-max-cudagraph-capture-size", options.max_cudagraph_capture_size is not None),
-        ("--fpm-decoder-replay", options.decoder_replay),
-    ):
-        if given:
-            raise ValueError(f"{flag} is a vLLM engine setting and is not supported with --backend sglang")
-    if options.enforce_eager and not options.measure_power:
-        raise ValueError("SGLang FPM eager collection is supported only with --fpm-measure-power")
-    if options.measure_power and (not options.enforce_eager or options.benchmark_points_json is None):
-        raise ValueError("SGLang FPM power requires --fpm-enforce-eager and an explicit points file")
-    if options.benchmark_points_json is not None:
-        # A points file is read here as the launcher reads it in the pod, and held against the one rule of the
-        # launcher's grid that needs no engine: every request of a point is the same, so the totals of a point
-        # divide by its batch size (runtime/sglbench_grid.py, ``require_uniform_points``). The launcher applies
-        # the rule after the model is loaded, when it knows the limits; a file that breaks it would cost a GPU
-        # allocation per cell to say what the file alone says. Only the phases the plan runs are held against
-        # it, as in the pod. Whether a point fits the engine is still decided in the pod.
-        try:
-            manifest = sglbench_grid.parse_points_manifest(options.benchmark_points_json.encode("utf-8"))
-            sglbench_grid.require_uniform_points(manifest, options.workload_kinds)
-        except ValueError as refused:
-            raise ValueError(
-                f"--fpm-benchmark-points-file is not supported with --backend sglang as it is: {refused}"
-            ) from refused
-    if options.compilation_config:
-        raise ValueError(
-            "SGLang FPM collection cannot pass a vLLM compilation config "
-            f"({sorted(options.compilation_config)}); the cell builder has no SGLang flag for it"
-        )
-    # --fpm-max-model-len -1, vLLM's auto-fit and the default, is allowed: the cell builder then passes no
-    # --context-length and the model's own limit applies.
-
-
-def _require_sglang_launcher_cells(
-    *, is_moe: bool, execution: tuple[str, ...], topologies: tuple[ParallelTopology, ...]
-) -> None:
-    """Refuse every cell the SGLang launcher cannot measure.
-
-    The launcher runs one engine with one pipeline stage. It measures four layouts: a dense model under
-    tensor parallelism; a model with expert layers where every tensor-parallel rank holds a slice of every
-    expert (pure TP); such a model whose experts are spread over the tensor-parallel ranks (TEP); and such a
-    model under DP attention with one GPU per attention-DP rank and one expert-parallel rank on each (DEP).
-    Each cell of a plan gets ``execution``, one of ``topologies`` and the strategy of that topology, so these
-    arguments cover the cells before any is built.
-
-    What ran (the collector README, "DEP cells", has the whole account): on 2026-11-18 the DEP cells of two
-    ranks of one MoE model (Qwen/Qwen1.5-MoE-A2.7B) were planned with the ``dep`` preset and collected on two
-    H200 GPUs, with smoke grids at SGLang 0.5.22 and 0.5.23 and with the default grid at 0.5.23. No DEP cell of
-    more than two ranks has been collected, and no DEP cell of another model; with four ranks only the launcher
-    command of a prefill cell ran, outside the collector. On 2026-11-23 the pure TP cells of two GPUs of the same
-    model were planned under the default preset and under the ``pure_tp`` preset and ran on two H200 GPUs, with
-    smoke grids at both releases and with the default grid at 0.5.23 (the collector README, "MoE cells"). No
-    pure TP cell of more than two GPUs or of another model has run.
-    """
-    if execution != LEGACY_EXECUTION_IDENTITY:
-        # The launcher's artifact carries no execution_mode, which validate_native_collection demands of a cell
-        # with an execution identity (DeepSeek V4.1 and GLM-5.3-Flash).
-        raise ValueError(
-            "SGLang FPM collection does not support a model with an FPM execution identity "
-            f"({dict(zip(EXECUTION_COLUMNS, execution, strict=True))})"
-        )
-    for topology in topologies:
-        if not is_moe:
-            # The TP preset of a dense model: strategy "tp", or "single" for its one-GPU cell (topology.py,
-            # topology_strategy).
-            if any(getattr(topology, axis) != 1 for axis in PARALLEL_AXES if axis != "tp"):
-                raise ValueError(
-                    "SGLang FPM collection supports tensor-parallel cells only (pp, dp, cp and the MoE sizes must "
-                    f"be 1); got topology {topology.to_dict()}"
-                )
-            continue
-        if topology.dp > 1:
-            # The DEP preset, which the default preset "auto" plans for a MoE model beside pure TP and TEP:
-            # strategy "dep" with one GPU and one expert-parallel rank per data-parallel rank. AISim's
-            # generated SGLang serving deployment runs it with DP attention
-            # (src/aisim/generator/rule_plugin/sglang.rule, ``enable_attention_dp``), and so does the cell: the
-            # cell builder writes the data-parallel size as SGLang's attention-DP size (sglang_fpm_builder.py),
-            # and the launcher writes one rank file per attention-DP rank. The launcher admits DP attention
-            # only with one scheduler process per rank, so a cell with tensor parallelism inside a
-            # data-parallel rank is refused here: that layout is not built.
-            fixed_sizes = (topology.tp, topology.pp, topology.cp, topology.moe_tp)
-            if any(size != 1 for size in fixed_sizes) or topology.moe_ep != topology.dp:
-                raise ValueError(
-                    "SGLang FPM collection supports DP attention for the DEP cells of a MoE model only (tp, pp, "
-                    "cp and moe_tp must be 1, and moe_ep must equal dp; attention TP inside a DP rank is not "
-                    f"built); got topology {topology.to_dict()}"
-                )
-            continue
-        # What is left for a MoE model are the two layouts of one engine without DP attention, and "single" for
-        # its one-GPU cell, where every size is 1 and which is both. The TEP preset: strategy "tep" with one
-        # expert-parallel rank per tensor-parallel rank (moe_ep equal to tp, moe_tp 1). The cell builder writes
-        # that expert-parallel size as --ep-size (sglang_fpm_builder.py). The pure TP preset: strategy
-        # "pure_tp", where every tensor-parallel rank holds a slice of every expert (moe_tp equal to tp, moe_ep
-        # 1). Its command has no --ep-size, and SGLang's default of 1 is that layout. The launcher refuses a
-        # resolved ``ep_size`` that is neither 1 nor the tensor-parallel size, and the host holds the size it
-        # recorded against the cell (native_artifact.py, ``_validate_sglang_moe_producer``), which is what
-        # tells a result of the one layout from a result of the other. A layout with both expert sizes above 1
-        # is not built.
-        is_tep = topology.moe_tp == 1 and topology.moe_ep == topology.tp
-        is_pure_tp = topology.moe_ep == 1 and topology.moe_tp == topology.tp
-        if topology.pp != 1 or topology.cp != 1 or not (is_tep or is_pure_tp):
-            raise ValueError(
-                "SGLang FPM collection supports the TEP, the pure TP and the DEP cells of a MoE model only; a cell "
-                "without DP attention must have pp and cp of 1 and either moe_tp of 1 with moe_ep equal to tp (TEP) "
-                f"or moe_ep of 1 with moe_tp equal to tp (pure TP); got topology {topology.to_dict()}"
-            )
-
-
 def build_collection_plan(
     *,
     backend: str,
@@ -1341,7 +1170,10 @@ def build_collection_plan(
     runtime_probe_context: dict[str, Any] | None = None,
     runtime_configuration: str = "collection",
     system_spec: dict[str, Any] | None = None,
+    smoke: bool = False,
 ) -> FPMCollectionPlan:
+    from .selfbench_registry import selfbench_backend
+
     if runtime_launch is not None and runtime_launch.get("schema_version") == "aisimulate-runtime-probe-launch/v1":
         if runtime_probe_context is not None:
             raise ValueError("provide only one accepted runtime probe context")
@@ -1349,11 +1181,28 @@ def build_collection_plan(
             raise ValueError("accepted runtime probe context requires launch facts")
         runtime_probe_context = runtime_launch
         runtime_launch = runtime_probe_context["launch"]
-    if backend not in ("vllm", "sglang"):
+    # A backend of the self-benchmark registry is planned through its own two checks (selfbench_api.py,
+    # ``Backend``); a vLLM plan enters neither.
+    selfbench = selfbench_backend(backend)
+    if backend != "vllm" and selfbench is None:
         raise ValueError(f"FPM collection supports only backend=vllm and backend=sglang, got {backend!r}")
+    if selfbench is None:
+        # Some options set a field of the self-benchmark request and nothing else (config.py,
+        # ``SELFBENCH_PLAN_FIELDS``). Only the cells of a backend of the registry are given a request, so a
+        # plan of another backend that held such a field would promise what no cell of it reads. The refusal
+        # stands here, where the backend of the plan is known: the options are made before it is.
+        request_flags = options.selfbench_flags()
+        if request_flags:
+            from .selfbench_registry import BACKENDS
+
+            raise ValueError(
+                f"{', '.join(request_flags)} {'is' if len(request_flags) == 1 else 'are'} not supported with "
+                f"--backend {backend}: only the cells of a backend that is run through the self-benchmark request "
+                f"({', '.join(BACKENDS)}) read what {'it sets' if len(request_flags) == 1 else 'they set'}"
+            )
     collector_config = dict(collector_config or {})
-    if backend == "sglang":
-        _require_sglang_launcher_inputs(
+    if selfbench is not None:
+        selfbench.check_plan_inputs(
             options=options,
             collector_config=collector_config,
             fpm_profile=fpm_profile,
@@ -1438,7 +1287,7 @@ def build_collection_plan(
     # Eager timing and the shared text corpus belong to DeepSeek V4.1 alone. GLM-5.3-Flash also has an execution
     # identity, but its producer requires the runtime's CUDA graph policy and seeds its own tokens.
     eager_required = capability.architecture == "DeepseekV41ForCausalLM"
-    if options.enforce_eager and not eager_required and backend != "sglang":
+    if options.enforce_eager and not eager_required:
         raise ValueError("explicit eager FPM collection is currently qualified only for DeepSeek V4.1")
     # The producer contract of these two models hangs on the execution identity, which comes from the architectures
     # field of config.json. Without it the identity is the legacy one, and the reader would skip the contract.
@@ -1458,18 +1307,14 @@ def build_collection_plan(
         options=options,
         allow_pure_tp=capability.allow_pure_tp,
     )
-    if backend == "sglang":
-        if options.measure_power and (
-            runtime_backend_version != "0.5.23"
-            or capability.is_moe
-            or any(topology.total_gpus != 2 or topology.tp != 2 for topology in candidate_topologies)
-        ):
-            raise ValueError("SGLang FPM power requires v0.5.23 and dense TP2/DP1")
-        _require_sglang_launcher_cells(is_moe=capability.is_moe, execution=execution, topologies=candidate_topologies)
-        if options.measure_power:
-            # Dense SGLang uses TP alone at runtime. The native SDK still
-            # requires the model-parallel widths in the profile key to agree.
-            candidate_topologies = tuple(replace(topology, moe_tp=topology.tp) for topology in candidate_topologies)
+    if selfbench is not None:
+        selfbench.check_plan(
+            backend_version=runtime_backend_version,
+            capability=capability,
+            execution=execution,
+            topologies=candidate_topologies,
+            options=options,
+        )
     policy_architecture = (
         "KimiK31ForConditionalGeneration"
         if (capability.model_config.payload.get("architectures") or [])[:1] == ["KimiK31ForConditionalGeneration"]
@@ -1788,6 +1633,28 @@ def build_collection_plan(
         canonical["runtime_backend_version"] = runtime_backend_version
     if backend_version is not None:
         canonical["backend_version"] = backend_version
+    if selfbench is not None:
+        # The variables that an operator sets under the names that a request replaces are held to the backend
+        # (selfbench_host.py ``check_plan_entries``): the entries of the deployment inputs and, for a plan on
+        # Slurm, the names that the environment of this process holds, which is read for a plan of the registry
+        # alone; the keys of the command that the pod spec of the deployment inputs holds are held to the backend
+        # with them. ``smoke`` says which kind of cell the start runs; nothing of the plan depends on it. The check
+        # stands behind every other refusal of a plan, and the lines that name the variables without an effect
+        # are printed for a plan that is made. They go to stderr, so that stdout of a start that prints the
+        # plan holds the plan alone.
+        import sys
+
+        from . import selfbench_host
+
+        for line in selfbench_host.check_plan_entries(
+            selfbench,
+            options=options,
+            capability=capability,
+            generator_overrides=generator_overrides,
+            environ=os.environ,
+            smoke=smoke,
+        ):
+            print(line, file=sys.stderr)
     return FPMCollectionPlan(
         backend=backend,
         model_path=model_path,

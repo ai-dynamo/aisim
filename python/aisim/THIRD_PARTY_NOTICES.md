@@ -3492,6 +3492,59 @@ a batch position, the conversations are tokenized before the plan is built into 
 that leaves out a token id the served model does not count, and the first token of every
 prompt part is allocated and is not text.
 
+`python/aisim/collector/fpm_forward/runtime/selfbench_contract.py`, with the test
+`python/aisim/tests/unit/collector/test_fpm_selfbench_contract.py`, follows the same
+source at the same revision: the status rule of a result, the point checks, the five
+counters of a step record, the four stamps of a point's cached state
+(`prefill_real_seed`, `prefill_fake_prefix`, `kvwarm_real_kv` and `kvwarm_fake_fallback`),
+the names of the rank files and of the merged file (`_benchmark_rank_path` and
+`_benchmark_merged_path` of `worker_factory.py`), four failure reason strings of a point
+and the names of the four verdicts of the content probe. It restates in statements of
+its own the checks of a step record's samples and of its estimate
+(`_validate_execution_measurement` of `worker_factory.py`), the values the counters of a
+step must show for its point (`_bench_output_validation_error` of
+`instrumented_scheduler.py`), and the rules that the id of a point is listed once, that
+the rank files of one run agree and that the measured time of a run is not longer than
+its elapsed time (`_merge_benchmark_rank_results` of `worker_factory.py`). No upstream
+function or block of source is copied. It also holds the names of 37 variables in
+`RETIRED_ENV_NAMES`, as names only: the pod takes no value from a variable of one of
+them, and a result names the ones that are set in its pod. Of the 37, 34 are upstream's:
+19 are in `backend_args.py`, 13 in `instrumented_scheduler.py`, one in both of these
+files and one in `worker_factory.py`; one of the 13 also stands in a message of
+`worker_factory.py`, and the last two also stand in `args.py`. `RETIRED_ENV_NAMES` lists
+all of them.
+`DYN_BENCHMARK_POWER_WINDOW_S`, `DYN_FPM_GC_FREEZE_INTERVAL_S` and
+`DYN_BENCHMARK_TIMING_SOURCE` are not in the upstream files. Changes: a result is a
+document of the module's own schema, `aisim.selfbench.result`, and holds the request of
+its cell.
+`python/aisim/collector/fpm_forward/runtime/sglbench_rules.py`, with the test
+`python/aisim/tests/unit/collector/test_fpm_sglbench_rules.py`, gives for each of the six
+sample caps of a request the field of `SampleCaps` (`sglbench_grid.py`) that has the name
+of upstream's flag (`CAP_FIELDS`), holds that four of the caps need at least two values,
+as upstream's check of the uniform limits does (`backend_args.py`), and tests a model
+configuration for expert layers by the four keys of upstream's test
+(`_kvwarm_warm_eligible` of `instrumented_scheduler.py`) and by two keys more;
+`sglbench_compat.py` holds the six (`EXPERT_KEYS`). No upstream function or block of
+source is copied.
+`python/aisim/collector/fpm_forward/sglang_backend.py`, with the test
+`python/aisim/tests/unit/collector/test_fpm_selfbench_entries.py`, repeats the 37 names in
+a table of what an entry of each name is for an SGLang cell.
+
+`python/aisim/tests/unit/collector/test_fpm_selfbench_vllm_result.py` and
+`python/aisim/tests/unit/collector/test_fpm_selfbench_vllm_request.py` follow the same
+source at the same revision. The first holds the key names of a rank result file of
+versions 2 and 3 and the words those keys take (`instrumented_scheduler.py` and
+`worker_factory.py`); the second holds the names of the self-benchmark flags and
+variables and the words they take (`backend_args.py`, `args.py` and
+`instrumented_scheduler.py`). The upstream files write version 2. Not in them are the
+power block of version 3 and its window, the keys of the GPU clock, the flags
+`--benchmark-power-window-s` and `--benchmark-timing-source`, and the three variables
+named above. The payloads the first builds hold the producer's
+`measurement_protocol` block with upstream's key names and constant values in upstream's
+order (`_bench_measurement_protocol` of `instrumented_scheduler.py`); no other upstream
+function or block of source is copied. Both are tests: they build their own payloads and
+cells, and nothing of them is staged into a pod.
+
 `python/aisim/collector/fpm_forward/runtime/sglbench_driver.py` and
 `python/aisim/collector/fpm_forward/runtime/sglbench_launcher.py`, with the tests
 `python/aisim/tests/unit/collector/test_fpm_sglbench_{driver,launcher}.py`, re-implement
@@ -3499,31 +3552,33 @@ further parts of the same source at the same revision. From `instrumented_schedu
 the run lifecycle and the point procedures of the driver (`_bench_step_warmup`,
 `_bench_realseed_stage_point`, `_bench_realseed_pending_step`,
 `_bench_stop_at_timeout_boundary`, `_bench_fpm_validation_failure`,
-`_bench_start_timing`) with five failure reason strings, and the environment variables
-the launcher reads (`_bench_init`, `_kvwarm_flag_on`, `_bench_realseed_on`). From
-`backend_args.py`: the names, defaults and `DYN_*` variables of the benchmark flags. No
-upstream function or block of source is copied. Changes: the driver stages every point
-through engine requests and takes batch times from a recorder log, where upstream steps
-its own scheduler; it also looks at the soft deadline before the first point; the
-launcher requires a benchmark mode and refuses the options this producer does not
+`_bench_start_timing`) with three failure reason strings, and the form of the run id of
+the launcher. No upstream function or block of source is copied. Changes: the driver
+stages every point through engine requests and takes batch times from a recorder log,
+where upstream steps its own scheduler; it also looks at the soft deadline before the
+first point; the launcher takes one request file where upstream takes benchmark flags and
+`DYN_*` variables, reads none of those variables, and refuses what this producer does not
 implement.
 
-For a run whose prompts are dataset text the launcher also restates, from
+For a run whose prompts are dataset text `sglbench_content.py` also restates, from
 `instrumented_scheduler.py` at the same revision, the resolution of the dataset
-(`_kvwarm_resolve_dataset`): the three variables `DYN_BENCH_KV_WARMUP_DATASET`,
-`DYN_BENCH_KV_WARMUP_CACHE_DIR` and `DYN_BENCH_KV_WARMUP_SHA256`, the default cache folder
-beside `HF_HOME`, the download with `urllib` into a part file that is hashed before it is
-moved into place, and three constants with upstream's values: the default dataset URL,
-its pinned SHA-256 and the download timeout. The driver and the launcher use the names of
-the four verdicts of upstream's content probe (`_kvwarm_probe_content`):
+(`_kvwarm_resolve_dataset`, restated in `resolve_dataset`): the three values that upstream
+reads from `DYN_BENCH_KV_WARMUP_DATASET`, `DYN_BENCH_KV_WARMUP_CACHE_DIR` and
+`DYN_BENCH_KV_WARMUP_SHA256`, here `uri`, `cache_dir` and `sha256` of `content.dataset` of
+the request, the default cache folder beside `HF_HOME`, the part file that is hashed
+before it is moved into place, and two constants with upstream's values: the default
+dataset URL and its pinned SHA-256. The launcher holds the download with `urllib` and a
+third constant with upstream's value, the download timeout. The driver and the launcher
+use the names of the four verdicts of upstream's content probe (`_kvwarm_probe_content`):
 `dataset_unavailable`, `dataset_empty`, `tokenizer_unavailable` and `content_too_shallow`.
-The record of the dataset that `sglbench_artifact.py` writes into the `kvwarm` block of a
-decode or agg artifact has the four keys upstream writes there (`_kvwarm_load_texts`):
-`path`, `sha256`, `collection_pool` and `conversations`;
+The record of the dataset that `sglbench_content.py` builds (`load_dataset`) and the
+driver writes into `protocol.content.dataset` of a result has the four keys upstream
+writes into its `kvwarm` block (`_kvwarm_load_texts`): `path`, `sha256`, `collection_pool`
+and `conversations`;
 `python/aisim/tests/unit/collector/test_fpm_sglang_moe.py` types a record with these keys.
 The value `sharegpt_chain` of `DYN_BENCH_PREFILL_CONTENT` is upstream's name
 (`_bench_synthetic_token_ids`). No upstream function or block of source is copied.
-Changes: an empty variable counts as unset; the hash of a local file is compared with the
+Changes: the values come from the request; the hash of a local file is compared with the
 expected one too; a dataset that cannot be had, is empty, cannot be tokenized or is too
 short fails the run, where upstream skips its warm-up; the launcher tokenizes with the
 engine's tokenizer in batches until a bounded pool is full; and in such a run every prompt
@@ -3554,6 +3609,9 @@ Original paths and what follows them:
 - `components/src/dynamo/vllm/backend_args.py`: the names and defaults of the five
   sample-cap flags and of `--benchmark-max-batch-size`, and the bounds of the caps
   (`_validate_benchmark_sampling`).
+- `components/src/dynamo/vllm/args.py`: the variable `DYN_FPM_GC_POLICY` with its word
+  `freeze`, read without regard to case, and the variable `DYN_FORWARDPASS_METRIC_PORT`
+  (`update_engine_config_with_dynamo`).
 - `components/src/dynamo/vllm/benchmark_points.py`: the benchmark modes, the points
   manifest schema and the point checks (`validate_totals`).
 - `components/src/dynamo/vllm/worker_factory.py`: the merged result file
@@ -3616,9 +3674,10 @@ statements of `generate_prefill_cuda_graph_batch_sizes`. `sglbench_content.py` a
 
 Repository-root files `python/aisim/collector/fpm_forward/runtime/sglbench_recorder.py`,
 `python/aisim/collector/fpm_forward/runtime/sglbench_compat.py`,
-`python/aisim/collector/fpm_forward/runtime/sglbench_driver.py` and
-`python/aisim/collector/fpm_forward/runtime/sglbench_launcher.py`, with the tests
-`python/aisim/tests/unit/collector/test_fpm_sglbench_{recorder,compat,driver,launcher}.py`,
+`python/aisim/collector/fpm_forward/runtime/sglbench_driver.py`,
+`python/aisim/collector/fpm_forward/runtime/sglbench_launcher.py` and
+`python/aisim/collector/fpm_forward/runtime/sglbench_rules.py`, with the tests
+`python/aisim/tests/unit/collector/test_fpm_sglbench_{recorder,compat,driver,launcher,rules}.py`,
 are written against the interfaces of SGLang v0.5.22 at commit
 `baa9befa381511cd4d56f83980951e5a45fffc6d` and SGLang v0.5.23 at commit
 `297e54fd105e974cdf401e5b4d20253a22c16f90`:
@@ -3639,13 +3698,25 @@ SGLang. The tests model those interfaces with fakes. One test of
 one is given, the SGLang names of the fields the launcher hides in its dump; it holds
 names only. `sglbench_recorder.py` and `sglbench_driver.py` name
 `configure_kv_cache_dtype` and `TpModelWorker` in comments and docstrings only.
+`sglbench_rules.py` imports and calls no SGLang. It holds as data nine environment
+variables of SGLang that can change a run, each with the way SGLang reads it
+(`ENGINE_VARIABLES`), among them the one the launcher sets, SGLang's two prefixes of
+variable names, the choice names of the `kv_cache_dtype` field and the value of
+`--kv-cache-dtype` that a cell is sent with, and it restates in statements of its own
+SGLang's choice of the text config of a model (`get_hf_text_config`, in `_text_config`;
+the test for a Llava model there is SGLang's test of the first architecture name), the
+way SGLang reads the value of a variable (`EnvBool.parse` and `EnvInt.parse` of
+`environ.py`, `get_bool_env_var` of `utils/common.py`) and the two tensor-parallel
+widths SGLang derives from `tp_size` (`derive_attn_tp_size` and `derive_parallel_widths`
+of `runtime_context.py`, in `neutral_layout`). No SGLang function or block of source is
+copied.
 
 The collector path that starts the launcher follows the same two revisions.
-`python/aisim/collector/fpm_forward/sglang_fpm_builder.py`, with the test
-`python/aisim/tests/unit/collector/test_fpm_sglang_builder.py`, writes eleven of SGLang's
+`python/aisim/collector/fpm_forward/sglang_backend.py`, with the test
+`python/aisim/tests/unit/collector/test_fpm_sglang_backend.py`, writes eleven of SGLang's
 command-line flags under their upstream names, among them `--ep-size` for the
 expert-parallel size of a MoE cell and `--attn-dp-size` for the data-parallel ranks of a
-DEP cell, and repeats the choice names of the `kv_cache_dtype` field; it imports no SGLang.
+DEP cell; it imports no SGLang.
 `python/aisim/collector/fpm_forward/runtime/sglbench_preflight.py`, with the tests
 `python/aisim/tests/unit/collector/test_fpm_sglbench_{preflight,gate}.py`, types no SGLang
 name: it looks up the module, class, attribute and field names that `sglbench_compat.py`
@@ -3655,8 +3726,8 @@ that SGLang kills the process tree of its engine when a scheduler process fails 
 when the engine shuts down. The tests `python/aisim/tests/unit/collector/test_fpm_exec.py`
 and `python/aisim/tests/unit/collector/test_fpm_sglbench_gate.py` model that with a FAKE
 engine that lists and kills its own descendants.
-`python/aisim/collector/fpm_forward/native_artifact.py` holds two things a result file
-records against its cell: the sizes, under SGLang's meaning of `tp_size` and
+`python/aisim/collector/fpm_forward/runtime/sglbench_rules.py` holds two things a result
+file records against its cell: the sizes, under SGLang's meaning of `tp_size` and
 `attn_dp_size`, and the dtype of the KV pool, under the names of the torch dtypes SGLang
 stores and, for an NVFP4 KV cache, the name of SGLang's argument.
 `python/aisim/collector/README.md` describes SGLang's input blocker, its rules on the slice
@@ -3696,15 +3767,16 @@ Copyright 2023-2026 SGLang Team. Licensed under Apache-2.0. No upstream root NOT
 exists. The upstream license is at
 https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/LICENSE
 
-No upstream function is copied and nothing is vendored. `test_fpm_sglang_builder.py`
+No upstream function is copied and nothing is vendored. `test_fpm_sglang_backend.py`
 holds single expressions of `handle_data_parallelism` and `resolve_max_num_reqs` as
 strings and compares them with a local checkout of each release when one is given.
-`sglang_fpm_builder.py` and `sglbench_launcher.py` name `handle_deprecated_dp_attention`,
+`sglang_backend.py` and `sglbench_launcher.py` name `handle_deprecated_dp_attention`,
 `derive_attn_tp_size` and `derive_parallel_widths` in comments and docstrings only.
 SGLang is not a dependency of AISim:
-only the staged runtime files (`runtime/sglbench_*.py` and `fpm_exec.sh`) run inside an SGLang
-container, where SGLang is already installed. `sglang_fpm_builder.py`, `native_artifact.py` and the
-tests run on the collector host and import no SGLang.
+only the staged runtime files (`runtime/selfbench_contract.py`, `runtime/sglbench_*.py`
+and `fpm_exec.sh`) run inside an SGLang container, where SGLang is already installed.
+`sglang_backend.py`, `selfbench_host.py`, `native_artifact.py` and the tests run on the
+collector host and import no SGLang.
 
 ## AIConfigurator PR #1611 migration
 

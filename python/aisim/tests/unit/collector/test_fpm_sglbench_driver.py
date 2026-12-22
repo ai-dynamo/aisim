@@ -5,11 +5,11 @@
 # THIRD_PARTY_NOTICES.md.
 # Source: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
 # Source: https://github.com/sgl-project/sglang/tree/297e54fd105e974cdf401e5b4d20253a22c16f90
-# The run lifecycle, the point procedures and six failure reason strings are re-implemented from ai-dynamo/dynamo
+# The run lifecycle, the point procedures and four failure reason strings are re-implemented from ai-dynamo/dynamo
 # (Apache-2.0, https://github.com/ai-dynamo/dynamo), components/src/dynamo/vllm/instrumented_scheduler.py at
 # b20fe6fe94021b854597965c7305931175e8f482. See THIRD_PARTY_NOTICES.md.
 
-"""CPU-only test of ``runtime/sglbench_driver.py`` against a FAKE engine and AISim's two real checkers.
+"""CPU-only test of ``runtime/sglbench_driver.py`` against a FAKE engine and the two real checkers of a result.
 
 No SGLang and no GPU are involved. Everything that stands in for an engine is FAKE and is named so:
 
@@ -17,7 +17,8 @@ No SGLang and no GPU are involved. Everything that stands in for an engine is FA
   prefix cache written in ``test_fpm_sglbench_content.py``) and appends the batch lines of each call to FAKE
   recorder files. It writes those files itself, to record format 3; ``sglbench_recorder.py`` is not used here.
   Its batches follow a FAKE scheduler: extend batches filled up to the chunk budget, then one decode batch for
-  every further output token.
+  every further output token. It answers ``stop_requested`` with False until a fault makes it an engine that
+  was told to stop.
 - With ``dp_size`` above 1 the fake engine stands in for an engine with DP attention: one FAKE scheduler
   process, one prefix-cache model and one log per attention-DP rank. A request that names no rank is dealt to
   the ranks in turn by a FAKE counter that never resets, as SGLang's DP controller deals them, and the response
@@ -32,35 +33,35 @@ No SGLang and no GPU are involved. Everything that stands in for an engine is FA
   a fault says otherwise.
 - Every time is FAKE. ``_FakeClock`` counts whole ticks of 2**-20 s and moves only when the fake engine runs a
   batch or the driver sleeps. The durations come from ``FAKE_*`` constants. They were typed in to exercise the
-  arithmetic and were never measured. The artifacts say so in ``producer``, among the facts of the launcher;
-  the few tests that make the driver leave those facts out hold no other claim about the times either.
+  arithmetic and were never measured. The results say so in ``engine.build``, among the parts of the launcher;
+  the few tests that make the driver leave those parts out hold no other claim about the times either.
 - A fault is something the fake engine does on purpose to one call: a wrong batch line, a wrong response, a
-  dropped cache.
+  dropped cache, a stop.
+- The request, the environment record and the launcher's parts of the ``engine`` block are FAKE: typed here for
+  the cell the fake engine stands in for (``_request_document``, ``_engine_parts``). No request file is read.
 - The text of a text run is FAKE. ``_fake_conversations`` types in lists of token ids in the place of tokenized
   conversations, and ``FAKE_DATASET`` is a record of a dataset file that does not exist. No tokenizer and no
   dataset are involved.
 
-The driver, the grid, the content plan and the artifact module are the real ones, loaded flat from the runtime
-directory as the pod loads them. The two checkers are used as shipped, through the helpers of
-``test_fpm_sglbench_artifact.py``: the validator (``validate_native_collection``) and the gate (the Python text
-inside ``check_result_files()`` of ``runtime/fpm_exec.sh``).
+The driver, the contract, SGLang's rules, the grid, the content plan and the artifact module are the real ones,
+loaded flat from the runtime directory as the pod loads them. The two checkers are used as shipped, through the
+helpers of ``test_fpm_sglbench_artifact.py``: the contract validator with SGLang's rules, run on the files as
+they are read back from disk (``_contract``), and the result check of the gate, the command ``check-results``
+of ``runtime/selfbench_contract.py`` (``_gate``). The collector host does not read a file here.
 """
 
 from __future__ import annotations
 
 import collections
 import dataclasses
-import hashlib
 import itertools
 import json
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from .test_fpm_runner import _cell
-from .test_fpm_sglbench_artifact import GATE_ACCEPT, GATE_INVALID, POD_SGLANG_VERSION, _gate, _pod, _validate
+from .test_fpm_sglbench_artifact import GATE_ACCEPT, GATE_INVALID, POD_SGLANG_VERSION, _contract, _gate
 from .test_fpm_sglbench_content import PageCacheModel
 
 RUNTIME = Path(__file__).resolve().parents[3] / "collector/fpm_forward/runtime"
@@ -69,11 +70,12 @@ RUNTIME = Path(__file__).resolve().parents[3] / "collector/fpm_forward/runtime"
 if str(RUNTIME) not in sys.path:
     sys.path.append(str(RUNTIME))
 
+import selfbench_contract as contract
 import sglbench_artifact as artifact
 import sglbench_content as content
 import sglbench_driver as driver
 import sglbench_grid as grid
-import sglbench_recorder as recorder
+import sglbench_rules as rules
 
 pytestmark = pytest.mark.unit
 
@@ -86,6 +88,9 @@ FAKE_FIRST_PID = 4100
 LEADER_LOG = "sched-4100.jsonl"
 FAKE_FOREIGN_RID = "fake-foreign-request"
 FAKE_TIMEOUT_SECONDS = 10_800.0
+# FAKE wall-clock times: the launcher's start, and what the FAKE wall clock of the driver says at every reading.
+FAKE_STARTED_AT = "2026-11-14T10:00:00+00:00"
+FAKE_COMPLETED_AT = "2026-11-14T10:00:13+00:00"
 
 # FAKE timings, in clock ticks of 2**-20 s. An extend batch takes a base and one tick per computed token. Decode
 # batch i of a call takes (base + requests) * tenths[i]: a short first step, a short last step and unsorted kept
@@ -104,21 +109,23 @@ FAKE_WARM_SHOT_EXTRA_TICKS = 500
 # The driver never sleeps this often in a test; a wait without end fails the test instead of hanging it.
 FAKE_SLEEP_LIMIT = 10_000
 
-# The run-invariant settings a launcher would hand over, and its own facts for the producer block.
-FAKE_CONFIG = {"warmup_iterations": 5, "timeout": 10_800, "points_source": "generated", "content_seed": "0"}
-FAKE_PRODUCER = {
+# The launcher's parts of the ``engine`` block that do not depend on the cell: what it knows about the installed
+# SGLang, and the engine arguments it was started with.
+FAKE_BUILD = {
     "timing_source": "FAKE: typed into test_fpm_sglbench_driver.py, never measured",
     "engine": "FAKE: a page-cache model and hand-written recorder lines, no SGLang",
-    # The release the launcher checked. The validator compares it with the provenance file of the pod.
-    "sglang_version": POD_SGLANG_VERSION,
-    # What SGLang resolves for the command of an fp8 cell, which the stand-in cell of these tests is. The
-    # validator names it when it refuses a stored dtype.
-    "kv_cache_dtype": "fp8_e4m3",
 }
+FAKE_ARGV = ["--model-path", "/fake/models/FAKE"]
+FAKE_MODEL = {"path": "/fake/models/FAKE", "architectures": ["FakeForCausalLM"], "dtype": "bfloat16"}
+# What SGLang resolves for the command of an fp8 cell, which the request of these tests asks for.
+FAKE_KV_ARGUMENT = "fp8_e4m3"
 # The dtype of the KV pool every FAKE scheduler process reports in its header, as the recorder writes it: the
-# text of the torch dtype SGLang stores for ``fp8_e4m3``. The validator holds it against the KV-cache label of
-# the cell, and the stand-in cell of these tests is labelled fp8.
+# text of the torch dtype SGLang stores for ``fp8_e4m3``. The facts check holds it against the KV-cache label
+# of the request.
 FAKE_KV_STORED_DTYPE = "torch.float8_e4m3fn"
+# What every FAKE scheduler process reports about its host.
+FAKE_HOST = {"gpu_model": "FAKE GPU", "gpu_count": 1, "torch": "FAKE-torch", "cuda": "FAKE-cuda"}
+FAKE_PLAN_SHA256 = "5" * 64
 
 # Few values on every axis: most tests need a run, not a dense grid.
 SMALL_CAPS = grid.SampleCaps(
@@ -132,7 +139,8 @@ SMALL_CAPS = grid.SampleCaps(
 # FAKE text of a text run. Every id of a FAKE conversation lies in a narrow band of the token range, so that a
 # token that came from the pool can be told from an allocated first token and from a seeded id.
 FAKE_TEXT_LOW, FAKE_TEXT_HIGH = 20_000, 20_050
-# FAKE record of the dataset file, with the six keys the launcher writes. No such file exists.
+# FAKE record of the dataset file, with six of the seven keys the content module writes (``cache_dir`` is left
+# out). No such file exists.
 FAKE_DATASET = {
     "path": "/fake/datasets/FAKE_conversations.json",
     "sha256": "0123456789abcdef" * 4,
@@ -141,9 +149,6 @@ FAKE_DATASET = {
     "url": None,
     "downloaded": False,
 }
-# The ``kvwarm`` block of a decode or agg artifact of a run with seeded ids, and what a text run adds to it.
-SEEDED_KVWARM = {"enabled": True, "warm_eligible": True, "skip_reason": None, "method": "radix_cache_seed"}
-FAKE_KVWARM_DATASET = {key: FAKE_DATASET[key] for key in ("path", "sha256", "collection_pool", "conversations")}
 
 # The order of the calls outside any point, which the request ids carry in place of the attempt.
 FREE_BATCH_SHAPE, FREE_ALIGNED_SEED, FREE_ALIGNED_SHOTS, FREE_UNALIGNED_SEED, FREE_UNALIGNED_AGAIN = range(5)
@@ -168,6 +173,15 @@ def _limits(page_size: int, **overrides) -> grid.Limits:
     }
     record.update(overrides)
     return grid.Limits(**record)
+
+
+def _fake_context_length(limits: grid.Limits) -> int:
+    """The FAKE context length a scheduler process reports beside its limits: six tokens above the input limit.
+
+    The number is typed here so that the headers and the request of a test name one value. It says nothing
+    about how SGLang derives one from the other.
+    """
+    return limits.max_req_input_len + 6
 
 
 def _fake_conversations(count: int = 64) -> list[list[int]]:
@@ -261,10 +275,12 @@ def _fake_header(
             "max_prefill_tokens": record["max_prefill_tokens"],
             "chunked_prefill_size": record["chunked_prefill_size"],
         },
+        "context_length": _fake_context_length(limits),
         "decode_graph_sizes": record["decode_graph_sizes"],
         "prefill_graph_sizes": record["prefill_graph_sizes"],
         "enable_overlap": True,
         "kv_cache_stored_dtype": FAKE_KV_STORED_DTYPE,
+        "host": dict(FAKE_HOST),
         "checks": {
             "disable_radix_cache": False,
             "is_hybrid_swa": False,
@@ -357,11 +373,6 @@ class _FakeCall:
 
     @property
     def key(self) -> tuple[int, str, int]:
-        rid = self.rids[0]
-        if rid.startswith(("pw-", "seed-pw-")):
-            tag = rid.removeprefix("seed-")
-            benchmark_id = int(tag.split("-")[2][len(FAKE_RUN_TAG) :])
-            return benchmark_id, "power_seed" if rid.startswith("seed-") else "power", 0
         parts = content.parse_request_id(self.rids[0])
         return parts["benchmark_id"], parts["stage"], parts["attempt"]
 
@@ -400,6 +411,10 @@ class _FakeEngine:
     ``evictions`` maps a benchmark id to a number of attempts: the cache is dropped just before the measured
     call (``meas`` or ``run``) of that many attempts of the point, on every rank or on ``eviction_ranks``.
 
+    Three faults are about the question the driver asks after every call (``stop_requested``). With ``stop``
+    the engine was told to stop while the call ran and the call still returned; with ``stop_raise`` the call
+    raised. With ``stop_answer`` the engine object answers with something that is no bool.
+
     ``dp_size`` above 1 makes it an engine with DP attention; the module docstring says what that fakes.
     ``prefill_graphs_replay`` says whether the FAKE prefill graphs of every rank can replay any step, which
     is what lets SGLang turn a decode batch into an extend batch (``_fake_decode_to_extend``).
@@ -437,6 +452,9 @@ class _FakeEngine:
         self.calls: list[_FakeCall] = []
         self.late: list = []  # writes of a late follower, done after a few FAKE sleeps
         self.pending: list = []  # (rank, FAKE batch) of a call, written when the next call starts
+        # What ``stop_requested`` answers, and how often it was asked.
+        self.stopped: object = False
+        self.stop_questions = 0
         # Every FAKE process has its own clock origin and the later ones are a little slower, as the monotonic
         # clocks of real processes are unrelated. A driver that mixed the logs up would show it in its samples.
         self.logs = [
@@ -748,6 +766,10 @@ class _FakeEngine:
         self.pending.clear()
         if fault == "raise":
             raise RuntimeError("FAKE engine failure")
+        if fault == "stop_raise":
+            # FAKE: the engine was told to stop while the call ran, and the call raised.
+            self.stopped = True
+            raise RuntimeError("FAKE engine failure during a stop")
         if fault == "system_exit":
             raise SystemExit(0)
         if fault == "keyboard_interrupt":
@@ -836,7 +858,17 @@ class _FakeEngine:
             responses[0]["dp_rank"] = None
         elif fault == "dp_rank_true":
             responses[0]["dp_rank"] = True
+        if fault == "stop":
+            # FAKE: the engine was told to stop while the call ran; the call still returned.
+            self.stopped = True
+        elif fault == "stop_answer":
+            self.stopped = "yes"
         return responses
+
+    def stop_requested(self) -> object:
+        """Answer the question the driver asks after every call, as the engine object of the launcher does."""
+        self.stop_questions += 1
+        return self.stopped
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -851,40 +883,49 @@ class _FakeRun:
     run: driver.BenchmarkRun
     engine: _FakeEngine
     clock: _FakeClock
-    cell: object
     root: Path
     pod: Path
     recorder_dir: Path
     limits: grid.Limits
     settings: driver.RunSettings
     tokens: tuple[int, int]
+    # What the test plans its own grid from: the mode, the caps and the text of the points file, or None.
+    mode: str
+    caps: grid.SampleCaps
+    manifest: str | None
     # The text pool and the dataset record of a text run; both None in a run with seeded ids.
     text_pool: object = None
     dataset: dict | None = None
 
     @property
     def built(self) -> grid.Grid:
-        """The grid, planned here from the same limits and settings."""
-        return grid.build_grid(self.settings.mode, self.limits, self.settings.caps, manifest=self.settings.manifest)
+        """The grid, planned here by the grid module from the same limits, caps and points file."""
+        manifest = None if self.manifest is None else grid.parse_points_manifest(self.manifest)
+        return grid.build_grid(self.mode, self.limits, self.caps, manifest=manifest)
 
-    def execute(self) -> None:
+    def execute(self, on_grid=None) -> None:
         low, high = self.tokens
         if self.text_pool is None:
-            # A run with seeded ids is started with the call it always had.
-            self.run.execute(self.engine, token_low=low, token_high=high)
+            # A run with seeded ids is started without the two arguments of a text run.
+            self.run.execute(self.engine, token_low=low, token_high=high, on_grid=on_grid)
         else:
             self.run.execute(
-                self.engine, token_low=low, token_high=high, text_pool=self.text_pool, dataset=self.dataset
+                self.engine,
+                token_low=low,
+                token_high=high,
+                text_pool=self.text_pool,
+                dataset=self.dataset,
+                on_grid=on_grid,
             )
 
     def payload(self) -> dict:
-        """The one rank artifact of a run without DP attention."""
+        """The one rank result of a run without DP attention."""
         (payload,) = self.run.payloads()
         return payload
 
     @property
     def dp_size(self) -> int:
-        return self.settings.dp_size
+        return self.run.dp_size
 
     def rank_paths(self) -> list[str]:
         """Where the rank files go: rank 0 at the output path, rank ``r`` beside it with ``_dp<r>``."""
@@ -913,6 +954,112 @@ class _FakeRun:
         ]
 
 
+def _manifest_text(parsed: dict) -> str:
+    """The text of a points file with the points of a parsed manifest (``sglbench_grid.parse_points_manifest``)."""
+    return json.dumps(
+        {
+            "schema_version": parsed["schema_version"],
+            "prefill": [
+                {"batch_size": batch, "total_prefill_tokens": new, "total_kv_read_tokens": cached}
+                for batch, new, cached in parsed["prefill"]
+            ],
+            "decode": [{"batch_size": batch, "total_kv_read_tokens": cached} for batch, cached in parsed["decode"]],
+        }
+    )
+
+
+def _request_document(
+    mode: str,
+    limits: grid.Limits,
+    *,
+    processes: int,
+    dp_size: int,
+    output_path: str,
+    caps: grid.SampleCaps,
+    manifest: str | None,
+    warmup_iterations: int,
+    timeout_seconds: float,
+) -> dict:
+    """A FAKE request for the cell the fake engine stands in for, which SGLang's capability table accepts.
+
+    One rank is a cell of a model without expert layers, tensor-parallel over the FAKE scheduler processes.
+    More ranks are a cell of a model with expert layers, its experts spread over the ranks; such a cell declares
+    the input blocker, and its prompts are dataset text. The limits are those a FAKE scheduler process reports.
+    The token budget of a step is left to the engine: the FAKE limits hold two different budgets for the new
+    tokens of a step, and a request names one for both.
+    """
+    expert = dp_size > 1
+    points: dict = {"caps": {name: getattr(caps, field) for name, field in rules.CAP_FIELDS.items()}}
+    if manifest is not None:
+        points.update(source="manifest", manifest=manifest, sha256=contract.sha256_hex(manifest.encode("utf-8")))
+    document = {
+        "schema": "aisim.selfbench.request",
+        "schema_version": 1,
+        "run": {
+            "cell_id": "fake-cell",
+            "plan_sha256": FAKE_PLAN_SHA256,
+            "attempt_id": "attempt",
+            "output_path": output_path,
+            # A whole number of seconds, as a request carries it; another value is left for the reader to refuse.
+            "time_budget_seconds": int(timeout_seconds) if float(timeout_seconds).is_integer() else timeout_seconds,
+            "label": FAKE_WORKER_ID,
+        },
+        "target": {
+            "backend": "sglang",
+            "backend_version": POD_SGLANG_VERSION,
+            "model": {
+                "path": FAKE_MODEL["path"],
+                "served_name": "FAKE",
+                "revision": None,
+                "has_expert_layers": expert,
+            },
+            "layout": {
+                "tp": processes // dp_size,
+                "pp": 1,
+                "dp": dp_size,
+                "cp": 1,
+                "moe_tp": 1,
+                "moe_ep": dp_size if expert else 1,
+                "nodes": 1,
+            },
+        },
+        "engine": {
+            "kv_cache_dtype": "fp8",
+            "limits": {
+                "max_num_batched_tokens": None,
+                "max_num_seqs": limits.max_running_requests,
+                "context_length": _fake_context_length(limits),
+            },
+        },
+        "workload": {"phases": ["prefill", "decode"] if mode == "agg" else [mode], "points": points},
+        "measurement": {"warmup_iterations": warmup_iterations},
+    }
+    if dp_size > 1:
+        document["engine"]["environment"] = {rules.INPUT_BLOCKER_VARIABLE: "1"}
+    return document
+
+
+def _engine_parts(document: dict, processes: int) -> dict:
+    """FAKE: what a launcher hands over of the ``engine`` block for the engine of ``document``.
+
+    The sizes are the ones an SGLang that resolved the layout of the request reports: ``tp_size`` counts the
+    scheduler processes of all ranks, and a model with expert layers has an expert-parallel size.
+    """
+    target = document["target"]
+    expert = target["model"]["has_expert_layers"]
+    return {
+        "build": dict(FAKE_BUILD),
+        "argv": list(FAKE_ARGV),
+        "kv_cache": {"argument": FAKE_KV_ARGUMENT},
+        "model": {**FAKE_MODEL, "has_expert_layers": expert},
+        "native": {
+            "tp_size": processes,
+            "attn_dp_size": target["layout"]["dp"],
+            "moe": {"ep_size": target["layout"]["moe_ep"]} if expert else None,
+        },
+    }
+
+
 def _start(
     tmp_path: Path,
     mode: str = "prefill",
@@ -932,22 +1079,38 @@ def _start(
     started_before_seconds: float = 0.0,
     text_pool: object = None,
     dataset: dict | None = None,
+    seeded: bool = False,
+    caps: grid.SampleCaps = SMALL_CAPS,
+    manifest: str | dict | None = None,
+    warmup_iterations: int = 5,
+    timeout_seconds: float = FAKE_TIMEOUT_SECONDS,
+    edit_request=None,
+    edit_parts=None,
+    pod_environment: dict | None = None,
     **overrides,
 ) -> _FakeRun:
-    """Lay out a pod, start a fake engine, build a run and, unless told not to, execute it.
+    """Lay out a pod folder, start a fake engine, build a run and, unless told not to, execute it.
 
     ``started_before_seconds`` is the FAKE time between the start of the launcher and the run: what an engine
     build would take. ``text_pool`` and ``dataset`` make the run a text run. ``dp_size`` above 1 makes it a run
-    with that many attention-DP ranks against a FAKE engine with one scheduler process per rank, for a cell
-    of the layout ``dep``. ``prefill_graphs_replay`` set to False makes that engine one that never turns a
-    decode batch into an extend batch.
+    with that many attention-DP ranks against a FAKE engine with one scheduler process per rank, for a cell of
+    a model with expert layers. Such a run is a text run with the FAKE pool unless a pool is given or
+    ``seeded`` is set, which then is a run the rules refuse. ``prefill_graphs_replay`` set to False makes that
+    engine one that never turns a decode batch into an extend batch.
+
+    The request is ``_request_document`` for ``mode``, the limits and the layout of the fake engine, ``caps``,
+    ``manifest`` (the text of a points file, or a parsed one, which is written out again), the output tokens of
+    the warm-up and ``timeout_seconds`` as the time budget. ``edit_request`` changes the document before it is
+    written as the text the run is given, and ``edit_parts`` the launcher's parts of the ``engine`` block.
+    ``pod_environment`` holds the FAKE variables of the pod the environment record is made from; a run with
+    several ranks has the input blocker in it. ``overrides`` replace fields of ``RunSettings``.
     """
     limits = _limits(page_size) if limits is None else limits
     processes = dp_size if processes is None else processes
-    cell = _cell(phase="prefill" if mode == "agg" else mode, dp=dp_size, strategy="single" if dp_size == 1 else "dep")
-    pod = _pod(tmp_path, cell)
-    # Where the launcher puts the recorder files: under the directory of the output path. The validator sweeps
-    # that tree, so the files of the FAKE recorder are in its way on purpose.
+    if dp_size > 1 and text_pool is None and not seeded:
+        text_pool, dataset = _fake_pool(), dict(FAKE_DATASET)
+    pod = tmp_path / "pod"
+    # Where the launcher puts the recorder files: under the directory of the output path.
     recorder_dir = pod / "sglbench-recorder" / FAKE_RUN_ID
     recorder_dir.mkdir(parents=True)
     clock = _FakeClock()
@@ -964,30 +1127,71 @@ def _start(
         headers=headers,
         prefill_graphs_replay=prefill_graphs_replay,
     )
+    if isinstance(manifest, dict):
+        manifest = _manifest_text(manifest)
+    document = _request_document(
+        mode,
+        limits,
+        processes=processes,
+        dp_size=dp_size,
+        output_path=str(pod / "benchmark.json"),
+        caps=caps,
+        manifest=manifest,
+        warmup_iterations=warmup_iterations,
+        timeout_seconds=timeout_seconds,
+    )
+    if edit_request is not None:
+        edit_request(document)
+    # The request as the launcher reads it: the document parsed from the bytes of the file, and their digest.
+    data = json.dumps(document).encode("utf-8")
+    request = json.loads(data)
+    declared = document["engine"].get("environment", {})
+    if pod_environment is None:
+        pod_environment = dict(declared)
+    parts = _engine_parts(document, processes)
+    if edit_parts is not None:
+        edit_parts(parts)
     values = {
-        "mode": mode,
-        "caps": SMALL_CAPS,
-        "manifest": None,
-        "warmup_iterations": 5,
-        "timeout_seconds": FAKE_TIMEOUT_SECONDS,
-        "output_path": str(pod / "benchmark.json"),
+        "request": request,
+        "request_sha256": contract.request_sha256(data),
         "run_id": FAKE_RUN_ID,
-        "content_seed": "0",
-        "worker_id": FAKE_WORKER_ID,
+        "started_at_utc": FAKE_STARTED_AT,
+        "environment": contract.environment_record(pod_environment, declared, (), rules.ENVIRONMENT_PREFIXES),
         "expected_scheduler_processes": processes,
-        "config": dict(FAKE_CONFIG),
-        "producer": dict(FAKE_PRODUCER),
         "prefill_max_requests": None,
         "max_queued_requests": None,
+        "engine": parts,
         "log_wait_seconds": 2.0,
         "header_wait_seconds": 2.0,
-        "dp_size": dp_size,
+        "content_source": content.CONTENT_SEEDED_IDS if text_pool is None else content.CONTENT_TEXT_CHAINS,
     }
     values.update(overrides)
     settings = driver.RunSettings(**values)
     started_at = clock.read() - started_before_seconds
-    run = driver.BenchmarkRun(settings, recorder_dir, started_at=started_at, clock=clock.read, sleep=clock.sleep)
-    fake = _FakeRun(run, engine, clock, cell, tmp_path, pod, recorder_dir, limits, settings, tokens, text_pool, dataset)
+    run = driver.BenchmarkRun(
+        settings,
+        recorder_dir,
+        started_at=started_at,
+        clock=clock.read,
+        sleep=clock.sleep,
+        now=lambda: FAKE_COMPLETED_AT,
+    )
+    fake = _FakeRun(
+        run,
+        engine,
+        clock,
+        tmp_path,
+        pod,
+        recorder_dir,
+        limits,
+        settings,
+        tokens,
+        mode,
+        caps,
+        manifest,
+        text_pool,
+        dataset,
+    )
     if execute:
         fake.execute()
     return fake
@@ -1018,54 +1222,119 @@ def _expected_steps(point: grid.Point) -> list[float]:
     ]
 
 
-def _expected_regime(point: grid.Point) -> str:
+def _expected_state(point: grid.Point) -> tuple[str, str | None]:
+    """The state of a point's row and how it came to exist: real through a seed request, or not applicable."""
+    if point.phase == grid.DECODE or point.cached_tokens:
+        return "real", "radix_cache_seed"
+    return "not_applicable", None
+
+
+def _error(reason: str, engine_message: str | None = None) -> dict:
+    """The ``error`` block of a failed result for a failure in one line: ``<word>`` or ``<word>: <detail>``."""
+    word, _, detail = reason.partition(": ")
+    return {"reason": word, "detail": detail or None, "engine_message": engine_message}
+
+
+def _native(payload: dict) -> dict:
+    """What a result holds under SGLang's own names and the driver's: its ``engine.native`` block."""
+    return payload["engine"]["native"]
+
+
+def _assert_step_record(fpm: dict, point: grid.Point, rank: int) -> None:
+    """A step record holds the FAKE sample of its rank, every raw sample of the point and the worker id."""
+    assert (fpm["dp_rank"], fpm["wall_time"], fpm["worker_id"]) == (rank, _expected_sample(point, rank), FAKE_WORKER_ID)
+    assert fpm["scheduled_requests"] == artifact.scheduled_requests(point.as_dict())
+    times = [sample["wall_time"] for sample in fpm["samples"]]
     if point.phase == grid.DECODE:
-        return "real_kv"
-    return "real_prefix" if point.cached_tokens else "not_applicable"
+        # The six FAKE steps in order; the steps 3 to 5 are kept, and their upper median is the sample.
+        kept = _expected_steps(point)[2:5]
+        assert times == _expected_steps(point)
+        assert fpm["estimate"] == {
+            "method": "upper_median",
+            "sample_indices": [2, 3, 4],
+            "spread": pytest.approx((max(kept) - min(kept)) / _expected_sample(point)),
+            "repeats": 0,
+        }
+        assert {sample["basis"] for sample in fpm["samples"]} == {"decode_step_output_to_output"}
+        # A step starts where the step before it ended, on the clock of the rank's scheduler process.
+        assert [sample["start"] for sample in fpm["samples"][1:]] == [sample["end"] for sample in fpm["samples"][:-1]]
+    else:
+        assert times == [_expected_sample(point, rank)]
+        assert fpm["estimate"] == {"method": "single_sample", "sample_indices": [0], "spread": None, "repeats": 0}
+        (sample,) = fpm["samples"]
+        assert sample["basis"] == "extend_batch_launch_to_output"
+    for sample in fpm["samples"]:
+        assert list(sample) == ["index", "wall_time", "basis", "start", "end", "graph"]
+        assert sample["end"] - sample["start"] == pytest.approx(sample["wall_time"], abs=1e-9)
+        assert sample["graph"] is None
 
 
-def _assert_accepted(fake: _FakeRun) -> dict:
-    """A complete run: write it, then the validator returns every planned point and the gate exits 0."""
+def _assert_ranks_accepted(fake: _FakeRun) -> list[dict]:
+    """A complete run: write it, then the contract validator and the gate's check accept every file.
+
+    Returns the rank files as they are on disk, in rank order.
+    """
     built = fake.built
-    assert (fake.run.status, fake.run.reason) == ("complete", None)
+    size = fake.dp_size
+    assert (fake.run.status, fake.run.reason, fake.run.stop_reason) == ("complete", None, None)
+    assert fake.run.exit_code == 0
     written = fake.run.write()
-    rank_path = str(fake.pod / "benchmark.json")
-    assert written == {"status": "complete", "paths": [rank_path, str(fake.pod / "benchmark_merged.json")]}
-    on_disk = json.loads(Path(rank_path).read_text(encoding="utf-8"))
-    assert on_disk == fake.payload()
-    assert (on_disk["status"], on_disk["valid"], on_disk["usable"]) == ("complete", True, True)
-    assert on_disk["coverage"] == {
-        "expected_points": len(built.points),
-        "completed_points": len(built.points),
-        "skipped_points": 0,
-    }
-    assert (on_disk["run_id"], on_disk["grid_digest"]) == (FAKE_RUN_ID, built.digest)
-    # Every row carries the FAKE sample of the leader, the worker id and, for decode, the six FAKE steps.
-    for point, row in zip(built.points, on_disk["results"], strict=True):
-        (fpm,) = row["fpms"]
-        assert (row["point"], row["kv_seed_regime"]) == (point.as_dict(), _expected_regime(point))
-        assert (fpm["dp_rank"], fpm["wall_time"], fpm["worker_id"]) == (0, _expected_sample(point), FAKE_WORKER_ID)
-        if point.phase == grid.DECODE:
-            assert fpm[artifact.DECODE_STEPS_KEY] == _expected_steps(point)
-        else:
-            assert artifact.DECODE_STEPS_KEY not in fpm
-    if fake.settings.mode != grid.AGG:
-        collection = _validate(fake.cell, fake.root)
-        assert [measurement.point for measurement in collection.points] == built.point_dicts()
-        assert [measurement.kv_seed_regime for measurement in collection.points] == [
-            _expected_regime(point) for point in built.points
-        ]
-        assert [measurement.rank_wall_times for measurement in collection.points] == [
-            ((0, _expected_sample(point)),) for point in built.points
-        ]
-        assert (collection.runtime_run_id, collection.runtime_grid_digest) == (FAKE_RUN_ID, built.digest)
-    gate = _gate([rank_path], fake.settings.mode)
+    rank_paths = fake.rank_paths()
+    merged_path = fake.pod / "benchmark_merged.json"
+    assert written == {"status": "complete", "paths": [*rank_paths, str(merged_path)]}
+    assert sorted(path.name for path in fake.pod.glob("benchmark*")) == sorted(
+        [*(Path(path).name for path in rank_paths), merged_path.name]
+    )
+    on_disk = _contract(rank_paths, merged_path)
+    assert on_disk == fake.run.payloads()
+    measured = 0.0
+    for point in built.points:
+        measured += max(_expected_sample(point, rank) for rank in range(size))
+    for rank, payload in enumerate(on_disk):
+        assert (payload["status"], payload["valid"]) == ("complete", True)
+        assert (payload["stop_reason"], payload["error"], payload["errors"]) == (None, None, [])
+        assert payload["request"] == fake.settings.request
+        assert (payload["engine"]["layout"]["dp_size"], payload["engine"]["layout"]["dp_rank"]) == (size, rank)
+        assert payload["coverage"] == {
+            "expected_points": len(built.points),
+            "completed_points": len(built.points),
+            "skipped_points": 0,
+        }
+        assert (payload["run"]["run_id"], payload["grid"]["digest"]) == (FAKE_RUN_ID, built.digest)
+        # The time of a point is the slowest rank's sample, and the run's measured time their sum in id order.
+        assert payload["run"]["measured_seconds"] == measured
+        for point, row in zip(built.points, payload["results"], strict=True):
+            # A row holds the record of its own rank: the rank's FAKE sample, and the batch size and the token
+            # counts of ONE rank, which are the point's.
+            (fpm,) = row["fpms"]
+            assert (row["point"], row["state"], row["state_method"]) == (point.as_dict(), *_expected_state(point))
+            _assert_step_record(fpm, point, rank)
+        # The ranks differ in the rank of their layout and in the step record of each row, and in nothing else.
+        assert {key: value for key, value in payload.items() if key not in ("engine", "results")} == {
+            key: value for key, value in on_disk[0].items() if key not in ("engine", "results")
+        }
+        assert payload["engine"] == on_disk[0]["engine"] | {
+            "layout": on_disk[0]["engine"]["layout"] | {"dp_rank": rank}
+        }
+    merged = json.loads(merged_path.read_text(encoding="utf-8"))
+    assert merged["artifact_type"] == "merged"
+    assert [entry["name"] for entry in merged["files"]] == [Path(path).name for path in rank_paths]
+    for row, *rank_rows in zip(merged["results"], *(payload["results"] for payload in on_disk), strict=True):
+        # A merged row holds the record of every rank.
+        assert row["fpms"] == [rank_row["fpms"][0] for rank_row in rank_rows]
+    gate = _gate(rank_paths, fake.mode)
     assert gate.returncode == GATE_ACCEPT, gate.stderr
     return on_disk
 
 
+def _assert_accepted(fake: _FakeRun) -> dict:
+    """A complete run without DP attention: both checkers accept it. Returns its one rank file as it is on disk."""
+    (on_disk,) = _assert_ranks_accepted(fake)
+    return on_disk
+
+
 def _assert_rejected(fake: _FakeRun, status: str) -> dict:
-    """A run that is not complete: write it, then the validator raises and the gate fails the pod.
+    """A run that is not complete: write it, then the contract validator accepts the files and the gate fails the pod.
 
     Returns the file of rank 0. A run with several attention-DP ranks writes one file per rank, all with the
     same status.
@@ -1078,35 +1347,48 @@ def _assert_rejected(fake: _FakeRun, status: str) -> dict:
         # A failed run has no merged file.
         assert written == {"status": "failed", "paths": rank_paths}
         assert not merged_path.exists()
+        on_disk = _contract(rank_paths)
     else:
         assert written == {"status": "partial", "paths": [*rank_paths, str(merged_path)]}
-    on_disk = [json.loads(Path(path).read_text(encoding="utf-8")) for path in rank_paths]
+        on_disk = _contract(rank_paths, merged_path)
     assert on_disk == fake.run.payloads()
     for rank, payload in enumerate(on_disk):
         assert (payload["status"], payload["valid"]) == (status, False)
-        assert payload["dp"] == {"size": fake.dp_size, "rank": rank}
-    with pytest.raises(ValueError, match="invalid native terminal result envelope"):
-        _validate(fake.cell, fake.root)
-    gate = _gate(rank_paths, fake.cell.workload_kind)
+        assert payload["request"] == fake.settings.request
+        assert payload["stop_reason"] == fake.run.stop_reason
+        if "engine" in payload:
+            layout = payload["engine"]["layout"]
+            assert (layout["dp_size"], layout["dp_rank"]) == (fake.dp_size, rank)
+    gate = _gate(rank_paths, fake.mode)
     assert gate.returncode == GATE_INVALID
     assert f"status={status!r} valid=False" in gate.stderr
     return on_disk[0]
 
 
 def _assert_point_failed(fake: _FakeRun, victim: grid.Point, reason: str) -> dict:
-    """The run stopped at ``victim`` with ``reason``: nothing after it was sent and the artifact names it."""
+    """The run stopped at ``victim`` with ``reason``: nothing after it was sent and the result names it.
+
+    ``reason`` is the failure in one line, ``<word>: <detail>``.
+    """
     message = f"benchmark_id={victim.benchmark_id}: benchmark point failed: {reason}"
-    assert (fake.run.status, fake.run.reason) == ("failed", message)
+    assert (fake.run.status, fake.run.reason, fake.run.stop_reason) == ("failed", message, None)
     assert max(fake.sent_benchmark_ids()) == victim.benchmark_id
     on_disk = _assert_rejected(fake, "failed")
-    assert (on_disk["error"], on_disk["errors"], on_disk["stop_reason"]) == (message, [message], None)
-    assert on_disk["skipped_points"] == [
-        {"point": victim.as_dict(), "kv_seed_regime": _expected_regime(victim), "reason": reason}
-    ]
+    word, _, detail = reason.partition(": ")
+    assert on_disk["error"] == {
+        "reason": word,
+        "detail": f"benchmark_id={victim.benchmark_id}: {detail}",
+        "engine_message": None,
+    }
+    assert (on_disk["errors"], on_disk["stop_reason"]) == ([message], None)
+    assert fake.run.exit_code == 65
+    # The failed point is recorded whole, and it is no skipped point: the run ended on it.
+    assert {"kind": "failed_point", "point": victim.as_dict()} in on_disk["diagnostics"]
+    assert on_disk["skipped_points"] == []
     assert on_disk["coverage"] == {
         "expected_points": len(fake.built.points),
         "completed_points": victim.benchmark_id - 1,
-        "skipped_points": 1,
+        "skipped_points": 0,
     }
     # The rows of the points before it are kept.
     assert [row["point"] for row in on_disk["results"]] == fake.built.point_dicts()[: victim.benchmark_id - 1]
@@ -1114,11 +1396,12 @@ def _assert_point_failed(fake: _FakeRun, victim: grid.Point, reason: str) -> dic
 
 
 def _assert_failed_before_the_grid(fake: _FakeRun, reason: str) -> dict:
-    """The run failed before it had a grid: no request was sent and the artifact has no expected point."""
+    """The run failed before it had a grid: no request was sent and the result has no grid and no expected point."""
     assert (fake.run.status, fake.run.reason) == ("failed", reason)
     assert fake.engine.calls == []
     on_disk = _assert_rejected(fake, "failed")
-    assert (on_disk["error"], on_disk["grid_digest"]) == (reason, grid.grid_digest([]))
+    assert (on_disk["error"], on_disk["errors"]) == (_error(reason), [reason])
+    assert "grid" not in on_disk and "protocol" not in on_disk
     assert on_disk["coverage"] == {"expected_points": 0, "completed_points": 0, "skipped_points": 0}
     return on_disk
 
@@ -1151,35 +1434,159 @@ def test_complete_run_of_the_default_grid_passes_the_validator_and_the_gate(tmp_
     assert len(built.points) > 50 and built.missing_phases == () and built.source == "generated"
     on_disk = _assert_accepted(fake)
 
-    assert on_disk["config"] == {"mode": mode, **FAKE_CONFIG}
-    stats = on_disk["producer"]["content"]["issued"]
-    need = on_disk["producer"]["first_token_need"]
-    assert on_disk["producer"] == {
-        "name": "aisim_sglbench",
-        "artifact_format": 1,
-        **FAKE_PRODUCER,
-        "timing_metric": "scheduler_wall_time",
-        "timing_clock": "process_local_monotonic",
-        "staging": "one_batch_call",
-        "recorder_format": 3,
-        "scheduler_processes": 1,
-        "limits": fake.limits.as_dict(),
-        "page_size": page_size,
-        "enable_overlap": True,
-        "kv_cache_stored_dtype": FAKE_KV_STORED_DTYPE,
+    assert list(on_disk) == [
+        *("schema", "schema_version", "artifact_type", "status", "valid", "stop_reason", "error", "errors"),
+        *("run", "producer", "request", "environment", "checks", "engine", "protocol", "grid"),
+        *("coverage", "results", "skipped_points", "diagnostics"),
+    ]
+    assert (on_disk["schema"], on_disk["schema_version"], on_disk["artifact_type"]) == (
+        "aisim.selfbench.result",
+        4,
+        "rank",
+    )
+    # The run block: the ids of the request, the digest of its bytes, the two FAKE wall-clock times, and the
+    # elapsed time on the fake clock, from the start of execute to its end.
+    assert on_disk["run"] == {
+        "run_id": FAKE_RUN_ID,
+        "cell_id": "fake-cell",
+        "plan_sha256": FAKE_PLAN_SHA256,
+        "attempt_id": "attempt",
+        "request_sha256": fake.settings.request_sha256,
+        "started_at": FAKE_STARTED_AT,
+        "completed_at": FAKE_COMPLETED_AT,
+        "elapsed_seconds": fake.clock.read() - 5000.0,
+        "measured_seconds": sum(_expected_sample(point) for point in built.points),
+    }
+    assert on_disk["producer"] == {"name": "aisim_sglbench", "version": 2, "backend": "sglang", "variant": None}
+    assert on_disk["environment"] == {"retired_set": [], "engine": {}, "declared": {}}
+    # Every fact the request names was resolved as asked, and the rows are the ones the rules give for the
+    # engine block of the result.
+    assert [(row["rule"], row["verdict"]) for row in on_disk["checks"]] == [
+        ("release", "pass"),
+        ("layout", "pass"),
+        ("model.has_expert_layers", "pass"),
+        ("kv_cache.argument", "pass"),
+        ("kv_cache.prefix_cache", "pass"),
+        ("kv_cache.stored_dtype", "pass"),
+        ("limits.context_length", "pass"),
+        ("limits.max_num_seqs", "pass"),
+    ]
+    assert on_disk["checks"] == rules.fact_checks(fake.settings.request, on_disk["engine"])
+    assert (on_disk["skipped_points"], on_disk["diagnostics"]) == ([], [])
+
+    limits = fake.limits.as_dict()
+    stats = _native(on_disk)["content"]["issued"]
+    need = _native(on_disk)["first_token_need"]
+    assert on_disk["engine"] == {
+        "name": "sglang",
+        "version": "0.5.23",
+        "build": FAKE_BUILD,
+        "argv": FAKE_ARGV,
+        "layout": {"tp": 1, "pp": 1, "dp": 1, "cp": 1, "moe_tp": 1, "moe_ep": 1, "dp_size": 1, "dp_rank": 0},
+        "limits": {
+            "max_num_batched_tokens": limits["chunked_prefill_size"],
+            "max_num_seqs": limits["max_running_requests"],
+            "context_length": limits["max_req_input_len"] + 6,
+            "max_kv_tokens": limits["max_total_num_tokens"],
+            "kv_block_tokens": page_size,
+            "scope": "identical",
+        },
+        "graphs": {
+            "decode_batch_sizes": [1, 2, 4, 8],
+            "prefill_token_sizes": [4, 8, 16, 32, 64],
+            "resolution": "resolved",
+        },
+        "kv_cache": {
+            "dtype": "fp8",
+            "stored_dtype": FAKE_KV_STORED_DTYPE,
+            "argument": FAKE_KV_ARGUMENT,
+            "prefix_cache": True,
+        },
+        "model": {**FAKE_MODEL, "has_expert_layers": False},
+        "host": FAKE_HOST,
+        "native": {
+            "tp_size": 1,
+            "attn_dp_size": 1,
+            "moe": None,
+            "limits": limits,
+            "staging": "one_batch_call",
+            "recorder_format": 3,
+            "scheduler_processes": 1,
+            "enable_overlap": True,
+            "content": {"issued": stats, "pool": None},
+            "restaged_points": [],
+            "self_test": ["batch_shape", "aligned_prefix", "unaligned_prompt", "seven_token_run"],
+            "first_token_need": need,
+        },
+    }
+
+    # How the points were measured. Both kinds of cached state are real, each for the phase that has it.
+    real = {"requested": "auto", "resolved": "real", "method": "radix_cache_seed", "reason": None}
+    none = {"requested": "auto", "resolved": None, "method": None, "reason": None}
+    protocol = {
         "content": {
             "source": "seeded_token_ids",
             "seed": "0",
+            "identity": "sglbench-content-v1",
             "token_range": [TOKEN_LOW, TOKEN_HIGH],
-            "issued": stats,
+            "dataset": None,
         },
-        "restaged_points": [],
-        "self_test": ["batch_shape", "aligned_prefix", "unaligned_prompt", "seven_token_run"],
-        "first_token_need": need,
+        "state": {
+            "prefill_prefix": none if mode == "decode" else real,
+            "decode_context": none if mode == "prefill" else real,
+        },
+        "timing": {
+            "metric": "wall_time",
+            "clock": "host",
+            "requested": "host",
+            "status": "unavailable",
+            "reason": "an SGLang step is timed on the monotonic clock of its scheduler process; no GPU time is taken",
+        },
+        "warmup": {"iterations": 5, "prompt_tokens": 256},
+        "ranks": {"alignment": None},
     }
-    # A run with seeded ids writes the ``kvwarm`` block it always wrote: four keys and no dataset.
-    assert on_disk.get("kvwarm") == (None if mode == "prefill" else SEEDED_KVWARM)
-    assert ("kvwarm" in on_disk) == (mode != "prefill")
+    if mode != "decode":
+        protocol["prefill"] = {"samples": 1, "basis": "extend_batch_launch_to_output"}
+    if mode != "prefill":
+        protocol["decode"] = {
+            "raw_steps": 6,
+            "kept_steps": [2, 3, 4],
+            "reduction": "upper_median",
+            "basis": "decode_step_output_to_output",
+        }
+    assert on_disk["protocol"] == protocol
+    assert content.STREAM_DOMAIN == "sglbench-content-v1"
+
+    # The grid block: the digest and the size of the grid this test planned itself, and the inputs the rule
+    # function planned it from, with which it plans the same points again.
+    inputs = on_disk["grid"]["inputs"]
+    assert on_disk["grid"] == {
+        "digest": built.digest,
+        "source": "generated",
+        "rules": {"name": "sglbench_rules", "version": 1},
+        "inputs": inputs,
+        "expected_points": len(built.points),
+        "missing_phases": [],
+        "excluded": on_disk["grid"]["excluded"],
+    }
+    assert inputs == {
+        "phases": ["prefill", "decode"] if mode == "agg" else [mode],
+        "source": "generated",
+        "limits": limits,
+        "caps": {
+            "prefill_new_token_samples": 64,
+            "prefill_cached_token_samples": 16,
+            "prefill_batch_size_samples": 3,
+            "decode_context_token_samples": 128,
+            "decode_batch_size_samples": 128,
+            "decode_max_batch_size": None,
+        },
+        "manifest": None,
+    }
+    again = rules.grid(inputs)
+    assert (again["points"], again["digest"]) == (built.point_dicts(), built.digest)
+    assert on_disk["grid"]["excluded"] == again["excluded"] and again["excluded"]
+
     # The first tokens the run was planned to take are the ones the content plan issued: no re-stage happened.
     zero_cached_batches = [
         point.batch_size for point in built.points if point.phase == "prefill" and not point.cached_tokens
@@ -1202,11 +1609,8 @@ def test_complete_run_of_the_default_grid_passes_the_validator_and_the_gate(tmp_
     )
     # A decode prompt is issued for the decode points only: the self-test sends none on a plan slot.
     assert stats["decode_prompts"] == sum(point.batch_size for point in built.points if point.phase == "decode")
-    # The elapsed time is the fake clock's, from the start of execute to its end.
-    assert on_disk["timing"]["benchmark_elapsed_seconds"] == fake.clock.read() - 5000.0
-    assert on_disk["timing"]["measured_iteration_seconds"] == sum(_expected_sample(point) for point in built.points)
     if mode == "agg":
-        # AISim launches one phase per cell: a gate started for one phase refuses the agg file.
+        # AISim launches one phase per cell: a gate started for one phase refuses the file of both.
         assert _gate([str(fake.pod / "benchmark.json")], "prefill").returncode == GATE_INVALID
 
 
@@ -1295,22 +1699,64 @@ def test_request_fields(tmp_path):
 
 
 def test_a_manifest_point_that_does_not_fit_is_rejected_before_any_request(tmp_path):
-    # A manifest point that does not fit is refused when the grid is built, before any request.
-    bad = grid.parse_points_manifest(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "prefill": [{"batch_size": 1, "total_prefill_tokens": 8, "total_kv_read_tokens": 8}],
-                "decode": [],
-            }
-        )
+    # A manifest point that does not fit is refused when the grid is planned, before any request.
+    bad = json.dumps(
+        {
+            "schema_version": 1,
+            "prefill": [{"batch_size": 1, "total_prefill_tokens": 8, "total_kv_read_tokens": 8}],
+            "decode": [],
+        }
     )
     refused = _start(tmp_path / "refused", "prefill", 16, limits=_limits(16), manifest=bad)
     assert refused.run.reason.startswith(
         "rejected: prefill[0]: explicit benchmark point is infeasible: reason=cached_not_page_aligned "
     )
-    assert refused.engine.calls == []
-    assert refused.payload()["coverage"]["expected_points"] == 0
+    assert refused.run.exit_code == 64
+    # No grid was planned: the result has no grid block and no expected point.
+    on_disk = _assert_failed_before_the_grid(refused, refused.run.reason)
+    # The facts of the engine had been accepted by then.
+    assert "engine" in on_disk and {row["verdict"] for row in on_disk["checks"]} == {"pass"}
+
+
+def test_a_points_file_that_cannot_be_parsed_is_rejected_before_any_request(tmp_path):
+    fake = _start(tmp_path, "prefill", manifest="FAKE: not a points file")
+    assert fake.run.reason.startswith("rejected: ") and fake.run.exit_code == 64
+    _assert_failed_before_the_grid(fake, fake.run.reason)
+
+
+def test_the_points_of_a_manifest_are_the_grid_of_the_run(tmp_path):
+    points = {
+        "schema_version": 3,
+        "prefill": [{"batch_size": 2, "total_prefill_tokens": 8, "total_kv_read_tokens": 32}],
+        "decode": [{"batch_size": 3, "total_kv_read_tokens": 96}],
+    }
+    text = json.dumps(points)
+    fake = _start(tmp_path, "agg", manifest=text)
+
+    built = fake.built
+    assert built.source == "manifest" and [point.phase for point in built.points] == ["prefill", "decode"]
+    on_disk = _assert_accepted(fake)
+    # The request echo holds the text of the points file and its digest, and the grid block the parsed points
+    # among the inputs the rule function plans the same grid from again.
+    asked = on_disk["request"]["workload"]["points"]
+    assert (asked["source"], asked["manifest"]) == ("manifest", text)
+    assert asked["sha256"] == contract.sha256_hex(text.encode("utf-8"))
+    inputs = on_disk["grid"]["inputs"]
+    assert (inputs["source"], inputs["manifest"]) == (
+        "manifest",
+        {"schema_version": 3, "prefill": [[2, 8, 32]], "decode": [[3, 96]]},
+    )
+    assert on_disk["grid"] == {
+        "digest": built.digest,
+        "source": "manifest",
+        "rules": {"name": "sglbench_rules", "version": 1},
+        "inputs": inputs,
+        "expected_points": 2,
+        "missing_phases": [],
+        "excluded": [],
+    }
+    again = rules.grid(inputs)
+    assert (again["points"], again["digest"]) == (built.point_dicts(), built.digest)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1332,7 +1778,7 @@ def test_one_eviction_is_recovered_by_the_one_restage(tmp_path, mode):
         victim.benchmark_id
     }
     on_disk = _assert_accepted(fake)
-    assert on_disk["producer"]["restaged_points"] == [victim.benchmark_id]
+    assert _native(on_disk)["restaged_points"] == [victim.benchmark_id]
 
 
 @pytest.mark.parametrize("mode", ["prefill", "decode"])
@@ -1346,13 +1792,13 @@ def test_two_evictions_fail_the_point(tmp_path, mode):
     on_disk = _assert_point_failed(
         fake,
         victim,
-        f"real_seed_cache_validation_failed: {victim.batch_size} of {victim.batch_size} request(s) report another "
+        f"cached_state_validation_failed: {victim.batch_size} of {victim.batch_size} request(s) report another "
         f"cached count than the planned {expected}: {first_rid} reports 0",
     )
     # The point was tried exactly twice.
     attempts = collections.Counter(call.key[2] for call in fake.calls_of(victim.benchmark_id, stage))
     assert attempts == {0: 1, 1: 1}
-    assert on_disk["producer"]["restaged_points"] == [victim.benchmark_id]
+    assert _native(on_disk)["restaged_points"] == [victim.benchmark_id]
 
 
 def test_a_wrong_cached_count_in_the_warm_shot_restages_at_once(tmp_path):
@@ -1367,14 +1813,14 @@ def test_a_wrong_cached_count_in_the_warm_shot_restages_at_once(tmp_path):
         ("warm", 1),
         ("meas", 1),
     ]
-    assert _assert_accepted(fake)["producer"]["restaged_points"] == [victim.benchmark_id]
+    assert _native(_assert_accepted(fake))["restaged_points"] == [victim.benchmark_id]
 
 
 def test_cached_tokens_of_the_measured_batch_that_differ_from_the_plan_restage_the_point(tmp_path):
     # The responses report the planned count and the recorder line of the kept batch does not.
     victim = _victim(_plan_only(tmp_path, "prefill"))
     once = _start(tmp_path / "once", "prefill", faults={(victim.benchmark_id, "meas", 0): "wrong_prefix_lens"})
-    assert _assert_accepted(once)["producer"]["restaged_points"] == [victim.benchmark_id]
+    assert _native(_assert_accepted(once))["restaged_points"] == [victim.benchmark_id]
 
     faults = {(victim.benchmark_id, "meas", attempt): "wrong_prefix_lens" for attempt in (0, 1)}
     twice = _start(tmp_path / "twice", "prefill", faults=faults)
@@ -1382,7 +1828,7 @@ def test_cached_tokens_of_the_measured_batch_that_differ_from_the_plan_restage_t
     _assert_point_failed(
         twice,
         victim,
-        f"real_seed_cache_validation_failed: sum_prefill_kv_tokens is {planned + 1} in the kept batch, "
+        f"cached_state_validation_failed: sum_prefill_kv_tokens is {planned + 1} in the kept batch, "
         f"the point plans {planned}",
     )
 
@@ -1393,7 +1839,7 @@ def test_requests_of_the_kept_batch_that_trade_tokens_restage_the_point(tmp_path
     # shape of the point: it is staged again as after an eviction, and fails as one on the second miss.
     victim = _victim(_plan_only(tmp_path, "prefill"))
     once = _start(tmp_path / "once", "prefill", faults={(victim.benchmark_id, "meas", 0): "tokens_traded"})
-    assert _assert_accepted(once)["producer"]["restaged_points"] == [victim.benchmark_id]
+    assert _native(_assert_accepted(once))["restaged_points"] == [victim.benchmark_id]
 
     faults = {(victim.benchmark_id, "meas", attempt): "tokens_traded" for attempt in (0, 1)}
     twice = _start(tmp_path / "twice", "prefill", faults=faults)
@@ -1404,7 +1850,7 @@ def test_requests_of_the_kept_batch_that_trade_tokens_restage_the_point(tmp_path
     _assert_point_failed(
         twice,
         victim,
-        f"real_seed_cache_validation_failed: a request of the kept batch (seq {line['seq']}) has "
+        f"cached_state_validation_failed: a request of the kept batch (seq {line['seq']}) has "
         f"{victim.cached_tokens - 1} cached tokens, the point plans {victim.cached_tokens} for each",
     )
 
@@ -1415,7 +1861,7 @@ def test_a_cached_count_in_the_line_of_a_decode_run_that_differs_from_the_plan_r
     # then not the recorded one: it is staged again, and fails as a cache miss the second time.
     victim = _victim(_plan_only(tmp_path, "decode"))
     once = _start(tmp_path / "once", "decode", faults={(victim.benchmark_id, "run", 0): "wrong_prefix_lens"})
-    assert _assert_accepted(once)["producer"]["restaged_points"] == [victim.benchmark_id]
+    assert _native(_assert_accepted(once))["restaged_points"] == [victim.benchmark_id]
 
     faults = {(victim.benchmark_id, "run", attempt): "wrong_prefix_lens" for attempt in (0, 1)}
     twice = _start(tmp_path / "twice", "decode", faults=faults)
@@ -1425,7 +1871,7 @@ def test_a_cached_count_in_the_line_of_a_decode_run_that_differs_from_the_plan_r
     _assert_point_failed(
         twice,
         victim,
-        f"real_seed_cache_validation_failed: a request of extend batch seq {extend[0]['seq']} has "
+        f"cached_state_validation_failed: a request of extend batch seq {extend[0]['seq']} has "
         f"{planned + 1} cached tokens, the point plans {planned} for each",
     )
 
@@ -1442,9 +1888,9 @@ def test_a_kept_batch_that_missed_the_cache_is_restaged_and_not_blamed_on_its_to
     _assert_point_failed(
         fake,
         victim,
-        f"real_seed_cache_validation_failed: sum_prefill_kv_tokens is 0 in the kept batch, the point plans {planned}",
+        f"cached_state_validation_failed: sum_prefill_kv_tokens is 0 in the kept batch, the point plans {planned}",
     )
-    assert fake.payload()["producer"]["restaged_points"] == [victim.benchmark_id]
+    assert _native(fake.payload())["restaged_points"] == [victim.benchmark_id]
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1455,8 +1901,8 @@ _RID = "sglb-fa4e0123-p{id}-{stage}0-r0-s{slot}-e"
 _SIZE = "measured_batch_size_mismatch"
 _TOKENS = "measured_prefill_tokens_mismatch"
 _CONTEXT = "measured_decode_context_mismatch"
-_INCOMPLETE = "request_not_completed"
-_RECORDER = "recorder_fault: sched-4100.jsonl"
+_INCOMPLETE = "sglang:request_not_completed"
+_RECORDER = "sglang:recorder_fault: sched-4100.jsonl"
 
 # The reasons are filled in from the victim and from the FAKE leader log. "{seq}" is the seq of the first batch
 # of the faulty call, "{b}" the batch size, "{bn}" the planned new tokens of the batch, "{p}" the prompt tokens
@@ -1520,7 +1966,7 @@ PREFILL_FAULTS = [
     (
         "meas",
         "silent",
-        "no_fpm_before_deadline: sched-4100.jsonl holds no extend batch for {b} of {b} request(s) after 2.0 s",
+        "no_step_record_before_deadline: sched-4100.jsonl holds no extend batch for {b} of {b} request(s) after 2.0 s",
     ),
 ]
 
@@ -1534,7 +1980,11 @@ DECODE_FAULTS = [
     ("run", "foreign_between", _BETWEEN),
     ("run", "decode_missing_id", _DECODE_IDS.replace("{held}", "{b0}")),
     ("run", "decode_foreign_id", _DECODE_IDS.replace("{held}", "{b1}")),
-    ("run", "five_decode", "no_fpm_before_deadline: sched-4100.jsonl holds 5 of the 6 decode batch(es) after 2.0 s"),
+    (
+        "run",
+        "five_decode",
+        "no_step_record_before_deadline: sched-4100.jsonl holds 5 of the 6 decode batch(es) after 2.0 s",
+    ),
     ("run", "retraction", _RETRACTED),
     ("run", "short_completion", _SHORT),
     ("run", "finish_stop", _STOPPED),
@@ -1592,7 +2042,7 @@ def _assert_stopped_at_a_check(fake: _FakeRun, victim: grid.Point, stage: str, r
         expected = fake.run.reason.removeprefix(f"benchmark_id={victim.benchmark_id}: benchmark point failed: ")
     _assert_point_failed(fake, victim, expected)
     # No re-stage: only a wrong cached count is staged again.
-    assert fake.payload()["producer"]["restaged_points"] == []
+    assert _native(fake.payload())["restaged_points"] == []
     assert {parts["attempt"] for parts in fake.sent() if parts["benchmark_id"]} == {0}
     # The calls of the point after the faulty one were not sent.
     stages = ["seed", "warm", "meas"] if victim.phase == grid.PREFILL else ["seed", "run"]
@@ -1636,7 +2086,7 @@ def test_a_follower_log_without_the_batches_of_a_call_fails_the_point_at_the_dea
     victim = _victim(_plan_only(tmp_path, mode, processes=2))
     fake = _start(tmp_path, mode, processes=2, faults={(victim.benchmark_id, stage, 0): fault})
 
-    _assert_point_failed(fake, victim, f"no_fpm_before_deadline: {reason} after 2.0 s")
+    _assert_point_failed(fake, victim, f"no_step_record_before_deadline: {reason} after 2.0 s")
     # The driver waited on the FAKE clock for the whole of log_wait_seconds, in steps of the poll interval.
     assert fake.clock.sleeps == 2.0 / driver.POLL_SECONDS
 
@@ -1680,7 +2130,7 @@ def test_a_fault_line_after_the_last_point_fails_a_run_that_has_every_row(tmp_pa
     monkeypatch.setattr(artifact, "build_measurement", build_then_fault)
     fake.execute()
 
-    assert fake.run.reason == "recorder_fault: sched-4100.jsonl: header: FAKE late fault (and 1 more)"
+    assert fake.run.reason == "sglang:recorder_fault: sched-4100.jsonl: header: FAKE late fault (and 1 more)"
     on_disk = _assert_rejected(fake, "failed")
     assert on_disk["coverage"] == {"expected_points": last, "completed_points": last, "skipped_points": 0}
 
@@ -1718,7 +2168,7 @@ def test_a_missing_header_fails_the_run_after_the_header_wait(tmp_path):
     fake = _start(tmp_path, headers=False)
 
     _assert_failed_before_the_grid(
-        fake, f"recorder_header_invalid: 0 of 1 recorder header(s) in {fake.recorder_dir} after 2.0 s"
+        fake, f"sglang:recorder_header_invalid: 0 of 1 recorder header(s) in {fake.recorder_dir} after 2.0 s"
     )
     assert fake.clock.sleeps == 2.0 / driver.POLL_SECONDS
 
@@ -1740,8 +2190,22 @@ def test_a_header_that_arrives_late_is_waited_for(tmp_path):
 def test_more_headers_than_scheduler_processes_fail_the_run(tmp_path):
     fake = _start(tmp_path, processes=2, expected_scheduler_processes=1)
     _assert_failed_before_the_grid(
-        fake, "recorder_header_invalid: 2 recorder headers, expected 1: ['sched-4100.jsonl', 'sched-4101.jsonl']"
+        fake, "sglang:recorder_header_invalid: 2 recorder headers, expected 1: ['sched-4100.jsonl', 'sched-4101.jsonl']"
     )
+
+
+def _drop(path: str):
+    """A header edit: remove ``header[a][b]`` for ``path`` "a.b" from the header of every process."""
+
+    def edit(index: int, header: dict) -> dict:
+        *parents, last = path.split(".")
+        target = header
+        for key in parents:
+            target = target[key]
+        del target[last]
+        return header
+
+    return edit
 
 
 @pytest.mark.parametrize(
@@ -1759,278 +2223,50 @@ def test_more_headers_than_scheduler_processes_fail_the_run(tmp_path):
             _edit("limits.max_total_num_tokens", 1185),
             "sched-4100.jsonl: limits: max_total_num_tokens 1185 is not a multiple of page_size 16",
         ),
+        # The release is read as a text. Which releases a run is taken for is a rule of the facts check.
+        (_edit("sglang_version", 523), "sched-4100.jsonl: sglang_version is 523, expected a string"),
+        (_edit("sglang_version", ""), "sched-4100.jsonl: sglang_version is '', expected a string"),
         # A header that holds anything but the text of the dtype of the KV pool.
         (_edit("kv_cache_stored_dtype", None), "sched-4100.jsonl: kv_cache_stored_dtype is None, expected a string"),
         (_edit("kv_cache_stored_dtype", ""), "sched-4100.jsonl: kv_cache_stored_dtype is '', expected a string"),
+        # The context length is a count of tokens.
+        (_drop("context_length"), "sched-4100.jsonl: the header has no context_length"),
+        (
+            _edit("context_length", 0),
+            "sched-4100.jsonl: context_length is 0, expected a whole number of at least 1",
+        ),
+        (
+            _edit("context_length", "4096"),
+            "sched-4100.jsonl: context_length is '4096', expected a whole number of at least 1",
+        ),
+        (
+            _edit("context_length", True),
+            "sched-4100.jsonl: context_length is True, expected a whole number of at least 1",
+        ),
+        # Only a boolean says whether the radix cache is off: a recorder that wrote another falsy value did
+        # not write this format.
+        (_edit("checks.disable_radix_cache", 0), "sched-4100.jsonl: disable_radix_cache is 0, expected true or false"),
+        (
+            _edit("checks.disable_radix_cache", None),
+            "sched-4100.jsonl: disable_radix_cache is None, expected true or false",
+        ),
+        # The four values of the host. The recorder writes each of them, or marks it as one it could not read.
+        (_drop("host"), "sched-4100.jsonl: the header has no host with gpu_model, gpu_count, torch, cuda"),
+        (_edit("host", None), "sched-4100.jsonl: the header has no host with gpu_model, gpu_count, torch, cuda"),
+        (_drop("host.cuda"), "sched-4100.jsonl: the header has no host with cuda"),
+        (_edit("host.gpu_count", 0), "sched-4100.jsonl: host.gpu_count is 0"),
+        (_edit("host.gpu_count", True), "sched-4100.jsonl: host.gpu_count is True"),
+        (_edit("host.torch", 7), "sched-4100.jsonl: host.torch is 7"),
+        (_edit("host.gpu_model", ""), "sched-4100.jsonl: host.gpu_model is ''"),
     ],
 )
 def test_an_invalid_header_fails_the_run(tmp_path, edit, reason):
     limits = _limits(16)
     fake = _start(tmp_path, limits=limits, edit_header=edit)
-    _assert_failed_before_the_grid(fake, f"recorder_header_invalid: {reason}")
-
-
-@pytest.mark.parametrize("format_version", [3, 4])
-def test_power_run_requires_an_eager_overlap_format_four_header(tmp_path, format_version):
-    def edit_header(_process, header):
-        return {
-            **header,
-            "format": format_version,
-            "power_mode": True,
-            "enable_overlap": True,
-            "prefill_graph_sizes": [],
-            "decode_graph_sizes": [],
-        }
-
-    fake = _start(tmp_path, edit_header=edit_header, measure_power=True, prefill_graphs_replay=False)
-    if format_version == 3:
-        _assert_failed_before_the_grid(fake, "recorder_header_invalid: sched-4100.jsonl: format 3, expected 4")
-    else:
-        assert (fake.run.status, fake.run.reason) == ("complete", None)
-        payload = fake.payload()
-        assert {row["fpms"][0]["power"]["unavailable_reason"] for row in payload["results"]} == {
-            "unsupported_power_point"
-        }
-
-
-def _power_header(index, header):
-    return {
-        **header,
-        "format": 4,
-        "power_mode": True,
-        "enable_overlap": True,
-        "gpu_uuid": f"GPU-{index}",
-        "prefill_graph_sizes": [],
-        "decode_graph_sizes": [],
-    }
-
-
-def _power_limits():
-    return _limits(
-        1,
-        max_req_input_len=16384,
-        max_total_num_tokens=131072,
-        max_prefill_tokens=16384,
-        chunked_prefill_size=16384,
-        prefill_graph_sizes=(),
-        decode_graph_sizes=(),
-    )
-
-
-@pytest.mark.parametrize(
-    ("surplus_ids", "power_first", "retry", "power_shots"),
-    [(1, False, False, 0), (3, False, False, 0), (4, False, False, 1), (9, False, False, 2), (9, True, True, 2)],
-)
-def test_prefill_power_preserves_the_whole_latency_budget(tmp_path, surplus_ids, power_first, retry, power_shots):
-    # 510 batch-four points need 4095 IDs, including eight reserved for a retry.
-    # A power shot can begin with four surplus IDs, but never with only three.
-    lengths = [*range(1, 510), 2048]
-    if power_first:
-        lengths = [lengths[-1], *lengths[:-1]]
-    points = [{"batch_size": 4, "total_prefill_tokens": 4 * n, "total_kv_read_tokens": 0} for n in lengths]
-    manifest = grid.parse_points_manifest(json.dumps({"schema_version": 3, "prefill": points, "decode": []}))
-    fake = _start(
-        tmp_path,
-        processes=2,
-        limits=_power_limits(),
-        manifest=manifest,
-        edit_header=_power_header,
-        measure_power=True,
-        prefill_graphs_replay=False,
-        tokens=(TOKEN_LOW, TOKEN_LOW + 4095 + surplus_ids),
-        faults={(510, "meas", 0): "cached_off"} if retry else None,
-    )
-    assert (fake.run.status, fake.run.reason) == ("complete", None)
-    payload = fake.payload()
-    assert payload["producer"]["first_token_need"]["total"] == 4095
-    assert len(payload["results"]) == 510
-    assert payload["producer"]["restaged_points"] == ([510] if retry else [])
-    for point, result in zip(fake.built.points, payload["results"], strict=True):
-        assert result["fpms"][0]["wall_time"] == _expected_sample(point)
-    measured = payload["results"][0 if power_first else -1]["fpms"][0]
-    assert measured["power"] == artifact.unavailable_power("token_range_too_small")
-    assert sum(call.key[1] == "power" for call in fake.engine.calls) == power_shots
-
-
-@pytest.mark.parametrize("cache_mismatch", [False, True])
-def test_decode_power_driver_recorder_and_publication(tmp_path, monkeypatch, cache_mismatch):
-    import pyarrow.parquet as pq
-    from collector.fpm_forward.database import aggregate_cell, validate_formal_database_commit, write_formal_database
-
-    # FAKE TP2 engine: four 8192-token contexts, each decode step exactly 250 ms.
-    monkeypatch.setattr(sys.modules[__name__], "FAKE_DECODE_BASE_TICKS", TICKS_PER_SECOND // 4 - 4)
-    monkeypatch.setattr(sys.modules[__name__], "FAKE_DECODE_STEP_TENTHS", (1,) * 6)
-    manifest = {"schema_version": 3, "prefill": [], "decode": [{"batch_size": 4, "total_kv_read_tokens": 32768}]}
-    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
-    digest = hashlib.sha256(canonical.encode()).hexdigest()
-    fake = _start(
-        tmp_path,
-        "decode",
-        processes=2,
-        limits=_power_limits(),
-        manifest=grid.parse_points_manifest(canonical),
-        edit_header=_power_header,
-        measure_power=True,
-        prefill_graphs_replay=False,
-        execute=False,
-        faults={(1, "power", 0): "cached_off"} if cache_mismatch else None,
-        config={**FAKE_CONFIG, "points_source": "manifest"},
-        producer={
-            **FAKE_PRODUCER,
-            "tp_size": 2,
-            "attn_dp_size": 1,
-            "moe": None,
-            "points_file": {"path": "/fake/points.json", "sha256": digest},
-        },
-    )
-    fake.cell = dataclasses.replace(
-        fake.cell, topology=dataclasses.replace(fake.cell.topology, tp=2, moe_tp=2), parallel_strategy="tp"
-    )
-    monkeypatch.setattr(recorder, "time", SimpleNamespace(monotonic=fake.clock.read))
-    monkeypatch.setattr(
-        recorder,
-        "_power_energy_reader",
-        lambda: lambda: [{"gpu_uuid": f"GPU-{i}", "energy_mj": int(fake.clock.read() * 300_000)} for i in range(2)],
-    )
-    window = recorder._PowerWindow()
-    leader = fake.engine.logs[0]
-    write_batch = leader.batch
-
-    def record_power(batch, start):
-        write_batch(batch, start)
-        event = window.observe(
-            mode=batch["mode"], rids=batch["rids"], forward_iter=leader.forward_iter, out_ts=fake.clock.read()
-        )
-        if event is not None:
-            leader.write(event)
-
-    monkeypatch.setattr(leader, "batch", record_power)
-    fake.execute()
-    assert (fake.run.status, fake.run.reason) == ("complete", None)
-    fake.run.write()
-    payload = json.loads(Path(fake.rank_paths()[0]).read_text())
-    (result,) = payload["results"]
-    (fpm,) = result["fpms"]
-    assert fpm["wall_time"] == 0.25
-    power = fpm["power"]
-    if cache_mismatch:
-        assert power == artifact.unavailable_power("decode_cache_mismatch")
-    else:
-        assert power["window_s"] == 2.5
-        assert power["window_iterations"] == 10
-        assert power["gpu_energy"] == [{"gpu_uuid": f"GPU-{i}", "energy_wms": 750_000} for i in range(2)]
-    seed, tagged = [call for call in fake.engine.calls if call.key[1].startswith("power")]
-    assert seed.key[1] == "power_seed" and tagged.key[1] == "power"
-    assert seed.prompts == tagged.prompts and [len(prompt) for prompt in tagged.prompts] == [8189] * 4
-    assert seed.max_new_tokens == 1 and tagged.max_new_tokens == 18
-
-    plan = SimpleNamespace(
-        sha256="plan-sha",
-        aic_revision="test",
-        model_path="org/dense",
-        system="h200_sxm",
-        backend="sglang",
-        runtime_backend_version=POD_SGLANG_VERSION,
-        cells=(fake.cell,),
-        options=SimpleNamespace(
-            warmup_iterations=5, measure_power=True, benchmark_points_json=canonical, benchmark_points_sha256=digest
-        ),
-        capability=SimpleNamespace(
-            is_moe=False,
-            support_level="exact",
-            template_id="aic_exact:dense",
-            template_version=1,
-            aic_database_version="test",
-        ),
-    )
-    rows = aggregate_cell(plan, fake.cell, tmp_path, expected_attempt_id="attempt")
-    parquet, metadata, _ = write_formal_database(plan, rows, systems_root=tmp_path / "systems")
-    assert validate_formal_database_commit(parquet, metadata, plan)["schema_version"] == 8
-    (published,) = pq.read_table(parquet).to_pylist()
-    assert published["latency_ms"] == 250.0
-    assert published["power_w"] == (None if cache_mismatch else 300.0)
-    assert published["measurement_policy"] == "sglbench_single_sample_power_window_v1"
-
-
-# Energy-reader setup can exceed the idle gap and must stay outside the window.
-@pytest.mark.parametrize("setup_seconds", [0.0, 0.125, 0.5])
-@pytest.mark.parametrize(("step_seconds", "intervals"), [(1.5, 2), (3.0, 1)])
-def test_slow_prefill_uses_opening_shots_and_measurement_intervals(
-    tmp_path, monkeypatch, step_seconds, intervals, setup_seconds
-):
-    fake = _start(tmp_path, processes=2, execute=False)
-    run = fake.run
-    run._leaders = ["leader"]
-    run._followers = ["follower"]
-    run._plan = content.ContentPlan("0", TOKEN_LOW, TOKEN_HIGH)
-    run._first_tokens = {"restage_reserve": 8}
-    run._spare_first_tokens = 100
-    events, batches = [], []
-    headers = {
-        name: {"gpu_uuid": uuid, "ranks": {"attn_tp_rank": rank}}
-        for rank, (name, uuid) in enumerate([("leader", "GPU-a"), ("follower", "GPU-b")])
-    }
-    now = [0.0]
-    monkeypatch.setattr(recorder, "time", SimpleNamespace(monotonic=lambda: now[0]))
-
-    def initialize_energy():
-        now[0] += setup_seconds
-        return lambda: [
-            {"gpu_uuid": header["gpu_uuid"], "energy_mj": int(now[0] * 300_000)} for header in headers.values()
-        ]
-
-    monkeypatch.setattr(recorder, "_power_energy_reader", initialize_energy)
-    window = recorder._PowerWindow()
-    run.logs = SimpleNamespace(
-        poll=lambda: None,
-        forget=lambda: None,
-        faults=[],
-        headers=headers,
-        power_events=lambda _: events,
-        batches=lambda _: batches,
-    )
-
-    def generate(prompts, rids, outputs):
-        step = len(batches) + 1
-        launch = now[0] + 0.125  # FAKE idle between synchronous calls
-        now[0] = launch + step_seconds
-        batch = {
-            "mode": "EXTEND",
-            "forward_iter": step,
-            "rids": rids,
-            "out_ts": now[0],
-            "launch_ts": launch,
-            "copy_done": True,
-            "prefix_lens": [0] * 4,
-            "extend_lens": list(map(len, prompts)),
-            "extend_num_tokens": sum(map(len, prompts)),
-        }
-        batches.append(batch)
-        event = window.observe(mode="EXTEND", rids=rids, forward_iter=step, out_ts=batch["out_ts"])
-        if event is not None:
-            events.append(event)
-        return [
-            {
-                "rid": rid,
-                "prompt_tokens": len(prompt),
-                "cached_tokens": 0,
-                "completion_tokens": outputs,
-                "finish_type": "length",
-                "num_retractions": 0,
-            }
-            for rid, prompt in zip(rids, prompts, strict=True)
-        ]
-
-    point = grid.Point(1, grid.PREFILL, 4, 2048, 0)
-    power, diagnostics = run._measure_power(SimpleNamespace(generate=generate), point, point.as_dict(), step_seconds)
-
-    assert power["status"] == "measured"
-    assert power["window_iterations"] == intervals
-    assert power["window_s"] == intervals * (step_seconds + 0.125)
-    assert diagnostics["idle_s"] == intervals * 0.125
-    assert diagnostics["idle_fraction"] == 0.125 / (step_seconds + 0.125)
-    assert [entry["energy_wms"] / (1000 * power["window_s"]) for entry in power["gpu_energy"]] == [300.0] * 2
-    assert [event["forward_iter"] for event in events] == [3, 3 + intervals]
+    on_disk = _assert_failed_before_the_grid(fake, f"sglang:recorder_header_invalid: {reason}")
+    # The headers were not accepted, so the result says nothing about the engine and holds no fact row.
+    assert "engine" not in on_disk and on_disk["checks"] == []
+    assert fake.run.exit_code == 65
 
 
 UNREADABLE = {"unreadable": "RuntimeError('FAKE: not published')"}
@@ -2041,7 +2277,6 @@ def _unreadable(path: str) -> tuple:
     return path, UNREADABLE, f"the recorder could not read {path} in sched-4100.jsonl: {UNREADABLE['unreadable']}"
 
 
-_RADIX_OFF = "the radix cache is off (disable_radix_cache={v}); SGLang may have disabled it for this model"
 _HYBRID = "hybrid SWA or state-space models are not supported ({name}=true)"
 _POLICY = "schedule policy must be fcfs without priority scheduling ({name})"
 _AMD = "only NVIDIA CUDA is supported (is_hip={v}); SGLang has AMD-only admission rules"
@@ -2058,7 +2293,6 @@ STAGE_H_REJECTIONS = [
         False,
         "overlap scheduling is off (enable_overlap=false); the output time of a batch would not follow its GPU work",
     ),
-    ("checks.disable_radix_cache", True, _RADIX_OFF.format(v="true")),
     ("checks.is_hybrid_swa", True, _HYBRID.format(name="is_hybrid_swa")),
     ("checks.is_hybrid_ssm", True, _HYBRID.format(name="is_hybrid_ssm")),
     ("checks.is_mixed_chunk", True, "--enable-mixed-chunk is not supported (is_mixed_chunk=true)"),
@@ -2076,8 +2310,6 @@ STAGE_H_REJECTIONS = [
         "SGLANG_ENABLE_COLOCATED_BATCH_GEN must be unset without DP attention (input_blocker=true)",
     ),
     ("checks.is_hip", True, _AMD.format(v="true")),
-    # Only the boolean false passes: a recorder that wrote another falsy value did not write format 3.
-    ("checks.disable_radix_cache", 0, _RADIX_OFF.format(v="0")),
     ("checks.schedule_policy", "lpm", _POLICY.format(name="schedule_policy=lpm")),
     ("checks.prefill_decode_interval", 22, _INTERVAL.format(v="22")),
     ("checks.prefill_decode_interval", False, _INTERVAL.format(v="false")),
@@ -2087,12 +2319,13 @@ STAGE_H_REJECTIONS = [
     ("ranks.attn_dp_enabled", True, _OTHER_LAYOUT.format(size="1", enabled="true", planned=1)),
     ("ranks.attn_dp_size", 2, _OTHER_LAYOUT.format(size="2", enabled="false", planned=1)),
     ("ranks.pp_size", 2, "pipeline parallelism is not supported (pp_size=2)"),
-    ("sglang_version", "0.5.24", "SGLang 0.5.24 is not a tested version (tested: 0.5.22, 0.5.23)"),
     # A value the recorder could not read is never taken for an allowed one.
     _unreadable("leader"),
     _unreadable("kv_cache_stored_dtype"),
+    _unreadable("context_length"),
     _unreadable("limits.page_size"),
     _unreadable("checks.recv_skipper"),
+    _unreadable("checks.disable_radix_cache"),
 ]
 
 
@@ -2102,7 +2335,9 @@ STAGE_H_REJECTIONS = [
 def test_a_scheduler_setting_the_rules_do_not_cover_is_rejected(tmp_path, path, value, reason):
     fake = _start(tmp_path, edit_header=_edit(path, value))
     on_disk = _assert_failed_before_the_grid(fake, f"rejected: {reason}")
-    assert on_disk["producer"]["scheduler_processes"] == 1
+    # The refusal came before the headers were accepted: the result holds no engine block and no fact row.
+    assert "engine" not in on_disk and on_disk["checks"] == []
+    assert fake.run.exit_code == 64
 
 
 @pytest.mark.parametrize(
@@ -2114,14 +2349,11 @@ def test_a_scheduler_setting_the_rules_do_not_cover_is_rejected(tmp_path, path, 
         ("checks.max_new_tokens_limit", 7),
         ("checks.max_new_tokens_limit", 4096),
         ("checks.max_queued_requests", 9),
-        ("sglang_version", "0.5.22"),
         ("limits.chunked_prefill_size", None),
         ("decode_graph_sizes", []),
         ("prefill_graph_sizes", []),
-        # The driver is not told the KV-cache label of its cell, so every dtype the processes agree on passes
-        # here. The host holds it against the cell.
-        ("kv_cache_stored_dtype", "torch.bfloat16"),
-        ("kv_cache_stored_dtype", "torch.float32"),
+        # A process that sees no CUDA build of torch reports none.
+        ("host.cuda", None),
         # Ranks the checks do not use may be unreadable.
         ("ranks.attn_cp_rank", UNREADABLE),
     ],
@@ -2129,6 +2361,21 @@ def test_a_scheduler_setting_the_rules_do_not_cover_is_rejected(tmp_path, path, 
 def test_allowed_header_values_do_not_reject(tmp_path, path, value):
     fake = _start(tmp_path, "decode", edit_header=_edit(path, value), limits=_limits(1))
     assert (fake.run.status, fake.run.reason) == ("complete", None)
+    # Both checkers accept the files. Some of these values change the limits the grid is planned from, so the
+    # files are not held against a grid planned here.
+    assert fake.run.write()["status"] == "complete"
+    _contract(fake.rank_paths(), fake.pod / "benchmark_merged.json")
+    assert _gate(fake.rank_paths(), "decode").returncode == GATE_ACCEPT
+
+
+def test_a_run_on_the_other_tested_release_completes_for_a_request_that_names_it(tmp_path):
+    def other_release(document: dict) -> None:
+        document["target"]["backend_version"] = "0.5.22"
+
+    fake = _start(tmp_path, "decode", edit_header=_edit("sglang_version", "0.5.22"), edit_request=other_release)
+    on_disk = _assert_accepted(fake)
+    assert on_disk["engine"]["version"] == "0.5.22"
+    assert on_disk["checks"][0] == {"rule": "release", "verdict": "pass", "requested": "0.5.22", "resolved": "0.5.22"}
 
 
 @pytest.mark.parametrize(
@@ -2139,6 +2386,7 @@ def test_allowed_header_values_do_not_reject(tmp_path, path, value):
         ("limits.max_total_num_tokens", 1200, "max_total_num_tokens: [1184, 1200]"),
         ("limits.max_prefill_tokens", 96, "max_prefill_tokens: [80, 96]"),
         ("limits.chunked_prefill_size", None, "chunked_prefill_size: [96, null]"),
+        ("context_length", 4096, "context_length: [434, 4096]"),
         ("decode_graph_sizes", [1, 2, 4], "decode_graph_sizes: [[1, 2, 4, 8], [1, 2, 4]]"),
         ("prefill_graph_sizes", [], "prefill_graph_sizes: [[4, 8, 16, 32, 64], []]"),
         ("ranks.tp_size", 1, "tp_size: [2, 1]"),
@@ -2149,6 +2397,8 @@ def test_allowed_header_values_do_not_reject(tmp_path, path, value):
             "torch.bfloat16",
             'kv_cache_stored_dtype: ["torch.float8_e4m3fn", "torch.bfloat16"]',
         ),
+        # And a radix cache of its own.
+        ("checks.disable_radix_cache", True, "disable_radix_cache: [false, true]"),
     ],
 )
 def test_headers_that_disagree_are_rejected(tmp_path, path, value, reason):
@@ -2171,12 +2421,14 @@ def test_a_phase_without_a_feasible_point_fails_the_run(tmp_path, mode):
     # An input limit of one token admits no prompt at all.
     fake = _start(tmp_path, mode, limits=_limits(16, max_req_input_len=1))
 
-    reason = f"no feasible benchmark points for phase(s): {mode}"
-    assert (fake.run.status, fake.run.reason) == ("failed", reason)
+    reason = f"rejected: no feasible benchmark points for phase(s): {mode}"
+    assert (fake.run.status, fake.run.reason, fake.run.exit_code) == ("failed", reason, 64)
     assert fake.engine.calls == []
     on_disk = _assert_rejected(fake, "failed")
-    assert (on_disk["error"], on_disk["missing_phases"]) == (reason, [mode])
-    assert on_disk["grid_digest"] == fake.built.digest
+    # The grid exists by then: the result carries its digest and names the phase it has no point for.
+    assert (on_disk["error"], on_disk["grid"]["missing_phases"]) == (_error(reason), [mode])
+    assert (on_disk["grid"]["digest"], on_disk["grid"]["expected_points"]) == (fake.built.digest, 0)
+    assert on_disk["coverage"] == {"expected_points": 0, "completed_points": 0, "skipped_points": 0}
 
 
 @pytest.mark.parametrize(
@@ -2195,17 +2447,20 @@ def test_a_request_cap_below_the_largest_batch_is_rejected(tmp_path, overrides, 
     assert max(point.batch_size for point in fake.built.points) == 9
     assert (fake.run.status, fake.run.reason) == ("failed", f"rejected: {reason}")
     assert fake.engine.calls == []
-    # The grid exists by then: the artifact carries its digest and its size.
+    # The grid exists by then: the result carries its digest and its size.
     on_disk = _assert_rejected(fake, "failed")
-    assert on_disk["grid_digest"] == fake.built.digest
+    assert on_disk["grid"]["digest"] == fake.built.digest
     assert on_disk["coverage"]["expected_points"] == len(fake.built.points)
 
 
 def test_a_token_range_below_the_content_minimum_fails_the_run(tmp_path):
     fake = _start(tmp_path, tokens=(1000, 5095))
 
-    reason = "token_range_too_small: the token range [1000, 5095) holds 4095 ids, the content plan needs at least 4096"
-    assert (fake.run.status, fake.run.reason) == ("failed", reason)
+    reason = (
+        "sglang:token_range_too_small: the token range [1000, 5095) holds 4095 ids, the content plan needs at "
+        "least 4096"
+    )
+    assert (fake.run.status, fake.run.reason, fake.run.exit_code) == ("failed", reason, 65)
     assert fake.engine.calls == []
     _assert_rejected(fake, "failed")
 
@@ -2213,18 +2468,20 @@ def test_a_token_range_below_the_content_minimum_fails_the_run(tmp_path):
 def test_a_token_range_of_exactly_the_planned_need_is_enough(tmp_path, monkeypatch):
     # The content plan accepts a small range here, so that a small grid can fill it to the last id.
     monkeypatch.setattr(content, "MIN_VOCAB_SIZE", 16)
-    need = _start(tmp_path / "need", "prefill").payload()["producer"]["first_token_need"]
+    need = _native(_start(tmp_path / "need", "prefill").payload())["first_token_need"]
     assert need["restage_reserve"] == 4 and need["warmup_prompts"] == 1
 
     exact = _start(tmp_path / "exact", "prefill", tokens=(1000, 1000 + need["total"]))
     assert exact.run.status == "complete"
     short = _start(tmp_path / "short", "prefill", tokens=(1000, 1000 + need["total"] - 1))
-    assert short.run.reason.startswith(f"token_range_too_small: the run needs {need['total']} first tokens (")
+    assert short.run.reason.startswith(f"sglang:token_range_too_small: the run needs {need['total']} first tokens (")
     assert short.engine.calls == []
     # Without the warm-up the run needs one first token less.
     no_warmup = _start(tmp_path / "skip", "prefill", tokens=(1000, 1000 + need["total"] - 1), warmup_iterations=0)
     assert no_warmup.run.status == "complete"
-    assert no_warmup.payload()["producer"]["first_token_need"]["total"] == need["total"] - 1
+    assert _native(no_warmup.payload())["first_token_need"]["total"] == need["total"] - 1
+    # The result of such a run says that nothing was sent to warm the engine up.
+    assert no_warmup.payload()["protocol"]["warmup"] == {"iterations": 0, "prompt_tokens": None}
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -2236,7 +2493,7 @@ _OTHER_COUNT = "{wrong} of 2 request(s) report another cached count than the pla
 _ALL_BUT_LAST = ["batch_shape", "aligned_prefix", "unaligned_prompt"]
 
 SELF_TEST_FAULTS = [
-    # (call, FAKE fault, reason after "self_test_failed: ", the checks that passed before)
+    # (call, FAKE fault, reason after "sglang:self_test_failed: ", the checks that passed before)
     (FREE_BATCH_SHAPE, "split_extend", "batch_shape: " + _SPLIT, []),
     (
         FREE_BATCH_SHAPE,
@@ -2290,12 +2547,12 @@ SELF_TEST_FAULTS = [
 def test_a_failed_self_test_check_ends_the_run_before_the_sweep(tmp_path, call, fault, reason, passed):
     fake = _start(tmp_path, "prefill", faults={(0, "free", call): fault})
 
-    assert (fake.run.status, fake.run.reason) == ("failed", f"self_test_failed: {reason}")
+    assert (fake.run.status, fake.run.reason) == ("failed", f"sglang:self_test_failed: {reason}")
     # No point was staged and no later check ran.
     assert fake.sent_benchmark_ids() == {0}
     assert [made.key[2] for made in fake.engine.calls] == list(range(call + 1))
     on_disk = _assert_rejected(fake, "failed")
-    assert on_disk["producer"]["self_test"] == passed
+    assert _native(on_disk)["self_test"] == passed
     assert (on_disk["skipped_points"], on_disk["coverage"]["completed_points"]) == ([], 0)
     assert on_disk["coverage"]["expected_points"] == len(fake.built.points)
 
@@ -2329,14 +2586,14 @@ def test_an_engine_that_runs_one_request_at_a_time_passes_the_self_test_with_sin
         [2 * unit + 7],
         [unit],
     ]
-    producer = fake.payload()["producer"]
-    assert producer["self_test"] == list(driver.SELF_TEST_CHECKS)
+    native = _native(fake.payload())
+    assert native["self_test"] == list(driver.SELF_TEST_CHECKS)
     # One slot and two free prompts for the self-test, where a pair takes two slots and four free prompts.
-    pair = _start(tmp_path / "pair", mode).payload()["producer"]["first_token_need"]
+    pair = _native(_start(tmp_path / "pair", mode).payload())["first_token_need"]
     assert pair["self_test_free_prompts"] == 4
-    assert producer["first_token_need"]["self_test_free_prompts"] == 2
+    assert native["first_token_need"]["self_test_free_prompts"] == 2
     if mode == "prefill":
-        assert producer["first_token_need"]["slots"] == 1
+        assert native["first_token_need"]["slots"] == 1
 
 
 def test_a_self_test_call_that_one_request_does_not_fit_fails_in_the_words_of_one_request(tmp_path):
@@ -2344,7 +2601,7 @@ def test_a_self_test_call_that_one_request_does_not_fit_fails_in_the_words_of_on
     fake = _start(tmp_path, limits=_limits(1, max_running_requests=1, chunked_prefill_size=8))
 
     assert fake.run.reason == (
-        "self_test_failed: batch_shape: the limits of this engine do not admit one request of 16 tokens in one "
+        "sglang:self_test_failed: batch_shape: the limits of this engine do not admit one request of 16 tokens in one "
         "extend batch: chunk_budget"
     )
     assert fake.engine.calls == []
@@ -2354,7 +2611,7 @@ def test_limits_that_do_not_admit_a_self_test_call_fail_the_self_test(tmp_path):
     # A chunk budget of one cached unit holds one request of 16 tokens, not two.
     fake = _start(tmp_path, limits=_limits(1, chunked_prefill_size=16))
     assert fake.run.reason == (
-        "self_test_failed: batch_shape: the limits of this engine do not admit two requests of 16 tokens in one "
+        "sglang:self_test_failed: batch_shape: the limits of this engine do not admit two requests of 16 tokens in one "
         "extend batch: chunk_budget"
     )
     assert fake.engine.calls == []
@@ -2372,30 +2629,72 @@ def test_a_deadline_that_passes_between_two_points_gives_a_partial_run(tmp_path,
     fake = _start(tmp_path, mode, faults={(completed, stage, 0): "deadline"})
 
     assert (fake.run.status, fake.run.reason) == ("partial", "timeout")
+    assert (fake.run.stop_reason, fake.run.failure, fake.run.exit_code) == ("timeout", None, 66)
     # Nothing was sent for a point after the deadline.
     assert fake.sent_benchmark_ids() == set(range(completed + 1))
     on_disk = _assert_rejected(fake, "partial")
-    assert (on_disk["stop_reason"], on_disk["error"], on_disk["usable"]) == ("timeout", None, True)
-    assert on_disk["errors"] == [f"benchmark stopped by timeout after {completed} of {len(fake.built.points)} points"]
+    assert (on_disk["stop_reason"], on_disk["error"]) == ("timeout", None)
+    points = len(fake.built.points)
+    assert on_disk["errors"] == [f"the time budget ended the run after {completed} of {points} points"]
+    assert on_disk["coverage"] == {"expected_points": points, "completed_points": completed, "skipped_points": 0}
     assert [row["point"] for row in on_disk["results"]] == fake.built.point_dicts()[:completed]
-    assert on_disk["timing"]["benchmark_elapsed_seconds"] >= FAKE_TIMEOUT_SECONDS
+    assert on_disk["run"]["elapsed_seconds"] >= FAKE_TIMEOUT_SECONDS
     merged = json.loads((fake.pod / "benchmark_merged.json").read_text(encoding="utf-8"))
     assert (merged["artifact_type"], merged["status"], merged["valid"]) == ("merged", "partial", False)
+    assert (merged["stop_reason"], len(merged["results"])) == ("timeout", completed)
+
+
+def test_the_deadline_is_the_time_budget_of_the_request(tmp_path):
+    # FAKE: the fault moves the clock on by 10,800 s after the second point. A request with a budget above
+    # that is not cut short, and one with the budget of the fault is.
+    longer = _start(
+        tmp_path / "longer", "decode", faults={(2, "run", 0): "deadline"}, timeout_seconds=FAKE_TIMEOUT_SECONDS + 60
+    )
+    assert longer.run.status == "complete"
+    assert longer.payload()["request"]["run"]["time_budget_seconds"] == 10_860
+    exact = _start(tmp_path / "exact", "decode", faults={(2, "run", 0): "deadline"})
+    assert (exact.run.status, exact.payload()["coverage"]["completed_points"]) == ("partial", 2)
+
+
+def test_a_clock_that_reads_exactly_the_time_budget_between_two_points_ends_the_sweep(tmp_path, monkeypatch):
+    completed = 2
+    fake = _start(tmp_path, "decode", execute=False)
+    at_the_budget = fake.clock.ticks + round(FAKE_TIMEOUT_SECONDS * TICKS_PER_SECOND)
+    real = artifact.build_measurement
+
+    def build_as_the_budget_ends(record, rank_fpms):
+        # FAKE: when the second point is measured the clock reads the start of the launcher plus the time
+        # budget, to the tick.
+        if record["benchmark_id"] == completed:
+            fake.clock.ticks = at_the_budget
+        return real(record, rank_fpms)
+
+    monkeypatch.setattr(artifact, "build_measurement", build_as_the_budget_ends)
+    fake.execute()
+
+    # The clock did not move again: the reading between the two points was the budget itself, and no point
+    # starts at that reading.
+    assert fake.clock.ticks == at_the_budget
+    assert (fake.run.status, fake.run.reason, fake.sent_benchmark_ids()) == ("partial", "timeout", {0, 1, 2})
+    assert fake.payload()["coverage"]["completed_points"] == completed
 
 
 def test_the_deadline_counts_from_the_start_of_the_launcher_and_the_elapsed_time_from_execute(tmp_path):
     # FAKE: the launcher started long before the run, as it does when the engine build takes its time.
     in_time = _start(tmp_path / "in-time", "decode", started_before_seconds=FAKE_TIMEOUT_SECONDS - 1.0)
     assert in_time.run.status == "complete"
-    # The elapsed time of the artifact is the benchmark's own: the FAKE engine build is not in it.
-    elapsed = in_time.payload()["timing"]["benchmark_elapsed_seconds"]
+    # The elapsed time of the result is the benchmark's own: the FAKE engine build is not in it.
+    elapsed = in_time.payload()["run"]["elapsed_seconds"]
     assert elapsed == in_time.clock.read() - 5000.0
-    assert in_time.payload()["timing"]["measured_iteration_seconds"] < elapsed < 1.0
+    assert in_time.payload()["run"]["measured_seconds"] < elapsed < 1.0
 
-    # With the whole timeout gone before execute, the deadline has passed before the first point.
+    # With the whole budget gone before execute, the deadline has passed before the first point.
     late = _start(tmp_path / "late", "decode", started_before_seconds=FAKE_TIMEOUT_SECONDS)
     assert (late.run.status, late.run.reason, late.sent_benchmark_ids()) == ("partial", "timeout", {0})
-    assert 0.0 < late.payload()["timing"]["benchmark_elapsed_seconds"] < 1.0
+    assert 0.0 < late.payload()["run"]["elapsed_seconds"] < 1.0
+    # The grid existed by then, so the result is a partial one with its grid and no row.
+    on_disk = _assert_rejected(late, "partial")
+    assert (on_disk["results"], on_disk["grid"]["digest"]) == ([], late.built.digest)
 
 
 def test_a_deadline_that_passes_after_the_last_point_leaves_the_run_complete(tmp_path):
@@ -2404,7 +2703,7 @@ def test_a_deadline_that_passes_after_the_last_point_leaves_the_run_complete(tmp
 
     on_disk = _assert_accepted(fake)
     assert on_disk["stop_reason"] is None
-    assert on_disk["timing"]["benchmark_elapsed_seconds"] >= FAKE_TIMEOUT_SECONDS
+    assert on_disk["run"]["elapsed_seconds"] >= FAKE_TIMEOUT_SECONDS
 
 
 def test_final_prefill_measurement_finishes_when_the_deadline_passes_in_its_warm_shot(tmp_path):
@@ -2413,7 +2712,7 @@ def test_final_prefill_measurement_finishes_when_the_deadline_passes_in_its_warm
 
     on_disk = _assert_accepted(fake)
     assert on_disk["results"][-1]["point"] == fake.built.point_dicts()[-1]
-    assert on_disk["timing"]["benchmark_elapsed_seconds"] >= FAKE_TIMEOUT_SECONDS
+    assert on_disk["run"]["elapsed_seconds"] >= FAKE_TIMEOUT_SECONDS
 
 
 @pytest.mark.parametrize(
@@ -2440,14 +2739,20 @@ def test_a_batch_that_is_written_late_for_the_last_call_before_the_deadline_fail
     fake.execute()
 
     # Not a partial run: the late batch fails it, and it names no point, as a late batch at the end of a sweep.
-    assert fake.run.status == "failed"
+    assert (fake.run.status, fake.run.exit_code) == ("failed", 65)
     assert fake.run.reason.startswith(f"{reason}: a DECODE batch (seq ")
-    assert fake.run.reason.endswith(") holds requests of a call that had already been checked")
+    assert fake.run.reason.endswith(
+        ") holds requests of a call that had already been checked; the time budget of the run had passed"
+    )
     # Nothing was sent for a point after the deadline.
     assert fake.sent_benchmark_ids() == set(range(completed + 1))
     on_disk = _assert_rejected(fake, "failed")
-    # The file keeps both facts and the rows of the points that completed.
-    assert (on_disk["stop_reason"], on_disk["error"], on_disk["usable"]) == ("timeout", fake.run.reason, False)
+    # A failed result has a stop reason only when the run was told to stop. That the deadline had passed is
+    # said in the detail, and the rows of the points that completed are kept.
+    assert (on_disk["stop_reason"], on_disk["error"]) == (None, _error(fake.run.reason))
+    # The sentence at the end of the written detail is the contract's, which is the same for every backend.
+    assert driver.DEADLINE_PASSED == contract.DETAIL_TIME_BUDGET_PASSED
+    assert on_disk["error"]["detail"].endswith(f"; {contract.DETAIL_TIME_BUDGET_PASSED}")
     assert on_disk["coverage"] == {
         "expected_points": len(fake.built.points),
         "completed_points": completed,
@@ -2461,24 +2766,30 @@ def test_a_batch_that_is_written_late_for_the_last_call_before_the_deadline_fail
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def test_a_failure_recorded_before_execute_is_written_with_the_digest_of_an_empty_grid(tmp_path):
+def test_a_failure_recorded_before_execute_is_written_without_an_engine_and_a_grid_block(tmp_path):
     fake = _start(tmp_path, execute=False)
-    assert (fake.run.status, fake.run.reason) == (None, None)
+    assert (fake.run.status, fake.run.reason, fake.run.failure, fake.run.stop_reason) == (None, None, None, None)
+    with pytest.raises(RuntimeError, match="the run has no outcome yet"):
+        _ = fake.run.exit_code
 
-    fake.run.record_failure("rejected: FAKE refusal before the engine was built")
-    fake.run.record_failure("stopped: FAKE later failure")  # the first failure is kept
+    fake.run.record_failure("rejected", "FAKE refusal before the engine was built")
+    fake.run.record_failure("stopped", "FAKE later failure")  # the first failure is kept
 
     reason = "rejected: FAKE refusal before the engine was built"
-    assert (fake.run.status, fake.run.reason) == ("failed", reason)
+    assert (fake.run.status, fake.run.reason, fake.run.stop_reason) == ("failed", reason, None)
+    assert fake.run.failure == {"point": None, **_error(reason)}
+    assert fake.run.exit_code == 64
     fake.clock.advance(3 * TICKS_PER_SECOND)  # FAKE: three seconds pass before the files are written
     on_disk = _assert_rejected(fake, "failed")
     # Nothing was executed, so no benchmark time has elapsed.
-    assert on_disk["timing"] == {"benchmark_elapsed_seconds": 0.0, "measured_iteration_seconds": 0.0}
-    assert (on_disk["error"], on_disk["errors"], on_disk["grid_digest"]) == (reason, [reason], grid.grid_digest([]))
+    assert (on_disk["run"]["elapsed_seconds"], on_disk["run"]["measured_seconds"]) == (0.0, 0.0)
+    assert (on_disk["run"]["started_at"], on_disk["run"]["completed_at"]) == (FAKE_STARTED_AT, FAKE_COMPLETED_AT)
+    assert (on_disk["error"], on_disk["errors"], on_disk["stop_reason"]) == (_error(reason), [reason], None)
+    # The engine was never built: the result says what was asked and where it ran, and nothing about an engine.
+    assert {"engine", "protocol", "grid"} & set(on_disk) == set()
     assert on_disk["coverage"] == {"expected_points": 0, "completed_points": 0, "skipped_points": 0}
-    assert on_disk["config"] == {"mode": "prefill", **FAKE_CONFIG}
-    assert on_disk["producer"]["timing_source"].startswith("FAKE")
-    assert (on_disk["producer"]["scheduler_processes"], on_disk["producer"]["limits"]) == (0, None)
+    assert (on_disk["checks"], on_disk["results"], on_disk["diagnostics"]) == ([], [], [])
+    assert on_disk["environment"] == fake.settings.environment
     # A run that already holds a failure sends nothing when it is executed.
     fake.execute()
     assert fake.engine.calls == [] and fake.run.reason == reason
@@ -2486,20 +2797,94 @@ def test_a_failure_recorded_before_execute_is_written_with_the_digest_of_an_empt
         fake.execute()
 
 
+def test_a_refusal_of_the_engine_is_recorded_with_its_own_text(tmp_path):
+    fake = _start(tmp_path, execute=False)
+    fake.run.record_failure("engine_refused", "the engine build raised", "FAKE: no such model")
+
+    assert fake.run.reason == "engine_refused: the engine build raised"
+    assert fake.run.exit_code == 64
+    on_disk = _assert_rejected(fake, "failed")
+    assert on_disk["error"] == {
+        "reason": "engine_refused",
+        "detail": "the engine build raised",
+        "engine_message": "FAKE: no such model",
+    }
+
+
+@pytest.mark.parametrize(
+    ("reason", "row"),
+    [
+        (
+            "resolved_facts_mismatch",
+            {"rule": "release", "verdict": "fail", "requested": "0.5.23", "resolved": "0.5.22"},
+        ),
+        (
+            "undeclared_engine_environment",
+            {"rule": "FAKE.engine_environment", "verdict": "fail", "requested": [], "resolved": ["SGLANG_FAKE"]},
+        ),
+    ],
+)
+def test_a_row_the_launcher_failed_before_the_build_is_written_with_its_reason_for_every_rank(tmp_path, reason, row):
+    # FAKE: the launcher found the fact after the run was made and before it built an engine. Its list of rows
+    # is read when the result is built, so the row it adds then is written.
+    rows: list = []
+    fake = _start(tmp_path, "prefill", dp_size=2, checks=rows, execute=False)
+    rows.append(row)
+    fake.run.record_failure(reason, "FAKE: found before the engine was built")
+
+    text = f"{reason}: FAKE: found before the engine was built"
+    assert (fake.run.status, fake.run.reason, fake.run.stop_reason, fake.run.exit_code) == ("failed", text, None, 64)
+    _assert_rejected(fake, "failed")
+    # One file for every rank of the request, each with the row and nothing about an engine.
+    assert [Path(path).name for path in fake.rank_paths()] == ["benchmark.json", "benchmark_dp1.json"]
+    for path in fake.rank_paths():
+        on_disk = json.loads(Path(path).read_text(encoding="utf-8"))
+        assert (on_disk["checks"], on_disk["error"]) == ([row], _error(text))
+        assert {"engine", "protocol", "grid"} & set(on_disk) == set()
+
+
+@pytest.mark.parametrize(
+    ("arguments", "error", "message"),
+    [
+        # The words of a failure are the contract's shared ones and SGLang's own; the detail is another argument.
+        (("rejected: FAKE one text",), ValueError, "reason must be a shared reason word of the contract or sglang:"),
+        (("recorder_fault", "FAKE"), ValueError, "reason must be a shared reason word of the contract or sglang:"),
+        (("sglang:two words", "FAKE"), ValueError, "reason must be a shared reason word of the contract or sglang:"),
+        ((None,), ValueError, "reason must be a shared reason word of the contract or sglang:"),
+        (("rejected", ""), TypeError, "detail must be a str that is not empty, or None, got ''"),
+        (("rejected", 7), TypeError, "detail must be a str that is not empty, or None, got 7"),
+        (("rejected", "FAKE", b"x"), TypeError, "engine_message must be a str that is not empty, or None"),
+        (("engine_refused", "FAKE"), ValueError, "the reason 'engine_refused' needs the engine's text"),
+    ],
+)
+def test_record_failure_refuses_what_is_no_failure_of_a_result(tmp_path, arguments, error, message):
+    fake = _start(tmp_path, execute=False)
+    with pytest.raises(error, match=message):
+        fake.run.record_failure(*arguments)
+    assert fake.run.status is None
+    # A word of a point and one of SGLang's own are reasons too.
+    fake.run.record_failure("sglang:recorder_fault")
+    assert (fake.run.reason, fake.run.exit_code) == ("sglang:recorder_fault", 65)
+
+
 @pytest.mark.parametrize("mode", ["prefill", "decode"])
 def test_a_failure_recorded_after_execute_fails_a_complete_run_and_keeps_its_rows(tmp_path, mode):
     fake = _start(tmp_path, mode)
     assert fake.run.status == "complete"
 
-    fake.run.record_failure("stopped: FAKE signal after the sweep")
+    fake.run.record_failure("stopped", "FAKE signal after the sweep")
 
+    # A run that was told to stop failed, and its stop reason says so.
     assert (fake.run.status, fake.run.reason) == ("failed", "stopped: FAKE signal after the sweep")
+    assert (fake.run.stop_reason, fake.run.exit_code) == ("signal", 65)
     on_disk = _assert_rejected(fake, "failed")
+    assert (on_disk["stop_reason"], on_disk["error"]) == ("signal", _error("stopped: FAKE signal after the sweep"))
     points = len(fake.built.points)
     assert on_disk["coverage"] == {"expected_points": points, "completed_points": points, "skipped_points": 0}
     assert [row["fpms"][0]["wall_time"] for row in on_disk["results"]] == [
         _expected_sample(point) for point in fake.built.points
     ]
+    assert {"engine", "protocol", "grid"} <= set(on_disk)
 
 
 @pytest.mark.parametrize("stop", ["system_exit", "keyboard_interrupt"])
@@ -2515,102 +2900,276 @@ def test_a_stop_raised_by_the_engine_passes_through_execute(tmp_path, stop):
     assert (fake.run.status, fake.run.reason) == (None, None)
     with pytest.raises(RuntimeError, match="the run has no outcome yet"):
         fake.run.payloads()
-    fake.run.record_failure("stopped: FAKE SystemExit from an engine call")
+    fake.run.record_failure("stopped", "FAKE SystemExit from an engine call")
     on_disk = _assert_rejected(fake, "failed")
-    # The stop names no point, and the rows of the points before it are kept.
-    assert (on_disk["error"], on_disk["skipped_points"]) == ("stopped: FAKE SystemExit from an engine call", [])
+    # The stop names no point, and the rows of the points before it are kept beside the facts of the engine.
+    assert on_disk["error"] == _error("stopped: FAKE SystemExit from an engine call")
+    assert (on_disk["stop_reason"], on_disk["skipped_points"], on_disk["diagnostics"]) == ("signal", [], [])
     assert on_disk["coverage"]["completed_points"] == victim.benchmark_id - 1
-    # The elapsed time ends where execute was left, not where the artifact was built.
-    elapsed = on_disk["timing"]["benchmark_elapsed_seconds"]
+    assert [row["rule"] for row in on_disk["checks"]] == [
+        row["rule"] for row in rules.fact_checks(fake.settings.request, on_disk["engine"])
+    ]
+    # The elapsed time ends where execute was left, not where the result was built.
+    elapsed = on_disk["run"]["elapsed_seconds"]
     fake.clock.advance(TICKS_PER_SECOND)
-    assert fake.payload()["timing"]["benchmark_elapsed_seconds"] == elapsed
+    assert fake.payload()["run"]["elapsed_seconds"] == elapsed
+
+
+@pytest.mark.parametrize(
+    ("mode", "stage", "fault", "after"),
+    [
+        ("prefill", "meas", "stop", "the meas call of benchmark_id={id}"),
+        ("prefill", "seed", "stop", "the seed call of benchmark_id={id}"),
+        ("decode", "run", "stop", "the run call of benchmark_id={id}"),
+        # A call that a stop cut short is no finding about the engine: the stop is reported, not the call.
+        (
+            "decode",
+            "run",
+            "stop_raise",
+            "the run call of benchmark_id={id}, which raised RuntimeError: FAKE engine failure during a stop",
+        ),
+    ],
+)
+def test_a_stop_the_engine_reports_after_a_call_ends_the_run_with_the_points_measured_so_far(
+    tmp_path, mode, stage, fault, after
+):
+    victim = _victim(_plan_only(tmp_path, mode))
+    fake = _start(tmp_path, mode, faults={(victim.benchmark_id, stage, 0): fault})
+
+    detail = "the run was told to stop; the engine said so after " + after.format(id=victim.benchmark_id)
+    assert (fake.run.status, fake.run.reason) == ("failed", f"stopped: {detail}")
+    assert (fake.run.stop_reason, fake.run.exit_code) == ("signal", 65)
+    # Nothing was sent after the call the stop was found after, and the engine was asked after every call.
+    assert fake.engine.calls[-1].key == (victim.benchmark_id, stage, 0)
+    assert fake.engine.stop_questions == len(fake.engine.calls)
+    on_disk = _assert_rejected(fake, "failed")
+    # A stop is no finding about the point that was being staged: the failure names none.
+    assert (on_disk["status"], on_disk["stop_reason"], on_disk["error"]) == (
+        "failed",
+        "signal",
+        _error(f"stopped: {detail}"),
+    )
+    assert on_disk["diagnostics"] == []
+    assert on_disk["coverage"] == {
+        "expected_points": len(fake.built.points),
+        "completed_points": victim.benchmark_id - 1,
+        "skipped_points": 0,
+    }
+    assert [row["point"] for row in on_disk["results"]] == fake.built.point_dicts()[: victim.benchmark_id - 1]
+    # The result of a run that was stopped after the build holds the engine block and the rows of its facts.
+    assert on_disk["checks"] == rules.fact_checks(fake.settings.request, on_disk["engine"])
+
+
+def test_a_stop_during_the_self_test_is_written_with_the_engine_block_and_no_rows(tmp_path):
+    fake = _start(tmp_path, "decode", faults={(0, "free", FREE_BATCH_SHAPE): "stop"})
+
+    reason = "stopped: the run was told to stop; the engine said so after the free call"
+    assert (fake.run.status, fake.run.reason, len(fake.engine.calls)) == ("failed", reason, 1)
+    on_disk = _assert_rejected(fake, "failed")
+    assert (on_disk["stop_reason"], on_disk["results"]) == ("signal", [])
+    assert {"engine", "protocol", "grid"} <= set(on_disk)
+    assert on_disk["checks"] == rules.fact_checks(fake.settings.request, on_disk["engine"])
+
+
+def test_the_engine_is_asked_for_a_stop_after_every_call_and_must_answer_with_a_bool(tmp_path):
+    complete = _start(tmp_path / "complete", "agg")
+    assert complete.run.status == "complete"
+    assert complete.engine.stop_questions == len(complete.engine.calls) > 20
+
+    # An engine object whose answer is no bool is a fault of the caller, not a stop.
+    fake = _start(tmp_path / "answer", "prefill", faults={(0, "free", FREE_BATCH_SHAPE): "stop_answer"})
+    assert fake.run.reason == ("internal_error: TypeError: engine.stop_requested() must return a bool, got 'yes'")
+    assert (fake.run.stop_reason, fake.run.exit_code, len(fake.engine.calls)) == (None, 70, 1)
 
 
 def test_an_unexpected_exception_is_recorded_as_an_internal_error(tmp_path, monkeypatch):
     fake = _start(tmp_path, "prefill", execute=False)
     real = artifact.build_fpm
 
-    def fake_build_fpm(record, rank, wall_time, extra=None, *, power=None):
+    def fake_build_fpm(record, rank, samples, *, scheduled_requests, extra=None):
         if record["benchmark_id"] == 3:
             raise ZeroDivisionError("FAKE bug")
-        return real(record, rank, wall_time, extra=extra, power=power)
+        return real(record, rank, samples, scheduled_requests=scheduled_requests, extra=extra)
 
     monkeypatch.setattr(artifact, "build_fpm", fake_build_fpm)
     fake.execute()
 
     # The text starts with the reason, so a caller can tell an internal error by it; the point that was being
-    # staged is named at the end and is not listed as a failed point.
+    # staged is named at the end and is not recorded as a failed point.
     reason = "internal_error: ZeroDivisionError: FAKE bug (while staging benchmark_id=3)"
-    assert (fake.run.status, fake.run.reason) == ("failed", reason)
+    assert (fake.run.status, fake.run.reason, fake.run.exit_code) == ("failed", reason, 70)
     assert max(fake.sent_benchmark_ids()) == 3
     on_disk = _assert_rejected(fake, "failed")
-    assert (on_disk["error"], on_disk["skipped_points"]) == (reason, [])
+    assert (on_disk["error"], on_disk["skipped_points"], on_disk["diagnostics"]) == (_error(reason), [], [])
     assert on_disk["coverage"]["completed_points"] == 2
 
 
+def _without(key: str):
+    def edit(parts: dict) -> None:
+        del parts[key]
+
+    return edit
+
+
+def _with(path: str, value):
+    """An edit of the launcher's parts: set ``parts[a][b] = value`` for ``path`` "a.b"."""
+
+    def edit(parts: dict) -> None:
+        *parents, last = path.split(".")
+        target = parts
+        for key in parents:
+            target = target[key]
+        target[last] = value
+
+    return edit
+
+
 @pytest.mark.parametrize(
-    ("overrides", "reason"),
+    ("options", "reason"),
     [
         (
             {"expected_scheduler_processes": 0},
             "internal_error: ValueError: settings.expected_scheduler_processes must be >= 1, got 0",
         ),
-        ({"timeout_seconds": 0}, "internal_error: ValueError: settings.timeout_seconds must be finite and > 0, got 0"),
+        (
+            {"log_wait_seconds": -1.0},
+            "internal_error: ValueError: settings.log_wait_seconds must be finite and >= 0, got -1.0",
+        ),
+        (
+            {"content_source": "FAKE"},
+            "internal_error: ValueError: settings.content_source must be one of ('seeded_token_ids', "
+            "'dataset_text_chains'), got 'FAKE'",
+        ),
+        # The source of the prompts and the pool the run is given must say the same.
+        (
+            {"content_source": "dataset_text_chains"},
+            "internal_error: TypeError: settings.content_source names dataset text, and execute was given no text pool",
+        ),
+        ({"checks": None}, "internal_error: TypeError: settings.checks must be a list, got NoneType"),
+        ({"diagnostics": ()}, "internal_error: TypeError: settings.diagnostics must be a list, got tuple"),
+        ({"engine": None}, "internal_error: TypeError: settings.engine must be a dict, got NoneType"),
+        # A run that reaches execute has an engine, and the launcher hands over all its parts of the block.
+        (
+            {"edit_parts": _without("argv")},
+            "internal_error: ValueError: settings.engine must have exactly the keys ['build', 'argv', 'kv_cache', "
+            "'model', 'native'], got ['build', 'kv_cache', 'model', 'native']",
+        ),
+        (
+            {"edit_parts": _with("kv_cache.stored_dtype", "torch.bfloat16")},
+            "internal_error: ValueError: settings.engine['kv_cache'] must have exactly the key 'argument', got "
+            "['argument', 'stored_dtype']",
+        ),
+        (
+            {"edit_parts": _with("model", None)},
+            "internal_error: TypeError: settings.engine['model'] must be a dict, got NoneType",
+        ),
+        # The keys of the native block the driver writes are not the launcher's to give.
+        (
+            {"edit_parts": _with("native.limits", {})},
+            "internal_error: ValueError: settings.engine['native'] may not contain ['limits']: the driver writes "
+            "these keys",
+        ),
     ],
 )
-def test_a_bad_setting_is_recorded_as_an_internal_error_before_any_request(tmp_path, overrides, reason):
-    fake = _start(tmp_path, **overrides)
-    assert (fake.run.status, fake.run.reason) == ("failed", reason)
+def test_a_bad_setting_is_recorded_as_an_internal_error_before_any_request(tmp_path, options, reason):
+    fake = _start(tmp_path, **options)
+    assert (fake.run.status, fake.run.reason, fake.run.exit_code) == ("failed", reason, 70)
     assert fake.engine.calls == []
+    on_disk = _assert_failed_before_the_grid(fake, reason)
+    assert "engine" not in on_disk
 
 
-def test_a_block_that_is_not_json_fails_at_the_dry_build_before_any_request(tmp_path):
-    fake = _start(tmp_path, producer={**FAKE_PRODUCER, "handle": object()})
-
-    assert fake.run.status == "failed"
-    assert fake.run.reason.startswith("internal_error: TypeError: producer is not JSON data: ")
+def test_a_text_pool_for_a_run_that_was_set_up_for_seeded_ids_is_an_internal_error(tmp_path):
+    fake = _start_text(tmp_path, content_source="seeded_token_ids")
+    assert fake.run.reason == (
+        "internal_error: TypeError: settings.content_source names seeded token ids, and execute was given a text pool"
+    )
     assert fake.engine.calls == []
-    # The failed artifact is written without the launcher's two blocks and says so.
-    on_disk = _assert_rejected(fake, "failed")
-    assert on_disk["config"] == {"mode": "prefill"}
-    assert on_disk["producer"]["omitted_launcher_blocks"] == fake.run.reason.removeprefix("internal_error: ")
-    assert "timing_source" not in on_disk["producer"]
-    assert on_disk["producer"]["limits"] == fake.limits.as_dict()
 
 
 @pytest.mark.parametrize(
-    ("overrides", "start"),
+    ("edit", "error", "message"),
     [
-        ({"config": None}, "internal_error: TypeError: settings.config must be a dict, got NoneType"),
+        # What the contract's reader refuses, in its words: the key path first.
         (
-            {"producer": {"page_size": 64}},
-            "internal_error: ValueError: settings.producer may not contain ['page_size']",
+            lambda document: document["run"].update(time_budget_seconds=0),
+            ValueError,
+            r"^request\.run\.time_budget_seconds",
         ),
-        ({"producer": {"nan": float("nan")}}, "internal_error: ValueError: producer is not JSON data: "),
+        (
+            lambda document: document["workload"].update(phases=["decode", "prefill"]),
+            ValueError,
+            r"^request\.workload\.phases",
+        ),
+        (lambda document: document["target"]["model"].pop("path"), ValueError, r"^request\.target\.model"),
+        (lambda document: document["run"].update(FAKE_key=1), ValueError, r"^request\.run: unknown key"),
+        # An output path that names no file.
+        (lambda document: document["run"].update(output_path="/results/"), ValueError, "output_path"),
     ],
 )
-def test_a_block_the_artifact_refuses_fails_at_the_dry_build(tmp_path, overrides, start):
-    fake = _start(tmp_path, **overrides)
-    assert fake.run.reason.startswith(start), fake.run.reason
+def test_the_constructor_raises_for_a_request_no_result_can_be_written_for(tmp_path, edit, error, message):
+    with pytest.raises(error, match=message):
+        _start(tmp_path, execute=False, edit_request=edit)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error", "message"),
+    [
+        ({"run_id": 7}, TypeError, "settings.run_id must be a str, got int"),
+        ({"run_id": ""}, ValueError, "run_id must be non-empty and use only "),
+        # The barest failed result must pass the contract validator: these are its refusals.
+        ({"request_sha256": "FAKE"}, ValueError, r"^result\.run\.request_sha256"),
+        ({"started_at_utc": None}, ValueError, r"^result\.run\.started_at"),
+        ({"environment": {"retired_set": []}}, ValueError, r"^result\.environment"),
+        ({"environment": None}, ValueError, r"^result\.environment: must be an object, got null"),
+    ],
+)
+def test_the_constructor_raises_for_settings_the_barest_failed_result_cannot_carry(tmp_path, overrides, error, message):
+    with pytest.raises(error, match=message):
+        _start(tmp_path, execute=False, **overrides)
+    with pytest.raises(TypeError, match="settings must be a RunSettings record, got dict"):
+        driver.BenchmarkRun({}, tmp_path, started_at=0.0)
+
+
+def test_a_block_that_is_not_json_fails_at_the_dry_build_before_any_request(tmp_path):
+    fake = _start(tmp_path, edit_parts=_with("build.handle", object()))
+
+    assert fake.run.status == "failed"
+    assert fake.run.reason.startswith("internal_error: TypeError: engine is not JSON data: ")
     assert fake.engine.calls == []
-    assert "omitted_launcher_blocks" in _assert_rejected(fake, "failed")["producer"]
-
-
-def test_write_leaves_the_launcher_blocks_out_when_they_cannot_be_written(tmp_path):
-    fake = _start(tmp_path, "decode")
-    assert fake.run.status == "complete"
-    fake.settings.producer["engine_shutdown_error"] = RuntimeError("FAKE: not JSON")
-
+    # The failed result is written without the three blocks, which are what could not be written, and says so.
     on_disk = _assert_rejected(fake, "failed")
     text = fake.run.reason.removeprefix("internal_error: ")
-    assert text.startswith("TypeError: producer is not JSON data: ")
-    assert (on_disk["config"], on_disk["producer"]["omitted_launcher_blocks"]) == ({"mode": "decode"}, text)
-    assert len(on_disk["results"]) == len(fake.built.points)
+    assert {"engine", "protocol", "grid"} & set(on_disk) == set()
+    assert on_disk["diagnostics"] == [
+        {"kind": "blocks_omitted", "blocks": ["results", "engine", "protocol", "grid"], "error": text}
+    ]
+    # The rows of the facts check are kept: they are the driver's own.
+    assert [row["verdict"] for row in on_disk["checks"]] == ["pass"] * 8
 
 
-def test_write_leaves_the_rows_out_when_no_artifact_can_hold_them(tmp_path):
-    # FAKE: a kept sample that is longer than the whole run. No artifact with that row can be built, with or
-    # without the launcher blocks, so the failed artifact is written without rows and the pod has its reason.
+@pytest.mark.parametrize(
+    ("edit", "start"),
+    [
+        (_with("build.nan", float("nan")), "internal_error: ValueError: engine is not JSON data: "),
+        # What the contract validator refuses in the launcher's parts of the engine block.
+        (_with("argv", "--model-path /fake"), "internal_error: ValueError: result.engine.argv"),
+        (_with("model.FAKE_key", 1), "internal_error: ValueError: result.engine.model"),
+        (_with("model.dtype", 7), "internal_error: ValueError: result.engine.model.dtype"),
+    ],
+)
+def test_a_block_the_result_refuses_fails_at_the_dry_build(tmp_path, edit, start):
+    fake = _start(tmp_path, edit_parts=edit)
+    assert fake.run.reason.startswith(start), fake.run.reason
+    assert fake.engine.calls == []
+    on_disk = _assert_rejected(fake, "failed")
+    assert [entry["kind"] for entry in on_disk["diagnostics"]] == ["blocks_omitted"]
+    assert "engine" not in on_disk
+
+
+def test_write_leaves_the_rows_out_when_no_result_can_hold_them(tmp_path):
+    # FAKE: a kept sample that is longer than the whole run. No result with that row can be built, so the
+    # failed result is written without rows and the pod has its reason.
     fake = _start(tmp_path, "prefill")
     assert fake.run.status == "complete"
     for fpm in fake.run._measurements[0]["rank_fpms"].values():
@@ -2619,9 +3178,80 @@ def test_write_leaves_the_rows_out_when_no_artifact_can_hold_them(tmp_path):
     on_disk = _assert_rejected(fake, "failed")
     text = fake.run.reason.removeprefix("internal_error: ")
     assert text.startswith("ValueError: the measured steps sum to ")
-    assert (on_disk["error"], on_disk["results"]) == (fake.run.reason, [])
+    assert (on_disk["error"], on_disk["results"]) == (_error(fake.run.reason), [])
     assert on_disk["coverage"]["completed_points"] == 0
-    assert on_disk["producer"]["omitted_launcher_blocks"] == text
+    assert on_disk["diagnostics"] == [{"kind": "blocks_omitted", "blocks": ["results"], "error": text}]
+    # What the run was is still there: only the rows went.
+    assert {"engine", "protocol", "grid"} <= set(on_disk)
+    assert fake.run.exit_code == 70
+
+
+def test_write_leaves_the_rows_and_the_blocks_out_when_the_engine_block_cannot_be_written(tmp_path):
+    # FAKE: the launcher adds something to its native block after the sweep that is no JSON data, as the text
+    # of an exception object would be. A row cannot stand without the engine block, so both go.
+    fake = _start(tmp_path, "decode")
+    assert fake.run.status == "complete"
+    fake.settings.engine["native"]["engine_shutdown_error"] = RuntimeError("FAKE: not JSON")
+
+    on_disk = _assert_rejected(fake, "failed")
+    text = fake.run.reason.removeprefix("internal_error: ")
+    assert text.startswith("TypeError: engine is not JSON data: ")
+    assert (on_disk["error"], on_disk["results"]) == (_error(fake.run.reason), [])
+    assert {"engine", "protocol", "grid"} & set(on_disk) == set()
+    assert on_disk["diagnostics"] == [
+        {"kind": "blocks_omitted", "blocks": ["results", "engine", "protocol", "grid"], "error": text}
+    ]
+    assert [row["verdict"] for row in on_disk["checks"]] == ["pass"] * 8
+
+
+def test_write_keeps_a_failed_point_in_the_detail_when_the_rows_are_left_out(tmp_path):
+    victim = _victim(_plan_only(tmp_path, "prefill"))
+    fake = _start(tmp_path, "prefill", faults={(victim.benchmark_id, "meas", 0): "raise"})
+    assert fake.run.failure["point"] == victim.as_dict()
+    for fpm in fake.run._measurements[0]["rank_fpms"].values():
+        fpm["wall_time"] = 10.0
+
+    on_disk = _assert_rejected(fake, "failed")
+    # The failed point is the one after the last row, so it cannot be recorded as a point without the rows.
+    # The failure keeps its words and names its point in the detail.
+    detail = f"benchmark_id={victim.benchmark_id}: RuntimeError: FAKE engine failure"
+    assert on_disk["error"] == {"reason": "engine_call_failed", "detail": detail, "engine_message": None}
+    assert fake.run.reason == f"engine_call_failed: {detail}"
+    assert (on_disk["results"], [entry["kind"] for entry in on_disk["diagnostics"]]) == ([], ["blocks_omitted"])
+    assert on_disk["diagnostics"][0]["error"].startswith("ValueError: the measured steps sum to ")
+
+
+def test_write_ends_with_the_barest_failed_result_when_the_launcher_rows_cannot_be_written(tmp_path):
+    # FAKE: a row of the launcher's facts check that is no JSON data. It stands in every result but the barest.
+    fake = _start(tmp_path, "decode")
+    assert fake.run.status == "complete"
+    fake.settings.checks.append({"rule": "FAKE", "verdict": "pass", "requested": object(), "resolved": None})
+
+    on_disk = _assert_rejected(fake, "failed")
+    assert fake.run.exit_code == 70
+    assert on_disk["error"]["reason"] == "internal_error"
+    first, _, rest = on_disk["error"]["detail"].partition("; the run had failed with: ")
+    assert first.startswith("TypeError: checks is not JSON data: ")
+    assert rest == f"internal_error: {first}"
+    assert (on_disk["checks"], on_disk["results"]) == ([], [])
+    assert {"engine", "protocol", "grid"} & set(on_disk) == set()
+    assert on_disk["diagnostics"] == [
+        {
+            "kind": "blocks_omitted",
+            "blocks": ["results", "engine", "protocol", "grid", "checks", "diagnostics"],
+            "error": first,
+        }
+    ]
+
+
+def test_write_raises_what_is_no_refusal_of_a_result_and_writes_nothing_twice(tmp_path):
+    fake = _start(tmp_path, "prefill")
+    (fake.pod / "benchmark.json").mkdir()  # FAKE: a directory stands where the file of rank 0 goes
+
+    with pytest.raises(OSError):
+        fake.run.write()
+    with pytest.raises(RuntimeError, match="write was already called for this run and did not finish"):
+        fake.run.write()
 
 
 def test_write_writes_once(tmp_path, monkeypatch):
@@ -2631,7 +3261,8 @@ def test_write_writes_once(tmp_path, monkeypatch):
     before = (path.stat().st_ino, path.read_bytes())
 
     # A failure recorded afterwards, as a late signal would, does not reach the files.
-    fake.run.record_failure("stopped: FAKE signal after the write")
+    fake.run.record_failure("stopped", "FAKE signal after the write")
+    fake.run.add_diagnostic({"kind": "FAKE_late_entry"})
     calls = []
     monkeypatch.setattr(artifact, "write_artifacts", lambda *args: calls.append(args))
     second = fake.run.write()
@@ -2640,8 +3271,422 @@ def test_write_writes_once(tmp_path, monkeypatch):
     assert calls == [] and (path.stat().st_ino, path.read_bytes()) == before
     # The run keeps the outcome that was written.
     assert (fake.run.status, fake.run.reason, fake.payload()["status"]) == ("complete", None, "complete")
+    assert fake.payload()["diagnostics"] == []
     second["paths"].clear()  # the returned dict is the caller's
     assert fake.run.write() == first
+
+
+def test_a_run_without_an_outcome_is_written_as_failed(tmp_path):
+    fake = _start(tmp_path, execute=False)
+
+    written = fake.run.write()
+
+    reason = "internal_error: the result files were written before the run had an outcome"
+    assert (written["status"], fake.run.reason) == ("failed", reason)
+    (on_disk,) = _contract(fake.rank_paths())
+    assert on_disk["error"] == _error(reason)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The request and the facts check
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _assert_facts_mismatch(fake: _FakeRun, detail: str, failed: list[str]) -> dict:
+    """The run ended on its facts: no request was sent, and the result holds the engine block and the rows."""
+    reason = f"resolved_facts_mismatch: {detail}"
+    assert (fake.run.status, fake.run.reason) == ("failed", reason)
+    assert (fake.run.stop_reason, fake.run.exit_code) == (None, 64)
+    assert fake.engine.calls == []
+    on_disk = _assert_rejected(fake, "failed")
+    assert (on_disk["error"], on_disk["errors"]) == (_error(reason), [reason])
+    # The facts are checked before the grid is planned.
+    assert "engine" in on_disk and "grid" not in on_disk and "protocol" not in on_disk
+    assert on_disk["checks"] == rules.fact_checks(fake.settings.request, on_disk["engine"])
+    assert [row["rule"] for row in on_disk["checks"] if row["verdict"] == "fail"] == failed
+    assert on_disk["results"] == []
+    return on_disk
+
+
+def _request_limit(name: str, value):
+    def edit(document: dict) -> None:
+        document["engine"]["limits"][name] = value
+
+    return edit
+
+
+@pytest.mark.parametrize(
+    ("options", "detail", "failed"),
+    [
+        # SGLang can switch its radix cache off for a model when it builds the scheduler; only the header says so.
+        (
+            {"edit_header": _edit("checks.disable_radix_cache", True)},
+            "kv_cache.prefix_cache: the radix cache is off (disable_radix_cache=true); SGLang may have disabled it "
+            "for this model",
+            ["kv_cache.prefix_cache"],
+        ),
+        # The dtype every KV pool stored is held against the KV-cache label of the request.
+        (
+            {"edit_header": _edit("kv_cache_stored_dtype", "torch.bfloat16")},
+            "kv_cache.stored_dtype: the label 'fp8' stands for the stored dtype 'torch.float8_e4m3fn'",
+            ["kv_cache.stored_dtype"],
+        ),
+        (
+            {"edit_header": _edit("kv_cache_stored_dtype", "torch.float32")},
+            "kv_cache.stored_dtype: the label 'fp8' stands for the stored dtype 'torch.float8_e4m3fn'",
+            ["kv_cache.stored_dtype"],
+        ),
+        # The release every scheduler process reports is held against the release of the request.
+        (
+            {"edit_header": _edit("sglang_version", "0.5.22")},
+            "release: SGLang 0.5.22 is installed, the cell is for 0.5.23",
+            ["release"],
+        ),
+        # And against the tested releases, by the same rule: the driver has no list of its own to refuse a
+        # header by, so the result of such a run holds the row and the engine block.
+        (
+            {"edit_header": _edit("sglang_version", "0.5.24")},
+            "release: SGLang 0.5.24 is not a tested version (tested: 0.5.22, 0.5.23)",
+            ["release"],
+        ),
+        # The limits of a rank, whole and together with SGLang's own.
+        (
+            {"edit_request": _request_limit("context_length", 4096)},
+            "limits.context_length: the value of a rank must equal the requested one",
+            ["limits.context_length"],
+        ),
+        (
+            {"edit_request": _request_limit("max_num_seqs", 8)},
+            "limits.max_num_seqs: a rank must run at most the requested number of requests",
+            ["limits.max_num_seqs"],
+        ),
+        # The FAKE limits hold a chunk size of 96 and a prefill budget of 80: a request for 96 finds one of them.
+        (
+            {"edit_request": _request_limit("max_num_batched_tokens", 96)},
+            "limits.prefill_token_budget: the value of a rank must equal the requested one",
+            ["limits.prefill_token_budget"],
+        ),
+        (
+            {"edit_request": _request_limit("max_num_batched_tokens", 64)},
+            "limits.max_num_batched_tokens: the value of a rank must equal the requested one; "
+            "limits.prefill_token_budget: the value of a rank must equal the requested one",
+            ["limits.max_num_batched_tokens", "limits.prefill_token_budget"],
+        ),
+        # What the launcher resolved: the argument of the KV cache, the expert layers, the sizes.
+        (
+            {"edit_parts": _with("kv_cache.argument", None)},
+            "kv_cache.argument: SGLang's resolved kv_cache_dtype is not the name of a dtype",
+            ["kv_cache.argument"],
+        ),
+        (
+            {"edit_parts": _with("native.tp_size", 2)},
+            "layout: tp_size must be 1, SGLang resolved 2",
+            ["layout"],
+        ),
+    ],
+    ids=lambda value: value[0] if isinstance(value, list) else None,
+)
+def test_a_fact_the_engine_resolved_otherwise_ends_the_run_before_any_request(tmp_path, options, detail, failed):
+    fake = _start(tmp_path, "decode", **options)
+    on_disk = _assert_facts_mismatch(fake, detail, failed)
+    # The engine block is the one the run would have measured with.
+    assert _native(on_disk)["limits"] == fake.limits.as_dict()
+    assert _native(on_disk)["self_test"] == [] and _native(on_disk)["first_token_need"] is None
+
+
+def test_a_cap_of_running_requests_that_sglang_lowered_is_a_row_and_a_diagnostic_and_no_mismatch(tmp_path):
+    # SGLang lowers an explicit cap of running requests to what the KV pool allows. The run goes on with the
+    # lower cap, and its decode batch axis ends there.
+    fake = _start(tmp_path, "decode", edit_request=_request_limit("max_num_seqs", 64))
+
+    assert max(point.batch_size for point in fake.built.points) == 9
+    on_disk = _assert_accepted(fake)
+    row = {
+        "rule": "limits.max_num_seqs",
+        "verdict": "adjusted",
+        "requested": 64,
+        "resolved": 9,
+        "detail": "SGLang lowered the cap of running requests; the decode batch axis ends at the lower cap",
+    }
+    assert on_disk["checks"][-1] == row
+    assert [entry["verdict"] for entry in on_disk["checks"][:-1]] == ["pass"] * 7
+    assert on_disk["diagnostics"] == [{"kind": "engine_limit_reduced", **row}]
+    assert on_disk["engine"]["limits"]["max_num_seqs"] == 9
+
+
+def test_a_request_that_names_no_limit_has_no_limit_row(tmp_path):
+    def no_limits(document: dict) -> None:
+        del document["engine"]["limits"]
+
+    fake = _start(tmp_path, "prefill", edit_request=no_limits)
+    on_disk = _assert_accepted(fake)
+    assert [row["rule"] for row in on_disk["checks"]] == [
+        "release",
+        "layout",
+        "model.has_expert_layers",
+        "kv_cache.argument",
+        "kv_cache.prefix_cache",
+        "kv_cache.stored_dtype",
+    ]
+
+
+def test_a_request_for_both_token_budgets_passes_when_the_engine_resolved_both(tmp_path):
+    limits = _limits(1, max_prefill_tokens=96)
+    fake = _start(tmp_path, "prefill", limits=limits, edit_request=_request_limit("max_num_batched_tokens", 96))
+    on_disk = _assert_accepted(fake)
+    assert [(row["rule"], row["verdict"], row["resolved"]) for row in on_disk["checks"][-2:]] == [
+        ("limits.max_num_batched_tokens", "pass", 96),
+        ("limits.prefill_token_budget", "pass", 96),
+    ]
+
+
+def test_the_rows_of_the_launcher_stand_before_the_rows_of_the_driver_and_none_twice(tmp_path):
+    # FAKE: the launcher checked two facts before it built the engine. One of them the driver finds again from
+    # the headers, with the same values; that row is written once.
+    release = {"rule": "release", "verdict": "pass", "requested": "0.5.23", "resolved": "0.5.23"}
+    before = {"rule": "FAKE.before_the_build", "verdict": "pass", "requested": 1, "resolved": 1}
+    fake = _start(tmp_path, "prefill", checks=[before, release])
+
+    on_disk = _assert_accepted(fake)
+    assert on_disk["checks"][:2] == [before, release]
+    assert [row["rule"] for row in on_disk["checks"][2:]] == [
+        "layout",
+        "model.has_expert_layers",
+        "kv_cache.argument",
+        "kv_cache.prefix_cache",
+        "kv_cache.stored_dtype",
+        "limits.context_length",
+        "limits.max_num_seqs",
+    ]
+
+
+def test_a_layout_the_engine_resolved_otherwise_than_the_request_names_it_is_rejected(tmp_path):
+    # The fact row of the layout compares SGLang's own sizes and holds the expert tensor-parallel size of the
+    # request against nothing. The six sizes of the result are held to the request as well.
+    def other_expert_tp(document: dict) -> None:
+        document["target"]["layout"]["moe_tp"] = 2
+
+    fake = _start(tmp_path, "prefill", dp_size=2, edit_request=other_expert_tp)
+
+    resolved = {"tp": 1, "pp": 1, "dp": 2, "cp": 1, "moe_tp": 1, "moe_ep": 2}
+    reason = (
+        f"rejected: SGLang resolved the layout {resolved} and the request names {resolved | {'moe_tp': 2}}; "
+        "they differ in moe_tp"
+    )
+    assert (fake.run.status, fake.run.reason, fake.run.exit_code) == ("failed", reason, 64)
+    assert fake.engine.calls == []
+    on_disk = _assert_rejected(fake, "failed")
+    assert {row["verdict"] for row in on_disk["checks"]} == {"pass"}
+    assert "engine" in on_disk and "grid" not in on_disk
+
+
+def test_sizes_that_are_no_layout_of_a_cell_are_rejected(tmp_path):
+    fake = _start(tmp_path, "prefill", processes=3, edit_parts=_with("native.attn_dp_size", 2))
+    assert fake.run.reason == (
+        "rejected: the sizes SGLang resolved are not the layout of a cell: tp_size 3 is not a multiple of "
+        "attn_dp_size 2"
+    )
+    on_disk = _assert_failed_before_the_grid(fake, fake.run.reason)
+    assert "engine" not in on_disk
+
+
+@pytest.mark.parametrize(
+    ("edit", "reason"),
+    [
+        # The capability table of SGLang's rules, asked for the request as the launcher asks it.
+        (
+            lambda document: document["measurement"].update(clock="gpu"),
+            "rejected: measurement.clock = gpu is not supported: an SGLang run times a step on the clock of the "
+            "scheduler process",
+        ),
+        (
+            lambda document: document["state"].update(decode_context="synthetic"),
+            None,
+        ),
+        (
+            lambda document: document["engine"].update(environment={"SGLANG_ENABLE_COLOCATED_BATCH_GEN": "1"}),
+            "rejected: SGLANG_ENABLE_COLOCATED_BATCH_GEN must be unset without DP attention",
+        ),
+        # The content of the run is held to the word of the request.
+        (
+            lambda document: document["content"].update(source="dataset_text"),
+            "rejected: the request asks for the content 'dataset_text' and the run was set up for 'seeded_token_ids'",
+        ),
+    ],
+)
+def test_a_request_the_rules_refuse_is_rejected_before_the_headers_are_waited_for(tmp_path, edit, reason):
+    def with_blocks(document: dict) -> None:
+        document.setdefault("state", {})
+        document.setdefault("content", {})
+        edit(document)
+
+    fake = _start(tmp_path, "decode", headers=False, edit_request=with_blocks)
+
+    assert fake.run.status == "failed" and fake.run.reason.startswith("rejected: ")
+    if reason is not None:
+        assert fake.run.reason == reason
+    # The refusal came before anything was read or sent: no header was waited for.
+    assert (fake.clock.sleeps, fake.engine.calls, fake.run.exit_code) == (0, [], 64)
+    on_disk = _assert_failed_before_the_grid(fake, fake.run.reason)
+    assert "engine" not in on_disk and on_disk["checks"] == []
+
+
+def test_seeded_ids_for_a_model_with_expert_layers_are_rejected_before_any_request(tmp_path):
+    # The request leaves the content to the backend, and the run was set up for seeded ids. A model with expert
+    # layers is measured with dataset text, so no measured result could carry this run's protocol block.
+    fake = _start(tmp_path, "prefill", dp_size=2, seeded=True)
+
+    assert fake.run.reason == (
+        "rejected: native SGLang rank artifact of a MoE plan did not send dataset text: expected "
+        "protocol.content.source 'dataset_text', found 'seeded_token_ids'"
+    )
+    assert (fake.engine.calls, fake.run.exit_code) == ([], 64)
+    on_disk = _assert_rejected(fake, "failed")
+    # The grid was planned by then; the result holds what the run would have been.
+    assert {"engine", "protocol", "grid"} <= set(on_disk)
+    assert on_disk["protocol"]["content"]["source"] == "seeded_token_ids"
+
+
+@pytest.mark.parametrize("clock", ["host", "auto"])
+def test_the_timing_block_names_the_host_clock_for_every_word_a_request_can_ask_for(tmp_path, clock):
+    fake = _start(tmp_path, "prefill", edit_request=lambda document: document["measurement"].update(clock=clock))
+    on_disk = _assert_accepted(fake)
+    # ``auto`` resolves to the host clock, and the status says that no GPU time stands beside the wall time.
+    assert on_disk["protocol"]["timing"] == {
+        "metric": "wall_time",
+        "clock": "host",
+        "requested": clock,
+        "status": "unavailable",
+        "reason": driver.TIMING_REASON,
+    }
+
+
+def test_the_label_of_the_request_is_the_worker_id_of_every_step_record(tmp_path):
+    fake = _start(tmp_path, "decode", edit_request=lambda document: document["run"].update(label="FAKE-label-7"))
+    assert fake.run.status == "complete"
+    assert {row["fpms"][0]["worker_id"] for row in fake.payload()["results"]} == {"FAKE-label-7"}
+
+
+def test_the_seed_and_the_state_words_of_the_request_are_written_into_the_protocol_block(tmp_path):
+    def edit(document: dict) -> None:
+        document["content"] = {"seed": "FAKE-seed-7"}
+        document["state"] = {"prefill_prefix": "real", "decode_context": "auto"}
+
+    fake = _start(tmp_path / "asked", "agg", edit_request=edit)
+    default = _start(tmp_path / "default", "agg")
+
+    on_disk = _assert_accepted(fake)
+    assert on_disk["protocol"]["content"]["seed"] == "FAKE-seed-7"
+    # Each word is echoed beside what the run resolved for it, which is real state for both.
+    resolved = {"resolved": "real", "method": "radix_cache_seed", "reason": None}
+    assert on_disk["protocol"]["state"] == {
+        "prefill_prefix": {"requested": "real", **resolved},
+        "decode_context": {"requested": "auto", **resolved},
+    }
+    assert default.payload()["protocol"]["content"]["seed"] == "0"
+    # The seed is the seed of the prompts: the same calls carry other token ids.
+    assert [call.rids for call in fake.engine.calls] == [call.rids for call in default.engine.calls]
+    assert [call.prompts for call in fake.engine.calls] != [call.prompts for call in default.engine.calls]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# diagnostics[]
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def test_a_host_value_the_recorder_could_not_read_is_null_in_the_engine_block_and_has_a_diagnostic(tmp_path):
+    def unreadable_torch(index: int, header: dict) -> dict:
+        header["host"]["torch"] = dict(UNREADABLE)
+        header["host"]["cuda"] = None
+        return header
+
+    fake = _start(tmp_path, "prefill", edit_header=unreadable_torch)
+
+    on_disk = _assert_accepted(fake)
+    # The value that could not be read is null and has its entry; a null the recorder wrote has none.
+    assert on_disk["engine"]["host"] == {**FAKE_HOST, "torch": None, "cuda": None}
+    assert on_disk["diagnostics"] == [
+        {"kind": "host_value_unreadable", "name": "torch", "error": UNREADABLE["unreadable"]}
+    ]
+
+
+def test_the_entries_of_the_launcher_and_of_add_diagnostic_are_written_once_each(tmp_path):
+    shutdown = {"kind": "FAKE_engine_shutdown", "seconds": 1.5}
+    fake = _start(tmp_path, "prefill", diagnostics=[shutdown], execute=False)
+
+    notice = driver.pool_cut_diagnostic(["FAKE notice, line 1", "FAKE notice, line 2"])
+    assert notice == {"kind": "kv_pool_cut", "lines": ["FAKE notice, line 1", "FAKE notice, line 2"]}
+    fake.execute(on_grid=lambda: fake.run.add_diagnostic(notice))
+    fake.run.add_diagnostic(notice)  # an entry the run already holds is not added again
+    fake.run.add_diagnostic(dict(shutdown))  # nor one the launcher's list holds
+    late = {"kind": "FAKE_after_the_sweep", "nested": {"values": [1, None, "x"]}}
+    fake.run.add_diagnostic(late)
+    late["nested"]["values"].append("changed afterwards")  # the entry was copied
+    # Two entries are one when they are written as the same JSON, whatever the order of their keys: ``1`` and
+    # ``true`` are two.
+    fake.run.add_diagnostic({"kind": "FAKE_count", "value": 1})
+    fake.run.add_diagnostic({"value": 1, "kind": "FAKE_count"})
+    fake.run.add_diagnostic({"kind": "FAKE_count", "value": True})
+
+    on_disk = _assert_accepted(fake)
+    assert on_disk["diagnostics"] == [
+        shutdown,
+        notice,
+        {"kind": "FAKE_after_the_sweep", "nested": {"values": [1, None, "x"]}},
+        {"kind": "FAKE_count", "value": 1},
+        {"kind": "FAKE_count", "value": True},
+    ]
+    assert [type(entry["value"]) for entry in on_disk["diagnostics"][3:]] == [int, bool]
+
+
+@pytest.mark.parametrize(
+    ("entry", "error", "message"),
+    [
+        (["kind"], TypeError, "a diagnostics entry must be a dict with a kind that is a str"),
+        ({"lines": []}, TypeError, "a diagnostics entry must be a dict with a kind that is a str"),
+        ({"kind": 7}, TypeError, "a diagnostics entry must be a dict with a kind that is a str"),
+        ({"kind": ""}, TypeError, "a diagnostics entry must be a dict with a kind that is a str"),
+        ({"kind": "FAKE", "value": object()}, TypeError, "a diagnostics entry must be JSON data: "),
+        ({"kind": "FAKE", "value": float("nan")}, TypeError, "a diagnostics entry must be JSON data: "),
+        ({"kind": "FAKE", 1: "x"}, TypeError, "a diagnostics entry must be JSON data with a str for every key"),
+        # The entries of the retired names are made from the environment record, one for every name.
+        (
+            {"kind": "retired_environment_name", "name": "FAKE"},
+            ValueError,
+            "the entries of the retired names are made from the environment record",
+        ),
+    ],
+)
+def test_add_diagnostic_refuses_what_is_no_entry(tmp_path, entry, error, message):
+    fake = _start(tmp_path, execute=False)
+    with pytest.raises(error, match=message):
+        fake.run.add_diagnostic(entry)
+
+
+@pytest.mark.parametrize("lines", [[], ["FAKE line", 7], "FAKE line", iter(())])
+def test_the_pool_cut_entry_needs_the_lines_of_the_notice(lines):
+    with pytest.raises(TypeError, match="the lines of the pool-cut notice must be a list of str that is not empty"):
+        driver.pool_cut_diagnostic(lines)
+    # Any iterable of lines is taken.
+    assert driver.pool_cut_diagnostic(iter(["FAKE line"])) == {"kind": "kv_pool_cut", "lines": ["FAKE line"]}
+
+
+@pytest.mark.parametrize("executed", [False, True])
+def test_every_retired_name_of_the_environment_record_has_its_entry_in_every_result(tmp_path, executed):
+    # FAKE: the pod was started with two of the retired names, which the pod entry point does not read.
+    retired = contract.RETIRED_ENV_NAMES[:2]
+    pod_environment = {retired[1]: "FAKE", "FAKE_OTHER": "1", retired[0]: "FAKE"}
+    # The launcher may hand the same entries over; each name still has one entry.
+    given = [contract.retired_name_diagnostic(retired[0])]
+    fake = _start(tmp_path, "prefill", pod_environment=pod_environment, diagnostics=given, execute=executed)
+    assert fake.settings.environment["retired_set"] == sorted(retired)
+
+    if not executed:
+        fake.run.record_failure("rejected", "FAKE refusal before the engine was built")
+        on_disk = _assert_rejected(fake, "failed")
+    else:
+        on_disk = _assert_accepted(fake)
+    assert on_disk["diagnostics"] == [{"kind": "retired_environment_name", "name": name} for name in sorted(retired)]
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -2730,25 +3775,6 @@ def test_recorder_logs_read_only_what_was_appended_and_keep_a_half_written_line_
     ]
 
 
-@pytest.mark.parametrize("version,leader,accepted", [(4, True, True), (4, False, False), (3, True, False)])
-def test_recorder_logs_accept_power_lines_only_from_format_four_leaders(tmp_path, version, leader, accepted):
-    name = "sched-123.jsonl"
-    event = {"type": "power", "event": "open", "run": "pw-decode-run", "forward_iter": 3}
-    records = [{"type": "header", "format": version, "leader": leader}, event]
-    (tmp_path / name).write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
-
-    logs = driver.RecorderLogs(tmp_path)
-    logs.poll()
-
-    assert logs.power_events(name) == ([event] if accepted else [])
-    assert bool(logs.faults) is not accepted
-    assert logs.batches(name) == []
-    logs.forget()
-    assert logs.power_events(name) == []
-    logs.poll()
-    assert logs.power_events(name) == []
-
-
 def test_recorder_logs_list_fault_lines_and_everything_that_is_not_a_line_of_the_format(tmp_path):
     logs = driver.RecorderLogs(tmp_path)
     good = tmp_path / "sched-1.jsonl"
@@ -2781,7 +3807,7 @@ def test_recorder_logs_list_fault_lines_and_everything_that_is_not_a_line_of_the
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Additions proposed by the review
+# The leader's log, a follower's faults and late batches
 # ---------------------------------------------------------------------------------------------------------------
 
 
@@ -2804,7 +3830,9 @@ def test_the_leader_is_found_by_its_header_and_not_by_the_order_of_the_files(tmp
 def test_a_fault_line_in_a_follower_log_fails_the_point(tmp_path):
     victim = _victim(_plan_only(tmp_path, "prefill", processes=2))
     fake = _start(tmp_path, "prefill", processes=2, faults={(victim.benchmark_id, "meas", 0): "follower_fault_line"})
-    _assert_point_failed(fake, victim, "recorder_fault: sched-4101.jsonl: process_batch_result: FAKE recorder fault")
+    _assert_point_failed(
+        fake, victim, "sglang:recorder_fault: sched-4101.jsonl: process_batch_result: FAKE recorder fault"
+    )
 
 
 @pytest.mark.parametrize(
@@ -2853,17 +3881,21 @@ def test_a_text_run_of_a_small_grid_passes_the_validator_and_the_gate(tmp_path, 
     # Every cached count the fake engine's cache model reported was the planned one, although every FAKE
     # conversation starts with the same five ids: no point was staged twice.
     on_disk = _assert_accepted(fake)
-    producer = on_disk["producer"]
-    assert producer["restaged_points"] == []
+    native = _native(on_disk)
+    assert native["restaged_points"] == []
 
-    # The producer block names the source, the dataset and the pool beside what a seeded run writes.
+    # The protocol block names the source and the dataset, with the record of the file as it was given, and
+    # the native block the pool, beside what a seeded run writes.
     pool = fake.text_pool
-    assert producer["content"] == {
-        "source": "dataset_text_chains",
+    assert on_disk["protocol"]["content"] == {
+        "source": "dataset_text",
         "seed": "0",
+        "identity": "sglbench-content-v1",
         "token_range": [TOKEN_LOW, TOKEN_HIGH],
-        "issued": producer["content"]["issued"],
         "dataset": FAKE_DATASET,
+    }
+    assert native["content"] == {
+        "issued": native["content"]["issued"],
         "pool": {
             "id_range": [TOKEN_LOW, TOKEN_HIGH],
             "conversations": 64,
@@ -2877,16 +3909,16 @@ def test_a_text_run_of_a_small_grid_passes_the_validator_and_the_gate(tmp_path, 
         "dataset_text_chains",
         "seeded_token_ids",
     )
-    seeded_keys = set(_start(tmp_path / "seeded", mode, page_size).payload()["producer"])
-    assert set(producer) == seeded_keys
-    # The ``kvwarm`` block of a decode or agg artifact names the dataset with Dynamo's four keys; a prefill
-    # artifact has no such block.
-    if mode == "prefill":
-        assert "kvwarm" not in on_disk
-    else:
-        assert on_disk["kvwarm"] == {**SEEDED_KVWARM, "dataset": FAKE_KVWARM_DATASET}
-        merged = json.loads((fake.pod / "benchmark_merged.json").read_text(encoding="utf-8"))
-        assert merged["kvwarm"] == on_disk["kvwarm"]
+    seeded = _start(tmp_path / "seeded", mode, page_size).payload()
+    assert set(native) == set(_native(seeded)) and set(on_disk) == set(seeded)
+    # The cached state of a text run is real as that of a seeded run is, and its rows say so alike.
+    assert on_disk["protocol"]["state"] == seeded["protocol"]["state"]
+    assert [(row["state"], row["state_method"]) for row in on_disk["results"]] == [
+        (row["state"], row["state_method"]) for row in seeded["results"]
+    ]
+    # The merged file names the dataset as the rank file does.
+    merged = json.loads((fake.pod / "benchmark_merged.json").read_text(encoding="utf-8"))
+    assert merged["protocol"] == on_disk["protocol"]
     # A prompt that is one slot prefix or one free prompt is text after its first token.
     free = [call for call in fake.engine.calls if call.key[0] == 0]
     whole = [free[number] for number in (FREE_BATCH_SHAPE, FREE_UNALIGNED_SEED, FREE_SEVEN_TOKEN_RUN, FREE_WARMUP)]
@@ -2927,11 +3959,12 @@ def test_a_text_pool_that_is_not_deeper_than_the_longest_prompt_fails_before_any
 
     fake = _start_text(tmp_path / "shallow", mode, text_pool=pool_of(need))
     reason = f"content_too_shallow: the text pool holds {need} tokens and the longest prompt needs {need}"
-    assert (fake.run.status, fake.run.reason) == ("failed", reason)
+    assert (fake.run.status, fake.run.reason, fake.run.exit_code) == ("failed", reason, 65)
     assert fake.engine.calls == []
     on_disk = _assert_rejected(fake, "failed")
     # The grid exists by then.
     assert on_disk["coverage"]["expected_points"] == len(fake.built.points)
+    assert on_disk["grid"]["digest"] == fake.built.digest
 
     # One token more is enough: every chain can then give the longest prompt and the token after it.
     deep = _start_text(tmp_path / "deep", mode, text_pool=pool_of(need + 1))
@@ -2950,11 +3983,11 @@ def test_a_text_run_with_a_pool_wider_than_the_token_range_sends_the_ids_outside
 
     # Every cached count the fake engine's cache model reported was the planned one: no point was staged twice.
     on_disk = _assert_accepted(fake)
-    producer = on_disk["producer"]
-    assert producer["restaged_points"] == []
-    assert producer["content"]["token_range"] == [TOKEN_LOW, TOKEN_HIGH]
+    native = _native(on_disk)
+    assert native["restaged_points"] == []
+    assert on_disk["protocol"]["content"]["token_range"] == [TOKEN_LOW, TOKEN_HIGH]
     # The pool's own range is written beside the token range, which it holds.
-    assert producer["content"]["pool"] == {
+    assert native["content"]["pool"] == {
         "id_range": [0, TOKEN_HIGH + 8],
         "conversations": 65,
         "tokens": sum(len(row) for row in _fake_conversations()),
@@ -2969,14 +4002,122 @@ def test_a_text_run_with_a_pool_wider_than_the_token_range_sends_the_ids_outside
     assert sent_outside and sent_outside <= outside
 
 
+def test_a_text_run_needs_the_pool_and_the_record_of_its_dataset_together(tmp_path):
+    fake = _start(tmp_path, execute=False)
+    low, high = fake.tokens
+    with pytest.raises(TypeError, match="text_pool and dataset must be given together: text_pool was given"):
+        fake.run.execute(fake.engine, token_low=low, token_high=high, text_pool=_fake_pool())
+    with pytest.raises(TypeError, match="text_pool and dataset must be given together: dataset was given"):
+        fake.run.execute(fake.engine, token_low=low, token_high=high, dataset=dict(FAKE_DATASET))
+    with pytest.raises(TypeError, match="dataset must have the keys .*, it has no \\['sha256'\\]"):
+        record = {key: value for key, value in FAKE_DATASET.items() if key != "sha256"}
+        fake.run.execute(fake.engine, token_low=low, token_high=high, text_pool=_fake_pool(), dataset=record)
+    # None of them started the run.
+    assert (fake.run.status, fake.engine.calls) == (None, [])
+
+
+_NOT_A_SHA256 = r"dataset\['sha256'\] must be the 64 lower-case hexadecimal digits of a SHA-256, got "
+_NOT_A_COUNT = r"dataset\['conversations'\] must be a whole number of at least 1, got "
+_NOT_A_POOL_NAME = r"dataset\['collection_pool'\] must be a text that is not empty, got "
+_NOT_A_PATH = r"dataset\['path'\] must be a text that is not empty, got "
+_NOT_AN_ADDRESS = r"dataset\['url'\] must be None or a text that is not empty, got "
+_NOT_A_FOLDER = r"dataset\['cache_dir'\] must be None or a text that is not empty, got "
+_NOT_A_BOOL = r"dataset\['downloaded'\] must be a bool, got "
+
+# name -> (what is given as the record of the dataset, the message of the refusal)
+BAD_DATASET_RECORDS = {
+    "a-path": (FAKE_DATASET["path"], r"dataset must be a dict, got str$"),
+    "path-missing": (
+        {key: value for key, value in FAKE_DATASET.items() if key != "path"},
+        r"dataset must have the keys .*, it has no \['path'\]$",
+    ),
+    # The content module writes seven keys, and the result takes the record as it is.
+    "an-eighth-key": (
+        {**FAKE_DATASET, "cache_dir": None, "FAKE_key": 1},
+        r"dataset may have the keys .*'cache_dir'\) only, it has \['FAKE_key'\]$",
+    ),
+    "path-empty": ({**FAKE_DATASET, "path": ""}, _NOT_A_PATH + "''$"),
+    "path-no-text": ({**FAKE_DATASET, "path": None}, _NOT_A_PATH + "None$"),
+    "sha256-one-digit-short": (
+        {**FAKE_DATASET, "sha256": "0123456789abcdef" * 3 + "0123456789abcde"},
+        _NOT_A_SHA256 + r"'(0123456789abcdef){3}0123456789abcde'$",
+    ),
+    "sha256-upper-case": ({**FAKE_DATASET, "sha256": "0123456789ABCDEF" * 4}, _NOT_A_SHA256),
+    "sha256-no-text": ({**FAKE_DATASET, "sha256": None}, _NOT_A_SHA256 + "None$"),
+    "conversations-zero": ({**FAKE_DATASET, "conversations": 0}, _NOT_A_COUNT + "0$"),
+    "conversations-a-bool": ({**FAKE_DATASET, "conversations": True}, _NOT_A_COUNT + "True$"),
+    "conversations-a-text": ({**FAKE_DATASET, "conversations": "67"}, _NOT_A_COUNT + "'67'$"),
+    "collection-pool-empty": ({**FAKE_DATASET, "collection_pool": ""}, _NOT_A_POOL_NAME + "''$"),
+    "collection-pool-no-text": ({**FAKE_DATASET, "collection_pool": None}, _NOT_A_POOL_NAME + "None$"),
+    # The three other keys: an address and a folder are None or a text, and whether the file was fetched is
+    # a bool and no value that only counts as one.
+    "url-empty": ({**FAKE_DATASET, "url": ""}, _NOT_AN_ADDRESS + "''$"),
+    "url-no-text": ({**FAKE_DATASET, "url": 5}, _NOT_AN_ADDRESS + "5$"),
+    "cache-dir-empty": ({**FAKE_DATASET, "cache_dir": ""}, _NOT_A_FOLDER + "''$"),
+    "cache-dir-no-text": ({**FAKE_DATASET, "cache_dir": 5}, _NOT_A_FOLDER + "5$"),
+    "downloaded-a-text": ({**FAKE_DATASET, "downloaded": "yes"}, _NOT_A_BOOL + "'yes'$"),
+    "downloaded-a-number": ({**FAKE_DATASET, "downloaded": 0}, _NOT_A_BOOL + "0$"),
+    "downloaded-none": ({**FAKE_DATASET, "downloaded": None}, _NOT_A_BOOL + "None$"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(BAD_DATASET_RECORDS))
+def test_a_bad_dataset_record_is_refused_before_the_run_starts(tmp_path, name):
+    record, message = BAD_DATASET_RECORDS[name]
+    fake = _start_text(tmp_path, execute=False)
+    low, high = fake.tokens
+    with pytest.raises(TypeError, match=f"^{message}"):
+        fake.run.execute(fake.engine, token_low=low, token_high=high, text_pool=fake.text_pool, dataset=record)
+    assert (fake.run.status, fake.engine.calls) == (None, [])
+
+
+def test_a_dataset_record_with_the_seven_keys_of_the_content_module_is_written_as_it_is(tmp_path):
+    record = {**FAKE_DATASET, "cache_dir": "/fake/cache/fpm_datasets"}
+    fake = _start_text(tmp_path, dataset=record)
+    assert fake.run.status == "complete"
+    assert fake.payload()["protocol"]["content"]["dataset"] == record
+
+
+# FAKE: an address that resolves nowhere and a folder that does not exist.
+_FAKE_DATASET_ADDRESS = "https://datasets.fake.invalid/FAKE/FAKE_conversations.json"
+_FAKE_DATASET_FOLDER = "/fake/cache/fpm_datasets"
+# The three other keys in the forms the content module writes them for a local file, for a file an earlier run
+# left in the cache folder and for a file this run fetched (sglbench_content.py ``resolve_dataset``), and a
+# record without the three.
+GOOD_DATASET_RECORDS = {
+    "a-local-file": {**FAKE_DATASET, "url": None, "downloaded": False, "cache_dir": None},
+    "a-cached-file": {
+        **FAKE_DATASET,
+        "url": _FAKE_DATASET_ADDRESS,
+        "downloaded": False,
+        "cache_dir": _FAKE_DATASET_FOLDER,
+    },
+    "a-fetched-file": {
+        **FAKE_DATASET,
+        "url": _FAKE_DATASET_ADDRESS,
+        "downloaded": True,
+        "cache_dir": _FAKE_DATASET_FOLDER,
+    },
+    "the-four-keys-alone": {key: FAKE_DATASET[key] for key in ("path", "sha256", "collection_pool", "conversations")},
+}
+
+
+@pytest.mark.parametrize("name", sorted(GOOD_DATASET_RECORDS))
+def test_a_dataset_record_in_a_form_the_content_module_writes_is_taken(tmp_path, name):
+    record = GOOD_DATASET_RECORDS[name]
+    fake = _start_text(tmp_path, dataset=record)
+    assert fake.run.status == "complete"
+    assert fake.payload()["protocol"]["content"]["dataset"] == record
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Attention-DP ranks: balanced calls, every check per rank, the ranks held against each other
 # ---------------------------------------------------------------------------------------------------------------
 
 # Under FAKE DP attention the second FAKE process is the leader of rank 1.
 RANK_1_LOG = "sched-4101.jsonl"
-_PLACEMENT = "dp_rank_placement_mismatch"
-_STEP = "dp_ranks_out_of_step"
+_PLACEMENT = "sglang:dp_rank_placement_mismatch"
+_STEP = "sglang:dp_ranks_out_of_step"
 _STEPS_DIFFER = _STEP + ": batch 1 of {of} (EXTEND) ran in the steps [{step}, {step1}], one forward_iter per rank"
 _TOKENS_DIFFER = (
     _STEP + ": batch 1 of {of} (EXTEND) in step {step} has the global_num_tokens {tokens}, one list per rank; "
@@ -3021,94 +4162,50 @@ def _line_of(fake: _FakeRun, rank: int, rid: str) -> dict:
     return next(line for line in fake.rank_lines(rank) if rid in line["rids"])
 
 
-def _assert_ranks_accepted(fake: _FakeRun) -> list[dict]:
-    """A complete run with several attention-DP ranks: write it, then both checkers accept every rank file.
-
-    Returns the rank files as they are on disk, in rank order.
-    """
-    built = fake.built
-    size = fake.dp_size
-    assert (fake.run.status, fake.run.reason) == ("complete", None)
-    written = fake.run.write()
-    rank_paths = fake.rank_paths()
-    merged_path = fake.pod / "benchmark_merged.json"
-    assert written == {"status": "complete", "paths": [*rank_paths, str(merged_path)]}
-    assert sorted(path.name for path in fake.pod.glob("benchmark*")) == sorted(
-        [*(Path(path).name for path in rank_paths), merged_path.name]
-    )
-    on_disk = [json.loads(Path(path).read_text(encoding="utf-8")) for path in rank_paths]
-    assert on_disk == fake.run.payloads()
-    for rank, payload in enumerate(on_disk):
-        assert (payload["status"], payload["valid"], payload["usable"]) == ("complete", True, True)
-        assert payload["dp"] == {"size": size, "rank": rank}
-        assert payload["coverage"] == {
-            "expected_points": len(built.points),
-            "completed_points": len(built.points),
-            "skipped_points": 0,
-        }
-        assert (payload["run_id"], payload["grid_digest"]) == (FAKE_RUN_ID, built.digest)
-        for point, row, group in zip(built.points, payload["results"], payload["iteration_groups"], strict=True):
-            # A row holds the record of its own rank: the rank's FAKE sample, and the batch size and the token
-            # counts of ONE rank, which are the point's.
-            (fpm,) = row["fpms"]
-            assert row["point"] == point.as_dict()
-            assert (fpm["dp_rank"], fpm["wall_time"], fpm["worker_id"]) == (
-                rank,
-                _expected_sample(point, rank),
-                FAKE_WORKER_ID,
-            )
-            assert fpm["scheduled_requests"] == artifact.scheduled_requests(point.as_dict())
-            if point.phase == grid.DECODE:
-                assert fpm[artifact.DECODE_STEPS_KEY] == _expected_steps(point)
-            # A group holds the record of every rank, and its time is the slowest rank's.
-            assert [entry["dp_rank"] for entry in group["rank_results"]] == list(range(size))
-            assert group["rank_results"][rank]["fpms"] == [fpm]
-            assert group["wall_time"] == max(_expected_sample(point, other) for other in range(size))
-        # Every rank file carries the same groups and the same facts of the run.
-        assert payload["iteration_groups"] == on_disk[0]["iteration_groups"]
-        assert payload["producer"] == on_disk[0]["producer"]
-    merged = json.loads(merged_path.read_text(encoding="utf-8"))
-    assert (merged["artifact_type"], merged["rank_files"]) == ("merged", rank_paths)
-    assert merged["dp"]["source_ranks"] == list(range(size))
-    if fake.settings.mode != grid.AGG:
-        collection = _validate(fake.cell, fake.root)
-        assert [measurement.point for measurement in collection.points] == built.point_dicts()
-        assert [measurement.rank_wall_times for measurement in collection.points] == [
-            tuple((rank, _expected_sample(point, rank)) for rank in range(size)) for point in built.points
-        ]
-        assert (collection.runtime_run_id, collection.runtime_grid_digest) == (FAKE_RUN_ID, built.digest)
-    gate = _gate(rank_paths, fake.settings.mode)
-    assert gate.returncode == GATE_ACCEPT, gate.stderr
-    return on_disk
-
-
 def _assert_not_staged_again(fake: _FakeRun) -> None:
-    assert fake.run.payloads()[0]["producer"]["restaged_points"] == []
+    assert _native(fake.run.payloads()[0])["restaged_points"] == []
     assert {parts["attempt"] for parts in fake.sent() if parts["benchmark_id"]} == {0}
 
 
 @pytest.mark.parametrize("page_size", [1, 64])
 @pytest.mark.parametrize("mode", ["prefill", "decode", "agg"])
 def test_a_complete_run_with_two_ranks_passes_the_validator_and_the_gate(tmp_path, mode, page_size):
+    # A cell with several ranks is a cell of a model with expert layers, whose prompts are dataset text; the
+    # run with one rank it is held against is a text run on the same FAKE pool.
     fake = _start(tmp_path / "two", mode, page_size, dp_size=2)
-    single = _start(tmp_path / "one", mode, page_size)
+    single = _start_text(tmp_path / "one", mode, page_size)
 
     built = fake.built
     # The grid is a grid of per-rank points: the one a run without DP attention plans from the same limits.
     assert built.points == single.built.points and len(built.points) >= 8
     on_disk = _assert_ranks_accepted(fake)
 
-    # The producer block says how the stages were sent. Its other keys are those of a run with one rank.
-    producer, one_rank = on_disk[0]["producer"], single.payload()["producer"]
-    assert producer["staging"] == "balanced_batch_call" and one_rank["staging"] == "one_batch_call"
-    assert (producer["scheduler_processes"], producer["recorder_format"]) == (2, 3)
-    assert set(producer) == set(one_rank)
-    assert (producer["limits"], producer["self_test"]) == (fake.limits.as_dict(), list(driver.SELF_TEST_CHECKS))
-    assert producer["restaged_points"] == []
+    # The native block says how the stages were sent. Its other keys are those of a run with one rank.
+    native, one_rank = _native(on_disk[0]), _native(single.payload())
+    assert native["staging"] == "balanced_batch_call" and one_rank["staging"] == "one_batch_call"
+    assert (native["scheduler_processes"], native["recorder_format"]) == (2, 3)
+    assert set(native) == set(one_rank)
+    assert (native["limits"], native["self_test"]) == (fake.limits.as_dict(), list(driver.SELF_TEST_CHECKS))
+    assert native["restaged_points"] == []
     # The first-token need is the need of one rank, and the plan issued it once for each of the two.
-    assert producer["first_token_need"] == one_rank["first_token_need"]
-    issued, issued_by_one = producer["content"]["issued"], one_rank["content"]["issued"]
+    assert native["first_token_need"] == one_rank["first_token_need"]
+    issued, issued_by_one = native["content"]["issued"], one_rank["content"]["issued"]
     assert issued == {key: 2 * value for key, value in issued_by_one.items()}
+    # The layout is the one of the request, a rank's limits are those of the run with one rank, and the result
+    # names how the ranks were released together and the variable that was declared for it.
+    assert on_disk[0]["engine"]["layout"] == {
+        **{"tp": 1, "pp": 1, "dp": 2, "cp": 1, "moe_tp": 1, "moe_ep": 2},
+        **{"dp_size": 2, "dp_rank": 0},
+    }
+    assert on_disk[0]["engine"]["limits"] == single.payload()["engine"]["limits"]
+    assert on_disk[0]["protocol"]["ranks"] == {"alignment": "engine_blocker"}
+    assert single.payload()["protocol"]["ranks"] == {"alignment": None}
+    assert "engine_blocker" in contract.RANK_ALIGNMENTS
+    assert on_disk[0]["environment"] == {
+        "retired_set": [],
+        "engine": {"SGLANG_ENABLE_COLOCATED_BATCH_GEN": {"value": "1"}},
+        "declared": {"SGLANG_ENABLE_COLOCATED_BATCH_GEN": "1"},
+    }
 
     # Every call is balanced: twice the requests of the same call of a run with one rank, slot by slot and rank
     # inside, and each request ran on the rank its id names.
@@ -3123,9 +4220,11 @@ def test_a_complete_run_with_two_ranks_passes_the_validator_and_the_gate(tmp_pat
         assert (call.max_new_tokens, call.extra) == (one.max_new_tokens, ((), {}))
         # Rank 0 is sent what the run with one rank sends: content depends on the seed, the rank and the slot.
         assert (call.prompts[0::2], call.rids[0::2]) == (one.prompts, one.rids)
-        # Rank 1 is sent prompts of the same lengths and of its own content.
+        # Rank 1 is sent prompts of the same lengths and of its own content. A prompt of one token of text can
+        # be the same on both ranks: the FAKE conversations begin with the same ids.
         assert [len(prompt) for prompt in call.prompts[1::2]] == [len(prompt) for prompt in one.prompts]
-        assert all(own != other for own, other in zip(call.prompts[0::2], call.prompts[1::2], strict=True))
+        pairs = zip(call.prompts[0::2], call.prompts[1::2], strict=True)
+        assert all(own != other for own, other in pairs if len(own) > 1)
         # Both ranks ran the batches of the call in the same shape.
         assert call.rank_modes == [one.modes, one.modes]
 
@@ -3140,7 +4239,10 @@ def test_a_complete_run_with_three_ranks_passes_the_validator_and_the_gate(tmp_p
         "benchmark_dp1.json",
         "benchmark_dp2.json",
     ]
-    assert [payload["dp"] for payload in on_disk] == [{"size": 3, "rank": rank} for rank in range(3)]
+    layouts = [payload["engine"]["layout"] for payload in on_disk]
+    assert [(layout["dp"], layout["dp_size"], layout["dp_rank"]) for layout in layouts] == [
+        (3, 3, rank) for rank in range(3)
+    ]
     assert all(call.ranks == [0, 1, 2] * (len(call.rids) // 3) for call in fake.engine.calls)
     # The warm-up is one prompt of 256 tokens on every rank, and the self-test a pair on every rank.
     free = [call for call in fake.engine.calls if call.key[0] == 0]
@@ -3154,13 +4256,13 @@ def test_a_text_run_with_two_ranks_passes_the_validator_and_the_gate(tmp_path, m
     fake = _start_text(tmp_path, mode, page_size, dp_size=2)
 
     on_disk = _assert_ranks_accepted(fake)
-    producer = on_disk[0]["producer"]
-    assert (producer["staging"], producer["restaged_points"]) == ("balanced_batch_call", [])
-    assert producer["content"]["source"] == "dataset_text_chains"
-    assert producer["content"]["dataset"] == FAKE_DATASET
-    if mode == "decode":
-        # Every rank file names the dataset in its ``kvwarm`` block, and the merged file with them.
-        assert [payload["kvwarm"] for payload in on_disk] == [{**SEEDED_KVWARM, "dataset": FAKE_KVWARM_DATASET}] * 2
+    native = _native(on_disk[0])
+    assert (native["staging"], native["restaged_points"]) == ("balanced_batch_call", [])
+    # Every rank file names the source and the dataset in its protocol block, and the merged file with them.
+    assert [payload["protocol"]["content"]["source"] for payload in on_disk] == ["dataset_text"] * 2
+    assert [payload["protocol"]["content"]["dataset"] for payload in on_disk] == [FAKE_DATASET] * 2
+    merged = json.loads((fake.pod / "benchmark_merged.json").read_text(encoding="utf-8"))
+    assert merged["protocol"] == on_disk[0]["protocol"]
     # A prompt that is one slot prefix or one free prompt is text after its first token, on both ranks, and a
     # rank's prompts are its own.
     free = [call for call in fake.engine.calls if call.key[0] == 0]
@@ -3381,7 +4483,7 @@ def test_a_step_number_that_is_not_a_count_is_a_recorder_fault(tmp_path):
     fake = _start(tmp_path, "prefill", dp_size=2, faults={(victim.benchmark_id, "meas", 0): "no_forward_iter@1"})
 
     seq = _line_of(fake, 1, _rank_rid(victim.benchmark_id, "meas", 0, 1, 0))["seq"]
-    _assert_point_failed(fake, victim, f"recorder_fault: {RANK_1_LOG}: batch seq {seq} has forward_iter=None")
+    _assert_point_failed(fake, victim, f"sglang:recorder_fault: {RANK_1_LOG}: batch seq {seq} has forward_iter=None")
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -3471,7 +4573,7 @@ def test_a_recorder_fault_on_rank_1_names_the_log_of_rank_1(tmp_path, mode, stag
     fake = _start(tmp_path, mode, dp_size=2, faults={(victim.benchmark_id, stage, 0): f"{fault}@1"})
 
     seq = _line_of(fake, 1, _rank_rid(victim.benchmark_id, stage, 0, 1, 0))["seq"]
-    _assert_point_failed(fake, victim, f"recorder_fault: {RANK_1_LOG}: " + reason.format(seq=seq, seq4=seq + 4))
+    _assert_point_failed(fake, victim, f"sglang:recorder_fault: {RANK_1_LOG}: " + reason.format(seq=seq, seq4=seq + 4))
 
 
 @pytest.mark.parametrize(
@@ -3508,7 +4610,7 @@ def test_a_cache_miss_on_one_rank_stages_the_point_again_on_all_ranks(tmp_path, 
         victim.benchmark_id
     }
     on_disk = _assert_ranks_accepted(fake)
-    assert on_disk[0]["producer"]["restaged_points"] == [victim.benchmark_id]
+    assert _native(on_disk[0])["restaged_points"] == [victim.benchmark_id]
 
 
 def _decode_point_above_the_chunk_budget(plan: _FakeRun) -> grid.Point:
@@ -3543,7 +4645,7 @@ def test_a_cache_miss_on_one_rank_in_a_decode_run_above_the_chunk_budget_is_stag
     assert second.rank_modes == [["EXTEND"] + ["DECODE"] * 6] * 2
     assert fake.clock.sleeps == 0
     on_disk = _assert_ranks_accepted(fake)
-    assert on_disk[0]["producer"]["restaged_points"] == [victim.benchmark_id]
+    assert _native(on_disk[0])["restaged_points"] == [victim.benchmark_id]
 
 
 # -- self-test
@@ -3590,11 +4692,11 @@ def test_a_cache_miss_on_one_rank_in_a_decode_run_above_the_chunk_budget_is_stag
 def test_a_self_test_check_that_fails_on_one_rank_ends_the_run_before_the_sweep(tmp_path, call, fault, reason, passed):
     fake = _start(tmp_path, "prefill", dp_size=2, faults={(0, "free", call): fault})
 
-    assert (fake.run.status, fake.run.reason) == ("failed", f"self_test_failed: {reason}")
+    assert (fake.run.status, fake.run.reason) == ("failed", f"sglang:self_test_failed: {reason}")
     assert fake.sent_benchmark_ids() == {0}
     assert [made.key[2] for made in fake.engine.calls] == list(range(call + 1))
     on_disk = _assert_rejected(fake, "failed")
-    assert on_disk["producer"]["self_test"] == passed
+    assert _native(on_disk)["self_test"] == passed
 
 
 # -- headers
@@ -3610,18 +4712,18 @@ def _edit_rank(path: str, value, *, rank: int):
         # No leader for rank 1: its one scheduler process says it holds no request socket.
         (
             _edit_rank("leader", False, rank=1),
-            "recorder_header_invalid: no leader header for attention-DP rank(s) [1], expected exactly one for each "
-            "of [0, 1]: the leaders are ['sched-4100.jsonl']",
+            "sglang:recorder_header_invalid: no leader header for attention-DP rank(s) [1], expected exactly one for "
+            "each of [0, 1]: the leaders are ['sched-4100.jsonl']",
         ),
         # Two leaders for rank 0, and so none for rank 1.
         (
             _edit_rank("ranks.attn_dp_rank", 0, rank=1),
-            "recorder_header_invalid: 2 leader headers for attention-DP rank 0, expected exactly one: "
+            "sglang:recorder_header_invalid: 2 leader headers for attention-DP rank 0, expected exactly one: "
             "['sched-4100.jsonl', 'sched-4101.jsonl']",
         ),
         (
             _edit_rank("ranks.attn_dp_rank", 2, rank=1),
-            "recorder_header_invalid: sched-4101.jsonl: attn_dp_rank is 2, expected one of [0, 1]",
+            "sglang:recorder_header_invalid: sched-4101.jsonl: attn_dp_rank is 2, expected one of [0, 1]",
         ),
         # The layout a scheduler reports is not the one the run was set up for.
         (
@@ -3673,21 +4775,36 @@ def test_a_run_with_two_ranks_that_is_cut_short_by_the_deadline_is_partial_in_ev
     on_disk = _assert_rejected(fake, "partial")
     assert on_disk["coverage"]["completed_points"] == 3
     merged = json.loads((fake.pod / "benchmark_merged.json").read_text(encoding="utf-8"))
-    assert (merged["status"], merged["dp"]["source_ranks"]) == ("partial", [0, 1])
+    assert (merged["status"], merged["stop_reason"]) == ("partial", "timeout")
+    # The merged file holds the record of both ranks for every point that completed, and names both files.
+    assert [[fpm["dp_rank"] for fpm in row["fpms"]] for row in merged["results"]] == [[0, 1]] * 3
+    assert [entry["name"] for entry in merged["files"]] == ["benchmark.json", "benchmark_dp1.json"]
 
 
 def test_a_failure_recorded_before_execute_is_written_for_every_rank(tmp_path):
-    # The launcher records a refusal before the engine is built, when it already knows the number of ranks.
+    # The launcher records a refusal before the engine is built, when it knows the number of ranks from the
+    # request alone.
     fake = _start(tmp_path, dp_size=2, execute=False)
-    fake.run.record_failure("rejected: FAKE refusal before the engine was built")
+    fake.run.record_failure("rejected", "FAKE refusal before the engine was built")
 
     on_disk = _assert_rejected(fake, "failed")
-    assert (on_disk["error"], on_disk["grid_digest"]) == (
-        "rejected: FAKE refusal before the engine was built",
-        grid.grid_digest([]),
-    )
-    assert on_disk["producer"]["staging"] == "balanced_batch_call"
+    assert on_disk["error"] == _error("rejected: FAKE refusal before the engine was built")
+    # No engine was built, so neither file says anything about one.
+    assert {"engine", "protocol", "grid"} & set(on_disk) == set()
     assert sorted(path.name for path in fake.pod.glob("benchmark*")) == ["benchmark.json", "benchmark_dp1.json"]
+
+
+def test_a_stop_in_a_run_with_two_ranks_is_written_in_every_rank_file_with_the_rows_so_far(tmp_path):
+    fake = _start(tmp_path, "decode", dp_size=2, faults={(3, "run", 0): "stop"})
+
+    reason = "stopped: the run was told to stop; the engine said so after the run call of benchmark_id=3"
+    assert (fake.run.status, fake.run.reason, fake.run.stop_reason) == ("failed", reason, "signal")
+    _assert_rejected(fake, "failed")
+    for rank, payload in enumerate(fake.run.payloads()):
+        assert (payload["stop_reason"], payload["error"]) == ("signal", _error(reason))
+        assert payload["coverage"]["completed_points"] == 2
+        assert [row["fpms"][0]["dp_rank"] for row in payload["results"]] == [rank, rank]
+        assert payload["checks"] == rules.fact_checks(fake.settings.request, payload["engine"])
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -3695,41 +4812,57 @@ def test_a_failure_recorded_before_execute_is_written_for_every_rank(tmp_path):
 # ---------------------------------------------------------------------------------------------------------------
 
 
+def _pool_cut_entries(fake: _FakeRun) -> list[dict]:
+    """The entries of ``grid.excluded[]`` of a run's result that say what the KV pool took."""
+    return [entry for entry in fake.payload()["grid"]["excluded"] if entry["detail"] == "kv_pool_cut"]
+
+
 def test_a_run_tells_what_the_kv_pool_takes_from_a_generated_prefill_block_and_nothing_otherwise(tmp_path):
+    assert rules.DETAIL_POOL_CUT == "kv_pool_cut"
     for mode in ("prefill", "agg"):
         fake = _start(tmp_path / mode, mode, caps=grid.SampleCaps())
         assert fake.run.status == "complete"
         cut = grid.prefill_pool_cut(fake.limits, grid.SampleCaps())
         assert cut is not None and fake.run.prefill_pool_cut() == cut
+        # The numbers of the record are in the grid block of the result.
+        assert cut.dropped_pairs + cut.shortened_pairs > 0
+        assert _pool_cut_entries(fake) == [
+            {
+                "phase": "prefill",
+                "reason": "above_engine_limit",
+                "detail": "kv_pool_cut",
+                "count": cut.dropped_pairs + cut.shortened_pairs,
+                "bounds": json.loads(json.dumps(dataclasses.asdict(cut))),
+            }
+        ]
     # Before the grid exists.
     assert _plan_only(tmp_path, "prefill", caps=grid.SampleCaps()).run.prefill_pool_cut() is None
     # The same limits with caps that plan no batch above two.
     small = _start(tmp_path / "small", "prefill")
     assert small.run.status == "complete" and small.run.prefill_pool_cut() is None
+    assert _pool_cut_entries(small) == []
     # The default caps with the smallest pool that holds the whole grid.
     roomy = _start(tmp_path / "roomy", "prefill", limits=_limits(1, max_total_num_tokens=1709), caps=grid.SampleCaps())
     assert roomy.run.status == "complete" and roomy.run.prefill_pool_cut() is None
+    assert _pool_cut_entries(roomy) == []
     # A decode run: its block is not looked at.
     decode = _start(tmp_path / "decode", "decode", caps=grid.SampleCaps())
     assert decode.run.status == "complete" and decode.run.prefill_pool_cut() is None
+    assert _pool_cut_entries(decode) == []
     # A run with a points manifest, on the limits and caps of the generated runs above.
     points = [{"batch_size": 4, "total_prefill_tokens": 16, "total_kv_read_tokens": 64}]
-    manifest = grid.parse_points_manifest(json.dumps({"schema_version": 3, "prefill": points, "decode": []}))
+    manifest = json.dumps({"schema_version": 3, "prefill": points, "decode": []})
     listed = _start(tmp_path / "manifest", "prefill", manifest=manifest, caps=grid.SampleCaps())
     assert listed.run.status == "complete" and listed.built.source == "manifest"
     assert listed.run.prefill_pool_cut() is None
-
-
-def _execute_with_hook(fake: _FakeRun, hook) -> None:
-    low, high = fake.tokens
-    fake.run.execute(fake.engine, token_low=low, token_high=high, on_grid=hook)
+    assert listed.payload()["grid"]["excluded"] == []
 
 
 def test_the_grid_hook_is_called_once_when_the_grid_is_planned_and_before_any_request(tmp_path):
     fake = _start(tmp_path, "prefill", caps=grid.SampleCaps(), execute=False)
     seen = []
 
-    _execute_with_hook(fake, lambda: seen.append((fake.run.prefill_pool_cut(), len(fake.engine.calls))))
+    fake.execute(on_grid=lambda: seen.append((fake.run.prefill_pool_cut(), len(fake.engine.calls))))
 
     # The answer was there when the hook ran, and no request had been sent.
     cut = grid.prefill_pool_cut(fake.limits, grid.SampleCaps())
@@ -3739,5 +4872,15 @@ def test_the_grid_hook_is_called_once_when_the_grid_is_planned_and_before_any_re
     # The hook is also called for a grid that misses a phase.
     missing = _start(tmp_path / "missing", "prefill", 16, limits=grid.Limits(16, 100, 32, 8, 512, 256), execute=False)
     seen = []
-    _execute_with_hook(missing, lambda: seen.append(missing.run.prefill_pool_cut()))
+    missing.execute(on_grid=lambda: seen.append(missing.run.prefill_pool_cut()))
     assert missing.run.status == "failed" and len(seen) == 1 and seen[0].dropped_pairs == seen[0].pairs
+
+    # A hook that raises fails the run as any exception of the run does, before any request.
+    raising = _start(tmp_path / "raising", "prefill", execute=False)
+
+    def hook() -> None:
+        raise RuntimeError("FAKE hook failure")
+
+    raising.execute(on_grid=hook)
+    assert raising.run.reason == "internal_error: RuntimeError: FAKE hook failure"
+    assert (raising.engine.calls, raising.run.exit_code) == ([], 70)

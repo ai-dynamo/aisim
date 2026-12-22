@@ -20,11 +20,14 @@ _INPUT_ERRORS = (OSError, RuntimeError, TypeError, ValueError)
 
 
 def _parser() -> argparse.ArgumentParser:
+    from .selfbench_registry import BACKENDS
+
     parser = argparse.ArgumentParser(
         prog="python -m collector.fpm_forward",
         description="Plan or run a Generator-resolved Dynamo-native FPM campaign.",
     )
-    parser.add_argument("--backend", choices=("vllm", "sglang", "trtllm"), default="vllm")
+    # The backends of the self-benchmark registry stand between vLLM and the TRT-LLM pilot.
+    parser.add_argument("--backend", choices=("vllm", *BACKENDS, "trtllm"), default="vllm")
     parser.add_argument("--model-path", default=None)
     parser.add_argument("--model-architecture", default=None)
     parser.add_argument("--model-cases", default=None, help="Optional model cases YAML path.")

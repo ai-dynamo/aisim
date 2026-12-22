@@ -1264,7 +1264,7 @@ def require_uniform_points(manifest: Mapping, phases: Iterable[str]) -> None:
     """Refuse a manifest that asks for uneven requests in one of ``phases``, with the ``phase[index]`` of the row.
 
     ``manifest`` is the result of ``parse_points_manifest``. The rule reads the manifest alone and no limit of
-    an engine, so AISim's collector host applies it when it makes a plan (collector/fpm_forward/planner.py),
+    an engine, so AISim's collector host applies it when it makes a plan (collector/fpm_forward/sglang_backend.py),
     before a cell is scheduled. ``build_grid`` applies it again in the pod, to the phases of the run's mode.
     Whether a point fits needs the limits of the engine and is decided in the pod only.
     """
@@ -1360,7 +1360,8 @@ def build_grid(mode: str, limits: Limits, caps: SampleCaps | None = None, manife
 # table reaches less far than the other limits allow and the run still completes: the longest cached prefixes
 # of the largest batches are not planned, and the number of points can stay the same. A pool can be small
 # because SGLang sized its memory share for more than the engine uses (the deviation note on the static memory
-# of a DEP cell, collector/fpm_forward/sglang_fpm_builder.py), so the launcher says when this happens.
+# of a DEP cell, collector/fpm_forward/sglang_backend.py ``SglangBackend.render``), so the launcher says when
+# this happens.
 #
 # Only the prefill block is looked at. With SGLang's default request cap and no cap on the batch size the decode
 # block reaches the pool in an ordinary run: its largest batch at the input limit is more than the pool holds,

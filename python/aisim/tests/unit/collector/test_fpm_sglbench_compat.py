@@ -12,9 +12,15 @@ Everything that stands in for SGLang is FAKE and is named so:
 
 - ``fake_sglang`` puts a FAKE ``sglang`` package tree into ``sys.modules`` and takes it out again. It has the
   modules and names the accessors import, and its functions and its engine note that they were called. The names
-  and their modules are those of SGLang v0.5.22 and v0.5.23 (``__init__.py``, ``srt/plugins/__init__.py``,
-  ``srt/server_args.py``, ``srt/arg_groups/overrides.py``, ``srt/runtime_context.py``,
-  ``srt/configs/model_config.py``, ``srt/entrypoints/engine.py``).
+  and their modules are those of SGLang v0.5.22 and v0.5.23 (``__init__.py``, ``version.py``,
+  ``srt/plugins/__init__.py``, ``srt/server_args.py``, ``srt/arg_groups/overrides.py``,
+  ``srt/runtime_context.py``, ``srt/configs/model_config.py``, ``srt/entrypoints/engine.py``).
+- The dtype of the FAKE model config is FAKE (``_fake_torch_dtype``): an object of a class named ``dtype`` in a
+  module named ``torch`` whose text is ``torch.<name>``. No torch is involved.
+- ``_FakeTokenizerManager`` and ``_FakeWatchdog`` stand for SGLang's tokenizer manager and its watchdog of the
+  child processes (``srt/managers/tokenizer_manager.py``, ``srt/utils/watchdog.py``): the property and the
+  private attribute the stop accessors read, and a ``stop`` that notes its calls. No signal is sent and no
+  thread runs.
 - ``_FakeStreamEngine`` answers ``async_generate`` with a scripted batch stream on a real asyncio loop. The
   chunks have the form SGLang gives them (``srt/managers/tokenizer_manager.py``,
   ``TokenizerManager._handle_batch_output``, ``_handle_abort_req`` and ``_stream_batch_responses``): a dict
@@ -108,12 +114,28 @@ class _FakeLazyImport:
         raise AssertionError("the proxy must not be used to build the engine")
 
 
+def _fake_torch_dtype(name):
+    """A FAKE of a torch dtype: an object of a class ``dtype`` of a module ``torch`` with the text ``torch.<name>``.
+
+    The accessor imports no torch and tells a dtype by the module and the name of its class, as
+    sglbench_recorder.py does. What a real torch dtype looks like to it was not run here.
+    """
+    fake_class = type("dtype", (), {"__module__": "torch", "__str__": lambda self: f"torch.{name}"})
+    return fake_class()
+
+
+FAKE_MODEL_PATH = "/fake/models/FAKE-dense"
+
+
 def _install_fake_sglang(monkeypatch):
     """Put the FAKE ``sglang`` package tree into ``sys.modules`` through ``monkeypatch``, which undoes it."""
     state = types.SimpleNamespace(
         events=[],
         parsed=[],
         engine_kwargs=[],
+        model_config_calls=[],
+        model_path=FAKE_MODEL_PATH,
+        dtype=_fake_torch_dtype("bfloat16"),
         hf_config=types.SimpleNamespace(architectures=["FakeDenseForCausalLM"], vocab_size=1000),
         hf_text_config=types.SimpleNamespace(vocab_size=1000),
         modules={},
@@ -147,14 +169,17 @@ def _install_fake_sglang(monkeypatch):
         state.events.append("get_platform")
 
     class FakeModelConfig:
-        """FAKE of ``ModelConfig``: only the two configs the accessor reads."""
+        """FAKE of ``ModelConfig``: the two configs, the model path and the dtype, which the accessors read."""
 
         def __init__(self):
+            self.model_path = state.model_path
+            self.dtype = state.dtype
             self.hf_config = state.hf_config
             self.hf_text_config = state.hf_text_config
 
         @staticmethod
         def from_server_args(*args, **kwargs):
+            state.model_config_calls.append((args, kwargs))
             return FakeModelConfig()
 
     class FakeRealEngine:
@@ -169,6 +194,7 @@ def _install_fake_sglang(monkeypatch):
             self.launched_with = self.run_scheduler_process_func
 
     install("sglang", package=True, __version__="0.5.23", Engine=_FakeLazyImport(state.events))
+    install("sglang.version", __version_tuple__=(0, 5, 23))
     install("sglang.srt", package=True)
     install("sglang.srt.plugins", package=True, load_plugins=load_plugins)
     install("sglang.srt.server_args", prepare_server_args=prepare_server_args)
@@ -229,6 +255,114 @@ def test_a_model_config_without_one_of_its_two_configs_is_an_error_not_a_dense_m
     setattr(fake_sglang, part, None)
     with pytest.raises(ValueError, match=part):
         compat.model_expert_keys(object())
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# build_facts and model_facts
+# ---------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [(0, 5, 23), (0, 5, 24, "dev3", "gFAKE0123.d20260101"), ("0", "5", "23")],
+    ids=["release", "between-two-tags", "split-text"],
+)
+def test_build_facts_hold_the_parts_of_the_version_as_the_package_gives_them(fake_sglang, parts):
+    fake_sglang.modules["sglang.version"].__version_tuple__ = parts
+    facts = compat.build_facts()
+    assert facts == {"version_tuple": list(parts)}
+    assert [type(part) for part in facts["version_tuple"]] == [type(part) for part in parts]
+
+
+@pytest.mark.parametrize(
+    ("parts", "needle"),
+    [
+        ([0, 5, 23], "not a tuple"),
+        ((), "not a tuple"),
+        (None, "not a tuple"),
+        ("0.5.23", "not a tuple"),
+        ((0, 5, True), "True"),
+        ((0, 5.0, 23), "5.0"),
+        ((0, 5, None), "None"),
+    ],
+)
+def test_build_facts_refuse_what_is_not_a_tuple_of_whole_numbers_and_text(fake_sglang, parts, needle):
+    fake_sglang.modules["sglang.version"].__version_tuple__ = parts
+    with pytest.raises(TypeError, match=needle):
+        compat.build_facts()
+
+
+MODEL_FACT_KEYS = ["path", "architectures", "dtype", "has_expert_layers"]
+
+
+def test_model_facts_are_the_four_values_of_one_model_config(fake_sglang):
+    record = object()
+    facts = compat.model_facts(record)
+    assert facts == {
+        "path": FAKE_MODEL_PATH,
+        "architectures": ["FakeDenseForCausalLM"],
+        "dtype": "torch.bfloat16",
+        "has_expert_layers": False,
+    }
+    assert list(facts) == MODEL_FACT_KEYS
+    # One config is built for the call, from the record alone, as ``model_expert_keys`` builds its own.
+    assert fake_sglang.model_config_calls == [((record,), {})]
+    # The list is a copy: a change of it does not reach the config SGLang holds.
+    facts["architectures"].append("FAKE addition")
+    assert fake_sglang.hf_config.architectures == ["FakeDenseForCausalLM"]
+
+
+@pytest.mark.parametrize("part", ["hf_config", "hf_text_config"])
+def test_model_facts_say_expert_layers_exactly_when_the_expert_keys_find_one(fake_sglang, part):
+    assert compat.model_facts(object())["has_expert_layers"] is False
+    getattr(fake_sglang, part).num_experts_per_tok = 2
+    assert compat.model_expert_keys(object()) == {"num_experts_per_tok": 2}
+    assert compat.model_facts(object())["has_expert_layers"] is True
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [(None, None), (("FakeA", "FakeB"), ["FakeA", "FakeB"]), ([], [])],
+    ids=["none", "tuple", "empty"],
+)
+def test_model_facts_give_the_architectures_as_a_list_or_none(fake_sglang, given, expected):
+    fake_sglang.hf_config.architectures = given
+    assert compat.model_facts(object())["architectures"] == expected
+    # A config that has no such attribute at all names no architecture either.
+    del fake_sglang.hf_config.architectures
+    assert compat.model_facts(object())["architectures"] is None
+
+
+@pytest.mark.parametrize("name", ["bfloat16", "float16", "float32"])
+def test_model_facts_give_the_text_of_the_dtype_the_model_config_holds(fake_sglang, name):
+    fake_sglang.dtype = _fake_torch_dtype(name)
+    assert compat.model_facts(object())["dtype"] == f"torch.{name}"
+
+
+@pytest.mark.parametrize(
+    ("change", "error", "needle"),
+    [
+        ({"model_path": None}, TypeError, "ModelConfig.model_path is None"),
+        ({"model_path": ""}, TypeError, "ModelConfig.model_path is ''"),
+        ({"model_path": Path("/fake/model")}, TypeError, "ModelConfig.model_path is "),
+        ({"dtype": "bfloat16"}, TypeError, "ModelConfig.dtype is a builtins.str, not a torch.dtype"),
+        ({"dtype": None}, TypeError, "ModelConfig.dtype is a builtins.NoneType, not a torch.dtype"),
+        ({"hf_config": None}, ValueError, "ModelConfig.hf_config is None"),
+        ({"hf_text_config": None}, ValueError, "ModelConfig.hf_text_config is None"),
+    ],
+)
+def test_model_facts_refuse_a_value_of_another_type_and_never_guess_one(fake_sglang, change, error, needle):
+    for name, value in change.items():
+        setattr(fake_sglang, name, value)
+    with pytest.raises(error, match=needle):
+        compat.model_facts(object())
+
+
+@pytest.mark.parametrize("architectures", ["FakeDenseForCausalLM", ["FakeDenseForCausalLM", 7], {"a": 1}])
+def test_model_facts_refuse_architectures_that_are_not_a_list_of_names(fake_sglang, architectures):
+    fake_sglang.hf_config.architectures = architectures
+    with pytest.raises(TypeError, match="hf_config.architectures is "):
+        compat.model_facts(object())
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -867,6 +1001,116 @@ def test_encode_texts_refuses_a_result_that_is_not_one_list_of_plain_ints_per_te
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# stop_requested and stop_subprocess_watchdog
+# ---------------------------------------------------------------------------------------------------------------
+
+
+class _FakeWatchdog:
+    """FAKE of ``SubprocessWatchdog``: ``stop`` notes its calls and raises what it is given. No thread runs."""
+
+    def __init__(self, error=None):
+        self.stops = 0
+        self.error = error
+
+    def stop(self):
+        self.stops += 1
+        if self.error is not None:
+            raise self.error
+
+
+class _FakeTokenizerManager:
+    """FAKE of ``TokenizerManager``: the stop property over its private value, and the watchdog attribute.
+
+    As in SGLang the property is read-write and ``__init__`` sets it to False and the watchdog to None; the
+    engine stores a watchdog afterwards. Every write of the property is noted.
+    """
+
+    def __init__(self):
+        self.writes = []
+        self._gracefully_exit = False
+        self._subprocess_watchdog = None
+
+    @property
+    def gracefully_exit(self):
+        return self._gracefully_exit
+
+    @gracefully_exit.setter
+    def gracefully_exit(self, value):
+        self.writes.append(value)
+        self._gracefully_exit = value
+
+
+def _fake_engine_for_a_stop(watchdog=None):
+    manager = _FakeTokenizerManager()
+    manager._subprocess_watchdog = watchdog
+    return types.SimpleNamespace(tokenizer_manager=manager)
+
+
+def test_stop_requested_is_false_until_sglang_takes_a_stop_and_true_from_then_on():
+    engine = _fake_engine_for_a_stop()
+    assert compat.stop_requested(engine) is False
+    # What SGLang's own SIGTERM handler does (``SignalHandler.sigterm_handler``): one write, nothing else.
+    engine.tokenizer_manager.gracefully_exit = True
+    assert compat.stop_requested(engine) is True
+    assert compat.stop_requested(engine) is True
+    # The accessor itself wrote nothing.
+    assert engine.tokenizer_manager.writes == [True]
+
+
+@pytest.mark.parametrize("value", [None, 1, 0, "True"])
+def test_stop_requested_refuses_a_value_that_is_not_a_bool(value):
+    engine = _fake_engine_for_a_stop()
+    engine.tokenizer_manager._gracefully_exit = value
+    with pytest.raises(TypeError, match="tokenizer_manager.gracefully_exit is "):
+        compat.stop_requested(engine)
+
+
+def test_stopping_the_watchdog_calls_its_stop_and_says_that_there_was_one():
+    watchdog = _FakeWatchdog()
+    engine = _fake_engine_for_a_stop(watchdog)
+    assert compat.stop_subprocess_watchdog(engine) is True
+    assert watchdog.stops == 1
+    # The watchdog stays where SGLang keeps it, so SGLang's own shutdown still finds it and stops it again.
+    assert engine.tokenizer_manager._subprocess_watchdog is watchdog
+    assert compat.stop_subprocess_watchdog(engine) is True
+    assert watchdog.stops == 2
+    # Nothing else of the manager was touched.
+    assert engine.tokenizer_manager.writes == [] and compat.stop_requested(engine) is False
+
+
+def test_an_engine_whose_manager_holds_no_watchdog_is_left_alone():
+    engine = _fake_engine_for_a_stop(None)
+    assert compat.stop_subprocess_watchdog(engine) is False
+    assert engine.tokenizer_manager._subprocess_watchdog is None
+
+
+def test_what_the_stop_of_the_watchdog_raises_passes_through():
+    watchdog = _FakeWatchdog(error=RuntimeError("FAKE: the watchdog thread cannot be joined"))
+    with pytest.raises(RuntimeError, match="FAKE: the watchdog thread cannot be joined"):
+        compat.stop_subprocess_watchdog(_fake_engine_for_a_stop(watchdog))
+    assert watchdog.stops == 1
+
+
+def test_the_stop_accessors_use_the_names_their_seam_rows_give():
+    # The rows are what the preflight looks up in the image. An accessor that read another name than its row
+    # would pass the preflight and fail on the engine, so each is run here on an object that has the name of
+    # its row and no other.
+    members = {
+        owner: member
+        for owner, _, member in (row[1].partition(".") for row in compat.SGLANG_SEAM_NAMES)
+        if owner in ("TokenizerManager", "SubprocessWatchdog")
+    }
+    assert sorted(members) == ["SubprocessWatchdog", "TokenizerManager"]
+    calls = []
+    watchdog = type("FakeWatchdogOfTheRow", (), {members["SubprocessWatchdog"]: lambda self: calls.append("stop")})()
+    manager = types.SimpleNamespace(**{members["TokenizerManager"]: True}, _subprocess_watchdog=watchdog)
+    engine = types.SimpleNamespace(tokenizer_manager=manager)
+    assert compat.stop_requested(engine) is True
+    assert compat.stop_subprocess_watchdog(engine) is True
+    assert calls == ["stop"]
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # The seam rows
 # ---------------------------------------------------------------------------------------------------------------
 
@@ -884,11 +1128,17 @@ def test_seam_rows_name_everything_the_module_imports_from_sglang():
     reached = sglang_names_reached_by_import(_module_tree())
     # An import or a read that gets no row is noticed here, so the list cannot fall behind the code.
     assert seam_rows_missing_for(reached, rows) == []
-    # The last two rows name what the module never imports: the field behind the ``dp_rank`` of a chunk, in
-    # both output records of SGLang. Every other row is of a module the accessors import.
+    # The last four rows name what the module never imports: the property and the method the stop accessors
+    # reach through a built engine, and the field behind the ``dp_rank`` of a chunk, in both output records of
+    # SGLang. Every other row is of a module the accessors import.
     imported_modules = {module for module, _name in reached}
-    assert [row[0] in imported_modules for row in rows] == [True] * (len(rows) - 2) + [False, False]
-    assert [row[1].partition(".")[2] for row in rows[-2:]] == ["dp_ranks", "dp_ranks"]
+    assert [row[0] in imported_modules for row in rows] == [True] * (len(rows) - 4) + [False] * 4
+    assert [row[1] for row in rows[-4:]] == [
+        "TokenizerManager.gracefully_exit",
+        "SubprocessWatchdog.stop",
+        "BatchTokenIDOutput.dp_ranks",
+        "BatchStrOutput.dp_ranks",
+    ]
 
 
 def test_every_seam_name_is_in_the_sglang_source_at_both_tags():

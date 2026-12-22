@@ -477,7 +477,14 @@ discovery service it needs and the result versions its checker accepts. Only
 environment of that backend's worker, leaves out the worker's working
 directory (also one the request sets), writes the declared command into
 `run.sh` unchanged and the declared values into `fpm_env.sh`, and exports
-`FPM_EXITS_WHEN_DONE` and `FPM_DISCOVERY` beside them. It reads no engine
+`FPM_EXITS_WHEN_DONE` and `FPM_DISCOVERY` beside them. Of the four variables
+that the FPM part of `run.sh` chooses for the engine of a request without a
+launch description (`DYN_FPM_BENCHMARK_OUTPUT_PATH`, `FLASHINFER_CUBIN_DIR`,
+`DYN_BENCH_KV_WARMUP_CACHE_DIR`, `DYN_FPM_WORKER_ID`), the
+target keeps `FLASHINFER_CUBIN_DIR` alone: it adds no
+`DYN_FPM_BENCHMARK_OUTPUT_PATH`, no block that chooses
+`DYN_BENCH_KV_WARMUP_CACHE_DIR` and no export of `DYN_FPM_WORKER_ID`. It
+reads no engine
 flag, so `extra_cli_args` and the argument rules under "FPM generator input"
 below are not applied: a request with a non-empty `extra_cli_args` is refused,
 and so are a layout whose GPU count differs from the worker's GPU limit and a
@@ -485,7 +492,8 @@ cell on more than one node. A vLLM request takes no description and is
 rendered as this section and its subsections say. TRT-LLM stays refused: its
 worker takes the engine configuration from a YAML file that the worker script
 writes or a ConfigMap mounts, and the target keeps neither. `render-artifacts`
-cannot pass a description, and the FPM collector renders its cells without one.
+cannot pass a description. The FPM collector passes one for each cell of an
+SGLang plan (`--backend sglang`) and none for a cell of another backend.
 
 ### FPM generator input
 
@@ -535,8 +543,8 @@ include `--benchmark-mode` with one of `agg`, `prefill`, or `decode`.
 rule, mapping, and versioned-template pipeline still builds the base command
 before the extra arguments are appended. If both `--benchmark-output-path` and
 `DYN_FPM_BENCHMARK_OUTPUT_PATH` are supplied, they must be identical. If neither
-is supplied, the generator adds `/results/benchmark.json` to both the command
-and environment.
+is supplied and the request has no launch description, the generator adds
+`/results/benchmark.json` to both the command and environment.
 
 When the FPM collector drives these artifacts, its runtime also accepts this
 `K8sConfig.extra_env` entry:

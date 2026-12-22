@@ -1,0 +1,333 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""What the collector host asks of a self-benchmark backend.
+
+A backend is one engine whose cells are planned and run through the self-benchmark contract
+(``runtime/selfbench_contract.py``). ``selfbench_registry.py`` holds the backends by name, and shared code of the
+collector asks it for the backend of a plan instead of comparing the name of an engine.
+
+This module imports nothing of the collector when it is loaded, so the registry, a backend and the shared
+modules can each import it.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    from aisim.fpm_contract import FpmLaunchSpec, FpmLayout
+
+    from .capabilities import ModelCapabilityProfile
+    from .config import FPMCollectionOptions
+    from .native_artifact import NativeCollection, SglangPointsSource
+    from .planner import FPMCell, FPMCollectionPlan
+    from .runtime.selfbench_contract import BackendRules
+    from .types import ParallelTopology
+
+# The name of the request file of a cell, in the folder of the cell on the host and in the staging folder of
+# the pod.
+REQUEST_FILENAME = "request.json"
+
+# The places from which a variable of an operator can reach the pod of a cell, each by the words a refusal names
+# it with: the two lists of the deployment inputs, and the environment of the collector process, which a cell
+# on Slurm inherits.
+CHANNEL_EXTRA_ENV = "K8sConfig.extra_env"
+CHANNEL_POD_SPEC = "K8sConfig.worker_extra_pod_spec.mainContainer.env"
+CHANNEL_COLLECTOR = "the environment of the collector"
+# The main container of the worker in the pod spec, by the words a refusal names it with, and the two keys of it
+# that give the command of the pod. The host makes one entry of this channel for each of the two keys that the
+# container holds, whatever the key holds: the entry is named by the key and has no value.
+CHANNEL_POD_COMMAND = "K8sConfig.worker_extra_pod_spec.mainContainer"
+POD_COMMAND_KEYS = ("args", "command")
+
+
+class OperatorEntry(NamedTuple):
+    """One variable that an operator sets for the pod of a cell, or one key of the command that the pod spec
+    holds (``CHANNEL_POD_COMMAND``), as ``Backend.read_cell_entries`` reads it."""
+
+    # One of the four channels above.
+    channel: str
+    # The name of the variable; for an entry of ``CHANNEL_POD_COMMAND`` the key, one of ``POD_COMMAND_KEYS``.
+    name: str
+    # The text of the entry. None where the reader holds no value: an entry of the pod spec, a variable of the
+    # collector's environment, and an entry of ``K8sConfig.extra_env`` that is a reference whose variable was
+    # not read.
+    value: str | None
+    # An entry of the backend policy of a cell, and not of the deployment inputs of the campaign.
+    policy: bool = False
+
+
+class EntryReading(NamedTuple):
+    """What the entries of an operator give one cell: what ``Backend.read_cell_entries`` returns."""
+
+    # What the entries give the request of the cell, by request field.
+    request_values: dict[str, Any]
+    # The names of the entries of ``K8sConfig.extra_env`` whose value the request holds. The host takes them
+    # out of the deployment inputs of the cell, so the pod holds no variable of them.
+    consumed: frozenset[str]
+    # The names of the entries of ``K8sConfig.extra_env`` that have no effect in this cell. They stay in the
+    # deployment inputs.
+    ignored: frozenset[str]
+    # The names of the entries of ``K8sConfig.extra_env`` whose rule needs a value that the entry does not
+    # hold. Nothing is decided for them.
+    undecided: frozenset[str]
+
+
+class PointGeneration(NamedTuple):
+    """The words of ``point_generation`` in a plan document that depend on the backend."""
+
+    # The module or class that plans the points of a cell.
+    owner: str
+    # The rule by which a planned point is admitted to a run.
+    point_admission: str
+    # What must hold before the points of a cell are planned.
+    precondition: str
+
+
+class Infrastructure(NamedTuple):
+    """Where a cell runs, as far as the render of a backend needs it (``Backend.render``)."""
+
+    # The folder of the pod in which every staged file of the cell lies, the request among them.
+    staging_dir: str
+    # The parallel layout of the cell, as the Generator places it.
+    layout: FpmLayout
+    # The executor of the plan: ``kubernetes`` or ``slurm``.
+    executor: str
+
+
+class Launch(NamedTuple):
+    """How a backend starts one cell: what ``Backend.render`` returns."""
+
+    # The launch description for the Generator's FPM target. Its engine command is the whole command of the
+    # cell, program first.
+    spec: FpmLaunchSpec
+    # The names of the files the backend needs in the staging folder of the pod, the request among them
+    # (``REQUEST_FILENAME``). The files that carry a cell of any backend into the pod are not named here.
+    staged_files: tuple[str, ...]
+    # The command the gate runs before it starts the engine command.
+    preflight_command: tuple[str, ...]
+    # How long the host waits for the cell, counted from before the preflight.
+    host_timeout_seconds: int
+    # The request file of the cell: the bytes to stage, and their digest (``run.request_sha256`` of a result).
+    request_text: str
+    request_sha256: str
+    # The arguments of the engine itself: the words of the engine command that the backend's own entry point
+    # hands on to the engine.
+    engine_argv: tuple[str, ...]
+
+
+class CellEvidence(NamedTuple):
+    """What the host read of one collected cell, for ``Backend.validate_evidence``."""
+
+    # The rank results of the cell in rank order, as their files hold them. Each is complete, has no skipped
+    # point and was accepted by the contract validator with the rules of the backend
+    # (``selfbench_contract.validate_rank_set``).
+    rank_results: tuple[dict[str, Any], ...]
+    # The request file of the cell folder: its document as the file holds it, and the digest of its bytes.
+    request: dict[str, Any]
+    request_sha256: str
+    # The arguments of the engine in the record of the launch (``Launch.engine_argv``).
+    engine_argv: tuple[str, ...]
+    # The release of the backend's distribution that the provenance file of the pod records as installed.
+    runtime_version: str
+    # What the caller holds of the plan of the cell. None stands for what a caller without a plan cannot say:
+    # the hash of the plan, the attempt, whether the planner takes the model for one with expert layers, and
+    # where the points of a cell come from (``native_artifact.plan_points_source``).
+    plan_sha256: str | None
+    attempt_id: str | None
+    has_expert_layers: bool | None
+    points: SglangPointsSource | None
+
+
+class PublishedMeasurement(NamedTuple):
+    """What the rows of a cell say of how a point was measured: what ``Backend.published_measurement`` returns."""
+
+    # The time of a step record that a row publishes, by its name in a result (``protocol.timing.metric``).
+    metric: str
+    # The measurement policy of the rows, and the two repeat counts that belong to it.
+    measurement_policy: str
+    warmup_repeats: int
+    measurement_repeats: int
+
+
+@runtime_checkable
+class Backend(Protocol):
+    """One engine of the self-benchmark, as the collector host uses it."""
+
+    # The name of the backend: the backend of a plan and ``target.backend`` of a request.
+    name: str
+    # The package whose installed version is the runtime identity of a cell.
+    distribution: str
+    # The rules the host and the pod both run: standard library only and staged into the pod.
+    rules: BackendRules
+    # The words a plan document carries about the points of its cells.
+    point_generation: PointGeneration
+    # Whether a plan measures the power of each point when the operator does not say.
+    power_by_default: bool
+    # Whether the pure TP layout is planned for a model with expert layers.
+    moe_pure_tp: bool
+
+    def capabilities(self, version: str | None) -> dict[str, Any]:
+        """The capability table of the backend at one release (``selfbench_contract.check_capabilities``).
+
+        The table is the backend's own: its checks and its render read it, and nothing outside the backend does.
+        """
+        ...
+
+    def check_plan_inputs(
+        self,
+        *,
+        options: FPMCollectionOptions,
+        collector_config: dict[str, Any],
+        fpm_profile: object,
+        runtime_instrumentation: object,
+        runtime_launch: object,
+        runtime_configuration: str,
+    ) -> None:
+        """Refuse the inputs of a plan that the backend cannot take, before the model is resolved.
+
+        The arguments are those of ``planner.build_collection_plan``. Raises ``ValueError`` with the refusal.
+        """
+        ...
+
+    def check_plan(
+        self,
+        *,
+        backend_version: str | None,
+        capability: ModelCapabilityProfile,
+        execution: tuple[str, ...],
+        topologies: tuple[ParallelTopology, ...],
+        options: FPMCollectionOptions | None = None,
+    ) -> None:
+        """Refuse a model or a cell that the backend cannot measure, before a cell of the plan is built.
+
+        ``backend_version`` is the release of the engine that the plan names, ``capability`` what the planner
+        resolved of the model, ``execution`` the execution identity every cell gets, and ``topologies`` the
+        candidate topologies, one per cell and phase. ``options`` are the options of the plan: what they ask of
+        the self-benchmark request (``FPMCollectionOptions.selfbench_request``) is refused here, where the
+        facts of the model and of the cells that a capability rule can depend on are known. Without them only
+        the model and the cells are checked. Raises ``ValueError`` with the refusal.
+        """
+        ...
+
+    def check_plan_entries(
+        self,
+        entries: Sequence[OperatorEntry],
+        *,
+        options: FPMCollectionOptions,
+        capability: ModelCapabilityProfile,
+        smoke: bool,
+    ) -> tuple[str, ...]:
+        """Refuse the variables of an operator that a cell of the plan would be refused for, when the plan is made.
+
+        ``entries`` are the variables under the names that a request replaces
+        (``selfbench_contract.RETIRED_ENV_NAMES``), each with its channel: those of the deployment inputs of
+        the campaign, a reference to a variable of the caller without a value, and those of the collector's
+        environment that a cell would inherit. With those of the deployment inputs comes one entry of
+        ``CHANNEL_POD_COMMAND`` for each key of ``POD_COMMAND_KEYS`` that the main container of the worker holds
+        in the pod spec: it is named by the key, stands under no retired name and holds no value. What such an
+        entry is for a plan is the backend's to say: a backend that writes the command of its cells itself
+        refuses the plan for it. ``options`` and ``capability`` are those of the plan, and
+        ``smoke`` says whether the cells of this start are those of a smoke run. The backend decides each
+        entry as ``read_cell_entries`` decides it, for every kind of cell that the options plan, and leaves an
+        entry whose rule needs a value that it does not hold to the cell. No cell exists where a plan is made,
+        so the backend has to know which caps the collector's own argument list sets in each kind of cell
+        (runner.py ``_cell_generator_overrides``).
+
+        Returns the lines that tell the operator which entries have no effect, for the caller to print. Each
+        returned line is printed as it is and names the program.
+        Raises ``ValueError`` that names every refused entry by its channel and its name, and no value.
+        """
+        ...
+
+    def read_collector_flags(self, cli_args: Sequence[str]) -> dict[str, Any]:
+        """What the collector's argument list of a cell gives the request of that cell, by request field."""
+        ...
+
+    def request_defaults(self) -> dict[str, Any]:
+        """The fields of a request whose default is the backend's own, by request field."""
+        ...
+
+    def request_facts(self, plan: FPMCollectionPlan, cell: FPMCell) -> dict[str, Any]:
+        """The fields of the request of ``cell`` that the backend decides and no option, entry or default sets."""
+        ...
+
+    def read_cell_entries(
+        self,
+        entries: Sequence[OperatorEntry],
+        *,
+        plan: FPMCollectionPlan,
+        cell: FPMCell,
+        collector_fields: Mapping[str, Any],
+    ) -> EntryReading:
+        """What the variables an operator sets give ``cell``, and which of them the backend refuses.
+
+        ``entries`` are the variables under the names that a request replaces
+        (``selfbench_contract.RETIRED_ENV_NAMES``) and the keys of the command that the pod spec holds
+        (``CHANNEL_POD_COMMAND``, as ``check_plan_entries`` is handed them), each with its channel, and
+        ``collector_fields`` is what ``read_collector_flags`` returned for the cell. An entry of
+        ``CHANNEL_POD_COMMAND`` gives the request nothing and is named in nothing that is returned: the backend
+        refuses the cell for it or leaves it alone. The backend decides for each other entry whether its value
+        goes into the request of the cell, whether it has no effect there, or whether the cell is refused for
+        it. An entry without a value is decided where the rule of its name needs none, and is named as
+        undecided otherwise. An entry with ``policy=True`` is refused or has no effect; the host takes a
+        consumed name out of the deployment inputs of the campaign only. An entry under one of the two warm-up
+        names (config.py ``FPM_KV_WARMUP_DEFAULTS``) is taken or refused: the host sends neither name to the
+        pod.
+
+        Raises ``ValueError`` that names every refused entry by its channel and its name, and no value. The
+        refusal starts with ``cell <cell id>: ``.
+        """
+        ...
+
+    def check_deployment(self, plan: FPMCollectionPlan, cell: FPMCell, generator_overrides: dict[str, Any]) -> None:
+        """Refuse the deployment inputs of ``cell`` that cannot start the backend, before anything is rendered."""
+        ...
+
+    def render(self, request: dict[str, Any], infrastructure: Infrastructure) -> Launch:
+        """The launch of one cell, from its request and from where it runs.
+
+        ``request`` is the request document of the cell (``selfbench_host.build_request``). Everything the
+        engine is started with comes from it, so the request a result echoes says what was run. Nothing is
+        written and nothing is read from a file of the cell: the same request and the same infrastructure give
+        the same launch. Raises ``ValueError`` for a request the backend cannot start.
+        """
+        ...
+
+    def validate_evidence(self, evidence: CellEvidence, cell: FPMCell, plan: FPMCollectionPlan | None = None) -> None:
+        """Refuse the results of a collected cell that are not what the host asked of the pod.
+
+        ``evidence`` is what the host read of the cell (``selfbench_host.validate_collection``): results that
+        the contract validator accepted, the request file and the record of the launch of the cell folder,
+        the release the provenance file records, and what the caller holds of the plan. The contract
+        validator compares a result with nothing outside it. This check compares the results with the
+        request that was staged, with the arguments that were rendered, with ``cell`` and with those values
+        of the plan. Every check runs on the evidence and the cell, so a caller with a plan and one without
+        hold the same things; ``plan`` is the plan object where a caller has it, and None otherwise.
+
+        The host compares none of the following itself, so every backend holds each of them:
+
+        - every rank result echoes the request file of the cell folder (``evidence.request``), and its
+          ``run.request_sha256`` is the digest of the bytes of that file (``evidence.request_sha256``);
+        - ``engine.argv`` of every rank result is the argument list in the record of the launch
+          (``evidence.engine_argv``);
+        - the request is that of ``cell`` (``run.cell_id``), and that of the plan and of the attempt where the
+          caller names them (``evidence.plan_sha256`` and ``evidence.attempt_id``);
+        - the request measures the phase of ``cell``, in the layout of ``cell`` and under its KV-cache label,
+          which the rows of the cell are published under;
+        - ``engine.version`` of every rank result is the release that the provenance file of the pod records
+          as installed (``evidence.runtime_version``).
+
+        What a backend holds beyond these is its own. Raises ``ValueError`` with the refusal.
+        """
+        ...
+
+    def published_measurement(self, collection: NativeCollection) -> PublishedMeasurement:
+        """How the rows of a cell publish the points of ``collection``: the time, the policy and its repeats.
+
+        ``collection`` is the validated collection of the cell, as ``database.aggregate_cell`` holds it.
+        """
+        ...

@@ -6,7 +6,8 @@
 # Source: https://github.com/sgl-project/sglang/tree/297e54fd105e974cdf401e5b4d20253a22c16f90
 # The expected texts and chains restate the text recipe and the chain of ai-dynamo/dynamo (Apache-2.0,
 # https://github.com/ai-dynamo/dynamo), components/src/dynamo/vllm/instrumented_scheduler.py at
-# b20fe6fe94021b854597965c7305931175e8f482. See THIRD_PARTY_NOTICES.md.
+# b20fe6fe94021b854597965c7305931175e8f482, and the default dataset with its digest is the one of that file.
+# See THIRD_PARTY_NOTICES.md.
 
 """CPU checks of the SGLang self-benchmark content plan and request ids. No SGLang, no GPU.
 
@@ -17,18 +18,30 @@ counts that running engines reported, kept in ``benchmarks/evidence/collector/sg
 simulated runs, with seeded token ids and with text chains.
 
 Every text, dataset record and conversation of token ids in this file is FAKE: it was typed in or generated
-here. No dataset file is read and no tokenizer runs.
+here. No tokenizer runs. The dataset files are FAKE too: the tests write them into pytest's folder of the test,
+and the download is a FAKE function that writes bytes of this file. No connection is opened, and the default
+address is never fetched. The result a word and a dataset record are put into is the FAKE result of
+``test_fpm_selfbench_contract.py``.
 """
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import itertools
+import json
+import os
 import random
+import re
+import stat
 from array import array
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from collector.fpm_forward.runtime import sglbench_content as content
+
+from .test_fpm_selfbench_contract import contract, rank_result
 
 pytestmark = pytest.mark.unit
 
@@ -1347,3 +1360,866 @@ def test_request_ids_of_a_full_run_are_unique_and_prefix_free():
     # Without the terminator slot 1 is a prefix of slots 10 to 19 and 100 to 129.
     assert prefix_pairs([rid.removesuffix("-e") for rid in ids]) > 0
     assert "sglb-run-1-p5-meas0-r0-s10-e".startswith("sglb-run-1-p5-meas0-r0-s1")
+
+
+# ---------------------------------------------------------------------------------------------------------
+# The words of a request and of a result
+# ---------------------------------------------------------------------------------------------------------
+
+
+def test_the_two_sources_have_the_words_of_the_request_and_the_result_both_ways():
+    seeded = content.ContentPlan("0", LOW, HIGH)
+    text = _two_id_plan()
+    assert (seeded.source, text.source) == (content.CONTENT_SEEDED_IDS, content.CONTENT_TEXT_CHAINS)
+    # The module keeps its own name of the text source, which a request and a result do not know.
+    assert text.source == "dataset_text_chains"
+    assert text.source not in contract.CONTENT_SOURCES
+    assert content.content_word(seeded.source) == contract.CONTENT_SEEDED_TOKEN_IDS == "seeded_token_ids"
+    assert content.content_word(text.source) == contract.CONTENT_DATASET_TEXT == "dataset_text"
+    assert content.content_source(contract.CONTENT_SEEDED_TOKEN_IDS) == content.CONTENT_SEEDED_IDS
+    assert content.content_source(contract.CONTENT_DATASET_TEXT) == content.CONTENT_TEXT_CHAINS
+    # Every word a request can name is the word of one source, but the one that leaves the choice open.
+    words = [word for word in contract.CONTENT_SOURCES if word != contract.AUTO]
+    assert sorted(words) == sorted(content.content_word(source) for source in (seeded.source, text.source))
+    for word in words:
+        assert content.content_word(content.content_source(word)) == word
+
+
+@pytest.mark.parametrize("value", ["dataset_text", "auto", "", "Seeded_token_ids", None, 7, ["seeded_token_ids"]])
+def test_content_word_refuses_what_is_not_a_source_of_the_module(value):
+    with pytest.raises(ValueError, match="is not a content source of this module"):
+        content.content_word(value)
+
+
+@pytest.mark.parametrize("value", ["dataset_text_chains", "auto", "", "Dataset_text", None, 7, ["dataset_text"]])
+def test_content_source_refuses_what_is_not_the_word_of_a_source(value):
+    with pytest.raises(ValueError, match="is not the word of a content source"):
+        content.content_source(value)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# The dataset of a text run: FAKE files, a FAKE download and FAKE folders
+# ---------------------------------------------------------------------------------------------------------
+
+FAKE_DATASET_RECORDS = [
+    {"id": "fake-0", "conversations": [{"from": "human", "value": FAKE_QUESTION}, {"value": FAKE_ANSWER}]},
+    {"conversations": [{"value": FAKE_ODD_TURN}]},
+    {"conversations": [{"value": FAKE_KEPT_TURN}]},
+]
+# The texts the recipe keeps of the FAKE records: the second one is in the odd half.
+FAKE_DATASET_TEXTS = [FAKE_TWO_TURNS, FAKE_KEPT_TURN]
+FAKE_DATASET_BYTES = json.dumps(FAKE_DATASET_RECORDS).encode("utf-8")
+FAKE_DATASET_SHA256 = hashlib.sha256(FAKE_DATASET_BYTES).hexdigest()
+# Another FAKE dataset, with one kept text, for a file that is not the expected one.
+FAKE_OTHER_BYTES = json.dumps(FAKE_DATASET_RECORDS[:1]).encode("utf-8")
+FAKE_OTHER_SHA256 = hashlib.sha256(FAKE_OTHER_BYTES).hexdigest()
+FAKE_FILE_NAME = "FAKE-conversations.json"
+FAKE_URL = f"https://datasets.invalid/fake/{FAKE_FILE_NAME}"
+# FAKE: an address with a query string, as a signed address has one. It is the token of nobody.
+FAKE_SIGNED_URL = f"{FAKE_URL}?token=FAKE-token&expires=1"
+DEFAULT_FILE_NAME = "ShareGPT_V3_unfiltered_cleaned_split.json"
+RESOLVED_KEYS = ["path", "sha256", "url", "downloaded", "cache_dir"]
+RECORD_KEYS = ["path", "sha256", "collection_pool", "conversations", "url", "downloaded", "cache_dir"]
+
+
+class FakeFetch:
+    """A FAKE download: it writes bytes of this file into the target and notes its calls. No connection is opened.
+
+    ``body`` None writes no file. ``error`` is raised after the body was written, as a transfer that breaks
+    off leaves a part behind.
+    """
+
+    def __init__(self, body: bytes | None = FAKE_DATASET_BYTES, error: BaseException | None = None) -> None:
+        self.body = body
+        self.error = error
+        self.calls: list[tuple[str, str]] = []
+
+    def __call__(self, address: str, target: str) -> None:
+        self.calls.append((address, target))
+        if self.body is not None:
+            # The target is created, never opened over another file.
+            with open(target, "xb") as out:
+                out.write(self.body)
+        if self.error is not None:
+            raise self.error
+
+
+def _entries(folder) -> list[str]:
+    """Every file and folder under ``folder``, for a check that nothing was made or removed."""
+    return sorted(str(entry) for entry in Path(folder).rglob("*"))
+
+
+@pytest.fixture
+def places(tmp_path, monkeypatch):
+    """FAKE folders under pytest's folder of the test, and a process environment that names other places.
+
+    The module reads no variable. The three dataset variables Dynamo's resolver reads (AISim's run script
+    exports the third for a vLLM cell), HF_HOME and TMPDIR are set here to places under ``environment``, which
+    no test hands to the module. That folder must be as it was when the test ends, and no result names a place
+    in it.
+    """
+    environment = tmp_path / "environment"
+    (environment / "model-cache" / "hub").mkdir(parents=True)
+    (environment / "temp").mkdir()
+    (environment / "FAKE-environment-dataset.json").write_bytes(FAKE_OTHER_BYTES)
+    monkeypatch.setenv("DYN_BENCH_KV_WARMUP_DATASET", str(environment / "FAKE-environment-dataset.json"))
+    monkeypatch.setenv("DYN_BENCH_KV_WARMUP_DATASET_SHA256", "f" * 64)
+    monkeypatch.setenv("DYN_BENCH_KV_WARMUP_CACHE_DIR", str(environment / "cache"))
+    monkeypatch.setenv("HF_HOME", str(environment / "model-cache" / "hub"))
+    monkeypatch.setenv("TMPDIR", str(environment / "temp"))
+    before = _entries(environment)
+    (tmp_path / "temp").mkdir()
+    yield SimpleNamespace(
+        root=tmp_path,
+        # The FAKE model cache does not exist; the folder beside it would lie in its parent.
+        hf_home=str(tmp_path / "model-cache" / "hub"),
+        beside_hf_home=str(tmp_path / "model-cache" / "fpm_datasets"),
+        temp=str(tmp_path / "temp"),
+        given=str(tmp_path / "given" / "cache"),
+        environment=str(environment),
+    )
+    assert _entries(environment) == before
+
+
+def _keywords(places, fetch, **changes) -> dict:
+    """The keyword arguments of ``resolve_dataset`` and ``load_dataset`` for the FAKE folders."""
+    return {"hf_home": places.hf_home, "temp_root": places.temp, "fetch": fetch, **changes}
+
+
+BLOCKED = ("parent-is-a-file", "is-a-file", "not-writable")
+
+
+def _block_the_folder_beside_the_model_cache(places, monkeypatch, how: str) -> None:
+    """Make the folder beside the FAKE model cache one that cannot be made or cannot be written."""
+    beside = Path(places.beside_hf_home)
+    if how == "parent-is-a-file":
+        beside.parent.write_bytes(b"FAKE: a file where the parent folder would be")
+    elif how == "is-a-file":
+        beside.parent.mkdir()
+        beside.write_bytes(b"FAKE: a file where the folder would be")
+    elif how == "not-writable":
+        beside.mkdir(parents=True)
+        real_access = os.access
+
+        # FAKE answer of the system for this one folder. A mode bit would not do: it does not hold the root
+        # user back.
+        def access(path, mode, **keywords):
+            if os.fspath(path) == places.beside_hf_home and mode & os.W_OK:
+                return False
+            return real_access(path, mode, **keywords)
+
+        monkeypatch.setattr(content.os, "access", access)
+    else:
+        raise AssertionError(how)
+
+
+def _raised(call) -> content.DatasetError:
+    with pytest.raises(content.DatasetError) as caught:
+        call()
+    error = caught.value
+    # The detail is the text of the exception and has one line.
+    assert error.detail == str(error)
+    assert "\n" not in error.detail
+    return error
+
+
+# ---------------------------------------------------------------------------------------------------------
+# The dataset of a text run: the reasons, the default dataset, the address and the place of the file
+# ---------------------------------------------------------------------------------------------------------
+
+
+def test_the_dataset_reasons_are_the_words_of_the_contract():
+    assert content.DATASET_UNAVAILABLE == contract.REASON_DATASET_UNAVAILABLE == "dataset_unavailable"
+    assert content.DATASET_DIGEST_MISMATCH == contract.REASON_DATASET_DIGEST_MISMATCH == "dataset_digest_mismatch"
+    assert content.DATASET_EMPTY == contract.REASON_DATASET_EMPTY == "dataset_empty"
+    for reason in (content.DATASET_UNAVAILABLE, content.DATASET_DIGEST_MISMATCH, content.DATASET_EMPTY):
+        assert contract.RUN_REASON_EXIT_CODES[reason] == contract.EXIT_FAILED == 65
+    error = content.DatasetError(content.DATASET_EMPTY, "FAKE detail")
+    assert (error.reason, error.detail, str(error)) == ("dataset_empty", "FAKE detail", "FAKE detail")
+    # A caller that catches the errors of a file operation does not catch this one with them.
+    assert isinstance(error, Exception)
+    assert not isinstance(error, (OSError, ValueError))
+
+
+def test_the_default_dataset_is_the_one_of_dynamo_with_its_pinned_digest():
+    assert content.DEFAULT_DATASET_URI == (
+        "https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/resolve/main/"
+        "ShareGPT_V3_unfiltered_cleaned_split.json"
+    )
+    assert content.DEFAULT_DATASET_SHA256 == "35f0e213ce091ed9b9af2a1f0755e9d39f9ccec34ab281cd4ca60d70f6479ba4"
+    assert content.dataset_uri(None) == content.DEFAULT_DATASET_URI
+    assert content.dataset_uri(FAKE_URL) == FAKE_URL
+    assert content.dataset_uri("FAKE/relative.json") == "FAKE/relative.json"
+    # The default dataset has its pinned digest, also when its address is spelled out. No other dataset has one.
+    assert content.expected_dataset_sha256(None, None) == content.DEFAULT_DATASET_SHA256
+    assert content.expected_dataset_sha256(content.DEFAULT_DATASET_URI, None) == content.DEFAULT_DATASET_SHA256
+    assert content.expected_dataset_sha256(FAKE_URL, None) is None
+    assert content.expected_dataset_sha256("/FAKE/local.json", None) is None
+    # A given digest is the expected one, for the default dataset too.
+    for uri in (None, content.DEFAULT_DATASET_URI, FAKE_URL, "/FAKE/local.json"):
+        assert content.expected_dataset_sha256(uri, FAKE_DATASET_SHA256) == FAKE_DATASET_SHA256
+
+
+@pytest.mark.parametrize(
+    ("uri", "remote"),
+    [
+        (None, True),
+        ("http://datasets.invalid/fake.json", True),
+        (FAKE_SIGNED_URL, True),
+        ("/FAKE/local.json", False),
+        ("FAKE/relative.json", False),
+        ("file:///FAKE/local.json", False),
+        ("HTTPS://datasets.invalid/fake.json", False),
+        ("s3://FAKE-bucket/fake.json", False),
+    ],
+)
+def test_a_dataset_is_fetched_exactly_when_its_address_starts_with_http_or_https(uri, remote):
+    assert content.dataset_is_remote(uri) is remote
+
+
+def test_the_recorded_address_leaves_the_query_string_out():
+    assert content.shown_dataset_uri(FAKE_SIGNED_URL) == FAKE_URL
+    assert content.shown_dataset_uri(FAKE_URL) == FAKE_URL
+    assert content.shown_dataset_uri(None) == content.DEFAULT_DATASET_URI
+
+
+@pytest.mark.parametrize(
+    ("call", "error", "message"),
+    [
+        pytest.param(lambda: content.dataset_uri(""), ValueError, "uri must not be empty", id="uri-empty"),
+        pytest.param(lambda: content.dataset_uri(7), TypeError, "uri must be a str or None, got int", id="uri-int"),
+        pytest.param(
+            lambda: content.dataset_is_remote(b"https://datasets.invalid/fake.json"),
+            TypeError,
+            "uri must be a str or None, got bytes",
+            id="uri-bytes",
+        ),
+        pytest.param(
+            lambda: content.expected_dataset_sha256(None, ""), ValueError, "sha256 must not be empty", id="sha-empty"
+        ),
+        pytest.param(
+            lambda: content.expected_dataset_sha256(None, 7), TypeError, "sha256 must be a str or None", id="sha-int"
+        ),
+        pytest.param(
+            lambda: content.dataset_cache_candidate("", None), ValueError, "cache_dir must not be empty", id="dir-empty"
+        ),
+        pytest.param(
+            lambda: content.dataset_cache_folder(Path("/FAKE/cache"), None, None),
+            TypeError,
+            "cache_dir must be a str or None",
+            id="dir-path",
+        ),
+        pytest.param(
+            lambda: content.dataset_file(FAKE_URL, "", None), ValueError, "cache_dir must not be empty", id="file-dir"
+        ),
+        pytest.param(
+            lambda: content.resolve_dataset("", None, None, hf_home=None, temp_root=None, fetch=FakeFetch()),
+            ValueError,
+            "uri must not be empty",
+            id="resolve-uri",
+        ),
+        pytest.param(
+            lambda: content.load_dataset(FAKE_URL, "", None, hf_home=None, temp_root=None, fetch=FakeFetch()),
+            ValueError,
+            "sha256 must not be empty",
+            id="load-sha",
+        ),
+    ],
+)
+def test_a_dataset_value_is_none_or_text_that_is_not_empty(call, error, message):
+    # The three values come from a request, whose reader takes null or text that is not empty for each.
+    with pytest.raises(error, match=message) as caught:
+        call()
+    assert type(caught.value) is error
+
+
+def test_the_place_of_a_dataset_is_known_before_anything_is_made(places, monkeypatch):
+    before = _entries(places.root)
+    # A local file is the path as it was given.
+    assert content.dataset_file("/FAKE/local.json", places.given, places.hf_home) == "/FAKE/local.json"
+    assert content.dataset_file("FAKE/relative.json", None, None) == "FAKE/relative.json"
+    # An address lies in the cache folder under the last part of its path, without the query string.
+    assert content.dataset_file(FAKE_SIGNED_URL, places.given, places.hf_home) == f"{places.given}/{FAKE_FILE_NAME}"
+    assert content.dataset_file(FAKE_URL, None, places.hf_home) == f"{places.beside_hf_home}/{FAKE_FILE_NAME}"
+    assert content.dataset_file(None, None, places.hf_home) == f"{places.beside_hf_home}/{DEFAULT_FILE_NAME}"
+    # An address whose path names no file has a fixed name.
+    assert content.DEFAULT_DATASET_FILE_NAME == "kvwarm_dataset.json"
+    address = "https://datasets.invalid/fake/?page=1"
+    assert content.dataset_file(address, places.given, None) == f"{places.given}/kvwarm_dataset.json"
+    # Without a given folder and without the folder of the model cache: the fixed folder.
+    assert content.DEFAULT_DATASET_CACHE_DIR == "/tmp/fpm_datasets"
+    for hf_home in (None, ""):
+        assert content.dataset_file(FAKE_URL, None, hf_home) == f"/tmp/fpm_datasets/{FAKE_FILE_NAME}"
+    # A relative folder is taken from the working directory.
+    monkeypatch.chdir(places.root)
+    relative = os.path.join(os.getcwd(), "relative", "cache")
+    assert content.dataset_file(FAKE_URL, "relative/cache", places.hf_home) == f"{relative}/{FAKE_FILE_NAME}"
+    assert _entries(places.root) == before
+
+
+# ---------------------------------------------------------------------------------------------------------
+# The dataset of a text run: the cache folder
+# ---------------------------------------------------------------------------------------------------------
+
+
+def test_the_first_choice_of_the_cache_folder_is_named_and_nothing_is_made(places):
+    before = _entries(places.root)
+    assert content.dataset_cache_candidate(places.given, places.hf_home) == places.given
+    assert content.dataset_cache_candidate(None, places.hf_home) == places.beside_hf_home
+    assert content.dataset_cache_candidate(None, places.hf_home + "/") == places.beside_hf_home
+    assert content.dataset_cache_candidate(None, None) == "/tmp/fpm_datasets"
+    assert content.dataset_cache_candidate(None, "") == "/tmp/fpm_datasets"
+    assert _entries(places.root) == before
+
+
+def test_a_given_cache_folder_is_the_folder_and_nothing_is_made(places, monkeypatch):
+    before = _entries(places.root)
+    assert content.dataset_cache_folder(places.given, places.hf_home, places.temp) == places.given
+    assert content.dataset_cache_folder(places.given, None, None) == places.given
+    monkeypatch.chdir(places.root)
+    relative = os.path.join(os.getcwd(), "relative", "cache")
+    assert content.dataset_cache_folder("relative/cache", places.hf_home, places.temp) == relative
+    assert _entries(places.root) == before
+
+
+def test_without_a_given_folder_the_folder_beside_the_model_cache_is_made_and_used(places):
+    assert not os.path.exists(os.path.dirname(places.hf_home))
+    assert content.dataset_cache_folder(None, places.hf_home, places.temp) == places.beside_hf_home
+    assert os.path.isdir(places.beside_hf_home)
+    # The folder of the model cache itself is not made, and nothing is made under the folder for temporary files.
+    assert not os.path.exists(places.hf_home)
+    assert os.listdir(places.temp) == []
+    # A folder that is there is used as it is, and a trailing slash names the same model cache.
+    kept = Path(places.beside_hf_home, "FAKE-kept-file")
+    kept.write_bytes(b"FAKE")
+    assert content.dataset_cache_folder(None, places.hf_home + "/", places.temp) == places.beside_hf_home
+    assert kept.read_bytes() == b"FAKE"
+    assert os.listdir(places.temp) == []
+
+
+def test_the_folder_beside_a_linked_model_cache_lies_beside_the_link(places):
+    real = places.root / "volume" / "deep" / "hub"
+    real.mkdir(parents=True)
+    link = places.root / "links" / "hub"
+    link.parent.mkdir()
+    link.symlink_to(real)
+    assert content.dataset_cache_folder(None, str(link), places.temp) == str(places.root / "links" / "fpm_datasets")
+    assert os.listdir(real.parent) == ["hub"]
+
+
+@pytest.mark.parametrize("how", BLOCKED)
+def test_a_folder_beside_the_model_cache_that_cannot_be_used_gives_a_fresh_private_folder(places, monkeypatch, how):
+    _block_the_folder_beside_the_model_cache(places, monkeypatch, how)
+    first = content.dataset_cache_folder(None, places.hf_home, places.temp)
+    second = content.dataset_cache_folder(None, places.hf_home, places.temp)
+    # Every call makes a folder of its own.
+    assert first != second
+    for folder in (first, second):
+        assert os.path.dirname(folder) == places.temp
+        assert re.fullmatch(r"fpm_datasets\.\w+", os.path.basename(folder))
+        assert os.path.isdir(folder)
+        assert os.listdir(folder) == []
+        # For this user alone.
+        assert stat.S_IMODE(os.stat(folder).st_mode) == 0o700
+    assert sorted(os.listdir(places.temp)) == sorted(os.path.basename(folder) for folder in (first, second))
+    # A given folder is the folder all the same.
+    assert content.dataset_cache_folder(places.given, places.hf_home, places.temp) == places.given
+    assert len(os.listdir(places.temp)) == 2
+
+
+@pytest.mark.parametrize("temp_root", [None, ""])
+def test_without_a_folder_for_temporary_files_the_fresh_folder_lies_under_the_default_one(
+    places, monkeypatch, temp_root
+):
+    assert content.DEFAULT_TEMP_ROOT == "/tmp"
+    default_root = places.root / "FAKE-default-temp"
+    default_root.mkdir()
+    monkeypatch.setattr(content, "DEFAULT_TEMP_ROOT", str(default_root))
+    _block_the_folder_beside_the_model_cache(places, monkeypatch, "parent-is-a-file")
+    folder = content.dataset_cache_folder(None, places.hf_home, temp_root)
+    assert os.path.dirname(folder) == str(default_root)
+    assert os.listdir(default_root) == [os.path.basename(folder)]
+    assert os.listdir(places.temp) == []
+
+
+@pytest.mark.parametrize("hf_home", [None, ""])
+def test_without_a_model_cache_the_fixed_folder_is_named_and_not_made(places, monkeypatch, hf_home):
+    assert content.DEFAULT_DATASET_CACHE_DIR == "/tmp/fpm_datasets"
+    fixed = places.root / "FAKE-fixed" / "fpm_datasets"
+    monkeypatch.setattr(content, "DEFAULT_DATASET_CACHE_DIR", str(fixed))
+    assert content.dataset_cache_folder(None, hf_home, places.temp) == str(fixed)
+    assert not fixed.parent.exists()
+    assert os.listdir(places.temp) == []
+
+
+def test_a_run_that_can_make_no_cache_folder_at_all_is_unavailable(places, monkeypatch):
+    _block_the_folder_beside_the_model_cache(places, monkeypatch, "parent-is-a-file")
+    missing = str(places.root / "FAKE-missing-temp")
+    error = _raised(lambda: content.dataset_cache_folder(None, places.hf_home, missing))
+    assert error.reason == content.DATASET_UNAVAILABLE
+    assert error.detail.startswith(
+        f"the cache folder {places.beside_hf_home} cannot be made or written, and no folder can be made under "
+        f"{missing}: FileNotFoundError: "
+    )
+    assert isinstance(error.__cause__, FileNotFoundError)
+
+
+def test_the_module_reads_no_variable_of_the_process_and_imports_nothing_that_opens_a_connection():
+    tree = ast.parse(Path(content.__file__).read_text(encoding="utf-8"))
+    nodes = list(ast.walk(tree))
+    used = {node.attr for node in nodes if isinstance(node, ast.Attribute)}
+    used |= {node.id for node in nodes if isinstance(node, ast.Name)}
+    # None of the ways to read a variable, the folder for temporary files or the home folder of the user.
+    forbidden = {"environ", "environb", "getenv", "getenvb", "gettempdir", "gettempdirb", "expanduser", "expandvars"}
+    assert used & forbidden == set()
+    # The one temporary folder is made under a parent that is named: without one it would lie where TMPDIR says.
+    calls = [
+        node
+        for node in nodes
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "tempfile"
+    ]
+    assert [call.func.attr for call in calls] == ["mkdtemp"]
+    assert [keyword.arg for keyword in calls[0].keywords] == ["prefix", "dir"]
+    assert calls[0].args == []
+    # The standard library, and of it nothing that opens a connection or starts a process: the download is the
+    # caller's function.
+    imported = {alias.name for node in nodes if isinstance(node, ast.Import) for alias in node.names}
+    imported |= {node.module for node in nodes if isinstance(node, ast.ImportFrom)}
+    assert imported == {
+        "__future__",
+        "array",
+        "collections.abc",
+        "hashlib",
+        "json",
+        "os",
+        "re",
+        "secrets",
+        "struct",
+        "tempfile",
+    }
+
+
+# ---------------------------------------------------------------------------------------------------------
+# The dataset of a text run: the file is found, fetched and hashed
+# ---------------------------------------------------------------------------------------------------------
+
+
+def test_a_local_dataset_is_hashed_where_it_lies(places):
+    file = places.root / "FAKE-local.json"
+    file.write_bytes(FAKE_DATASET_BYTES)
+    fetch = FakeFetch()
+    before = _entries(places.root)
+    for sha256 in (None, FAKE_DATASET_SHA256):
+        record = content.resolve_dataset(str(file), sha256, places.given, **_keywords(places, fetch))
+        assert record == {
+            "path": str(file),
+            "sha256": FAKE_DATASET_SHA256,
+            "url": None,
+            "downloaded": False,
+            "cache_dir": None,
+        }
+        assert list(record) == RESOLVED_KEYS
+    # Nothing is fetched and no folder is made: not the given one and not the one beside the model cache.
+    assert fetch.calls == []
+    assert _entries(places.root) == before
+
+
+@pytest.mark.parametrize("kind", ["missing", "folder"])
+def test_a_local_dataset_that_is_no_file_is_unavailable(places, kind):
+    path = places.root / "FAKE-local.json"
+    if kind == "folder":
+        path.mkdir()
+    fetch = FakeFetch()
+    error = _raised(lambda: content.resolve_dataset(str(path), None, None, **_keywords(places, fetch)))
+    assert (error.reason, error.detail) == (
+        content.DATASET_UNAVAILABLE,
+        f"the dataset path {path} is not an existing file",
+    )
+    assert fetch.calls == []
+
+
+def test_a_local_dataset_with_another_digest_than_the_given_one_is_a_digest_mismatch(places):
+    file = places.root / "FAKE-local.json"
+    file.write_bytes(FAKE_OTHER_BYTES)
+    fetch = FakeFetch()
+    error = _raised(lambda: content.resolve_dataset(str(file), FAKE_DATASET_SHA256, None, **_keywords(places, fetch)))
+    assert error.reason == content.DATASET_DIGEST_MISMATCH
+    assert error.detail == (
+        f"the dataset file {file} has the SHA-256 {FAKE_OTHER_SHA256}, expected {FAKE_DATASET_SHA256}"
+    )
+    assert file.read_bytes() == FAKE_OTHER_BYTES
+    assert fetch.calls == []
+
+
+def test_an_address_is_fetched_once_into_a_part_beside_its_place_and_then_kept(places):
+    fetch = FakeFetch()
+    place = os.path.join(places.given, FAKE_FILE_NAME)
+    record = content.resolve_dataset(FAKE_SIGNED_URL, FAKE_DATASET_SHA256, places.given, **_keywords(places, fetch))
+    assert record == {
+        "path": place,
+        "sha256": FAKE_DATASET_SHA256,
+        "url": FAKE_URL,
+        "downloaded": True,
+        "cache_dir": places.given,
+    }
+    assert list(record) == RESOLVED_KEYS
+    # The download gets the whole address; the record and the name of the file leave the query string out.
+    [(address, target)] = fetch.calls
+    assert address == FAKE_SIGNED_URL
+    assert re.fullmatch(re.escape(place) + rf"\.{os.getpid()}\.[0-9a-f]{{16}}\.part", target)
+    # The part was moved into place: the folder, which the call made, holds the file and nothing else.
+    assert os.listdir(places.given) == [FAKE_FILE_NAME]
+    assert Path(place).read_bytes() == FAKE_DATASET_BYTES
+    # A file that is there is used, with or without an expected digest, and nothing is fetched again.
+    for sha256 in (FAKE_DATASET_SHA256, None):
+        again = content.resolve_dataset(FAKE_SIGNED_URL, sha256, places.given, **_keywords(places, fetch))
+        assert again == {**record, "downloaded": False}
+    assert len(fetch.calls) == 1
+    # No other folder was made.
+    assert not os.path.exists(places.beside_hf_home)
+    assert os.listdir(places.temp) == []
+
+
+def test_a_dataset_of_another_address_without_a_given_digest_is_recorded_with_the_digest_it_has(places):
+    fetch = FakeFetch(FAKE_OTHER_BYTES)
+    record = content.resolve_dataset(FAKE_URL, None, places.given, **_keywords(places, fetch))
+    assert (record["sha256"], record["downloaded"]) == (FAKE_OTHER_SHA256, True)
+
+
+def test_a_cached_file_with_another_digest_is_a_mismatch_and_is_neither_deleted_nor_fetched_again(places):
+    place = Path(places.given, FAKE_FILE_NAME)
+    place.parent.mkdir(parents=True)
+    place.write_bytes(FAKE_OTHER_BYTES)
+    fetch = FakeFetch()
+    error = _raised(
+        lambda: content.resolve_dataset(FAKE_URL, FAKE_DATASET_SHA256, places.given, **_keywords(places, fetch))
+    )
+    assert error.reason == content.DATASET_DIGEST_MISMATCH
+    assert error.detail == (
+        f"the cached dataset file {place} has the SHA-256 {FAKE_OTHER_SHA256}, expected {FAKE_DATASET_SHA256}"
+    )
+    assert fetch.calls == []
+    assert os.listdir(places.given) == [FAKE_FILE_NAME]
+    assert place.read_bytes() == FAKE_OTHER_BYTES
+
+
+def test_a_fetched_file_with_another_digest_is_a_mismatch_and_leaves_nothing_behind(places):
+    fetch = FakeFetch(FAKE_OTHER_BYTES)
+    error = _raised(
+        lambda: content.resolve_dataset(FAKE_URL, FAKE_DATASET_SHA256, places.given, **_keywords(places, fetch))
+    )
+    [(_, target)] = fetch.calls
+    assert error.reason == content.DATASET_DIGEST_MISMATCH
+    assert error.detail == (
+        f"the downloaded dataset file {target} has the SHA-256 {FAKE_OTHER_SHA256}, expected {FAKE_DATASET_SHA256}"
+    )
+    assert os.listdir(places.given) == []
+
+
+@pytest.mark.parametrize("uri", [None, content.DEFAULT_DATASET_URI], ids=["null", "spelled-out"])
+def test_the_default_dataset_must_have_its_pinned_digest_unless_another_one_is_given(places, uri):
+    # FAKE download: its bytes are not the dataset, and the default address is never opened.
+    fetch = FakeFetch()
+    error = _raised(lambda: content.resolve_dataset(uri, None, places.given, **_keywords(places, fetch)))
+    [(address, target)] = fetch.calls
+    assert address == content.DEFAULT_DATASET_URI
+    assert os.path.dirname(target) == places.given
+    assert os.path.basename(target).startswith(f"{DEFAULT_FILE_NAME}.")
+    assert error.reason == content.DATASET_DIGEST_MISMATCH
+    assert error.detail == (
+        f"the downloaded dataset file {target} has the SHA-256 {FAKE_DATASET_SHA256}, "
+        f"expected {content.DEFAULT_DATASET_SHA256}"
+    )
+    assert os.listdir(places.given) == []
+    # A given digest is the expected one for the default dataset too.
+    record = content.resolve_dataset(uri, FAKE_DATASET_SHA256, places.given, **_keywords(places, fetch))
+    place = os.path.join(places.given, DEFAULT_FILE_NAME)
+    assert record == {
+        "path": place,
+        "sha256": FAKE_DATASET_SHA256,
+        "url": content.DEFAULT_DATASET_URI,
+        "downloaded": True,
+        "cache_dir": places.given,
+    }
+    # The cached file is held to the pinned digest as the fetched one was.
+    error = _raised(lambda: content.resolve_dataset(uri, None, places.given, **_keywords(places, fetch)))
+    assert error.reason == content.DATASET_DIGEST_MISMATCH
+    assert error.detail == (
+        f"the cached dataset file {place} has the SHA-256 {FAKE_DATASET_SHA256}, "
+        f"expected {content.DEFAULT_DATASET_SHA256}"
+    )
+    assert len(fetch.calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("body", "error", "described"),
+    [
+        pytest.param(
+            FAKE_DATASET_BYTES[:10],
+            OSError("FAKE: the connection\n   was refused"),
+            "OSError: FAKE: the connection was refused",
+            id="os-error-after-a-part",
+        ),
+        pytest.param(
+            None, TimeoutError("FAKE: timed out"), "TimeoutError: FAKE: timed out", id="timeout-before-a-part"
+        ),
+        pytest.param(b"", ValueError("FAKE: unknown url type"), "ValueError: FAKE: unknown url type", id="value-error"),
+        pytest.param(
+            FAKE_DATASET_BYTES,
+            RuntimeError("FAKE: a failure of another kind"),
+            "RuntimeError: FAKE: a failure of another kind",
+            id="another-exception",
+        ),
+        pytest.param(
+            FAKE_DATASET_BYTES,
+            content.DatasetError(content.DATASET_DIGEST_MISMATCH, "FAKE: a reason of the download's own"),
+            "DatasetError: FAKE: a reason of the download's own",
+            id="a-reason-of-its-own",
+        ),
+    ],
+)
+def test_a_download_that_fails_is_unavailable_and_leaves_no_part(places, body, error, described):
+    fetch = FakeFetch(body, error=error)
+    raised = _raised(lambda: content.resolve_dataset(FAKE_URL, None, places.given, **_keywords(places, fetch)))
+    assert (raised.reason, raised.detail) == (content.DATASET_UNAVAILABLE, described)
+    assert raised.__cause__ is error
+    # Nothing is tried a second time, and neither a part nor a file is left.
+    assert len(fetch.calls) == 1
+    assert os.listdir(places.given) == []
+
+
+def test_a_download_that_writes_no_file_is_unavailable(places):
+    fetch = FakeFetch(None)
+    raised = _raised(lambda: content.resolve_dataset(FAKE_URL, None, places.given, **_keywords(places, fetch)))
+    assert raised.reason == content.DATASET_UNAVAILABLE
+    assert raised.detail.startswith("FileNotFoundError: ")
+    assert os.listdir(places.given) == []
+
+
+@pytest.mark.parametrize("stop", [KeyboardInterrupt(), SystemExit(143)], ids=["interrupt", "exit"])
+def test_a_stop_during_the_download_passes_through_and_leaves_no_part(places, stop):
+    fetch = FakeFetch(FAKE_DATASET_BYTES[:10], error=stop)
+    with pytest.raises(type(stop)) as caught:
+        content.resolve_dataset(FAKE_URL, None, places.given, **_keywords(places, fetch))
+    assert caught.value is stop
+    assert len(fetch.calls) == 1
+    assert os.listdir(places.given) == []
+
+
+@pytest.mark.parametrize(
+    ("kind", "described"),
+    [("folder-under-a-file", "NotADirectoryError: "), ("place-is-a-folder", "IsADirectoryError: ")],
+)
+def test_a_cache_folder_or_a_place_that_cannot_be_used_is_unavailable(places, kind, described):
+    if kind == "folder-under-a-file":
+        Path(places.given).parent.write_bytes(b"FAKE: a file where the parent folder would be")
+    else:
+        Path(places.given, FAKE_FILE_NAME).mkdir(parents=True)
+    fetch = FakeFetch()
+    error = _raised(lambda: content.resolve_dataset(FAKE_URL, None, places.given, **_keywords(places, fetch)))
+    assert error.reason == content.DATASET_UNAVAILABLE
+    assert error.detail.startswith(described)
+    assert fetch.calls == []
+
+
+def test_without_a_given_folder_the_dataset_is_kept_beside_the_model_cache(places):
+    fetch = FakeFetch()
+    record = content.resolve_dataset(FAKE_URL, None, None, **_keywords(places, fetch))
+    place = os.path.join(places.beside_hf_home, FAKE_FILE_NAME)
+    assert record == {
+        "path": place,
+        "sha256": FAKE_DATASET_SHA256,
+        "url": FAKE_URL,
+        "downloaded": True,
+        "cache_dir": places.beside_hf_home,
+    }
+    # The place is the one that was known before anything was made.
+    assert place == content.dataset_file(FAKE_URL, None, places.hf_home)
+    assert os.listdir(places.beside_hf_home) == [FAKE_FILE_NAME]
+    assert os.listdir(places.temp) == []
+
+
+@pytest.mark.parametrize("how", BLOCKED)
+def test_a_dataset_that_cannot_be_kept_beside_the_model_cache_lies_in_a_fresh_folder_the_record_names(
+    places, monkeypatch, how
+):
+    _block_the_folder_beside_the_model_cache(places, monkeypatch, how)
+    fetch = FakeFetch()
+    record = content.resolve_dataset(FAKE_URL, FAKE_DATASET_SHA256, None, **_keywords(places, fetch))
+    [name] = os.listdir(places.temp)
+    folder = os.path.join(places.temp, name)
+    assert name.startswith("fpm_datasets.")
+    assert record == {
+        "path": os.path.join(folder, FAKE_FILE_NAME),
+        "sha256": FAKE_DATASET_SHA256,
+        "url": FAKE_URL,
+        "downloaded": True,
+        "cache_dir": folder,
+    }
+    assert os.listdir(folder) == [FAKE_FILE_NAME]
+    # The place that is known before anything is made is the one beside the model cache. The record is what
+    # says where the file lies.
+    assert content.dataset_file(FAKE_URL, None, places.hf_home) == os.path.join(places.beside_hf_home, FAKE_FILE_NAME)
+    # A fresh folder is the cache of one call: the next call makes its own and fetches again.
+    again = content.resolve_dataset(FAKE_URL, FAKE_DATASET_SHA256, None, **_keywords(places, fetch))
+    assert again["cache_dir"] != record["cache_dir"]
+    assert (again["downloaded"], len(fetch.calls), len(os.listdir(places.temp))) == (True, 2, 2)
+    # A caller that chooses the folder once and hands it in keeps one folder for its calls.
+    chosen = content.dataset_cache_folder(None, places.hf_home, places.temp)
+    for downloaded in (True, False):
+        record = content.resolve_dataset(FAKE_URL, FAKE_DATASET_SHA256, chosen, **_keywords(places, fetch))
+        assert (record["cache_dir"], record["downloaded"]) == (chosen, downloaded)
+    assert len(os.listdir(places.temp)) == 3
+
+
+def test_without_a_given_folder_and_without_a_model_cache_the_fixed_folder_is_used(places, monkeypatch):
+    fixed = places.root / "FAKE-fixed" / "fpm_datasets"
+    monkeypatch.setattr(content, "DEFAULT_DATASET_CACHE_DIR", str(fixed))
+    fetch = FakeFetch()
+    record = content.resolve_dataset(FAKE_URL, None, None, **_keywords(places, fetch, hf_home=None))
+    assert (record["path"], record["cache_dir"]) == (str(fixed / FAKE_FILE_NAME), str(fixed))
+    assert os.listdir(fixed) == [FAKE_FILE_NAME]
+    assert os.listdir(places.temp) == []
+
+
+# ---------------------------------------------------------------------------------------------------------
+# The dataset of a text run: the record and the texts
+# ---------------------------------------------------------------------------------------------------------
+
+
+def test_the_dataset_record_holds_the_digest_the_place_and_the_cache_folder_of_the_file_that_was_read(places):
+    fetch = FakeFetch()
+    place = os.path.join(places.given, FAKE_FILE_NAME)
+    record, texts = content.load_dataset(FAKE_SIGNED_URL, None, places.given, **_keywords(places, fetch))
+    assert record == {
+        "path": place,
+        "sha256": FAKE_DATASET_SHA256,
+        "collection_pool": "conversation_sha256_even",
+        "conversations": 2,
+        "url": FAKE_URL,
+        "downloaded": True,
+        "cache_dir": places.given,
+    }
+    assert list(record) == RECORD_KEYS
+    assert texts == FAKE_DATASET_TEXTS
+    # The same file from the cache, held to its digest.
+    record, texts = content.load_dataset(FAKE_SIGNED_URL, FAKE_DATASET_SHA256, places.given, **_keywords(places, fetch))
+    assert (record["sha256"], record["downloaded"], record["cache_dir"]) == (FAKE_DATASET_SHA256, False, places.given)
+    assert texts == FAKE_DATASET_TEXTS
+    # The same file as a local one: no address and no cache folder.
+    record, texts = content.load_dataset(place, FAKE_DATASET_SHA256, None, **_keywords(places, fetch))
+    assert record == {
+        "path": place,
+        "sha256": FAKE_DATASET_SHA256,
+        "collection_pool": "conversation_sha256_even",
+        "conversations": 2,
+        "url": None,
+        "downloaded": False,
+        "cache_dir": None,
+    }
+    assert list(record) == RECORD_KEYS
+    assert texts == FAKE_DATASET_TEXTS
+    assert len(fetch.calls) == 1
+
+
+def test_a_fetched_file_that_another_file_replaces_before_it_is_read_is_unavailable_and_no_mismatch(
+    places, monkeypatch
+):
+    place = os.path.join(places.given, FAKE_FILE_NAME)
+    real_replace = os.replace
+
+    # FAKE: another launcher moves a file of its own into the same place right after this one did.
+    def replace_and_then_another_file_arrives(source, target):
+        real_replace(source, target)
+        if target == place:
+            Path(target).write_bytes(FAKE_OTHER_BYTES)
+
+    monkeypatch.setattr(content.os, "replace", replace_and_then_another_file_arrives)
+    fetch = FakeFetch()
+    error = _raised(
+        lambda: content.load_dataset(FAKE_URL, FAKE_DATASET_SHA256, places.given, **_keywords(places, fetch))
+    )
+    # The file that was found had the given digest, so this is not the mismatch of a dataset.
+    assert error.reason == content.DATASET_UNAVAILABLE
+    assert error.detail == (
+        f"{place} changed while it was read: its SHA-256 was {FAKE_DATASET_SHA256} and is now {FAKE_OTHER_SHA256}"
+    )
+
+
+@pytest.mark.parametrize("sha256", [None, FAKE_DATASET_SHA256], ids=["no-digest-given", "digest-given"])
+def test_a_local_file_that_changes_between_its_hash_and_its_read_is_unavailable(places, monkeypatch, sha256):
+    file = places.root / "FAKE-local.json"
+    file.write_bytes(FAKE_DATASET_BYTES)
+    real_resolve = content.resolve_dataset
+
+    # FAKE: the file is written over between the hash of the file and the read of its texts.
+    def resolve_and_then_the_file_changes(*arguments, **keywords):
+        resolved = real_resolve(*arguments, **keywords)
+        Path(resolved["path"]).write_bytes(FAKE_OTHER_BYTES)
+        return resolved
+
+    monkeypatch.setattr(content, "resolve_dataset", resolve_and_then_the_file_changes)
+    error = _raised(lambda: content.load_dataset(str(file), sha256, None, **_keywords(places, FakeFetch())))
+    assert error.reason == content.DATASET_UNAVAILABLE
+    assert error.detail == (
+        f"{file} changed while it was read: its SHA-256 was {FAKE_DATASET_SHA256} and is now {FAKE_OTHER_SHA256}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "described"),
+    [
+        pytest.param(b"\xff\xfe FAKE: not UTF-8", "UnicodeDecodeError: ", id="not-utf-8"),
+        pytest.param(b"FAKE: not JSON", "JSONDecodeError: ", id="not-json"),
+        pytest.param(json.dumps({"conversations": []}).encode("utf-8"), "ValueError: ", id="not-a-list"),
+        pytest.param(json.dumps([{"conversations": "FAKE"}]).encode("utf-8"), "ValueError: ", id="bad-record"),
+    ],
+)
+def test_a_file_that_cannot_be_parsed_is_unavailable(places, body, described):
+    file = places.root / "FAKE-local.json"
+    file.write_bytes(body)
+    error = _raised(lambda: content.load_dataset(str(file), None, None, **_keywords(places, FakeFetch())))
+    assert error.reason == content.DATASET_UNAVAILABLE
+    assert error.detail.startswith(f"{file}: {described}")
+    assert isinstance(error.__cause__, ValueError)
+
+
+@pytest.mark.parametrize("records", [[], [FAKE_DATASET_RECORDS[1]], [{}]], ids=["no-record", "odd-half", "no-turn"])
+def test_a_dataset_without_a_kept_text_is_empty(places, records):
+    file = places.root / "FAKE-local.json"
+    file.write_bytes(json.dumps(records).encode("utf-8"))
+    error = _raised(lambda: content.load_dataset(str(file), None, None, **_keywords(places, FakeFetch())))
+    assert (error.reason, error.detail) == (
+        content.DATASET_EMPTY,
+        f"the dataset {file} gives no text: no record has a text that the recipe keeps",
+    )
+
+
+def test_the_word_and_the_record_of_a_text_run_are_values_of_a_result(places):
+    record, _ = content.load_dataset(FAKE_SIGNED_URL, None, places.given, **_keywords(places, FakeFetch()))
+    source = _two_id_plan().source
+    payload = rank_result()
+    payload["protocol"]["content"]["source"] = content.content_word(source)
+    payload["protocol"]["content"]["dataset"] = record
+    contract.validate_result(payload)
+    # The name the module has for the source is no word of a result.
+    payload["protocol"]["content"]["source"] = source
+    with pytest.raises(ValueError, match="result.protocol.content.source"):
+        contract.validate_result(payload)
+
+
+def test_a_digest_mismatch_keeps_its_reason_when_the_dataset_is_loaded(places):
+    file = places.root / "FAKE-local.json"
+    file.write_bytes(FAKE_OTHER_BYTES)
+    fetch = FakeFetch(FAKE_OTHER_BYTES)
+    error = _raised(lambda: content.load_dataset(str(file), FAKE_DATASET_SHA256, None, **_keywords(places, fetch)))
+    assert error.reason == content.DATASET_DIGEST_MISMATCH
+    error = _raised(
+        lambda: content.load_dataset(FAKE_URL, FAKE_DATASET_SHA256, places.given, **_keywords(places, fetch))
+    )
+    assert error.reason == content.DATASET_DIGEST_MISMATCH
+    assert len(fetch.calls) == 1
+    assert os.listdir(places.given) == []

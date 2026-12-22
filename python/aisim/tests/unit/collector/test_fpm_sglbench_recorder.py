@@ -19,6 +19,12 @@ Everything that stands in for SGLang is FAKE and is named so:
 - The dtype of the FAKE model runner's KV pool is FAKE (``_fake_torch_dtype``): an object of a class named
   ``dtype`` in a module named ``torch`` whose text is ``torch.<name>``. No torch is involved, and what a real
   torch dtype looks like to the recorder was not run here.
+- ``FakeTorch`` is a FAKE ``torch`` module with the four names the recorder reads for the header's ``host``.
+  The fixture ``world`` places it in ``sys.modules``, where the recorder looks for torch, whether or not a
+  real torch is installed. Its GPU name, its counts and its two versions are typed in and name no device and
+  no build. What a real torch answers was not run here.
+- The context length of the FAKE model worker is typed in: 40960, the value from which SGLang's formula gives
+  the input limit of the probe run named below (``max_req_input_len`` is the context length less 6).
 - The loops in the tests call ``run_batch`` and ``process_batch_result`` in the order of SGLang's
   ``Scheduler.event_loop_normal`` and ``Scheduler.event_loop_overlap``. They are test code, not SGLang.
 - Every time value is FAKE. ``FakeClock`` hands out numbers that grow by a fixed step; none was measured.
@@ -45,6 +51,7 @@ from pathlib import Path
 
 import pytest
 
+from .test_fpm_selfbench_contract import contract, rank_result
 from .test_fpm_sglbench_preflight import (
     seam_rows_missing_for,
     seam_rows_not_in_source,
@@ -77,12 +84,15 @@ HEADER_KEYS = [
     "leader",
     "ranks",
     "limits",
+    "context_length",
     "decode_graph_sizes",
     "prefill_graph_sizes",
     "enable_overlap",
     "kv_cache_stored_dtype",
+    "host",
     "checks",
 ]
+HOST_KEYS = ["gpu_model", "gpu_count", "torch", "cuda"]
 BATCH_KEYS = [
     "type",
     "seq",
@@ -110,6 +120,14 @@ FAKE_LIMITS = {
     "max_running_requests": 4096,
     "max_prefill_tokens": 16384,
     "chunked_prefill_size": 8192,
+}
+FAKE_CONTEXT_LENGTH = 40960
+FAKE_GPU_ID = 1
+FAKE_HOST = {
+    "gpu_model": "FAKE GPU model",
+    "gpu_count": 2,
+    "torch": "0.0.0+FAKE.torch",
+    "cuda": "0.0-FAKE",
 }
 FAKE_DECODE_GRAPH_SIZES = [1, 2, 4, 8]
 FAKE_PREFILL_GRAPH_SIZES = [16, 32, 64]
@@ -250,37 +268,101 @@ FAKE_KV_CACHE_DTYPE = _fake_torch_dtype("bfloat16")
 FAKE_KV_CACHE_DTYPE_TEXT = "torch.bfloat16"
 
 
+NOT_SET = object()
+
+
 class FakeModelRunner:
-    """FAKE of SGLang's ModelRunner: the two runner attributes and the two attributes of the KV-cache dtype.
+    """FAKE of SGLang's ModelRunner: the two graph runners, the two attributes of the KV-cache dtype, the GPU.
 
     ``kv_cache_dtype_str`` is there because SGLang's runner has it beside ``kv_cache_dtype``; the recorder
-    must not read it, and its FAKE value would show in the header if it did.
+    must not read it, and its FAKE value would show in the header if it did. ``gpu_id`` is the index of the
+    GPU the runner was built for; ``NOT_SET`` leaves the attribute out.
     """
 
-    def __init__(self, decode_runner, prefill_runner, kv_cache_dtype=FAKE_KV_CACHE_DTYPE):
+    def __init__(self, decode_runner, prefill_runner, kv_cache_dtype=FAKE_KV_CACHE_DTYPE, gpu_id=FAKE_GPU_ID):
         self.decode_cuda_graph_runner = decode_runner
         self.prefill_cuda_graph_runner = prefill_runner
         self.kv_cache_dtype = kv_cache_dtype
         self.kv_cache_dtype_str = "FAKE: the string SGLang keeps beside the dtype"
+        if gpu_id is not NOT_SET:
+            self.gpu_id = gpu_id
 
 
 class FakeTpWorker:
-    """FAKE of SGLang's TpModelWorker: ``model_runner``."""
+    """FAKE of SGLang's TpModelWorker: ``model_runner``, and ``model_config`` with its ``context_len``.
 
-    def __init__(self, model_runner):
+    ``NOT_SET`` as the context length leaves ``model_config`` out.
+    """
+
+    def __init__(self, model_runner, context_len=FAKE_CONTEXT_LENGTH):
         self.model_runner = model_runner
+        if context_len is not NOT_SET:
+            self.model_config = types.SimpleNamespace(context_len=context_len)
 
 
 def _fake_tp_worker(
     decode_runner="default",
     prefill_runner="default",
     kv_cache_dtype=FAKE_KV_CACHE_DTYPE,
+    context_len=FAKE_CONTEXT_LENGTH,
+    gpu_id=FAKE_GPU_ID,
 ):
     if decode_runner == "default":
         decode_runner = FakeGraphRunner(capture_bs=list(FAKE_DECODE_GRAPH_SIZES))
     if prefill_runner == "default":
         prefill_runner = FakeGraphRunner(capture_num_tokens=list(FAKE_PREFILL_GRAPH_SIZES))
-    return FakeTpWorker(FakeModelRunner(decode_runner, prefill_runner, kv_cache_dtype))
+    return FakeTpWorker(FakeModelRunner(decode_runner, prefill_runner, kv_cache_dtype, gpu_id), context_len)
+
+
+class _FakeTorchVersion(str):
+    """FAKE of the class of ``torch.__version__``, which is a subclass of ``str``."""
+
+
+class FakeTorch(types.ModuleType):
+    """A FAKE ``torch`` module: the four names the recorder reads for the header's ``host``, and their calls.
+
+    ``answers`` holds what each name gives; an exception stored there is raised when the name is asked.
+    """
+
+    def __init__(self):
+        super().__init__("torch")
+        self.calls = []
+        self.answers = {
+            "get_device_name": FAKE_HOST["gpu_model"],
+            "device_count": FAKE_HOST["gpu_count"],
+            "__version__": _FakeTorchVersion(FAKE_HOST["torch"]),
+            "version.cuda": FAKE_HOST["cuda"],
+        }
+        tree = self
+
+        class FakeCuda:
+            def get_device_name(self, device=None):
+                tree.calls.append(("get_device_name", device))
+                return tree._answer("get_device_name")
+
+            def device_count(self):
+                tree.calls.append(("device_count",))
+                return tree._answer("device_count")
+
+        class FakeVersion:
+            @property
+            def cuda(self):
+                return tree._answer("version.cuda")
+
+        self.cuda = FakeCuda()
+        self.version = FakeVersion()
+
+    def _answer(self, name):
+        answer = self.answers[name]
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    def __getattr__(self, name):
+        # Reached for a name the module does not hold: ``__version__`` is answered from the table.
+        if name == "__version__":
+            return self._answer("__version__")
+        raise AttributeError(f"FAKE torch has no {name!r}")
 
 
 def _fake_scheduler_attributes():
@@ -572,6 +654,10 @@ def world(fake_sglang, tmp_path, monkeypatch):
     monkeypatch.setenv(ENV, str(directory))
     fake_world = FakeWorld(directory, fake_sglang)
     monkeypatch.setattr(recorder, "time", fake_world.clock)
+    # The recorder takes torch from ``sys.modules``. The FAKE stands there for every test, also where a real
+    # torch is installed.
+    fake_world.torch = FakeTorch()
+    monkeypatch.setitem(sys.modules, "torch", fake_world.torch)
     return fake_world
 
 
@@ -610,10 +696,12 @@ def _expected_header():
         "leader": True,
         "ranks": dict(FAKE_RANKS),
         "limits": dict(FAKE_LIMITS),
+        "context_length": FAKE_CONTEXT_LENGTH,
         "decode_graph_sizes": list(FAKE_DECODE_GRAPH_SIZES),
         "prefill_graph_sizes": list(FAKE_PREFILL_GRAPH_SIZES),
         "enable_overlap": True,
         "kv_cache_stored_dtype": FAKE_KV_CACHE_DTYPE_TEXT,
+        "host": dict(FAKE_HOST),
         "checks": {
             "disable_radix_cache": False,
             "is_hybrid_swa": False,
@@ -704,6 +792,7 @@ def test_header_is_the_first_line_and_holds_every_value(world):
     assert list(header) == HEADER_KEYS
     assert list(header["ranks"]) == RANK_KEYS
     assert list(header["limits"]) == LIMIT_KEYS
+    assert list(header["host"]) == HOST_KEYS
     assert list(header["checks"]) == CHECK_KEYS
     assert header["class"] == recorder.RECORDER_CLASS_NAME
     assert header["format"] == recorder.RECORD_FORMAT
@@ -795,28 +884,34 @@ def test_graph_sizes_of_both_runners(world, decode_runner, prefill_runner, decod
 
 
 @pytest.mark.parametrize(
-    ("tp_worker", "decode_error", "prefill_error", "dtype_error"),
+    ("tp_worker", "decode_error", "prefill_error", "worker_error"),
     [
-        # Without a worker nothing behind it can be read: both graph lists and the dtype.
+        # Without a worker nothing behind it can be read: both graph lists, the dtype, the context length and
+        # the GPU of the model runner.
         pytest.param(None, "AttributeError", "AttributeError", "AttributeError", id="tp-worker-none"),
         pytest.param(_fake_tp_worker(FakeGraphRunner()), "AttributeError", None, None, id="decode-runner-without-list"),
         pytest.param(_fake_tp_worker(FakeGraphRunner(capture_bs=[1, True])), "TypeError", None, None, id="decode-bool"),
     ],
 )
 def test_graph_sizes_that_cannot_be_read_are_marked_and_never_guessed(
-    world, tp_worker, decode_error, prefill_error, dtype_error
+    world, tp_worker, decode_error, prefill_error, worker_error
 ):
     header = _header_of(world, overrides={"tp_worker": tp_worker})
     rest = _expected_header()
     errors = (
         ("decode_graph_sizes", decode_error),
         ("prefill_graph_sizes", prefill_error),
-        ("kv_cache_stored_dtype", dtype_error),
+        ("kv_cache_stored_dtype", worker_error),
+        ("context_length", worker_error),
     )
     for key, error in errors:
         if error is not None:
             _assert_unreadable(header[key], error)
             del header[key], rest[key]
+    if worker_error is not None:
+        # Of the host only the name of the GPU needs the worker; torch answers the other three.
+        _assert_unreadable(header["host"]["gpu_model"], worker_error)
+        del header["host"]["gpu_model"], rest["host"]["gpu_model"]
     assert header == rest
 
 
@@ -844,6 +939,151 @@ def test_a_kv_cache_dtype_that_is_no_torch_dtype_is_marked_and_never_written_as_
     rest = _expected_header()
     del header["kv_cache_stored_dtype"], rest["kv_cache_stored_dtype"]
     assert header == rest
+
+
+@pytest.mark.parametrize("context_len", [4096, 1])
+def test_header_holds_the_context_length_of_the_model_worker(world, context_len):
+    header = _header_of(world, overrides={"tp_worker": _fake_tp_worker(context_len=context_len)})
+    assert header["context_length"] == context_len
+    # Only that key follows the worker's value: the limits are the scheduler's own attributes.
+    rest = _expected_header()
+    del header["context_length"], rest["context_length"]
+    assert header == rest
+
+
+@pytest.mark.parametrize(
+    ("context_len", "error_type", "needle"),
+    [
+        pytest.param(NOT_SET, "AttributeError", "model_config", id="no-model-config"),
+        pytest.param(None, "TypeError", "tp_worker.model_config.context_len is None, not an int", id="none"),
+        pytest.param(True, "TypeError", "tp_worker.model_config.context_len is True, not an int", id="bool"),
+        pytest.param("4096", "TypeError", "tp_worker.model_config.context_len is '4096', not an int", id="text"),
+        pytest.param(4096.0, "TypeError", "tp_worker.model_config.context_len is 4096.0, not an int", id="float"),
+    ],
+)
+def test_a_context_length_that_is_no_whole_number_is_marked_and_never_guessed(world, context_len, error_type, needle):
+    header = _header_of(world, overrides={"tp_worker": _fake_tp_worker(context_len=context_len)})
+    _assert_unreadable(header["context_length"], error_type, needle)
+    rest = _expected_header()
+    del header["context_length"], rest["context_length"]
+    assert header == rest
+
+
+def test_host_names_the_gpu_of_the_model_runner_and_the_torch_build_of_the_process(world):
+    header = _header_of(world, overrides={"tp_worker": _fake_tp_worker(gpu_id=3)})
+    assert header["host"] == FAKE_HOST
+    # The name is asked for the GPU the model runner was built for, not for a device torch calls current.
+    assert world.torch.calls == [("get_device_name", 3), ("device_count",)]
+    assert header == _expected_header()
+
+
+def test_a_torch_build_without_cuda_has_no_cuda_version(world):
+    world.torch.answers["version.cuda"] = None
+    header = _header_of(world)
+    assert header["host"] == {**FAKE_HOST, "cuda": None}
+
+
+@pytest.mark.parametrize(
+    ("key", "answer", "tp_worker", "error_type", "needle"),
+    [
+        pytest.param("gpu_model", None, _fake_tp_worker(gpu_id=NOT_SET), "AttributeError", "gpu_id", id="no-gpu-id"),
+        pytest.param("gpu_model", None, _fake_tp_worker(gpu_id=True), "TypeError", "model_runner.gpu_id", id="bool-id"),
+        pytest.param(
+            "gpu_model",
+            ("get_device_name", RuntimeError("FAKE: no CUDA device is available")),
+            None,
+            "RuntimeError",
+            "FAKE: no CUDA device is available",
+            id="no-device",
+        ),
+        pytest.param(
+            "gpu_model", ("get_device_name", b"FAKE bytes"), None, "TypeError", "is a bytes, not a str", id="name-bytes"
+        ),
+        pytest.param(
+            "gpu_count", ("device_count", "2"), None, "TypeError", "torch.cuda.device_count()", id="count-text"
+        ),
+        pytest.param(
+            "gpu_count", ("device_count", True), None, "TypeError", "torch.cuda.device_count()", id="count-bool"
+        ),
+        pytest.param("torch", ("__version__", 2), None, "TypeError", "torch.__version__ is a int", id="version-int"),
+        pytest.param(
+            "cuda", ("version.cuda", 13.0), None, "TypeError", "torch.version.cuda is a float", id="cuda-float"
+        ),
+    ],
+)
+def test_one_host_value_that_cannot_be_read_marks_that_value_only(world, key, answer, tp_worker, error_type, needle):
+    if answer is not None:
+        world.torch.answers[answer[0]] = answer[1]
+    overrides = {} if tp_worker is None else {"tp_worker": tp_worker}
+    header = _header_of(world, overrides=overrides)
+    _assert_unreadable(header["host"][key], error_type, needle)
+    assert list(header["host"]) == HOST_KEYS
+    expected = _expected_header()
+    del header["host"][key], expected["host"][key]
+    assert header == expected
+
+
+def test_a_process_without_torch_marks_the_four_host_values_and_imports_no_torch(world, monkeypatch):
+    monkeypatch.delitem(sys.modules, "torch")
+    header = _header_of(world)
+    assert list(header["host"]) == HOST_KEYS
+    for key in HOST_KEYS:
+        _assert_unreadable(header["host"][key], "RuntimeError", "torch is not imported in this process")
+    # The recorder looked for torch and did not load it.
+    assert "torch" not in sys.modules
+    expected = _expected_header()
+    del header["host"], expected["host"]
+    assert header == expected
+
+
+def _result_with_the_values_of(header):
+    """A FAKE result whose ``engine`` block takes from ``header`` what the recorder's docstring says it gives."""
+    payload = rank_result()
+    engine, limits = payload["engine"], header["limits"]
+    engine["limits"] = {
+        "max_num_batched_tokens": limits["chunked_prefill_size"],
+        "max_num_seqs": limits["max_running_requests"],
+        "context_length": header["context_length"],
+        "max_kv_tokens": limits["max_total_num_tokens"],
+        "kv_block_tokens": limits["page_size"],
+        "scope": "identical",
+    }
+    engine["kv_cache"]["stored_dtype"] = header["kv_cache_stored_dtype"]
+    engine["kv_cache"]["prefix_cache"] = not header["checks"]["disable_radix_cache"]
+    engine["host"] = header["host"]
+    return payload
+
+
+def test_the_header_holds_what_the_engine_block_of_a_result_takes_from_it(world):
+    header = _header_of(world)
+    payload = _result_with_the_values_of(header)
+    # The values have the types the result validator asks for: the limits, the host, the prefix cache.
+    contract.validate_result(payload)
+    assert payload["engine"]["limits"] == {
+        "max_num_batched_tokens": FAKE_LIMITS["chunked_prefill_size"],
+        "max_num_seqs": FAKE_LIMITS["max_running_requests"],
+        "context_length": FAKE_CONTEXT_LENGTH,
+        "max_kv_tokens": FAKE_LIMITS["max_total_num_tokens"],
+        "kv_block_tokens": FAKE_LIMITS["page_size"],
+        "scope": "identical",
+    }
+    assert payload["engine"]["host"] == FAKE_HOST
+    assert payload["engine"]["kv_cache"]["prefix_cache"] is True
+
+
+@pytest.mark.parametrize(
+    ("spoil", "refused_key"),
+    [
+        pytest.param({"tp_worker": _fake_tp_worker(context_len=NOT_SET)}, "limits.context_length", id="context-length"),
+        pytest.param({"tp_worker": _fake_tp_worker(gpu_id=NOT_SET)}, "host.gpu_model", id="gpu-model"),
+    ],
+)
+def test_a_marked_header_value_is_no_value_of_a_result(world, spoil, refused_key):
+    # A value the recorder could not read is a mapping with the one key "unreadable". The result validator
+    # takes it for no limit and no host value, so a reader of the header has to decide what a mark means.
+    payload = _result_with_the_values_of(_header_of(world, overrides=spoil))
+    with pytest.raises(ValueError, match=f"result.engine.{refused_key}"):
+        contract.validate_result(payload)
 
 
 @pytest.mark.parametrize("name", ["attn_cp_rank"])

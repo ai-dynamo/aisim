@@ -47,7 +47,8 @@ contract tests on both sides instead:
   that ``run.sh`` consumes no ``FPM_*`` variables beyond
   :data:`FPM_ENV_EXPORTED_VARS` and :data:`FPM_RUN_ID_ENV`;
 * collector tests assert ``fpm_exec.sh`` consumes only
-  :data:`FPM_ENV_EXPORTED_VARS` (plus the :data:`FPM_BARRIER_TIMEOUT_ENV`
+  :data:`FPM_ENV_EXPORTED_VARS` and, for a declared launch,
+  :data:`FPM_LAUNCH_ENV_VARS` (plus the :data:`FPM_BARRIER_TIMEOUT_ENV`
   tunable it defaults in-script and Collector-owned startup settings) and
   that its result-naming shell function matches
   :func:`fpm_benchmark_result_name` on a shared vector set. Generated-path

@@ -52,6 +52,10 @@ pytestmark = pytest.mark.unit
 
 _SGLANG_VERSION = "0.5.11"
 _IMAGE = "example.invalid/sglang:test"
+# The two variables that run.sh of the argv path sets for its engine beside the engine-side name of the output
+# path (``FPM_ENGINE_BENCHMARK_OUTPUT_ENV``): the cache folder of the KV warm-up dataset and the worker id.
+_DATASET_CACHE_ENV = "DYN_BENCH_KV_WARMUP_CACHE_DIR"
+_WORKER_ID_ENV = "DYN_FPM_WORKER_ID"
 # What a backend declares: its own launcher with its own flags. The Generator reads none of them, also not the
 # two that the argv path parses.
 _COMMAND = (
@@ -98,6 +102,12 @@ def _sglang_params(*, is_moe: bool = False, gpus: int = 4, **sizes: int) -> dict
     role["extra_cli_args"] = []
     role.update({"tensor_parallel_size": 1, "data_parallel_size": 1, "gpus_per_worker": gpus, **sizes})
     return params
+
+
+def _without_engine_output_path(params: dict) -> None:
+    """Take the engine-side name of the output path out of the worker's environment of ``params``."""
+    extra_env = params["K8sConfig"]["extra_env"]
+    extra_env[:] = [entry for entry in extra_env if entry["name"] != FPM_ENGINE_BENCHMARK_OUTPUT_ENV]
 
 
 def _render(params: dict | None = None, launch: FpmLaunchSpec | None = None, backend: str = "sglang") -> dict:
@@ -220,7 +230,8 @@ def test_declared_sglang_cell_renders_in_each_launcher_layout(is_moe, sizes, lay
     ]
     assert lines[-1] == _FOREGROUND_EXEC_LINE
     assert _consumed_fpm_variables(run_script) <= set(FPM_ENV_EXPORTED_VARS) | {FPM_RUN_ID_ENV}
-    # The rest of the wrapper is the vLLM cell's, less the one run of lines that changes the command.
+    # The rest of the wrapper is the vLLM cell's, less one run of lines: the cache folder of the dataset and
+    # what changes the command.
     assert _is_with_one_run_of_lines_taken_out(
         _wrapper_lines(run_script), _wrapper_lines(vllm_cell[FPM_RUN_SCRIPT_FILENAME])
     )
@@ -239,9 +250,8 @@ def test_declared_values_reach_fpm_env():
         result_schema_versions=(4, 2),
     )
     params = _sglang_params(tensor_parallel_size=4)
-    extra_env = params["K8sConfig"]["extra_env"]
-    extra_env[:] = [entry for entry in extra_env if entry["name"] != FPM_ENGINE_BENCHMARK_OUTPUT_ENV]
-    extra_env.append({"name": FPM_BARRIER_TIMEOUT_ENV, "value": "45"})
+    _without_engine_output_path(params)
+    params["K8sConfig"]["extra_env"].append({"name": FPM_BARRIER_TIMEOUT_ENV, "value": "45"})
 
     artifacts = _render(params, launch)
     env_script = artifacts[FPM_ENV_FILENAME]
@@ -254,41 +264,97 @@ def test_declared_values_reach_fpm_env():
     assert _export_value(env_script, "FPM_EXITS_WHEN_DONE") == "0"
     assert _export_value(env_script, "FPM_DISCOVERY") == "etcd"
     assert _export_value(env_script, FPM_BARRIER_TIMEOUT_ENV) == "45"
-    # The engine-side name of the output path is added with the declared path when the request has none.
+    # The engine-side name of the output path is not added when the request has none: the declared command
+    # carries the path.
     run_script = artifacts[FPM_RUN_SCRIPT_FILENAME]
-    assert _export_value(run_script, FPM_ENGINE_BENCHMARK_OUTPUT_ENV) == "/results/run1/benchmark.json"
+    assert FPM_ENGINE_BENCHMARK_OUTPUT_ENV not in run_script
     assert FPM_BARRIER_TIMEOUT_ENV not in run_script
+    # A request that has the name with the declared path keeps its entry.
+    params["K8sConfig"]["extra_env"].append(
+        {"name": FPM_ENGINE_BENCHMARK_OUTPUT_ENV, "value": "/results/run1/benchmark.json"}
+    )
+    sent = _render(params, launch)[FPM_RUN_SCRIPT_FILENAME]
+    assert _export_value(sent, FPM_ENGINE_BENCHMARK_OUTPUT_ENV) == "/results/run1/benchmark.json"
 
 
 def test_declared_run_script_starts_the_declared_command_token_for_token(tmp_path):
     # Nothing but run.sh and the process it starts reads a declared cell's command. The tokens are ones a shell
     # or the argv path would change: an empty one, spaces, a quote, an expansion, and the placeholder that the
-    # argv path replaces with the node rank. The stand-in also prints what it inherits: the lifecycle of the
-    # launch, the worker id that run.sh sets and the worker's own environment.
+    # argv path replaces with the node rank. The stand-in also prints what it inherits, and "unset" for a name
+    # it does not inherit: the lifecycle of the launch and the worker's own environment, and no worker id,
+    # which run.sh sets for the engine of the argv path alone.
     tokens = ("--flag", "", "two words", "it's", "$HOME", "__FPM_NODE_RANK__")
-    inherited = ("FPM_EXITS_WHEN_DONE", "FPM_DISCOVERY", "DYN_FPM_WORKER_ID", "NCCL_DEBUG", "HF_HOME")
-    printed = " ".join(f'"${name}"' for name in inherited)
+    inherited = ("FPM_EXITS_WHEN_DONE", "FPM_DISCOVERY", _WORKER_ID_ENV, "NCCL_DEBUG", "HF_HOME")
+    printed = " ".join(f'"${{{name}-unset}}"' for name in inherited)
     stand_in = f'printf "%s\\n" {printed} "$@"; exit 23'
     launch = _launch(engine_command=("bash", "-c", stand_in, "argv0", *tokens))
-    # The model cache is a folder of this test, so that run.sh makes its cache folders there.
+    # The model cache is a folder of this test, so that run.sh makes the folder of the FlashInfer cubins there.
     model_cache = tmp_path / "models"
     model_cache.mkdir()
     params = _sglang_params(tensor_parallel_size=4)
     params["K8sConfig"].update({"k8s_pvc_mount_path": str(model_cache), "k8s_hf_home": f"{model_cache}/GLM-5"})
     script_path = _write_runtime(tmp_path, _render(params, launch))
+    # The shell of the test may hold a worker id of its own; run.sh is started without one.
+    environment = _clean_env(TMPDIR=str(tmp_path))
+    environment.pop(_WORKER_ID_ENV, None)
 
     completed = subprocess.run(
         ["bash", str(script_path)],
         text=True,
         capture_output=True,
-        env=_clean_env(TMPDIR=str(tmp_path)),
+        env=environment,
         timeout=8,
         check=False,
     )
 
     assert completed.returncode == 23, completed.stderr
-    worker_id = "glm52-fpm-a3-example-node0"
-    assert completed.stdout.splitlines() == ["1", "none", worker_id, "INFO", f"{model_cache}/GLM-5", *tokens]
+    assert completed.stdout.splitlines() == ["1", "none", "unset", "INFO", f"{model_cache}/GLM-5", *tokens]
+    # run.sh made the cubin folder under HF_HOME and no folder for a dataset beside it.
+    assert sorted(path.relative_to(model_cache).as_posix() for path in model_cache.rglob("*")) == [
+        "GLM-5",
+        "GLM-5/flashinfer-cubins",
+    ]
+
+
+def test_declared_run_script_sets_none_of_the_engine_variables_of_the_argv_path():
+    # One deployment for both paths: the image, the GPUs and a worker's environment without the engine-side
+    # name of the output path.
+    declared_params = _sglang_params(tensor_parallel_size=4)
+    argv_params = _params()
+    argv_params["K8sConfig"]["k8s_image"] = _IMAGE
+    argv_params["ModelConfig"]["is_moe"] = False
+    for params in (declared_params, argv_params):
+        _without_engine_output_path(params)
+    assert declared_params["K8sConfig"] == argv_params["K8sConfig"]
+
+    declared = _render(declared_params)[FPM_RUN_SCRIPT_FILENAME].splitlines()
+    from_argv = _render_from_argv(argv_params)[FPM_RUN_SCRIPT_FILENAME].splitlines()
+
+    # The argv path sets three variables for its engine beside the worker's environment: the output path, the
+    # cache folder of the KV warm-up dataset and the worker id. A declared command gets none of them from run.sh.
+    names = (FPM_ENGINE_BENCHMARK_OUTPUT_ENV, _DATASET_CACHE_ENV, _WORKER_ID_ENV)
+    assert names == ("DYN_FPM_BENCHMARK_OUTPUT_PATH", "DYN_BENCH_KV_WARMUP_CACHE_DIR", "DYN_FPM_WORKER_ID")
+    for name in names:
+        assert [line for line in from_argv if name in line], name
+        assert not [line for line in declared if name in line], name
+    assert f"export {FPM_ENGINE_BENCHMARK_OUTPUT_ENV}=/results/benchmark.json" in from_argv
+    # The cache folder comes with a block that looks for a folder it can write, between the block of the
+    # FlashInfer cubins and the export of the worker id. The declared script holds no line of it but the last
+    # three, which close a block of any kind and leave a line empty.
+    first = from_argv.index("# The engine caches the decode KV warm-up dataset in")
+    last = next(index for index, line in enumerate(from_argv) if line.startswith(f"export {_WORKER_ID_ENV}="))
+    cache_block = from_argv[first:last]
+    assert any("_fpm_scratch_dir fpm_datasets" in line for line in cache_block)
+    assert cache_block[-3:] == ["  fi", "fi", ""]
+    assert not [line for line in cache_block[:-3] if line in declared]
+    assert not [line for line in declared if "fpm_datasets" in line]
+    # The block of the FlashInfer cubins and the two shell functions it is written with stay for both paths.
+    for line in (
+        "_fpm_writable_dir() {",
+        "_fpm_scratch_dir() {",
+        '    export FLASHINFER_CUBIN_DIR="${HF_HOME}/flashinfer-cubins"',
+    ):
+        assert line in declared and line in from_argv, line
 
 
 def test_declared_launch_travels_in_the_typed_request(tmp_path):

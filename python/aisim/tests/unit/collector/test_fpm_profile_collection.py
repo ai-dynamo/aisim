@@ -1444,7 +1444,7 @@ def test_cli_rejects_scheduler_tokens_below_sequences_before_execution(
 @pytest.mark.parametrize(
     "limits, message",
     [
-        (["--fpm-max-model-len", "8193"], "context"),
+        (["--fpm-max-model-len", "8193"], "exceeds FPM profile context_length"),
         (["--fpm-max-num-batched-tokens", "8192", "--fpm-max-prefill-isl", "1024"], "resource envelope exceeded"),
         (["--fpm-max-num-seqs", "128", "--fpm-max-prefill-batch-size", "4"], "resource envelope exceeded"),
         (["--fpm-max-prefill-isl", "8192"], "resource envelope exceeded"),

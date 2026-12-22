@@ -4,85 +4,122 @@
 # The start-up checks read SGLang's resolved arguments at v0.5.22 and v0.5.23; see THIRD_PARTY_NOTICES.md.
 # Source: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
 # Source: https://github.com/sgl-project/sglang/tree/297e54fd105e974cdf401e5b4d20253a22c16f90
-# The benchmark flags, their defaults, their environment variables and the dataset of a text run are re-implemented from
-# ai-dynamo/dynamo (Apache-2.0, https://github.com/ai-dynamo/dynamo), components/src/dynamo/vllm/backend_args.py and
-# instrumented_scheduler.py at b20fe6fe94021b854597965c7305931175e8f482. See THIRD_PARTY_NOTICES.md.
+# The download of the dataset of a text run and the form of the run id follow ai-dynamo/dynamo (Apache-2.0,
+# https://github.com/ai-dynamo/dynamo), components/src/dynamo/vllm/instrumented_scheduler.py at
+# b20fe6fe94021b854597965c7305931175e8f482. See THIRD_PARTY_NOTICES.md.
 
-"""Launcher of AISim's SGLang self-benchmark: flags, start-up checks, engine, run, result files, exit code.
+"""Launcher of AISim's SGLang self-benchmark: request, start-up checks, engine, run, result files, exit code.
 
 Where it runs
-    As the main program of an SGLang pod, started by path: ``python3 <dir>/sglbench_launcher.py <flags>``. AISim
-    is not installed there. The module imports the standard library and its sibling ``sglbench_*`` modules,
-    which lie flat in the same directory. They are found because Python puts the directory of a script started
-    by path on ``sys.path``. With ``-I``, ``-P``, ``PYTHONSAFEPATH`` or ``-m`` it does not, and the start fails at
-    the first sibling import, before any artifact can be written. SGLang is reached only through
-    ``sglbench_compat``.
+    As the main program of an SGLang pod, started by path:
+    ``python3 <dir>/sglbench_launcher.py --request <dir>/request.json -- <SGLang arguments>``. AISim is not
+    installed there. The module imports the standard library and its sibling modules, ``selfbench_contract``
+    and the ``sglbench_*`` modules, which lie flat in the same directory. They are found because Python puts
+    the directory of a script started by path on ``sys.path``. With ``-I``, ``-P``, ``PYTHONSAFEPATH`` or ``-m``
+    it does not, and the start fails at the first sibling import, before any result can be written. SGLang is
+    reached only through ``sglbench_compat``.
 
     SGLang starts its scheduler processes with ``spawn``, and each of them imports this file again as
     ``__mp_main__``. So nothing runs at import: everything is inside ``main``, behind the ``__main__`` guard.
 
+What decides a run
+    The request file (selfbench_contract.py ``load_request``) and SGLang's arguments, which follow ``--`` and
+    go to SGLang's own parser as they are. The launcher has no other flag and no variable of its own. It
+    reads none of the retired names of the contract (``selfbench_contract.RETIRED_ENV_NAMES``): one that is
+    set in the pod is recorded by name, in ``environment.retired_set`` of every result and in a
+    ``diagnostics[]`` entry, and decides nothing. Of the environment it reads ``HF_HOME`` and ``TMPDIR``, for
+    the folder a fetched dataset is cached in (sglbench_content.py ``dataset_cache_folder``), and SGLang's own
+    variables, which it records and holds against the rules (``_check_sglang_environment``). It sets the
+    recorder's directory for the scheduler processes and, for a run with several attention-DP ranks, the
+    variable the request declares (``_switch_on_input_blocker``).
+
 What ``main`` does, in this order
-    1. Reads the clock. The soft deadline counts from here, so the engine build is inside it.
-    2. Reads its own flags and variables. Every other flag goes to SGLang's own parser unchanged.
-    3. Makes the run id and the run object, so that every later failure can be written as a failed artifact.
+    1. Reads the clock. The time budget counts from here, so the engine build is inside it.
+    2. Reads the command line and the request file. The reader refuses an unknown key. Refuses a request
+       that names another backend than SGLang.
+    3. Records the environment of the pod as it was inherited, before SGLang is imported
+       (selfbench_contract.py ``environment_record``). Makes the run id and the run object, so that every
+       later failure can be written as a failed result.
     4. Installs its handlers for SIGTERM and SIGINT. Deletes its own old result files, the rank file of
-       every attention-DP rank and the merged file, and nothing else. Creates the recorder directory and
-       names it to the scheduler processes.
-    5. Refuses an SGLang release that was not tested. Loads SGLang's plugins, parses and resolves SGLang's
-       arguments, and refuses every setup the feasibility rules do not cover (``_RESOLVED_CHECKS``,
-       ``_check_sglang_environment``, ``_check_dp_environment``, the platform, the expert-parallel layout
-       and the layout of DP attention). The expert keys of the model config decide where the prompts come
-       from: dataset text for a model with expert layers, seeded token ids for any other, unless
-       ``DYN_BENCH_PREFILL_CONTENT`` says which (``ENV_PREFILL_CONTENT``). For a run with several
-       attention-DP ranks it sets SGLANG_ENABLE_COLOCATED_BATCH_GEN in its own environment
-       (``_switch_on_input_blocker``).
-    6. Writes the dump of the resolved arguments when ``--dump-config-to`` is given.
-    7. For a text run: finds the dataset file (a local file, the cached file or a download), hashes it, parses
-       it and takes its texts. This comes before the engine build, so a dataset that cannot be had costs
-       seconds and no model load.
-    8. Builds the engine with the recorder's scheduler entry.
-    9. Takes the token range from the tokenizer. For a text run: reads how many token ids the model counts
-       and turns texts into token ids with the served tokenizer until the text pool is large enough.
-    10. Runs the benchmark (``sglbench_driver.BenchmarkRun.execute``). Once the grid is planned, says when the
-        KV pool cut its generated prefill block (``_say_pool_cut``).
-    11. Always, also after a failure or a stop: shuts the engine down, writes the result files, says once more
-        what the KV pool cut, prints the outcome, stays alive for ``FINAL_WAIT_SECONDS`` and returns the exit
-        code.
+       every attention-DP rank and the merged file, and nothing else.
+    5. Refuses what SGLang's capability table refuses of the request (selfbench_contract.py
+       ``request_refusals`` with sglbench_rules.py ``capabilities``), a points manifest the rules refuse
+       without an engine (sglbench_rules.py ``points_file_refusal``) and a request whose dump would
+       replace one of its files (``_request_problem``). Creates the recorder directory and names it to the
+       scheduler processes.
+    6. Holds the installed release against the request. Loads SGLang's plugins, parses SGLang's arguments,
+       holds SGLang's variables against the rules and resolves the arguments. Holds the resolved KV-cache
+       argument and the state of the prefix cache against the request, refuses every setup the feasibility
+       rules do not cover (``_RESOLVED_CHECKS``), and holds SGLang's variables once more, because resolution
+       can set one. Refuses a platform other than NVIDIA CUDA, reads the model config and holds its expert
+       layers against the request. The expert keys decide where the prompts come from when the request
+       leaves it open: dataset text for a model with expert layers, seeded token ids for any other
+       (``_is_text_run``). Refuses an expert-parallel layout and a layout of DP attention that the benchmark
+       does not cover, holds the sizes SGLang resolved against the layout of the request, and for a run with
+       several attention-DP ranks sets the variable the request declares (``_switch_on_input_blocker``).
+       Every comparison with the request is a row of ``checks[]`` (sglbench_rules.py ``fact_checks`` and
+       ``engine_variable_checks``), and a row that fails ends the run.
+    7. Writes the dump of the resolved arguments beside the result files (selfbench_contract.py
+       ``resolved_arguments_path``).
+    8. For a text run: finds the dataset file (a local file, the cached file or a download), hashes it, parses
+       it and takes its texts (sglbench_content.py ``load_dataset``). This comes before the engine build, so a
+       dataset that cannot be had costs seconds and no model load.
+    9. Builds the engine with the recorder's scheduler entry.
+    10. Takes the token range from the tokenizer. For a text run: reads how many token ids the model counts
+        and turns texts into token ids with the served tokenizer until the text pool is large enough.
+    11. Runs the benchmark (``sglbench_driver.BenchmarkRun.execute``): the recorder headers are held against
+        the request, the grid is planned, the self-test runs and then the points. Once the grid is planned,
+        says when the KV pool cut its generated prefill block (``_say_pool_cut``).
+    12. Always, also after a failure or a stop: ends the engine and writes the result files, in the order
+        ``_finish`` gives for how the run ended, says once more what the KV pool cut, prints the outcome, stays
+        alive for ``FINAL_WAIT_SECONDS`` and returns the exit code.
 
 Exit codes
-    0 complete; 64 rejected; 65 failed run; 66 soft deadline (partial artifact); 70 internal error. ``argparse``
-    exits 2 for the launcher's own flags. From step 3 on every failure leaves a failed rank artifact at the
-    output path and one line ``[sglbench] FAILED: <reason>`` on stderr, unless the artifact cannot be written:
-    an output path that names no file, or a directory that cannot be made or written to. The write error is
-    then printed after the reason. A points file or a dataset file (a local one, or the cached file of a
-    URL) that is one of the result files of the run is refused with 64 as well, before anything is deleted
-    or written, so that the file stays as it was; one that is the ``--dump-config-to`` file is rejected
-    like any bad flag. When standard error
-    cannot be written to, as with a reader that has gone, the launcher's own lines are lost and the artifact
-    is the same (``_say``). The exit code is the same too,
-    unless the last flush of the Python process fails for another reason, which makes it 120: argparse's own
-    message, bytes left on a standard output that has no reader either, or a null device that cannot be
-    opened (``_give_up_stderr``). An unknown value of ``DYN_BENCHMARK_MODE`` is refused with 64 and no
-    artifact, because an artifact needs the mode. The number of rank files is SGLang's resolved
-    ``attn_dp_size``, which the launcher takes over at the end of step 5. A run with several attention-DP
-    ranks that fails after that leaves a failed rank artifact for every rank; one that fails before it leaves
-    the one at the output path.
+    The contract's (selfbench_contract.py ``exit_code``): 0 complete; 64 a run that was refused before its
+    first point, by the request, by the facts check, by one of SGLang's variables or by SGLang itself; 65
+    failed run; 66 time budget (partial result); 70 internal error. No launch ends with the 2 of an argument
+    parser. From item 4 on every failure leaves a failed rank result for every attention-DP rank the request
+    names and one line ``[sglbench] FAILED: <reason>`` on stderr, unless the result cannot be written: a
+    directory that cannot be made or written to. The write error is then printed after the reason.
 
-    A text run has no other content to fall back to. When its dataset cannot be had, gives no text, cannot be
-    turned into token ids or is shorter than the longest prompt, the run fails with 65 and the reason
-    ``dataset_unavailable``, ``dataset_empty``, ``tokenizer_unavailable`` or ``content_too_shallow``.
+    Before item 4 a launch that is refused ends with 64, the reason on stderr and no file written or deleted:
+    a command line of another form than the one above; a request file that cannot be read or that the reader
+    refuses, for an unknown key or a ``run.output_path`` that names no file among other things; a request
+    that names another backend than SGLang, for which no result of this launcher would be valid
+    (``_backend_problem``); and a request file or a dataset file (a local one, or the place of a fetched one
+    in the cache folder) that is one of the result files of the run or a link to one, so that the file stays
+    as it was. A dataset file elsewhere in the folder of the result files is rejected with a failed result,
+    once the run turns out to be a text run.
+    A launch whose run object cannot be made, because the driver refuses even the barest failed result of the
+    request and the environment record, ends with 70, the reason on stderr and no file written or deleted.
+
+    When standard error cannot be written to, as with a reader that has gone, the launcher's own lines are
+    lost and the result is the same (``_say``). The exit code is the same too, unless the last flush of the
+    Python process fails for another reason, which makes it 120: bytes left on a standard output that has no
+    reader either, or a null device that cannot be opened (``_give_up_stderr``).
+
+    A text run has no other content to fall back to. When its dataset cannot be had, has another digest than
+    the request gives, gives no text, cannot be turned into token ids or is shorter than the longest prompt,
+    the run fails with 65 and the reason ``dataset_unavailable``, ``dataset_digest_mismatch``,
+    ``dataset_empty``, ``tokenizer_unavailable`` or ``content_too_shallow``.
 
     Not covered: a scheduler process that dies. SGLang then kills the launcher's process with SIGKILL
     (srt/utils/watchdog.py ``SubprocessWatchdog``; srt/entrypoints/engine.py ``launch_phase_sigquit_handler``;
     srt/managers/tokenizer_manager.py ``SignalHandler``; srt/utils/common.py ``kill_process_tree``). No
-    launcher code runs after that and no artifact is written; the shell sees status 137.
+    launcher code runs after that and no result is written; the shell sees status 137. A refusal that SGLang
+    raises inside a scheduler process ends in the same way or as a failed engine build, and not as
+    ``engine_refused``: only what SGLang raises in the launcher's process carries its text into the result.
 
 Stops
-    A stop is recorded as the failure ``stopped: <what>``, but only until the write of the result files
-    starts. From then on SIGTERM and SIGINT are ignored where the launcher still owns the handler, because
-    the gate of AISim's collector sends SIGTERM to the process group after it has accepted the files
-    (collector/fpm_forward/runtime/fpm_exec.sh ``terminate_engine``). The comment at ``_StopRequested`` says
-    how a stop arrives before and after SGLang takes SIGTERM over.
+    A stop is recorded as the failure ``stopped``, with what stopped the run as its detail, and the result
+    then has the stop reason ``signal`` and the points measured so far. That holds until the write of the
+    result files starts. From then on SIGTERM and SIGINT are ignored where the launcher still owns the
+    handler, because the gate of AISim's collector sends SIGTERM to the process group after it has accepted
+    the files (collector/fpm_forward/runtime/fpm_exec.sh ``terminate_engine``). The comment at
+    ``_StopRequested`` says how a stop arrives before and after SGLang takes SIGTERM over, and ``_finish``
+    in which order the engine is ended and the files are written after one. Until the run object exists,
+    which is the end of item 3, the launcher has no handler, and before the request file is read it has no
+    output path either: a stop in that time ends the process, and the exit status is all there is.
 
 Checked against SGLang v0.5.22 (baa9befa381511cd4d56f83980951e5a45fffc6d) and
 v0.5.23 (297e54fd105e974cdf401e5b4d20253a22c16f90) of ``sgl-project/sglang`` (Apache-2.0), by reading these
@@ -166,8 +203,8 @@ sent seeded token ids.
 
 Text runs ran on engines on 2026-11-17, on H200 GPUs. A model with expert layers (``Qwen/Qwen1.5-MoE-A2.7B``)
 ran on one GPU with SGLang 0.5.22 and with ``--tp-size 2 --ep-size 2`` with SGLang 0.5.23, each as a prefill
-cell and a decode cell of AISim's default grid. A model without expert layers ran with
-``DYN_BENCH_PREFILL_CONTENT=sharegpt_chain`` and SGLang 0.5.23 in a smoke run. Every one of them ran to a
+cell and a decode cell of AISim's default grid. A model without expert layers ran as a text run, asked for by
+name, with SGLang 0.5.23 in a smoke run. Every one of them ran to a
 complete result that AISim's validator accepted, with the default dataset found in the cache folder. The files
 are not kept in this repository. The texts of those runs gave no token id outside the token range: the pool
 of every one of them dropped nothing while it still left such ids out, and held the same tokens in a smoke
@@ -186,9 +223,9 @@ header as the leader of their rank, with the input blocker; the self-test passed
 each rank; and each cell left the file of rank 0, the file of rank 1 and the merged file, which the gate waited
 for and AISim's validator accepted with the recorded sizes ``tp_size`` 2, ``moe.ep_size`` 2 and ``attn_dp_size``
 2. With SGLang 0.5.23 the two cells also ran with ``--enable-dp-attention-local-control-broadcast`` on the
-launcher's own command, outside the collector, which has no input for that flag. Both ended with exit code 0
-and recorded ``local_control_broadcast: true``; their files were not put through the validator. The comments
-below call these "the runs of 2026-11-18".
+launcher's own command, outside the collector, which refuses the option that asks for it. Both ended with exit
+code 0 and recorded ``local_control_broadcast: true``; their files were not put through the validator. The
+comments below call these "the runs of 2026-11-18".
 
 Not run on an engine under DP attention: more than four ranks, and four ranks in any cell but the prefill cell
 of the default grid, which ran on this file's own command and whose files were not validated (collector README,
@@ -221,12 +258,14 @@ accepted its files with the recorded sizes ``tp_size`` 2, ``moe.ep_size`` 1 and 
 run of the DEP and the TEP cells with SGLang 0.5.23; its refusal has run in the tests only. Not run on an
 engine: pure TP on more than two GPUs or with another model. The files are not kept in this repository.
 
-The flags, their defaults and their ``DYN_*`` variables are those of Dynamo's vLLM worker, in the files and at
-the revision the header of this file names: ``backend_args.py`` (the flag declarations and their value rules)
-and ``instrumented_scheduler.py`` (the variables the benchmark reads by itself, ``uuid4().hex`` as the run id).
-The dataset of a text run follows the same file: how the file is found, cached, downloaded and verified
-(``_kvwarm_resolve_dataset``), the default URL, its pinned SHA-256 and the download timeout, and the names of
-the four verdicts of its content probe (``_kvwarm_probe_content``).
+The form of the run id (``uuid4().hex``) and the download of the dataset of a text run (``urlopen`` with a
+socket timeout, into a file that is created and never opened over another one) follow Dynamo's vLLM worker,
+``instrumented_scheduler.py`` at the revision the header of this file names. Where the dataset file is looked
+for, how it is cached and how it is verified is in sglbench_content.py.
+
+The command line of this file, a request file and SGLang's arguments, has run in the tests only
+(tests/unit/collector/test_fpm_sglbench_launcher.py); the launches on engines that this docstring and the
+comments below name did not use it.
 
 No upstream function or block of source is copied. What follows SGLang and Dynamo is named in the header of this
 file and recorded in THIRD_PARTY_NOTICES.md.
@@ -234,10 +273,7 @@ file and recorded in THIRD_PARTY_NOTICES.md.
 
 from __future__ import annotations
 
-import argparse
 import dataclasses
-import hashlib
-import http.client
 import json
 import math
 import os
@@ -250,29 +286,38 @@ import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, MutableMapping
 
+import selfbench_contract as contract
 import sglbench_artifact as artifact
 import sglbench_compat as compat
 import sglbench_content as content
 import sglbench_driver as driver
 import sglbench_grid as grid
 import sglbench_recorder as recorder
+import sglbench_rules as rules
 
 # ---------------------------------------------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------------------------------------------
 
-# Exit codes. The gate of AISim's collector uses 1, 2, 124, 130 and 143 itself
-# (collector/fpm_forward/runtime/fpm_exec.sh), and ``argparse`` exits 2, so these stay apart from them. The
-# gate reads the launcher's code only when the launcher ends before its files validate; the reason is
-# therefore also printed.
-EXIT_COMPLETE = 0
-EXIT_REJECTED = 64
-EXIT_FAILED = 65
-EXIT_PARTIAL = 66
-EXIT_INTERNAL = 70
+# The exit codes are the contract's (selfbench_contract.py ``exit_code``): 0 for a complete run, 64 for a run
+# that was refused before its first point, 65 for a failed one, 66 for a run its time budget ended and 70 for
+# an internal error. The gate of AISim's collector uses 1, 2, 124, 130 and 143 itself
+# (collector/fpm_forward/runtime/fpm_exec.sh), and an argument parser exits 2, so the contract's codes stay
+# apart from them. The gate reads the launcher's code only when the launcher ends before its files validate;
+# the reason is therefore also printed. The names below are the launcher's names of the contract's numbers,
+# for the code that stands in for the launcher (tests/unit/collector/test_fpm_sglbench_gate.py); the launcher
+# itself asks ``contract.exit_code`` with the status and the reason of a run.
+EXIT_COMPLETE = contract.EXIT_COMPLETE
+EXIT_REJECTED = contract.EXIT_REJECTED
+EXIT_FAILED = contract.EXIT_FAILED
+EXIT_PARTIAL = contract.EXIT_TIME_BUDGET
+EXIT_INTERNAL = contract.EXIT_INTERNAL
 
-# The launcher's own failure reason. The other reasons are the driver's.
-REASON_STOPPED = "stopped"
+# The one form of the launcher's command line: the flag, the request file, the separator and then SGLang's
+# arguments.
+REQUEST_FLAG = "--request"
+ARGUMENT_SEPARATOR = "--"
+USAGE = "usage: sglbench_launcher.py --request <request file> -- <SGLang arguments>"
 
 # Time limit of one engine call. An engine request has no limit of its own inside SGLang
 # (sglbench_compat.py, ``generate_batch``).
@@ -290,10 +335,15 @@ FINAL_WAIT_SECONDS = 5.0
 # results directory (sglbench_recorder.py names its files sched-<pid>.jsonl).
 RECORDER_DIR_NAME = "sglbench-recorder"
 
-DEFAULT_OUTPUT_PATH = "/tmp/benchmark_results.json"
-DEFAULT_WARMUP_ITERATIONS = 5
-DEFAULT_TIMEOUT_SECONDS = 900
-DEFAULT_CONTENT_SEED = "0"
+# The two variables of the pod that say where a fetched dataset is cached when the request names no folder:
+# the model cache of the launch and the folder for temporary files (sglbench_content.py
+# ``dataset_cache_folder``). Neither is a retired name of the contract. An empty value counts as unset.
+ENV_HF_HOME = "HF_HOME"
+ENV_TEMP_ROOT = "TMPDIR"
+
+# How much of what SGLang's argument parser writes to standard error is kept as SGLang's text in the result
+# (``_parse_sglang_arguments``). A usage text and one message fit many times over.
+PARSER_MESSAGE_CHARACTERS = 16_384
 
 # SGLang's flag for the field ``incremental_streaming_output`` (srt/arg_groups/fields/serving.py ``Serving``).
 # A bool field is a store_true flag (srt/arg_groups/arg_utils.py), so the flag can only switch it on.
@@ -315,166 +365,23 @@ STREAMING_FLAG = "--incremental-streaming-output"
 #   GPU's memory that the weights and the KV pool take together. The pool is what that share leaves after the
 #   weights (srt/mem_cache/kv_cache_configurator.py ``_profile_available_bytes``); without the flag SGLang
 #   works the share out itself (srt/arg_groups/memory_hook.py ``handle_gpu_memory_settings``).
-# - The plan flag from which AISim's collector writes the first (collector/fpm_forward/sglang_fpm_builder.py).
+# - The plan flag from which AISim's collector writes the first (collector/fpm_forward/sglang_backend.py
+#   ``SglangBackend.render``, from ``engine.memory_fraction`` of the request).
 # - SGLang's flag for the field ``max_total_tokens`` (the same file of fields): a cap on the pool in tokens,
 #   whatever the share (``_apply_token_constraints`` in kv_cache_configurator.py). A cell of the collector
 #   never carries it; a command typed by hand can.
-# The launcher's flag that names where the points come from. The cell builder writes it into every command.
-POINTS_SOURCE_FLAG = "--benchmark-points-source"
 MEMORY_SHARE_FLAG = "--mem-fraction-static"
 PLAN_MEMORY_SHARE_FLAG = "--fpm-gpu-memory-utilization"
 POOL_TOKENS_FLAG = "--max-total-tokens"
 
-# The DYN_* variable that gives a flag its default when the flag is absent, by argparse destination. Flag
-# names, types, defaults and variables are those of Dynamo's vLLM worker (backend_args.py at the revision in
-# the header of this file). How a variable is read is this module's own rule: a variable that is set counts as
-# given, also when it is empty, and the flag decides when both are there.
-# ``--dump-config-to`` has no variable here: the files of that revision do not declare the flag.
-_FLAG_VARIABLES = {
-    "benchmark_mode": "DYN_BENCHMARK_MODE",
-    "benchmark_points_file": "DYN_BENCHMARK_POINTS_FILE",
-    "prefill_max_new_token_samples": "DYN_PREFILL_MAX_NEW_TOKEN_SAMPLES",
-    "prefill_max_kv_read_token_samples": "DYN_PREFILL_MAX_KV_READ_TOKEN_SAMPLES",
-    "decode_max_kv_read_token_samples": "DYN_DECODE_MAX_KV_READ_TOKEN_SAMPLES",
-    "decode_max_batch_size_samples": "DYN_DECODE_MAX_BATCH_SIZE_SAMPLES",
-    "prefix_max_batch_size_samples": "DYN_PREFIX_MAX_BATCH_SIZE_SAMPLES",
-    "benchmark_max_batch_size": "DYN_BENCHMARK_MAX_BATCH_SIZE",
-    "benchmark_warmup_iterations": "DYN_BENCHMARK_WARMUP_ITERATIONS",
-    "benchmark_output_path": "DYN_BENCHMARK_OUTPUT_PATH",
-    "benchmark_timeout": "DYN_BENCHMARK_TIMEOUT",
-}
-
-# The six sample caps, by the field name of ``sglbench_grid.SampleCaps``, which is also the argparse
-# destination of the flag. The defaults are the ones of that record.
-_CAP_DEFAULTS = {field.name: field.default for field in dataclasses.fields(grid.SampleCaps)}
-# The name of each cap in the ``config`` block of the artifact: Dynamo's name for the same setting.
-_CAP_CONFIG_KEYS = {name: name.removeprefix("benchmark_") for name in _CAP_DEFAULTS}
-
-# Flags of the vLLM benchmark that ask for something this benchmark does not have. Each is refused when it is
-# switched on, by its flag or by its variable; the ``--no-`` form means off and is accepted.
-# (argparse destination, flag, DYN_* variable, why it is refused)
-_REFUSED_SWITCHES = (
-    (
-        "benchmark_collect_imbalanced",
-        "--benchmark-collect-imbalanced",
-        "DYN_BENCHMARK_COLLECT_IMBALANCED",
-        "every request of a point is the same here",
-    ),
-    (
-        "benchmark_randomize_kda_state",
-        "--benchmark-randomize-kda-state",
-        "DYN_BENCHMARK_RANDOMIZE_KDA_STATE",
-        "every decode context here is computed by real requests",
-    ),
-    (
-        "benchmark_hybrid_live_state",
-        "--benchmark-hybrid-live-state",
-        "DYN_BENCHMARK_HYBRID_LIVE_STATE",
-        "models with a recurrent state are refused",
-    ),
-)
-# Dynamo's vLLM benchmark lets this variable decide over the flag and the variable above it
-# (instrumented_scheduler.py, ``_bench_init``), and refuses a value that is not a boolean word.
-ENV_COLLECT_IMBALANCED_OVERRIDE = "DYN_FPM_BENCH_COLLECT_IMBALANCED"
-_TRUE_WORDS = ("1", "true", "yes", "on")
-_FALSE_WORDS = ("0", "false", "no", "off")
-
-# The five deprecated granularity flags of the vLLM benchmark. Each is refused when it is given at all, by its
-# flag or by its variable. (argparse destination, flag, DYN_* variable, the flag to use)
-_LEGACY_FLAGS = (
-    (
-        "benchmark_prefill_granularity",
-        "--benchmark-prefill-granularity",
-        "DYN_BENCHMARK_PREFILL_GRANULARITY",
-        "--prefill-max-new-token-samples",
-    ),
-    (
-        "benchmark_prefill_kv_read_granularity",
-        "--benchmark-prefill-kv-read-granularity",
-        "DYN_BENCHMARK_PREFILL_KV_READ_GRANULARITY",
-        "--prefill-max-kv-read-token-samples",
-    ),
-    (
-        "benchmark_prefill_batch_granularity",
-        "--benchmark-prefill-batch-granularity",
-        "DYN_BENCHMARK_PREFILL_BATCH_GRANULARITY",
-        "--prefix-max-batch-size-samples",
-    ),
-    (
-        "benchmark_decode_length_granularity",
-        "--benchmark-decode-length-granularity",
-        "DYN_BENCHMARK_DECODE_LENGTH_GRANULARITY",
-        "--decode-max-kv-read-token-samples",
-    ),
-    (
-        "benchmark_decode_batch_granularity",
-        "--benchmark-decode-batch-granularity",
-        "DYN_BENCHMARK_DECODE_BATCH_GRANULARITY",
-        "--decode-max-batch-size-samples",
-    ),
-)
-
-# Variables Dynamo's vLLM benchmark reads by itself (instrumented_scheduler.py), and what they mean here.
-ENV_CONTENT_SEED = "DYN_BENCH_CONTENT_SEED"  # seed of the prompt content, kept as text
-ENV_WORKER_ID = "DYN_FPM_WORKER_ID"  # written into every forward-pass record
-ENV_OUTPUT_PATH = "DYN_FPM_BENCHMARK_OUTPUT_PATH"  # replaces --benchmark-output-path when set
-# The two switches of real cached state (instrumented_scheduler.py ``_kvwarm_flag_on`` and
-# ``_bench_realseed_on``). This benchmark has real state only, so each must be unset or say on. In Dynamo,
-# ``auto`` of the second one means on for some models and off for others; here it is accepted.
-_REAL_STATE_SWITCHES = (
-    ("DYN_BENCH_KV_WARMUP", ("on", "1", "true")),
-    ("DYN_BENCH_PREFILL_REAL_SEED", ("on", "1", "true", "auto")),
-)
-# Where the prompts of a run come from. Dynamo reads the variable in ``_bench_synthetic_token_ids``; here it has
-# three accepted values:
-# - unset or empty: dataset text when the model has expert layers, because the routing of a token to its
-#   experts depends on the content, and seeded token ids for every other model;
-# - ``random``: seeded token ids. A model with expert layers is then refused;
-# - ``sharegpt_chain``: dataset text for any model, one without expert layers included.
-# In a text run every prompt is text: seeds, shots, prompts without cached tokens, the self-test and the
-# warm-up. In Dynamo the variable changes the prefill prompts only, and the decode contexts are text whenever
-# its warm-up passes its gate. Dynamo's third value, ``sharegpt``, cuts windows out of one flat pool that
-# wraps around; that construction is not built here, so the word is refused like any other.
-ENV_PREFILL_CONTENT = "DYN_BENCH_PREFILL_CONTENT"
-SEEDED_CONTENT = "random"
-TEXT_CONTENT = "sharegpt_chain"
-# The dataset of a text run. The three variables mean what they mean in Dynamo (``_kvwarm_resolve_dataset``),
-# with two differences: an empty value counts as unset, and a local file is hashed and compared with the hash
-# variable too, where Dynamo never compares a local file.
-# - The dataset: a URL (http or https), downloaded into the cache directory unless the file is there already,
-#   or the path of a local file. Unset: DEFAULT_DATASET_URL.
-# - The cache directory. Unset: ``fpm_datasets`` beside the directory HF_HOME names, or
-#   DEFAULT_DATASET_CACHE_DIR when HF_HOME is unset as well. AISim's run script sets the variable to a scratch
-#   directory when the directory beside HF_HOME cannot be written (src/aisim/generator/builders/fpm_builder.py).
-# - The SHA-256 the file must have. Unset: DEFAULT_DATASET_SHA256 for the default URL and no check for
-#   any other dataset.
-# A run with seeded token ids reads none of them.
-ENV_KVWARM_DATASET = "DYN_BENCH_KV_WARMUP_DATASET"
-ENV_KVWARM_CACHE_DIR = "DYN_BENCH_KV_WARMUP_CACHE_DIR"
-ENV_KVWARM_SHA256 = "DYN_BENCH_KV_WARMUP_SHA256"
-ENV_HF_HOME = "HF_HOME"
-_DATASET_VARIABLES = (ENV_KVWARM_DATASET, ENV_KVWARM_CACHE_DIR, ENV_KVWARM_SHA256, ENV_HF_HOME)
-# The default dataset, its pinned digest and the socket timeout of a download, with the values of Dynamo's
-# ``_KVWARM_DEFAULT_DATASET_URL``, ``_KVWARM_DEFAULT_DATASET_SHA256`` and ``_KVWARM_DOWNLOAD_TIMEOUT_S``. The
-# directory is the one Dynamo's ``_kvwarm_resolve_dataset`` uses without HF_HOME.
-DEFAULT_DATASET_URL = (
-    "https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/resolve/main/"
-    "ShareGPT_V3_unfiltered_cleaned_split.json"
-)
-DEFAULT_DATASET_SHA256 = "35f0e213ce091ed9b9af2a1f0755e9d39f9ccec34ab281cd4ca60d70f6479ba4"
+# The socket timeout of a download of the dataset, with the value of Dynamo's ``_KVWARM_DOWNLOAD_TIMEOUT_S``
+# (instrumented_scheduler.py at the revision in the header of this file). The default dataset, its pinned
+# digest and the cache folders are constants of sglbench_content.py.
 DATASET_DOWNLOAD_TIMEOUT_SECONDS = 60
-DEFAULT_DATASET_CACHE_DIR = "/tmp/fpm_datasets"
-# Collector rule "rows depend only on the pin and the plan, never on environment variables". The default
-# dataset and its digest are constants of this file, so they belong to the pin, as does what AISim's run script
-# sets by itself. Any other dataset, cache directory, digest or content word must be given through
-# ``K8sConfig.extra_env`` of the collection, which AISim hashes into the plan with the other generator
-# overrides (collector/fpm_forward/planner.py). The collector's run.sh clears inherited content selection
-# before applying the plan's exports, leaving the empty default when none declares it. For the dataset
-# variables the launcher cannot tell where a value came from, so their provenance remains the setter's rule.
-#
-# Dynamo's ``DYN_BENCH_POOL_TAG`` draws the windows of its flat text pool again, and its two giant-KV variables
-# repeat a decode step. Neither construction exists here, so each is refused when it is set.
-_REFUSED_VARIABLES = ("DYN_BENCH_POOL_TAG", "DYN_BENCH_GIANT_KV_THRESHOLD", "DYN_BENCH_GIANT_KV_REPEATS")
+# Collector rule "rows depend only on the pin and the plan, never on environment variables". The content word,
+# the seed, the dataset, its digest and its cache folder are fields of the request, which the collector writes
+# from the plan, and the default dataset and its digest are constants of the pinned code. The two variables
+# above only choose the folder a fetched file is kept in; the digest of the file that was read is recorded.
 # Not read at all: every FPM_* variable. They belong to the gate of AISim's collector.
 
 # The text pool of a text run. Texts are turned into token ids in dataset order, POOL_ENCODE_BATCH texts in one
@@ -494,7 +401,7 @@ _REFUSED_VARIABLES = ("DYN_BENCH_POOL_TAG", "DYN_BENCH_GIANT_KV_THRESHOLD", "DYN
 # How to retire it: raise POOL_TOKEN_TARGET, or draw the conversations of the pool from the whole file.
 POOL_TOKEN_TARGET = 8_000_000
 POOL_ENCODE_BATCH = 256
-# A file is hashed and downloaded in pieces of this size.
+# A download is written in pieces of this size.
 _FILE_PIECE_BYTES = 1 << 20
 
 # Exceptions with which SGLang refuses a setup while it loads plugins, parses, resolves and reads the model
@@ -515,15 +422,22 @@ _STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 
 
 class _Failed(Exception):
-    """A step of the launcher failed. ``reason`` is the whole failure text of the artifact."""
+    """A step of the launcher failed.
 
-    def __init__(self, reason: str) -> None:
-        super().__init__(reason)
+    ``reason`` is the reason word of the result, ``detail`` what there is to say about it, and
+    ``engine_message`` SGLang's own text when SGLang refused the setup: ``error.reason``, ``error.detail`` and
+    ``error.engine_message`` of the failed result.
+    """
+
+    def __init__(self, reason: str, detail: str | None = None, engine_message: str | None = None) -> None:
+        super().__init__(reason if detail is None else f"{reason}: {detail}")
         self.reason = reason
+        self.detail = detail
+        self.engine_message = engine_message
 
 
 def _rejected(text: str) -> _Failed:
-    return _Failed(f"{driver.REASON_REJECTED}: {text}")
+    return _Failed(driver.REASON_REJECTED, text)
 
 
 def _say(text: str) -> None:
@@ -612,9 +526,12 @@ class _StopRequested(SystemExit):
       the very first engine call stays SGLang's. Run once on an engine, on 2026-11-16 with SGLang 0.5.22: a
       SIGTERM sent in the sweep, after the first request, ended the run as ``stopped: signal SIGTERM`` with
       exit code 65, and SGLang's own handler logged nothing. The first-call case and SGLang's ``sys.exit(0)``
-      were read and not run.
+      were read and not run;
+    - a SIGTERM that SGLang's handler took during an engine call raises nothing. The driver asks after every
+      engine call whether SGLang set its flag (``_EngineAdapter.stop_requested``) and then sends nothing
+      more.
 
-    Both are recorded as ``stopped: <what>``.
+    Each is recorded as the failure ``stopped``, with what stopped the run as its detail.
     """
 
     def __init__(self, what: str) -> None:
@@ -690,100 +607,66 @@ def _stop_text(error: BaseException) -> str:
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Flags and variables of the launcher
+# The command line and the request
 # ---------------------------------------------------------------------------------------------------------------
 
 
-@dataclasses.dataclass(frozen=True)
-class _Options:
-    """What the launcher's own flags and variables say. Nothing here comes from SGLang."""
-
-    mode: str
-    points_file: str | None
-    points_sha256: str | None
-    # Result of sglbench_grid.parse_points_manifest, or None for the generated grid.
-    manifest: dict | None
-    # The six sample caps as they were given, by field name of sglbench_grid.SampleCaps.
-    cap_values: dict
-    # The caps record, or None when the given values are refused.
-    caps: grid.SampleCaps | None
-    warmup_iterations: int
-    timeout: int
-    output_path: str
-    dump_config_to: str | None
-    content_seed: str
-    # ``DYN_BENCH_PREFILL_CONTENT``: SEEDED_CONTENT, TEXT_CONTENT, or None when the model decides.
-    prefill_content: str | None
-    # The dataset variables and HF_HOME that are set and not empty, as text. Only a text run reads them.
-    dataset_environ: dict
-    worker_id: str
-    # What goes to SGLang's own parser.
-    sglang_argv: list[str]
-    # The first bad value among the flags and variables, or None.
-    rejection: str | None
-    # Set when the output path names no file. No artifact can be written then.
-    output_problem: str | None
-    # Set when the points file or the dataset file (a local one, or the cached file of a URL) is one of the
-    # result files of the run. Nothing is deleted or written then.
-    input_problem: str | None = None
-    measure_power: bool = False
+# Why a launch that is refused before the request is known leaves no result file.
+_NO_FILE_WITHOUT_REQUEST = "no result file was written: only a request that was read names the output path"
+# Why a launch whose input file has the name of a result file leaves every file as it was.
+_NO_FILE_OVER_AN_INPUT = "no result file was written or deleted: one of them is an input file of the run"
+# Why a launch for a request that names another backend leaves every file as it was. The validator holds the
+# backend of a result to the one its request names (selfbench_contract.py ``validate_result``, at
+# ``producer.backend``), so not even a failed result of this launcher could be written for such a request.
+_NO_FILE_FOR_ANOTHER_BACKEND = (
+    "no result file was written or deleted: a result of this launcher is one of SGLang, "
+    "which is not the backend of the request"
+)
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    """The parser of the launcher's own flags. Abbreviations are off.
+class _Refused(Exception):
+    """The launch is refused before any file is written or deleted.
 
-    With abbreviations on, a prefix of a launcher flag would be taken for it, and what was meant for SGLang
-    would be swallowed here. Every flag has the default ``None``, which means "not given": the default then
-    comes from the flag's variable, and after that from the constants of this module.
+    ``reason`` is what is refused and ``note`` why no result file says so. The launcher prints both and ends
+    with the exit code of a rejection.
     """
-    parser = argparse.ArgumentParser(
-        prog="sglbench_launcher.py",
-        allow_abbrev=False,
-        description=(
-            "Run AISim's SGLang self-benchmark: build SGLang's engine, measure the benchmark points and write "
-            "the result files. Every flag that is not listed here goes to SGLang's own argument parser."
-        ),
-    )
-    parser.add_argument(
-        "--benchmark-mode",
-        choices=grid.MODES,
-        default=None,
-        help="required: prefill, decode or agg (the prefill points, then the decode points)",
-    )
-    parser.add_argument("--benchmark-measure-power", action="store_true")
-    parser.add_argument("--benchmark-points-file", default=None, help="points manifest; replaces the generated grid")
-    parser.add_argument(
-        POINTS_SOURCE_FLAG,
-        choices=(grid.SOURCE_GENERATED, grid.SOURCE_MANIFEST),
-        default=None,
-        help=(
-            "where the points come from, said by the command alone: with it DYN_BENCHMARK_POINTS_FILE is not "
-            f"read; {grid.SOURCE_MANIFEST} needs --benchmark-points-file, {grid.SOURCE_GENERATED} refuses it"
-        ),
-    )
-    for name, default in _CAP_DEFAULTS.items():
-        parser.add_argument(
-            f"--{name.replace('_', '-')}", type=int, default=None, help=f"sample cap, default {default}"
-        )
-    parser.add_argument(
-        "--benchmark-warmup-iterations",
-        type=int,
-        default=None,
-        help=f"output tokens of the global warm-up, default {DEFAULT_WARMUP_ITERATIONS}; 0 skips it",
-    )
-    parser.add_argument("--benchmark-output-path", default=None, help=f"rank file, default {DEFAULT_OUTPUT_PATH}")
-    parser.add_argument(
-        "--benchmark-timeout",
-        type=int,
-        default=None,
-        help=f"soft deadline in seconds from the start of the launcher, default {DEFAULT_TIMEOUT_SECONDS}",
-    )
-    parser.add_argument("--dump-config-to", default=None, help="write SGLang's resolved arguments to this file")
-    for dest, flag, _variable, _why in _REFUSED_SWITCHES:
-        parser.add_argument(flag, dest=dest, action=argparse.BooleanOptionalAction, default=None, help="not supported")
-    for dest, flag, _variable, replacement in _LEGACY_FLAGS:
-        parser.add_argument(flag, dest=dest, default=None, help=f"not supported; use {replacement}")
-    return parser
+
+    def __init__(self, reason: str, note: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.note = note
+
+
+def _read_command_line(argv: list[str]) -> tuple[str, list[str]]:
+    """The path of the request file and SGLang's arguments, from a command line of the form ``USAGE`` gives.
+
+    Everything after the separator is SGLang's and is not looked at here. It may be empty: SGLang's parser
+    then says what it misses, and that is written as a failed result. In front of the separator stands the
+    request and nothing else. The launcher has no other flag, and a word it does not know is not passed on
+    to SGLang as if it had been meant for the engine.
+    """
+    if len(argv) < 3 or argv[0] != REQUEST_FLAG or not argv[1] or argv[2] != ARGUMENT_SEPARATOR:
+        raise _Refused(f"the command line is not the launcher's; {USAGE}", _NO_FILE_WITHOUT_REQUEST)
+    return argv[1], list(argv[3:])
+
+
+def _read_request(path: str) -> dict:
+    """Read the request file: ``{"document", "request", "sha256"}`` of selfbench_contract.py ``load_request``.
+
+    ``document`` is the JSON as it was read, which every result echoes; ``request`` is the document with its
+    defaults; ``sha256`` is the digest of the bytes of the file. A file that cannot be read and a document
+    the reader refuses end the launch: an unknown key, a missing field, a value of another type, and a
+    ``run.output_path`` that names no file among them. Without a request the launcher knows no output path,
+    so no file could carry the failure.
+    """
+    try:
+        return contract.load_request(path)
+    except OSError as error:
+        reason = f"the request file {path!r} cannot be read: {_described(error)}"
+        raise _Refused(reason, _NO_FILE_WITHOUT_REQUEST) from error
+    except ValueError as error:
+        reason = f"the request file {path!r} is refused: {_one_line(error)}"
+        raise _Refused(reason, _NO_FILE_WITHOUT_REQUEST) from error
 
 
 def _result_paths(output_path: str) -> tuple[str, str]:
@@ -813,8 +696,9 @@ def _is_rank_file_name(name: str, head: str, tail: str) -> bool:
 def _is_result_file(output_path: str, path: str) -> bool:
     """Whether ``path`` is a result file of a run with this output path: a rank file of any rank or the merged file.
 
-    The number of attention-DP ranks is known only once SGLang has resolved its arguments, so every name of
-    the form of a rank file counts, whatever its rank.
+    An earlier run in the same directory may have had more attention-DP ranks than the request of this run
+    names, and its files are deleted too (``_old_outputs``), so every name of the form of a rank file counts,
+    whatever its rank.
     """
     if any(_same_file(path, own) for own in _result_paths(output_path)):
         return True
@@ -833,340 +717,136 @@ def _same_file(first: str, second: str) -> bool:
         return os.path.realpath(first) == os.path.realpath(second)
 
 
-def _refused_switches(flags: argparse.Namespace, environ: Mapping[str, str]) -> list[str]:
-    """The refusal of every switch of the vLLM benchmark that is on, by its flag or by its variable."""
-    problems = []
-    for dest, flag, variable, why in _REFUSED_SWITCHES:
-        switched_on, source = getattr(flags, dest), flag
-        if switched_on is None:
-            # The variable switches the flag on for the four words Dynamo's benchmark takes as true for its
-            # own boolean variable, after strip and lower (instrumented_scheduler.py, ``_bench_init``).
-            switched_on, source = environ.get(variable, "").strip().lower() in _TRUE_WORDS, variable
-        if dest == "benchmark_collect_imbalanced" and ENV_COLLECT_IMBALANCED_OVERRIDE in environ:
-            override = environ[ENV_COLLECT_IMBALANCED_OVERRIDE]
-            word = override.strip().lower()
-            if word not in _TRUE_WORDS and word not in _FALSE_WORDS:
-                problems.append(f"{ENV_COLLECT_IMBALANCED_OVERRIDE}={override!r} is not a boolean")
-                continue
-            switched_on, source = word in _TRUE_WORDS, ENV_COLLECT_IMBALANCED_OVERRIDE
-        if switched_on:
-            problems.append(f"{source} is not supported: {why}")
-    return problems
-
-
-def _refused_variables(environ: Mapping[str, str]) -> list[str]:
-    """The refusal of every variable of the vLLM benchmark that asks for something this benchmark lacks."""
-    problems = []
-    for variable, accepted in _REAL_STATE_SWITCHES:
-        if variable in environ and environ[variable].strip().lower() not in accepted:
-            problems.append(
-                f"{variable}={environ[variable]!r} is not supported: the benchmark stages real cached state only "
-                f"(accepted: {', '.join(accepted)})"
-            )
-    word = environ.get(ENV_PREFILL_CONTENT, "")
-    if word and word not in (SEEDED_CONTENT, TEXT_CONTENT):
-        problems.append(f"{ENV_PREFILL_CONTENT}={word!r} is not supported (accepted: {SEEDED_CONTENT}, {TEXT_CONTENT})")
-    for variable in _REFUSED_VARIABLES:
-        if environ.get(variable):
-            problems.append(f"{variable} is not supported (it is set to {environ[variable]!r})")
-    return problems
-
-
-def _read_points_file(path: str) -> tuple[dict, str]:
-    """Read and parse the points manifest. The file is only read, never changed.
-
-    AISim's collector hashes the staged file before and after the run
-    (collector/fpm_forward/runner.py, the point manifest receipt).
-    """
-    with open(path, "rb") as handle:
-        raw = handle.read()
-    return grid.parse_points_manifest(raw), hashlib.sha256(raw).hexdigest()
-
-
-def _read_options(argv: list[str], environ: Mapping[str, str]) -> _Options:
-    """Read the launcher's flags and variables. ``argparse`` errors exit 2; other bad values are kept as text.
-
-    ``environ`` is the process environment; it is an argument so that the reading can be tested. This module
-    is the only one of the benchmark that reads variables, apart from the recorder's directory.
-    """
-    parser = _build_parser()
-    flags, rest = parser.parse_known_args(argv)
-    problems: list[str] = []
-
-    def text_value(dest: str, default: str | None) -> str | None:
-        value = getattr(flags, dest)
-        if value is None:
-            value = environ.get(_FLAG_VARIABLES[dest])
-        return default if value is None else value
-
-    def int_value(dest: str, default: int | None) -> int | None:
-        value = getattr(flags, dest)
-        variable = _FLAG_VARIABLES[dest]
-        if value is None and variable in environ:
-            try:
-                value = int(environ[variable])
-            except ValueError:
-                problems.append(f"{variable}={environ[variable]!r} is not an integer")
-        return default if value is None else value
-
-    # The mode is required here; in Dynamo's vLLM worker it is optional, because that worker also serves.
-    # Without a mode no artifact can be written. A missing mode ends as an argparse error does; an unknown
-    # value of the variable, which argparse never sees, is refused with the launcher's own exit code.
-    mode = text_value("benchmark_mode", None)
-    if mode is None:
-        parser.error(f"--benchmark-mode is required (or {_FLAG_VARIABLES['benchmark_mode']}): {', '.join(grid.MODES)}")
-    if mode not in grid.MODES:
-        _say(
-            f"FAILED: {driver.REASON_REJECTED}: {_FLAG_VARIABLES['benchmark_mode']}={mode!r}: "
-            f"choose from {', '.join(grid.MODES)}"
-        )
-        _say("no result file was written: an artifact needs the mode")
-        raise SystemExit(EXIT_REJECTED)
-
-    for dest, flag, variable, replacement in _LEGACY_FLAGS:
-        if getattr(flags, dest) is not None:
-            problems.append(f"{flag} is not supported; use {replacement}")
-        elif variable in environ:
-            problems.append(f"{variable} is not supported; use {replacement}")
-    problems.extend(_refused_switches(flags, environ))
-
-    warmup_iterations = int_value("benchmark_warmup_iterations", DEFAULT_WARMUP_ITERATIONS)
-    if warmup_iterations < 0:
-        problems.append(f"--benchmark-warmup-iterations must be at least 0, got {warmup_iterations}")
-    timeout = int_value("benchmark_timeout", DEFAULT_TIMEOUT_SECONDS)
-    if timeout <= 0:
-        problems.append(f"--benchmark-timeout must be above 0, got {timeout}")
-    cap_values = {name: int_value(name, default) for name, default in _CAP_DEFAULTS.items()}
-    caps = None
+def _inside(folder: str, path: str) -> bool:
+    """Whether ``path`` is ``folder`` or lies below it, as the places the two resolve to."""
+    folder, path = os.path.realpath(folder), os.path.realpath(path)
     try:
-        # The bounds of the caps have one home, the record itself.
-        caps = grid.SampleCaps(**cap_values)
-    except (TypeError, ValueError) as error:
-        problems.append(f"sample caps: {error}")
-
-    # DYN_FPM_BENCHMARK_OUTPUT_PATH wins over the flag and its own variable, as in Dynamo's vLLM benchmark.
-    if ENV_OUTPUT_PATH in environ:
-        output_path, output_source = environ[ENV_OUTPUT_PATH], ENV_OUTPUT_PATH
-    else:
-        output_path = text_value("benchmark_output_path", DEFAULT_OUTPUT_PATH)
-        output_source = "--benchmark-output-path"
-    output_problem = None
-    try:
-        _result_paths(output_path)
-    except (TypeError, ValueError) as error:
-        output_problem = f"{output_source} {output_path!r}: {error}"
-
-    dump_config_to = flags.dump_config_to
-    if dump_config_to is not None:
-        if not dump_config_to:
-            problems.append("--dump-config-to must name a file")
-        elif output_problem is None and _is_result_file(output_path, dump_config_to):
-            # The launcher deletes its old result files at its start and writes one rank file for every
-            # attention-DP rank at its end, so the dump must not have the name of any of them.
-            problems.append(f"--dump-config-to {dump_config_to!r} is one of the result files of the run")
-
-    # Dynamo reads the seed as text, "0" when unset. The content plan needs a non-empty UTF-8 string.
-    content_seed = environ.get(ENV_CONTENT_SEED, DEFAULT_CONTENT_SEED)
-    try:
-        usable_seed = bool(content_seed.encode("utf-8"))
-    except UnicodeEncodeError:
-        usable_seed = False
-    if not usable_seed:
-        problems.append(f"{ENV_CONTENT_SEED}={content_seed!r} must be a non-empty UTF-8 string")
-    problems.extend(_refused_variables(environ))
-    # Unset and empty leave the choice to the model. A word that was refused above is not kept.
-    prefill_content = environ.get(ENV_PREFILL_CONTENT) or None
-    if prefill_content not in (SEEDED_CONTENT, TEXT_CONTENT):
-        prefill_content = None
-    # The dataset variables are kept as text and looked at only when the run turns out to be a text run, which
-    # is known once the model config was read. An empty value counts as unset. Whoever sets one of them must
-    # set it through ``K8sConfig.extra_env``, so that it is part of the plan; see the comment at the constants.
-    dataset_environ = {name: environ[name] for name in _DATASET_VARIABLES if environ.get(name)}
-
-    # Where the points come from. A cell of AISim's collector says it in its command (sglang_fpm_builder.py
-    # writes ``POINTS_SOURCE_FLAG`` into every command), because the points of a cell are those of its plan: a
-    # plan without a points file measures the generated grid, and the rows of the cell are published as that
-    # grid. The variable is then not read. A pod that inherited it, from its image or its deployment, would
-    # otherwise run the points of that file, complete, and hand the host a cell of those points only. A
-    # command without the flag, as a launch by hand gives it, reads the variable as before.
-    points_source = flags.benchmark_points_source
-    variable = _FLAG_VARIABLES["benchmark_points_file"]
-    if points_source is None:
-        points_file = text_value("benchmark_points_file", None)
-    else:
-        points_file = flags.benchmark_points_file
-        if variable in environ:
-            _say(f"{variable} is set and not read: the command names its points with {POINTS_SOURCE_FLAG}")
-    # Even a rejected points file is an input: protect it from result cleanup and writes before rejecting.
-    declared_points_file = points_file
-    if points_source == grid.SOURCE_GENERATED and points_file is not None:
-        problems.append(
-            f"{POINTS_SOURCE_FLAG} {grid.SOURCE_GENERATED} is given with --benchmark-points-file {points_file!r}"
-        )
-        points_file = None
-    elif points_source == grid.SOURCE_MANIFEST and points_file is None:
-        problems.append(f"{POINTS_SOURCE_FLAG} {grid.SOURCE_MANIFEST} is given without --benchmark-points-file")
-    manifest, points_sha256 = None, None
-    if points_file is not None:
-        try:
-            manifest, points_sha256 = _read_points_file(points_file)
-        except (OSError, ValueError) as error:
-            problems.append(f"--benchmark-points-file {points_file!r}: {_one_line(error)}")
-    if declared_points_file is not None and dump_config_to and _same_file(declared_points_file, dump_config_to):
-        # The dump is written after the points file was read, and would replace it.
-        problems.append(f"--dump-config-to {dump_config_to!r} is the points file of the run")
-    # The dataset file of a text run is an input like the points file: the local file, or the place of the
-    # URL in the cache directory, where an earlier run may have left it.
-    dataset_file = _dataset_file(dataset_environ)
-    dataset_name = ENV_KVWARM_DATASET
-    if dataset_environ.get(ENV_KVWARM_DATASET) != dataset_file:
-        dataset_name = "the cached dataset file"
-    if dump_config_to and _same_file(dataset_file, dump_config_to):
-        # The dump is written before the dataset is read, and would replace it.
-        problems.append(f"--dump-config-to {dump_config_to!r} is the dataset file of the run")
-    # The launcher deletes the result files of an earlier run at its start and writes its own at its end, a
-    # failed one for a refused launch too. An input file under one of those names, or a link to one, would
-    # be lost, so such a launch is refused before anything is deleted or written.
-    input_problem = None
-    inputs = [("--benchmark-points-file", declared_points_file), (dataset_name, dataset_file)]
-    inputs = [(name, path) for name, path in inputs if path is not None]
-    if inputs and output_problem is None:
-        try:
-            result_files = _old_outputs(output_path)
-        except OSError:
-            result_files = list(_result_paths(output_path))
-        for name, path in inputs:
-            # The files that are there, and the names the writer will use: the file of a rank need not exist
-            # yet, and a dataset that is fetched to such a name would be put where that rank's file goes.
-            if _is_result_file(output_path, path) or any(_same_file(path, result) for result in result_files):
-                input_problem = f"{name} {path!r} is one of the result files of the run"
-                break
-
-    # SGLang gets every other flag as it was typed, and the streaming flag when it is not among them.
-    sglang_argv = list(rest)
-    if STREAMING_FLAG not in sglang_argv:
-        sglang_argv.append(STREAMING_FLAG)
-
-    return _Options(
-        mode=mode,
-        points_file=points_file,
-        points_sha256=points_sha256,
-        manifest=manifest,
-        cap_values=cap_values,
-        caps=caps,
-        warmup_iterations=warmup_iterations,
-        timeout=timeout,
-        output_path=output_path,
-        dump_config_to=dump_config_to,
-        content_seed=content_seed,
-        prefill_content=prefill_content,
-        dataset_environ=dataset_environ,
-        worker_id=environ.get(ENV_WORKER_ID, ""),
-        sglang_argv=sglang_argv,
-        rejection=problems[0] if problems else None,
-        output_problem=output_problem,
-        input_problem=input_problem,
-        measure_power=flags.benchmark_measure_power,
-    )
-
-
-def _config_block(options: _Options) -> dict:
-    """The ``config`` block of the artifact: only values that repeat when the same cell is launched again.
-
-    AISim copies the block, without ``output_path``, into its measurement evidence and compares it between
-    two launches of one cell (collector/fpm_forward/measurement_evidence.py ``extract_measurement_evidence``
-    and ``compare_measurements``). So it holds no run id, time, process id, host name or measured capacity.
-    The key names are those of Dynamo's vLLM benchmark where it has the setting.
-    """
-    config = {
-        "warmup_iterations": options.warmup_iterations,
-        "timeout": options.timeout,
-    }
-    config.update({_CAP_CONFIG_KEYS[name]: value for name, value in options.cap_values.items()})
-    config["points_source"] = grid.SOURCE_GENERATED if options.points_file is None else grid.SOURCE_MANIFEST
-    config["content_seed"] = options.content_seed
-    config["output_path"] = options.output_path
-    return config
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# Start-up checks on SGLang's environment variables
-# ---------------------------------------------------------------------------------------------------------------
-
-
-def _sglang_env_flag(environ: Mapping[str, str], name: str) -> bool:
-    """Whether SGLang reads the variable ``name`` as true.
-
-    srt/environ.py ``EnvBool.parse``: true for true, 1, yes and y in any letter case. Any other value is
-    false: either it is one of SGLang's false words, or ``EnvField.get`` warns and takes the default, which
-    is false for every variable tested with this function.
-    """
-    return environ.get(name, "").lower() in ("true", "1", "yes", "y")
-
-
-def _sglang_env_int(environ: Mapping[str, str], name: str) -> int | None:
-    """The integer SGLang reads from the variable ``name``, or None when it takes its default.
-
-    srt/environ.py ``EnvInt.parse`` is ``int(value)``; for a value that is not an integer ``EnvField.get``
-    warns and takes the default.
-    """
-    if name not in environ:
-        return None
-    try:
-        return int(environ[name])
+        return os.path.commonpath([folder, path]) == folder
     except ValueError:
-        return None
+        return False
 
 
-def _check_sglang_environment(environ: Mapping[str, str]) -> None:
-    """Refuse variables of SGLang that change admission, caching, the steps of a run or the time of a step.
+def _input_files(request: dict, request_path: str, hf_home: str | None) -> list[tuple[str, str]]:
+    """The input files of the run, each with what a message calls it: the request file and the dataset file.
 
-    Each is read in the scheduler processes, which inherit the launcher's environment, so the launcher can
-    test them before it builds anything. The scheduler side of one of them is tested again from the recorder
-    headers (``max_new_tokens_limit``, sglbench_driver.py). The variables whose meaning depends on the number
-    of attention-DP ranks are tested after resolution (``_check_dp_environment``).
-
-    It must be given the live environment after SGLang was imported: the import rewrites variables under the
-    legacy ``SGL_`` prefix (srt/environ.py ``_handle_deprecated_envs``).
+    The dataset file is the one sglbench_content.py ``dataset_file`` gives for ``content.dataset`` of the
+    request: the local file, or the place of a fetched one in the cache folder, where an earlier run may have
+    left it and where a download would put it. Nothing is made, looked for or fetched. The file is listed
+    whatever the content of the run turns out to be: that is known only once the model config was read.
     """
-    # srt/managers/scheduler.py ``Scheduler.__init__`` reads it and ``Scheduler.init_req_max_new_tokens``
-    # applies it when it is above 0, with a warning and no error. A decode run asks for seven output tokens.
-    limit = _sglang_env_int(environ, "SGLANG_MAX_NEW_TOKENS_LIMIT")
-    if limit is not None and 0 < limit < grid.DECODE_OUTPUT_TOKENS:
-        raise _rejected(
-            f"SGLANG_MAX_NEW_TOKENS_LIMIT={limit} is below the {grid.DECODE_OUTPUT_TOKENS} output tokens of a "
-            "decode run"
-        )
-    # srt/mem_cache/common.py ``match_kv_cache`` and srt/managers/schedule_policy.py
-    # ``SchedulePolicy._compute_prefix_matches`` turn every cache match into a miss.
-    if _sglang_env_flag(environ, "SGLANG_RADIX_FORCE_MISS"):
-        raise _rejected("SGLANG_RADIX_FORCE_MISS disables every cache hit")
-    # srt/managers/scheduler.py: the first forces retractions (``TEST_RETRACT``, used in
-    # ``Scheduler.update_running_batch``), the second installs a scripted test hook
-    # (``Scheduler.maybe_init_scripted_scheduler_hook``).
-    for name in ("SGLANG_TEST_RETRACT", "SGLANG_TEST_SCRIPTED_RUNTIME"):
-        if _sglang_env_flag(environ, name):
-            raise _rejected(f"{name} is a test switch and must be unset")
-    # srt/managers/scheduler.py ``Scheduler.__init__`` reads it (``max_recv_per_poll``). At 0 or above it caps
-    # the messages taken in one poll (srt/managers/scheduler_components/request_receiver.py
-    # ``recv_limit_reached``); a negative value, SGLang's default, is no cap.
-    per_poll = _sglang_env_int(environ, "SGLANG_SCHEDULER_MAX_RECV_PER_POLL")
-    if per_poll is not None and per_poll >= 0:
-        raise _rejected(f"SGLANG_SCHEDULER_MAX_RECV_PER_POLL must be unset (got {per_poll})")
-    # srt/managers/scheduler.py ``Scheduler.event_loop_normal`` and ``Scheduler.event_loop_overlap`` read it at
-    # the end of every turn of the scheduler loop and, at any integer but 0, check the KV pools there
-    # (srt/managers/scheduler_components/invariant_checker.py
-    # ``SchedulerInvariantChecker.self_check_during_busy``). The check walks the requests that hold rows of
-    # the pool, logs every turn at a value above 1 and ends the scheduler process when it finds a leak. With
-    # overlap scheduling, which every run here has, the turn that launches a batch ends before the result of
-    # that batch is taken. So the check lies inside the time of every prefill batch, and between the outputs
-    # of two decode steps. SGLang's default is 0.
-    strict = _sglang_env_int(environ, "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY")
-    if strict is not None and strict != 0:
-        raise _rejected(
-            f"SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY must be unset or 0 (got {strict}): SGLang would check "
-            "its KV pools inside every timed step"
-        )
+    dataset = request["content"]["dataset"]
+    place = content.dataset_file(dataset["uri"], dataset["cache_dir"], hf_home)
+    name = "the cached dataset file" if content.dataset_is_remote(dataset["uri"]) else "the dataset file"
+    return [("the request file", request_path), (name, place)]
+
+
+def _input_problem(request: dict, request_path: str, hf_home: str | None) -> str | None:
+    """Why an input file of the run would be lost to its result files, or None.
+
+    The launcher deletes the result files of an earlier run at its start and writes its own at its end, a
+    failed one for a refused request too. An input file under one of those names, or a link to one, would be
+    lost, so such a launch is refused before anything is deleted or written.
+    """
+    output_path = request["run"]["output_path"]
+    try:
+        result_files = _old_outputs(output_path)
+    except OSError:
+        result_files = list(_result_paths(output_path))
+    for name, path in _input_files(request, request_path, hf_home):
+        # The files that are there, and the names the writer will use: the file of a rank need not exist
+        # yet, and a dataset that is fetched to such a name would be put where that rank's file goes.
+        if _is_result_file(output_path, path) or any(_same_file(path, result) for result in result_files):
+            return f"{name} {path!r} is one of the result files of the run"
+    return None
+
+
+def _backend_problem(request: dict, document: dict) -> str | None:
+    """Why the request is not one for this launcher, or None: it names another backend than SGLang.
+
+    The text is the contract's (selfbench_contract.py ``request_refusals``, which refuses such a request
+    before it looks at any of its fields).
+    """
+    if request["target"]["backend"] == rules.BACKEND:
+        return None
+    return "; ".join(refusal["message"] for refusal in contract.request_refusals(rules.capabilities(), document))
+
+
+def _request_problem(request: dict, document: dict, request_path: str, hf_home: str | None) -> str | None:
+    """Why the request cannot be run, or None. Such a request is answered with a failed result.
+
+    - What SGLang's capability table refuses of it (selfbench_contract.py ``request_refusals`` with
+      sglbench_rules.py ``capabilities``): the text of every refusal, in the order of the request's fields.
+      The collector asks the same table when it plans a cell, so a request it wrote passes here.
+    - A points manifest that the grid module cannot read, whose points are not the same for every request
+      of a batch, or that holds no point for a phase of the request (sglbench_rules.py
+      ``points_file_refusal``, through the table's rule for a points file). The collector holds the points
+      file of a plan to the same rules (collector/fpm_forward/sglang_backend.py). They need no engine, so
+      such a manifest is refused here and not when the grid is planned, after the engine was built. Whether
+      a point fits the engine is decided there (sglbench_driver.py ``_build_grid``), which reads the manifest
+      once more.
+    - A dump of the resolved arguments that would take the place of a file of the run. The dump is written
+      beside the result files under the name the contract gives it (``resolved_arguments_path``), before the
+      dataset is read, so its name must be neither that of a result file nor that of an input file.
+    """
+    table = rules.capabilities()
+    refusals = contract.request_refusals(table, document)
+    if refusals:
+        return "; ".join(refusal["message"] for refusal in refusals)
+    workload = request["workload"]
+    if workload["points"]["manifest"] is not None:
+        found = rules.points_file_refusal(workload["points"]["manifest"], workload["phases"])
+        refusal = contract.capability_refusal(table, rules.FEATURE_POINTS_FILE, found)
+        if refusal is not None:
+            return refusal
+    output_path = request["run"]["output_path"]
+    dump = contract.resolved_arguments_path(output_path)
+    if _is_result_file(output_path, dump):
+        return f"the dump of the resolved arguments {dump!r} would be one of the result files of the run"
+    for name, path in _input_files(request, request_path, hf_home):
+        if _same_file(path, dump):
+            return f"the dump of the resolved arguments {dump!r} would replace {name} of the run"
+    return None
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The rows of ``checks[]`` and the start-up checks on SGLang's environment variables
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _hold_rows(rows: list[dict], checks: list, reason: str, texts: list[str] | None = None) -> None:
+    """Put ``rows`` into ``checks[]`` of the result, each once, and end the run when one of them failed.
+
+    ``checks`` is the list the driver writes as the launcher's rows (sglbench_driver.py
+    ``RunSettings.checks``). A row that is the same JSON as one the list holds is not added again: SGLang's
+    variables are held twice, and most rows of the second time repeat the first. A row with the verdict
+    ``fail`` ends the run with ``reason`` before the engine is built. The detail of that failure is
+    ``texts`` joined, or without them the rule and the detail of every row that failed, as the driver words
+    the rows it makes after the build (``BenchmarkRun._check_facts``). The result then holds the row: the
+    contract validator accepts a row that failed in a result of these two reasons only, so nothing else is
+    refused between the row and the end of the run.
+    """
+    for row in rows:
+        text = json.dumps(row, sort_keys=True)
+        if not any(json.dumps(held, sort_keys=True) == text for held in checks):
+            checks.append(row)
+    failed = [row for row in rows if row["verdict"] == contract.VERDICT_FAIL]
+    if not failed:
+        return
+    if texts is None:
+        texts = [
+            f"{row['rule']}: {row.get('detail') or 'the resolved value is not the requested one'}" for row in failed
+        ]
+    raise _Failed(reason, "; ".join(texts))
+
+
+def _hold_facts(document: dict, engine: dict, checks: list) -> None:
+    """Hold a part of the ``engine`` block against the request, by the fact rules (sglbench_rules.py ``fact_checks``).
+
+    ``engine`` holds only what is known by now, under the keys of the block: a rule gives its row when the
+    key of its resolved value is there. A row that fails ends the run as ``resolved_facts_mismatch``. The
+    driver makes the rows of the whole block once the recorder headers were read, and writes each row once.
+    """
+    _hold_rows(rules.fact_checks(document, engine), checks, driver.REASON_FACTS_MISMATCH)
 
 
 # SGLang's variable that gives every scheduler process an input blocker.
@@ -1175,50 +855,94 @@ def _check_sglang_environment(environ: Mapping[str, str]) -> None:
 # it again in every batch call. Both read it with srt/utils/common.py ``get_bool_env_var``, which takes only
 # true and 1 as true, in any letter case. The blocker asks all ranks in every scheduler step whether a release
 # is due (srt/managers/scheduler_input_blocker.py ``SchedulerInputBlocker``).
-ENV_INPUT_BLOCKER = "SGLANG_ENABLE_COLOCATED_BATCH_GEN"
-
-# Variables of SGLang that are refused in a run with several attention-DP ranks, with the reason. Both are
-# boolean variables of srt/environ.py ``Envs`` with the default false, and both change what the ranks do in a
-# common scheduler step, which is what the driver holds the ranks against each other by (sglbench_driver.py
-# ``BenchmarkRun._require_same_step``):
-# - the first makes a scheduler skip the exchange in which every rank tells the others what it runs in the
-#   step (srt/managers/scheduler_components/dp_attn.py ``should_skip_scheduler_all_gather``, used by
-#   ``prepare_mlp_sync_batch_raw``). SGLang sets it by itself for DWDP (srt/arg_groups/parallel_hook.py
-#   ``handle_dwdp``), which ``_RESOLVED_CHECKS`` refuses first;
-# - the second keeps a rank that decodes in its own mode while another rank extends
-#   (``SchedulerDPAttnAdapter.maybe_convert_decode_to_extend`` returns at once), and has the token counts of
-#   a step adjusted afterwards by a plan of its own (the comment in ``_update_gather_batch``). It is named
-#   for speculative decoding, which is refused as well, but the first effect does not ask for it.
-# Read in the source at both tags; neither was set in any run.
-_DP_REFUSED_VARIABLES = (
-    ("SGLANG_SCHEDULER_SKIP_ALL_GATHER", "the ranks would not tell each other what they run in a step"),
-    (
-        "SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION",
-        "it changes what a rank runs in a step in which another rank extends",
-    ),
-)
+ENV_INPUT_BLOCKER = rules.INPUT_BLOCKER_VARIABLE
 
 
-def _check_dp_environment(environ: Mapping[str, str], attn_dp_size: int) -> None:
-    """Refuse variables of SGLang whose meaning depends on the number of attention-DP ranks.
+def _check_sglang_environment(
+    environ: Mapping[str, str], declared: Mapping[str, str], ranks: int, checks: list
+) -> None:
+    """Hold SGLang's variables in the live environment against the rules, and end the run on a harmful value.
 
-    It runs after resolution, because only SGLang's resolved ``attn_dp_size`` says how many ranks there are,
-    and it must be given the live environment, as ``_check_sglang_environment`` must: resolution can set one
-    of these variables itself.
+    The rules are the rows of sglbench_rules.py ``ENGINE_VARIABLES``: the variables of SGLang that change
+    admission, caching, the steps of a run or the time of a step, each with the values that do.
+    ``engine_variable_checks`` gives one row of ``checks[]`` for every one of them that is set or that the
+    request declares, with the live value, and the text of the refusal of a value that changes a run. Such a
+    value ends the run as ``undeclared_engine_environment``, whether the request declares the variable or
+    not. Every other value passes.
+
+    Each variable is read in the scheduler processes, which inherit the launcher's environment, so the
+    launcher can test them before it builds anything. The scheduler side of one of them is tested again from
+    the recorder headers (``max_new_tokens_limit``, sglbench_driver.py).
+
+    ``environ`` must be the live environment after SGLang was imported: the import rewrites variables under
+    the legacy ``SGL_`` prefix (srt/environ.py ``_handle_deprecated_envs``). ``declared`` is
+    ``engine.environment`` of the request. ``ranks`` is the number of attention-DP ranks the request names
+    (``target.layout.dp``); SGLang's resolved number is held against it before the engine is built
+    (``_check_layout``).
+
+    How SGLang reads a variable (srt/environ.py): ``EnvBool.parse`` is true for true, 1, yes and y in any
+    letter case, and any other value is false, either as one of SGLang's false words or because
+    ``EnvField.get`` warns and takes the default, which is false for every flag here. ``EnvInt.parse`` is
+    ``int(value)``; for a value that is not an integer ``EnvField.get`` warns and takes the default.
+
+    Why a value of each variable changes a run of any number of ranks:
+
+    - ``SGLANG_MAX_NEW_TOKENS_LIMIT``: srt/managers/scheduler.py ``Scheduler.__init__`` reads it and
+      ``Scheduler.init_req_max_new_tokens`` applies it when it is above 0, with a warning and no error. A
+      decode run asks for seven output tokens.
+    - ``SGLANG_RADIX_FORCE_MISS``: srt/mem_cache/common.py ``match_kv_cache`` and
+      srt/managers/schedule_policy.py ``SchedulePolicy._compute_prefix_matches`` turn every cache match into
+      a miss.
+    - ``SGLANG_TEST_RETRACT`` and ``SGLANG_TEST_SCRIPTED_RUNTIME`` (srt/managers/scheduler.py): the first
+      forces retractions (``TEST_RETRACT``, used in ``Scheduler.update_running_batch``), the second installs
+      a scripted test hook (``Scheduler.maybe_init_scripted_scheduler_hook``).
+    - ``SGLANG_SCHEDULER_MAX_RECV_PER_POLL``: srt/managers/scheduler.py ``Scheduler.__init__`` reads it
+      (``max_recv_per_poll``). At 0 or above it caps the messages taken in one poll
+      (srt/managers/scheduler_components/request_receiver.py ``recv_limit_reached``); a negative value,
+      SGLang's default, is no cap.
+    - ``SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY``: srt/managers/scheduler.py
+      ``Scheduler.event_loop_normal`` and ``Scheduler.event_loop_overlap`` read it at the end of every turn
+      of the scheduler loop and, at any integer but 0, check the KV pools there
+      (srt/managers/scheduler_components/invariant_checker.py
+      ``SchedulerInvariantChecker.self_check_during_busy``). The check walks the requests that hold rows of
+      the pool, logs every turn at a value above 1 and ends the scheduler process when it finds a leak. With
+      overlap scheduling, which every run here has, the turn that launches a batch ends before the result of
+      that batch is taken. So the check lies inside the time of every prefill batch, and between the outputs
+      of two decode steps. SGLang's default is 0.
+
+    The three variables whose meaning depends on the number of ranks are described at
+    ``_check_dp_environment``.
+    """
+    found = rules.engine_variable_checks(environ, declared, ranks)
+    _hold_rows(found["checks"], checks, driver.REASON_UNDECLARED_ENVIRONMENT, found["messages"])
+
+
+def _check_dp_environment(environ: Mapping[str, str], declared: Mapping[str, str], ranks: int, checks: list) -> None:
+    """Hold SGLang's variables once more, after resolution, which can set one of them itself.
+
+    The rows and the refusals are those of ``_check_sglang_environment``; a row that repeats one of the first
+    time is written once. Three of the variables mean something else with one attention-DP rank than with
+    several, and are held by the number of ranks the request names:
 
     - One rank: ``ENV_INPUT_BLOCKER`` must not be on. Without DP attention the blocker would hold the
       requests of a call back for nothing and add its question to every scheduler step. The driver tests the
       scheduler side again from the recorder headers (``input_blocker``, sglbench_driver.py).
-    - Several ranks: the two variables of ``_DP_REFUSED_VARIABLES`` must not be on. ``ENV_INPUT_BLOCKER`` is
-      not tested then: the launcher sets it itself, whatever it was (``_switch_on_input_blocker``).
+    - Several ranks: ``SGLANG_SCHEDULER_SKIP_ALL_GATHER`` and ``SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION``
+      must not be on. Both are boolean variables of srt/environ.py ``Envs`` with the default false, and both
+      change what the ranks do in a common scheduler step, which is what the driver holds the ranks against
+      each other by (sglbench_driver.py ``BenchmarkRun._require_same_step``). The first makes a scheduler
+      skip the exchange in which every rank tells the others what it runs in the step
+      (srt/managers/scheduler_components/dp_attn.py ``should_skip_scheduler_all_gather``, used by
+      ``prepare_mlp_sync_batch_raw``); SGLang sets it by itself for DWDP (srt/arg_groups/parallel_hook.py
+      ``handle_dwdp``), which ``_RESOLVED_CHECKS`` refuses first. The second keeps a rank that decodes in
+      its own mode while another rank extends (``SchedulerDPAttnAdapter.maybe_convert_decode_to_extend``
+      returns at once), and has the token counts of a step adjusted afterwards by a plan of its own (the
+      comment in ``_update_gather_batch``). It is named for speculative decoding, which is refused as well,
+      but the first effect does not ask for it. Read in the source at both tags; neither was set in any run.
+      ``ENV_INPUT_BLOCKER`` is not refused then, whatever it holds: the launcher sets it to the value the
+      request declares before the engine is built (``_switch_on_input_blocker``).
     """
-    if attn_dp_size == 1:
-        if environ.get(ENV_INPUT_BLOCKER, "").lower() in ("true", "1"):
-            raise _rejected(f"{ENV_INPUT_BLOCKER} must be unset without DP attention")
-        return
-    for name, why in _DP_REFUSED_VARIABLES:
-        if _sglang_env_flag(environ, name):
-            raise _rejected(f"{name} must be unset under DP attention: {why}")
+    _check_sglang_environment(environ, declared, ranks, checks)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1247,9 +971,9 @@ def _positive_int(value: object) -> bool:
     return type(value) is int and value >= 1
 
 
-# The resolved fields of the expert layers that are written into the ``producer`` block of a model with expert
-# layers. ``moe_runner_backend`` is recorded and refuses nothing: which kernels run the expert layers is a
-# serving choice (srt/arg_groups/fields/exec_.py ``ExecMoe``).
+# The resolved fields of the expert layers that are written as ``engine.native.moe`` of the result of a model
+# with expert layers. ``moe_runner_backend`` is recorded and refuses nothing: which kernels run the expert
+# layers is a serving choice (srt/arg_groups/fields/exec_.py ``ExecMoe``).
 _MOE_RECORDED_FIELDS = ("ep_size", "moe_a2a_backend", "moe_runner_backend", "moe_dense_tp_size", "enable_eplb")
 
 _CACHE_TIER_TEXT = "only the built-in in-GPU radix cache is supported ({name}={v})"
@@ -1313,7 +1037,7 @@ _RESOLVED_CHECKS: tuple[tuple[str, Callable[[object], bool], str], ...] = (
     ("moe_dense_tp_size", _only(None), "moe_dense_tp_size must not be set (got {v})"),
     # ``Parallel``. SGLang derives the widths of the expert layers from three sizes,
     # ``moe_tp_size = tp_size // ep_size // moe_dp_size`` (srt/runtime_context.py ``derive_parallel_widths``),
-    # and the artifact records the first two. Above 1, a run with ``ep_size`` 1 would give a TP rank a wider
+    # and the result records the first two. Above 1, a run with ``ep_size`` 1 would give a TP rank a wider
     # slice of every expert than its TP size says, under the record of the pure TP layout. SGLang's resolution
     # refuses such a value with an assert while ``attn_cp_size`` is 1 (srt/arg_groups/parallel_hook.py
     # ``handle_context_parallelism``). An assert is gone when Python runs with ``-O``; this test is not.
@@ -1342,7 +1066,10 @@ _RESOLVED_CHECKS: tuple[tuple[str, Callable[[object], bool], str], ...] = (
     # ``Serving``. The token range of the prompts comes from the tokenizer.
     ("skip_tokenizer_init", _only(False), "--skip-tokenizer-init is not supported; the benchmark needs the tokenizer"),
     # srt/arg_groups/fields/memory.py ``Memory``. SGLang switches the cache off by itself for some models.
-    # The scheduler's own value is tested again from the recorder headers.
+    # The scheduler's own value is tested again from the recorder headers. ``_check_kv_cache`` holds the same
+    # field against ``engine.prefix_cache`` of the request before this list is gone through, so for a request
+    # that asks for the prefix cache a value of true has ended the run by then, with the same sentence
+    # (sglbench_rules.py ``prefix_cache_check``).
     (
         "disable_radix_cache",
         _only(False),
@@ -1417,7 +1144,7 @@ _RESOLVED_CHECKS: tuple[tuple[str, Callable[[object], bool], str], ...] = (
 )
 
 # A field that only one of the two tested releases has, and the value written when the release has none. It
-# is recorded in the ``producer`` block and refuses nothing. ``enable_nvidia_megakernel``: v0.5.23 only
+# is recorded in ``engine.native`` of the result and refuses nothing. ``enable_nvidia_megakernel``: v0.5.23 only
 # (srt/arg_groups/fields/exec_.py ``ExecKernel``); it changes the kernels of a decode step, which is a serving
 # choice. The resolved view raises ``AttributeError`` for a name that is not a field
 # (srt/arg_groups/model_override_base.py ``ResolvingConfig.__getattr__``), so the default is taken at v0.5.22.
@@ -1442,12 +1169,99 @@ def _check_resolved(view: object) -> None:
             raise _rejected(text.format(name=name, v=_shown(value)))
 
 
+def _engine_refused(doing: str, error: BaseException) -> _Failed:
+    """SGLang refused the setup while ``doing``: the failure ``engine_refused``, with SGLang's own text.
+
+    The text of the exception is kept as SGLang wrote it and becomes ``error.engine_message`` of the result;
+    an exception without a text gives the name of its class.
+    """
+    message = str(error).strip() or type(error).__name__
+    return _Failed(driver.REASON_ENGINE_REFUSED, f"SGLang raised {type(error).__name__} while {doing}", message)
+
+
 def _sglang_call(doing: str, call: Callable, *args: object):
-    """Run one SGLang step; what SGLang raises to refuse a setup becomes a rejection with its text."""
+    """Run one SGLang step; what SGLang raises to refuse a setup ends the run as ``engine_refused``."""
     try:
         return call(*args)
     except _SGLANG_REFUSALS as error:
-        raise _rejected(f"SGLang raised {type(error).__name__} while {doing}: {_one_line(error)}") from error
+        raise _engine_refused(doing, error) from error
+
+
+class _StderrCopy:
+    """Standard error for the time of SGLang's argument parse: every write goes on to the stream it stands for,
+    and the first ``PARSER_MESSAGE_CHARACTERS`` characters are kept.
+
+    SGLang's parser also sets up logging again (sglbench_compat.py ``parse_server_args``), and the handler it
+    makes keeps the stream that was standard error at that moment, which is this object. So the object goes
+    on passing writes through after the parse, when ``close`` has ended the keeping. A write the stream
+    refuses is dropped and noted in ``failed``; it raises nothing, as ``_say`` raises nothing.
+    """
+
+    def __init__(self, stream: object) -> None:
+        self._stream = stream
+        self._kept: list[str] = []
+        self._room = PARSER_MESSAGE_CHARACTERS
+        self.failed = False
+
+    def write(self, text: str) -> int:
+        if self._room > 0:
+            piece = text[: self._room]
+            self._kept.append(piece)
+            self._room -= len(piece)
+        try:
+            self._stream.write(text)
+        except Exception:
+            self.failed = True
+        return len(text)
+
+    def flush(self) -> None:
+        try:
+            self._stream.flush()
+        except Exception:
+            self.failed = True
+
+    def close(self) -> str:
+        """End the keeping and return what was kept, without the white space around it."""
+        self._room = 0
+        return "".join(self._kept).strip()
+
+    def __getattr__(self, name: str) -> object:
+        # Whatever else is asked of standard error (its encoding, whether it is a terminal) is the stream's.
+        return getattr(self._stream, name)
+
+
+# ``error.engine_message`` for an exit of SGLang's parser that wrote nothing to standard error.
+_PARSER_SILENT_TEXT = "SGLang's argument parser ended the process and wrote no message to standard error"
+
+
+def _parse_sglang_arguments(sglang_argv: list[str]) -> object:
+    """SGLang's record of its arguments. An exit of SGLang's parser ends the run as ``engine_refused``.
+
+    SGLang's parser ends the process for an unknown flag or a missing model path, after it has printed its
+    usage and its message on standard error (``argparse``, which looks the stream up when it prints). For
+    the time of the parse standard error is a ``_StderrCopy``, so the message still stands in the log of the
+    pod and is also SGLang's text in the result (``error.engine_message``). A parser that exits without a
+    word leaves ``_PARSER_SILENT_TEXT`` there. The run exists by now, so the exit is written as a failed
+    result like every other refusal.
+    """
+    real = sys.stderr
+    copy = _StderrCopy(real)
+    sys.stderr = copy
+    try:
+        return _sglang_call("parsing its arguments", compat.parse_server_args, sglang_argv)
+    except _StopRequested:
+        raise
+    except SystemExit as error:
+        message = copy.close() or _PARSER_SILENT_TEXT
+        detail = f"SGLang's argument parser exited with status {error.code!r}"
+        raise _Failed(driver.REASON_ENGINE_REFUSED, detail, message) from error
+    finally:
+        copy.close()
+        if sys.stderr is copy:
+            sys.stderr = real
+        if copy.failed:
+            # The stream took no write during the parse: the launcher's own lines go the way ``_say`` takes.
+            _give_up_stderr()
 
 
 def _check_expert_parallel(view: object, experts: dict) -> None:
@@ -1465,8 +1279,8 @@ def _check_expert_parallel(view: object, experts: dict) -> None:
     Both statements above need ``moe_dp_size`` (``Parallel``) to be 1, which ``_RESOLVED_CHECKS`` has tested by
     now. An ``ep_size`` of 1 at a TP size above 1 is the pure TP cell of a model with expert layers, and an
     ``ep_size`` equal to the TP size is its TEP cell. This function is not told which of the two the cell is:
-    the host holds the recorded size against the cell (native_artifact.py, ``_validate_sglang_moe_producer``,
-    and ``_validate_sglang_dense_producer`` for a cell of a plan whose model has no expert layers).
+    the fact row of the layout holds the resolved size against the layout of the request
+    (sglbench_rules.py ``layout_check``).
     """
     ep_size, tp_size = _resolved(view, "ep_size"), _resolved(view, "tp_size")
     if _only(1)(ep_size):
@@ -1576,55 +1390,111 @@ def _check_dp_attention(view: object, experts: dict) -> None:
         )
 
 
-def _is_text_run(prefill_content: str | None, experts: dict) -> bool:
-    """Whether the prompts of this run are dataset text. ``ENV_PREFILL_CONTENT`` says what each value means."""
-    if prefill_content is None:
-        return bool(experts)
-    if prefill_content == SEEDED_CONTENT and experts:
-        key, value = next(iter(experts.items()))
-        raise _rejected(
-            f"{ENV_PREFILL_CONTENT}={SEEDED_CONTENT} is not supported for a model with expert layers "
-            f"({key}={_shown(value)}): the routing of a token to its experts depends on the content"
-        )
-    return prefill_content == TEXT_CONTENT
+def _is_text_run(request: dict, experts: dict) -> bool:
+    """Whether the prompts of this run are dataset text.
 
+    ``content.source`` of the request says it, with the expert keys the pod found in the model config:
 
-def _start_up_checks(sglang_argv: list[str], environ: Mapping[str, str], producer: dict) -> tuple[object, object, dict]:
-    """Parse and resolve SGLang's arguments and refuse what the benchmark does not cover.
+    - ``auto``: dataset text when the model has expert layers, because the routing of a token to its experts
+      depends on the content, and seeded token ids for every other model;
+    - ``seeded_token_ids``: seeded token ids. The capability table refuses the word for a model with expert
+      layers (sglbench_rules.py, the row ``content.source``). The request was held to the table with the
+      expert layers it names itself (``_request_problem``); here the row is asked once more with what the
+      pod found, so the word is refused as well for a model whose expert layers only the pod finds;
+    - ``dataset_text``: dataset text for any model, one without expert layers included.
 
-    Returns ``(server_args, view, experts)``: SGLang's record, the view of its resolved values, and the
-    expert keys of the model config. ``main`` decides from the keys where the prompts come from
-    (``_is_text_run``) and then tests the expert-parallel layout (``_check_expert_parallel``) and the layout
-    of DP attention (``_check_dp_attention``). Nothing is built here, so a refused setup costs no model load.
-    Resolution does probe the device and reads the model config.
-
-    ``environ`` is the live environment of the process. It is read twice: before resolution for the variables
-    that mean the same in every layout, and after it for those whose meaning depends on the number of
-    attention-DP ranks.
+    In a text run every prompt is text: seeds, shots, prompts without cached tokens, the self-test and the
+    warm-up. In Dynamo's vLLM self-benchmark the content word changes the prefill prompts only, and the
+    decode contexts are text whenever its warm-up passes its gate.
     """
-    # The release is tested first, so that an untested one is refused by name and not by a field it lacks.
+    word = request["content"]["source"]
+    if word == contract.AUTO:
+        return bool(experts)
+    layout = request["target"]["layout"]
+    facts = contract.capability_facts(ranks=layout["dp"], nodes=layout["nodes"], has_expert_layers=bool(experts))
+    refusal = contract.capability_refusal(rules.capabilities(), "content.source", word, facts)
+    if refusal is not None:
+        found = ", ".join(f"{key}={_shown(value)}" for key, value in experts.items())
+        raise _rejected(f"{refusal} (the pod found {found} in the model config)" if found else refusal)
+    return word == contract.CONTENT_DATASET_TEXT
+
+
+def _check_kv_cache(view: object, document: dict, parts: dict, checks: list) -> None:
+    """Hold the resolved KV-cache argument and the state of the prefix cache against the request.
+
+    The resolved ``kv_cache_dtype`` is the argument after SGLang's own overrides, one of the choices of the
+    field and ``auto`` unless the command or an override named another (srt/arg_groups/fields/model.py
+    ``Model``; srt/arg_groups/overrides.py turns ``auto`` into ``fp8_e4m3`` for some architectures). It is
+    written as ``engine.kv_cache.argument`` and held against the argument the KV-cache label of the request
+    is sent as (sglbench_rules.py ``kv_argument_check``). It is not the dtype the engine stores. With
+    ``auto`` each scheduler process decides that once it has loaded the model, from the dtype of the model
+    and its quantization config. The recorder reports the stored dtype from every scheduler process, and the
+    driver holds it against the label after the build (``kv_stored_dtype_check``). For the label ``nvfp4``
+    the rule of the argument requires the argument ``nvfp4``, because SGLang stores two FP4 recipes in one
+    dtype and the stored dtype does not tell them apart (``KV_RESOLVED_ARGUMENTS``). Read in the
+    source at both tags. In five smoke cells of a dense model on H200 GPUs on 2026-11-25, three with SGLang
+    0.5.23 and two with 0.5.22, the resolved argument was ``auto`` for the cells that passed ``auto`` and
+    ``fp8_e4m3`` for the cells that passed that. Not run on an engine: an argument that an override of
+    SGLang changed, and the argument ``nvfp4``.
+
+    The prefix cache is on unless the resolved ``disable_radix_cache`` is true (srt/arg_groups/fields/memory.py
+    ``Memory``; SGLang switches the cache off by itself for some models). It is held against
+    ``engine.prefix_cache`` of the request here and once more from the recorder headers, because SGLang can
+    also switch it off when the scheduler is built (``prefix_cache_check``).
+    """
+    argument = _resolved(view, "kv_cache_dtype")
+    if argument is not None and type(argument) is not str:
+        raise TypeError(f"SGLang's resolved kv_cache_dtype is {argument!r}, not the name of a dtype")
+    disabled = _resolved(view, "disable_radix_cache")
+    parts["kv_cache"] = {"argument": argument}
+    facts = {"argument": argument, "prefix_cache": (not disabled) if type(disabled) is bool else None}
+    _hold_facts(document, {"kv_cache": facts}, checks)
+
+
+def _start_up_checks(
+    request: dict,
+    document: dict,
+    engine_argv: list[str],
+    environ: Mapping[str, str],
+    parts: dict,
+    checks: list,
+) -> tuple[object, object, dict, str]:
+    """Parse and resolve SGLang's arguments, hold them against the request and refuse what the benchmark does
+    not cover.
+
+    Returns ``(server_args, view, experts, version)``: SGLang's record, the view of its resolved values, the
+    expert keys of the model config and the installed release. ``main`` decides from the keys where the
+    prompts come from (``_is_text_run``), tests the expert-parallel layout (``_check_expert_parallel``) and
+    the layout of DP attention (``_check_dp_attention``) and holds the resolved sizes against the layout of
+    the request. Nothing is built here, so a refused setup costs no model load. Resolution does probe the
+    device and reads the model config.
+
+    ``parts`` is the launcher's part of the ``engine`` block (sglbench_driver.py ``RunSettings.engine``); the
+    keys ``build``, ``argv``, ``kv_cache`` and ``model`` are filled here. ``checks`` takes the rows of
+    ``checks[]``. ``environ`` is the live environment of the process. It is read twice: before resolution
+    and after it, because resolution can set one of SGLang's variables.
+    """
+    declared = request["engine"]["environment"]
+    ranks = request["target"]["layout"]["dp"]
+    # The release is held first, so that an untested one is refused by name and not by a field it lacks.
     version = compat.sglang_version()
-    producer["sglang_version"] = version
-    if version not in compat.TESTED_VERSIONS:
-        raise _rejected(f"SGLang {version} is not a tested version (tested: {', '.join(compat.TESTED_VERSIONS)})")
+    _hold_facts(document, {"version": version}, checks)
+    parts["build"] = compat.build_facts()
+    # ``engine.argv`` of the result is what the launcher received. SGLang gets the same arguments, and the
+    # streaming flag when it is not among them.
+    parts["argv"] = list(engine_argv)
+    sglang_argv = list(engine_argv)
+    if STREAMING_FLAG not in sglang_argv:
+        sglang_argv.append(STREAMING_FLAG)
     # The order of SGLang's own launcher (launch_server.py): plugins first, because a plugin may replace a
     # resolution step, then parse, then resolve before anything is started.
     _sglang_call("loading its plugins", compat.load_plugins)
-    try:
-        server_args = _sglang_call("parsing its arguments", compat.parse_server_args, sglang_argv)
-    except _StopRequested:
-        raise
-    except SystemExit as error:
-        # SGLang's parser ends the process for an unknown flag or a missing model path, after it has printed
-        # its usage. The run exists by now, so this is written as a failed artifact like every other refusal.
-        raise _rejected(
-            f"SGLang's argument parser exited with status {error.code!r}; its message is on stderr"
-        ) from error
-    _check_sglang_environment(environ)
+    server_args = _parse_sglang_arguments(sglang_argv)
+    _check_sglang_environment(environ, declared, ranks, checks)
     view = _sglang_call("resolving its arguments", compat.resolve, server_args)
+    _check_kv_cache(view, document, parts, checks)
     _check_resolved(view)
-    # Only now is the number of attention-DP ranks known, and it is a positive int.
-    _check_dp_environment(environ, _resolved(view, "attn_dp_size"))
+    _check_dp_environment(environ, declared, ranks, checks)
 
     # srt/runtime_context.py ``PlatformContext`` and srt/arg_groups/fields/device.py ``Device``. A ROCm build
     # also names its device "cuda", and SGLang has admission rules for AMD only
@@ -1640,23 +1510,48 @@ def _start_up_checks(sglang_argv: list[str], environ: Mapping[str, str], produce
     # a token to its experts depends on the content, so rows measured with seeded ids would not stand for
     # served text. Only the model config is read for this, never the weights.
     experts = _sglang_call("reading the model config", compat.model_expert_keys, server_args)
-    producer["expert_keys"] = _json_ready(experts)
-    producer["moe"] = _json_ready({name: _resolved(view, name) for name in _MOE_RECORDED_FIELDS}) if experts else None
-
-    # How the output of a request is streamed: every request is sent with ``stream=True``
-    # (sglbench_compat.py, ``generate_batch``), and the two server settings are the resolved ones.
-    producer["streaming"] = {
-        "stream": True,
-        "incremental_streaming_output": _resolved(view, "incremental_streaming_output"),
-        "stream_interval": _resolved(view, "stream_interval"),
-    }
-    for name, absent in _ONE_RELEASE_FIELDS:
-        producer[name] = getattr(view, name, absent)
-    return server_args, view, experts
+    model = _sglang_call("reading the model config", compat.model_facts, server_args)
+    if model["has_expert_layers"] is not bool(experts):
+        raise RuntimeError(
+            f"two readings of one model config disagree: the expert keys are {experts!r} and the model facts say "
+            f"has_expert_layers={model['has_expert_layers']!r}"
+        )
+    parts["model"] = model
+    _hold_facts(document, {"model": model}, checks)
+    return server_args, view, experts, version
 
 
-def _resolved_settings(view: object, producer: dict) -> dict:
-    """The run settings that only SGLang's resolved arguments give.
+def _check_layout(request: dict, native: dict) -> None:
+    """Refuse a run whose resolved sizes are not the layout of the request, in the terms of that layout.
+
+    sglbench_rules.py ``neutral_layout`` turns SGLang's sizes into the six sizes of ``engine.layout``, and
+    each must be the size ``target.layout`` of the request names. The fact row of the layout compares
+    SGLang's own sizes and leaves ``moe_tp`` out; this holds the rest. The number of attention-DP ranks is
+    among the six, so from here on the number the request names, by which SGLang's variables were held, is
+    the number SGLang resolved. The driver holds the same once the recorder headers were read
+    (sglbench_driver.py ``BenchmarkRun._check_facts``, whose two sentences these are), and the contract
+    validator in every result that is not failed; here such a run ends before the model is loaded.
+    """
+    try:
+        resolved = rules.neutral_layout(native, request["target"]["model"]["has_expert_layers"])
+    except ValueError as error:
+        raise _rejected(f"the sizes SGLang resolved are not the layout of a cell: {error}") from error
+    cell = {key: request["target"]["layout"][key] for key in resolved}
+    differing = sorted(key for key in resolved if resolved[key] != cell[key])
+    if differing:
+        raise _rejected(
+            f"SGLang resolved the layout {resolved} and the request names {cell}; they differ in {', '.join(differing)}"
+        )
+
+
+def _resolved_settings(view: object, experts: dict) -> tuple[dict, dict]:
+    """What only SGLang's resolved arguments give: ``(native, run_settings)``.
+
+    ``native`` is the launcher's part of ``engine.native`` of the result, under SGLang's own names: the sizes
+    ``tp_size`` and ``attn_dp_size``, the resolved fields of the expert layers (``moe``, None for a model
+    without), the expert keys of the model config, how the output of a request is streamed, the time limit
+    of an engine call and the fields of ``_ONE_RELEASE_FIELDS``. ``run_settings`` are three fields of
+    sglbench_driver.py ``RunSettings``.
 
     srt/entrypoints/engine.py ``Engine._launch_scheduler_processes`` starts one scheduler process for each
     pipeline rank and each TP rank. Pipeline parallelism and data-parallel replicas are refused above, so the
@@ -1669,29 +1564,16 @@ def _resolved_settings(view: object, producer: dict) -> dict:
     ten arguments, and the driver found two headers at ``--tp-size 2 --ep-size 2 --attn-dp-size 2``, one from
     the leader of each rank.
 
-    ``dp_size`` of the run is SGLang's resolved ``attn_dp_size``: the number of ranks every stage is sent to
-    and the number of rank files (sglbench_driver.py ``RunSettings``). It is also written into the
-    ``producer`` block, with 1 for a run without DP attention, where the host holds it against the cell,
-    as it does ``tp_size`` (native_artifact.py ``_validate_sglang_moe_producer``, and
-    ``_validate_sglang_dense_producer`` for a cell of a plan whose model has no expert layers).
+    SGLang's resolved ``attn_dp_size`` is the number of ranks every stage is sent to and the number of rank
+    files. The driver takes that number from the request (``target.layout.dp``); the fact row of the layout
+    and ``_check_layout`` hold the resolved size against it, and the resolved ``tp_size`` against the cell
+    (sglbench_rules.py ``layout_check``).
 
     The two request caps stay None in SGLang unless the operator sets them (srt/arg_groups/fields/schedule.py
     ``Schedule``); the driver compares them with the largest batch once the grid exists.
 
-    The resolved ``kv_cache_dtype`` is written into the ``producer`` block and decides nothing here: the
-    argument after SGLang's own overrides, one of the choices of the field and ``auto`` unless the command or
-    an override named another (srt/arg_groups/fields/model.py ``Model``; srt/arg_groups/overrides.py turns
-    ``auto`` into ``fp8_e4m3`` for some architectures). It is not the dtype the engine stores. With ``auto``
-    each scheduler process decides that once it has loaded the model, from the dtype of the model and its
-    quantization config. The recorder reports the stored dtype from every scheduler process and the driver
-    writes it beside this key (sglbench_driver.py, ``kv_cache_stored_dtype``). The launcher is not told the
-    KV-cache label of its cell: the host holds the stored dtype against it and names this value when it
-    refuses, and for a cell labelled ``nvfp4`` it requires this value to be ``nvfp4``, because SGLang stores
-    two FP4 recipes in one dtype (native_artifact.py ``_validate_sglang_kv_cache_dtype``). Read in the
-    source at both tags. In five smoke cells of a dense model on H200 GPUs on 2026-11-25, three with SGLang
-    0.5.23 and two with 0.5.22, the key held ``auto`` for the cells that passed ``auto`` and ``fp8_e4m3``
-    for the cells that passed that. Not run on an engine: an argument that an override of SGLang changed,
-    and the argument ``nvfp4``, which no plan writes today.
+    How the output of a request is streamed: every request is sent with ``stream=True``
+    (sglbench_compat.py, ``generate_batch``), and the two server settings are the resolved ones.
     """
     tp_size = _resolved(view, "tp_size")
     if type(tp_size) is not int or tp_size < 1:
@@ -1699,36 +1581,50 @@ def _resolved_settings(view: object, producer: dict) -> dict:
     attn_dp_size = _resolved(view, "attn_dp_size")
     if not _positive_int(attn_dp_size):
         raise TypeError(f"SGLang's resolved attn_dp_size is {attn_dp_size!r}, not a positive int")
-    kv_cache_dtype = _resolved(view, "kv_cache_dtype")
-    if type(kv_cache_dtype) is not str or not kv_cache_dtype:
-        raise TypeError(f"SGLang's resolved kv_cache_dtype is {kv_cache_dtype!r}, not the name of a dtype")
-    producer["tp_size"] = tp_size
-    producer["attn_dp_size"] = attn_dp_size
-    producer["kv_cache_dtype"] = kv_cache_dtype
-    return {
+    native = {
+        "tp_size": tp_size,
+        "attn_dp_size": attn_dp_size,
+        "moe": {name: _resolved(view, name) for name in _MOE_RECORDED_FIELDS} if experts else None,
+        "expert_keys": experts,
+        "streaming": {
+            "stream": True,
+            "incremental_streaming_output": _resolved(view, "incremental_streaming_output"),
+            "stream_interval": _resolved(view, "stream_interval"),
+        },
+        "engine_call_timeout_seconds": ENGINE_CALL_TIMEOUT_SECONDS,
+    }
+    for name, absent in _ONE_RELEASE_FIELDS:
+        native[name] = getattr(view, name, absent)
+    run_settings = {
         "expected_scheduler_processes": tp_size,
-        "dp_size": attn_dp_size,
         "prefill_max_requests": _resolved(view, "prefill_max_requests"),
         "max_queued_requests": _resolved(view, "max_queued_requests"),
     }
+    return _json_ready(native), run_settings
 
 
-# What the ``producer`` block says about how the requests of a run with several attention-DP ranks reach
-# their ranks: SGLang's DP controller deals them out in turn, and the driver checks from every response that
-# each ran on its planned rank (sglbench_driver.py ``BenchmarkRun._check_placement``).
+# What ``engine.native`` says about how the requests of a run with several attention-DP ranks reach their
+# ranks: SGLang's DP controller deals them out in turn, and the driver checks from every response that each
+# ran on its planned rank (sglbench_driver.py ``BenchmarkRun._check_placement``).
 PLACEMENT_ROUND_ROBIN_CHECKED = "round_robin_checked"
 
 
-def _switch_on_input_blocker(view: object, environ: MutableMapping[str, str], producer: dict) -> None:
-    """For a run with several attention-DP ranks: set ``ENV_INPUT_BLOCKER`` and record how the run is set up.
+def _switch_on_input_blocker(
+    view: object, environ: MutableMapping[str, str], declared: Mapping[str, str], native: dict
+) -> None:
+    """For a run with several attention-DP ranks: set the variable the request declares and record the setup.
 
-    The variable is set to ``1`` in the launcher's own environment, whatever it was, before the engine is
-    built. The scheduler processes are started by the engine with ``spawn`` and inherit it, and each builds an
-    input blocker when it finds it on. The tokenizer manager, in the launcher's process, reads it in every
-    batch call and then puts a block and an unblock message around the requests of the call
-    (srt/managers/tokenizer_manager.py ``TokenizerManager._handle_batch_request``,
-    srt/managers/scheduler_input_blocker.py ``input_blocker_guard_region``). The driver tests from the
-    recorder headers that every scheduler process has the blocker (``input_blocker``, sglbench_driver.py).
+    ``declared`` is ``engine.environment`` of the request. For a cell with several ranks the capability
+    table accepts exactly one entry there, ``ENV_INPUT_BLOCKER`` with the value ``1``, and refuses a request
+    without it (sglbench_rules.py, the row ``engine.environment``). The launcher sets it in its own
+    environment, whatever the variable was, after the environment of the pod was recorded and held against
+    the rules and before the engine is built. The scheduler processes are started by the engine with
+    ``spawn`` and inherit it, and each builds an input blocker when it finds it on. The tokenizer manager,
+    in the launcher's process, reads it in every batch call and then puts a block and an unblock message
+    around the requests of the call (srt/managers/tokenizer_manager.py
+    ``TokenizerManager._handle_batch_request``, srt/managers/scheduler_input_blocker.py
+    ``input_blocker_guard_region``). The driver tests from the recorder headers that every scheduler process
+    has the blocker (``input_blocker``, sglbench_driver.py).
 
     Deviation note (SGLang's input blocker is switched on under DP attention).
     What differs: ``sglang serve`` with DP attention has no input blocker unless the operator sets the
@@ -1756,10 +1652,12 @@ def _switch_on_input_blocker(view: object, environ: MutableMapping[str, str], pr
     broadcast = _resolved(view, "enable_dp_attention_local_control_broadcast")
     if type(broadcast) is not bool:
         raise TypeError(f"SGLang's resolved enable_dp_attention_local_control_broadcast is {broadcast!r}, not a bool")
-    environ[ENV_INPUT_BLOCKER] = "1"
-    producer["dp_attention"] = {
+    for name, value in declared.items():
+        environ[name] = value
+    native["dp_attention"] = {
         "local_control_broadcast": broadcast,
-        "input_blocker": True,
+        # As SGLang reads the variable (``ENV_INPUT_BLOCKER``): true and 1 in any letter case.
+        "input_blocker": environ.get(ENV_INPUT_BLOCKER, "").lower() in ("true", "1"),
         "placement": PLACEMENT_ROUND_ROBIN_CHECKED,
     }
 
@@ -1835,23 +1733,30 @@ def _write_dump(path: str, payload: dict) -> None:
         raise
 
 
-def _dump_resolved_arguments(options: _Options, run_id: str, version: str, server_args: object) -> None:
-    """Write SGLang's resolved arguments and the launcher's own settings to ``--dump-config-to``.
+def _dump_resolved_arguments(request: dict, sha256: str, run_id: str, version: str, server_args: object) -> str:
+    """Write SGLang's resolved arguments and what the request asks of the benchmark; return the path of the file.
 
-    The dump is written after the arguments are resolved and before the engine is built, so a run that fails
-    in the build still leaves it. It never holds the environment: the file is copied to the collector host.
+    The file lies beside the result files, under the name the contract gives the dump of a node
+    (selfbench_contract.py ``resolved_arguments_path``). It is written after the arguments are resolved and
+    before the engine is built, so a run that fails in the build still leaves it. A run that ends before this
+    point writes none, and a dump an earlier run left under the name stays as it was. The dump never holds
+    the environment: the file is copied to the collector host, which reads SGLang's values from it under
+    ``config.server_args`` (collector/fpm_forward/database.py).
     """
+    run, points = request["run"], request["workload"]["points"]
+    path = contract.resolved_arguments_path(run["output_path"])
     benchmark = {
-        "mode": options.mode,
-        # The name only: the directory is a place of the machine the launcher ran on.
-        "points_file": None if options.points_file is None else os.path.basename(options.points_file),
-        "points_sha256": options.points_sha256,
-        **options.cap_values,
-        "warmup_iterations": options.warmup_iterations,
-        "timeout": options.timeout,
-        "output_path": options.output_path,
-        "content_seed": options.content_seed,
-        "worker_id": options.worker_id,
+        "request_sha256": sha256,
+        "phases": list(request["workload"]["phases"]),
+        "points_source": points["source"],
+        "points_sha256": points["sha256"],
+        "caps": dict(points["caps"]),
+        "warmup_iterations": request["measurement"]["warmup_iterations"],
+        "time_budget_seconds": run["time_budget_seconds"],
+        "output_path": run["output_path"],
+        "content_source": request["content"]["source"],
+        "content_seed": request["content"]["seed"],
+        "label": run["label"],
         "run_id": run_id,
     }
     resolved = dict(compat.resolved_dict(server_args))
@@ -1864,37 +1769,16 @@ def _dump_resolved_arguments(options: _Options, run_id: str, version: str, serve
         "config": {"server_args": resolved, "benchmark": benchmark},
     }
     try:
-        _write_dump(options.dump_config_to, payload)
+        _write_dump(path, payload)
     except OSError as error:
-        raise _rejected(f"--dump-config-to {options.dump_config_to!r}: {_described(error)}") from error
+        detail = f"the dump of the resolved arguments {path!r} could not be written: {_described(error)}"
+        raise _Failed(driver.REASON_INTERNAL, detail) from error
+    return path
 
 
 # ---------------------------------------------------------------------------------------------------------------
 # The dataset and the text pool of a text run
 # ---------------------------------------------------------------------------------------------------------------
-
-
-def _unavailable(what: str) -> _Failed:
-    return _Failed(f"{driver.REASON_DATASET_UNAVAILABLE}: {what}")
-
-
-def _sha256_of_file(path: str) -> str:
-    """The SHA-256 of a file as hex digits, read piece by piece."""
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        while True:
-            piece = handle.read(_FILE_PIECE_BYTES)
-            if not piece:
-                return digest.hexdigest()
-            digest.update(piece)
-
-
-def _require_sha256(path: str, wanted: str | None, what: str) -> str:
-    """Hash ``path`` and return the digest; fail the run when a digest is wanted and it is another one."""
-    digest = _sha256_of_file(path)
-    if wanted and digest != wanted:
-        raise _unavailable(f"{what} {path} has the SHA-256 {digest}, expected {wanted}")
-    return digest
 
 
 def _download(url: str, target: str) -> None:
@@ -1923,132 +1807,65 @@ def _download(url: str, target: str) -> None:
             raise OSError(f"the transfer ended after {written} of the {announced.strip()} bytes the server announced")
 
 
-def _shown_url(url: str) -> str:
-    """``url`` as the launcher prints and records it: without its query string.
+def _fetch_dataset(url: str, target: str) -> None:
+    """Download the dataset of a text run into the file ``target``, and say so first.
 
-    A signed address carries its token there, and the record of the dataset goes into every rank file. The
-    name of the cached file leaves the query string out in the same way (``_dataset_file``). The download
-    itself uses the whole address.
+    It is the ``fetch`` of sglbench_content.py ``resolve_dataset``, which calls it at most once, with the whole
+    address, for a dataset that is not in the cache folder. The line shows the address without its query
+    string: a signed address carries its token there.
     """
-    return url.split("?")[0]
+    _say(f"downloading the dataset {content.shown_dataset_uri(url)}")
+    _download(url, target)
 
 
-def _dataset_file(environ: Mapping[str, str]) -> str:
-    """The file the dataset of a text run is read from: the local file, or the place of its URL in the cache.
+def _refuse_dataset_in_results(output_path: str, place: str) -> None:
+    """Reject a dataset file in the folder of the result files or below it.
 
-    The rule of ``_resolve_dataset`` for the place, and nothing else of it: no directory is made, nothing is
-    looked for and nothing is fetched. The cache directory is absolute; a local path is as it was given.
+    The inputs of a run lie outside that folder, which AISim's collector copies whole as what the run wrote.
+    A dataset file that has the very name of a result file is refused earlier, before anything is deleted
+    (``_input_problem``).
     """
-    spec = environ.get(ENV_KVWARM_DATASET) or DEFAULT_DATASET_URL
-    if not spec.startswith(("http://", "https://")):
-        return spec
-    cache_root = environ.get(ENV_KVWARM_CACHE_DIR)
-    if not cache_root:
-        hf_home = environ.get(ENV_HF_HOME)
-        cache_root = os.path.join(hf_home, os.pardir, "fpm_datasets") if hf_home else DEFAULT_DATASET_CACHE_DIR
-    name = os.path.basename(spec.split("?")[0]) or "kvwarm_dataset.json"
-    return os.path.join(os.path.abspath(cache_root), name)
+    results = os.path.dirname(output_path) or os.curdir
+    if _inside(results, place):
+        raise _rejected(
+            f"the dataset file {place!r} lies in the folder of the result files, {results!r}; the inputs of a "
+            "run lie outside it"
+        )
 
 
-def _resolve_dataset(environ: Mapping[str, str]) -> dict:
-    """Find the dataset file of a text run and hash it: ``{"path", "sha256", "url", "downloaded"}``.
-
-    ``url`` is None for a local file, and otherwise the address without its query string (``_shown_url``).
-
-    ``environ`` holds the three dataset variables and HF_HOME; the comment at ``ENV_KVWARM_DATASET`` says what
-    each means. The steps are those of Dynamo's ``_kvwarm_resolve_dataset``:
-
-    - a value that does not start with ``http://`` or ``https://`` is a local file. It must exist. It is hashed
-      and, when the hash variable is set, compared with it; Dynamo does not compare a local file;
-    - a URL is looked for in the cache directory under the last part of its path. A file that is there is
-      hashed and compared with the expected digest. A file with another digest fails the run; it is neither
-      deleted nor fetched again, as in Dynamo;
-    - otherwise the URL is downloaded into ``<file>.<pid>.<random>.part`` beside its place, hashed, and renamed
-      into place. Several launchers may fetch the same file into one directory at once, and the rename is
-      atomic. Dynamo's name carries the process id only, which tells the ranks of one host apart; launchers
-      in two pods that share a volume can have the same process id, so the name here has a random part too.
-      A part with another digest is deleted, and so is the part of a download that broke off or ended short.
-
-    Whatever goes wrong fails the run with ``dataset_unavailable: <what>``: a missing file, another digest, a
-    directory that cannot be made or written, and an ``OSError`` (``urllib.error.URLError`` and a socket
-    timeout are of that kind), a ``ValueError`` or an ``http.client`` exception of the download.
-    """
-    spec = environ.get(ENV_KVWARM_DATASET) or DEFAULT_DATASET_URL
-    given = environ.get(ENV_KVWARM_SHA256) or None
-    try:
-        if not spec.startswith(("http://", "https://")):
-            if not os.path.isfile(spec):
-                raise _unavailable(f"the dataset path {spec} is not an existing file")
-            digest = _require_sha256(spec, given, "the dataset file")
-            return {"path": spec, "sha256": digest, "url": None, "downloaded": False}
-        cached = _dataset_file(environ)
-        os.makedirs(os.path.dirname(cached), exist_ok=True)
-        wanted = given or (DEFAULT_DATASET_SHA256 if spec == DEFAULT_DATASET_URL else None)
-        if os.path.exists(cached):
-            digest = _require_sha256(cached, wanted, "the cached dataset file")
-            return {"path": cached, "sha256": digest, "url": _shown_url(spec), "downloaded": False}
-        part = f"{cached}.{os.getpid()}.{secrets.token_hex(8)}.part"
-        _say(f"downloading the dataset {_shown_url(spec)} to {cached}")
-        try:
-            _download(spec, part)
-            digest = _require_sha256(part, wanted, "the downloaded dataset file")
-            os.replace(part, cached)
-        except BaseException:
-            try:
-                os.unlink(part)
-            except FileNotFoundError:
-                pass
-            raise
-        return {"path": cached, "sha256": digest, "url": _shown_url(spec), "downloaded": True}
-    except (OSError, ValueError, http.client.HTTPException) as error:
-        raise _unavailable(_described(error)) from error
-
-
-def _load_dataset(environ: Mapping[str, str]) -> tuple[dict, list[str]]:
+def _load_dataset(request: dict, environ: Mapping[str, str]) -> tuple[dict, list[str]]:
     """The record of the dataset of a text run and its texts. It runs before the engine is built.
 
-    The file is found and hashed (``_resolve_dataset``), read whole and parsed as JSON, and its texts are
-    taken by ``sglbench_content.conversation_texts``, which restates the recipe of Dynamo's
-    ``_kvwarm_load_texts``. The bytes that are parsed are hashed once more: when they are not the ones that
-    were hashed first, the run fails, so the digest of the record is the one of the texts that were used.
+    ``content.dataset`` of the request names the dataset, the digest its file must have and the folder a
+    fetched file is cached in, each null for the default. sglbench_content.py ``load_dataset`` finds the
+    file, fetches it when it is not in the cache folder, hashes it, parses it and takes its texts. Of the
+    environment two variables are read, ``ENV_HF_HOME`` and ``ENV_TEMP_ROOT``, for the cache folder of a
+    request that names none (``dataset_cache_folder``); an empty value counts as unset. The record says
+    which folder was used (``cache_dir``), beside the path and the digest of the file that was read.
 
-    The record has the four keys Dynamo writes into its ``kvwarm`` block (``path``, ``sha256``,
-    ``collection_pool``, ``conversations``, the number of kept texts) and two of this module:
-    ``url``, the URL the dataset variable named or None for a local file, and ``downloaded``, whether this run
-    fetched it. A file this run did not fetch is whatever lay in the cache directory under that name; its
-    digest is recorded, and compared when a digest is expected. A file that cannot be read or parsed fails
-    the run with ``dataset_unavailable: <what>``, and one that gives no text with ``dataset_empty``.
+    A dataset in the folder of the result files is rejected (``_refuse_dataset_in_results``): before
+    anything is fetched for the place the rule of the cache folder names first, and once more for the file
+    that was read, which lies elsewhere when that folder could not be written.
+
+    What the content module raises ends the run with its reason and its detail: ``dataset_unavailable``,
+    ``dataset_digest_mismatch`` or ``dataset_empty``.
     """
-    resolved = _resolve_dataset(environ)
-    path = resolved["path"]
+    dataset = request["content"]["dataset"]
+    output_path = request["run"]["output_path"]
+    hf_home = environ.get(ENV_HF_HOME) or None
+    _refuse_dataset_in_results(output_path, content.dataset_file(dataset["uri"], dataset["cache_dir"], hf_home))
     try:
-        with open(path, "rb") as handle:
-            raw = handle.read()
-        # The file was hashed when it was found, and another launcher may have put a file of its own in its
-        # place since. The bytes that are parsed must be the ones the record gives the digest of.
-        digest = hashlib.sha256(raw).hexdigest()
-        if digest != resolved["sha256"]:
-            raise _unavailable(
-                f"{path} changed while it was read: its SHA-256 was {resolved['sha256']} and is now {digest}"
-            )
-        text = raw.decode("utf-8")
-        del raw
-        records = json.loads(text)
-        del text
-        texts = content.conversation_texts(records)
-    except (OSError, ValueError) as error:
-        raise _unavailable(f"{path}: {_described(error)}") from error
-    if not texts:
-        _say(f"the dataset {path} gives no text: no record has a text that the recipe keeps")
-        raise _Failed(driver.REASON_DATASET_EMPTY)
-    record = {
-        "path": path,
-        "sha256": resolved["sha256"],
-        "collection_pool": content.COLLECTION_POOL,
-        "conversations": len(texts),
-        "url": resolved["url"],
-        "downloaded": resolved["downloaded"],
-    }
+        record, texts = content.load_dataset(
+            dataset["uri"],
+            dataset["sha256"],
+            dataset["cache_dir"],
+            hf_home=hf_home,
+            temp_root=environ.get(ENV_TEMP_ROOT) or None,
+            fetch=_fetch_dataset,
+        )
+    except content.DatasetError as error:
+        raise _Failed(error.reason, error.detail) from error
+    _refuse_dataset_in_results(output_path, record["path"])
     return record, texts
 
 
@@ -2064,19 +1881,17 @@ def _build_text_pool(engine: object, texts: list[str], id_limit: int) -> content
     tokenizer is the engine's own, in the launcher's process; the scheduler processes are idle meanwhile,
     because no request has been sent yet.
 
-    Whatever the tokenizer raises fails the run with ``tokenizer_unavailable: <what>``, and a pool that kept no
-    conversation with ``dataset_empty``. An ``id_limit`` the pool refuses is ``token_range_too_small``, the
-    reason the driver gives for a token range it refuses.
+    Whatever the tokenizer raises fails the run with the reason ``tokenizer_unavailable`` and what was raised
+    as its detail, and a pool that kept no conversation with ``dataset_empty``. An ``id_limit`` the pool
+    refuses is ``sglang:token_range_too_small``, the reason the driver gives for a token range it refuses.
     """
     started = time.monotonic()
     try:
         pool = content.TextPool([], 0, id_limit)
     except ValueError as error:
         # The pool words its refusal for a token range. The range it was given here is the model's ids.
-        raise _Failed(
-            f"{driver.REASON_TOKEN_RANGE}: the model counts {id_limit} token ids, which a text pool refuses: "
-            f"{_one_line(error)}"
-        ) from error
+        detail = f"the model counts {id_limit} token ids, which a text pool refuses: {_one_line(error)}"
+        raise _Failed(driver.REASON_TOKEN_RANGE, detail) from error
     encoded = 0
     try:
         tokenizer = compat.tokenizer_class(engine)
@@ -2085,7 +1900,7 @@ def _build_text_pool(engine: object, texts: list[str], id_limit: int) -> content
             pool.add(compat.encode_texts(engine, batch))
             encoded += len(batch)
     except Exception as error:
-        raise _Failed(f"{driver.REASON_TOKENIZER_UNAVAILABLE}: {_described(error)}") from error
+        raise _Failed(driver.REASON_TOKENIZER_UNAVAILABLE, _described(error)) from error
     _say(
         f"the text pool holds {pool.tokens} tokens in {pool.conversations} conversations: {encoded} of "
         f"{len(texts)} texts went through {tokenizer} in {time.monotonic() - started:.1f} s, and "
@@ -2093,7 +1908,8 @@ def _build_text_pool(engine: object, texts: list[str], id_limit: int) -> content
         f"{pool.dropped_conversations} conversations without an id below it were dropped"
     )
     if pool.conversations == 0:
-        raise _Failed(driver.REASON_DATASET_EMPTY)
+        detail = f"the text pool kept none of the {encoded} texts that went through the tokenizer"
+        raise _Failed(driver.REASON_DATASET_EMPTY, detail)
     return pool
 
 
@@ -2103,11 +1919,16 @@ def _build_text_pool(engine: object, texts: list[str], id_limit: int) -> content
 
 
 class _EngineAdapter:
-    """The engine as the driver sees it: ``generate(prompts, rids, max_new_tokens)``, one batch call.
+    """The engine as the driver sees it: one batch call, and whether the run was told to stop.
 
-    The call is the same with any number of attention-DP ranks. With several, the driver hands over the
-    prompts of all ranks in one list, and each answer names the rank its request ran on
-    (sglbench_compat.py ``generate_batch``).
+    ``generate(prompts, rids, max_new_tokens)`` is the same call with any number of attention-DP ranks. With
+    several, the driver hands over the prompts of all ranks in one list, and each answer names the rank its
+    request ran on (sglbench_compat.py ``generate_batch``).
+
+    ``stop_requested()`` is asked by the driver after every ``generate``. It is true when SGLang took a stop
+    signal for itself during the call (sglbench_compat.py ``stop_requested``), and when the launcher's own
+    handler raised a stop that did not reach ``main``: Python drops what a destructor raises, and library
+    code may catch every exception.
     """
 
     def __init__(self, engine: object, stops: _SignalStops) -> None:
@@ -2121,12 +1942,16 @@ class _EngineAdapter:
             # SGLang puts a handler of its own on SIGTERM in its first request; see ``_SignalStops.reclaim``.
             self._stops.reclaim()
 
+    def stop_requested(self) -> bool:
+        return self._stops.raised is not None or compat.stop_requested(self._engine)
+
 
 def _build_engine(server_args: object) -> object:
     """Build SGLang's engine with the recorder's entry for its scheduler processes.
 
     The engine comes from SGLang's own parser and its own ``Engine`` class, so the model, the kernels and the
-    scheduler are the ones ``sglang serve`` would run with these arguments.
+    scheduler are the ones ``sglang serve`` would run with these arguments. What SGLang raises to refuse the
+    setup ends the run as ``engine_refused``, and any other exception of the build as a failed engine call.
 
     Deviation note (engine in the launcher's process, recorder in the scheduler processes).
     What differs: serving puts an HTTP server in front of the tokenizer manager; here the launcher calls the
@@ -2139,11 +1964,9 @@ def _build_engine(server_args: object) -> object:
     try:
         return compat.build_engine(server_args, recorder.recorder_entry)
     except _BUILD_REFUSALS as error:
-        raise _rejected(
-            f"SGLang raised {type(error).__name__} while building the engine: {_one_line(error)}"
-        ) from error
+        raise _engine_refused("building the engine", error) from error
     except Exception as error:
-        raise _Failed(f"{driver.REASON_ENGINE_CALL}: the engine build raised {_described(error)}") from error
+        raise _Failed(driver.REASON_ENGINE_CALL, f"the engine build raised {_described(error)}") from error
 
 
 def _token_range(engine: object) -> tuple[int, int]:
@@ -2180,9 +2003,9 @@ def _old_outputs(output_path: str) -> list[str]:
     """The result files an earlier run may have left: the file of rank 0, the merged file and, beside them,
     every file with the name of the file of a rank above 0.
 
-    This runs before SGLang's arguments are resolved, so the number of ranks of this run is not known yet,
-    and an earlier run in the same directory may have had more of them. The directory is therefore listed
-    and every name of the form ``_rank_file_frame`` describes is taken, whatever its rank.
+    An earlier run in the same directory may have had more attention-DP ranks than the request of this run
+    names. The directory is therefore listed and every name of the form ``_rank_file_frame`` describes is
+    taken, whatever its rank.
     """
     paths = list(_result_paths(output_path))
     # The directory as the output path spells it, which is where the writer puts the files. An absolute
@@ -2222,19 +2045,6 @@ def _stay_alive(seconds: float) -> None:
         if remaining <= 0:
             return
         time.sleep(remaining)
-
-
-def _exit_code(status: str | None, reason: str | None) -> int:
-    """The exit code of a run with this outcome. A failure is told apart by the first word of its reason."""
-    if status == artifact.STATUS_COMPLETE:
-        return EXIT_COMPLETE
-    if status == artifact.STATUS_PARTIAL:
-        return EXIT_PARTIAL
-    if reason is not None and reason.startswith(f"{driver.REASON_REJECTED}: "):
-        return EXIT_REJECTED
-    if reason is not None and reason.startswith(f"{driver.REASON_INTERNAL}: "):
-        return EXIT_INTERNAL
-    return EXIT_FAILED
 
 
 # What the launcher can say of a pool that is not above the model's context. The limits do not tell a pool
@@ -2278,15 +2088,18 @@ def _pool_cut_lines(cut: grid.PoolCut) -> list[str]:
 def _say_pool_cut(run: driver.BenchmarkRun) -> None:
     """Say when the KV pool, and no other limit, ends axes of the generated prefill grid. Raises no ``Exception``.
 
-    Such a run completes with a table that reaches less far than the other limits allow, and no result file
-    says so (sglbench_grid.py, above ``PoolCut``). It is said twice. Once when the grid is planned: the run then
-    has all its time before it, and a reader who has only the start of the log still finds it. And once more
-    just before the outcome, where a reader of the end of the log looks. The lines are for any generated prefill
-    or agg grid, with or without DP attention.
+    Such a run completes with a table that reaches less far than the other limits allow. It is said twice.
+    Once when the grid is planned: the run then has all its time before it, and a reader who has only the
+    start of the log still finds it. And once more just before the outcome, where a reader of the end of the
+    log looks. The lines are for any generated prefill or agg grid, with or without DP attention. They also
+    go into ``diagnostics[]`` of the result, once (sglbench_driver.py ``pool_cut_diagnostic``); the numbers
+    behind them are in ``grid.excluded[]`` there (sglbench_grid.py, above ``PoolCut``).
     """
     try:
         cut = run.prefill_pool_cut()
         lines = [] if cut is None else _pool_cut_lines(cut)
+        if lines:
+            run.add_diagnostic(driver.pool_cut_diagnostic(lines))
     except Exception as error:
         # A note about the grid must not change the outcome of the run, and neither must a fault that cannot
         # be put into words.
@@ -2302,30 +2115,65 @@ def _say_pool_cut(run: driver.BenchmarkRun) -> None:
             return
 
 
-def _finish(run: driver.BenchmarkRun, engine: object | None, stops: _SignalStops, producer: dict) -> int:
-    """Shut the engine down, write the result files, print the outcome, wait, and return the exit code.
+# The kind of the ``diagnostics[]`` entry for an engine shutdown that raised in a run that ended by itself.
+DIAGNOSTIC_SHUTDOWN_ERROR = "engine_shutdown_error"
 
-    The order matters. The shutdown comes first: it ends the scheduler processes, so the recorder logs no
-    longer change when the gate accepts the result files and the collector copies the results directory. The
-    write does not depend on the shutdown having worked.
+
+def _shut_down(engine: object) -> str | None:
+    """Shut the engine down; what the shutdown raised, as one line, or None.
+
+    srt/entrypoints/engine.py ``Engine.shutdown`` raises RuntimeError when its child processes are not gone
+    after 60 s. The line is printed here; the caller decides what else it changes.
     """
-    if engine is not None:
-        try:
-            compat.shutdown(engine)
-        except BaseException as error:
-            # srt/entrypoints/engine.py ``Engine.shutdown`` raises RuntimeError when its child processes are
-            # not gone after 60 s. That is recorded and printed; a complete run stays complete.
-            producer["engine_shutdown_error"] = _described(error)
-            _say(f"the engine shutdown failed: {_described(error)}")
+    try:
+        compat.shutdown(engine)
+    except BaseException as error:
+        fault = _described(error)
+        _say(f"the engine shutdown failed: {fault}")
+        return fault
+    return None
 
-    # From here on a signal changes nothing: the gate sends SIGTERM once it has accepted the files, and a
-    # second write would replace files it has already read.
+
+def _finish(run: driver.BenchmarkRun, engine: object | None, stops: _SignalStops) -> int:
+    """End the engine, write the result files, print the outcome, wait, and return the exit code.
+
+    The order depends on how the run ended.
+
+    A run that ended by itself, complete, at its time budget or on a failure of its own: the shutdown comes
+    first. It ends the scheduler processes, so the recorder logs do not change any more when the gate accepts
+    the result files and the collector copies the results directory. The write does not depend on the
+    shutdown having worked: what the shutdown raised is printed and written into ``diagnostics[]``, and a
+    complete run stays complete.
+
+    A run that was told to stop, by a signal or by an exit SGLang raised after it took the signal for itself:
+    the write comes first. Whoever sent the stop waits a limited time for the process (the gate of AISim's
+    collector waits ``run.stop_grace_seconds``), and SGLang's shutdown alone can take longer (sglbench_compat.py
+    ``shutdown``). Before the write SGLang's watchdog of its child processes is stopped
+    (sglbench_compat.py ``stop_subprocess_watchdog``): the stop reaches the scheduler processes too, and the
+    watchdog answers the first of them that ends by killing this process within about a second. Then the
+    engine is shut down. What the shutdown raises then goes to standard error only: the files are written,
+    and the files of a run are written once.
+
+    In both orders a signal changes nothing from the start of the write: the gate sends SIGTERM once it has
+    accepted the files, and a second write would replace files it has already read.
+    """
+    told_to_stop = stops.raised is not None or bool(stops.late) or run.stop_reason == artifact.STOP_REASON_SIGNAL
+    if engine is not None and told_to_stop:
+        try:
+            compat.stop_subprocess_watchdog(engine)
+        except BaseException as error:
+            _say(f"SGLang's watchdog of its child processes could not be stopped: {_described(error)}")
+    elif engine is not None:
+        fault = _shut_down(engine)
+        if fault is not None:
+            run.add_diagnostic({"kind": DIAGNOSTIC_SHUTDOWN_ERROR, "error": fault})
+
     stops.ignore()
     if stops.raised is not None:
         # Recorded already when the stop reached ``main``; this is for a stop that was lost on its way.
-        run.record_failure(f"{REASON_STOPPED}: signal {stops.raised}")
+        run.record_failure(driver.REASON_STOPPED, f"signal {stops.raised}")
     if stops.late:
-        run.record_failure(f"{REASON_STOPPED}: signal {stops.late[0]} before the result files were written")
+        run.record_failure(driver.REASON_STOPPED, f"signal {stops.late[0]} before the result files were written")
 
     write_error = None
     paths: list[str] = []
@@ -2333,29 +2181,36 @@ def _finish(run: driver.BenchmarkRun, engine: object | None, stops: _SignalStops
         paths = run.write()["paths"]
     except Exception as error:
         write_error = _described(error)
-    status, reason = run.status, run.reason
+    status, reason, failure = run.status, run.reason, run.failure
 
-    # Once more, and before the outcome, so that the outcome stays the last thing the launcher prints.
+    # Once more, and before the outcome, so that the outcome stays the last thing the launcher prints about
+    # the run.
     _say_pool_cut(run)
-    if write_error is not None:
-        if status == artifact.STATUS_FAILED:
-            _say(f"FAILED: {reason}")
-            _say(f"the failed artifact could not be written: {write_error}")
-        else:
-            status = artifact.STATUS_FAILED
-            reason = f"{driver.REASON_INTERNAL}: the result files could not be written: {write_error}"
-            _say(f"FAILED: {reason}")
-    elif status == artifact.STATUS_COMPLETE:
+    if write_error is None and status == artifact.STATUS_COMPLETE:
+        code = run.exit_code
         _say(f"complete: wrote {', '.join(paths)}")
-    elif status == artifact.STATUS_PARTIAL:
-        _say(f"PARTIAL: the soft deadline ended the run ({reason}); wrote {', '.join(paths)}")
-    else:
+    elif write_error is None and status == artifact.STATUS_PARTIAL:
+        code = run.exit_code
+        _say(f"PARTIAL: the time budget ended the run ({reason}); wrote {', '.join(paths)}")
+    elif status == artifact.STATUS_FAILED:
+        code = run.exit_code
         _say(f"FAILED: {reason}")
-        _say(f"wrote the failed artifact {', '.join(paths)}")
+        if failure is not None and failure["engine_message"] is not None:
+            _say(f"SGLang's message: {' '.join(failure['engine_message'].split())}")
+        if write_error is None:
+            _say(f"wrote the failed result {', '.join(paths)}")
+        else:
+            _say(f"the failed result could not be written: {write_error}")
+    else:
+        # A run that measured, and whose files could not be written.
+        code = contract.exit_code(artifact.STATUS_FAILED, driver.REASON_INTERNAL)
+        _say(f"FAILED: {driver.REASON_INTERNAL}: the result files could not be written: {write_error}")
 
+    if engine is not None and told_to_stop:
+        _shut_down(engine)
     # Nothing is written during the wait and nothing can end the process: see FINAL_WAIT_SECONDS.
     _stay_alive(FINAL_WAIT_SECONDS)
-    return _exit_code(status, reason)
+    return code
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -2366,84 +2221,102 @@ def _finish(run: driver.BenchmarkRun, engine: object | None, stops: _SignalStops
 def main(argv: list[str] | None = None) -> int:
     """Run one benchmark and return the exit code. The module docstring gives the order of the steps."""
     # The clock is read before anything else, and before SGLang is imported: the gate's own deadline counts
-    # from the start of the process, so the soft deadline must count the engine build as well.
+    # from the start of the process, so the time budget must count the engine build as well.
     started_at = time.monotonic()
-    options = _read_options(sys.argv[1:] if argv is None else list(argv), os.environ)
-    if options.output_problem is not None:
-        _say(f"FAILED: {driver.REASON_REJECTED}: {options.output_problem}")
-        _say("no result file was written: the output path names no file")
-        return EXIT_REJECTED
-    if options.input_problem is not None:
-        _say(f"FAILED: {driver.REASON_REJECTED}: {options.input_problem}")
-        _say("no result file was written or deleted: one of them is an input file of the run")
-        return EXIT_REJECTED
+    started_at_utc = driver.utc_now()
+    hf_home = os.environ.get(ENV_HF_HOME) or None
+    try:
+        request_path, engine_argv = _read_command_line(sys.argv[1:] if argv is None else list(argv))
+        read = _read_request(request_path)
+        problem = _backend_problem(read["request"], read["document"])
+        if problem is not None:
+            raise _Refused(problem, _NO_FILE_FOR_ANOTHER_BACKEND)
+        problem = _input_problem(read["request"], request_path, hf_home)
+        if problem is not None:
+            raise _Refused(problem, _NO_FILE_OVER_AN_INPUT)
+    except _Refused as refusal:
+        _say(f"FAILED: {driver.REASON_REJECTED}: {refusal.reason}")
+        _say(refusal.note)
+        return contract.exit_code(artifact.STATUS_FAILED, driver.REASON_REJECTED)
+    document, request = read["document"], read["request"]
+    output_path = request["run"]["output_path"]
+    declared = request["engine"]["environment"]
+    ranks = request["target"]["layout"]["dp"]
 
-    # New for every launch, as in Dynamo's vLLM benchmark: AISim refuses a run id it has seen before.
+    # The environment as the pod inherited it. SGLang is not imported yet: the import rewrites variables
+    # under its legacy prefix, and the record is of what the pod was given. The values of SGLang's variables
+    # that the rules name and of those the request declares are kept as they are, every other variable of
+    # SGLang as the digest of its value, and a retired name of the contract by its name alone.
+    environment = contract.environment_record(os.environ, declared, rules.MEASUREMENT_ENV, rules.ENVIRONMENT_PREFIXES)
+    # One for every launch, as in Dynamo's vLLM benchmark: AISim refuses a run id it has seen before.
     run_id = uuid.uuid4().hex
-    # Facts of the launcher for the ``producer`` block. The dict is filled in as the run goes on; the driver
-    # reads it when the artifact is built.
-    producer: dict = {
-        "engine_call_timeout_seconds": ENGINE_CALL_TIMEOUT_SECONDS,
-        "points_file": (
-            None
-            if options.points_file is None
-            else {"name": os.path.basename(options.points_file), "sha256": options.points_sha256}
-        ),
-    }
+    # The launcher's part of the ``engine`` block and its rows of ``checks[]``. Both are filled in as the run
+    # goes on; the driver reads them when a result is built.
+    parts: dict = {}
+    checks: list = []
     settings = driver.RunSettings(
-        mode=options.mode,
-        # A run with refused caps is never executed, so the record of defaults that stands in here is not read.
-        caps=grid.SampleCaps() if options.caps is None else options.caps,
-        manifest=options.manifest,
-        warmup_iterations=options.warmup_iterations,
-        timeout_seconds=float(options.timeout),
-        output_path=options.output_path,
+        request=document,
+        request_sha256=read["sha256"],
         run_id=run_id,
-        content_seed=options.content_seed,
-        worker_id=options.worker_id,
-        # Provisional: these three come from SGLang's resolved arguments and are replaced after the checks,
-        # and so is the number of attention-DP ranks, which is 1 until then.
+        started_at_utc=started_at_utc,
+        environment=environment,
+        # Provisional: these three come from SGLang's resolved arguments and are replaced after the checks.
         expected_scheduler_processes=1,
         prefill_max_requests=None,
         max_queued_requests=None,
-        config=_config_block(options),
-        producer=producer,
-        measure_power=options.measure_power,
-        # What the operator asked for by name. Without that word the model decides, once its config was read.
+        engine=parts,
+        checks=checks,
+        # What the request asks for by name. With ``auto`` the model decides, once its config was read.
         content_source=(
-            content.CONTENT_TEXT_CHAINS if options.prefill_content == TEXT_CONTENT else content.CONTENT_SEEDED_IDS
+            content.CONTENT_TEXT_CHAINS
+            if request["content"]["source"] == contract.CONTENT_DATASET_TEXT
+            else content.CONTENT_SEEDED_IDS
         ),
     )
     # The recorder directory is new for every run and absolute: the scheduler processes read its name from
     # the environment.
-    recorder_dir = os.path.join(os.path.dirname(os.path.abspath(options.output_path)), RECORDER_DIR_NAME, run_id)
+    recorder_dir = os.path.join(os.path.dirname(os.path.abspath(output_path)), RECORDER_DIR_NAME, run_id)
 
     def new_run(run_settings: driver.RunSettings) -> driver.BenchmarkRun:
         return driver.BenchmarkRun(
             run_settings, recorder_dir, started_at=started_at, clock=time.monotonic, sleep=time.sleep
         )
 
-    run = new_run(settings)
+    try:
+        run = new_run(settings)
+    except (TypeError, ValueError) as error:
+        # The driver builds the barest failed result of the request once, to know that a failure can be
+        # written. A request or an environment record with which not even that passes leaves no file.
+        _say(f"FAILED: {driver.REASON_INTERNAL}: no result can be written for this launch: {_described(error)}")
+        _say("no result file was written or deleted")
+        return contract.exit_code(artifact.STATUS_FAILED, driver.REASON_INTERNAL)
     stops = _SignalStops()
     engine = None
     try:
         try:
             stops.install()
-            # The failed artifact of a refused flag needs the directory too; the gate makes it, a shell does not.
-            os.makedirs(os.path.dirname(os.path.abspath(options.output_path)), exist_ok=True)
-            _remove_old_outputs(options.output_path)
-            if options.rejection is not None:
-                raise _rejected(options.rejection)
+            # The failed result of a refused request needs the directory too; the gate makes it, a shell does
+            # not.
+            os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+            _remove_old_outputs(output_path)
+            _say(
+                f"run {run_id}: request {request_path} (SHA-256 {read['sha256']}), phases "
+                f"{'+'.join(request['workload']['phases'])}, output {output_path}, recorder logs in {recorder_dir}"
+            )
+            if environment["retired_set"]:
+                _say(
+                    "set in the pod and not read, because the request decides: " + ", ".join(environment["retired_set"])
+                )
+            problem = _request_problem(request, document, request_path, hf_home)
+            if problem is not None:
+                raise _rejected(problem)
             os.makedirs(recorder_dir)
             os.environ[recorder.ENV_RECORDER_DIR] = recorder_dir
-            if options.measure_power:
-                os.environ[recorder.ENV_POWER] = "1"
-            else:
-                os.environ.pop(recorder.ENV_POWER, None)
-            _say(f"run {run_id}: mode {options.mode}, output {options.output_path}, recorder logs in {recorder_dir}")
 
-            server_args, view, experts = _start_up_checks(options.sglang_argv, os.environ, producer)
-            text_run = _is_text_run(options.prefill_content, experts)
+            server_args, view, experts, version = _start_up_checks(
+                request, document, engine_argv, os.environ, parts, checks
+            )
+            text_run = _is_text_run(request, experts)
             # From here on the run knows its content source, so that a text run that is refused for its layout
             # or fails on its dataset, before any prompt exists, is still written as a text run.
             source = content.CONTENT_TEXT_CHAINS if text_run else content.CONTENT_SEEDED_IDS
@@ -2451,34 +2324,31 @@ def main(argv: list[str] | None = None) -> int:
             run = new_run(settings)
             _check_expert_parallel(view, experts)
             _check_dp_attention(view, experts)
-            settings = dataclasses.replace(settings, **_resolved_settings(view, producer))
-            # From here on the run has one rank file for every attention-DP rank.
+            native, run_settings = _resolved_settings(view, experts)
+            parts["native"] = native
+            _hold_facts(document, {"native": native}, checks)
+            _check_layout(request, native)
+            settings = dataclasses.replace(settings, **run_settings)
             run = new_run(settings)
-            if options.measure_power and (
-                producer["sglang_version"] != "0.5.23"
-                or settings.expected_scheduler_processes != 2
-                or settings.dp_size != 1
-                or experts
-            ):
-                raise _rejected("SGLang power requires v0.5.23, dense TP2/DP1")
-            if settings.dp_size > 1:
-                _switch_on_input_blocker(view, os.environ, producer)
+            if ranks > 1:
+                _switch_on_input_blocker(view, os.environ, declared, native)
                 _say(
-                    f"DP attention with {settings.dp_size} ranks: {ENV_INPUT_BLOCKER} is set to 1 for the "
-                    "scheduler processes, and every call carries the same number of prompts for every rank"
+                    f"DP attention with {ranks} ranks: {ENV_INPUT_BLOCKER} is set to "
+                    f"{os.environ.get(ENV_INPUT_BLOCKER)} for the scheduler processes, as the request declares, "
+                    "and every call carries the same number of prompts for every rank"
                 )
-            if options.dump_config_to is not None:
-                _dump_resolved_arguments(options, run_id, producer["sglang_version"], server_args)
+            dump = _dump_resolved_arguments(request, read["sha256"], run_id, version, server_args)
+            _say(f"SGLang's resolved arguments are in {dump}")
 
             dataset, texts, pool = None, None, None
             if text_run:
                 # Before the engine is built: a dataset that cannot be had then costs seconds and no model load.
-                dataset, texts = _load_dataset(options.dataset_environ)
+                dataset, texts = _load_dataset(request, os.environ)
                 _say(
                     f"text run: the dataset {dataset['path']} (SHA-256 {dataset['sha256']}) gives "
                     f"{dataset['conversations']} texts"
                 )
-            _say(f"SGLang {producer['sglang_version']}: the start-up checks passed; building the engine")
+            _say(f"SGLang {version}: the start-up checks passed; building the engine")
             engine = _build_engine(server_args)
             token_low, token_high = _token_range(engine)
             if text_run:
@@ -2502,20 +2372,20 @@ def main(argv: list[str] | None = None) -> int:
                 on_grid=lambda: _say_pool_cut(run),
             )
         finally:
-            # From here on a signal is noted and no longer raised, so that what follows cannot be interrupted.
+            # From here on a signal is noted and not raised, so that what follows cannot be interrupted.
             stops.disarm()
     except _Failed as failure:
-        run.record_failure(failure.reason)
+        run.record_failure(failure.reason, failure.detail or None, failure.engine_message or None)
     except _StopRequested as stop:
-        run.record_failure(f"{REASON_STOPPED}: {stop.what}")
+        run.record_failure(driver.REASON_STOPPED, stop.what)
     except Exception as error:
         # Not a failure the launcher knows: the traceback goes to stderr for whoever has to find the cause.
         _say_traceback()
-        run.record_failure(f"{driver.REASON_INTERNAL}: {_described(error)}")
+        run.record_failure(driver.REASON_INTERNAL, _described(error))
     except BaseException as error:
         # SystemExit and KeyboardInterrupt that the launcher did not raise itself: see ``_StopRequested``.
-        run.record_failure(f"{REASON_STOPPED}: {_stop_text(error)}")
-    return _finish(run, engine, stops, producer)
+        run.record_failure(driver.REASON_STOPPED, _stop_text(error))
+    return _finish(run, engine, stops)
 
 
 if __name__ == "__main__":

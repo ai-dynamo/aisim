@@ -509,8 +509,6 @@ def aggregate_cell(
     )
     # Only a validated schema-3 collection selects the power policy (P4).
     powered = collection.artifact_schema_version == FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION
-    if plan.backend == "sglang" and not powered and getattr(plan.options, "measure_power", False):
-        raise ValueError(f"{cell.cell_id} did not write schema-3 artifacts for its SGLang power plan")
     if powered and (plan.backend not in _POWER_POLICIES or not getattr(plan.options, "measure_power", False)):
         # An image-level DYN_BENCHMARK_POWER_WINDOW_S bypasses the plan's identity.
         raise ValueError(f"{cell.cell_id} wrote power-window artifacts under a plan without measure_power")
@@ -543,6 +541,27 @@ def aggregate_cell(
             "measurement_repeats": 1,
             "measurement_policy": _POWER_POLICIES[plan.backend] if powered else SINGLE_SAMPLE_MEASUREMENT_POLICY,
         }
+        from .selfbench_registry import selfbench_backend
+
+        selfbench = selfbench_backend(plan.backend)
+        if selfbench is not None:
+            # A backend of the self-benchmark registry says how its rows publish a point. The latency of a row
+            # is the largest wall time of its ranks, which is the only time a collection holds
+            # (``NativePointMeasurement.rank_wall_times``), so a backend that publishes another time is refused.
+            # The sidecar of a publication states the policy and the repeats of rows without a power window
+            # and without a median itself (``write_formal_database``) and asks no backend: a backend that
+            # returned others here would publish rows that the sidecar contradicts.
+            published = selfbench.published_measurement(collection)
+            if published.metric != "wall_time":
+                raise ValueError(
+                    f"{cell.cell_id}: backend {plan.backend!r} publishes the time {published.metric!r} of a point, "
+                    "and a collection holds the wall time of each rank only"
+                )
+            policy_columns = {
+                "warmup_repeats": published.warmup_repeats,
+                "measurement_repeats": published.measurement_repeats,
+                "measurement_policy": published.measurement_policy,
+            }
 
     def _kv_seed_regime(point: dict[str, Any], phase: str, native_regime: str | None) -> str:
         if phase == "prefill" and (not cell.execution_identity[0] or int(point["total_kv_read_tokens"]) == 0):
