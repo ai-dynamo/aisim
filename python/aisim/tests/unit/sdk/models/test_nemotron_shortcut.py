@@ -9,6 +9,7 @@ chosen for hand-checkable arithmetic, not the geometry of a real checkpoint.
 
 import json
 import pickle
+import re
 import shutil
 from importlib import resources
 from pathlib import Path
@@ -370,9 +371,17 @@ def test_uneven_moe_tensor_parallelism_sizes_the_busiest_rank(model_path):
     assert _model(model_path, moe_tp_size=3, attention_dp_size=3).get_resident_weights_bytes() == expected
 
 
-# Every non-expert linear, the untied output head included, stays BF16 in a supported MXFP8 checkpoint;
-# these patterns exclude them.
-_NON_EXPERT_EXCLUSIONS = ["*mixer*", "*self_attn*", "*.mlp.*", "*latent_proj", "*shared_experts*", "lm_head"]
+# Every non-expert linear, the untied output head and the MTP eh_proj included, stays BF16 in a supported MXFP8
+# checkpoint; these patterns exclude them.
+_NON_EXPERT_EXCLUSIONS = [
+    "*mixer*",
+    "*self_attn*",
+    "*.mlp.*",
+    "*latent_proj",
+    "*shared_experts*",
+    "*eh_proj",
+    "lm_head",
+]
 
 
 def _mxfp8_model_path(tmp_path, exclusions, quant_algo="MXFP8"):
@@ -1493,6 +1502,26 @@ def test_vllm_mtp_shortcut_block_and_its_own_expert_precision(tmp_path):
     split = _vllm_checkpoint(tmp_path / "split", "MXFP8", blocks[:1], **layout)
     with pytest.raises(InvalidEngineConfigurationError, match="inconsistent checkpoint precision for the MTP routed"):
         _vllm_model(split, nextn=2)
+
+
+@pytest.mark.parametrize(
+    ("trunk_only", "module"),
+    [
+        ("*eh_proj", "model.language_model.mtp.layers.0.eh_proj"),
+        ("*self_attn*", "model.language_model.mtp.layers.0.block.self_attn.q_proj"),
+        ("*latent_proj", "model.language_model.mtp.layers.0.block.moe.fc1_latent_proj"),
+    ],
+)
+def test_vllm_mxfp8_quantized_draft_linear_is_refused(tmp_path, trunk_only, module):
+    # vLLM quantizes the MTP head with the draft model's quantization; the graph prices its linears as BF16, so a
+    # checkpoint that quantizes one raises when the draft runs.
+    checkpoint = _vllm_checkpoint(tmp_path, "MXFP8")
+    exclusions = [p if p != trunk_only else f"model.language_model.layers.{p}" for p in _NON_EXPERT_EXCLUSIONS]
+    quantization = {"quant_algo": "MXFP8", "exclude_modules": exclusions}
+    (checkpoint / "hf_quant_config.json").write_text(json.dumps({"quantization": quantization}))
+    with pytest.raises(ValueError, match=rf"MXFP8 routed experts only; {re.escape(module)} is quantized"):
+        _vllm_model(checkpoint, nextn=1)
+    _vllm_model(checkpoint)
 
 
 @pytest.mark.parametrize(

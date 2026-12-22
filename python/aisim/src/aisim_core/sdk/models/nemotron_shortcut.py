@@ -176,20 +176,28 @@ class NemotronShortcutModel(BaseModel):
         self._excluded = tuple(dict.fromkeys(quant_exclude_patterns(raw_config)))
         self._excluded_names = frozenset(self._excluded)
         if self._mxfp8:
+            indexer = _INDEXER_LINEARS if self._shortcut.sparse_attention else ()
+            modules = []
             for index, kind in enumerate(self._shortcut.layer_types):
                 names = (
                     (_GDP_LINEARS if kind in GDP_LAYER_KINDS else ())
-                    + (_ATTENTION_LINEARS if kind in ATTENTION_LAYER_KINDS else ())
-                    + (_INDEXER_LINEARS if kind in ATTENTION_LAYER_KINDS and self._shortcut.sparse_attention else ())
+                    + (_ATTENTION_LINEARS + indexer if kind in ATTENTION_LAYER_KINDS else ())
                     + (_MLP_LINEARS if kind in MLP_LAYER_KINDS else ())
                     + (_MOE_LINEARS if kind in MOE_LAYER_KINDS else ())
                 )
-                for name in names:
-                    if not self._is_excluded(f"{_LAYERS}.{index}.{name}"):
-                        raise ValueError(
-                            f"Nemotron shortcut resident weights model MXFP8 routed experts only; "
-                            f"{_LAYERS}.{index}.{name} is quantized in this checkpoint"
-                        )
+                modules += [f"{_LAYERS}.{index}.{name}" for name in names]
+            if self._nextn:
+                # vLLM builds the MTP head with the draft model's quantization (mtp.py get_draft_quant_config), so
+                # eh_proj and the block's attention and MoE linears are quantized unless the checkpoint excludes them.
+                blocks = 1 if self._shortcut.mtp_use_repeated_layer else self._shortcut.num_nextn_predict_layers
+                names = ("eh_proj", *(f"block.{name}" for name in _ATTENTION_LINEARS + indexer + _MOE_LINEARS))
+                modules += [f"{_MTP_LAYERS}.{index}.{name}" for index in range(blocks) for name in names]
+            for module in modules:
+                if not self._is_excluded(module):
+                    raise ValueError(
+                        f"Nemotron shortcut resident weights model MXFP8 routed experts only; "
+                        f"{module} is quantized in this checkpoint"
+                    )
             if not self._shortcut.tie_word_embeddings and not self._is_excluded("lm_head"):
                 raise ValueError(
                     "Nemotron shortcut resident weights model MXFP8 routed experts only; "
