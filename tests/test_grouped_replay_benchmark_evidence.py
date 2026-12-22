@@ -558,9 +558,12 @@ def test_diagnostic_run_receipt_reconstructs_staged_and_unstaged_sources(tmp_pat
         )
         return json.loads((out / "receipt.json").read_bytes())
 
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path / "unrelated-systems"))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(tmp_path / "unrelated-systems"))
     clean = run("clean")
-    assert clean["replay_environment"]["AICONFIGURATOR_SYSTEMS_PATH"] == str(package.parent / "aisim_core/systems")
+    # The replay names its root under both names: an archived checkout reads only the old one, and a current
+    # one refuses two names that disagree.
+    for variable in ("AISIM_SYSTEMS_PATH", "AICONFIGURATOR_SYSTEMS_PATH"):
+        assert clean["replay_environment"][variable] == str(package.parent / "aisim_core/systems")
     assert clean["source_changes"] == "" and clean["untracked_sha256"] == {}
     untracked = package / "plugin.py"
     untracked.write_bytes(b"setting = 3\n")

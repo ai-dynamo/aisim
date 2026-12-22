@@ -58,7 +58,7 @@ def test_preexisting_finalized_provenance_remains_verifiable(tmp_path, capsys, m
     # Finalization needs hardware capacity, not operation measurements. Use the
     # packaged hardware specs with the fixture's synthetic FPM table explicitly.
     specs = Path(perf_database.__file__).resolve().parents[1] / "systems"
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(specs))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(specs))
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(specs)])
     current = runtime_observations._configuration
 

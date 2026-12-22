@@ -37,6 +37,7 @@ from aisim.supervision import (
     terminate_processes,
 )
 from aisim_core.sdk.perf_database import PerfDataNotAvailableError, get_database
+from aisim_core.sdk.systems_env import DEPRECATED_SYSTEMS_PATH_ENV, SYSTEMS_PATH_ENV, set_systems_path
 
 # Disable interactive backend
 os.environ["MPLBACKEND"] = "agg"
@@ -650,7 +651,7 @@ def run_cli_smoke_test(
         env = dict(os.environ)
         env.pop("AISIM_DATASET", None)
         env.pop("AISIM_DATA_LOCAL", None)
-        env["AICONFIGURATOR_SYSTEMS_PATH"] = config["engine"]["ais_perf_model"]["systems_paths"][0]
+        set_systems_path(env, config["engine"]["ais_perf_model"]["systems_paths"][0])
         # Bind the detached supervisor to this process as a fallback if a
         # threaded caller exits without setting cancel_event, even before startup.
         env[PARENT_PROCESS_ENVIRONMENT] = json.dumps((os.getpid(), psutil.Process().create_time()))
@@ -1021,8 +1022,8 @@ def create_charts(
             # Replaying the YAML must use the same data source as the smoke
             # process, even in a shell with another dataset selected.
             smoke_systems_root = smoke_config["engine"]["ais_perf_model"]["systems_paths"][0]
-            f.write("environment:\nunset AISIM_DATA_LOCAL AISIM_DATASET\n")
-            f.write(f"export AICONFIGURATOR_SYSTEMS_PATH={shlex.quote(smoke_systems_root)}\n\n")
+            f.write(f"environment:\nunset AISIM_DATA_LOCAL AISIM_DATASET {DEPRECATED_SYSTEMS_PATH_ENV}\n")
+            f.write(f"export {SYSTEMS_PATH_ENV}={shlex.quote(smoke_systems_root)}\n\n")
             f.write("config:\n" + yaml.safe_dump(smoke_config, sort_keys=False) + "\n")
             if out_trunc:
                 f.write("stdout:\n" + out_trunc + "\n")

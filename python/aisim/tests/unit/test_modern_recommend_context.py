@@ -190,9 +190,9 @@ def test_compiled_timing_carries_the_pinned_dataset_roots(monkeypatch, tmp_path,
     monkeypatch.setattr(ensure, "ensure_data", ensure_data)
     monkeypatch.setattr(perf_database, "explicit_systems_paths", lambda: None)  # no set_systems_paths override
     if environment_root:
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(tmp_path))
     else:
-        monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+        monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     engine = EnginePredictionConfig(
         model="Qwen/Qwen3-32B",
         hardware="h200_sxm",
