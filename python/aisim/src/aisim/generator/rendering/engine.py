@@ -670,6 +670,9 @@ def render_backend_templates(
     context["encode_engine_args_inline"] = rendered_templates.get("extra_engine_args_encode.yaml", "")
 
     # Resolve CLI args template (version-specific preferred)
+    from aisim.generator.linear_attention import require_rendered_lanes
+    from aisim.generator.prefill_cuda_graph import require_rendered_prefill_cuda_graph
+
     cli_template_candidates = list(template_path.glob("cli_args*.j2"))
     cli_template_file = _select_versioned_template(cli_template_candidates, "cli_args", ".j2", version)
     _log_versioned_template_selection("CLI args", cli_template_file, "cli_args", ".j2", version)
@@ -686,6 +689,19 @@ def render_backend_templates(
         else:
             cli = _format_cli_args(backend, wc)
         cli_list = shlex.split(cli) if cli else []
+        # A set linear-attention lane or prefill graph backend must reach the
+        # launch line of the version actually rendered, which can differ from
+        # the prediction's data version.
+        rendered_check = {
+            "backend": backend,
+            "version": version,
+            "template": cli_template_file.name if cli_template_file is not None else None,
+            "worker": worker,
+            "worker_params": params_obj.get(worker) or {},
+            "cli_args": cli_list,
+        }
+        require_rendered_lanes(**rendered_check)
+        require_rendered_prefill_cuda_graph(**rendered_check)
         if worker == "prefill":
             context["prefill_cli_args"] = cli
             context["prefill_cli_args_list"] = cli_list
