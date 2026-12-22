@@ -1361,6 +1361,7 @@ impl VllmCore {
             args.state_cache.filter(|_| state_slots.is_none()),
             args.kv_cache_bytes_per_token,
             eagle_block_drop,
+            args.aic_nextn.is_some(),
         );
         if !args.kv_cache_groups.is_empty() {
             let capacity_bytes = args
@@ -1571,21 +1572,26 @@ impl VllmCore {
         // connector, so a grouped prefill rank has the stop of a `kv_both`
         // connector, which a `kv_producer` connector lacks. A linear prefill
         // or decode rank has no stop and frees on the computed count.
-        // The flag has an effect only on a rank with cache groups, through the
-        // processed count: the hold rules of its allocation use that count, and
-        // so does the forward check of a grouped request on an aggregated rank.
-        // An aggregated rank with cache groups has no offload tier and so no
-        // connector. A linear state cache does not use the count: it frees a
-        // previous state copy at the next allocation of its request on every
-        // rank.
+        // The flag has an effect through the processed count: the hold rules
+        // of a grouped allocation use that count, and so does the forward
+        // check of a grouped request on an aggregated rank. An aggregated rank
+        // with cache groups has no offload tier and so no connector. A linear
+        // state cache in align mode without speculative states, an internal
+        // checkpoint or a sliding window frees its previous state copies on
+        // the count too. It gets the flag only on an aggregated rank without
+        // a host tier or KV connector; elsewhere it frees a copy at the next
+        // allocation of its request.
         // On an aggregate worker the layout controls when window blocks can
-        // retire and the forward-capacity check. State copies on that worker
-        // retain their existing scheduler-step and computed-token lifetimes.
+        // retire and the forward-capacity check. Grouped state copies on that
+        // worker retain their existing scheduler-step and computed-token
+        // lifetimes.
         let aggregated_hold = self.args.worker_type == WorkerType::Aggregated
             && self
                 .kv_manager
                 .grouped_prefix_rules()
-                .is_none_or(GroupedPrefixRules::keeps_in_flight_hold);
+                .is_none_or(GroupedPrefixRules::keeps_in_flight_hold)
+            && (self.kv_manager.grouped().is_some()
+                || (self.native_host_offload.is_none() && self.kv_connector.is_none()));
         self.kv_manager.set_previous_pass_in_flight(
             previous_in_flight && (aggregated_hold || self.kv_manager.grouped_transfer().is_some()),
         );
@@ -1621,13 +1627,12 @@ impl VllmCore {
             {
                 continue;
             }
-            if self.kv_manager.requires_write_preparation()
-                && !self.kv_manager.can_compute(
-                    &request.sequence.lease,
-                    request.sequence.len(),
-                    request.sequence.len(),
-                )
-            {
+            let capacity_budget = if request.prompt_is_prebuilt() {
+                decode_budget
+            } else {
+                remaining_budget
+            };
+            if !self.can_compute_running(request, capacity_budget, true) {
                 continue;
             }
             let remaining_known = request
@@ -4186,14 +4191,11 @@ impl VllmCore {
         let mut req_index = 0usize;
         while req_index < self.state.running.len() && token_budget > 0 {
             let uuid = self.state.running[req_index];
-            if self.kv_manager.requires_write_preparation()
-                && self.state.requests.get(&uuid).is_some_and(|request| {
-                    !self.kv_manager.can_compute(
-                        &request.sequence.lease,
-                        request.sequence.len(),
-                        request.sequence.len(),
-                    )
-                })
+            if self
+                .state
+                .requests
+                .get(&uuid)
+                .is_some_and(|request| !self.can_compute_running(request, token_budget, false))
             {
                 tracing::warn!(%uuid, "request exceeds the cache allocation limit");
                 rejected_uuids.push(uuid);
@@ -5144,6 +5146,21 @@ impl VllmCore {
                 self.in_flight_requests.clear();
                 self.in_flight_requests.extend(scheduled.keys().copied());
                 self.pass_ran_work = !self.in_flight_requests.is_empty();
+            } else if self.args.worker_type == WorkerType::Aggregated
+                && self.args.state_cache.is_some()
+                && self.args.prefix_match_unit.is_some()
+            {
+                // A nonterminal output-only recompute chunk runs a forward
+                // without emitting a token. Keep its processed-count hold.
+                // A speculative candidate retracted after scheduling is no
+                // longer running and must not keep an empty pass in flight.
+                self.pass_ran_work |= scheduled.iter().any(|(uuid, work)| {
+                    work.total_tokens > 0
+                        && self.state.requests.get(uuid).is_some_and(|request| {
+                            request.status == RequestStatus::Running
+                                && request.num_computed_tokens < request.sequence.len()
+                        })
+                });
             }
         } else if self.kv_manager.grouped_prefix_rules().is_some()
             && self.args.worker_type == WorkerType::Decode
@@ -5599,6 +5616,38 @@ impl VllmCore {
         self.args.aic_nextn.is_some() && !self.args.disable_eagle_block_drop
     }
 
+    /// Keep the whole known sequence's token reservation, but price only
+    /// the state write of the aligned chunk this pass can actually run.
+    fn can_compute_running(
+        &self,
+        request: &VllmRequestState,
+        token_budget: usize,
+        next_step: bool,
+    ) -> bool {
+        if !self.kv_manager.requires_write_preparation() {
+            return true;
+        }
+        let known = request.sequence.len();
+        let computed_after = if self.args.aic_nextn.is_none() {
+            let start = request.num_computed_tokens;
+            let desired = known.saturating_sub(start).min(token_budget);
+            let (chunk, _) = self.aligned_prefill_tokens(request, start, desired);
+            if chunk == 0 {
+                return true;
+            }
+            start.saturating_add(chunk)
+        } else {
+            known
+        };
+        if next_step {
+            self.kv_manager
+                .can_compute_next_step(&request.sequence.lease, computed_after, known)
+        } else {
+            self.kv_manager
+                .can_compute(&request.sequence.lease, computed_after, known)
+        }
+    }
+
     fn aligned_prefill_tokens(
         &self,
         request: &VllmRequestState,
@@ -5687,7 +5736,15 @@ impl VllmCore {
             .args
             .state_cache
             .is_some_and(|state| state.prefill_checkpoint);
+        let known_stop = self.args.aic_nextn.is_none()
+            && !native_mtp
+            && !prefill_checkpoint
+            && self
+                .args
+                .state_cache
+                .is_some_and(|state| state.sliding_window.is_none());
         StateAlignRules::state_cache(self.args.block_size, unit, prefill_checkpoint, native_mtp)
+            .stop_at_known_block(known_stop)
             .split(
                 start,
                 prompt,
@@ -7606,7 +7663,7 @@ mod state_cache_tests {
     }
 
     #[test]
-    fn aligned_prompt_retains_a_reusable_state_after_long_decode() {
+    fn aligned_prompt_does_not_force_a_sparse_replay_checkpoint() {
         let mut config = args(64, true, None);
         config.prefix_match_unit = Some(4);
         let mut core = VllmCore::new(config);
@@ -7620,13 +7677,15 @@ mod state_cache_tests {
         assert!(core.state.requests.is_empty());
         let second = submit(&mut core, 93_031, 16, 1);
         let pass = step(&mut core);
+        // Sparse retention permits token 12, but vLLM's known-length split
+        // runs the prompt through token 16 without materializing that state.
         assert_eq!(
             pass.admissions
                 .iter()
                 .find(|admission| admission.uuid == second)
                 .unwrap()
                 .reused_input_tokens,
-            12
+            0
         );
     }
 
@@ -7821,6 +7880,10 @@ mod state_cache_tests {
         assert_eq!(core.align_state_prefill(18, 24, 24, 6, None).0, 6); // exact prompt boundary
         assert_eq!(core.align_state_prefill(24, 25, 25, 1, None).0, 1); // residual tail
         assert_eq!(core.align_state_prefill(25, 25, 26, 1, None).0, 1); // decode
+        // vLLM v0.29.0 _mamba_block_aligned_split: the known sequence's last
+        // full block, not the block before the prompt's last token.
+        assert_eq!(core.align_state_prefill(12, 24, 24, 12, None).0, 12);
+        assert_eq!(core.align_state_prefill(24, 24, 38, 14, None).0, 12);
         core.args.max_num_batched_tokens = Some(4);
         assert_eq!(core.align_state_prefill(0, 25, 25, 4, None).0, 4); // block > total budget
         assert_eq!(core.align_state_prefill(4, 25, 25, 4, None).0, 2);

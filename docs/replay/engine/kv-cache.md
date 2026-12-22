@@ -1037,21 +1037,39 @@ Kimi K3's recurrent state resumes only from a stored snapshot, so it does not
 land on every matching token. With `block_size: 1536` and `prefix_match_unit: 128`, a cold
 24,300-token prompt keeps snapshots at 23,040 and 24,192 tokens. A later request
 sharing 23,700 tokens resumes at 23,040. This follows vLLM v0.29.0 align mode.
+With prefix caching enabled and `prefix_match_unit` set, and without MTP,
+`prefill_checkpoint` or a sliding window, a proposed prefill chunk that would
+cross the last full block of the request's known tokens is shortened no later
+than that boundary, as in vLLM. Another alignment boundary, such as a partial
+hit or shared-prefix junction, can shorten it earlier. Smaller chunks still
+follow the token budget: with a 13-token prompt, four-token blocks and a
+four-token budget, the first chunk ends at token 4, not 12. This also applies
+when a preempted request computes its output tokens again. With prefix caching
+disabled or `prefix_match_unit` absent, the scheduler bypasses alignment and
+may run the full proposed chunk. A hit inside a block whose first chunk runs into a later block
+takes one more state: vLLM copies the hit's state into the hit's own block and
+writes the new state in a later block, and frees the copy like a previous
+state.
 Two differences are known for the default switches. The first is at the end of
-a prompt: when a prompt ends on a block boundary, replay also keeps the state
-one block earlier (two under the EAGLE block drop), so an identical resend
-resumes there. vLLM keeps a state there only if a prefill chunk ended there.
+a prompt with MTP: when a prompt ends on a block boundary, replay also keeps
+the state one block earlier (two under the EAGLE block drop), so an identical
+resend resumes there. vLLM keeps a state there only if a prefill chunk ended
+there.
 
 The second difference is with async scheduling: replay then holds some state
-copies for one scheduler step less than vLLM. With `prefix_match_unit` set, a
-request holds three kinds of state copy that it no longer writes: the previous
-copy after a write that moves the state to a new block, the cached state of a
-hit on a block boundary, and the `prefill_checkpoint` copy. Replay releases
-each of them at the request's next allocation, with and without async
-scheduling, on aggregated, prefill and decode workers. vLLM frees such a block
-at the first allocation of the request whose processed token count lies past
-the block. The processed count is the computed token count less the tokens of a
-step in flight. See vLLM v0.29.0
+copies for one scheduler step less than vLLM, except in the case below. With
+`prefix_match_unit` set, a request holds three kinds of state copy that it no
+longer writes: the previous copy after a write that moves the state to a new
+block, the cached state of a hit on a block boundary, and the
+`prefill_checkpoint` copy. vLLM frees such a block at the first allocation of
+the request whose processed token count lies past the block. The processed
+count is the computed token count less the tokens of a step in flight. Replay
+frees the copies on the processed count too on an aggregated worker without
+MTP or speculative states, `prefill_checkpoint`, a sliding window, a host tier
+or a KV connector.
+Elsewhere it releases each of them at the request's next allocation, with and
+without async scheduling, on aggregated, prefill and decode workers. See vLLM
+v0.29.0
 [`kv_cache_manager.py:503-507`](https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/v1/core/kv_cache_manager.py#L503-L507)
 and
 [`single_type_kv_cache_manager.py:1529-1557`](https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/v1/core/single_type_kv_cache_manager.py#L1529-L1557),
@@ -1071,8 +1089,9 @@ With `async_scheduling: false` no step is in flight at an allocation, so vLLM
 frees the block at the request's next allocation, as replay does. With async
 scheduling the step before is still in flight (see
 [vLLM async scheduling](workers.md#vllm-async-scheduling)), and vLLM frees the
-block one step later. During that step replay counts one state copy less for
-the request than vLLM does. A released copy that holds a cache key also enters
+block one step later. Where replay releases the copies at the next
+allocation, during that step it counts one state copy less for the request
+than vLLM does. A released copy that holds a cache key also enters
 the eviction order one step early. vLLM v0.29.0 can keep such a block until the
 request ends, when a prefill chunk of more than one block left an empty slot
 above it. See vLLM v0.29.0
@@ -1094,10 +1113,14 @@ request and compute its tokens again, or with a `prefix_match_unit` below
 [`scheduler.py:930-980`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L930-L980)
 and
 [`kv_cache_manager.py:531-548`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/kv_cache_manager.py#L531-L548).
-Replay does not preempt the request in such a pool, and the request completes.
+Where replay releases the copies at the next allocation, it does not preempt
+the request in such a pool, and the request completes. Where it holds them on
+the processed count, it rejects the request once its blocks no longer fit the
+pool, as it does without async scheduling.
 
-Replay keeps the hold of one step for a state cache. The comparison above is
-for requests without speculative decoding. A
+Outside the processed-count case above, which applies at any pool size,
+replay keeps the hold of one step for a state cache.
+The comparison above is for requests without speculative decoding. A
 [grouped cache](#other-cache-modes) uses the processed token count on prefill
 and decode workers. Aggregated workers use the computed count for a state hit
 and scheduler steps for their working-state copies.
@@ -1194,7 +1217,15 @@ Two align-mode behaviors of vLLM are opt-in and off by default:
   block boundary and spans at least one block before
   `c = (P - 1) // block_size * block_size`, the chunk runs to the prompt end and
   its forward exports the state at `c` into one extra state reserved for that
-  pass. Without it the chunk stops at `c`, which costs one more pass.
+  pass. With prefix caching enabled and `prefix_match_unit` set, and without
+  MTP or a sliding window, disabling this switch clips a proposed chunk only
+  if it would cross the known sequence's last full block; another alignment
+  boundary may shorten it earlier. Without either prefix-caching prerequisite,
+  the scheduler bypasses alignment. With enough token budget and no earlier
+  boundary before the prompt end, an unaligned prompt still
+  needs its tail pass, but an aligned prompt does not: with `P = 16` and
+  `block_size = 4`, the chunk runs through token 16 instead of stopping at 12.
+  MTP and sliding-window layouts retain their existing resend boundaries.
   With this switch, replay and vLLM differ in the order in which one allocation
   releases two cached states. A request that resumes from a cached state on a
   block boundary holds that state for its first step. When that step is also
@@ -1991,7 +2022,9 @@ full-state scratch count.
     groups has no such stop in replay, except with a CPU tier (see
     [vLLM async scheduling](workers.md#vllm-async-scheduling)). A
     [state cache](#state-cache) holds a previous state copy for one step on
-    every worker, an aggregated worker too.
+    every worker, except on an aggregated worker without MTP or speculative
+    states, `prefill_checkpoint`, a sliding window, a host tier or a KV connector.
+    That worker holds it until the processed count passes it, as vLLM does.
   - Replay tests a waiting transferred request again between two passes: at
     the end of the forward of a pass, before it schedules the next pass. P/D
     replay does this for every KV cache type. vLLM tests such a request in
