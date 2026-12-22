@@ -807,6 +807,7 @@ def test_agentic_warmup_rejection_exports_evidence_without_ranking(
         "json",
         expected_returncode=1,
     )
+    assert json.loads(recommended.stdout) == []
     assert "no feasible candidate found" in recommended.stderr
     result = json.loads((recommendation_output / "recommendation.json").read_text())
     [candidate] = result["candidates"]
