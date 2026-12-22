@@ -1076,6 +1076,11 @@ Check KV capacity against request lengths, context limits, and traffic stop limi
 | `missing-data` error naming `aisim data fetch --category model-config` | `AISIM_DATA_OFFLINE=1` and the model's config is not cached. | While online, run the printed command, then copy the cache directory to the offline host. |
 | `--online` is rejected | The selected stack must advertise online support, or the configuration uses a feature that requires offline execution. | Use `--stack engine`, an integration that supports online execution, or offline execution. |
 
-For automation, check the exit code as well as standard output. `--format json` changes successful
-summary output; validation and execution errors are reported on standard error. A completed recommendation
-with no feasible result still saves its result ledger and does not provide a YAML to predict.
+For automation, check the exit code as well as standard output. The CLI reports validation and
+execution errors on standard error.
+
+When a completed search selects no candidates, `aisim recommend --format json` writes `[]` followed
+by a newline to standard output. In table mode, progress messages may still appear, but the CLI
+prints no ranked rows. In both modes, the CLI writes a diagnostic to standard error, saves
+`recommendation.json`, and produces no prediction YAML files. It exits with status `3` if any
+candidate was resource-limited and `1` otherwise.
