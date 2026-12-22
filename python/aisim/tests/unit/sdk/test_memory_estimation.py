@@ -8194,6 +8194,68 @@ def test_raw_routed_probe_keeps_routed_for_malformed_layer_routing(tmp_path):
     assert kv_cache_module._raw_config_declares_routed_experts(str(tmp_path)) is True
 
 
+def _flat_deepseek_v3_tp2_request(tmp_path, monkeypatch, **overrides):
+    """Price a flat ``deepseek_v3`` config (no ``architectures``) at TP2 with omitted MoE widths.
+
+    The config parser refuses it, so the raw probe decides whether the width
+    gate applies, and the naive fallback prices it from the constructor defaults.
+    """
+    raw = {"model_type": "deepseek_v3", "n_routed_experts": 8, "vocab_size": 100, "torch_dtype": "bfloat16"}
+    raw.update(overrides)
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    checkpoint = _write_config(tmp_path, raw)
+    _fallback_without_database(monkeypatch)
+    systems = tmp_path / "systems"
+    systems.mkdir(exist_ok=True)
+    (systems / "h200_sxm.yaml").write_text("data_dir: data/h200_sxm\n")
+    (systems / "data/h200_sxm/vllm/0.31.0").mkdir(parents=True, exist_ok=True)
+    (systems / "query_versions.yaml").write_text(
+        "schema_version: 1\noverrides: {h200_sxm: {vllm: {current: '0.31.0'}}}\n"
+    )
+    return memory.estimate_kv_cache(
+        checkpoint,
+        "h200_sxm",
+        "vllm",
+        "0.31.0",
+        max_num_tokens=128,
+        max_batch_size=1,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        tp_size=2,
+        gpu_memory_capacity_bytes_override=2000 * _GIB,
+        allow_naive_fallback=True,
+        systems_path=str(systems),
+    )
+
+
+def test_raw_routed_probe_applies_the_fallback_layer_default(tmp_path, monkeypatch):
+    # An omitted layer count takes the constructor's 61, so ``first_k_dense_replace=61``
+    # leaves no routed layer. The probe must classify it exactly as the explicit
+    # 61 control, so a dense request reaches the fallback instead of the width gate.
+    omitted = _flat_deepseek_v3_tp2_request(tmp_path / "omitted", monkeypatch, first_k_dense_replace=61)
+    explicit = _flat_deepseek_v3_tp2_request(
+        tmp_path / "explicit", monkeypatch, first_k_dense_replace=61, num_hidden_layers=61
+    )
+    assert omitted["source"] == explicit["source"] == "naive_fallback"
+    assert omitted["total_kv_size_tokens"] == explicit["total_kv_size_tokens"] > 0
+
+
+def test_raw_routed_probe_applies_the_fallback_first_k_default(tmp_path, monkeypatch):
+    # An omitted ``first_k_dense_replace`` takes the constructor's 3, which covers
+    # all three layers here; with only two dense layers the checkpoint still routes.
+    dense = _flat_deepseek_v3_tp2_request(tmp_path / "dense", monkeypatch, num_hidden_layers=3)
+    assert dense["source"] == "naive_fallback"
+    with pytest.raises(InvalidEngineConfigurationError, match="At least one of"):
+        _flat_deepseek_v3_tp2_request(tmp_path / "routed", monkeypatch, num_hidden_layers=4)
+
+
+def test_raw_routed_probe_keeps_the_width_gate_for_routed_layers_after_defaults(tmp_path, monkeypatch):
+    # The control that keeps the two tests above from passing vacuously: with the
+    # default layer count and ``first_k_dense_replace=3``, layers 3..60 route.
+    with pytest.raises(InvalidEngineConfigurationError, match="At least one of"):
+        _flat_deepseek_v3_tp2_request(tmp_path, monkeypatch, first_k_dense_replace=3)
+
+
 @pytest.mark.parametrize("selected", ["LlamaForCausalLM", "Qwen3MoeForCausalLM"])
 @pytest.mark.parametrize("backend_version", ["0.31.0", "current", None])
 def test_kv_fallback_width_gate_uses_the_selected_root_or_child(tmp_path, monkeypatch, selected, backend_version):

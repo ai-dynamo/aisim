@@ -1472,10 +1472,11 @@ def _raw_decoder_declares_routed_layers(
     DeepSeek class on vLLM (or on SGLang when the config is the top-level
     document or one of the text wrappers). A checkpoint whose
     ``first_k_dense_replace`` covers every layer prices as dense, so the raw
-    probe classifies it the same way. Every other layout, an unreadable layer
-    count, and malformed routing keep the historical routed answer: the width
-    gate must stay conservative rather than guess a layout the fallback may not
-    take.
+    probe classifies it the same way, after the constructor's own geometry
+    defaults fill an omitted layer count or ``first_k_dense_replace``. Every
+    other layout, an unreadable layer count, and malformed routing keep the
+    historical routed answer: the width gate must stay conservative rather than
+    guess a layout the fallback may not take.
     """
     if backend not in ("vllm", "sglang"):
         return True
@@ -1488,11 +1489,17 @@ def _raw_decoder_declares_routed_layers(
     selected = _SELECTED_DECODER_ARCHITECTURES.get(model_type) if isinstance(model_type, str) else None
     if selected not in ("DeepseekV2ForCausalLM", "DeepseekV3ForCausalLM"):
         return True
-    layers = NaiveKVCacheEstimator._raw_dimension(decoder, "num_hidden_layers", "n_layer", "num_layers")
-    if layers is None:
-        return True
+    constructor = "deepseek_v3" if model_type == "kimi_k2" else model_type
     try:
-        return len(_deepseek_routed_layers(decoder, layers)) > 0
+        # The fallback fills the constructor's geometry defaults (61 layers,
+        # ``first_k_dense_replace=3``) before it reads either, so apply the same
+        # function to a copy rather than restating the defaults here.
+        sized = dict(decoder)
+        _apply_decoder_geometry_defaults(sized, constructor)
+        layers = NaiveKVCacheEstimator._raw_dimension(sized, "num_hidden_layers", "n_layer", "num_layers")
+        if layers is None:
+            return True
+        return len(_deepseek_routed_layers(sized, layers)) > 0
     except (TypeError, ValueError):
         return True
 
