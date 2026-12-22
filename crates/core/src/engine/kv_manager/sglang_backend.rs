@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Cache-salt behavior follows SGLang v0.5.22 (baa9befa381511cd4d56f83980951e5a45fffc6d); see THIRD_PARTY_NOTICES.md.
 // SWA prefix reuse adapts v0.5.21 (e00930c5489053f26d86b179cee0d087f846acbb); see THIRD_PARTY_NOTICES.md.
+// The cache flush adapts v0.5.22 (baa9befa381511cd4d56f83980951e5a45fffc6d); see THIRD_PARTY_NOTICES.md.
 
 // Protected-prefix admission capacity follows SGLang v0.5.22 (baa9befa381511cd4d56f83980951e5a45fffc6d); see THIRD_PARTY_NOTICES.md.
 // Modified behavioral adaptation of SGLang v0.5.20; see THIRD_PARTY_NOTICES.md.
@@ -1481,6 +1482,34 @@ impl SglangKvManager {
         self.log_trace("eviction", evicted);
     }
 
+    /// Whether [`Self::flush_cache`] models this cache. The host cache, a
+    /// Belady oracle and the Mamba state pool keep state of their own, which
+    /// it does not reset.
+    pub(crate) fn models_flush_cache(&self) -> bool {
+        self.cache.models_reset() && self.mamba_cache.is_none()
+    }
+
+    /// SGLang v0.5.22 `flush_cache` on an idle rank: drop every cached page
+    /// and return the allocator to its initial state (`tree_cache.reset()` and
+    /// `token_to_kv_pool_allocator.clear()`). Like `RadixCache.reset()`, it
+    /// records one `Cleared` and no per-block removals.
+    pub(crate) fn flush_cache(&mut self) {
+        assert!(self.models_flush_cache(), "cache flush with a second store");
+        let cached = self.cache.evictable_size;
+        self.cache.reset();
+        self.page_hash_present.clear();
+        self.log_trace("flush", cached);
+        if !self.kv_event_publishers.is_empty() {
+            self.publish_event(KvEvent {
+                event_id: 0,
+                data: KvEventData::Cleared,
+                dp_rank: self.dp_rank,
+                tier: KvEventTier::Device,
+                domain: KvEventDomain::Worker,
+            });
+        }
+    }
+
     fn free_pages(&mut self, pages: &[KvPageId]) {
         if pages.is_empty() {
             return;
@@ -2097,6 +2126,52 @@ mod tests {
             .count();
         assert_eq!(host_stored, 6);
         assert!(!manager.has_host_work());
+    }
+
+    /// A flush drops every cached page and records one `Cleared` with no
+    /// per-block removals, as SGLang's `RadixCache.reset()` records
+    /// `AllBlocksCleared`, even with nothing cached. Afterwards every page is
+    /// free, a router that applies the events sees no block, and a flushed
+    /// block is published again.
+    #[test]
+    fn flush_cache_records_one_cleared_and_frees_every_page() {
+        let sink = Arc::new(MockSink::new());
+        let mut manager =
+            SglangKvManager::new(100, 1, KvEventPublishers::new(Some(sink.clone())), 0);
+        for tokens in [[1, 2, 3], [1, 2, 4]] {
+            let cached = manager.allocate_for_request(&tokens).unwrap();
+            manager.finish(&tokens, cached.lease);
+        }
+        manager.flush_events();
+        let (mut seen_events, mut router) = (0, std::collections::HashSet::new());
+        apply_router_events(&sink, &mut seen_events, &mut router);
+        // The two sequences share their first two blocks.
+        assert_eq!(router.len(), 4);
+
+        for _ in 0..2 {
+            let before = sink.event_count();
+            manager.flush_cache();
+            manager.flush_events();
+            let events = sink.clone_events();
+            assert_eq!(events.len(), before + 1, "a flush publishes one event");
+            assert_eq!(events.last().unwrap().data, KvEventData::Cleared);
+            apply_router_events(&sink, &mut seen_events, &mut router);
+            assert!(router.is_empty());
+            assert_router_matches_tree(&manager, &router);
+            let cache = manager.cache();
+            assert_eq!(cache.available_tokens(), cache.total_tokens());
+            assert_eq!(cache.evictable_size + cache.protected_size, 0);
+        }
+
+        let all: Vec<u32> = (1..=100).collect();
+        let reused = manager
+            .allocate_for_request(&all)
+            .expect("every page is free");
+        assert_eq!(reused.prefix_len, 0);
+        manager.finish(&all, reused.lease);
+        manager.flush_events();
+        apply_router_events(&sink, &mut seen_events, &mut router);
+        assert_eq!(router.len(), 100, "a flushed block is published again");
     }
 
     #[test]
@@ -3170,6 +3245,7 @@ mod tests {
                         assert!(router.remove(hash), "Removed an invisible block");
                     }
                 }
+                KvEventData::Cleared => router.clear(),
             }
         }
         *seen_events = events.len();
