@@ -116,6 +116,9 @@ pub(crate) struct G3Tier {
     queues: Vec<Vec<Completion>>,
     last_job_id: u64,
     pub(crate) completion_epoch: u64,
+    /// Blocks whose write is still in flight, across all pools, so a
+    /// snapshot need not scan every entry.
+    pending_blocks: usize,
     pub stats: G3Stats,
 }
 
@@ -159,6 +162,7 @@ impl G3Tier {
             queues: Vec::new(),
             last_job_id: 0,
             completion_epoch: 0,
+            pending_blocks: 0,
             stats: G3Stats::default(),
         };
         for worker in 0..workers {
@@ -340,7 +344,10 @@ impl G3Tier {
                     writer: worker,
                     lru_slot: None,
                 };
-                entries.insert(*key, entry);
+                // A key repeated within the job is one block.
+                if entries.insert(*key, entry).is_none() {
+                    self.pending_blocks += 1;
+                }
             }
             *probe_epoch += 1;
         } else {
@@ -449,7 +456,11 @@ impl G3Tier {
         for key in cohort {
             let entry = entries.get_mut(&key).unwrap();
             match job.direction {
-                Direction::Write => entry.pending = false,
+                Direction::Write => {
+                    if std::mem::take(&mut entry.pending) {
+                        self.pending_blocks -= 1;
+                    }
+                }
                 Direction::Read => {
                     entry.pins -= 1;
                     self.stats.cross_worker_read_blocks += u64::from(entry.writer != job.worker);
@@ -513,7 +524,9 @@ impl G3Tier {
             *probe_epoch += u64::from(job.direction == Direction::Write);
             for key in &job.keys {
                 if job.direction == Direction::Write {
-                    entries.remove(key);
+                    if entries.remove(key).is_some_and(|entry| entry.pending) {
+                        self.pending_blocks -= 1;
+                    }
                 } else {
                     entries.get_mut(key).unwrap().pins -= 1;
                 }
@@ -524,9 +537,16 @@ impl G3Tier {
 
     pub(crate) fn snapshot(&self) -> G3Stats {
         let mut stats = self.stats.clone();
-        let entries = self.pools.values().flat_map(|pool| pool.entries.values());
-        stats.pending_blocks = entries.clone().filter(|e| e.pending).count();
-        stats.resident_blocks = entries.count() - stats.pending_blocks;
+        let blocks: usize = self.pools.values().map(|pool| pool.entries.len()).sum();
+        debug_assert_eq!(
+            self.pending_blocks,
+            (self.pools.values())
+                .flat_map(|pool| pool.entries.values())
+                .filter(|entry| entry.pending)
+                .count()
+        );
+        stats.pending_blocks = self.pending_blocks;
+        stats.resident_blocks = blocks - self.pending_blocks;
         stats
     }
 }

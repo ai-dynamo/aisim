@@ -312,6 +312,8 @@ pub struct CacheTierAttribution {
     pub g1_reused_input_tokens: usize,
     /// Additional reused prompt tokens restored from the native host tier.
     pub host_reused_input_tokens: usize,
+    /// Part of `host_reused_input_tokens` staged from the G3 (disk) tier.
+    pub g3_reused_input_tokens: usize,
 }
 
 /// Request admission exposed at pass start.
@@ -536,6 +538,14 @@ pub struct HostCacheMetrics {
     pub capacity_bytes: u64,
     pub resident_bytes: u64,
     pub used_bytes: u64,
+    /// Bytes submitted host-to-device (loads from this pool), cumulative since
+    /// the pool was created. Subtract the Baseline sample for the measured
+    /// window; the private pool of a retired worker leaves `host_caches` with its
+    /// counters.
+    pub read_bytes: u64,
+    /// Bytes submitted device-to-host (stores into this pool), on the same
+    /// basis as `read_bytes`.
+    pub write_bytes: u64,
 }
 
 /// Effects visible as soon as an engine pass starts.

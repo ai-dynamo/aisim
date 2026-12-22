@@ -267,6 +267,7 @@ pub(super) fn get_new_batch_prefill(
                     CacheTierAttribution {
                         g1_reused_input_tokens: admission_reused_tokens - host_tokens,
                         host_reused_input_tokens: host_tokens,
+                        g3_reused_input_tokens: 0,
                     },
                 ),
             });

@@ -363,6 +363,7 @@ mod hicache_tests {
             Some(CacheTierAttribution {
                 g1_reused_input_tokens: 0,
                 host_reused_input_tokens: 12,
+                g3_reused_input_tokens: 0,
             })
         );
         assert!(reused.output_signals.iter().any(|output| output.completed));

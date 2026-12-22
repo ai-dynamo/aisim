@@ -145,6 +145,7 @@ fn full_g1_hit_is_adjusted_before_h2d_and_attributed_after_final_token_recompute
         Some(crate::engine::CacheTierAttribution {
             g1_reused_input_tokens: 4,
             host_reused_input_tokens: 7,
+            g3_reused_input_tokens: 0,
         })
     );
     assert_eq!(activated.output_signals[0].cached_tokens, Some(11));

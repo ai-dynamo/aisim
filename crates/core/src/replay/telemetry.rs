@@ -172,6 +172,8 @@ pub struct ReplayPromptSourceCounters {
     pub input_tokens: u64,
     pub hbm_reused_tokens: u64,
     pub host_reused_tokens: u64,
+    /// Part of `host_reused_tokens` staged from the G3 (disk) tier.
+    pub disk_reused_tokens: u64,
     pub uncached_tokens: u64,
 }
 
@@ -309,6 +311,12 @@ pub struct ReplayTelemetrySnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub running_sessions: Option<ReplayRunningSessions>,
     pub host_caches: Vec<ReplayTelemetryHostCache>,
+    /// G3 (disk) tier counters over the measured window, on the same basis as
+    /// the report's `g3_offload`: samples before the profile starts are
+    /// cumulative. Residency and pending blocks are gauges. In disaggregated
+    /// runs this is the prefill pool, the only one that can configure G3.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub g3: Option<crate::engine::G3Stats>,
     pub sample_ordinal: u64,
     pub kind: ReplayTelemetrySampleKind,
     /// Start boundary of the interval counters represented by this sample.
@@ -877,6 +885,8 @@ impl ReplayTelemetryRuntime {
             tiers.map_or(reused, |t| t.g1_reused_input_tokens) as u64;
         self.first_admission.host_reused_tokens +=
             tiers.map_or(0, |t| t.host_reused_input_tokens) as u64;
+        self.first_admission.disk_reused_tokens +=
+            tiers.map_or(0, |t| t.g3_reused_input_tokens) as u64;
         self.first_admission.uncached_tokens += input.saturating_sub(reused) as u64;
     }
     pub(crate) fn has_observations(&self) -> bool {
@@ -978,6 +988,7 @@ mod tests {
             completion_feedback: None,
             running_sessions: None,
             host_caches: Vec::new(),
+            g3: None,
             sample_ordinal,
             kind,
             interval_start_ms,
