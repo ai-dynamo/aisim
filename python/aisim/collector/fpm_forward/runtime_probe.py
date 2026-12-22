@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from aisim.fpm_advisory import prefill_graph_advisory
+from aisim.fpm_contract import FPM_K8S_PLACEMENT_FIELDS, validate_fpm_k8s_placement
 
 from . import runner
 from .capabilities import bfloat16_kv_cache, checkpoint_fmha_quant_mode, has_checkpoint_fmha
@@ -228,10 +229,18 @@ def normalize_probe_launch(value: dict[str, Any], *, allow_pending_version: bool
         not isinstance(m, str) or not m or any(ord(c) < 32 or c == "," for c in m) for m in mounts
     ):
         raise ValueError("deployment.container_mount must contain valid Slurm mount strings")
-    if deployment["executor"] == "slurm" and any(
-        deployment.get(key) is not None for key in ("namespace", "model_cache", "image_pull_secret")
-    ):
-        raise ValueError("Slurm runtime probes reject Kubernetes namespace, model_cache and image_pull_secret")
+    if deployment["executor"] == "slurm":
+        kubernetes_fields = (
+            "namespace",
+            "model_cache",
+            "image_pull_secret",
+            *FPM_K8S_PLACEMENT_FIELDS,
+        )
+        incompatible = [key for key in kubernetes_fields if deployment.get(key) is not None]
+        if incompatible:
+            raise ValueError(f"Slurm runtime probes reject Kubernetes fields: {', '.join(incompatible)}")
+    else:
+        validate_fpm_k8s_placement(deployment, executor=deployment["executor"])
     if deployment["executor"] != "slurm" and mounts:
         raise ValueError("container_mount requires the Slurm executor")
     cpus, binding = deployment.get("cpus_per_task"), deployment.get("cpu_bind")
@@ -280,11 +289,18 @@ def probe_generator_overrides(launch: dict[str, Any], *, resolve_environment: bo
     """Translate the existing deployment options through their shared parser."""
 
     deployment = launch["deployment"]
+    # Some callers translate launch facts directly without normalizing them first.
+    validate_fpm_k8s_placement(deployment, executor=deployment.get("executor", "kubernetes"))
     image = deployment["image"]
     args = argparse.Namespace(
         generator_config=None,
         generator_set=[
             f"K8sConfig.k8s_image={json.dumps(image)}",
+            *(
+                f"K8sConfig.fpm_{name}={json.dumps(deployment[name])}"
+                for name in FPM_K8S_PLACEMENT_FIELDS
+                if deployment.get(name) is not None
+            ),
         ],
         generator_dynamo_version=deployment.get("dynamo_version"),
         generated_config_version=None,
@@ -401,6 +417,9 @@ def build_runtime_probe_plan(configuration: str, facts: dict[str, Any], bundle: 
         gpu_counts=(topology.total_gpus,),
         parallel_presets=(preset,),
         parallel_axes=(),
+        # A TDEP width admits several attention splits; the launch names exactly one.
+        tp_sizes=(topology.tp,) if preset == "tdep" else None,
+        dp_sizes=(topology.dp,) if preset == "tdep" else None,
         moe_backend=precision["moe_backend"],
         attention_backend=precision["attention_backend"],
         enable_wideep=str(precision["enable_wideep"]).lower(),
