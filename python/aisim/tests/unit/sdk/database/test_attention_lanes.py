@@ -1074,3 +1074,101 @@ def test_explicit_flashinfer_override_resolves_the_shipped_b200_generation_label
     db = get_database("b200_sxm", "vllm", version, allow_unlisted_version=True)
     walk = resolved_lane_order_for_op(db, "_generation_attention_data", "flashinfer")
     assert walk[0] == expected_head, walk
+
+
+# ---------------------------------------------------------------------------
+# vLLM FlashInfer runs a prefill kernel and a decode kernel under different
+# stored labels. The context tables hold the decode labels only at isl == 1,
+# so a context walk must reach the prefill label first.
+# ---------------------------------------------------------------------------
+
+_VLLM_FLASHINFER_PREFILL = "vllm_flashinfer_trtllmprefill"
+_VLLM_FLASHINFER_DECODE = "vllm_flashinfer_flashinfertrtllmapidecode_trtllm_gen"
+
+
+def test_vllm_flashinfer_override_orders_its_labels_per_phase(lane_systems_root):
+    """Same labels in both tables, prefill kernel first for the context table.
+
+    A phase-blind call keeps the generation order, which the CLI's
+    supported-override checks and older callers rely on.
+    """
+    from aisim_core.sdk.attention_lanes import resolve_attention_lane_order, resolve_attention_override_lanes
+
+    context = resolve_attention_lane_order("vllm", "0.32.0", 103, "flashinfer", lane_systems_root, phase="context")
+    generation = resolve_attention_lane_order(
+        "vllm", "0.32.0", 103, "flashinfer", lane_systems_root, phase="generation"
+    )
+    blind = resolve_attention_lane_order("vllm", "0.32.0", 103, "flashinfer", lane_systems_root)
+
+    assert context.pinned_count == generation.pinned_count == 5
+    assert context[:2] == (_VLLM_FLASHINFER_PREFILL, "vllm_flashinfer")
+    assert generation[0] == _VLLM_FLASHINFER_DECODE
+    assert set(context[:5]) == set(generation[:5])
+    assert blind == generation
+    # Overrides with one label per backend are phase-independent.
+    assert resolve_attention_override_lanes("vllm", "triton", "context") == ("vllm_triton_attn",)
+    assert resolve_attention_override_lanes("sglang", "flashinfer", "context") == ("flashinfer",)
+    with pytest.raises(ValueError, match="phase"):
+        resolve_attention_override_lanes("vllm", "flashinfer", "prefill")
+
+
+def test_vllm_flashinfer_context_walk_reaches_the_prefill_label_before_the_decode_label(lane_systems_root):
+    """Both labels are requested-version lanes in vLLM 0.30.0 and 0.32.0 context
+    tables; the decode label must not head the context walk."""
+    from aisim_core.sdk.operations.attention import resolved_lane_order_for_op
+
+    lanes = {_VLLM_FLASHINFER_DECODE: _ctx_lane(_FAST_LATENCY), _VLLM_FLASHINFER_PREFILL: _ctx_lane(_SLOW_LATENCY)}
+    db = _StubDatabase(
+        lane_systems_root,
+        context_lanes=lanes,
+        generation_lanes={_VLLM_FLASHINFER_DECODE: _gen_lane(_FAST_LATENCY)},
+    )
+    db.backend = "vllm"
+    db.version = "0.32.0"
+
+    context = resolved_lane_order_for_op(db, "_context_attention_data", "flashinfer")
+    generation = resolved_lane_order_for_op(db, "_generation_attention_data", "flashinfer")
+
+    assert context[0] == _VLLM_FLASHINFER_PREFILL, context
+    assert context.index(_VLLM_FLASHINFER_PREFILL) < context.index(_VLLM_FLASHINFER_DECODE)
+    assert generation[0] == _VLLM_FLASHINFER_DECODE, generation
+
+
+@pytest.mark.parametrize("version", ["0.30.0", "0.32.0"])
+def test_real_shipped_vllm_b300_flashinfer_prefill_uses_the_prefill_kernel_rows(version):
+    """Regression on the shipped b300_sxm/vllm tables: Qwen3.5-397B-A17B at TP8
+    runs 4 query heads, 1 KV head and head size 256 per rank. With
+    ``attention_backend: flashinfer`` its 7,920-token prefill used to be served
+    by the decode-kernel label, whose context rows stop at isl == 1, and was
+    priced at about 930 ms per layer instead of about 0.18 ms.
+
+    Independent oracle: the collected prefill-kernel rows for this slice at
+    batch 1 are 0.126 ms at isl 6144 and 0.170 ms at isl 8192 (both versions,
+    within 1 %). The priced op adds RoPE and the KV-cache write (under 0.01 ms)
+    to the interpolated kernel time, so a 7,920-token query lands between 0.12
+    and 0.2 ms. The override walk must agree with the framework-default walk,
+    which already reaches the prefill label first by density.
+    """
+    from aisim_core.sdk.engine import _evaluate_single_op
+    from aisim_core.sdk.operations.attention import ContextAttention, resolved_lane_order_for_op
+    from aisim_core.sdk.perf_database import get_database
+
+    db = get_database("b300_sxm", "vllm", version, allow_unlisted_version=True)
+    op = ContextAttention("ctx", 1.0, 4, 1, KVCacheQuantMode.bfloat16, FMHAQuantMode.bfloat16, 0, 256)
+    query = {"is_context": True, "batch_size": 1, "s": 7920}
+
+    override_order = resolved_lane_order_for_op(db, "_context_attention_data", "flashinfer")
+    assert override_order[0] == _VLLM_FLASHINFER_PREFILL, override_order
+    op._lane_order = override_order
+    override = float(_evaluate_single_op(db, op, **query))
+
+    op._lane_order = resolved_lane_order_for_op(db, "_context_attention_data")
+    framework_default = float(_evaluate_single_op(db, op, **query))
+
+    op._lane_order = [_VLLM_FLASHINFER_DECODE]
+    decode_rows = float(_evaluate_single_op(db, op, **query))
+
+    assert override == pytest.approx(framework_default)
+    assert 0.12 < override < 0.2, override
+    # The isl == 1 decode-kernel point is no prefill measurement.
+    assert decode_rows > 100 * override

@@ -46,9 +46,11 @@ _KNOWN_LANE_VALUES: frozenset[str] = frozenset(_DENSE_BACKEND_CHOICES)
 # carries the queried slice and, among these pinned labels, ranks the ones the
 # requested version collected itself ahead of labels that only an earlier
 # version's backward-filled rows carry (``_source_tiered_lane_walk_order``),
-# so one pinned order covers all shipped versions and both the context and
-# generation tables without an older donor lane shadowing the new primary
-# lane. A backend absent from this map supports NO override (trtllm collects
+# so one pinned order covers all shipped versions without an older donor lane
+# shadowing the new primary lane. This is the generation-table order; the
+# context table walks the same labels in the order of
+# :data:`_CONTEXT_OVERRIDE_LANES` where that map has an entry. A backend
+# absent from this map supports NO override (trtllm collects
 # ``torch_flow*`` lanes that correspond to no user-facing choice).
 _OVERRIDE_LANES: dict[str, dict[str, tuple[str, ...]]] = {
     "sglang": {
@@ -71,15 +73,48 @@ _OVERRIDE_LANES: dict[str, dict[str, tuple[str, ...]]] = {
     },
 }
 
+# Context-table order for overrides whose backend runs a different kernel per
+# phase. The labels are the ones in :data:`_OVERRIDE_LANES`; only the order
+# differs. vllm's FlashInfer backend runs a prefill kernel for prompts and a
+# decode kernel for one-token queries, and the collector stores each under its
+# own label. In the context tables the decode labels hold only ``isl == 1``
+# rows (vllm dispatches a one-token prefill as a decode), while the prefill
+# labels cover ``isl`` 16 to 16384 for the same slices. A decode-first walk
+# lets the one-token point serve every prefill: at vllm 0.30.0 and 0.32.0 on
+# Blackwell it prices a 7,920-token Qwen3.5-397B prefill at about 14 s instead
+# of about 0.1 s. Context queries therefore reach the prefill labels first.
+_CONTEXT_OVERRIDE_LANES: dict[str, dict[str, tuple[str, ...]]] = {
+    "vllm": {
+        "flashinfer": (
+            "vllm_flashinfer_trtllmprefill",
+            "vllm_flashinfer",
+            "vllm_flashinfer_flashinfertrtllmapidecode_trtllm_gen",
+            "vllm_flashinfer_flashinfertrtllmapidecode",
+            "vllm_flashinfer_trtllmdecode",
+        ),
+    },
+}
 
-def resolve_attention_override_lanes(backend: str, override: str) -> tuple[str, ...]:
+# Attention-table phases a lane order can be resolved for.
+_LANE_PHASES = ("context", "generation")
+
+
+def resolve_attention_override_lanes(backend: str, override: str, phase: Optional[str] = None) -> tuple[str, ...]:
     """Stored ``kernel_source`` labels for a user-facing *override* on *backend*.
+
+    *phase* is the attention table the labels will walk: ``"context"`` or
+    ``"generation"``. A context walk uses :data:`_CONTEXT_OVERRIDE_LANES` when
+    the backend stores the override's prefill kernel under its own label;
+    otherwise, and when *phase* is ``None``, the order is
+    :data:`_OVERRIDE_LANES`.
 
     Raises :class:`UnsupportedAttentionBackendError` for a (backend, override)
     pair outside :data:`_OVERRIDE_LANES` — an explicit override the backend's
     tables cannot serve must fail loudly, never fall through to a donor lane.
     ``"default"`` (the framework default) is accepted for every backend.
     """
+    if phase is not None and phase not in _LANE_PHASES:
+        raise ValueError(f"attention lane phase must be one of {_LANE_PHASES} or None, got {phase!r}")
     if override == "default":
         return ("default",)
     supported = _OVERRIDE_LANES.get(backend, {})
@@ -89,6 +124,8 @@ def resolve_attention_override_lanes(backend: str, override: str) -> tuple[str, 
             f"attention_backend={override!r} is not supported on backend {backend!r}; "
             f"supported values: {sorted(supported) + ['default']}."
         )
+    if phase == "context":
+        return _CONTEXT_OVERRIDE_LANES.get(backend, {}).get(override, lanes)
     return lanes
 
 
@@ -286,11 +323,12 @@ def resolve_attention_lane_tiers(
     override: Optional[str],
     systems_root: Optional[str] = None,
     architecture: Optional[str] = None,
+    phase: Optional[str] = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
     """Return ``(pinned, donors, framework_default_matched)`` for the context.
 
     *pinned* is the explicit-intent head — the override (translated to the
-    backend's stored ``kernel_source`` labels, see
+    backend's stored ``kernel_source`` labels for the *phase* table, see
     :func:`resolve_attention_override_lanes`)
     and either the per-architecture default or, when no architecture entry
     matches, the global framework-default map lane, in that precedence,
@@ -314,7 +352,7 @@ def resolve_attention_lane_tiers(
     # therefore follows the same mapped-default path as an unset override.
     uses_framework_default = override in (None, "default")
     if override is not None and override != "default":
-        listed.extend(resolve_attention_override_lanes(backend, override))
+        listed.extend(resolve_attention_override_lanes(backend, override, phase))
 
     # Step 2: a per-architecture default replaces the global map when it
     # resolves. Missing architecture entries are normal and silently fall
@@ -378,13 +416,15 @@ def resolve_attention_lane_order(
     override: Optional[str],
     systems_root: Optional[str] = None,
     architecture: Optional[str] = None,
+    phase: Optional[str] = None,
 ) -> LaneOrder:
     """Return an ordered tuple of attention lane names for the given context.
 
     Precedence rules (applied in order, each lane included at most once):
 
     1. A named *override* — always first when given, translated to the
-       backend's stored ``kernel_source`` labels. ``"default"`` has the same
+       backend's stored ``kernel_source`` labels for the *phase* table
+       (``"context"`` or ``"generation"``). ``"default"`` has the same
        framework-default semantics as an unset override
        (:func:`resolve_attention_override_lanes`; an override the backend does
        not support raises
@@ -410,6 +450,6 @@ def resolve_attention_lane_order(
     map matched so the caller can fail closed when it did not.
     """
     pinned, donors, framework_default_matched = resolve_attention_lane_tiers(
-        backend, version, sm_version, override, systems_root, architecture
+        backend, version, sm_version, override, systems_root, architecture, phase
     )
     return LaneOrder(pinned + donors, len(pinned), framework_default_matched)
