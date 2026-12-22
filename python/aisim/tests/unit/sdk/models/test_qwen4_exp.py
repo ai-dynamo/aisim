@@ -871,14 +871,18 @@ def test_trtllm_ple_parser_and_placement_validation(tmp_path):
     with pytest.raises(ValueError, match="ple_offload_embedding must be a boolean"):
         _parse_hf_config_json(bad_offload)
 
-    for bad_backend in ("file", False, 0, "", []):
+    for bad_backend in ("dram", False, 0, "", []):
         for offload_flag in (True, None):
             bad_offload_backend = json.loads(json.dumps(base))
             if offload_flag is not None:
                 bad_offload_backend["text_config"]["ple_offload_embedding"] = offload_flag
             bad_offload_backend["text_config"]["ple_offload_backend"] = bad_backend
-            with pytest.raises(ValueError, match="ple_offload_backend only supports 'pinned'"):
+            with pytest.raises(ValueError, match="ple_offload_backend must be 'pinned' or 'file'"):
                 _parse_hf_config_json(bad_offload_backend)
+    # SGLang's file-backed table parses; the placement check below rejects it here.
+    file_backed = json.loads(json.dumps(base))
+    file_backed["text_config"]["ple_offload_backend"] = "file"
+    assert _parse_hf_config_json(file_backed)["extra_params"].ple_placement == "file"
 
     # Positional Qwen4ExpConfig construction keeps vision_config/image/video_token_id order intact.
     parsed_cfg = _parse_hf_config_json(base)["extra_params"]

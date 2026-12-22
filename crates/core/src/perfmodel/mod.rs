@@ -46,7 +46,9 @@ pub use afd::{
     pipeline::AfdPipelineLayout,
     plan::{AfdExecutionPlan, AfdLayerTemplate, AfdPhasePlan},
 };
-pub use common::{AicError, enums::DatabaseMode, enums::EncoderParallel};
+pub use common::{
+    AicError, enums::DatabaseMode, enums::EncoderParallel, enums::PrefillCudaGraphBackend,
+};
 pub use engine::spec::{EncoderImageShape, VisionSpec};
 pub use perf_database::fpm_forward::{FpmSeedTargetNormalization, FpmSeedTargetRow};
 // Forward-pass perf model (PR #1152): a forward-pass latency model with online

@@ -22,7 +22,11 @@
 //! miss — one large-token row cannot define the low-token launch floor.
 //!
 //! `workload_distribution` falls back to `"uniform"` when the requested
-//! variant is absent for the given quant, matching Python's behavior.
+//! variant is absent for the given quant, matching Python's behavior. A
+//! `zipf_<s>` distribution never falls back ([`requires_own_rows`]): its rows
+//! time one model's serving routing at that deployment's layouts. Nor does it
+//! hold its boundary utilization above its largest collected token count: a
+//! query there is a typed miss ([`own_rows_overflow`]).
 //!
 //! WideEP MLA lives in `perf_database::wideep_mla`; the TRT-LLM all-to-all
 //! table in `perf_database::trtllm_alltoall`; large-EP expert compute in
@@ -33,6 +37,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use super::axis_curve::LeafAxisCurve;
+pub(crate) use super::moe_index::requires_own_rows;
 use super::moe_index::{MoeIndex, MoeShapeKey};
 use super::perf_interp::LeafValue;
 use super::{SourceResolver, kernel_source_ok};
@@ -147,6 +152,41 @@ impl MoeKey {
             moe_ep_size: shape.moe_ep_size,
         }
     }
+}
+
+/// A distribution read only from its own rows ([`requires_own_rows`]) prices no
+/// token count above its largest collected one: the curve would hold its
+/// boundary utilization there (under-pricing a weight-read-bound MoE as the
+/// tokens grow), and no other distribution or estimate may stand in. Such a
+/// query is a typed miss naming the distribution, the layout, the queried tokens
+/// and the largest collected tokens. Other distributions keep the util-hold.
+fn own_rows_overflow(
+    by_tokens: &LeafAxisCurve,
+    num_tokens: u32,
+    distribution: &str,
+    key: impl FnOnce() -> MoeKey,
+    kernel_source: Option<&str>,
+    data_root: &std::path::Path,
+) -> Result<(), AicError> {
+    if !requires_own_rows(distribution) {
+        return Ok(());
+    }
+    let Some((largest, _)) = by_tokens.iter().next_back() else {
+        return Ok(());
+    };
+    if num_tokens <= largest {
+        return Ok(());
+    }
+    let key = key();
+    Err(AicError::PerfDatabase(format!(
+        "MoE rows of routing distribution {distribution} end at {largest} tokens for {key:?} \
+         (kernel_source={kernel_source:?}) at {}; num_tokens={num_tokens} is above them. \
+         {distribution} is read only from its own rows: no utilization is held beyond the \
+         largest collected token count and no other distribution or estimate stands in, so \
+         this token count is unsupported for this layout until {distribution} rows above \
+         {largest} tokens are collected",
+        data_root.display()
+    )))
 }
 
 impl MoeTable {
@@ -335,6 +375,14 @@ impl MoeTable {
                  measured_token={only}, key={key:?}"
             )));
         }
+        own_rows_overflow(
+            by_tokens,
+            num_tokens,
+            dist,
+            || MoeKey::from_shape(quant_name, dist, shape),
+            kernel_source,
+            &self.data_root,
+        )?;
         by_tokens.query(num_tokens as f64, sol).map(Some)
     }
 
@@ -370,10 +418,56 @@ impl MoeTable {
             .index
             .resolve_uniform(quant_name, workload_distribution, &shape);
         let key = MoeKey::from_shape(quant_name, dist, shape);
+        if requires_own_rows(workload_distribution) {
+            return AicError::PerfDatabase(format!(
+                "MoE rows of routing distribution {workload_distribution} missing for {key:?} \
+                 (kernel_source={kernel_source:?}) at {}; {workload_distribution} is read only \
+                 from its own rows at the exact shape and layout, with no other distribution or \
+                 estimate in their place, so this precision, shape and moe_tp/moe_ep layout is \
+                 unsupported until {workload_distribution} rows are collected for it",
+                self.data_root.display()
+            ));
+        }
         AicError::PerfDatabase(format!(
             "MoE data missing for {key:?} at {}",
             self.data_root.display()
         ))
+    }
+
+    /// Whether the grid [`Self::query`] reads holds a non-empty token curve
+    /// for this key (after the distribution resolution). The construction
+    /// check of a distribution that [`requires_own_rows`]; token-range
+    /// coverage stays a query-time check.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn covers_slice(
+        &self,
+        kernel_source: Option<&str>,
+        hidden_size: u32,
+        inter_size: u32,
+        topk: u32,
+        num_experts: u32,
+        moe_tp_size: u32,
+        moe_ep_size: u32,
+        quant: MoeQuantMode,
+        workload_distribution: &str,
+    ) -> Result<bool, AicError> {
+        let grids = match self.grids_for_kernel_source(kernel_source) {
+            Ok(grids) => grids,
+            Err(err) if err.is_missing_perf_data() => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let shape = MoeShapeKey {
+            topk,
+            num_experts,
+            hidden_size,
+            inter_size,
+            moe_tp_size,
+            moe_ep_size,
+        };
+        let (_, curve) = grids
+            .index
+            .resolve_uniform(quant.name(), workload_distribution, &shape);
+        Ok(curve.is_some_and(|curve| !curve.is_empty()))
     }
 
     /// Probe the TRT-LLM low-latency NVFP4 MoE kernel table.
@@ -436,6 +530,14 @@ impl MoeTable {
                  measured_token={only}, key={key:?}"
             )));
         }
+        own_rows_overflow(
+            by_tokens,
+            num_tokens,
+            dist,
+            || MoeKey::from_shape(quant_name, dist, shape),
+            Some("moe_torch_flow_min_latency"),
+            &self.data_root,
+        )?;
         by_tokens.query(num_tokens as f64, sol).map(Some)
     }
 

@@ -39,6 +39,13 @@ from aisim_core.host_cost.fit import Fit
 # from. A model that a tokenizer entry was measured from needs no row here.
 TOKENIZER_BY_MODEL: dict[str, str] = {
     "nvidia/GLM-5.3-NVFP4": "glm",
+    # At the revisions pinned in collector/sglang/qwen38_checkpoints.py, the three checkpoints ship byte-identical
+    # tokenizer.json (sha256 0997f410...), vocab.json and merges.txt; their chat templates differ only by
+    # `{% generation %}` markers, which do not change the rendered prompt. The published entries were measured from the
+    # FP8 repository; its row repeats what the catalog says and keeps the mapping independent of it.
+    "Qwen/Qwen3.8-Flash-Next-FP8": "qwen38",
+    "RadixArk/Qwen3.8-Flash-Next-NVFP4": "qwen38",
+    "nvidia/Qwen3.8-Flash-Next-NVFP4": "qwen38",
 }
 
 _T = TypeVar("_T")
