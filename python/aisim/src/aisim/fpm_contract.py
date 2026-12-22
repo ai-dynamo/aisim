@@ -19,14 +19,22 @@ The complete coupling surface between the two modules is:
    below, every pod template carrying the collector's identity label),
    ``fpm_env.sh`` (exports exactly :data:`FPM_ENV_EXPORTED_VARS`, plus
    :data:`FPM_BARRIER_TIMEOUT_ENV` when the operator supplies it through
-   ``extra_env``), and ``run.sh`` (launches the engine in its own session
-   via ``setsid`` and exits with the engine's exit code; contains no
-   collection logic).
+   ``extra_env``, plus :data:`FPM_LAUNCH_ENV_VARS` when the cell was
+   rendered from a launch description), and ``run.sh`` (launches the engine
+   in its own session via ``setsid`` and exits with the engine's exit code;
+   contains no collection logic).
 3. **This constants table.**
 4. **The engine's result-file convention** -- Dynamo's native self-benchmark
    names per-DP-rank outputs by suffixing the configured output path
    (:func:`fpm_benchmark_result_name`). That convention belongs to the
    engine; both sides only replicate it.
+5. **The launch description** -- :class:`FpmLaunchSpec`, the one structure a
+   self-benchmark backend hands the Generator when it declares a cell's
+   engine command, layout and lifecycle itself instead of leaving them to be
+   read from the worker's argv. The Generator owns the infrastructure (Pod,
+   GPUs, mounts, environment, the ``run.sh`` wrapper); the backend owns the
+   measurement. Without a description the target renders a vLLM cell from
+   the worker's argv.
 
 In-pod consumers (``fpm_env.sh``, ``run.sh``, and the collector's staged
 ``fpm_exec.sh``) cannot import this module because the deployed image does
@@ -35,7 +43,8 @@ contract tests on both sides instead:
 
 * generator tests assert the rendered ``fpm_env.sh`` exports exactly
   :data:`FPM_ENV_EXPORTED_VARS` (plus the forwarded barrier tunable when
-  supplied) and that ``run.sh`` consumes no ``FPM_*`` variables beyond
+  supplied, plus :data:`FPM_LAUNCH_ENV_VARS` for a declared launch) and
+  that ``run.sh`` consumes no ``FPM_*`` variables beyond
   :data:`FPM_ENV_EXPORTED_VARS` and :data:`FPM_RUN_ID_ENV`;
 * collector tests assert ``fpm_exec.sh`` consumes only
   :data:`FPM_ENV_EXPORTED_VARS` (plus the :data:`FPM_BARRIER_TIMEOUT_ENV`
@@ -50,6 +59,7 @@ contract tests on both sides instead:
 from __future__ import annotations
 
 import fnmatch
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -57,8 +67,13 @@ from typing import Any
 # InstrumentedScheduler (PR 11509). Schema 2 is the latency-only envelope.
 # Schema 3 adds a ``power`` block to every FPM and is written only when the
 # power window is enabled, including a window that reports ``unavailable``.
-# The collector's validator and the staged runtime's completion checker
-# accept exactly these versions; the Generator exports them comma-separated.
+# The collector's validator accepts exactly these versions, and so does the
+# staged runtime's completion checker for a cell rendered without a launch
+# description: the Generator exports them comma-separated for such a cell. A
+# declared launch names its own accepted versions
+# (:attr:`FpmLaunchSpec.result_schema_versions`) and the Generator exports
+# those instead, so this set is not widened for a backend that writes another
+# envelope.
 FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSIONS = frozenset({2, 3})
 FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION = 3
 # The latency-only envelope version, under its pre-power name.
@@ -125,6 +140,31 @@ FPM_ENV_EXPORTED_VARS = (
     "FPM_NODE_RANK",
     "FPM_MASTER_ADDR",
 )
+
+# Values of FPM_BENCHMARK_MODE: the phase one cell measures. ``agg`` runs
+# prefill and decode points in one launch.
+FPM_BENCHMARK_MODES = ("agg", "prefill", "decode")
+
+# Lifecycle facts of a declared launch (:class:`FpmLaunchSpec`). The Generator
+# exports both names through ``fpm_env.sh`` for every cell rendered from a
+# launch description, whatever the value, and for no other cell: a cell
+# without a description exports neither. That is why they are not members of
+# :data:`FPM_ENV_EXPORTED_VARS`. Both names are reserved in ``extra_env`` of a
+# declared cell, like the names of that tuple.
+#
+# FPM_EXITS_WHEN_DONE is "1" when the engine process ends by itself after its
+# last point and "0" when it runs until it is stopped.
+# FPM_DISCOVERY names the discovery service the engine needs before it
+# starts: "etcd", or "none". It is not the rank and leader discovery of
+# ``fpm_env.sh`` and not the collector's discovery of result files.
+FPM_EXITS_WHEN_DONE_ENV = "FPM_EXITS_WHEN_DONE"
+FPM_DISCOVERY_ENV = "FPM_DISCOVERY"
+FPM_LAUNCH_ENV_VARS = (FPM_EXITS_WHEN_DONE_ENV, FPM_DISCOVERY_ENV)
+FPM_DISCOVERY_MODES = ("etcd", "none")
+
+# Backends whose self-benchmark may declare a launch. The Generator FPM target
+# says why it takes no description for its other backends.
+FPM_LAUNCH_BACKENDS = ("sglang",)
 
 # Cross-boundary environment names the collector injects through the declared
 # ``K8sConfig.extra_env`` input and the rendered scripts consume.
@@ -319,3 +359,156 @@ def fpm_workload_node_count(workload: dict[str, Any]) -> int:
             total += clique_replicas
         return total
     raise ValueError(f"unsupported generated FPM workload kind: {kind}")
+
+
+def fpm_result_schema_version_text(versions: tuple[int, ...] | frozenset[int]) -> str:
+    """Return the text of ``FPM_RESULT_SCHEMA_VERSION`` for accepted versions.
+
+    Ascending and comma-separated: the form the staged completion checker
+    splits into a set of integers.
+    """
+
+    return ",".join(str(version) for version in sorted(versions))
+
+
+def _require_positive_int(name: str, value: object) -> None:
+    # A plain int: the scripts are written from the text of the value, and a
+    # subclass (bool, an enum member) may format differently.
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{name} must be a positive integer: {value!r}")
+
+
+@dataclass(frozen=True, kw_only=True)
+class FpmLayout:
+    """Parallel layout of one declared cell, in engine-neutral integers.
+
+    ``tp`` is the attention tensor-parallel width of one data-parallel rank,
+    ``pp`` the pipeline depth, ``dp`` the number of data-parallel ranks,
+    ``cp`` the context-parallel width, ``moe_tp`` and ``moe_ep`` the tensor
+    and expert widths of the MoE layers (1 and 1 for a dense model), and
+    ``nodes`` the number of nodes the cell spans. Every size is that of the
+    whole deployment, not of one node. No size is an engine flag: the backend
+    that declares the launch translates them into its command.
+
+    The Generator FPM target compares :attr:`total_gpus` with the GPUs of the
+    worker it places and exports ``dp``. It reads neither ``moe_tp`` nor
+    ``moe_ep``.
+    """
+
+    tp: int
+    pp: int
+    dp: int
+    cp: int
+    moe_tp: int
+    moe_ep: int
+    nodes: int
+
+    def __post_init__(self) -> None:
+        for name in ("tp", "pp", "dp", "cp", "moe_tp", "moe_ep", "nodes"):
+            _require_positive_int(f"layout.{name}", getattr(self, name))
+
+    @property
+    def total_gpus(self) -> int:
+        """GPUs the cell occupies on all its nodes: ``tp * pp * dp * cp``."""
+
+        return self.tp * self.pp * self.dp * self.cp
+
+
+@dataclass(frozen=True, kw_only=True)
+class FpmLaunchSpec:
+    """What a self-benchmark backend declares about one cell's launch.
+
+    The Generator FPM target places the cell and writes its three artifacts
+    from this description and the backend's own deployment (image, resources,
+    volumes, environment). It reads no engine flag: ``engine_command`` goes
+    into ``run.sh`` token for token, and every collection fact in
+    ``fpm_env.sh`` comes from a field here.
+
+    * ``backend`` -- the Generator backend whose deployment hosts the cell;
+      one of :data:`FPM_LAUNCH_BACKENDS`.
+    * ``phase`` -- the value of ``FPM_BENCHMARK_MODE``.
+    * ``output_path`` -- the value of ``FPM_BENCHMARK_OUTPUT_PATH``: where
+      data-parallel rank 0 writes its result.
+    * ``wait_timeout_seconds`` -- the value of ``FPM_WAIT_TIMEOUT_SECONDS``:
+      the whole time the collection runtime waits for the results, counted
+      from the start of ``run.sh``. Nothing is added to it.
+    * ``layout`` -- the parallel layout; its GPU count must equal the GPUs
+      of the worker.
+    * ``engine_command`` -- the complete command, program first.
+    * ``exits_when_done`` -- the value of ``FPM_EXITS_WHEN_DONE``.
+    * ``discovery`` -- the value of ``FPM_DISCOVERY``. ``none`` is for one
+      node only.
+    * ``result_schema_versions`` -- the result envelope versions the
+      completion checker accepts for this cell, exported as
+      ``FPM_RESULT_SCHEMA_VERSION``; kept in ascending order.
+
+    The words are plain ``str`` values and the integers plain ``int``
+    values: a subclass such as an enum member is refused, because the scripts
+    are written from the text of the value and a subclass may format
+    differently.
+    """
+
+    backend: str
+    phase: str
+    output_path: str
+    wait_timeout_seconds: int
+    layout: FpmLayout
+    engine_command: tuple[str, ...]
+    exits_when_done: bool
+    discovery: str
+    result_schema_versions: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.backend) is not str or self.backend not in FPM_LAUNCH_BACKENDS:
+            raise ValueError(f"launch backend must be one of: {', '.join(FPM_LAUNCH_BACKENDS)}; got {self.backend!r}")
+        if type(self.phase) is not str or self.phase not in FPM_BENCHMARK_MODES:
+            raise ValueError(f"launch phase must be one of: {', '.join(FPM_BENCHMARK_MODES)}; got {self.phase!r}")
+
+        path = self.output_path
+        if type(path) is not str:
+            raise ValueError(f"launch output_path must be a string: {path!r}")
+        fpm_validate_benchmark_output_path(path)
+        # A trailing or doubled slash passes the shared check, and with a
+        # trailing slash the shell and the Python naming of the rank files
+        # disagree, so a description is held to the one spelling both sides
+        # name alike.
+        if "\0" in path or path.splitlines() != [path] or str(PurePosixPath(path)) != path:
+            raise ValueError(f"launch output_path must be a normalized path on one line: {path!r}")
+
+        _require_positive_int("launch wait_timeout_seconds", self.wait_timeout_seconds)
+        if not isinstance(self.layout, FpmLayout):
+            raise ValueError(f"launch layout must be an FpmLayout: {self.layout!r}")
+
+        command = self.engine_command
+        if not isinstance(command, (list, tuple)) or not command:
+            raise ValueError("launch engine_command must be a non-empty list or tuple of strings")
+        for token in command:
+            # run.sh keeps the command on one line, and its readers split the
+            # script with str.splitlines(), which also breaks at a carriage
+            # return and at the other line boundaries of that method.
+            if not isinstance(token, str) or "\0" in token or (token and token.splitlines() != [token]):
+                raise ValueError(f"launch engine_command tokens must be strings without line breaks: {token!r}")
+        if not command[0]:
+            raise ValueError("launch engine_command must start with the program to run")
+        object.__setattr__(self, "engine_command", tuple(command))
+
+        if not isinstance(self.exits_when_done, bool):
+            raise ValueError(f"launch exits_when_done must be a bool: {self.exits_when_done!r}")
+        if type(self.discovery) is not str or self.discovery not in FPM_DISCOVERY_MODES:
+            raise ValueError(
+                f"launch discovery must be one of: {', '.join(FPM_DISCOVERY_MODES)}; got {self.discovery!r}"
+            )
+        # The followers of a cell on several nodes take the leader's discovery
+        # service as its liveness, so a cell without one has no form on more
+        # than one node. The rule holds as long as that is the liveness signal.
+        if self.discovery == "none" and self.layout.nodes != 1:
+            raise ValueError(f"launch discovery 'none' is for one node only: layout.nodes={self.layout.nodes}")
+
+        versions = self.result_schema_versions
+        if not isinstance(versions, (list, tuple, set, frozenset)) or not versions:
+            raise ValueError("launch result_schema_versions must be a non-empty collection of integers")
+        for version in versions:
+            _require_positive_int("launch result_schema_versions entries", version)
+        if len(set(versions)) != len(versions):
+            raise ValueError(f"launch result_schema_versions must not repeat a version: {list(versions)!r}")
+        object.__setattr__(self, "result_schema_versions", tuple(sorted(versions)))
