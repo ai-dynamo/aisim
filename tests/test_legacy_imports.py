@@ -1,13 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The renamed application must share one runtime through old and new APIs."""
+"""What is left of the former ``aisimulate`` names, and what is gone."""
 
 import importlib
 import importlib.metadata
-import importlib.resources
+import importlib.util
 import os
-import pickle
 import subprocess
 import sys
 from pathlib import Path
@@ -17,37 +16,43 @@ import pytest
 pytestmark = pytest.mark.unit
 
 
+# AISim 0.15.0 is the last release that ships the `aisimulate` and `aisimulate_core` import aliases.
 @pytest.mark.parametrize(
-    "legacy,canonical",
+    "module",
     [
-        ("aisimulate", "aisim"),
-        ("aisimulate.traffic", "aisim.traffic"),
-        ("aisimulate.config", "aisim.config"),
-        ("aisimulate.runner", "aisim.runner"),
-        ("aisimulate._runtime", "aisim._runtime"),
-        ("aisimulate.config.engine", "aisim.config.engine"),
-        ("aisimulate_core", "aisim_core"),
-        ("aisimulate_core.sdk.common", "aisim_core.sdk.common"),
-        ("aisimulate_core._native", "aisim_core._native"),
+        "aisimulate.traffic",
+        "aisimulate.config",
+        "aisimulate.runner",
+        "aisimulate._runtime",
+        "aisimulate.config.engine",
+        "aisimulate_core.sdk.common",
+        "aisimulate_core._native",
     ],
 )
-def test_old_and_new_imports_share_module_objects(legacy, canonical):
-    old = importlib.import_module(legacy)
-    new = importlib.import_module(canonical)
-    assert old is new
-    assert old.__spec__.name == new.__spec__.name
+def test_removed_import_aliases_do_not_import(module):
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module(module)
 
 
-def test_aliases_share_mutable_state_and_bundled_resources(monkeypatch):
-    old = importlib.import_module("aisimulate_core.sdk.common")
-    new = importlib.import_module("aisim_core.sdk.common")
-    marker = object()
-    monkeypatch.setattr(old, "_rename_test_marker", marker, raising=False)
-    assert new._rename_test_marker is marker
-    assert importlib.resources.files("aisimulate_core") == importlib.resources.files("aisim_core")
-    assert (importlib.resources.files("aisimulate_core") / "systems/h100_sxm.yaml").is_file()
-    # GLOBAL opcodes from historical pickles still resolve through the alias.
-    assert pickle.loads(b"caisimulate_core.sdk.common\nGEMMQuantMode\n.") is new.GEMMQuantMode
+@pytest.mark.parametrize("package", ["aisimulate", "aisimulate_core"])
+def test_removed_alias_packages_are_not_provided(package):
+    # A checkout that ran an older revision may keep a directory that holds only bytecode caches;
+    # Python sees it as an empty namespace package, which has no origin.
+    spec = importlib.util.find_spec(package)
+    assert spec is None or spec.origin is None
+
+
+def test_removed_alias_package_cannot_be_run_as_a_module():
+    source = Path(__file__).resolve().parents[1] / "python/aisim/src"
+    result = subprocess.run(
+        [sys.executable, "-m", "aisimulate", "--help"],
+        env={**os.environ, "PYTHONPATH": str(source)},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert "No module named aisimulate" in result.stderr
 
 
 def test_legacy_plugin_namespace_remains_discoverable(monkeypatch):
@@ -70,7 +75,6 @@ def test_module_execution_and_console_commands_share_cli():
     results = []
     for program, command in (
         ("aisim", [sys.executable, "-m", "aisim", "--help"]),
-        ("aisimulate", [sys.executable, "-m", "aisimulate", "--help"]),
         ("aisim", [str(Path(sys.executable).parent / "aisim"), "--help"]),
         ("aisimulate", [str(Path(sys.executable).parent / "aisimulate"), "--help"]),
     ):
@@ -97,7 +101,7 @@ def test_onboarding_revision_flag_preserves_its_saved_field(flag):
     assert arguments.aisimulate_revision == "a" * 40
 
 
-@pytest.mark.parametrize("module", ["aisim", "aisim_core", "aisimulate", "aisimulate_core"])
+@pytest.mark.parametrize("module", ["aisim", "aisim_core"])
 @pytest.mark.parametrize("order", [("aisimulate", "aisim"), ("aisim", "aisimulate")])
 def test_overlapping_distributions_fail_before_loading_runtime(tmp_path, module, order):
     for name in order:
@@ -147,8 +151,7 @@ def test_distribution_guard_allows_single_distribution_and_source_checkout(tmp_p
             sys.executable,
             "-S",
             "-c",
-            "import sys, aisim, aisim_core, aisimulate, aisimulate_core; "
-            "assert aisimulate is aisim; assert aisimulate_core is aisim_core; "
+            "import sys, aisim, aisim_core; "
             "assert 'aisim._runtime' not in sys.modules; "
             f"assert aisim.__version__ == {('0.14.0' if 'aisim' in installed else '0+unknown')!r}",
         ],
