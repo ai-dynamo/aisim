@@ -651,17 +651,17 @@ class _TraceCounters:
 class _InspectionStopped(Exception):
     """The running lower bound already exceeds the supplied headroom."""
 
-    def __init__(self, counters: _TraceCounters) -> None:
+    def __init__(self, lower_bound_bytes: int) -> None:
         super().__init__()
-        self.counters = counters
+        self.lower_bound_bytes = lower_bound_bytes
 
 
-def _observed_peak_estimate(counters: _TraceCounters) -> ResourceEstimate:
+def _observed_peak_estimate(lower_bound_bytes: int, *, request_count: int | None) -> ResourceEstimate:
     return ResourceEstimate(
         OBSERVED_TRACE_MODEL,
-        counters.requests or None,
+        request_count,
         0,
-        counters.lower_bound,
+        lower_bound_bytes,
         None,
         "trace arrays provide only a lower bound; the peak is measured from completed "
         "replays of the same trace and requires supervised serial execution until observed",
@@ -669,8 +669,8 @@ def _observed_peak_estimate(counters: _TraceCounters) -> ResourceEstimate:
 
 
 def _check_headroom(counters: _TraceCounters, limit: int | None) -> None:
-    if limit is not None and counters.lower_bound > limit:
-        raise _InspectionStopped(counters)
+    if limit is not None and (lower_bound := counters.lower_bound) > limit:
+        raise _InspectionStopped(lower_bound)
 
 
 _MOONCAKE_INPUTS = frozenset({"input_length", "input_tokens"})
@@ -944,13 +944,13 @@ def _estimate_finite_trace(
                     while len(_TRACE_SCAN_CACHE) > _TRACE_SCAN_CACHE_SIZE:
                         _TRACE_SCAN_CACHE.popitem(last=False)
     except _InspectionStopped as stopped:
-        # Remaining rows were not inspected; never cache this partial bound.
-        return _observed_peak_estimate(stopped.counters)
+        # The bound is sufficient to refuse the run, but the total is still unknown.
+        return _observed_peak_estimate(stopped.lower_bound_bytes, request_count=None)
     except (OSError, EOFError, ValueError, ijson.JSONError) as exc:
         return unqualified(f"cannot inspect trace metadata: {exc}")
     if not counters.requests:
         return unqualified("trace metadata contains no recognized request token lengths")
-    return _observed_peak_estimate(counters)
+    return _observed_peak_estimate(counters.lower_bound, request_count=counters.requests)
 
 
 def _estimate_trace(
@@ -1115,11 +1115,12 @@ def build_plan(
 def require_plan(plan: dict[str, Any]) -> None:
     if plan["status"] == "resource_limited":
         estimate = plan["estimate"]
+        count = estimate["request_count"]
         peak = estimate["estimated_peak_bytes"]
         peak_description = "unknown" if peak is None else f"{peak / GB:.2f} GB"
         raise ResourceLimitError(
             f"resource_limited: {plan['reason']}; allocation model={estimate['allocation_model']}, "
-            f"requests={estimate['request_count']}, estimated peak={peak_description}, "
+            f"requests={count if count is not None else 'unknown'}, estimated peak={peak_description}, "
             f"lower bound={estimate['lower_bound_bytes'] / GB:.2f} GB, "
             f"host budget={plan['budget']['memory_limit_bytes'] / GB:.2f} GB. "
             "Choose an explicit smaller workload or an execution host with sufficient resources.",
