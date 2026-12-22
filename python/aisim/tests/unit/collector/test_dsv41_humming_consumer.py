@@ -24,8 +24,12 @@ def test_native_humming_fixture_reaches_v41_prediction(tmp_path, system):
     source = Path(default_systems_path())
     shutil.copy(source / f"{system}.yaml", tmp_path / f"{system}.yaml")
     version = "dev1aa0e962"
-    data = tmp_path / f"data/{system}/sglang/{version}"
-    data.mkdir(parents=True)
+
+    def table(family: str, name: str) -> Path:
+        path = tmp_path / f"data/{system}/{family}/sglang/{version}/{name}"
+        path.parent.mkdir(parents=True)
+        return path
+
     rows = [
         dict(
             moe_dtype=name,
@@ -45,13 +49,13 @@ def test_native_humming_fixture_reaches_v41_prediction(tmp_path, system):
             ("w4a16_mxfp4_cutlass", "sglang_flashinfer_cutlass_moe", 2.0),
         ]
     ]
-    pq.write_table(pa.Table.from_pylist(rows), data / "moe_perf.parquet")
+    pq.write_table(pa.Table.from_pylist(rows), table("moe", "moe_perf.parquet"))
     pq.write_table(
         pa.Table.from_pylist(
             [dict(gemm_dtype="bfloat16", m=1, n=n, k=5120, latency=0.01, kernel_source="fixture") for n in [384, 32320]]
             + [dict(gemm_dtype="fp8_block", m=1, n=1152, k=5120, latency=0.01, kernel_source="fixture")]
         ),
-        data / "gemm_perf.parquet",
+        table("gemm", "gemm_perf.parquet"),
     )
     import yaml
 
@@ -95,7 +99,7 @@ def test_native_humming_fixture_reaches_v41_prediction(tmp_path, system):
             kv_seed_regime="real_kv" if component == "attention" else "n/a",
             execution_profile="full",
         )
-    write_parquet(list(modules.values()), data / "dsv41_module_perf.parquet")
+    write_parquet(list(modules.values()), table("dsv41", "dsv41_module_perf.parquet"))
     db = PerfDatabase(
         system, "sglang", version, str(tmp_path), database_mode="SILICON", shared_layer=False, strict_provenance=False
     )

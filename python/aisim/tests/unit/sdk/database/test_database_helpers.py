@@ -30,8 +30,8 @@ def setup_mock_filesystem(systems_dir: Path, layout: dict) -> None:
         (systems_dir / f"{system_name}.yaml").write_text(yaml.safe_dump({"data_dir": data_dir_name}))
 
         for backend_name, versions in backends.items():
-            backend_dir = data_dir / backend_name
-            backend_dir.mkdir(exist_ok=True)
+            backend_dir = data_dir / "gemm" / backend_name
+            backend_dir.mkdir(parents=True, exist_ok=True)
             for version in versions:
                 # Hidden dirs should be ignored by implementation
                 if version.startswith("."):
@@ -62,46 +62,61 @@ def test_get_supported_databases_basic(temp_systems_dir: Path, perf_database):
     assert result["h200"]["trtllm"] == ["1.2.0", "1.3.0rc2"]
 
 
-def test_get_supported_databases_skips_incomplete_versions(temp_systems_dir: Path, perf_database):
+@pytest.mark.parametrize(
+    ("marker", "replacement"),
+    [("INCOMPLETE.txt", "collection_meta.yaml"), ("SHARED_LAYER_REUSE.txt", "reuse.yaml")],
+)
+def test_get_supported_databases_rejects_retired_marker_files(
+    temp_systems_dir: Path, perf_database, marker, replacement
+):
     setup_mock_filesystem(temp_systems_dir, {"h100": {"vllm": ["0.14.0", "0.22.0"]}})
-    incomplete_path = temp_systems_dir / "data_h100" / "vllm" / "0.22.0" / "INCOMPLETE.txt"
-    incomplete_path.write_text("not enough profiling coverage\n", encoding="utf-8")
+    assert perf_database.get_supported_databases(str(temp_systems_dir))["h100"]["vllm"] == ["0.14.0", "0.22.0"]
+    version_dir = temp_systems_dir / "data_h100" / "gemm" / "vllm" / "0.22.0"
+    (version_dir / marker).write_text("left over from an older collector\n", encoding="utf-8")
 
-    result = perf_database.get_supported_databases(str(temp_systems_dir))
+    for lookup in (
+        lambda: perf_database.get_supported_databases(str(temp_systems_dir)),
+        lambda: perf_database.get_latest_database_version("h100", "vllm", systems_paths=str(temp_systems_dir)),
+    ):
+        with pytest.raises(perf_database.RetiredPerfDataLayoutError) as excinfo:
+            lookup()
+        assert str(excinfo.value).startswith(f"{version_dir}: {marker} is a retired marker file")
+        assert f"record the same state in {replacement}" in str(excinfo.value)
 
-    assert result["h100"]["vllm"] == ["0.14.0"]
-    assert perf_database.get_latest_database_version("h100", "vllm", systems_paths=str(temp_systems_dir)) == "0.14.0"
+
+def _declare_reuse(version_dir: Path, from_version: str) -> None:
+    """Declare a version whose gemm rows come from another version."""
+    version_dir.mkdir(parents=True)
+    (version_dir / "reuse.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "reuse": [
+                    {
+                        "table": "gemm_perf",
+                        "from_version": from_version,
+                        "reason": "kernels unchanged",
+                        "approved_by": "reviewer",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
 
 
-def test_get_supported_databases_includes_shared_layer_marker_versions(temp_systems_dir: Path, perf_database):
+def test_get_supported_databases_includes_declared_reuse_versions(temp_systems_dir: Path, perf_database):
     setup_mock_filesystem(temp_systems_dir, {"h100": {"vllm": ["0.19.0"]}})
-    marker_path = temp_systems_dir / "data_h100" / "vllm" / "0.22.0" / perf_database.SHARED_LAYER_REUSE_MARKER
-    marker_path.parent.mkdir(parents=True)
-    marker_path.write_text("declared shared-layer reuse\n", encoding="utf-8")
-    (temp_systems_dir / "data_h100" / "vllm" / "0.23.0").mkdir(parents=True)
+    _declare_reuse(temp_systems_dir / "data_h100" / "gemm" / "vllm" / "0.22.0", "0.19.0")
+    (temp_systems_dir / "data_h100" / "gemm" / "vllm" / "0.23.0").mkdir(parents=True)
 
     result = perf_database.get_supported_databases(str(temp_systems_dir))
 
     assert result["h100"]["vllm"] == ["0.19.0", "0.22.0"]
 
 
-def test_get_supported_databases_skips_incomplete_shared_layer_marker_versions(temp_systems_dir: Path, perf_database):
-    setup_mock_filesystem(temp_systems_dir, {"h100": {"vllm": ["0.19.0"]}})
-    marker_path = temp_systems_dir / "data_h100" / "vllm" / "0.22.0" / perf_database.SHARED_LAYER_REUSE_MARKER
-    marker_path.parent.mkdir(parents=True)
-    marker_path.write_text("declared shared-layer reuse\n", encoding="utf-8")
-    (marker_path.parent / "INCOMPLETE.txt").write_text("not enough profiling coverage\n", encoding="utf-8")
-
-    result = perf_database.get_supported_databases(str(temp_systems_dir))
-
-    assert result["h100"]["vllm"] == ["0.19.0"]
-
-
 def test_get_latest_database_version_skips_marker_only_versions_by_default(temp_systems_dir: Path, perf_database):
     setup_mock_filesystem(temp_systems_dir, {"h100": {"vllm": ["0.19.0"]}})
-    marker_path = temp_systems_dir / "data_h100" / "vllm" / "0.22.0" / perf_database.SHARED_LAYER_REUSE_MARKER
-    marker_path.parent.mkdir(parents=True)
-    marker_path.write_text("declared shared-layer reuse\n", encoding="utf-8")
+    _declare_reuse(temp_systems_dir / "data_h100" / "gemm" / "vllm" / "0.22.0", "0.19.0")
 
     assert perf_database.get_latest_database_version("h100", "vllm", systems_paths=str(temp_systems_dir)) == "0.19.0"
     assert (
@@ -119,10 +134,9 @@ def test_get_latest_database_version_uses_marked_versions_with_perf_data_by_defa
     temp_systems_dir: Path, perf_database
 ):
     setup_mock_filesystem(temp_systems_dir, {"h100": {"vllm": ["0.19.0"]}})
-    marker_path = temp_systems_dir / "data_h100" / "vllm" / "0.22.0" / perf_database.SHARED_LAYER_REUSE_MARKER
-    marker_path.parent.mkdir(parents=True)
-    marker_path.write_text("declared shared-layer reuse\n", encoding="utf-8")
-    (marker_path.parent / "generation_attention_perf.parquet").write_text("placeholder\n", encoding="utf-8")
+    version_dir = temp_systems_dir / "data_h100" / "gemm" / "vllm" / "0.22.0"
+    _declare_reuse(version_dir, "0.19.0")
+    (version_dir / "generation_attention_perf.parquet").write_text("placeholder\n", encoding="utf-8")
 
     assert perf_database.get_latest_database_version("h100", "vllm", systems_paths=str(temp_systems_dir)) == "0.22.0"
 
@@ -347,35 +361,149 @@ def test_get_database_prefers_measured_later_path_over_estimate_fallback(tmp_pat
         perf_database.databases_cache.update(cache_snapshot)
 
 
-def test_get_database_skips_incomplete_version_directory(tmp_path: Path, perf_database, monkeypatch):
+@pytest.mark.parametrize(
+    ("retired_file", "names"),
+    [
+        ("gemm/trtllm/1.0.0/INCOMPLETE.txt", "gemm/trtllm/1.0.0: INCOMPLETE.txt is a retired marker file"),
+        ("gemm/trtllm/1.0.0/SHARED_LAYER_REUSE.txt", "gemm/trtllm/1.0.0: SHARED_LAYER_REUSE.txt is a retired marker"),
+        ("trtllm/1.0.0/gemm_perf.parquet", "data_sys/trtllm/1.0.0: operation tables in a <backend>/<version>"),
+        ("trtllm/0.9.0/gemm_perf.parquet", "data_sys/trtllm/0.9.0: operation tables in a <backend>/<version>"),
+        ("nccl/2.26.2/nccl_perf.parquet", "data_sys/nccl/2.26.2: operation tables in a <backend>/<version>"),
+        ("oneccl/2021.1/oneccl_perf.parquet", "data_sys/oneccl/2021.1: operation tables in a <backend>/<version>"),
+    ],
+)
+@pytest.mark.parametrize("strict", [False, True])
+def test_get_database_stops_at_a_root_in_a_retired_shape(
+    tmp_path: Path, perf_database, monkeypatch, retired_file, names, strict
+):
+    """Data roots are searched in order and a root without data for the
+    request hands the search to the next root. A root in a retired shape used
+    to answer the request, so it stops the search instead of being skipped:
+    the caller must not get the second root's data without a word."""
     first_root = tmp_path / "first"
     second_root = tmp_path / "second"
     for root in (first_root, second_root):
-        root.mkdir()
-        (root / "data_sys").mkdir()
+        (root / "data_sys" / "gemm" / "trtllm" / "1.0.0").mkdir(parents=True)
+        (root / "data_sys" / "gemm" / "trtllm" / "1.0.0" / "gemm_perf.parquet").write_bytes(b"PAR1stub")
         (root / "sys.yaml").write_text(yaml.safe_dump({"data_dir": "data_sys"}), encoding="utf-8")
-    incomplete_path = first_root / "data_sys" / "trtllm" / "1.0.0"
-    incomplete_path.mkdir(parents=True)
-    (incomplete_path / "INCOMPLETE.txt").write_text("collection did not finish", encoding="utf-8")
-    (second_root / "data_sys" / "trtllm" / "1.0.0").mkdir(parents=True)
+
+    loaded = []
 
     class FakePerfDatabase:
-        def __init__(self, system, backend, version, systems_root, database_mode=None):
+        def __init__(self, system, backend, version, systems_root, database_mode=None, strict_provenance=None):
+            self.systems_root = systems_root
+            loaded.append(systems_root)
+
+    monkeypatch.setattr(perf_database, "PerfDatabase", FakePerfDatabase)
+    monkeypatch.setattr(perf_database, "_check_strict_provenance_for_request", lambda *args, **kwargs: None)
+    cache_snapshot = dict(perf_database.databases_cache)
+
+    def request():
+        perf_database.databases_cache.clear()
+        return perf_database.get_database(
+            "sys",
+            "trtllm",
+            "1.0.0",
+            systems_paths=[str(first_root), str(second_root)],
+            strict_provenance=strict,
+        )
+
+    try:
+        assert request().systems_root == str(first_root)
+
+        retired_path = first_root / "data_sys" / retired_file
+        retired_path.parent.mkdir(parents=True, exist_ok=True)
+        retired_path.write_bytes(b"")
+        loaded.clear()
+        with pytest.raises(perf_database.RetiredPerfDataLayoutError) as excinfo:
+            request()
+        assert str(first_root / "data_sys") in str(excinfo.value)
+        assert names in str(excinfo.value)
+        assert loaded == [], "the search must not go on to load another root"
+
+        # The same file under another backend's directory is not this request's business.
+        retired_path.unlink()
+        other = first_root / "data_sys" / "vllm" / "0.5.0" / "gemm_perf.parquet"
+        other.parent.mkdir(parents=True)
+        other.write_bytes(b"")
+        assert request().systems_root == str(first_root)
+    finally:
+        perf_database.databases_cache.clear()
+        perf_database.databases_cache.update(cache_snapshot)
+
+
+@pytest.mark.parametrize("marker", ["INCOMPLETE.txt", "SHARED_LAYER_REUSE.txt"])
+def test_get_database_stops_at_a_declared_donor_with_a_retired_marker(
+    tmp_path: Path, perf_database, monkeypatch, marker
+):
+    """A load that fails is logged and the search goes on to the next root.
+    A retired marker file in a donor directory that the request's own
+    ``reuse.yaml`` declares is not such a failure: it stops the search."""
+    first_root = tmp_path / "first"
+    second_root = tmp_path / "second"
+    for root in (first_root, second_root):
+        _declare_reuse(root / "data_sys" / "gemm" / "trtllm" / "1.0.0", "0.9.0")
+        for version in ("1.0.0", "0.9.0"):
+            table = root / "data_sys" / "gemm" / "trtllm" / version / "gemm_perf.parquet"
+            table.parent.mkdir(parents=True, exist_ok=True)
+            table.write_bytes(b"PAR1stub")
+        (root / "sys.yaml").write_text(yaml.safe_dump({"data_dir": "data_sys"}), encoding="utf-8")
+
+    loaded = []
+
+    class FakePerfDatabase:
+        def __init__(self, system, backend, version, systems_root, database_mode=None, strict_provenance=None):
+            self.systems_root = systems_root
+            loaded.append(systems_root)
+
+    monkeypatch.setattr(perf_database, "PerfDatabase", FakePerfDatabase)
+    cache_snapshot = dict(perf_database.databases_cache)
+
+    def request():
+        perf_database.databases_cache.clear()
+        return perf_database.get_database(
+            "sys",
+            "trtllm",
+            "1.0.0",
+            systems_paths=[str(first_root), str(second_root)],
+            strict_provenance=False,
+        )
+
+    try:
+        assert request().systems_root == str(first_root)
+
+        donor_dir = first_root / "data_sys" / "gemm" / "trtllm" / "0.9.0"
+        (donor_dir / marker).write_text("left over from an older collector\n", encoding="utf-8")
+        loaded.clear()
+        with pytest.raises(perf_database.RetiredPerfDataLayoutError) as excinfo:
+            request()
+        assert str(excinfo.value).startswith(f"{donor_dir}: {marker} is a retired marker file")
+        assert loaded == [], "the search must not go on to load another root"
+    finally:
+        perf_database.databases_cache.clear()
+        perf_database.databases_cache.update(cache_snapshot)
+
+
+def test_get_database_reads_an_fpm_only_backend_first_directory(tmp_path: Path, perf_database, monkeypatch):
+    """The FPM table is the one table whose home is ``<backend>/<version>``."""
+    root = tmp_path / "root"
+    fpm_dir = root / "data_sys" / "trtllm" / "1.0.0"
+    fpm_dir.mkdir(parents=True)
+    (fpm_dir / "fpm_forward_perf.parquet").write_bytes(b"PAR1stub")
+    (fpm_dir / "fpm_forward_perf.metadata.json").write_text("{}", encoding="utf-8")
+    (root / "sys.yaml").write_text(yaml.safe_dump({"data_dir": "data_sys"}), encoding="utf-8")
+
+    class FakePerfDatabase:
+        def __init__(self, system, backend, version, systems_root, database_mode=None, strict_provenance=None):
             self.systems_root = systems_root
 
     monkeypatch.setattr(perf_database, "PerfDatabase", FakePerfDatabase)
     cache_snapshot = dict(perf_database.databases_cache)
     try:
-        perf_database.databases_cache.clear()
-
-        db = perf_database.get_database(
-            "sys",
-            "trtllm",
-            "1.0.0",
-            systems_paths=[str(first_root), str(second_root)],
-        )
-
-        assert db.systems_root == str(second_root)
+        for strict in (False, True):
+            perf_database.databases_cache.clear()
+            db = perf_database.get_database("sys", "trtllm", "1.0.0", systems_paths=str(root), strict_provenance=strict)
+            assert db.systems_root == str(root)
     finally:
         perf_database.databases_cache.clear()
         perf_database.databases_cache.update(cache_snapshot)

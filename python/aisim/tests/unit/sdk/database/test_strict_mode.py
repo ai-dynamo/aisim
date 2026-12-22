@@ -18,10 +18,9 @@ parquet-holding version dir with no ``collection_meta.yaml``; a table not
 listed in its dir's sidecar; a malformed ``reuse.yaml``/``collection_meta.yaml``.
 Non-strict warns instead of raising for all of the above. A
 ``provenance: legacy`` sidecar is graced -- warns, never raises -- in BOTH
-modes. Legacy-layout (``<backend>/<version>``, no family segment) version
-dirs predate the V3 metadata regime and are exempt from strict checking
-entirely (mirrors ``_op_file_family_from_path``'s legacy-layout carve-out
-from Task 1).
+modes. Backend-first (``<backend>/<version>``, no family segment) version
+dirs hold only the FPM table, which carries its own metadata file, and are
+exempt from strict checking entirely.
 """
 
 from __future__ import annotations
@@ -517,12 +516,12 @@ def test_legacy_provenance_grace_does_not_extend_to_missing_sidecar(systems_root
 # ---------------------------------------------------------------------------
 
 
-def test_legacy_layout_primary_dir_exempt_from_strict(systems_root: Path) -> None:
-    """<data_dir>/<backend>/<version> (no family dir) predates the V3
-    metadata regime entirely; strict mode must not require a
-    collection_meta.yaml there (mirrors test_perf_database_shared_layer.py's
-    synthetic trees, which use this exact layout)."""
-    _write(systems_root, "data/h100_sxm/trtllm/1.0.0/gemm_perf.parquet")
+def test_backend_first_fpm_dir_exempt_from_strict(systems_root: Path) -> None:
+    """<data_dir>/<backend>/<version> (no family dir) holds the FPM table,
+    which is outside the V3 metadata regime; strict mode must not require a
+    collection_meta.yaml there."""
+    _write(systems_root, "data/h100_sxm/trtllm/1.0.0/fpm_forward_perf.parquet")
+    _write(systems_root, "data/h100_sxm/trtllm/1.0.0/fpm_forward_perf.metadata.json", b"{}")
 
     db = _get_db(systems_root, strict_provenance=True)
     assert db is not None
