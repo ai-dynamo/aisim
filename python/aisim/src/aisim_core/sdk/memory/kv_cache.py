@@ -105,7 +105,7 @@ from aisim_core.sdk.memory.vllm_registry import (
     select_wrapper_architecture,
     wrapper_runtime,
 )
-from aisim_core.sdk.models import HybridMoEModel, MOEModel, get_model
+from aisim_core.sdk.models import HybridMoEModel, MOEModel, get_model, qwen4_exp_sglang
 from aisim_core.sdk.models.base import _MODEL_REGISTRY, BaseModel
 from aisim_core.sdk.models.deepseek_v32 import _dsa_full_layer_fraction
 from aisim_core.sdk.models.gemma4 import UnverifiedGemmaRuntimeError, check_gemma4_adapter_runtime
@@ -3015,10 +3015,10 @@ class NaiveKVCacheEstimator:
                     {
                         "qsa_layers": types.count("full_attention"),
                         "mtp_layers": extra.mtp_num_hidden_layers,
-                        "qsa_index_key_bytes": extra.indexer_kv_heads
-                        * extra.indexer_head_dim
-                        * 2  # SGLang's default BF16 indexer cache (--qsa-indexer-dtype)
-                        / extra.indexer_compress_ratio,
+                        # The indexer cache dtype the SGLang model prices.
+                        "qsa_index_key_bytes": qwen4_exp_sglang.qsa_index_key_bytes(
+                            extra, qwen4_exp_sglang.QSA_INDEXER_DTYPE
+                        ),
                     }
                     if isinstance(extra, Qwen4ExpConfig) and backend == "sglang"
                     else {}

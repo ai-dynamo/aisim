@@ -2760,6 +2760,34 @@ def test_linear_attention_hybrid_rates_match_the_hand_derived_values(name, per_t
     assert estimate_kv_bytes_per_token(hybrid_checkpoint, tp_size=1, pp_size=1, backend="sglang") == per_token_bytes
 
 
+@pytest.mark.parametrize("name", ["Qwen/Qwen3.8-Flash-Next"])
+@pytest.mark.parametrize(("indexer_dtype", "index_key_bytes"), [("bfloat16", 128 * 2 // 4), ("fp8_e4m3", 128 // 4)])
+@pytest.mark.parametrize(("kv_mode", "full_bytes"), [("bfloat16", 2 * 2 * 256 * 2), ("fp8", 2 * 2 * 256)])
+def test_qsa_rate_prices_the_indexer_dtype_of_the_sglang_model(
+    monkeypatch, name, hybrid_checkpoint, indexer_dtype, index_key_bytes, kv_mode, full_bytes
+):
+    """The estimator and the SGLang model read one QSA indexer dtype (``qwen4_exp_sglang.QSA_INDEXER_DTYPE``).
+
+    Each of the 12 QSA layers keeps one compressed indexer key of 128 values per 4 tokens, two bytes each in BF16
+    (SGLang's default) and one in FP8 (``--qsa-indexer-dtype fp8_e4m3``).
+    """
+    from aisim.capacity import estimate_kv_bytes_per_token
+    from aisim_core.sdk.common import KVCacheQuantMode
+    from aisim_core.sdk.config import ModelConfig
+    from aisim_core.sdk.models import get_model, qwen4_exp_sglang
+
+    monkeypatch.setattr(qwen4_exp_sglang, "QSA_INDEXER_DTYPE", indexer_dtype)
+    expected = 12 * (full_bytes + index_key_bytes)
+    estimate = estimate_kv_bytes_per_token(
+        hybrid_checkpoint, tp_size=1, pp_size=1, backend="sglang", kvcache_quant_mode=kv_mode
+    )
+    assert estimate == expected
+    config = ModelConfig(tp_size=1, moe_tp_size=1, moe_ep_size=1, kvcache_quant_mode=KVCacheQuantMode[kv_mode])
+    model = get_model(hybrid_checkpoint, config, "sglang")
+    assert model._qsa_indexer_dtype == indexer_dtype
+    assert model._qsa_kv_bytes_per_token() == expected
+
+
 @pytest.mark.parametrize("tp_size", [1, 4])
 @pytest.mark.parametrize(
     "name",

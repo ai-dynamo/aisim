@@ -116,6 +116,22 @@ _REPLACED_SUFFIXES = (
 # (see ``Qwen4ExpSglangModel._fused_gdn_in_proj``).
 _GDN_IN_PROJ_FUSED_MAX_TOKENS = 1024
 
+# The QSA indexer cache dtype (SGLang ``--qsa-indexer-dtype``). Its default
+# ``auto`` resolves to BF16; FP8 is stored as plain ``float8_e4m3fn`` with no
+# scale (mem_cache/qsa_kv_pool.py). No AISim input selects it, so every
+# deployment is priced with the default. The model and the KV estimator
+# (memory/kv_cache.py) both read it here.
+QSA_INDEXER_DTYPE = "bfloat16"
+_QSA_INDEXER_BYTES = {"bfloat16": 2, "fp8_e4m3": 1}
+
+
+def qsa_index_key_bytes(cfg: common.Qwen4ExpConfig, indexer_dtype: str) -> float:
+    """Per-token bytes of one QSA layer's compressed indexer key: one key of
+    ``indexer_kv_heads * indexer_head_dim`` values per ``indexer_compress_ratio``
+    tokens, replicated on every TP rank (mem_cache/qsa_kv_pool.py)."""
+    element = _QSA_INDEXER_BYTES[indexer_dtype]
+    return cfg.indexer_kv_heads * cfg.indexer_head_dim * element / cfg.indexer_compress_ratio
+
 
 def _native(kind: str, **values):
     return core.op_from_spec_json(json.dumps({kind: values}))
@@ -265,7 +281,7 @@ class Qwen4ExpSglangModel(Qwen35Model):
         # SGLang offloads the PLE table to pinned host memory unless the config
         # says otherwise (arg_groups/model_overrides/qwen4_exp.py).
         self._ple_placement = cfg.ple_placement or "pinned"
-        self._qsa_indexer_dtype = "bfloat16"
+        self._qsa_indexer_dtype = QSA_INDEXER_DTYPE
         self._ple_dtype = _ple_table_dtype(cfg, self._qwen38_raw_config)
         self._mtp_moe_quant = _mtp_moe_quant_mode(self._qwen38_raw_config, model_config.moe_quant_mode)
         # Hyper-connection norm fusion (``combine_and_normalize`` feeding the
@@ -767,9 +783,7 @@ class Qwen4ExpSglangModel(Qwen35Model):
         layers = cfg.layer_types.count("full_attention") + (cfg.mtp_num_hidden_layers if self._nextn else 0)
         kv_heads = max(1, math.ceil(self._num_kv_heads / tp))
         full = 2 * kv_heads * self._head_size * self.config.kvcache_quant_mode.value.memory
-        index_bytes = 1 if self._qsa_indexer_dtype == "fp8_e4m3" else 2
-        compressed = cfg.indexer_kv_heads * cfg.indexer_head_dim * index_bytes / cfg.indexer_compress_ratio
-        return layers * (full + compressed)
+        return layers * (full + qsa_index_key_bytes(cfg, self._qsa_indexer_dtype))
 
     def _qsa_state_bytes_per_request(self) -> float:
         """Pending BF16 indexer keys of the open compression group and their
