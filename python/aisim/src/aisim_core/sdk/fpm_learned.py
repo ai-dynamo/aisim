@@ -1330,6 +1330,24 @@ def validate_artifact(artifact: dict[str, Any]) -> None:
                     raise ValueError(f"store {kind!r} tree {index} node {node}: feature index out of range")
 
 
+def summarize_ape(values: Sequence[float]) -> dict[str, float]:
+    """Summarize absolute errors supplied as fractions of the observed value."""
+    import numpy as np
+
+    # Preserve the existing summation order for MAPE.
+    ordered = sorted(values)
+    n = len(ordered)
+    if not n:
+        raise ValueError("APE statistics require at least one observation")
+    median, p95 = np.percentile(ordered, [50, 95], method="linear")
+    return {
+        "n": float(n),
+        "mape_pct": 100.0 * sum(ordered) / n,
+        "median_ape_pct": 100.0 * float(median),
+        "p95_ape_pct": 100.0 * float(p95),
+    }
+
+
 def evaluate(
     artifact: dict[str, Any],
     iterations: Sequence[Sequence[dict[str, Any]]],
@@ -1372,14 +1390,7 @@ def evaluate(
         if kind in ("_unpredicted", "_refused"):
             result[kind] = {"n": float(len(values))}
             continue
-        ordered = sorted(values)
-        n = len(ordered)
-        result[kind] = {
-            "n": float(n),
-            "mape_pct": 100.0 * sum(ordered) / n,
-            "median_ape_pct": 100.0 * ordered[n // 2],
-            "p95_ape_pct": 100.0 * ordered[min(n - 1, int(0.95 * (n - 1)))],
-        }
+        result[kind] = summarize_ape(values)
     return result
 
 

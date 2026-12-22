@@ -211,7 +211,11 @@ def test_record_predictions_pairs_the_frozen_seed_with_each_pre_update_estimate(
         "median_ape_pct": 0.0,
         "p95_ape_pct": 0.0,
     }
-    assert receipt["scores"]["frozen"]["pure_decode"]["mape_pct"] == pytest.approx(100 / 22)
+    # Frozen predictions are both 10 ms against 10 and 11 ms, giving errors of 0% and 100/11%.
+    for kind in ("pure_decode", "_all"):
+        assert receipt["scores"]["frozen"][kind] == pytest.approx(
+            {"n": 2, "mape_pct": 100 / 22, "median_ape_pct": 50 / 11, "p95_ape_pct": 95 / 11}
+        )
     assert restored.rows == online.rows
     assert not (case.output / "predictions.jsonl.partial").exists()
 

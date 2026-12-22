@@ -295,7 +295,12 @@ python -m aisim_core.sdk.fpm_learned train \
 
 The command prints the train-set fit and a random-holdout report per store
 (MAPE, median and p95 APE), scored through the compiled Rust model, which is
-the only prediction path. The random holdout is a smoke check only:
+the only prediction path. For each store and the overall sample, the report
+computes the median and p95 by linear interpolation at zero-based positions
+`0.50 × (n - 1)` and `0.95 × (n - 1)` in the sorted absolute percentage errors.
+For example, errors of 0% and 20% give a median of 10% and a p95 of 19%.
+
+The random holdout is a smoke check only:
 consecutive steps are correlated, so for a real accuracy number train on one
 set of files and score another with `evaluate --model ... --fpm ...` (for
 example a capture run with a different seed and different concurrency tiers,
