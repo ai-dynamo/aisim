@@ -631,6 +631,156 @@ def _request(**updates) -> SupportRequest:
     return SupportRequest.model_validate(payload)
 
 
+def test_plan_forwards_context_length_and_resolved_block_size(tmp_path, monkeypatch):
+    """support.plan create_plan passes search.context_length and the resolved engine page size.
+
+    Support planning is vLLM-only today, so the resolved size is 64 (same as
+    sweeper load resolution). ``resolve_block_size`` maps sglang→1 and trtllm→32
+    if those frameworks are added later; non-SWA capacity is invariant to the page
+    size, while vLLM hybrid SWA SlidingWindowSpec reservation uses it.
+    """
+    from aisim.config.engine import resolve_block_size
+    from aisim_core.sdk import memory
+
+    captured = {}
+
+    def _capture(*args, **kwargs):
+        captured.update(kwargs)
+        return {
+            "total_kv_size_tokens": 100_000,
+            "total_kv_size_bytes": 100_000 * 1024,
+            "request_peak_cache_bytes": 1024,
+            "memory_source": "declared",
+            "simulation_ready": True,
+            "cache_groups": [],
+        }
+
+    monkeypatch.setattr(memory, "estimate_kv_cache", _capture)
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(json.dumps({"architectures": ["UnregisteredDecoderForCausalLM"]}))
+    profile = {
+        "schema_version": 1,
+        "model": str(checkpoint),
+        "model_revision": "synthetic-v1",
+        "architecture": "UnregisteredDecoderForCausalLM",
+        "context_length": 4096,
+        "num_experts": 0,
+        "provenance": "Synthetic plan consumer test.",
+        "deployments": [
+            {
+                "system": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": "0.25.1",
+                "tp": 2,
+                "dp": 1,
+                "moe_tp": 1,
+                "moe_ep": 1,
+                "gemm_quant_mode": "fp8",
+                "moe_quant_mode": "fp8",
+                "fmha_quant_mode": "bfloat16",
+                "comm_quant_mode": "half",
+                "kv_cache_dtype": "fp8",
+                "resources": {
+                    "weights_bytes": 100,
+                    "activations_bytes": 20,
+                    "runtime_overhead_bytes": 30,
+                    "comm_overhead_bytes": 50,
+                    "kv_bytes_per_token": 10,
+                    "cache_layout": "linear",
+                    "max_num_tokens": 8192,
+                    "max_batch_size": 256,
+                    "provenance": "Declared synthetic rank-local bounds.",
+                },
+            }
+        ],
+    }
+    request = SupportRequest.model_validate(
+        {
+            "identity": {
+                "model": str(checkpoint),
+                "model_revision": "synthetic-v1",
+                "model_kind": "dense",
+                "framework_version": "0.25.1",
+                "gpu": "h200_sxm",
+                "interconnect": "nvswitch",
+            },
+            "search": {"tensor_parallel": 2, "context_length": 4096},
+            "collection": {"max_num_tokens": 8192, "max_batch_size": 256, "gpu_memory_utilization": 0.9},
+            "workload": {"input_tokens": 64, "output_tokens": 3, "request_count": 1},
+            "fpm_profile": profile,
+        }
+    )
+    create_plan(request, tmp_path / "plan")
+    assert captured["context_length"] == 4096
+    assert captured["kv_block_size"] == resolve_block_size("vllm", None) == 64
+    assert "scheduler_block_size" not in captured
+    assert resolve_block_size("sglang", None) == 1
+    assert resolve_block_size("trtllm", None) == 32
+
+    measured_block = 16
+    probe = {
+        "schema_version": "aisimulate-onboarding-runtime-probe/v1",
+        "checkpoint": "checkpoint.json",
+        "configuration": "synthetic",
+        "observations_index": "observations.json",
+        "source_artifacts": [],
+        "observed_resources": {
+            "cache_layout": "grouped",
+            "cache_groups": [
+                {
+                    "name": "layers",
+                    "kind": "attention",
+                    "num_layers": 1,
+                    "block_size_tokens": measured_block,
+                    "page_size_bytes": 10 * measured_block,
+                }
+            ],
+        },
+        "model_metadata": {},
+        "user_overrides": {},
+    }
+    measured = json.loads(json.dumps(profile))
+    measured["deployments"][0]["resources"] = {
+        "runtime_memory": {
+            "kv_cache_bytes": 1000,
+            "gpu_memory_utilization": 0.9,
+            "max_model_len": 4096,
+            "provenance": json.dumps(probe),
+        },
+        "kv_bytes_per_token": 10,
+        "cache_layout": "linear",
+        "max_num_tokens": 8192,
+        "max_batch_size": 256,
+        "provenance": "Declared synthetic rank-local bounds.",
+    }
+    measured_request = SupportRequest.model_validate(
+        {
+            "identity": request.identity.model_dump(mode="json"),
+            "search": {"tensor_parallel": 2, "context_length": 4096},
+            "collection": {"max_num_tokens": 8192, "max_batch_size": 256, "gpu_memory_utilization": 0.9},
+            "workload": {"input_tokens": 64, "output_tokens": 3, "request_count": 1},
+            "fpm_profile": measured,
+        }
+    )
+    from aisim.support.runtime import runtime_collection_inputs
+    from aisim.support.schema import FPMDeployment
+
+    def _probe_without_collection_archive(request, deployment=None, **kwargs):
+        # Command flags come from a verified probe archive. This case only
+        # checks that plan creation forwards the measured block to the estimator.
+        from aisim.support.runtime import runtime_probe_manifest
+
+        if runtime_probe_manifest(request) is not None:
+            return [], deployment or FPMDeployment()
+        return runtime_collection_inputs(request, deployment, **kwargs)
+
+    monkeypatch.setattr("aisim.support.runtime.runtime_collection_inputs", _probe_without_collection_archive)
+    captured.clear()
+    create_plan(measured_request, tmp_path / "plan-measured")
+    assert captured["kv_block_size"] == measured_block
+
+
 @pytest.mark.parametrize(
     "updates",
     [

@@ -185,6 +185,21 @@ class ModelConfig:
     # Selection emits a warning with the original model mode and matched cell IDs.
     # Exact table-label matching is not independent runtime-precision proof.
     fpm_fmha_quant_mode: common.FMHAQuantMode | None = field(default=None, kw_only=True)
+    # Maximum sequence length (ISL+OSL) for the deployment (vLLM's --max-model-len).
+    # Set by the KV-cache estimator from the caller's context_length so
+    # sliding-window models can compute block-level reservation overhead.
+    max_model_len: int | None = field(default=None, kw_only=True)
+    # Maximum tokens scheduled per iteration (vLLM's --max-num-batched-tokens).
+    # Set by the KV-cache estimator from the caller's max_num_tokens so the
+    # vLLM SWA block reservation can cap (window-1 + max_num_batched_tokens) at max_model_len.
+    max_num_batched_tokens: int | None = field(default=None, kw_only=True)
+    # KV cache block size in tokens (vLLM's --block-size). Set by the KV-cache
+    # estimator so the SWA reservation rounds to the same blocks the scheduler uses.
+    kv_block_size: int | None = field(default=None, kw_only=True)
+    # vLLM async scheduling. None follows vLLM's default (on when the release
+    # allows it). With the resolved backend version, the sliding-window capacity
+    # path uses this to choose one or two in-flight batches at PP=1.
+    async_scheduling: bool | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         validate_parallel_size("cp_size", self.cp_size)
@@ -192,6 +207,22 @@ class ModelConfig:
             type(self.dcp_size) is not int or self.dcp_size <= 0 or self.tp_size % self.dcp_size
         ):
             raise ValueError("dcp_size must be positive and divide tp_size")
+        if self.max_model_len is not None and (
+            isinstance(self.max_model_len, bool) or not isinstance(self.max_model_len, int) or self.max_model_len <= 0
+        ):
+            raise ValueError(f"max_model_len must be a positive integer, got {self.max_model_len!r}")
+        if self.max_num_batched_tokens is not None and (
+            isinstance(self.max_num_batched_tokens, bool)
+            or not isinstance(self.max_num_batched_tokens, int)
+            or self.max_num_batched_tokens <= 0
+        ):
+            raise ValueError(f"max_num_batched_tokens must be a positive integer, got {self.max_num_batched_tokens!r}")
+        if self.kv_block_size is not None and (
+            isinstance(self.kv_block_size, bool) or not isinstance(self.kv_block_size, int) or self.kv_block_size <= 0
+        ):
+            raise ValueError(f"kv_block_size must be a positive integer, got {self.kv_block_size!r}")
+        if self.async_scheduling is not None and not isinstance(self.async_scheduling, bool):
+            raise ValueError(f"async_scheduling must be a bool or None, got {self.async_scheduling!r}")
         self.moe_backend = normalize_kernel_backend(self.moe_backend, common.MoEBackend, "moe_backend")
         self.attention_backend = normalize_kernel_backend(
             self.attention_backend,

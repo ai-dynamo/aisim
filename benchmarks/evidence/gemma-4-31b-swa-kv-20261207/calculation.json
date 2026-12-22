@@ -1,0 +1,85 @@
+{
+  "title": "Reproducible AISim SlidingWindowSpec estimate record",
+  "repository": "ai-dynamo/aisim",
+  "git_revision": "1eddc43aaa4bfd444e9a91b3824fb940a9c4b94b",
+  "estimator_runtime": {
+    "python": "3.12",
+    "checkpoint": "nvidia/Gemma-4-31B-IT-NVFP4",
+    "backend": "vllm",
+    "backend_version": "0.32.0",
+    "api": "Gemma4MixModel.get_kvcache_batch_capacity / get_kvcache_max_tokens"
+  },
+  "estimate_inputs": {
+    "max_model_len": 262144,
+    "max_num_batched_tokens": 8192,
+    "kv_block_size": 16,
+    "kv_block_size_status": "assumption (not printed in vLLM startup logs)",
+    "kvcache_quant_mode": "bfloat16",
+    "kv_cache_dtype_status": "assumption for AISim estimate; logs print kv_cache_dtype=auto",
+    "tp_size": 1,
+    "max_batch_size_arg": 256,
+    "budget_gib": 103.92
+  },
+  "container_image": {
+    "status": "unavailable",
+    "note": "Original serving container digest was not retained with the startup logs."
+  },
+  "dataset_revision": {
+    "status": "n/a",
+    "note": "Capacity figures come from vLLM startup KV profiling, not a request dataset."
+  },
+  "raw_logs": [
+    {
+      "path": "gemma-4-31b-it-logs.txt",
+      "model": "google/gemma-4-31B-it",
+      "sha256": "6a1d29c833d456d2b4b6256fcc1097b093260d00396175b5cc3d7fcacccfe486",
+      "measured_available_kv_gib": 64.68,
+      "measured_gpu_kv_tokens": 626949,
+      "aisim_estimate_tokens_nvidia_geometry_proxy": 626971,
+      "residual_tokens": 22,
+      "residual_note": "Estimate uses packaged nvidia/Gemma-4-31B-IT-NVFP4 text geometry against the Google startup budget; not Google-checkpoint validation."
+    },
+    {
+      "path": "gemma-4-31b-it-nvfp4-logs.txt",
+      "model": "nvidia/Gemma-4-31B-IT-NVFP4",
+      "sha256": "5003b172eb2012d1381d33eddaff6f214f3d556459feb51be495ebebec9665e0",
+      "measured_available_kv_gib": 103.92,
+      "measured_gpu_kv_tokens": 1007303,
+      "aisim_estimate_tokens": 1007341,
+      "residual_tokens": 38
+    }
+  ],
+  "nvfp4_before_after_same_inputs": {
+    "checkpoint": "nvidia/Gemma-4-31B-IT-NVFP4",
+    "kvcache_quant_mode": "bfloat16",
+    "budget_gib": 103.92,
+    "max_model_len": 262144,
+    "max_num_batched_tokens": 8192,
+    "kv_block_size": 16,
+    "pre_change_idealized_get_kvcache_max_tokens": 1351860,
+    "revised_sliding_window_spec_get_kvcache_batch_capacity": 1007341,
+    "commands": [
+      "from aisim_core.sdk import common, config",
+      "from aisim_core.sdk.models import get_model",
+      "budget = 103.92 * (1 << 30)",
+      "base = dict(tp_size=1, pp_size=1, moe_tp_size=1, moe_ep_size=1, attention_dp_size=1, gemm_quant_mode=common.GEMMQuantMode.bfloat16, kvcache_quant_mode=common.KVCacheQuantMode.bfloat16, fmha_quant_mode=common.FMHAQuantMode.bfloat16, moe_quant_mode=common.MoEQuantMode.bfloat16)",
+      "pre = get_model('nvidia/Gemma-4-31B-IT-NVFP4', config.ModelConfig(**base), 'vllm', '0.32.0')",
+      "pre.get_kvcache_max_tokens(budget)  # -> 1351860  (idealized window-capped inverse; no SlidingWindowSpec)",
+      "rev = get_model('nvidia/Gemma-4-31B-IT-NVFP4', config.ModelConfig(**base, max_model_len=262144, max_num_batched_tokens=8192, kv_block_size=16), 'vllm', '0.32.0')",
+      "rev.get_kvcache_batch_capacity(budget, 256)  # -> 1007341"
+    ],
+    "vs_pr_table": {
+      "pr_table_old_estimate": 2389106,
+      "pr_table_new_estimate": 997237,
+      "explanation": "PR-table numbers came from ConfigIQ runs with a different available-KV budget/runtime than the measured 103.92 GiB startup log. The reproducible pair above holds checkpoint, BF16 KV, budget, context, batched tokens, and block size fixed; only the capacity path changes (idealized inverse → SlidingWindowSpec batch capacity)."
+    }
+  },
+  "reproduce_residuals": [
+    "from aisim_core.sdk import common, config",
+    "from aisim_core.sdk.models import get_model",
+    "cfg = config.ModelConfig(tp_size=1, pp_size=1, moe_tp_size=1, moe_ep_size=1, attention_dp_size=1, gemm_quant_mode=common.GEMMQuantMode.bfloat16, kvcache_quant_mode=common.KVCacheQuantMode.bfloat16, fmha_quant_mode=common.FMHAQuantMode.bfloat16, moe_quant_mode=common.MoEQuantMode.bfloat16, max_model_len=262144, max_num_batched_tokens=8192, kv_block_size=16)",
+    "model = get_model('nvidia/Gemma-4-31B-IT-NVFP4', cfg, 'vllm', '0.32.0')",
+    "model.get_kvcache_batch_capacity(64.68 * (1 << 30), 256)  # -> 626971 (NVIDIA geometry vs Google log budget)",
+    "model.get_kvcache_batch_capacity(103.92 * (1 << 30), 256)  # -> 1007341"
+  ]
+}

@@ -603,10 +603,22 @@ def _plan_documents(
             "self-benchmark generates and measures the feasible grid. Initialization and planning do not launch GPUs."
         )
     if request.fpm_profile is not None:
+        from aisim.config.engine import resolve_block_size
         from aisim_core.sdk.memory import estimate_kv_cache
 
         deployment = request.profile_deployment()
         scheduler = request.scheduler_limits()
+        # A linear profile's probe records the block replay uses. Grouped
+        # profiles, and linear profiles without that evidence, keep the
+        # framework default. Support planning is vLLM-only today (64);
+        # resolve_block_size also maps sglang→1 and trtllm→32 if framework
+        # support expands.
+        configured_block = None
+        if deployment.resources.cache_layout != "grouped":
+            observed = _probe_observed_resources(request)
+            if observed is not None:
+                configured_block = linear_block_size(observed)
+        kv_block_size = resolve_block_size(request.identity.framework, configured_block)
         capacity = None
         if deployment.resources.memory_ready:
             if memory_system_spec is not None:
@@ -638,6 +650,7 @@ def _plan_documents(
                 moe_ep_size=deployment.moe_ep,
                 fpm_profile=request.fpm_profile,
                 context_length=request.search.context_length,
+                kv_block_size=kv_block_size,
                 # Price memory against the exact hardware definition this plan saves. No operation-data lookup is
                 # needed when creating or verifying an FPM-only plan on an offline host.
                 gpu_memory_capacity_bytes_override=capacity,

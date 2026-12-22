@@ -2645,11 +2645,14 @@ fn aic_capacity_kwargs<'py>(
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     let kwargs = PyDict::new(py);
     kwargs.set_item("backend_version", config.resolved_backend_version())?;
+    // Scalar estimate_num_gpu_blocks accepts scheduler_block_size only; it
+    // forwards that value as kv_block_size into estimate_kv_cache.
     kwargs.set_item("scheduler_block_size", role.rank.block_size)?;
     kwargs.set_item("max_num_tokens", role.rank.max_num_batched_tokens)?;
     kwargs.set_item("max_batch_size", role.rank.max_num_seqs)?;
+    // max_model_len feeds vLLM SWA block-aligned capacity on the native path.
+    kwargs.set_item("context_length", role.rank.max_model_len)?;
     if config.fpm_profile.is_some() {
-        kwargs.set_item("context_length", role.rank.max_model_len)?;
         kwargs.set_item(
             "worker_type",
             match config
@@ -2714,6 +2717,11 @@ fn aic_capacity_kwargs<'py>(
         kwargs.set_item("nextn", config.nextn)?;
     }
     kwargs.set_item("systems_path", config.systems_path.as_deref())?;
+    // Omitted stays Python's default. An explicit rank value, including false,
+    // selects the sliding-window in-flight count.
+    if let Some(async_scheduling) = role.rank.async_scheduling {
+        kwargs.set_item("async_scheduling", async_scheduling)?;
+    }
     Ok(kwargs)
 }
 
@@ -2743,7 +2751,10 @@ fn estimate_aic_grouped_budget(
     let serialized = Python::attach(|py| -> PyResult<String> {
         let memory = PyModule::import(py, "aisim_core.sdk.memory")?;
         let kwargs = aic_capacity_kwargs(py, config, role)?;
+        // Grouped estimate_kv_cache has no scheduler block conversion; pass the
+        // rank block size as kv_block_size for native SlidingWindowSpec math.
         kwargs.del_item("scheduler_block_size")?;
+        kwargs.set_item("kv_block_size", role.rank.block_size)?;
         kwargs.set_item("context_length", role.rank.max_model_len)?;
         let budget = memory.getattr("estimate_kv_cache")?.call(
             (
@@ -8815,6 +8826,224 @@ mod tests {
     }
 
     #[test]
+    fn analytical_capacity_forwards_swa_context_and_block_size() {
+        pyo3::Python::initialize();
+        let mut role = aggregated_role(&ReplayEngineConfig::default());
+        role.rank.block_size = 64;
+        role.rank.max_model_len = Some(4096);
+        let config = aic_config();
+        assert!(config.fpm_profile.is_none());
+        Python::attach(|py| {
+            let kwargs = aic_capacity_kwargs(py, &config, &role).unwrap();
+            assert_eq!(
+                kwargs
+                    .get_item("scheduler_block_size")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<usize>()
+                    .unwrap(),
+                64
+            );
+            // Scalar estimate_num_gpu_blocks rejects unexpected kv_block_size.
+            assert!(kwargs.get_item("kv_block_size").unwrap().is_none());
+            assert_eq!(
+                kwargs
+                    .get_item("context_length")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<usize>()
+                    .unwrap(),
+                4096
+            );
+            assert!(kwargs.get_item("async_scheduling").unwrap().is_none());
+            role.rank.async_scheduling = Some(false);
+            let sync = aic_capacity_kwargs(py, &config, &role).unwrap();
+            assert_eq!(
+                sync.get_item("async_scheduling")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap(),
+                false
+            );
+
+            // The live scalar call must see async_scheduling=false. Missing
+            // optional Python deps in bare embed-python hosts are allowed; the
+            // Python unit suite covers the real estimate_num_gpu_blocks hop.
+            let result = py.import("aisim_core.sdk.memory").and_then(|memory| {
+                memory
+                    .getattr("estimate_num_gpu_blocks")?
+                    .call(("openai/gpt-oss-120b", "h200_sxm", "vllm"), Some(&sync))
+            });
+            match result {
+                Ok(_) => {}
+                Err(err) => {
+                    let message = err.to_string();
+                    assert!(
+                        !message.contains("unexpected keyword argument"),
+                        "scalar AIC kwargs must match estimate_num_gpu_blocks: {message}"
+                    );
+                    // Skip only when the embed host lacks optional Python deps.
+                    if message.contains("ModuleNotFoundError")
+                        || message.contains("No module named")
+                    {
+                        return;
+                    }
+                    // Missing export / AttributeError must fail the test; a
+                    // ValueError from estimation (e.g. absent perf DB) is OK.
+                    assert!(
+                        !message.contains("AttributeError"),
+                        "estimate_num_gpu_blocks must be exported: {message}"
+                    );
+                    assert!(
+                        message.contains("ValueError") || message.contains("unsupported"),
+                        "unexpected failure calling estimate_num_gpu_blocks: {message}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn grouped_budget_forwards_swa_kv_block_size_without_scheduler_block_size() {
+        // Call the production wrapper and capture kwargs at its Python boundary:
+        // kv_block_size from the rank, no scheduler_block_size. Restore the real
+        // estimator on every exit so parallel/later embed-python tests stay clean.
+        pyo3::Python::initialize();
+        let mut role = aggregated_role(&ReplayEngineConfig::default());
+        role.rank.block_size = 64;
+        role.rank.max_model_len = Some(4096);
+        let mut config = aic_config();
+        config.model = "openai/gpt-oss-120b".into();
+        config.system = "h200_sxm".into();
+        assert_eq!(config.backend, "vllm");
+        Python::attach(|py| {
+            let memory = match py.import("aisim_core.sdk.memory") {
+                Ok(module) => module,
+                Err(err) => {
+                    let message = err.to_string();
+                    if message.contains("ModuleNotFoundError")
+                        || message.contains("No module named")
+                    {
+                        return;
+                    }
+                    panic!("failed to import aisim_core.sdk.memory: {message}");
+                }
+            };
+            // Lazy attribute import can still fail when optional host deps
+            // (e.g. packaging) are absent; match the import skip above.
+            let original = match memory.getattr("estimate_kv_cache") {
+                Ok(function) => function,
+                Err(err) => {
+                    let message = err.to_string();
+                    if message.contains("ModuleNotFoundError")
+                        || message.contains("No module named")
+                    {
+                        return;
+                    }
+                    panic!("failed to load estimate_kv_cache: {message}");
+                }
+            };
+            let locals = PyDict::new(py);
+            // Pass the same dict as globals and locals so `capture` resolves
+            // `captured` in this namespace (function bodies use globals).
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+captured = {}
+def capture(*args, **kwargs):
+    captured.clear()
+    captured.update(kwargs)
+    return {
+        "total_gpu_capacity_bytes": 8 << 30,
+        "total_kv_size_bytes": 4 << 30,
+        "kv_size_per_token_bytes": None,
+        "total_kv_size_tokens": None,
+        "source": "profile",
+        "memory_breakdown": None,
+        "tolerance_adjusted": None,
+        "resource_provenance": "test",
+        "cache_layout": "grouped",
+        "cache_groups": [],
+        "request_peak_cache_bytes": 0,
+    }
+"#
+                ),
+                Some(&locals),
+                Some(&locals),
+            )
+            .unwrap();
+            let capture = locals.get_item("capture").unwrap().unwrap();
+            struct RestoreEstimate<'py> {
+                memory: Bound<'py, PyModule>,
+                original: Bound<'py, PyAny>,
+            }
+            impl Drop for RestoreEstimate<'_> {
+                fn drop(&mut self) {
+                    let _ = self.memory.setattr("estimate_kv_cache", &self.original);
+                }
+            }
+            memory.setattr("estimate_kv_cache", &capture).unwrap();
+            let _restore = RestoreEstimate {
+                memory: memory.clone(),
+                original,
+            };
+            let budget = estimate_aic_grouped_budget(&config, &role)
+                .expect("grouped budget wrapper should return the captured budget");
+            assert_eq!(budget.total_kv_size_bytes, 4 << 30);
+            assert_eq!(
+                budget.cache_layout,
+                crate::perfmodel::fpm::FpmCacheLayout::Grouped
+            );
+            let captured = locals
+                .get_item("captured")
+                .unwrap()
+                .unwrap()
+                .cast_into::<PyDict>()
+                .unwrap();
+            assert!(captured.get_item("scheduler_block_size").unwrap().is_none());
+            assert_eq!(
+                captured
+                    .get_item("kv_block_size")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<usize>()
+                    .unwrap(),
+                64
+            );
+            assert_eq!(
+                captured
+                    .get_item("context_length")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<usize>()
+                    .unwrap(),
+                4096
+            );
+            role.rank.async_scheduling = Some(false);
+            let budget = estimate_aic_grouped_budget(&config, &role)
+                .expect("grouped budget wrapper should forward async_scheduling");
+            assert_eq!(budget.total_kv_size_bytes, 4 << 30);
+            let captured = locals
+                .get_item("captured")
+                .unwrap()
+                .unwrap()
+                .cast_into::<PyDict>()
+                .unwrap();
+            assert_eq!(
+                captured
+                    .get_item("async_scheduling")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap(),
+                false
+            );
+            assert!(captured.get_item("scheduler_block_size").unwrap().is_none());
+        });
+    }
+
+    #[test]
     fn measured_profile_capacity_forwards_depth_without_changing_analytical_defaults() {
         pyo3::Python::initialize();
         let role = aggregated_role(&ReplayEngineConfig::default());
@@ -8960,6 +9189,18 @@ mod tests {
             );
             assert_eq!(role.rank.aic_nextn, Some(3));
             assert_eq!(role.rank.async_scheduling, Some(false));
+            Python::attach(|py| {
+                let kwargs = aic_capacity_kwargs(py, &aic_config(), &role).unwrap();
+                assert_eq!(
+                    kwargs
+                        .get_item("async_scheduling")
+                        .unwrap()
+                        .unwrap()
+                        .extract::<bool>()
+                        .unwrap(),
+                    false
+                );
+            });
             assert_eq!(
                 crate::engine::normalize_conditional_accept_rates(
                     3,
