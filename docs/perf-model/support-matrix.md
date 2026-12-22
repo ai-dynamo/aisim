@@ -160,12 +160,16 @@ builder cannot express the requested identity; it does not authorize probing a
 simpler topology. Missing data, incompatible configurations, build failures,
 and query failures remain distinct.
 
-A checked-in aggregate row retained from an earlier source identity whose
-model/system/backend/version combination the current support-matrix generator no
-longer enumerates is published as `NON_CURRENT`. It keeps its source SHA and
-diagnostic, but the page never presents it as a current result or derives `PASS`
-from it; regenerating that shard under a current source identity replaces the
-status.
+`NON_CURRENT` marks a checked-in aggregate row whose recorded result predates a
+fix and awaits regeneration. The producer never emits it; a maintainer restatuses
+the row in the checked-in CSV. The row keeps its source SHA and diagnostic, but
+the page never presents it as a current result or derives `PASS` from it, and
+regenerating that shard under a current source identity replaces the status. At
+present exactly three `a100_sxm` rows for `nvidia/Gemma-4-31B-IT-NVFP4` carry it:
+they recorded a dense Gemma 4 expert-parallelism rejection that the classifier no
+longer produces. The mark lives in the checked-in CSVs, which feed pull-request
+previews; the deployed page is built from qualified nightly artifacts, so it
+changes when an artifact regenerated under the current classifier is published.
 
 GLM-5.3-Flash build-time rejections of unsupported parallelism, non-native
 checkpoint precision, or backends outside vLLM/SGLang are `SDK_UNREPRESENTABLE`.

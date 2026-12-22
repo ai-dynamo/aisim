@@ -26,9 +26,10 @@ from tools.support_matrix.fpe_support_matrix import (
 )
 
 STATUS_FAIL = "FAIL"
-# A row retained from an earlier source identity whose combination the current
-# support-matrix generator no longer enumerates. It is not a current support
-# result: the page shows it separately and never advertises it as supported.
+# A checked-in row whose recorded result predates a fix and awaits regeneration.
+# This module never emits it: a maintainer restatuses the row. It is not a
+# current support result, so the page shows it separately and never advertises
+# it as supported.
 STATUS_NON_CURRENT = "NON_CURRENT"
 WEB_STATUSES = frozenset(
     {

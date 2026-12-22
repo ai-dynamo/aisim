@@ -409,8 +409,12 @@ is a current support statement:
   `l40s` 13, `rtx_pro_6000_server` 12. Three of them are still enumerated by
   the current matrix (`a100_sxm` with `sglang` 0.5.10, `trtllm` 1.0.0 and
   `vllm` 0.14.0), and all three carry the dense rejection text; none reports
-  `BUILD_FAILED`. This branch marks exactly those three rows `NON_CURRENT`, so
-  the page no longer presents their rejection as a current result. The
+  `BUILD_FAILED`. This branch marks exactly those three rows `NON_CURRENT` in
+  the checked-in `a100_sxm.csv`, so PR previews, which build from the repository
+  CSVs, no longer present their rejection as a current result. The deployed page
+  is built from qualified nightly artifacts (`prepare_fpe_pages.py`), which the
+  generator produces and which never carry `NON_CURRENT`; it changes only when a
+  qualified artifact regenerated under this classifier is published. The
   remaining 100 belong to combinations the generator no longer offers and stay
   `FAIL` pending the campaign refresh.
 
@@ -463,7 +467,7 @@ claiming the matrices are current.
    `moe_ep_size > 1`, and that no probe plan carries an expert-parallel topology
    or records the dense diagnostic. It inspects the generator's plans, not the
    checked-in `ErrMsg`. Two artifact checks accompany it:
-   `test_fpe_matrix_marks_retired_dense_gemma4_rows_non_current` fails when a
+   `test_fpe_matrix_marks_stale_dense_gemma4_rows_non_current` fails when a
    currently enumerated row reports the dense rejection without
    `NON_CURRENT`, and
    `test_fpe_matrix_marks_every_current_dense_gemma4_row_non_current` pins that
@@ -548,6 +552,7 @@ claiming the matrices are current.
 | `test_estimate_kv_cache_rechecks_the_dense_gemma4_rule_on_the_fallback_path` / `..._against_the_priced_geometry` | a transient metadata read cannot let dense `moe_ep_size>1` reach the naive estimator |
 | `test_kv_preflight_respects_offline_checkpoint_policy` / `test_kv_preflight_rejects_dense_gemma4_expert_parallelism_without_downloads` / `test_kv_fallback_downloads_checkpoint_metadata_when_enabled` / `test_kv_native_remote_checkpoint_loading_stays_after_database` / `test_kv_checkpoint_policy_preserves_gemma4_validation` | the preflight never reads metadata or opens a transport when downloads are disabled and no offline copy exists, bundled metadata still rejects dense expert parallelism, and an opted-in caller keeps remote loading |
 | `test_raw_routed_probe_reduces_a_deepseek_v3_decoder_to_its_routed_layers` / `test_raw_routed_probe_keeps_routed_for_malformed_layer_routing` | the raw probe applies the fallback's per-layer DeepSeek V3 routing reduction, and keeps the conservative routed answer when the routing declaration is not the integer stride it reads |
+| `test_raw_routed_probe_applies_the_fallback_layer_default` / `test_raw_routed_probe_applies_the_fallback_first_k_default` / `test_raw_routed_probe_keeps_the_width_gate_for_routed_layers_after_defaults` | through `estimate_kv_cache` at TP2 with omitted widths, the probe applies the constructor's geometry defaults (61 layers, `first_k_dense_replace=3`) exactly as the fallback does, with an explicit-61 control and a routed control; the first two fail on the previous probe |
 | `test_dense_gemma4_producer_configs_are_expert_parallel_free` / `test_routed_gemma4_producer_configs_keep_expert_parallel_shapes` | the generator producer path enumerates pure TP/DP shapes for the dense checkpoint and keeps the routed branch |
 | `test_generator_model_facts_follow_the_classification` | the rule-engine input is `False` dense / `True` routed |
 | `test_gemma4_hardware_facts_follow_the_expert_configuration` | real `resolve_model_hardware` on the `gb300` spec: dense is `is_moe=False, mla=False, enable_wideep=False, num_experts=0`; routed is `True, True, False, 128` |
@@ -556,10 +561,11 @@ claiming the matrices are current.
 | `test_dense_gemma4_recommendation_excludes_expert_parallel_shapes` | `parallel_configs_for` offers no `moe_ep>1` shape and still offers a pure-TP shape above `tp=1` |
 | `test_no_current_cli_matrix_row_records_the_dense_gemma4_rejection` and its two companions | the CLI artifact guard, its non-vacuity check and its Gemma 4 specificity |
 | `test_fpe_generator_plans_no_expert_parallelism_for_a_dense_gemma4` and its two negative controls | the FPE artifact guard and its negative controls |
-| `test_fpe_matrix_marks_retired_dense_gemma4_rows_non_current` and `test_fpe_matrix_marks_every_current_dense_gemma4_row_non_current` | current FPE rows never present the rejection as current; the three retained combinations are pinned |
+| `test_fpe_matrix_marks_stale_dense_gemma4_rows_non_current` and `test_fpe_matrix_marks_every_current_dense_gemma4_row_non_current` | current FPE rows never present the rejection as current; the three retained combinations are pinned |
 | `test_web_status_contract_matches_the_aggregate_producer` and `test_non_current_row_status_is_accepted` | the pages consumer accepts exactly the aggregate schema's statuses, including `NON_CURRENT` |
 | `dense_gemma4_expert_parallelism_is_not_fallback_safe` (Rust) | the bridge's `InvalidEngineConfig` mapping is not fallback-safe |
 | `routed_gemma4_omitted_moe_pair_maps_to_bad_config` (Rust) | an omitted routed pair maps to terminal `BadConfig` |
+| `runtime_checkpoint_distinguishes_an_omitted_moe_pair_from_explicit_one_by_one` (Rust) | a learned checkpoint saved with an omitted MoE pair does not load under explicit `1, 1` and the reverse, with a same-identity control load; backs the omit-the-pair guidance in `fpm-self-service/e2e-gbdt.md` |
 
 ## Limitations
 

@@ -107,12 +107,12 @@ def test_fpe_generator_plans_no_expert_parallelism_for_a_dense_gemma4():
     )
 
 
-def test_fpe_matrix_marks_retired_dense_gemma4_rows_non_current():
-    """No retained row may present the dense rejection as a current result.
+def test_fpe_matrix_marks_stale_dense_gemma4_rows_non_current():
+    """No row may present the stale dense rejection as a current result.
 
-    A row from an earlier source identity stays until its whole shard is
-    re-collected under the current generator; ``NON_CURRENT`` records that
-    lifecycle the same way the page does not advertise it.
+    A checked-in row stays until its whole shard is re-collected under the
+    current generator. Until then ``NON_CURRENT`` keeps the page from showing the
+    rejection the classifier no longer produces.
     """
     from tools.support_matrix.build_fpe_support_matrix import STATUS_NON_CURRENT
 
