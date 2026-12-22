@@ -3678,6 +3678,14 @@ Upstream license: https://github.com/vllm-project/vllm/blob/418af607309d819bf091
 Modified by NVIDIA to describe the configuration and resident weights without
 building layers; no GPU implementation or measured timing is copied.
 
+Its vLLM operation graph adapts vLLM `v0.34.1rc0` at immutable commit
+`f2f9edcac30d128bc090a3c032e4ba125716a641`: `nvidia/model.py`, `mtp.py`,
+`moe/runner.py` and `moe/flashinfer.py` (projections, kernel choice and
+collectives), from https://github.com/vllm-project/vllm/tree/f2f9edcac30d128bc090a3c032e4ba125716a641/vllm/models/nemotron_shortcut
+under https://github.com/vllm-project/vllm/blob/f2f9edcac30d128bc090a3c032e4ba125716a641/LICENSE.
+Modified by NVIDIA to list the operations a forward pass runs; no GPU
+implementation or measured timing is copied.
+
 <!-- BEGIN native wheel notices -->
 ## Native wheel dependencies
 

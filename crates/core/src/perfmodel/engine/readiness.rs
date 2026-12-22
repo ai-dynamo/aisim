@@ -613,17 +613,20 @@ impl Availability<'_> {
             _ => {}
         }
         match op {
-            NvsaContext(_) | NvsaGeneration(_)
+            // No empirical estimate: refuse op_level only, so auto still tries the
+            // fitted estimators, as for the silicon-only families above.
+            NvsaContext(_) | NvsaGeneration(_) | Gdp(_)
                 if self.db.database_mode == DatabaseMode::Empirical =>
             {
-                Err(AicError::EmpiricalNotImplemented("NVSA".into()))
+                Err(AicError::UnsupportedModel(format!(
+                    "{} has no empirical estimate; {:?} is unsupported",
+                    op.name(),
+                    self.db.database_mode,
+                )))
             }
             NvsaContext(_) => self.any(&["nvsa_context_module_perf.parquet"]),
             NvsaGeneration(_) => self.any(&["nvsa_generation_module_perf.parquet"]),
             Gdp(o) => {
-                if self.db.database_mode == DatabaseMode::Empirical {
-                    return Err(AicError::EmpiricalNotImplemented("GDP".into()));
-                }
                 if self.db.state_space.gdp_has_kernel(
                     &o.kernel_source,
                     &o.phase,
