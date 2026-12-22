@@ -482,9 +482,9 @@ fn ensure_consistent_work(work: &RankWork) -> anyhow::Result<()> {
 }
 
 impl EngineCore {
-    pub(crate) fn prepare_group_pass(&mut self, wave_step: u64) {
+    pub(crate) fn prepare_group_pass(&mut self, wave_step: u64, now_ms: f64) {
         match self {
-            Self::Sglang(core) => core.prepare_group_pass(wave_step),
+            Self::Sglang(core) => core.prepare_group_pass(wave_step, now_ms),
             Self::Vllm(core) => core.begin_group_pass(),
             Self::Custom(_) => {}
         }

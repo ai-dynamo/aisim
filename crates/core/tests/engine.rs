@@ -1090,6 +1090,160 @@ fn sglang_interval_does_not_hide_an_impossible_request_after_countdown() {
     assert_eq!(rejected.first_admit_ms, None);
 }
 
+// Independently authored scheduling sequences for SGLang v0.5.23's
+// `SchedulerRecvSkipper` (`--scheduler-recv-interval`), see
+// https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler_components/recv_skipper.py
+// No upstream implementation or tests are copied.
+fn sglang_recv_engine(interval: usize, dp_size: u32) -> Engine {
+    let mut config = sglang_interval_config(0);
+    config.sglang.scheduler_recv_interval = interval;
+    sglang_interval_engine(config, dp_size)
+}
+
+#[test]
+fn sglang_recv_interval_counts_the_dp_groups_synchronized_rounds() {
+    // Rank 0 prefills in round 0 and then decodes; rank 1 has no work. The
+    // prefill makes round 1 receive, and ten group decode rounds later round
+    // 11 receives again on every rank, also on the rank that only idled.
+    for (after, expected) in [(0, 1), (3, 11), (11, 21)] {
+        for (interval, expected) in [(10, expected), (1, after + 1)] {
+            let mut engine = sglang_recv_engine(interval, 2);
+            let mut now_ms = 0.0;
+            submit_interval_request(&mut engine, 0, 1, 4, 64, now_ms);
+            let mut admitted = None;
+            for round in 0..32 {
+                let step = step_interval_engine(&mut engine, &mut now_ms);
+                if step.ranks[1].forward_pass_metrics.num_prefill_requests == 1 {
+                    admitted = Some(round);
+                    break;
+                }
+                assert_interval_work(&step, 0, u32::from(round == 0), u32::from(round > 0));
+                if round == after {
+                    submit_interval_request(&mut engine, 1, 2, 4, 1, now_ms);
+                }
+            }
+            assert_eq!(
+                admitted,
+                Some(expected),
+                "interval {interval}, arrival after round {after}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sglang_recv_interval_reads_at_once_after_the_whole_dp_group_drains() {
+    let mut engine = sglang_recv_engine(10, 2);
+    let mut now_ms = 0.0;
+    submit_interval_request(&mut engine, 0, 1, 4, 3, now_ms);
+    while engine.is_ready() {
+        step_interval_engine(&mut engine, &mut now_ms);
+    }
+    assert!(engine.is_drained());
+    now_ms += 50.0;
+    submit_interval_request(&mut engine, 1, 2, 4, 1, now_ms);
+    let next = step_interval_engine(&mut engine, &mut now_ms);
+    assert_interval_work(&next, 1, 1, 0);
+}
+
+#[test]
+fn sglang_recv_interval_cancels_an_unread_request_mid_pass_exactly_once() {
+    let mut engine = sglang_recv_engine(10, 1);
+    let mut now_ms = 0.0;
+    submit_interval_request(&mut engine, 0, 1, 4, 8, now_ms);
+    for _ in 0..3 {
+        step_interval_engine(&mut engine, &mut now_ms);
+    }
+    // Submitted and cancelled while a decode pass is in flight: the skipper
+    // has not read it, so it owns no KV and leaves no output.
+    let started = engine.execute_pass(now_ms).unwrap().unwrap();
+    let unread = Uuid::from_u128(2);
+    submit_interval_request(&mut engine, 0, 2, 4, 4, now_ms + 0.5);
+    let cancel = |engine: &mut Engine| {
+        engine
+            .apply_command_effects(
+                SchedulerCommand::new(
+                    0,
+                    Command::CancelRequest {
+                        request_id: unread,
+                        discard_pending_output: false,
+                    },
+                ),
+                now_ms + 0.5,
+            )
+            .unwrap()
+            .by_rank
+            .remove(0)
+            .effects
+    };
+    let cancelled = cancel(&mut engine);
+    assert_eq!(cancelled.retired_requests, vec![unread]);
+    assert!(!cancelled.suppressed_pending_output);
+    let repeated = cancel(&mut engine);
+    assert!(repeated.retired_requests.is_empty());
+    engine
+        .complete_pass(started.pass_id, started.end_ms)
+        .unwrap();
+    now_ms = started.end_ms;
+
+    let mut outputs = Vec::new();
+    while engine.is_ready() {
+        let round = step_interval_engine(&mut engine, &mut now_ms);
+        assert_eq!(round.ranks[0].forward_pass_metrics.num_prefill_requests, 0);
+        outputs.extend(
+            round.ranks[0]
+                .outputs
+                .iter()
+                .map(|output| output.request_id),
+        );
+    }
+    assert!(engine.is_drained());
+    assert!(!outputs.contains(&unread));
+}
+
+#[test]
+fn sglang_recv_interval_replay_receives_and_completes_every_arrival() {
+    // `late` arrives during the first request's decode and is still unread
+    // when that request finishes at 12 ms. The loop then has no batch and
+    // reads it at once; the replay driver must not stop at that effect-free
+    // zero-time pass. `idle` reaches a scheduler without work.
+    let replay = |interval: usize| {
+        let mut config = engine_config(TimingModelConfig::Fixed {
+            prefill_ms: 10.0,
+            decode_ms: 1.0,
+        });
+        config.rank.backend = Backend::Sglang;
+        config.rank.sglang.scheduler_recv_interval = interval;
+        let mut replay = spec(config);
+        replay.requests = vec![
+            request("first", 0.0, 4, 3),
+            request("late", 10.5, 4, 2),
+            request("idle", 40.0, 4, 2),
+        ];
+        replay
+    };
+    let admitted = |report: &ReplayReport, id: &str| {
+        report
+            .per_request
+            .iter()
+            .find(|request| request.request_id.as_deref() == Some(id))
+            .unwrap()
+            .first_admit_ms
+    };
+    let every = run_canonical_engine_replay(replay(1));
+    let skipped = run_canonical_engine_replay(replay(10));
+    assert_deterministic(&skipped, &run_canonical_engine_replay(replay(10)));
+    for report in [&every, &skipped] {
+        assert_eq!(report.request_counts.completed_requests, 3);
+        assert_eq!(report.request_counts.total_output_tokens, 7);
+        assert_eq!(report.per_request.len(), 3);
+    }
+    assert_eq!(admitted(&every, "late"), Some(11.0));
+    assert_eq!(admitted(&skipped, "late"), Some(12.0));
+    assert_eq!(admitted(&every, "idle"), Some(40.0));
+    assert_eq!(admitted(&skipped, "idle"), Some(40.0));
+}
+
 #[test]
 fn native_execution_descriptor_round_trips_external_provider_config() {
     let config = engine_config(TimingModelConfig::External {

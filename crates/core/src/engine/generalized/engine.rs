@@ -278,7 +278,7 @@ impl<C: RankEngine> GeneralizedMockerEngine<C> {
         let mut started = Vec::with_capacity(self.ranks.len());
         let mut pending = Vec::with_capacity(self.ranks.len());
         for rank in &mut self.ranks {
-            rank.prepare_group_pass(wave_step, self.dp_size);
+            rank.prepare_group_pass(wave_step, self.dp_size, now_ms);
         }
         if self.adp_balance.is_some()
             && let Some(statuses) = self
