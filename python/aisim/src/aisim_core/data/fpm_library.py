@@ -38,7 +38,7 @@ from aisim_core.fpm_profile import FpmDeploymentProfile, FpmResourceProfile
 
 LIBRARY_SCHEMA_NAME = "aic_fpm_forward_perf"
 LIBRARY_SCHEMA_ID = "aic_fpm_forward_perf/v6"
-SUPPORTED_LIBRARY_VERSIONS = (6, 7)
+SUPPORTED_LIBRARY_VERSIONS = (6, 7, 8)
 LIBRARY_SCHEMA_IDS = tuple(f"{LIBRARY_SCHEMA_NAME}/v{version}" for version in SUPPORTED_LIBRARY_VERSIONS)
 LIBRARY_FILE = "fpm_forward_perf.parquet"
 METADATA_FILE = "fpm_forward_perf.metadata.json"
@@ -58,6 +58,18 @@ NATIVE_MEDIAN_POLICIES = {
     ),
 }
 NATIVE_CUDA_POLICIES = {"vllm_native_fpm_model_step_cuda_v1", "vllm_native_ar_model_step_cuda_v1"}
+# Schema-8 policies are bound to the backend that produced the measured power window.
+POWER_WINDOW_POLICY = "dynamo_native_single_sample_power_window_v1"
+PowerWindowPolicy = Literal[
+    "dynamo_native_single_sample_power_window_v1",
+    "sglbench_single_sample_power_window_v1",
+    "trtllm_observer_single_sample_power_window_v1",
+]
+POWER_WINDOW_BACKENDS = {
+    POWER_WINDOW_POLICY: "vllm",
+    "sglbench_single_sample_power_window_v1": "sglang",
+    "trtllm_observer_single_sample_power_window_v1": "trtllm",
+}
 ROLE_LEGACY_MANIFEST = "legacy-configuration-manifest"
 PREDICTION_ROLES = (ROLE_LIBRARY, ROLE_METADATA)
 EVALUATION_ROLES = ("measurement-data", "measurement-manifest", "measurement-provenance")
@@ -214,6 +226,38 @@ class FpmLibraryMetadataV7(FpmLibraryMetadata):
         return self
 
 
+def _v8_power_schema(schema: dict[str, Any]) -> None:
+    schema["allOf"] = [
+        {
+            "if": {"required": ["measurement_policy"], "properties": {"measurement_policy": {"const": policy}}},
+            "then": {"required": ["backend"], "properties": {"backend": {"const": backend}}},
+        }
+        for policy, backend in POWER_WINDOW_BACKENDS.items()
+    ]
+
+
+class FpmLibraryMetadataV8(FpmLibraryMetadata):
+    """Schema 8 adds measured GPU power to a schema-7 pair; the sidecar gains no field of its own.
+
+    Each power-window policy is bound to its producer backend. The table must carry a nullable float64
+    ``power_w`` column (see ``FpmLibraryRowV8``).
+    """
+
+    model_config = ConfigDict(json_schema_extra=_v8_power_schema)
+
+    schema_version: Literal[8] = Field(description="Library schema version with measured GPU power.")
+    coordinate_system: Literal["iteration_totals_balanced_v1"]
+    measurement_policy: PowerWindowPolicy
+    system: str
+    backend: Literal["vllm", "sglang", "trtllm"]
+    backend_version: str
+
+    @model_validator(mode="after")
+    def _power_policy(self):
+        check_effective_measurement_policy(self.model_dump())
+        return self
+
+
 class FpmLibraryRow(BaseModel):
     """Notes for one row of ``fpm_forward_perf.parquet`` (``aic_fpm_forward_perf/v6``).
 
@@ -272,6 +316,36 @@ class FpmLibraryRowV7(FpmLibraryRow):
 
 NATIVE_REQUIRED_COLUMNS_V7 = tuple(
     name for name, field_info in FpmLibraryRowV7.model_fields.items() if field_info.is_required()
+)
+
+
+class FpmLibraryRowV8(FpmLibraryRowV7):
+    """Schema-8 columns: every row names the power-window policy and carries ``power_w``.
+
+    ``power_w`` is the mean power of one GPU over the row's power window, averaged across the topology's GPUs,
+    in watts. The column is always present (Parquet DOUBLE); ``null`` means the point has no power, and every
+    non-null value is finite and greater than zero. Power is never derived from latency, TDP or power limits.
+    """
+
+    model_config = ConfigDict(json_schema_extra=_v8_power_schema)
+
+    measurement_policy: PowerWindowPolicy
+    power_w: float | None = Field(
+        gt=0,
+        strict=True,
+        allow_inf_nan=False,
+        description="Mean per-GPU power over the power window in watts; null when absent.",
+    )
+
+    @model_validator(mode="after")
+    def _power_policy(self):
+        if self.backend != POWER_WINDOW_BACKENDS[self.measurement_policy]:
+            raise ValueError("FPM schema-8 power-window policy must match its producer backend")
+        return self
+
+
+NATIVE_REQUIRED_COLUMNS_V8 = tuple(
+    name for name, field_info in FpmLibraryRowV8.model_fields.items() if field_info.is_required()
 )
 
 
@@ -353,15 +427,11 @@ def read_library_metadata(path: Path) -> dict[str, Any]:
     version = raw.get("schema_version")
     if raw.get("schema_name") != LIBRARY_SCHEMA_NAME:
         raise FpmContractError(f"FPM sidecar {path} is not an {LIBRARY_SCHEMA_NAME} sidecar")
-    if type(version) is int and version >= 8:
-        raise FpmContractError(
-            f"FPM library schema v{version} is not supported yet (supported: v6, v7); "
-            "v8 library support is a planned follow-up"
-        )
     if type(version) is not int or version not in SUPPORTED_LIBRARY_VERSIONS:
-        raise FpmContractError(f"unsupported FPM library schema version {version!r}; supported: v6, v7")
+        raise FpmContractError(f"unsupported FPM library schema version {version!r}; supported: v6, v7, v8")
+    model = {7: FpmLibraryMetadataV7, 8: FpmLibraryMetadataV8}.get(version, FpmLibraryMetadata)
     try:
-        (FpmLibraryMetadataV7 if version == 7 else FpmLibraryMetadata).model_validate(raw)
+        model.model_validate(raw)
     except ValidationError as exc:
         raise FpmContractError(f"invalid FPM sidecar {path}: {_first_error(exc)}") from exc
     return raw
@@ -396,6 +466,13 @@ def check_effective_measurement_policy(
         if expected is not None and declared != expected:
             raise FpmContractError(f"FPM sidecar {name} {declared!r} differs from the requested {expected!r}")
     policy = metadata["measurement_policy"]
+    if not isinstance(policy, str):
+        raise FpmContractError("FPM sidecar measurement_policy must be a string")
+    if metadata.get("schema_version") == 8:
+        if policy not in POWER_WINDOW_BACKENDS or metadata["backend"] != POWER_WINDOW_BACKENDS[policy]:
+            raise FpmContractError("FPM schema-8 power-window policy must match its producer backend")
+    elif policy in POWER_WINDOW_BACKENDS:
+        raise FpmContractError("FPM power-window policy requires schema 8")
     if policy in NATIVE_MEDIAN_POLICIES:
         if metadata["backend"] != NATIVE_MEDIAN_POLICIES[policy][0]:
             raise FpmContractError(f"FPM median policy {policy!r} requires its native backend")
