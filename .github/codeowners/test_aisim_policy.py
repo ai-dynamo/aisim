@@ -235,7 +235,7 @@ def test_fast_and_full_ci_keep_their_cost_boundary() -> None:
     assert fast_config["on"]["push"]["branches"] == full_config["on"]["push"]["branches"]
     prerequisite = full_config["jobs"]["fast-ci"]
     assert prerequisite["name"] == "Require Fast CI"
-    assert prerequisite["needs"] == "verify-target"
+    assert prerequisite["needs"] == ["verify-target", "review-gate"]
     assert prerequisite["permissions"] == {"contents": "read", "actions": "read"}
     assert "uses" not in prerequisite
     prerequisite_steps = [
@@ -244,8 +244,16 @@ def test_fast_and_full_ci_keep_their_cost_boundary() -> None:
     assert len(prerequisite_steps) == 1
     assert prerequisite_steps[0]["env"]["GH_TOKEN"] == "${{ github.token }}"
     for job_id, job in full_config["jobs"].items():
-        if job_id not in {"verify-target", "select-full-ci", "fast-ci", "stage-application-wheel"}:
+        if job_id not in {"verify-target", "review-gate", "select-full-ci", "fast-ci", "stage-application-wheel"}:
             assert "fast-ci" in job["needs"], job_id
+    review_hold = full_config["jobs"]["review-gate"]
+    assert review_hold["name"] == "Require Settled Review"
+    assert review_hold["needs"] == "verify-target"
+    assert review_hold["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert "uses" not in review_hold
+    assert [step["run"] for step in review_hold["steps"] if "run" in step] == [
+        "python3 scripts/ci/review_gate.py check"
+    ]
     assert "uses: ./.github/workflows/validate-platform-wheels.yml" in full
     assert "uses: ./.github/workflows/collector-check.yml" in full
     assert "uses: ./.github/workflows/prediction-regression-gate.yml" in full
@@ -314,6 +322,7 @@ def test_fast_and_full_ci_keep_their_cost_boundary() -> None:
     assert full_readiness["if"] == "${{ always() }}"
     assert set(full_readiness["needs"]) == {
         "verify-target",
+        "review-gate",
         "select-full-ci",
         "op-latency-data",
         "application-test-wheel",
