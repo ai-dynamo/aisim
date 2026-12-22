@@ -654,6 +654,15 @@ workers. Rejected: `recommend`, decode workers, other speculation, a
 [state cache](#hybrid-g2), `kvcr`, and a `host_offload.connector` other than
 `offloading_v0_24`.
 
+A restore that evicts G2 blocks can change what an earlier lookup found for a
+request that is still waiting. vLLM repeats every waiting lookup at each engine
+step. When a restore evicts a block that the lookup of its own request counted,
+replay repeats the waiting lookups of the rank that started it 1 ms later
+(vLLM's sleep after an empty step), or when the pass its worker is then running
+ends. A request that loses blocks to another request's restore, on its own rank
+or on another rank of the same `cluster_shared` G2 pool, still waits for a
+transfer to complete.
+
 When a request's prefix is larger than G2 can hold, restores can keep evicting
 each other. If the rank makes no progress for 1,024 consecutive restore rounds,
 the request recomputes the missing part instead. Each time this happens
