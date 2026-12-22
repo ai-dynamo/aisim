@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from aisim.config import CorePredictionConfig, CoreRecommendationConfig
 from aisim.config.common import load_config_with_text, split_config_sections
 from aisim.config.engine import (
+    AttentionDpBalanceConfig,
     EngineRecommendationConfig,
     EstimatorPolicyConfig,
     HostWorkerPredictionConfig,
@@ -700,6 +701,59 @@ def test_trtllm_async_scheduling_compiles_to_the_shared_rank_field(value) -> Non
         assert "async_scheduling" not in payload
     else:
         assert payload["async_scheduling"] is value
+
+
+def test_attention_dp_balance_rejects_zero_timeout_and_afd_workers() -> None:
+    with pytest.raises(ValidationError, match="timeout_iters"):
+        AttentionDpBalanceConfig(timeout_iters=0)
+
+    engine = _engine()
+    engine["backend"] = "trtllm"
+    engine["workers"]["aggregated"] = {
+        "type": "afd",
+        "afd": {"n_a_nodes": 1, "n_f_nodes": 1, "tp_a": 1, "a_batch_size": 8},
+        "scheduler": {"attention_dp_balance": {}},
+    }
+    with pytest.raises(ValidationError, match="AFD uses the SGLang scheduler"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_attention_dp_balance_compiles_for_trtllm_and_rejects_other_backends() -> None:
+    from aisim.compiler import _worker_engine_args
+
+    engine = _engine()
+    engine["backend"] = "trtllm"
+    engine["workers"]["aggregated"] = {
+        "parallelism": {"attention_data": 2},
+        "scheduler": {"attention_dp_balance": {"timeout_iters": 7, "batching_wait_iters": 2}},
+    }
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    config = CorePredictionConfig.model_validate(config.model_dump(mode="json"))
+    worker = config.engine.workers.aggregated
+    payload = _worker_engine_args(config.engine, worker, "aggregated", transfer_bytes_per_token=None)
+    assert payload["attention_dp_balance"] == {"timeout_iters": 7, "batching_wait_iters": 2}
+
+    engine["workers"]["aggregated"]["scheduler"]["attention_dp_balance"] = {}
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    worker = config.engine.workers.aggregated
+    payload = _worker_engine_args(config.engine, worker, "aggregated", transfer_bytes_per_token=None)
+    assert payload["attention_dp_balance"] == {"timeout_iters": 50, "batching_wait_iters": 0}
+
+    engine["backend"] = "vllm"
+    with pytest.raises(ValidationError, match="attention_dp_balance.*backend=trtllm"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+    for role in ("prefill", "decode"):
+        engine = _engine()
+        engine["backend"] = "trtllm"
+        engine["mode"] = "disaggregated"
+        engine["workers"] = {
+            "prefill": {},
+            "decode": {},
+        }
+        engine["workers"][role]["scheduler"] = {"attention_dp_balance": {}}
+        with pytest.raises(ValidationError, match="attention_dp_balance is supported only for aggregated workers"):
+            CorePredictionConfig.model_validate({"engine": engine})
 
 
 def test_trtllm_adp_placement_is_aggregated_trtllm_only() -> None:
@@ -1538,6 +1592,70 @@ def test_strict_sla_is_public_and_lowers_to_sweeper_goal() -> None:
 
     with pytest.raises(ValidationError):
         CoreRecommendationConfig.model_validate({**base, "optimization": {"strict_sla": "true"}})
+
+
+def _pareto_recommendation(optimization: dict, **sections) -> CoreRecommendationConfig:
+    engine = {**_engine(), "mode": "aggregated", "context_length": 4096}
+    return CoreRecommendationConfig.model_validate({"engine": engine, "optimization": optimization, **sections})
+
+
+def test_pareto_objectives_are_public_and_lower_to_sweeper_goal() -> None:
+    from aisim.aiperf_metrics import AIPerfMetric
+    from aisim.sweeper.config import OptimizationTarget
+
+    default = recommendation_to_sweeper(_pareto_recommendation({"target": "pareto"})).goal
+    assert default.pareto_objectives is None
+    assert default.resolved_pareto_objectives == [
+        OptimizationTarget.THROUGHPUT_PER_GPU,
+        OptimizationTarget.THROUGHPUT_PER_USER,
+    ]
+
+    # Total tokens per GPU against the slow tail of token gaps, in the listed order.
+    public = _pareto_recommendation(
+        {"target": "pareto", "pareto_objectives": ["total_throughput_per_gpu", "inter_token_latency.p90"]}
+    )
+    lowered = recommendation_to_sweeper(public).goal
+    assert lowered.resolved_pareto_objectives == [
+        OptimizationTarget.TOTAL_THROUGHPUT_PER_GPU,
+        AIPerfMetric("inter_token_latency.p90"),
+    ]
+    assert [objective.maximize for objective in lowered.resolved_pareto_objectives] == [True, False]
+    assert public.optimization.model_dump(mode="json")["pareto_objectives"] == [
+        "total_throughput_per_gpu",
+        "inter_token_latency.p90",
+    ]
+
+    three = _pareto_recommendation(
+        {"target": "pareto", "pareto_objectives": ["goodput_per_gpu", "throughput_per_user", "ttft"]},
+        evaluation={"sla": {"ttft_ms": 800}},
+    )
+    assert [objective.value for objective in recommendation_to_sweeper(three).goal.resolved_pareto_objectives] == [
+        "goodput_per_gpu",
+        "throughput_per_user",
+        "ttft",
+    ]
+
+    scalar = recommendation_to_sweeper(_pareto_recommendation({"target": "total_throughput"})).goal
+    assert scalar.target is OptimizationTarget.TOTAL_THROUGHPUT
+
+
+@pytest.mark.parametrize(
+    ("optimization", "error"),
+    [
+        ({"target": "throughput", "pareto_objectives": ["throughput", "ttft"]}, "only valid when target is 'pareto'"),
+        ({"target": "pareto", "pareto_objectives": []}, "at least 2 objectives"),
+        ({"target": "pareto", "pareto_objectives": ["throughput"]}, "at least 2 objectives"),
+        ({"target": "pareto", "pareto_objectives": ["throughput", "throughput"]}, "must be distinct"),
+        ({"target": "pareto", "pareto_objectives": ["throughput", "min_gpus"]}, "Input should be"),
+        ({"target": "pareto", "pareto_objectives": ["throughput", "pareto"]}, "Input should be"),
+        ({"target": "pareto", "pareto_objectives": ["throughput", "inter_token_latency.p10"]}, "Input should be"),
+        ({"target": "pareto", "pareto_objectives": "throughput_per_gpu"}, "valid list"),
+        ({"target": "pareto", "pareto_objectives": ["goodput_per_gpu", "ttft"]}, "require an evaluation.sla bound"),
+    ],
+)
+def test_invalid_pareto_objectives_are_rejected(optimization: dict, error: str) -> None:
+    with pytest.raises(ValidationError, match=error):
+        _pareto_recommendation(optimization)
 
 
 @pytest.mark.parametrize(("field", "bound"), [("ttft_ms", 800.0), ("itl_ms", 30.0)])
@@ -2915,6 +3033,117 @@ def test_agentic_warmup_policy_compiles_for_prediction_and_recommendation(policy
     recommended = _recommendation_workload(traffic)
     assert recommended["agentic_warmup_policy"] == policy
     assert Workload.model_validate(recommended).agentic_warmup_policy == policy
+
+
+def test_agentic_warmup_count_and_ignore_trace_delays_compile_and_roundtrip() -> None:
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.config import TrafficPredictionConfig, TrafficRecommendationConfig
+    from aisim.recommend import _recommendation_workload
+    from aisim.sweeper.config import Workload
+
+    traffic = {
+        "source": {"type": "trace", "format": "weka", "paths": ["corpus"]},
+        "load": {
+            "type": "trace_timestamps",
+            "agentic_lanes": 2,
+            "agentic_snapshot": {"seed": 42},
+            "agentic_warmup": True,
+            "agentic_warmup_requests_per_lane": 3,
+            "ignore_trace_delays": True,
+        },
+    }
+    for schema in (TrafficPredictionConfig, TrafficRecommendationConfig):
+        config = schema.model_validate(traffic)
+        assert config.load.agentic_warmup_requests_per_lane == 3
+        assert config.load.ignore_trace_delays is True
+        dumped = config.model_dump(mode="json")["load"]
+        assert dumped["agentic_warmup_requests_per_lane"] == 3
+        assert dumped["ignore_trace_delays"] is True
+    prediction = CorePredictionConfig.model_validate(
+        {"engine": _engine() | {"context_length": 1024}, "traffic": traffic}
+    )
+    workload = prediction_to_replay_spec(prediction).workload
+    assert workload["agentic_warmup_requests_per_lane"] == 3
+    assert workload["ignore_trace_delays"] is True
+    recommended = Workload.model_validate(_recommendation_workload(traffic))
+    assert recommended.agentic_warmup_requests_per_lane == 3
+    assert recommended.ignore_trace_delays is True
+    assert recommended.model_dump(mode="json")["agentic_warmup_requests_per_lane"] == 3
+    assert recommended.model_dump(mode="json")["ignore_trace_delays"] is True
+
+    traffic["load"].pop("agentic_warmup_requests_per_lane")
+    traffic["load"].pop("ignore_trace_delays")
+    for schema in (TrafficPredictionConfig, TrafficRecommendationConfig):
+        dumped = schema.model_validate(traffic).model_dump(mode="json")["load"]
+        assert "agentic_warmup_requests_per_lane" not in dumped
+        assert "ignore_trace_delays" not in dumped
+    assert (
+        "agentic_warmup_requests_per_lane"
+        not in prediction_to_replay_spec(
+            CorePredictionConfig.model_validate({"engine": _engine() | {"context_length": 1024}, "traffic": traffic})
+        ).workload
+    )
+    assert (
+        "ignore_trace_delays"
+        not in prediction_to_replay_spec(
+            CorePredictionConfig.model_validate({"engine": _engine() | {"context_length": 1024}, "traffic": traffic})
+        ).workload
+    )
+
+
+def test_agentic_warmup_count_and_ignore_trace_delays_reject_invalid_combinations() -> None:
+    from aisim.config import TrafficPredictionConfig
+    from aisim.sweeper.config import Workload
+
+    def traffic(**load_overrides):
+        load = {
+            "type": "trace_timestamps",
+            "agentic_lanes": 2,
+            "agentic_snapshot": {"seed": 42},
+            "agentic_warmup": True,
+        }
+        load.update(load_overrides)
+        return {"source": {"type": "trace", "format": "weka", "paths": ["corpus"]}, "load": load}
+
+    def workload(**overrides):
+        data = {
+            "source_type": "trace",
+            "load_type": "trace_timestamps",
+            "trace_path": "corpus",
+            "trace_format": "weka",
+            "agentic_lanes": 2,
+            "ignore_trace_delays": True,
+        }
+        data.update(overrides)
+        return data
+
+    for overrides, message in [
+        (
+            {"agentic_warmup": False, "agentic_warmup_requests_per_lane": 1},
+            "agentic_warmup_requests_per_lane requires agentic_warmup",
+        ),
+        (
+            {"agentic_warmup_policy": "primers_only", "agentic_warmup_requests_per_lane": 1},
+            "agentic_warmup_requests_per_lane cannot be combined with primers_only",
+        ),
+        ({"ignore_trace_delays": True, "speedup": 1.0}, "ignore_trace_delays cannot be combined with speedup"),
+    ]:
+        with pytest.raises(ValidationError, match=message):
+            TrafficPredictionConfig.model_validate(traffic(**overrides))
+    non_agentic = traffic(ignore_trace_delays=True)
+    non_agentic["source"]["format"] = "mooncake"
+    with pytest.raises(ValidationError, match="ignore_trace_delays requires weka"):
+        TrafficPredictionConfig.model_validate(non_agentic)
+    for overrides, message in [
+        ({"arrival_speedup_ratio": 2.0}, "ignore_trace_delays cannot be combined with arrival_speedup_ratio"),
+        (
+            {"load_search_field": "arrival_speedup_ratio", "load_choices": [1.0, 2.0]},
+            "ignore_trace_delays cannot be combined with arrival_speedup_ratio",
+        ),
+        ({"replay_concurrency": 1}, "ignore_trace_delays requires weka"),
+    ]:
+        with pytest.raises(ValidationError, match=message):
+            Workload.model_validate(workload(**overrides))
 
 
 @pytest.mark.parametrize(

@@ -181,8 +181,9 @@ skips.py                               — the one list of cases a collection le
 
 The plan is one equation: cases = dedup(base grid ∪ model shapes), minus what
 `skips.py` skips. For an op with an op plan (`OP_PLANS` in `op_plans.py`),
-`--plan-only` with `--sm` or `--gpu` also prints case counts per dtype and what
-was left out under which entry; `--plan-table DIR` writes one CSV row per case.
+`--plan-only` prints case counts per dtype and the exclusions for each entry
+when `--sm` or a CUDA `--gpu` supplies an SM. In that case, `--plan-table DIR`
+writes one CSV row per case.
 
 TRT-LLM MLA precision and GPT-OSS TP profile collection evidence is recorded
 in [the September 17 campaign](trtllm/gym-profiles-20260917.md).
@@ -342,6 +343,31 @@ plan or checkpoint to bypass the mismatch.
 attempt ID, timestamps, final status, and partial phase timings for failed
 attempts; a no-op resume writes no historical attempts.
 
+### Prompt content
+
+`DYN_BENCH_PREFILL_CONTENT` selects prompts for Dynamo's standard vLLM
+benchmark and the SGLang launcher. Seeded random token IDs can distribute
+tokens across experts differently from text. Dedicated producers supply
+their own prompts. GLM-5.3-Flash uses a fixed seeded token stream, and
+DeepSeek V4.1 uses a fixed text corpus.
+
+| Value | [Dynamo vLLM self-benchmark][dynamo-bench-content] | SGLang |
+|---|---|---|
+| Unset | Dataset text chains for MoE models. Seeded token IDs for dense models. | Dataset text chains for MoE models. Seeded token IDs for dense models. |
+| Empty string | Seeded token IDs. | Same as unset. |
+| `random` | Seeded token IDs for any model. | Seeded token IDs for dense models. Rejected for MoE models. |
+| `sharegpt` | A window of token IDs from the dataset. | Rejected. |
+| `sharegpt_chain` | Dataset text chains for any model. | Dataset text chains for any model. |
+
+The collector records the vLLM MoE default as `default_prefill_content` in
+the plan options. This field changes the plan hash. Explicit deployment
+values take precedence and are already part of the plan identity. If you
+rebuild an older vLLM MoE plan without an explicit setting, the new hash
+prevents `--resume` from using its checkpoint. Collect in a fresh directory.
+Repeatability runs that load the original plan keep its prompt settings.
+
+[dynamo-bench-content]: https://github.com/ai-dynamo/dynamo/blob/b20fe6fe94021b854597965c7305931175e8f482/components/src/dynamo/vllm/instrumented_scheduler.py
+
 ### SGLang cells
 
 `--backend sglang`, on either route, collects cells from SGLang itself: the
@@ -353,8 +379,9 @@ with no Dynamo worker and no etcd. The launcher builds SGLang's engine in its
 own process, plans the points from the limits and CUDA graph sizes that engine
 reports, and writes the rank and merged artifacts of the same result schema as
 the vLLM producer. Staging, the in-pod gate, validation and publication are
-therefore the ones described above, and the rows are published with
-`backend: sglang` under the same measurement policy.
+therefore the ones described above. Rows are published with `backend: sglang`.
+Latency-only rows use schema 7 with `dynamo_native_single_sample_v1`.
+Opt-in power rows use schema 8 with `sglbench_single_sample_power_window_v1`.
 
 Scope of the decode rows. An SGLang table predicts an engine that captures
 the decode graph sizes SGLang chooses by itself, with graph padding on. That
@@ -397,8 +424,7 @@ An SGLang plan must give:
 It may not give `--fpm-model-profile`, `--fpm-runtime-instrumentation`,
 `--fpm-runtime-launch`, `--fpm-runtime-configuration`, `--fpm-cudagraph-mode`,
 `--fpm-cudagraph-capture-sizes`, `--fpm-max-cudagraph-capture-size`,
-`--fpm-enforce-eager`, `--fpm-decoder-replay`, `--fpm-measure-power`, or an
-explicit backend identity
+`--fpm-decoder-replay`, or an explicit backend identity
 (`--fpm-moe-backend`, `--fpm-attention-backend`, `--fpm-enable-wideep true`,
 `--fpm-enable-eplb true`). Planning also refuses a model with an FPM execution
 identity (DeepSeek V4.1, GLM-5.3-Flash) and, for an MoE model, every cell
@@ -406,14 +432,16 @@ other than the one-GPU cell, the pure TP cells, the TEP cells and the DEP
 cells ([MoE cells](#moe-cells)).
 Repeatability validation and the runtime probe remain vLLM only.
 
-An SGLang plan measures no power. The launcher has no power window, so
-`--fpm-measure-power` is off by default for this backend, where it is on by
-default for vLLM, and is refused when it is given. The rows of an SGLang table
-therefore carry no `power_w`, as those of a vLLM campaign collected with
-`--no-fpm-measure-power`, the saved plan holds no `measure_power`, and the
-table is published with metadata schema 7. The option is refused and not
-ignored so that a saved plan never names a measurement its rows do not hold.
-`--no-fpm-measure-power` is accepted and changes nothing.
+SGLang power collection is opt-in. The initial pilot path requires SGLang
+0.5.23, dense TP2/DP1, overlap scheduling, and
+`--fpm-enforce-eager` with an explicit points manifest. Use
+`--fpm-measure-power` for batch-4 prefill with 8,192 new tokens and no
+cached prefix, or batch-4 decode at 32,768 total KV-read tokens. The
+collector records latency first, then runs a separate power window and
+checks both TP logs. Power-enabled runs publish schema 8 and leave power
+null for points without qualifying evidence. Use a separate destination
+from schema-7 latency tables. SGLang latency-only plans use the runtime's
+CUDA graph policy.
 
 With the default benchmark timeout of 10,800 seconds, SGLang can start points
 for 10,200 seconds, measured from launcher startup. A point started just before
@@ -559,8 +587,8 @@ serving deployment, and the last two apply to DEP cells only
   (`0.5.21` in `framework_manifest.yaml`). The formal FPM path does not consult
   that pin for any backend.
 - Power (`planner.py`, `_require_sglang_launcher_inputs`). A vLLM plan
-  measures the GPU power of each point by default. An SGLang plan measures
-  none, and the option that asks for it is refused.
+  measures power by default. SGLang measures it only with
+  `--fpm-measure-power` on the supported 0.5.23 eager TP2/DP1 points.
 - KV cache of a `bfloat16` cell (`sglang_fpm_builder.py`). A cell whose
   KV-cache dtype is `bfloat16` passes `--kv-cache-dtype auto`, as the
   generated serving deployment does, where the vLLM render of the same cell
@@ -988,18 +1016,9 @@ token of the launcher's choosing. This was added on 2026-11-30 and has run
 in the unit tests only; every MoE cell named in this file sent an id of the
 launcher's choosing as that token.
 
-`DYN_BENCH_PREFILL_CONTENT` chooses the content of a cell:
-
-| Value | Content |
-|---|---|
-| unset or empty | Dataset text for a model with expert layers, seeded token ids for any other model. |
-| `random` | Seeded token ids. The launcher refuses this value for a model with expert layers. |
-| `sharegpt_chain` | Dataset text for any model. Set it to collect a dense model with text, for example to try the text path on a small model. |
-
-Any other value is refused, `sharegpt` and another spelling of the two words
-included. A cell whose `K8sConfig.extra_env` sets a refused value, or sets
-`random` in the plan of an MoE model, is refused when it is rendered, before a
-pod is scheduled. The launcher makes the same test in the pod and exits with
+The collector validates the [prompt content](#prompt-content) when it renders
+an SGLang cell. Accepted values are case-sensitive. The launcher makes the
+same test in the pod and exits with
 status 64. Only that test catches `random` for a model that the plan does not
 take for an MoE model and the launcher does: the launcher counts a truthy
 value of any of six expert keys of the model config (`EXPERT_KEYS` in
@@ -1945,10 +1964,27 @@ downstream by interpolation and fallback. Escalation rules — when a failure
 deserves a `skips.py` entry or a registry `unverified` marker — live in
 `.claude/rules/collector/failure_handling.md`.
 
-`--gpu <type>` resolves the SM version from
-`src/aisim_core/systems/<gpu>.yaml`; use `--sm <version>` on an
-unregistered GPU. Without either, the local device capability is detected
-automatically.
+On CUDA, `--gpu <type>` resolves the SM version from
+`src/aisim_core/systems/<gpu>.yaml`. Use `--sm <version>` to override it or
+specify an unregistered CUDA GPU. Without either option, the collector
+detects the local device capability.
+
+vLLM XPU collection rejects `--sm` and requires `--gpu b60`. The collector
+exports the name as `COLLECTOR_SYSTEM` to select the matching `system`
+entries in `collector/skips.py`. These exclusions are counted at run time.
+
+`--plan-only --gpu b60` lists the selected ops without per-dtype counts or
+B60 system exclusions (tracked in #676). The preview accepts an explicit
+`--sm` even with `--gpu b60`. For example, adding `--sm 100` shows CUDA
+SM 100 counts. Omit `--sm` when collecting on B60.
+
+On B60, sliding-window attention with head size 64 requires a sink. The skip
+table excludes the no-sink variant to avoid recording a PyTorch fallback as
+FlashAttention. Head sizes 128 and 256 have native no-sink windowed kernels.
+The worker checks estimated memory before allocation, including the temporary
+bf16 and fp8 buffers used to permute cache blocks. It packs K/V directly in
+the backend's stride order. Backend workspaces can still cause an allocation
+failure, which the worker records.
 
 To add a new architecture, create one `cases/models/<architecture>_cases.yaml`
 file. To add a new model in an existing architecture, add the model path to
@@ -2122,6 +2158,11 @@ pytest tests/unit/collector/ -m unit
 ```
 
 Covers: version parsing (PEP 440 with rc/post), `__compat__` constraint evaluation, module routing, and structural validation of all three registries.
+
+XPU worker tests can be collected without PyTorch. The MoE partial-sweep
+failure test runs with a stub and repeats with real CPU tensors when PyTorch
+is installed. Import checks cover a fresh process, an inherited PyTorch mock
+and an unavailable PyTorch package.
 
 # Collect gemm/attention/moe data/etc.
 

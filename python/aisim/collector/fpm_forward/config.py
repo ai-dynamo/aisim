@@ -94,9 +94,11 @@ def semantic_generator_overrides(overrides: dict[str, Any], *, archive_environme
     return normalized
 
 
+PREFILL_CONTENT_ENV = "DYN_BENCH_PREFILL_CONTENT"
+TEXT_PREFILL_CONTENT = "sharegpt_chain"
 COLLECTION_CONTROL_NAMES = {
     "DYN_BENCH_CONTENT_SEED",
-    "DYN_BENCH_PREFILL_CONTENT",
+    PREFILL_CONTENT_ENV,
     "DYN_BENCH_POOL_TAG",
     "DYN_BENCH_GIANT_KV_THRESHOLD",
     "DYN_BENCH_GIANT_KV_REPEATS",
@@ -104,13 +106,13 @@ COLLECTION_CONTROL_NAMES = {
     "FPM_RESULT_WAIT_TIMEOUT_SECONDS",
     "FPM_FINALIZATION_TIMEOUT_SECONDS",
 }
-CONTENT_MODES = ("", "random", "sharegpt", "sharegpt_chain")
+CONTENT_MODES = ("", "random", "sharegpt", TEXT_PREFILL_CONTENT)
 
 
 def validate_collection_control(name, value):
     if not isinstance(value, str) or any(ord(char) < 32 for char in value):
         raise ValueError(f"collection control {name} requires one literal string value")
-    if name == "DYN_BENCH_PREFILL_CONTENT" and value not in CONTENT_MODES:
+    if name == PREFILL_CONTENT_ENV and value not in CONTENT_MODES:
         raise ValueError(f"collection control {name} has an unsupported content mode")
     if name in {"DYN_BENCH_GIANT_KV_THRESHOLD", "DYN_BENCH_GIANT_KV_REPEATS"} and not re.fullmatch(
         r"0|[1-9][0-9]*", value
@@ -581,14 +583,31 @@ class FPMCollectionOptions:
     # None preserves legacy saved-plan identity; fresh CLI plans resolve both.
     slurm_cpus_per_task: int | None = None
     slurm_cpu_bind: str | None = None
+    # Freeze the vLLM MoE fallback in the plan identity. Omit the field for legacy plans.
+    default_prefill_content: str | None = None
 
     def resolve_model_execution(self, architecture: str | None) -> FPMCollectionOptions:
         if self.enforce_eager or not model_requires_eager(architecture, self):
             return self
         return replace(self, enforce_eager=True)
 
+    def resolve_prefill_content(
+        self, *, backend: str, is_moe: bool, generator_overrides: dict[str, Any]
+    ) -> FPMCollectionOptions:
+        if backend != "vllm" or not is_moe:
+            return self
+        k8s = generator_overrides.get("K8sConfig", {})
+        extra_env = k8s.get("extra_env") or []
+        pod_spec = k8s.get("worker_extra_pod_spec") or {}
+        pod_env = (pod_spec.get("mainContainer") or {}).get("env") or []
+        if any(item["name"] == PREFILL_CONTENT_ENV for item in (*extra_env, *pod_env)):
+            return self
+        return replace(self, default_prefill_content=TEXT_PREFILL_CONTENT)
+
     def __post_init__(self) -> None:
         collection_phases(self.worker_type)
+        if self.default_prefill_content not in (None, TEXT_PREFILL_CONTENT):
+            raise ValueError(f"unsupported default prefill content {self.default_prefill_content!r}")
         graph_fields = (self.cudagraph_mode, self.cudagraph_capture_sizes, self.max_cudagraph_capture_size)
         if any(value is not None for value in graph_fields) and self.worker_type is None:
             raise ValueError("CUDA graph settings require an explicit --fpm-worker-type")
@@ -809,9 +828,8 @@ class FPMCollectionOptions:
                 raise ValueError("--fpm-benchmark-points-file cannot be combined with --smoke")
             points_json, points_sha256 = _freeze_benchmark_points(points_path)
         measure_power = getattr(args, "fpm_measure_power", None)
-        # On unless it is switched off, except for SGLang: its launcher has no power window, so an SGLang
-        # plan measures no power. Asking for it is carried as True from here, so that planner.py
-        # (_require_sglang_launcher_inputs) can refuse the request by name.
+        # SGLang power is opt-in. The planner requires eager mode, an explicit points file,
+        # SGLang 0.5.23, and a dense TP2/DP1 plan. Other backends default to power on.
         if getattr(args, "backend", None) == "sglang":
             measure_power = measure_power is True
         else:
@@ -927,6 +945,8 @@ class FPMCollectionOptions:
             result["enforce_eager"] = True
         if self.measure_power:
             result["measure_power"] = True
+        if self.default_prefill_content is not None:
+            result["default_prefill_content"] = self.default_prefill_content
         if self.benchmark_points_json is not None:
             result["benchmark_points"] = {
                 "payload": json.loads(self.benchmark_points_json),
@@ -993,7 +1013,10 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         "--fpm-enforce-eager",
         action="store_true",
         default=None,
-        help="Disable both CUDA graphs and torch.compile via worker --enforce-eager; included in the frozen plan.",
+        help=(
+            "Freeze eager execution in the plan. vLLM uses worker --enforce-eager to disable CUDA graphs "
+            "and torch.compile. SGLang uses --disable-cuda-graph for opt-in power collection."
+        ),
     )
     group.add_argument(
         "--fpm-measure-power",
@@ -1002,8 +1025,7 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         help=(
             "Measure each point's GPU power over a separate window after its latency sample (Dynamo "
             "--benchmark-power-window-s); on by default, included in the frozen plan, never run by --smoke. "
-            "Off with --backend sglang, whose plans measure no power: the option is refused there, and "
-            "--no-fpm-measure-power changes nothing."
+            "Opt-in with SGLang 0.5.23 for the eager TP2 pilot points."
         ),
     )
     group.add_argument(

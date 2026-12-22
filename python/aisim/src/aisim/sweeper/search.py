@@ -1086,6 +1086,24 @@ def _score_prepared(
             runner_metadata=replay_result.metadata,
             report_metrics=report,
         )
+    if (
+        effective_targets.intersection(
+            {OptimizationTarget.TOTAL_THROUGHPUT, OptimizationTarget.TOTAL_THROUGHPUT_PER_GPU}
+        )
+        and "total_throughput_tok_s" not in report
+    ):
+        return _EvalResult(
+            candidate=None,
+            observe_metrics=None,
+            outcome="failed",
+            reason=(
+                "runner contract violation: total-token objective requires "
+                "total_throughput_tok_s; output throughput cannot be used as a fallback"
+            ),
+            reason_category=ReasonCategory.RUNNER_CONTRACT,
+            runner_metadata=replay_result.metadata,
+            report_metrics=report,
+        )
     sample = prepared.sample
     if not is_feasible(int(sample["used_gpus"]), config.search_space.gpu_budget):
         # Over gpu_budget: report as infeasible to the optimizer (observe_infeasible, not
@@ -1352,6 +1370,14 @@ class Sweeper:
         capabilities.require_replay_spec_version(REPLAY_SPEC_API_VERSION)
         # Each candidate's runner check would only mark it failed, so refuse unsupported warmup once here.
         capabilities.require_agentic_warmup_policy(config.workload.agentic_warmup_policy)
+        if (
+            config.workload.agentic_warmup_requests_per_lane is not None
+            and not capabilities.supports_agentic_warmup_requests_per_lane
+        ):
+            raise ValueError("runner does not support agentic_warmup_requests_per_lane")
+        if config.workload.ignore_trace_delays and not capabilities.supports_ignore_trace_delays:
+            raise ValueError("runner does not support ignore_trace_delays")
+        capabilities.require_session_affinity(config.search_space.session_affinity_active())
         encoder_catalog = None
         output_requirements = self._output_requirements
         language_replays: dict[str, _ReplayEvaluation] | None = None

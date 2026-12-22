@@ -115,7 +115,7 @@ note = "Aggregated or P/D, HBM only, PP1/CP1, no speculation. P/D supports vLLM 
 name = "Frontend tokenization cost"
 doc = "replay/engine/README.md#request-tokenization"
 cells = ["supported", "supported", "supported"]
-note = "Each worker's tokenizer servers add a fixed plus per-input-token delay."
+note = "Each worker's tokenizer servers add a fixed plus per-input-token delay. Offline engine recommendations use the same fixed settings as prediction."
 
 [[sections.rows]]
 name = "Response detokenization cost"
@@ -128,7 +128,7 @@ name = "Engine-loop launch cost"
 doc = "replay/engine/workers.md#vllm-pass-launch"
 # SGLang's host loop leaves the scheduler thread's batch-level CPU work uncharged.
 cells = ["limited", "not_supported", "not_supported"]
-note = "User-measured launch costs set when vLLM returns a pass's outputs and, with an offloading_v0_32 or simple_cpu_v0_32 CPU tier, when Model Runner V2 sees a CPU-tier load finish. Requires one-GPU aggregated workers with async scheduling in offline replay. With MTP and G2, this requires a recurrent state cache and disable_eagle_block_drop=true."
+note = "User-measured launch costs set when vLLM returns a pass's outputs and, with an offloading_v0_32 or simple_cpu_v0_32 CPU tier, when Model Runner V2 sees a CPU-tier load finish. Requires one-GPU aggregated workers with async scheduling on the engine stack. With MTP and G2, this requires a recurrent state cache and disable_eagle_block_drop=true."
 
 [[sections.rows]]
 name = "Serial batch-selection cost"
@@ -259,7 +259,7 @@ name = "Online (wall-clock) replay"
 doc = "reference/cli.md#choose-an-execution-stack"
 # runner.py supported_execution_modes; offline-only gates in compiler.py, runner.py and sweeper/replay.py.
 cells = ["limited", "limited", "limited"]
-note = "predict --online paces the same aggregated or P/D replay by the wall clock on the engine stack; it starts no serving endpoint. No speculation, AFD, encoder pools, tokenization, detokenization or extra CPU overhead costs, scheduler.launch, telemetry capture, AIPerf metric objectives, agentic G2 or a non-default agentic warmup policy; recommend is always offline."
+note = "predict --online paces the same aggregated or P/D replay by the wall clock on the engine stack; it starts no serving endpoint. No speculation, AFD, encoder pools, telemetry capture, AIPerf metric objectives or agentic G2; recommend is always offline."
 
 [[sections.rows]]
 name = "Vision-language on the language worker"
@@ -275,20 +275,20 @@ intro = "Offline engine stack only. Results are qualified functional_only, not h
 [[sections.rows]]
 name = "Weka, Agentic Mooncake and agentic Dynamo traces"
 doc = "replay/workloads.md#agentic-load-controls"
-# runner.py supported_agentic_backends: vLLM and SGLang; agentic_qualification="functional_only".
-cells = ["supported:functional", "supported:functional", "not_supported"]
-note = "Dependency-graph replay in lanes; Weka is the AgentX source format."
+# runner.py supported_agentic_backends: vLLM, SGLang, and aggregated TensorRT-LLM; agentic_qualification="functional_only".
+cells = ["supported:functional", "supported:functional", "limited:aggregated"]
+note = "Dependency-graph replay in lanes; Weka is the AgentX source format. TensorRT-LLM is aggregated only; disaggregated P/D is rejected."
 
 [[sections.rows]]
 name = "Seeded snapshots"
 doc = "replay/workloads.md#agentic-snapshot"
-cells = ["supported", "supported", "not_supported"]
+cells = ["supported", "supported", "limited:aggregated"]
 note = "Cut sampled uniformly between 25% and 75% of each play; import AIPerf cuts for parity runs."
 
 [[sections.rows]]
 name = "Warmup, continuous profile"
 doc = "replay/workloads.md#agentic-profile"
-cells = ["limited", "limited", "not_supported"]
+cells = ["limited", "limited", "limited:aggregated"]
 note = "Sequential lane recycling only (no random or shuffle); AIPerf --cache-bust is not implemented; engine.detokenization is rejected with a profile."
 
 [[sections.rows]]
@@ -307,8 +307,8 @@ note = "g3_offload under its G3 local limits, below a G2 host offload. KVCR pull
 [[sections.rows]]
 name = "Speculative decoding"
 doc = "replay/engine/speculation.md#mtp"
-cells = ["limited", "limited", "not_supported"]
-note = "MTP and EAGLE-family schemes with KV kept in GPU memory; canonical MTP also with vLLM G2, and MTP on a hybrid G2. SGLang HiCache accepts these schemes; no test covers that combination."
+cells = ["limited", "limited", "limited:aggregated nextn"]
+note = "vLLM and SGLang support MTP and EAGLE-family schemes with KV kept in GPU memory; canonical MTP also works with vLLM G2, and MTP works on a hybrid G2. SGLang HiCache accepts these schemes without dedicated tests. Aggregated TensorRT-LLM supports only legacy nextn speculation with KV in GPU memory; canonical MTP and EAGLE-family schemes are rejected."
 
 [[sections.rows]]
 name = "KV-aware routing, Planner"
