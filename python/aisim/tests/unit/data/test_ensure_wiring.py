@@ -228,7 +228,6 @@ def test_consumers_select_data_before_composing_default_roots(
     published, systems, config = replay_dataset
     transport = FakeTransport(_tree(published))
     monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
-    monkeypatch.setattr("aisim.data_cli.HfTransport", lambda: transport)
     if source == "local":
         monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
     else:
