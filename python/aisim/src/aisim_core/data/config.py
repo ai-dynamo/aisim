@@ -49,7 +49,7 @@ def shipped_pin() -> tuple[str, str]:
         raise ConfigError(f"{PIN_FILE}: unreadable shipped pin: {exc}") from exc
     try:
         data = json.loads(text)
-        return str(data.get("repo") or DEFAULT_REPO), str(data["revision"])
+        return str(data.get("repo_id") or data.get("repo") or DEFAULT_REPO), str(data["revision"])
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise ConfigError(f"{PIN_FILE}: malformed shipped pin: {type(exc).__name__}: {exc}") from exc
 
@@ -108,10 +108,13 @@ def resolve_source(
     *,
     env: Mapping[str, str] | None = None,
     config: InitConfig | None = None,
+    category: str | None = None,
+    offline: bool = False,
 ) -> tuple[str, str]:
-    """``(repo, revision)``: flag, then ``AISIM_DATASET=<repo>@<revision>``, then config, then the shipped pin."""
+    """Resolve flags, environment and saved config before applying the category's default."""
     env = os.environ if env is None else env
     shipped_repo, shipped_revision = shipped_pin()
+    op_latency = category == "op-latency"
     env_repo = env_revision = None
     spec = env.get("AISIM_DATASET")
     if spec:
@@ -120,7 +123,9 @@ def resolve_source(
             raise ValueError("AISIM_DATASET must be <owner>/<name>@<revision>")
     repo = repo or env_repo or (config.repo if config else None) or shipped_repo
     # A revision only means something for its repository: keep the pair together unless overridden.
-    default_revision = shipped_revision if repo == shipped_repo else FALLBACK_REVISION
+    saved_repository = config is not None and config.repo == repo
+    use_latest = op_latency and not saved_repository and not offline
+    default_revision = shipped_revision if repo == shipped_repo and not use_latest else FALLBACK_REVISION
     revision = (
         revision
         or (env_revision if repo == env_repo else None)
