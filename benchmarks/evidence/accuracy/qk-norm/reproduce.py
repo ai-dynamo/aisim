@@ -8,25 +8,36 @@ reference kernel timing, not a measurement of the complete forward pass.
 """
 
 import json
-from importlib.resources import files
+from pathlib import Path
 
 import pyarrow.parquet as pq
 
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+from aisim_core.sdk.operations.base import resolve_op_data_path
+from aisim_core.sdk.perf_database import load_system_spec
 
-path = files("aisim_core") / "systems/data/h200_sxm/attention/vllm/0.24.0/generation_attention_perf.parquet"
-table = pq.read_table(path).to_pandas()
 for model, layers, heads in [("Qwen/Qwen3-8B", 36, 32), ("Qwen/Qwen3-0.6B", 28, 16)]:
-    perf = RustForwardPassPerfModel.best_available(
-        ForwardPassPerfModelConfig(
-            model=model,
-            system="h200_sxm",
-            backend="vllm",
-            backend_version="0.24.0",
-            worker_type="aggregated",
-            estimation_mode="op_level",
-        )
+    config = ForwardPassPerfModelConfig(
+        model=model,
+        system="h200_sxm",
+        backend="vllm",
+        backend_version="0.24.0",
+        worker_type="aggregated",
+        estimation_mode="op_level",
     )
+    perf = RustForwardPassPerfModel.best_available(config)
+    provenance = perf.diagnostics()["provenance"]
+    systems_root = provenance["selected_systems_root"]
+    if systems_root is None:
+        raise RuntimeError("The op-level model did not report its systems root.")
+    system_spec = load_system_spec(config.system, systems_paths=systems_root)
+    table_path = resolve_op_data_path(
+        str(Path(systems_root) / system_spec["data_dir"]),
+        config.backend,
+        provenance["config"]["backend_version"],
+        "generation_attention_perf.parquet",
+    )
+    table = pq.read_table(table_path).to_pandas()
     for batch in [1, 8]:
         for kv in [64, 576, 4096]:
             ops = perf.static_phase_diagnostics(batch_size=batch, context_length=kv, prefix=0, prefill=False)

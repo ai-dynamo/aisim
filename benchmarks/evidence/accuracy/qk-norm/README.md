@@ -92,9 +92,16 @@ preparation, first-query and warm-query cache boundaries remain unchanged.
 Build each matching revision, then run from the repository root:
 
 ```bash
-uv sync --project python/aisim --extra dev --reinstall-package aisim
-python/aisim/.venv/bin/python benchmarks/evidence/accuracy/qk-norm/reproduce.py
+uv sync --project python/aisim --extra dev --no-editable --reinstall-package aisim
+AISIM_DATASET=ai-dynamo/aisim-data@f8fa028b6baab37fa6e427ab9cf8d9769f4a57e9 \
+  AIC_ALLOW_UNLISTED_VERSIONS=1 \
+  python/aisim/.venv/bin/python benchmarks/evidence/accuracy/qk-norm/reproduce.py
 ```
+
+The opt-in keeps the diagnostic on the historical vLLM 0.24.0 data used by
+this evidence. AISim composes a systems root from the pinned
+`ai-dynamo/aisim-data` dataset, and the diagnostic reads its reference table
+from the root selected by the op-level model.
 
 The baseline does not contain the script; save it outside the checkout before
 switching revisions. `before.jsonl` and `after.jsonl` retain 12 paired points: two Qwen3
@@ -107,13 +114,15 @@ norm and other model ops. It is not the exact smoothed/interpolated query; KV
 full-model error or exact norm cost. The issue's serving runtime/workload differ
 from these fixed-shape vLLM 0.24.0 queries.
 
-Profile SHA-256 (unchanged):
+Profile SHA-256:
 
 ```text
 h200_sxm.yaml
 1d7359c1a6615efb6c09bb0edcac05fd35ba0a3743a9908e041c4a6c1ec3909d
-generation_attention_perf.parquet (h200_sxm/attention/vllm/0.24.0)
+generation_attention_perf.parquet (original source file)
 ea1b6f802bb7b0792a6eaa9b533d5728c2b230749b9673f6553743ddb78837b9
+generation_attention_perf.parquet (published dataset artifact)
+b3ec25510e4e753fd6ba87602eafaee4bc4fd053c6fbd17321e1dcde1aebe57c
 ```
 
 ## Regression checks
