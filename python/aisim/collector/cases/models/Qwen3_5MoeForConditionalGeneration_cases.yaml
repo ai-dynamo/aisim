@@ -170,17 +170,20 @@ model_case_values:
       output_feature_sizes: [1, 8, 16]
       input_feature_sizes: [4096]
   gdn:
-    # Decode kernel_source dispatch (collect_gdn.py, not expressed as case
-    # shape axes below — kernel choice doesn't change GDN geometry):
-    #   sm 90, 120     -> fused_recurrent_gated_delta_rule_packed_decode (fla/triton, fp32 state)
+    # Decode kernel_source dispatch (SGLang: op_plans._sglang_gdn_dispatch and
+    # collect_gdn.py, not expressed as case shape axes below — kernel choice
+    # doesn't change GDN geometry):
+    #   sm 120         -> fused_recurrent_gated_delta_rule_packed_decode (fla/triton)
+    #   sm 90          -> fla/triton, plus the FlashInfer gather/scatter lane of an
+    #                     explicit --linear-attn-decode-backend flashinfer (fp32 state)
     #   sm 100, 103    -> fla/triton when mamba_ssm_dtype is float32;
     #                     FlashInfer only when mamba_ssm_dtype is bfloat16
     # sglang serving auto-selects the FlashInfer bf16-state decode kernel
     # only when is_sm100_supported() (capability major EXACTLY 10 — sm
-    # 100/103 yes, sm 120 NO) AND the model's mamba_ssm_dtype is bfloat16
-    # (server_args.py _handle_linear_attn_backend, :4884-4915).
+    # 100/103 yes, sm 120 NO) AND the state is bfloat16
+    # (arg_groups/attention_hook.py:288-307 @v0.5.23).
     # Every Qwen3.5/3.6 config pins mamba_ssm_dtype: float32 (declared per
-    # row below), so this plan schedules no FlashInfer invocation.
+    # row below), so this file plans no bf16-state FlashInfer invocation.
     - model_path: Qwen/Qwen3.5-35B-A3B
       model_aliases:
         - nvidia/Qwen3.6-35B-A3B-NVFP4

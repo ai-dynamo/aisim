@@ -245,6 +245,7 @@ def _run_layer_benchmark(
     )
     loaded = _load(
         "_benchmark_moe_layer",
+        "_router_logits",
         "_SERVING_AUTOTUNED_MOE_RUNNERS",
         "_flashinfer_moe_tuning_bucket",
         "_CUTLASS_MOE_DEFAULT_TUNE_MAX_NUM_TOKENS",

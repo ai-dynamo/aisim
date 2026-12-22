@@ -18,6 +18,9 @@ provides the building blocks:
 from __future__ import annotations
 
 import hashlib
+import logging
+import os
+import subprocess
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -103,6 +106,32 @@ def collector_hash(repo_root: str | Path) -> str:
         digest.update(content)
         digest.update(b"\0")
     return f"sha256:{digest.hexdigest()}"
+
+
+def collector_ref(repo_root: str | Path) -> str:
+    """The repo SHA the collector ran from (design §5), "unknown" outside a repo.
+
+    ``AISIM_COLLECTOR_REF`` (legacy ``AIC_COLLECTOR_REF``) wins when set: the
+    framework images carry no git, so pipelines that check the collector out
+    by SHA pass it in; without it every shard run records 'unknown'.
+    """
+    forced = (os.environ.get("AISIM_COLLECTOR_REF") or os.environ.get("AIC_COLLECTOR_REF") or "").strip()
+    if forced:
+        return forced
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return result.stdout.strip()
+    except (OSError, subprocess.CalledProcessError) as error:
+        logging.getLogger(__name__).warning(
+            f"collector_ref: `git rev-parse HEAD` failed ({error}); recording 'unknown'"
+        )
+        return "unknown"
 
 
 def case_plan_hash(case_ids: list[str]) -> str:

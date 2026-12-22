@@ -193,6 +193,7 @@ def _patch_moe_population(monkeypatch, common_cases, module_configs, modes=("int
     from collector import op_plans
 
     monkeypatch.setattr(op_plans, "get_common_moe_test_cases", lambda: common_cases)
+    monkeypatch.setattr(op_plans, "get_model_sweep_moe_test_cases", lambda: [])
     monkeypatch.setattr(op_plans, "moe_planned_modes", lambda _model, _declared: list(modes))
     monkeypatch.setattr(
         op_plans,
