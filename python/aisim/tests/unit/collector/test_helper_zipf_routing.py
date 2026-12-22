@@ -114,43 +114,15 @@ def test_zipf_routing_rejects_layouts_it_cannot_shard(num_experts, topk, ep):
 # change to the draw order, the popularity, the Gumbel keys, the top-k order or the
 # busiest-rank tie-break changes a hash and fails here.
 
-_MT_UPPER, _MT_LOWER, _MT_MATRIX = np.uint32(0x80000000), np.uint32(0x7FFFFFFF), np.uint32(0x9908B0DF)
-
-
-def _mt_twist(current, following, far):
-    mixed = (current & _MT_UPPER) | (following & _MT_LOWER)
-    odd = (mixed & np.uint32(1)).astype(bool)
-    return far ^ (mixed >> np.uint32(1)) ^ np.where(odd, _MT_MATRIX, np.uint32(0))
-
-
-def _mt19937(seed: int, count: int) -> np.ndarray:
-    """The first ``count`` 32-bit outputs of MT19937 seeded by init_genrand(seed)."""
-    words = [seed & 0xFFFFFFFF]
-    for index in range(1, 624):
-        words.append((1812433253 * (words[-1] ^ (words[-1] >> 30)) + index) & 0xFFFFFFFF)
-    state = np.array(words, dtype=np.uint32)
-    blocks = []
-    for _ in range(-(-count // 624)):
-        state[0:227] = _mt_twist(state[0:227], state[1:228], state[397:624])
-        state[227:454] = _mt_twist(state[227:454], state[228:455], state[0:227])
-        state[454:623] = _mt_twist(state[454:623], state[455:624], state[227:396])
-        state[623:624] = _mt_twist(state[623:624], state[0:1], state[396:397])
-        out = state.copy()
-        out ^= out >> np.uint32(11)
-        out ^= (out << np.uint32(7)) & np.uint32(0x9D2C5680)
-        out ^= (out << np.uint32(15)) & np.uint32(0xEFC60000)
-        out ^= out >> np.uint32(18)
-        blocks.append(out)
-    return np.concatenate(blocks)[:count]
-
 
 def _torch_cpu_draws(num_tokens: int, *, num_experts: int = 512, draws: int = 5):
     """The (order, uniform) draws zipf_topk_ids takes from zipf_routing_generator(num_tokens)."""
     per_draw = (num_experts - 1) + 2 * num_tokens * num_experts
-    stream = _mt19937(ZIPF_ROUTING_SEED + num_tokens, per_draw * draws)
+    # RandomState uses the same single-integer MT19937 seeding as torch's CPU generator.
+    rng = np.random.RandomState(ZIPF_ROUTING_SEED + num_tokens)
+    stream = rng.randint(0, 2**32, size=(draws, per_draw), dtype=np.uint32)
     result = []
-    for draw in range(draws):
-        words = stream[draw * per_draw : (draw + 1) * per_draw]
+    for words in stream:
         order = np.arange(num_experts, dtype=np.int64)
         for i in range(num_experts - 1):
             j = i + int(words[i]) % (num_experts - i)
@@ -219,11 +191,6 @@ ZIPF_PINNED = {
         [[120, 117, 118, 116], [122, 120, 115, 121], [123, 123, 122, 123], [122, 119, 118, 122], [121, 115, 116, 116]],
     ),
 }
-
-
-def test_the_rebuilt_generator_is_mt19937():
-    # The C++ standard's check: the 10000th output of a default-seeded mt19937 (seed 5489).
-    assert int(_mt19937(5489, 10000)[-1]) == 4123659995
 
 
 def test_the_rebuilt_draws_are_the_split_runs_torch_draws():

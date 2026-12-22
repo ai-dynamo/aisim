@@ -325,36 +325,6 @@ def test_flat_replay_null_lane_is_unset():
     assert "linear_attention_prefill_backend" not in role["rank"]["timing_model"]["config"]
 
 
-def test_sweeper_fixes_lanes_for_every_candidate(monkeypatch):
-    space = SearchSpace(model_name=QWEN35, hardware_sku="h200_sxm", backend=["sglang"], **LANES)
-    space = SearchSpace.model_validate_json(space.model_dump_json())
-    assert {field: getattr(space, field) for field in FIELDS} == LANES
-    resolver = ForwardPassEstimatorResolver(space)
-    sample = {
-        "backend": "sglang",
-        "deployment_mode": "agg",
-        "hardware_sku": "h200_sxm",
-        "tp": 4,
-        "pp": 1,
-        "attention_dp": 1,
-        "moe_tp": 4,
-        "moe_ep": 1,
-        "agg_block_size": 1,
-    }
-
-    def best_available(request):
-        resolved = request.to_dict() | {"backend_version": "0.5.23"}
-        return SimpleNamespace(
-            diagnostics=lambda: {"readiness": "ready", "provenance": {"config": resolved}}, close=lambda: None
-        )
-
-    monkeypatch.setattr(RustForwardPassPerfModel, "best_available", best_available)
-    request = resolver._request(sample, "agg")
-    assert {field: getattr(request, field) for field in FIELDS} == LANES
-    config = resolver.resolve_candidate(sample)["agg"].config
-    assert {field: config[field] for field in FIELDS} == LANES
-
-
 @pytest.mark.parametrize("backends", [["vllm"], ["trtllm"], ["sglang", "vllm"]])
 def test_sweeper_rejects_lanes_outside_an_sglang_only_search(backends):
     with pytest.raises(ValueError, match="require a search with backend=sglang only"):
@@ -570,10 +540,11 @@ def test_flat_replay_rejects_a_non_boolean_replayssm_switch():
         )
 
 
-def test_sweeper_fixes_verify_selectors_for_every_candidate(monkeypatch):
-    space = SearchSpace(model_name=QWEN35, hardware_sku="h200_sxm", backend=["sglang"], **VERIFY)
+@pytest.mark.parametrize("controls", [LANES, VERIFY], ids=["prefill-decode", "verify"])
+def test_sweeper_fixes_linear_attention_controls_for_every_candidate(monkeypatch, controls):
+    space = SearchSpace(model_name=QWEN35, hardware_sku="h200_sxm", backend=["sglang"], **controls)
     space = SearchSpace.model_validate_json(space.model_dump_json())
-    assert {field: getattr(space, field) for field in VERIFY_FIELDS} == VERIFY
+    assert {field: getattr(space, field) for field in controls} == controls
     resolver = ForwardPassEstimatorResolver(space)
     sample = {
         "backend": "sglang",
@@ -595,9 +566,9 @@ def test_sweeper_fixes_verify_selectors_for_every_candidate(monkeypatch):
 
     monkeypatch.setattr(RustForwardPassPerfModel, "best_available", best_available)
     request = resolver._request(sample, "agg")
-    assert {field: getattr(request, field) for field in VERIFY_FIELDS} == VERIFY
+    assert {field: getattr(request, field) for field in controls} == controls
     config = resolver.resolve_candidate(sample)["agg"].config
-    assert {field: config[field] for field in VERIFY_FIELDS} == VERIFY
+    assert {field: config[field] for field in controls} == controls
 
 
 @pytest.mark.parametrize(

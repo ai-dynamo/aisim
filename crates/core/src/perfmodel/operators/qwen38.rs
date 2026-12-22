@@ -3665,56 +3665,6 @@ pub(crate) mod tests {
         assert_eq!(host(1).host_ms(&db, 4096), 0.0);
     }
 
-    /// A stand-in eager row for B200 TP1 (not a measurement): 100 launches
-    /// below 128 tokens, 200 from 128, 10 us each.
-    const TEST_EAGER: [LaunchCost; 1] = [("b200_sxm", 1, 1, 100, 200, 10.0)];
-
-    #[test]
-    fn prefill_graph_backend_selects_the_launch_row() {
-        use PrefillCudaGraphBackend::{Breakable, Disabled, Full};
-        let breakable = &PREFILL_LAUNCH_COST[0];
-        assert_eq!(breakable.0, "b200_sxm");
-        let select = |backend, eager: &'static [LaunchCost]| {
-            with_backend(backend)
-                .select_row("b200_sxm", &PREFILL_LAUNCH_COST, eager)
-                .map(|(row, label)| (*row, label))
-        };
-        // Disabled with an eager row reads it, unlabelled.
-        assert_eq!(
-            select(Some(Disabled), &TEST_EAGER),
-            Some((TEST_EAGER[0], None))
-        );
-        // Disabled without one reads the breakable row, labelled.
-        assert_eq!(
-            select(Some(Disabled), &[]),
-            Some((*breakable, Some(EAGER_PREFILL_NOT_MEASURED)))
-        );
-        // Breakable reads the breakable row, never the eager one.
-        assert_eq!(
-            select(Some(Breakable), &TEST_EAGER),
-            Some((*breakable, None))
-        );
-        // Full and an unknown backend read the breakable row, labelled.
-        assert_eq!(
-            select(Some(Full), &TEST_EAGER),
-            Some((*breakable, Some(FULL_PREFILL_GRAPH_NOT_MEASURED)))
-        );
-        assert_eq!(
-            select(None, &TEST_EAGER),
-            Some((*breakable, Some(PREFILL_GRAPH_BACKEND_UNKNOWN)))
-        );
-        // No row for the system: no floor and no label, whatever the backend.
-        for backend in [None, Some(Breakable), Some(Full), Some(Disabled)] {
-            assert_eq!(
-                with_backend(backend).select_row("gb200", &PREFILL_LAUNCH_COST, &TEST_EAGER),
-                None
-            );
-        }
-        // The eager row prices with the same token switch.
-        assert!((row_ms(&TEST_EAGER[0], 32) - 1.0).abs() < 1e-12);
-        assert!((row_ms(&TEST_EAGER[0], 128) - 2.0).abs() < 1e-12);
-    }
-
     #[test]
     fn unmeasured_prefill_graph_backends_price_breakable_and_say_so() {
         use PrefillCudaGraphBackend::{Breakable, Disabled, Full};
@@ -3746,6 +3696,13 @@ pub(crate) mod tests {
             };
             assert_eq!(result.source, source, "{backend:?}");
         }
+        // A system with neither launch table entry has no floor or label.
+        let (_missing, h100) = system_db("h100_sxm", "0.5.23");
+        for backend in [None, Some(Breakable), Some(Full), Some(Disabled)] {
+            let op = with_backend(backend);
+            assert_eq!(op.host_ms(&h100, 128), 0.0);
+            assert_eq!(op.pricing_label(&h100), None);
+        }
         // No floor carries no label: SOL, another version, another TP size.
         let sol = b200_db("0.5.23")
             .1
@@ -3763,15 +3720,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn b200_tp1_disabled_reads_the_measured_eager_row() {
+    fn b200_tp1_only_disabled_prefill_reads_the_measured_eager_row() {
+        use PrefillCudaGraphBackend::{Disabled, Full};
         let (_root, db) = b200_db("0.5.23");
-        let op = with_backend(Some(PrefillCudaGraphBackend::Disabled));
-        assert!((op.host_ms(&db, 32) - 2971.0 * 40.0 / 1000.0).abs() < 1e-9);
-        assert!((op.host_ms(&db, 4096) - 3008.0 * 40.0 / 1000.0).abs() < 1e-9);
+        let op = with_backend(Some(Disabled));
+        assert!((op.host_ms(&db, 127) - 2971.0 * 40.0 / 1000.0).abs() < 1e-9);
+        assert!((op.host_ms(&db, 128) - 3008.0 * 40.0 / 1000.0).abs() < 1e-9);
         assert_eq!(op.pricing_label(&db), None);
         assert_eq!(op.query(&db, 4096).unwrap().source, Source::Empirical);
-        // The breakable row of the same deployment is unchanged.
-        assert!((host(1).host_ms(&db, 4096) - 1695.0 * 20.4 / 1000.0).abs() < 1e-9);
+        // Full and unspecified backends fall back to breakable even with an eager row.
+        let breakable = host(1).host_ms(&db, 128);
+        for (backend, label) in [
+            (Some(Full), FULL_PREFILL_GRAPH_NOT_MEASURED),
+            (None, PREFILL_GRAPH_BACKEND_UNKNOWN),
+        ] {
+            let op = with_backend(backend);
+            assert_eq!(op.host_ms(&db, 128), breakable, "{backend:?}");
+            assert_eq!(op.pricing_label(&db), Some(label), "{backend:?}");
+        }
     }
 
     #[test]

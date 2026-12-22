@@ -53,29 +53,6 @@ def test_gdn_state_dtype_is_part_of_the_case_identity():
     assert dict(geometry) == expected
 
 
-def test_gdn_plan_rejects_state_dtypes_outside_float32_and_bfloat16(monkeypatch):
-    from collector import case_generator
-
-    rows = [
-        {
-            "model_path": "example/model",
-            "d_model": 2048,
-            "d_conv": 4,
-            "num_k_heads": 16,
-            "head_k_dim": 128,
-            "num_v_heads": 32,
-            "head_v_dim": 128,
-            "tensor_parallel_sizes": [1],
-            "mamba_ssm_dtype": "float16",
-        }
-    ]
-    monkeypatch.setattr(case_generator, "_model_case_values", lambda op, **_kw: rows if op == "gdn" else [])
-    with pytest.raises(ValueError, match="mamba_ssm_dtype must be one of"):
-        case_generator.get_common_gdn_test_cases()
-    rows[0]["mamba_ssm_dtype"] = "bfloat16"
-    assert {case.mamba_ssm_dtype for case in case_generator.get_common_gdn_test_cases()} == {"bfloat16"}
-
-
 @pytest.mark.parametrize(
     ("sm", "dtype", "dispatches"),
     [

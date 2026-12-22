@@ -291,18 +291,7 @@ def test_mtp_target_verify_prices_gdn_layers_from_the_verify_rows(checkpoint, ne
     )
     estimator = RustForwardPassPerfModel.best_available(config)
     try:
-        step = {
-            "version": 1,
-            "scheduled_requests": {
-                "num_prefill_requests": 0,
-                "sum_prefill_tokens": 0,
-                "var_prefill_length": 0.0,
-                "sum_prefill_kv_tokens": 0,
-                "num_decode_requests": 32,
-                "sum_decode_kv_tokens": 32 * 4096,
-                "var_decode_kv_tokens": 0.0,
-            },
-        }
+        step = _decode_step(32)
         detail = estimator.estimate_forward_pass_detailed([step])
         operations = {o["name"]: o for o in detail["ranks"][detail["max_rank"]]["operations"]}
     finally:
@@ -320,8 +309,8 @@ def test_mtp_target_verify_prices_gdn_layers_from_the_verify_rows(checkpoint, ne
 def test_raw_gdn_view_keeps_the_verify_width_axis():
     """The raw data plane nests verify rows by requests, then width, like context
     rows by batch, then sequence length (it keeps only float32-state rows)."""
-    from aisim_core.sdk.perf_database import get_database
     from aisim_core.sdk.operations.mamba import GDNKernel
+    from aisim_core.sdk.perf_database import get_database
 
     db = get_database("h200_sxm", "sglang", "0.5.23")
     GDNKernel.load_data(db)
@@ -433,18 +422,7 @@ def test_mtp_draft_graphs_price_their_framework_kernels(
     estimator = RustForwardPassPerfModel.best_available(config)
     try:
         for batch in (1, 8):
-            step = {
-                "version": 1,
-                "scheduled_requests": {
-                    "num_prefill_requests": 0,
-                    "sum_prefill_tokens": 0,
-                    "var_prefill_length": 0.0,
-                    "sum_prefill_kv_tokens": 0,
-                    "num_decode_requests": (nextn + 1) * batch,
-                    "sum_decode_kv_tokens": (nextn + 1) * batch * 4096,
-                    "var_decode_kv_tokens": 0.0,
-                },
-            }
+            step = _decode_step((nextn + 1) * batch)
             detail = estimator.estimate_forward_pass_detailed([step])
             operations = detail["ranks"][detail["max_rank"]]["operations"]
             latency = {o["name"]: o["latency_ms"] for o in operations}
@@ -688,18 +666,7 @@ def test_prefill_host_floor_combines_with_the_gpu_time(checkpoint, tp, host_ms):
     )
     estimator = RustForwardPassPerfModel.best_available(config)
     try:
-        step = {
-            "version": 1,
-            "scheduled_requests": {
-                "num_prefill_requests": 1,
-                "sum_prefill_tokens": 64,
-                "var_prefill_length": 0.0,
-                "sum_prefill_kv_tokens": 0,
-                "num_decode_requests": 0,
-                "sum_decode_kv_tokens": 0,
-                "var_decode_kv_tokens": 0.0,
-            },
-        }
+        step = _prefill_step(64)
         detail = estimator.estimate_forward_pass_detailed([step])
         operations = detail["ranks"][detail["max_rank"]]["operations"]
         assert operations[-1]["name"] == "context_host_launch"
@@ -850,18 +817,7 @@ def test_prefill_graph_backend_reaches_the_floor_and_prices_its_launch_row(check
     estimator = RustForwardPassPerfModel.best_available(config)
     try:
         assert estimator.diagnostics()["provenance"]["config"].get("cuda_graph_backend_prefill") == backend
-        step = {
-            "version": 1,
-            "scheduled_requests": {
-                "num_prefill_requests": 1,
-                "sum_prefill_tokens": 64,
-                "var_prefill_length": 0.0,
-                "sum_prefill_kv_tokens": 0,
-                "num_decode_requests": 0,
-                "sum_decode_kv_tokens": 0,
-                "var_decode_kv_tokens": 0.0,
-            },
-        }
+        step = _prefill_step(64)
         detail = estimator.estimate_forward_pass_detailed([step])
         operations = detail["ranks"][detail["max_rank"]]["operations"]
         gpu = sum(o["latency_ms"] for o in operations[:-1])
@@ -1070,18 +1026,7 @@ def test_prefill_host_floor_switches_launch_count_at_128_new_tokens(checkpoint, 
     )
     estimator = RustForwardPassPerfModel.best_available(config)
     try:
-        step = {
-            "version": 1,
-            "scheduled_requests": {
-                "num_prefill_requests": 1,
-                "sum_prefill_tokens": tokens,
-                "var_prefill_length": 0.0,
-                "sum_prefill_kv_tokens": 0,
-                "num_decode_requests": 0,
-                "sum_decode_kv_tokens": 0,
-                "var_decode_kv_tokens": 0.0,
-            },
-        }
+        step = _prefill_step(tokens)
         detail = estimator.estimate_forward_pass_detailed([step])
         operations = detail["ranks"][detail["max_rank"]]["operations"]
         gpu = sum(o["latency_ms"] for o in operations[:-1])
@@ -1516,18 +1461,7 @@ def test_unmeasured_prefill_host_floor_is_zero(checkpoint):
     config = _forward_pass_config(path, "b200_sxm", 4, 1, 3, "HYBRID", "prefill")
     estimator = RustForwardPassPerfModel.best_available(config)
     try:
-        step = {
-            "version": 1,
-            "scheduled_requests": {
-                "num_prefill_requests": 1,
-                "sum_prefill_tokens": 64,
-                "var_prefill_length": 0.0,
-                "sum_prefill_kv_tokens": 0,
-                "num_decode_requests": 0,
-                "sum_decode_kv_tokens": 0,
-                "var_decode_kv_tokens": 0.0,
-            },
-        }
+        step = _prefill_step(64)
         detail = estimator.estimate_forward_pass_detailed([step])
         operations = detail["ranks"][detail["max_rank"]]["operations"]
         assert operations[-1]["name"] == "context_host_launch"
