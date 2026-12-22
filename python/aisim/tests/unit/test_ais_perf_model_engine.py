@@ -313,7 +313,7 @@ def test_template_file_is_merged_before_the_keys_are_written(kind, tmp_path):
 )
 def test_fpm_profile_is_written_once_for_the_engine(kind, validate):
     engine = _profiled_config()["engine"]
-    profile = engine.pop("fpm_profile")
+    profile = engine.pop("ais_perf_model")["fpm_profile"]
     lowered = rules.lower_engine({**_engine("disaggregated"), "ais_perf_model": {"fpm_profile": profile}}, kind)
 
     new = validate({"engine": {**engine, "ais_perf_model": {"fpm_profile": profile, "fallback_policy": "allow"}}})
@@ -327,6 +327,8 @@ def test_fpm_profile_is_written_once_for_the_engine(kind, validate):
 def test_old_fpm_profile_next_to_the_key_must_say_the_same():
     config = _profiled_config()
     engine = config["engine"]
+    # The fixture states the profile under the key; this test is about the profile in the old place.
+    engine.update(engine.pop("ais_perf_model"))
 
     repeated = CorePredictionConfig.model_validate(
         {"engine": {**engine, "ais_perf_model": {"fpm_profile": engine["fpm_profile"]}}}

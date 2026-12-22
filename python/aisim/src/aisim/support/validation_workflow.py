@@ -656,7 +656,11 @@ def _check_replay(path: Path, original: SupportRequest, collection: dict[str, An
     request.profile_deployment().resources.require_memory()
     trace = _checked(report["trace"])
     config_path = _checked(report["prediction_config"])
-    if load_yaml(config_path) != _prediction_config(request, root, trace):
+    # An earlier validate-fpm wrote the estimator under engine and timing. Its replay config stays valid evidence.
+    replayed = load_yaml(config_path)
+    if replayed != _prediction_config(request, root, trace) and replayed != _prediction_config(
+        request, root, trace, old_estimator_fields=True
+    ):
         raise ValueError("replay configuration differs from the reviewed direct-FPM workload")
     if report["collection_id"] != request_id(request) or report["fpm_artifacts"] != _fpm_artifacts(root):
         raise ValueError("replay collection identity or formal data changed")

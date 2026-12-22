@@ -23,11 +23,7 @@ from aisim.support.finalization import finalize
 from aisim.support.plan import check_plan
 from aisim.support.schema import SupportRequest
 
-pytestmark = [
-    pytest.mark.unit,
-    # Onboarding still writes the old estimator fields into its replay configs, so reading one back warns.
-    pytest.mark.filterwarnings("ignore::aisim_core.ais_perf_model.AisPerfModelDeprecationWarning"),
-]
+pytestmark = pytest.mark.unit
 
 
 def _write(path, value):

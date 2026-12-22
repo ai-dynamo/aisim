@@ -1157,7 +1157,7 @@ estimate cannot size reports the rule it does not meet.
 
 ### State pool from recorded runtime memory
 
-An `engine.fpm_profile` whose deployment records `resources.runtime_memory`
+An `fpm_profile` of `engine.ais_perf_model` whose deployment records `resources.runtime_memory`
 rejects fixed capacity, because the pool is the one the backend allocated when
 the profile was collected. With inferred state geometry (`state_cache` without
 `bytes_per_request`), leave `capacity` at `type: default`. Each rank's pool is

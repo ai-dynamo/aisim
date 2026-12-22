@@ -28,6 +28,7 @@ import yaml
 
 from aisim.config import CorePredictionConfig
 from aisim.config.ais_perf_model import anchor_paths, lower_engine, reject_repeated_keys
+from aisim.config.ais_perf_model_migrate import without_old_fields
 from aisim.config.cli import config_folder
 
 AIPERF_REVISION = "7db2ba37a62aa80c882bc90eaf61cc8073e2387b"
@@ -403,6 +404,8 @@ def _prepare_matched_workload(
     trace_path.write_text("".join(json.dumps(row) + "\n" for row in [header, *rows]))
     derived = json.loads(json.dumps(prediction))
     derived["traffic"]["source"] = {"type": "trace", "paths": [str(trace_path)], "format": "agentic_mooncake"}
+    # A prediction config with the estimator under engine and timing is written with engine.ais_perf_model.
+    derived = without_old_fields(derived, "predict", config_dir=output)
     config_path = output / "predict.yaml"
     config_path.write_text(yaml.safe_dump(derived, sort_keys=False))
     status = _predict_generated_config(

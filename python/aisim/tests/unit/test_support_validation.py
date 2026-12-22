@@ -16,6 +16,7 @@ import yaml
 
 from aisim import main as cli
 from aisim import supervision
+from aisim.config.ais_perf_model import written_old_keys
 from aisim.config.common import ResourceConfig
 from aisim.resources import discover_host, resolve_budget
 from aisim.support.plan import create_plan
@@ -207,7 +208,15 @@ def test_onboard_validation_replays_profile_without_graph_and_preserves_timing(v
     assert covered["agentic_graph"]["source_models"] == ["trace/source-model"]
     prediction = yaml.safe_load((output / "predict.yaml").read_text())
     engine = prediction["engine"]
-    assert engine["fpm_profile"] == request.fpm_profile.model_dump(mode="json")
+    # The replay config states the estimator once, as the entry of the aggregated worker, and in no old place.
+    (entry,) = engine["ais_perf_model"]
+    assert entry["worker_type"] == "aggregated"
+    assert entry["estimation_mode"] == "fpm_interpolation"
+    assert entry["fallback_policy"] == "deny"
+    assert entry["estimator_config"] == {"fpm_interpolation": {"method": "direct", "collect_coverage": True}}
+    assert entry["systems_paths"] == [str(plan / "systems")]
+    assert entry["fpm_profile"] == request.fpm_profile.model_dump(mode="json")
+    assert written_old_keys(prediction, "predict") == []
     assert engine["workers"]["aggregated"]["scheduler"] == request.scheduler_limits()
     assert engine["workers"]["aggregated"]["kv_cache"]["capacity"]["memory_fraction"] == 0.73
     assert saved_inputs == {path: path.read_bytes() for path in saved_inputs}
@@ -215,9 +224,7 @@ def test_onboard_validation_replays_profile_without_graph_and_preserves_timing(v
     # Coverage is diagnostic only: cold/warm prefix behavior and every native
     # request output remain identical when collection is disabled.
     ordinary = copy.deepcopy(prediction)
-    ordinary["engine"]["workers"]["aggregated"]["timing"]["estimator_config"]["fpm_interpolation"].pop(
-        "collect_coverage"
-    )
+    ordinary["engine"]["ais_perf_model"][0]["estimator_config"]["fpm_interpolation"].pop("collect_coverage")
     ordinary_path = tmp_path / "ordinary.yaml"
     ordinary_path.write_text(yaml.safe_dump(ordinary))
     ordinary_output = tmp_path / "ordinary"
@@ -231,6 +238,66 @@ def test_onboard_validation_replays_profile_without_graph_and_preserves_timing(v
     assert "fpm_query_coverage" not in uncollected
     for key in ("per_request", "agentic_graph", "agentic_play_outcomes", "prefix_cache_reused_ratio"):
         assert covered[key] == uncollected[key]
+
+
+def test_plan_and_replay_config_of_an_earlier_release_stay_valid_evidence(validation_case):
+    from aisim.support import plan as support_plan
+    from aisim.support import validation
+    from aisim.support import validation_workflow as workflow
+
+    args, request, plan, trace, output = validation_case
+    assert cli.main(args) == 0
+    report_path, config_path = output / "validation.json", output / "predict.yaml"
+    collection = {
+        "inputs": {
+            "collection_directory": str(plan),
+            "formal_data": [
+                workflow._identity(path) for path in sorted((plan / "systems/data").rglob("fpm_forward_perf.*"))
+            ],
+        }
+    }
+
+    def checked_status():
+        return workflow._check_replay(report_path, request, collection, None)["status"]
+
+    def save_as_recorded(config):
+        config_path.write_text(yaml.safe_dump(config, sort_keys=False))
+        report = json.loads(report_path.read_text())
+        report["collection_plan"] = workflow._identity(plan / "support-plan.json")
+        report["prediction_config"] = workflow._identity(config_path)
+        report_path.write_text(json.dumps(report))
+
+    assert checked_status() == "passed"
+    written = yaml.safe_load(config_path.read_text())
+
+    # The plan and the replay config as an earlier release wrote them: the estimator under engine and timing.
+    earlier_planner = support_plan._PlannerVersion.BEFORE_AIS_PERF_MODEL
+    _, earlier_plan = support_plan._plan_documents(request, plan, planner=earlier_planner)
+    for name, data in earlier_plan.items():
+        (plan / name).write_bytes(data)
+    earlier = validation._prediction_config(request, plan, trace, old_estimator_fields=True)
+    assert "ais_perf_model" not in earlier["engine"]
+    assert earlier["engine"]["fpm_profile"] == request.fpm_profile.model_dump(mode="json")
+    assert earlier["engine"]["workers"]["aggregated"]["timing"] == {
+        "type": "default",
+        "estimation_mode": "fpm_interpolation",
+        "fallback_policy": "deny",
+        "estimator_config": {"fpm_interpolation": {"method": "direct", "collect_coverage": True}},
+    }
+    save_as_recorded(earlier)
+    assert checked_status() == "passed"
+
+    # A file that states another estimator setting is not the reviewed workload.
+    edited = copy.deepcopy(earlier)
+    edited["engine"]["workers"]["aggregated"]["timing"]["fallback_policy"] = "allow"
+    save_as_recorded(edited)
+    with pytest.raises(ValueError, match="replay configuration differs"):
+        checked_status()
+
+    # On that earlier plan, validate-fpm writes the same replay config as on a plan of this release.
+    assert cli.main([*args, "--overwrite"]) == 0
+    assert yaml.safe_load(config_path.read_text()) == written
+    assert checked_status() == "passed"
 
 
 def test_onboard_validation_keeps_missing_query_evidence_on_native_failure(validation_case):
