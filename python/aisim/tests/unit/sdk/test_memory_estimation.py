@@ -2600,7 +2600,7 @@ def _linear_attention_hybrids():
     return names
 
 
-def _sglang_hybrid_pool_bytes(name, tp_size, element_bytes, pp_size=1):
+def _sglang_hybrid_pool_bytes(name, tp_size, element_bytes, pp_size=1, backend="sglang"):
     """Per-rank bytes one token adds to SGLang's hybrid linear KV pool, from the raw HF config alone.
 
     ``get_cell_size_per_token`` (sglang v0.5.10 ``model_runner_kv_cache_mixin.py``; v0.5.23
@@ -2628,7 +2628,12 @@ def _sglang_hybrid_pool_bytes(name, tp_size, element_bytes, pp_size=1):
     if "linear_attn_config" in text:
         return layers * (text["kv_lora_rank"] + text["qk_rope_head_dim"]) * element_bytes
     heads = max(1, text["num_key_value_heads"] // tp_size)  # ModelConfig.get_num_kv_heads
-    return layers * heads * (text["head_dim"] + text["head_dim"]) * element_bytes
+    index_key = 0
+    if backend == "sglang" and "indexer_compress_ratio" in text:
+        # Qwen3.8-Flash-Next QSA: SGLang's QSATokenToKVPool also keeps a replicated BF16 compressed indexer
+        # key, one per indexer_compress_ratio tokens, on each full-attention layer (mem_cache/qsa_kv_pool.py).
+        index_key = text["indexer_kv_heads"] * text["indexer_head_dim"] * 2 // text["indexer_compress_ratio"]
+    return layers * (heads * (text["head_dim"] + text["head_dim"]) * element_bytes + index_key)
 
 
 @pytest.mark.parametrize("name", ["zai-org/GLM-5.3-Flash", "nvidia/GLM-5.3-Flash-NVFP4"])
@@ -2703,7 +2708,7 @@ def test_linear_attention_hybrids_price_kv_for_their_full_attention_layers_only(
 
     assert estimate_kv_bytes_per_token(
         hybrid_checkpoint, tp_size=tp_size, pp_size=1, backend=backend, kvcache_quant_mode=kv_mode
-    ) == _sglang_hybrid_pool_bytes(name, tp_size, element_bytes)
+    ) == _sglang_hybrid_pool_bytes(name, tp_size, element_bytes, backend=backend)
 
 
 @pytest.mark.parametrize("pp_size", [2, 3, 4, 8])
@@ -2742,6 +2747,9 @@ def test_pipeline_stage_pricing_has_hand_derived_anchors():
         ("Qwen/Qwen3.5-122B-A10B", 12 * 2 * 2 * 256 * 2),
         ("Qwen/Qwen3.5-397B-A17B", 15 * 2 * 2 * 256 * 2),
         ("Qwen/Qwen3.8-2.4T-A95B", 23 * 2 * 4 * 256 * 2),
+        # Qwen3.8-Flash-Next on SGLang: 12 QSA layers of 2 KV heads, plus one BF16 indexer key of 128 values per
+        # 4 tokens on each.
+        ("Qwen/Qwen3.8-Flash-Next", 12 * (2 * 2 * 256 * 2 + 128 * 2 // 4)),
         # Kimi K3: 24 MLA layers of (512 latent + 64 rope) elements; the other 69 layers are KDA state.
         ("moonshotai/Kimi-K3", 24 * (512 + 64) * 2),
     ],

@@ -3146,7 +3146,8 @@ class NaiveKVCacheEstimator:
                 raise ValueError("DeepSeek V4 stores fp8_ds_mla KV; use kvcache_quant_mode fp8")
             return deepseek_v4_state_cache(geom["deepseek_v4"], indexer_cache_dtype="auto")["kv_bytes_per_token"]
         if "qsa_layers" in geom:
-            return self._qsa_layer_bytes() * geom["qsa_layers"]
+            # The QSA layers on one pipeline stage; stages that hold different counts are refused.
+            return self._qsa_layer_bytes() * self._resident_full_attention_layers()
         if not layers:
             return None
         # Recurrent (linear-attention) layers keep per-request state, not token-linear K/V.

@@ -588,6 +588,9 @@ for op in OP_PLANS:
         if op in {"gdp", "nvsa_context_module", "nvsa_generation_module", "nemotron_shortcut_moe"}:
             assert bool(plan(op, backend, 100).cases) == (backend == "trtllm"), (op, backend)
             continue
+        if op == "qwen38_module":  # TRT-LLM leaves Qwen3.8-Flash-Next out (collector/skips.py)
+            assert bool(plan(op, backend, 100).cases) == (backend != "trtllm"), (op, backend)
+            continue
         assert plan(op, backend, 100).cases, (op, backend)
 """
     env = dict(os.environ)
