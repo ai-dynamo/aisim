@@ -484,6 +484,17 @@ class FpePagesTest(unittest.TestCase):
             "b200_sxm.csv", FPE.qualified_files(qualified_archive(report_updates={"status_counts": counts}), NEW_SHA)
         )
 
+    def test_web_status_contract_matches_the_aggregate_producer(self):
+        path = ROOT / "python/aisim/tools/support_matrix/build_fpe_support_matrix.py"
+        spec = importlib.util.spec_from_file_location("build_fpe", path)
+        producer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(producer)
+        self.assertEqual(FPE.WEB_STATUSES, set(producer.WEB_STATUSES))
+
+    def test_non_current_row_status_is_accepted(self):
+        files = FPE.qualified_files(qualified_archive(row_updates={"Status": "NON_CURRENT"}), NEW_SHA)
+        self.assertIn("b200_sxm.csv", files)
+
     def test_ambiguous_or_malformed_csv_records_are_rejected(self):
         name = FPE.DATA_PREFIX + "b200_sxm.csv"
         with zipfile.ZipFile(io.BytesIO(qualified_archive())) as archive:

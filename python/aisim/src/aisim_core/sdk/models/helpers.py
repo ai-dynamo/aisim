@@ -19,6 +19,7 @@ from functools import cache
 from typing import TYPE_CHECKING, Optional
 
 from aisim_core.sdk import common, config
+from aisim_core.sdk.errors import InvalidEngineConfigurationError
 from aisim_core.sdk.utils import (
     _get_language_quantization_config,
     _get_model_config_from_resolved_path,
@@ -27,6 +28,7 @@ from aisim_core.sdk.utils import (
     _resolve_model_checkpoint,
     parse_compressed_tensors_quant,
     validate_fp8_moe_shard,
+    validate_gemma4_expert_metadata,
 )
 
 if TYPE_CHECKING:
@@ -47,7 +49,6 @@ _MOE_MODEL_FAMILIES = {
     "KIMIK3",
     "HYBRIDMOE",
     "QWEN3VL_MOE",
-    "GEMMA4MIX",
     "MINIMAXM3",
     "STEP3P7",
 }
@@ -1617,12 +1618,18 @@ def check_is_moe(model_path: str, model_info: dict | None = None) -> bool:
 
     For NEMOTRONH models, checks if 'E' (MoE layer) is in hybrid_override_pattern..
     E.g., Nemotron_H is not an MoE model, but Nemotron_3 is an MoE model.
+
+    For GEMMA4MIX, checks the parsed expert configuration: the family mixes
+    routed-MoE checkpoints (e.g. gemma-4-26B-A4B) with dense ones (e.g.
+    gemma-4-31B / E2B / E4B, topk=0 and num_experts=None).
     """
     if model_info is None:
         model_info = _get_model_info(model_path)
     family = _architecture_to_model_family(model_info["architecture"])
     if family in _MOE_MODEL_FAMILIES:
         return True
+    if family == "GEMMA4MIX":
+        return validate_gemma4_expert_metadata(model_info.get("num_experts"), model_info.get("topk"))
     if family == "QWEN35":
         extra_params = model_info.get("extra_params")
         return isinstance(extra_params, common.Qwen35Config) and extra_params.num_experts > 0
@@ -1642,6 +1649,28 @@ def check_is_moe(model_path: str, model_info: dict | None = None) -> bool:
         extra_params = model_info.get("extra_params")
         return isinstance(extra_params, common.NemotronShortcutConfig) and extra_params.count(MOE_LAYER_KINDS) > 0
     return False
+
+
+def dense_gemma4_moe_ep_error(moe_ep_size: int | None) -> InvalidEngineConfigurationError:
+    """Build the shared diagnostic for expert parallelism on a dense Gemma 4."""
+    return InvalidEngineConfigurationError(f"dense Gemma 4 variants require moe_ep_size=1, got {moe_ep_size}")
+
+
+def validate_dense_gemma4_moe_ep(model_path: str, moe_ep_size: int | None) -> None:
+    """Reject explicit expert parallelism for a dense Gemma 4 checkpoint.
+
+    ``Gemma4MixModel`` enforces the same rule at construction, but the KV-cache
+    estimator resolves the perf database first. Without this pre-database check,
+    a missing database plus ``allow_naive_fallback=True`` would let the naive
+    estimator return a capacity for a configuration the model rejects.
+    """
+    model_info = _get_model_info(model_path)
+    if _architecture_to_model_family(model_info["architecture"]) != "GEMMA4MIX":
+        return
+    if check_is_moe(model_path, model_info=model_info):
+        return
+    if moe_ep_size not in (None, 1):
+        raise dense_gemma4_moe_ep_error(moe_ep_size)
 
 
 def mtp_scale_factor(nextn: int, num_layers: int) -> float:

@@ -1311,7 +1311,7 @@ def test_public_network_jobs_run_on_github_hosted_runners(workflow_name: str, jo
 
 def test_rust_feature_modes_downloads_the_configurations_its_tests_read() -> None:
     # AISim distributes no model configuration and a hosted job receives no secret. The KV-cache
-    # round trip opens no connection, so without this download it has no configuration to read.
+    # round trip and Gemma bridge tests need this cache when config downloads are disabled.
     steps = _workflow("ci.yml")["jobs"]["rust-feature-modes"]["steps"]
     names = [step.get("name") for step in steps]
     fetch = names.index("Download the public model configurations the embedded tests read")
@@ -1324,6 +1324,8 @@ def test_rust_feature_modes_downloads_the_configurations_its_tests_read() -> Non
         "Qwen/Qwen3-32B",  # the KV-cache round trip
         "Qwen/Qwen3.8-2.4T-A95B-FP8",  # the phase-evidence bridge in python.rs
         "openai/gpt-oss-20b",  # the decoder that the nested-wrapper KV-cache case wraps
+        "nvidia/Gemma-4-31B-IT-NVFP4",  # the dense rejection in dense_gemma4_bridge.rs
+        "nvidia/Gemma-4-26B-A4B-NVFP4",  # the routed control in dense_gemma4_bridge.rs
     }
 
 

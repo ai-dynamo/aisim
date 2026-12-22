@@ -92,7 +92,7 @@ from aisim_core.sdk.common import (
 )
 from aisim_core.sdk.config import validate_parallel_size
 from aisim_core.sdk.config_builders import apply_nextn, build_model_config, validate_moe_controls, validate_nextn
-from aisim_core.sdk.errors import ModelBuildRefusal
+from aisim_core.sdk.errors import InvalidEngineConfigurationError, ModelBuildRefusal
 from aisim_core.sdk.fpm_model_metadata import attach_quantization_sidecar, inherit_decoder_precision
 from aisim_core.sdk.fpm_profile import FpmModelProfile, _load_fpm_timing_profile
 from aisim_core.sdk.hf_model_files import HuggingFaceDownloadError, ModelFiles
@@ -111,8 +111,11 @@ from aisim_core.sdk.models.gemma4 import UnverifiedGemmaRuntimeError, check_gemm
 from aisim_core.sdk.models.helpers import (
     _apply_model_quant_defaults,
     _infer_quant_modes_from_raw_config,
+    check_is_moe,
+    dense_gemma4_moe_ep_error,
     resolve_sglang_mla_compute,
     resolve_trtllm_mla_compute,
+    validate_dense_gemma4_moe_ep,
 )
 from aisim_core.sdk.utils import (
     GEMMA4_DEFAULT_INTERMEDIATE_SIZE,
@@ -123,11 +126,13 @@ from aisim_core.sdk.utils import (
     _download_hf_config,
     _download_hf_json,
     _has_pre_downloaded_hf_config,
+    _load_available_hf_config,
     _load_local_config,
     _load_local_quant_config,
     _load_model_config_from_model_path,
     _load_pre_downloaded_hf_config,
     _load_pre_downloaded_hf_quant_config,
+    _parse_expert_config,
     _parse_hf_config_json,
     fp8_weight_block_shape,
     gemma4_cache_requires_release,
@@ -1346,6 +1351,334 @@ def _apply_tolerance(estimate: dict[str, Any], tolerance_fraction: float | None)
     return estimate
 
 
+def _raw_decoder_expert_count(decoder: dict) -> int | None:
+    """Expert count the naive fallback reads from a raw decoder config.
+
+    Explicit keys win; otherwise a decoder whose constructor omits its count
+    falls back to that constructor's default, as the naive geometry read does
+    after ``_apply_decoder_geometry_defaults``. ``gpt_oss`` is the case that
+    matters here: it declares no ``num_local_experts`` and means 128.
+    """
+    if decoder.get("model_type") == "gemma4_text":
+        # Preserve the native parser's aliases and routing validation before
+        # geometry discards top-k. Zero experts is the valid dense declaration.
+        return _parse_expert_config(decoder, "Gemma4ForConditionalGeneration")[0] or None
+    explicit = NaiveKVCacheEstimator._raw_dimension(decoder, "n_routed_experts", "num_local_experts", "num_experts")
+    if explicit is not None:
+        return explicit
+    model_type = decoder.get("model_type")
+    defaults = _DECODER_EXPERT_DEFAULTS.get(model_type) if isinstance(model_type, str) else None
+    return defaults[2] if defaults is not None else None
+
+
+def _vllm_text_only_decoder_config(
+    document: dict, decoder: dict, key: str | None, parent_type: str | None, architecture: str
+) -> tuple[dict, bool]:
+    """Select the config read by a native text class in a wrapper document."""
+    if key == "text_config" and parent_type in _QWEN3_VL_TEXT_DEFAULTS:
+        decoder["model_type"] = f"{parent_type}_text"
+        for field, default in _QWEN3_VL_TEXT_DEFAULTS[parent_type].items():
+            decoder.setdefault(field, default)
+    # vLLM remaps llm_config to text_config before these constructors read get_text_config().
+    parent_output_head = architecture in ("MiMoForCausalLM", "MiMoV2FlashForCausalLM", "Qwen3ForCausalLM")
+    child_reader = parent_output_head or architecture in ("Qwen2ForCausalLM", "Qwen3MoeForCausalLM")
+    if not child_reader:
+        decoder = {k: v for k, v in document.items() if k not in ("llm_config", "text_config")}
+    decoder["architectures"] = [architecture]
+    return decoder, parent_output_head
+
+
+def _raw_config_selects_dense_vllm_decoder(
+    raw_config: dict[str, Any],
+    decoder: dict[str, Any],
+    key: str | None,
+    *,
+    backend: str,
+    backend_version: str | None,
+) -> bool:
+    """Whether the fallback's selected vLLM decoder ignores the expert keys.
+
+    ``NaiveKVCacheEstimator`` drops MLA, indexer and expert dimensions once the
+    serving wrapper selects one of the dense vLLM decoders. A leftover
+    ``num_experts`` in a flat Llama checkpoint therefore must not make the raw
+    probe classify the request as routed: the fallback prices that checkpoint as
+    the dense decoder it selects. A conflicting architecture keeps the experts,
+    exactly as the fallback does.
+    """
+    if backend != "vllm":
+        return False
+    architectures = raw_config.get("architectures") or ()
+    if isinstance(architectures, str):
+        architectures = (architectures,)
+    elif not isinstance(architectures, (list, tuple)):
+        architectures = ()
+    architecture = architectures[0] if architectures and isinstance(architectures[0], str) else None
+    model_type = raw_config.get("model_type")
+    parent_type = model_type if isinstance(model_type, str) else _TEXT_CONFIG_DEFAULTS.get(architecture, (None,))[0]
+    try:
+        if key is None:
+            if not _uses_bare_decoder(raw_config, backend, backend_version):
+                return False
+            raw_decoder = dict(raw_config)
+            _, selected = _select_text_decoder(raw_decoder, None, architecture, parent_type, backend, backend_version)
+            resolved = selected is not None and (
+                not architecture or selected == (raw_decoder.get("architectures") or [None])[0]
+            )
+        else:
+            raw_decoder = inherit_decoder_precision(raw_config, decoder)[0]
+            if key == "text_config" and parent_type in _TEXT_DEFAULTS_BY_MODEL_TYPE:
+                raw_decoder.setdefault("model_type", _TEXT_DEFAULTS_BY_MODEL_TYPE[parent_type])
+            text_only = False
+            if architectures:
+                _, _, native_text = wrapper_runtime(
+                    list(architectures),
+                    backend_version,
+                    raw_config.get("auto_map"),
+                    _TEXT_ONLY_DECODERS,
+                )
+                architecture = native_text or select_wrapper_architecture(
+                    list(architectures),
+                    backend_version,
+                    raw_config.get("auto_map"),
+                    _TEXT_WRAPPERS if key == "text_config" else set(),
+                )
+                text_only = native_text is not None
+                if text_only:
+                    raw_decoder, _ = _vllm_text_only_decoder_config(
+                        raw_config, raw_decoder, key, parent_type, architecture
+                    )
+            _, selected = _select_text_decoder(
+                raw_decoder, None if text_only else key, architecture, parent_type, backend, backend_version
+            )
+            resolved = text_only or (key == "text_config" and architecture in _TEXT_WRAPPERS)
+    except Exception:
+        # Let the raw declaration decide when the fallback's selection itself
+        # cannot be reproduced; the fallback will report that config failure.
+        return False
+    return bool(resolved and selected in _VLLM_DENSE_DECODERS)
+
+
+def _raw_decoder_declares_routed_layers(
+    raw_config: dict,
+    decoder: dict,
+    key: str | None,
+    *,
+    backend: str,
+) -> bool:
+    """Whether the fallback's per-layer routing leaves any layer routing experts.
+
+    ``NaiveKVCacheEstimator`` reduces a DeepSeek V2/V3 decoder's experts to
+    ``len(_deepseek_routed_layers(...))`` when the selected decoder is the routed
+    DeepSeek class on vLLM (or on SGLang when the config is the top-level
+    document or one of the text wrappers). A checkpoint whose
+    ``first_k_dense_replace`` covers every layer prices as dense, so the raw
+    probe classifies it the same way, after the constructor's own geometry
+    defaults fill an omitted layer count or ``first_k_dense_replace``. Every
+    other layout, an unreadable layer count, and malformed routing keep the
+    historical routed answer: the width gate must stay conservative rather than
+    guess a layout the fallback may not take.
+    """
+    if backend not in ("vllm", "sglang"):
+        return True
+    if backend == "sglang" and key is not None:
+        architectures = raw_config.get("architectures") or ()
+        architecture = architectures[0] if isinstance(architectures, (list, tuple)) and architectures else None
+        if architecture not in _TEXT_WRAPPERS:
+            return True
+    model_type = decoder.get("model_type")
+    selected = _SELECTED_DECODER_ARCHITECTURES.get(model_type) if isinstance(model_type, str) else None
+    if selected not in ("DeepseekV2ForCausalLM", "DeepseekV3ForCausalLM"):
+        return True
+    constructor = "deepseek_v3" if model_type == "kimi_k2" else model_type
+    try:
+        # The fallback fills the constructor's geometry defaults (61 layers,
+        # ``first_k_dense_replace=3``) before it reads either, so apply the same
+        # function to a copy rather than restating the defaults here.
+        sized = dict(decoder)
+        _apply_decoder_geometry_defaults(sized, constructor)
+        layers = NaiveKVCacheEstimator._raw_dimension(sized, "num_hidden_layers", "n_layer", "num_layers")
+        if layers is None:
+            return True
+        return len(_deepseek_routed_layers(sized, layers)) > 0
+    except (TypeError, ValueError):
+        return True
+
+
+def _raw_config_declares_routed_experts(
+    model_path: str, *, backend: str = "vllm", backend_version: str | None = None
+) -> bool:
+    """Whether the checkpoint's own config declares routed experts.
+
+    Only used when the config parser refuses the architecture. The checkpoint is
+    then outside AIC's model registry, but the raw declaration still says
+    whether it routes experts, and that is what the naive fallback prices
+    (``NaiveKVCacheEstimator`` reads the same keys). A decoder the fallback
+    selects as dense ignores leftover expert keys, so this probe does too.
+    Unreadable metadata returns ``False``, preserving the historical fallback
+    path.
+
+    The key set, positive-integer rule and per-constructor expert default mirror
+    the fallback's geometry read so the width gate classifies a checkpoint
+    exactly as the pricing code would.
+    """
+    try:
+        raw_config = _load_model_config_from_model_path(model_path)
+    except Exception:
+        return False
+    if not isinstance(raw_config, dict):
+        return False
+    nested = decoder_config_key(raw_config)
+    decoder = raw_config.get(nested) if nested is not None else None
+    if not isinstance(decoder, dict):
+        decoder = raw_config
+    if _raw_config_selects_dense_vllm_decoder(
+        raw_config, decoder, nested, backend=backend, backend_version=backend_version
+    ):
+        return False
+    if _raw_decoder_expert_count(decoder) is None:
+        return False
+    return _raw_decoder_declares_routed_layers(raw_config, decoder, nested, backend=backend)
+
+
+def _classify_checkpoint_moe(
+    model_path: str,
+    *,
+    backend: str = "vllm",
+    backend_version: str | None = None,
+    system: str | None = None,
+    systems_path: str | list[str] | None = None,
+) -> tuple[bool, bool]:
+    """Return ``(is_routed_moe, architecture_supported)`` for a checkpoint.
+
+    ``check_is_moe`` reads the cached checkpoint metadata. A checkpoint whose
+    metadata cannot be fetched at all is not this helper's concern: the model
+    build reports it with its own error, exactly as it did before the MoE width
+    gate existed, so it is classified dense and unsupported. A config the parser
+    refuses is different: the architecture is outside the registry, but the raw
+    declaration still decides whether the checkpoint routes experts, so an
+    unsupported routed checkpoint keeps the omitted-width rule the naive fallback
+    would otherwise bypass. ``architecture_supported`` lets the caller skip the
+    pre-database width invariant when no native build can apply it; the fallback
+    still resolves explicit widths itself. A corrupt Gemma 4 expert declaration
+    is a typed configuration error and stays terminal.
+    """
+    try:
+        return check_is_moe(model_path), True
+    except InvalidEngineConfigurationError:
+        raise
+    except Exception:
+        # Raw vLLM decoder dispatch is release-dependent. Resolve slots exactly
+        # as the config-only fallback does, without loading a timing database.
+        version = (
+            _config_only_backend_version(system, backend, backend_version, systems_path)
+            if backend == "vllm"
+            else backend_version
+        )
+        return _raw_config_declares_routed_experts(model_path, backend=backend, backend_version=version), False
+
+
+def _checkpoint_config_is_local(model_path: str) -> bool:
+    """Whether the native metadata loader reads local files without an HF session."""
+    return os.path.isdir(model_path) or _has_pre_downloaded_hf_config(model_path)
+
+
+def _checkpoint_metadata_readable_offline(model_path: str) -> bool:
+    """Whether the checkpoint's config can be read without opening a Hugging Face session.
+
+    The dense-Gemma 4 and MoE-width preflight must honor the caller's download
+    policy: it may only read metadata the base build would read anyway. A local
+    directory and a bundled ``model_configs`` copy are read from disk; the pinned
+    AISim data cache is the same commit :class:`~aisim_core.sdk.hf_model_files.ModelFiles`
+    reuses without a transport once it holds ``config.json``.
+    """
+    if _checkpoint_config_is_local(model_path):
+        return True
+    try:
+        return _load_available_hf_config(model_path) is not None
+    except Exception:
+        # Unreadable offline metadata is not this probe's concern: the preflight
+        # is skipped and the build/fallback reports the checkpoint itself.
+        return False
+
+
+def _resolve_moe_dimensions(
+    *,
+    is_moe: bool,
+    tp_size: int,
+    attention_dp_size: int,
+    cp_size: int,
+    moe_tp_size: int | None,
+    moe_ep_size: int | None,
+) -> tuple[int, int]:
+    """Resolve the MoE tensor/expert widths a request implies.
+
+    Mirrors :meth:`ModelConfig.resolve_moe_parallelism` for routed checkpoints so
+    the native build, the CLI and the naive fallback price the same layout:
+
+    - both omitted: at attention width ``1`` the only layout is ``1x1``, so it
+      is resolved -- this is what the internal producers mean when they omit the
+      pair for an unsharded deployment. At a wider attention width the omission
+      is ambiguous and raises, because the config contract refuses to invent a
+      layout the caller did not request;
+    - one omitted: inferred from the attention width
+      (``tp_size * attention_dp_size * cp_size``), as every other SDK path does;
+    - both given: returned unchanged for ``ModelConfig`` to validate.
+
+    A dense checkpoint never reads these widths -- ``ModelConfig`` skips the
+    invariant and dense models build no expert ops -- so it keeps the caller's
+    explicit value and the historical ``1`` for an omitted one. Inferring from
+    the attention width there would turn a valid dense request such as
+    ``tp_size=4, moe_tp_size=2`` into ``moe_ep_size=2``, which direct
+    construction of a dense model rejects.
+
+    :class:`NaiveKVCacheEstimator` shards expert weights by
+    ``moe_tp_size * moe_ep_size`` and never sees ``ModelConfig``, so resolving
+    once here is what keeps the two paths from returning different capacities
+    for the same request.
+    """
+    attn_width = int(tp_size) * int(attention_dp_size) * int(cp_size)
+
+    def _positive(name: str, value: int) -> int:
+        # ``KVCacheEstimator.from_request`` callers do not pass through
+        # ``estimate_kv_cache``'s entry-point validation loop, so validate here
+        # before using the width: ``int(2.9)`` would otherwise truncate and
+        # infer a layout from a value the caller did not supply.
+        return validate_parallel_size(name, value)
+
+    if not is_moe:
+        return (
+            _positive("moe_tp_size", moe_tp_size) if moe_tp_size is not None else 1,
+            _positive("moe_ep_size", moe_ep_size) if moe_ep_size is not None else 1,
+        )
+
+    if moe_tp_size is None:
+        if moe_ep_size is None:
+            if attn_width == 1:
+                # Unsharded deployment: no other layout exists, and the Replay
+                # and sweeper metadata producers omit the pair to mean exactly
+                # this, so resolving it invents no choice for the caller.
+                return 1, 1
+            raise InvalidEngineConfigurationError(
+                "At least one of moe_tp_size or moe_ep_size must be set for MoE models."
+            )
+        moe_ep = _positive("moe_ep_size", moe_ep_size)
+        if attn_width % moe_ep != 0:
+            raise InvalidEngineConfigurationError(
+                f"Cannot infer moe_tp_size: tp_size({tp_size}) * attention_dp_size({attention_dp_size}) * "
+                f"cp_size({cp_size}) = {attn_width} is not divisible by moe_ep_size({moe_ep})."
+            )
+        return attn_width // moe_ep, moe_ep
+    if moe_ep_size is None:
+        moe_tp = _positive("moe_tp_size", moe_tp_size)
+        if attn_width % moe_tp != 0:
+            raise InvalidEngineConfigurationError(
+                f"Cannot infer moe_ep_size: tp_size({tp_size}) * attention_dp_size({attention_dp_size}) * "
+                f"cp_size({cp_size}) = {attn_width} is not divisible by moe_tp_size({moe_tp})."
+            )
+        return moe_tp, attn_width // moe_tp
+    return _positive("moe_tp_size", moe_tp_size), _positive("moe_ep_size", moe_ep_size)
+
+
 # --------------------------------------------------------------------------- #
 # Native path: AIC's full backend memory model.
 #
@@ -1408,6 +1741,7 @@ class KVCacheEstimator:
         wideep_num_slots: int | None = None,
         nextn: int = 0,
         systems_path: str | None = None,
+        allow_hf_config_download: bool = True,
         colocated_encoder: bool = False,
         reserved_bytes: int = 0,
         encoder_parallel: str | None = None,
@@ -1439,9 +1773,26 @@ class KVCacheEstimator:
 
         Raises when AIC cannot build the model/backend or the system spec is missing --
         the signal for the caller to fall back to the naive estimator.
+
+        Omitted MoE widths are resolved here rather than by ``ModelConfig`` alone so
+        the naive fallback in :func:`estimate_kv_cache` can share the rule, which is
+        also the config contract's rule: a single omitted dimension is inferred from
+        the attention width (``tp_size * attention_dp_size * cp_size``), and an
+        omitted ``moe_tp_size``/``moe_ep_size`` pair on a routed checkpoint raises the
+        same error ``ModelConfig.resolve_moe_parallelism`` raises once that width is
+        greater than one, because several layouts are possible. At width one both
+        resolve the only possible pair, ``1x1``, which is what the Replay and sweeper
+        metadata producers mean by omitting it. Dense checkpoints never read these
+        dimensions, so they keep the caller's explicit value and ``1`` for an omitted
+        one, matching direct construction.
+
+        ``allow_hf_config_download`` carries the caller's checkpoint-metadata
+        download policy into the dense-Gemma 4 and MoE-width preflight. When it is
+        false, the preflight only reads metadata that is already available offline
+        (a local directory, a bundled ``model_configs`` copy, or the pinned AISim
+        data cache), so it never contacts Hugging Face ahead of the database
+        lookup the base path performs first.
         """
-        resolved_moe_tp = moe_tp_size if moe_tp_size is not None else 1
-        resolved_moe_ep = moe_ep_size if moe_ep_size is not None else 1
         validate_moe_controls(
             model_path=model_path,
             enable_eplb=enable_eplb,
@@ -1449,6 +1800,57 @@ class KVCacheEstimator:
             moe_backend=moe_backend,
             moe_kernel_source=moe_kernel_source,
         )
+        load_database = partial(
+            perf_database.get_database,
+            system,
+            backend,
+            "current" if backend_version is None else backend_version,
+            systems_paths=systems_path,
+            allow_missing_data=True,
+        )
+        # Preserve the native path's database-before-download ordering for
+        # unbundled HF IDs. If the database is unavailable, only the fallback's
+        # policy-aware loader may decide whether to download checkpoint metadata.
+        # Local/restored configs still get the validation-before-database gates.
+        database = None if _checkpoint_config_is_local(model_path) else load_database()
+        # Preflight local Gemma 4 classification and dense expert parallelism
+        # before the perf-DB lookup. Otherwise a failing database could hide the
+        # model's rejection of corrupt metadata or dense moe_ep_size>1, letting
+        # the caller's naive fallback re-estimate the same configuration.
+        # Metadata that cannot be fetched or parsed at all is not
+        # this gate's concern: the build path below reports it with its own
+        # error type, exactly as it did before this check existed.
+        #
+        # Honor the caller's download policy. With downloads disabled, only
+        # metadata already available offline is read here, so this preflight
+        # cannot contact Hugging Face before the database lookup the base path
+        # reaches first. Skipping it leaves the widths unresolved: a dense build
+        # ignores them, and a routed build still raises the native omitted-width
+        # error, matching the fallback's own config-authoritative resolution.
+        if allow_hf_config_download or _checkpoint_metadata_readable_offline(model_path):
+            try:
+                validate_dense_gemma4_moe_ep(model_path, moe_ep_size)
+            except InvalidEngineConfigurationError:
+                raise
+            except Exception:
+                pass
+            # Resolve the MoE widths after the dense diagnostic above: a dense
+            # checkpoint with explicit expert parallelism must hear that rule, not a
+            # width-inference error about dims it never reads.
+            is_moe, architecture_supported = _classify_checkpoint_moe(
+                model_path, backend=backend, backend_version=backend_version, system=system, systems_path=systems_path
+            )
+            resolved_moe_tp, resolved_moe_ep = _resolve_moe_dimensions(
+                is_moe=is_moe,
+                tp_size=tp_size,
+                attention_dp_size=attention_dp_size,
+                cp_size=cp_size,
+                moe_tp_size=moe_tp_size,
+                moe_ep_size=moe_ep_size,
+            )
+        else:
+            is_moe, architecture_supported = False, False
+            resolved_moe_tp, resolved_moe_ep = moe_tp_size, moe_ep_size
         # A hosted tower is sharded unless dp is asked for, as SGLang lays it out.
         encoder_layout = (
             {"enable_encoder_dp": encoder_parallel == "dp"} if encoder_parallel is not None or colocated_encoder else {}
@@ -1473,6 +1875,19 @@ class KVCacheEstimator:
             dcp_size=dcp_size,
             **encoder_layout,
         )
+        # Enforce the MoE width invariant the model build applies, but before the
+        # perf-DB lookup. A routed layout the engine would reject must not reach
+        # the caller's naive fallback just because the database is unavailable:
+        # the fallback would price a topology the native path refuses. An
+        # architecture the parser refuses has no native build to mirror; the
+        # fallback resolves explicit widths on its own, after its own checks.
+        # Dense checkpoints never read these dimensions, and unavailable metadata
+        # is left for the build below to report with its own error, as before.
+        if is_moe and architecture_supported:
+            try:
+                model_config.resolve_moe_parallelism()
+            except (ValueError, TypeError, KeyError) as exc:
+                raise InvalidEngineConfigurationError(str(exc)) from exc
         model_config.sparse_kv_offload = sparse_kv_offload
         model_config.spec_state_mode = spec_state_mode
         # Apply nextn/MTP onto the config BEFORE get_model so the built model is
@@ -1484,13 +1899,8 @@ class KVCacheEstimator:
         apply_nextn(model_config, nextn)
         # Capacity needs model/system metadata, including when external FPM
         # timing has no backend data directory.
-        database = perf_database.get_database(
-            system,
-            backend,
-            "current" if backend_version is None else backend_version,
-            systems_paths=systems_path,
-            allow_missing_data=True,
-        )
+        if database is None:
+            database = load_database()
         resolve_sglang_mla_compute(model_config, model_path, backend, database.version, database.system_spec)
         resolve_trtllm_mla_compute(model_config, model_path, backend, database.system_spec)
         model = get_model(model_path, model_config, backend, database=database)
@@ -1758,6 +2168,7 @@ class NaiveKVCacheEstimator:
         self.moe_tp_size = validate_parallel_size("moe_tp_size", moe_tp_size)
         self._v4_cache_mode: KVCacheQuantMode | None = None
         self._selected_decoder: dict | None = None
+        self._is_gemma4 = False
         self._is_nested_decoder = False
         self._wrapper_config: dict | None = None
         self._wrapper_requires_residency = False
@@ -1998,6 +2409,8 @@ class NaiveKVCacheEstimator:
             hf_config = {**hf_config, "architectures": [architecture]}
         try:
             parsed = _parse_hf_config_json(hf_config, include_vision=include_vision)
+        except InvalidEngineConfigurationError:
+            raise
         except Exception as error:
             if architecture in ARCHITECTURE_TO_MODEL_FAMILY:
                 raise ValueError(
@@ -2036,20 +2449,9 @@ class NaiveKVCacheEstimator:
                     )
                     text_only = native_text is not None
                     if text_only:
-                        if key == "text_config" and parent_type in _QWEN3_VL_TEXT_DEFAULTS:
-                            raw_decoder["model_type"] = f"{parent_type}_text"
-                            for field, default in _QWEN3_VL_TEXT_DEFAULTS[parent_type].items():
-                                raw_decoder.setdefault(field, default)
-                        # vLLM remaps llm_config to text_config before these constructors read get_text_config().
-                        parent_output_head = architecture in (
-                            "MiMoForCausalLM",
-                            "MiMoV2FlashForCausalLM",
-                            "Qwen3ForCausalLM",
+                        raw_decoder, parent_output_head = _vllm_text_only_decoder_config(
+                            hf_config, raw_decoder, key, parent_type, architecture
                         )
-                        child_reader = parent_output_head or architecture in ("Qwen2ForCausalLM", "Qwen3MoeForCausalLM")
-                        if not child_reader:
-                            raw_decoder = {k: v for k, v in hf_config.items() if k not in ("llm_config", "text_config")}
-                        raw_decoder["architectures"] = [architecture]
                 elif key is not None and backend == "sglang":
                     architecture, needs_wrapper_weights, transformers_wrapper = _sglang_wrapper(
                         architectures, backend_version, hf_config, raw_decoder
@@ -2216,6 +2618,15 @@ class NaiveKVCacheEstimator:
                 decoder._set_checkpoint_cache_precision(decoder._selected_decoder, backend, backend_version, hf_config)
                 decoder.architecture = decoder.architecture or architecture
                 return decoder
+        gemma4 = (
+            ARCHITECTURE_TO_MODEL_FAMILY.get(parsed["architecture"]) == "GEMMA4MIX"
+            if parsed is not None
+            else model_type == "gemma4_text"
+        )
+        if gemma4 and parsed is not None:
+            # Raw Gemma geometry applies the same validation while normalizing
+            # its expert count below; parsed metadata uses the native classifier.
+            check_is_moe(parsed["architecture"], model_info=parsed)
         if deepseek_v4:
             if architecture != "DeepseekV4ForCausalLM" or model_type not in (
                 None,
@@ -2256,6 +2667,7 @@ class NaiveKVCacheEstimator:
             moe_tp_size=moe_tp_size,
         )
         estimator.architecture = architecture
+        estimator._is_gemma4 = gemma4
         if architecture == "Llama4ForConditionalGeneration":
             estimator._wrapper_config = hf_config
             estimator._checkpoint_dir = checkpoint_dir
@@ -3026,14 +3438,15 @@ class NaiveKVCacheEstimator:
         if head_dim is None and hidden and heads:
             head_dim = int(hidden) // int(heads)
         num_experts = (
-            dimension(
+            _raw_decoder_expert_count(hf_config)
+            if hf_config.get("model_type") == "gemma4_text"
+            else dimension(
                 hf_config,
                 "n_routed_experts",
                 "num_local_experts",
                 "num_experts",
             )
-            or 0
-        )
+        ) or 0
         inter = dimension(hf_config, "intermediate_size", "ffn_dim", "n_inner", "ffn_hidden_size")
         if inter is None and hidden and not num_experts:
             # Dense decoder families conventionally use a 4x hidden FFN when the
@@ -3915,7 +4328,22 @@ def estimate_kv_cache(
     is unsupported (``from_request`` raises) AND ``allow_naive_fallback`` is set,
     :meth:`NaiveKVCacheEstimator.estimate` parses the HF ``config.json`` and
     reserves ``naive_kv_reservation`` of post-weight memory for KV; this requires
-    ``gpu_memory_capacity_bytes_override``.
+    ``gpu_memory_capacity_bytes_override``. ``InvalidEngineConfigurationError``
+    always propagates, even when the fallback is allowed: corrupt or ambiguous
+    checkpoint metadata, and invalid caller controls, must not be re-estimated by
+    a fallback that parses the same metadata.
+
+    Omitted MoE widths resolve the same way on both paths: one omitted dimension
+    is inferred from the attention width (``tp_size * attention_dp_size *
+    cp_size``), and an omitted ``moe_tp_size``/``moe_ep_size`` pair on a routed
+    checkpoint raises the error :meth:`ModelConfig.resolve_moe_parallelism`
+    raises when that width is greater than one, because several layouts are
+    possible. At width one the pair is necessarily ``1x1``, so it resolves. Dense
+    checkpoints never read these widths, so they keep the caller's explicit value
+    and ``1`` for an omitted one, as direct construction does. The naive fallback
+    shares that rule with :meth:`KVCacheEstimator.from_request`; without it, it
+    would shard expert weights by ``1 * 1`` while the native build resolved a
+    different pair, or price a layout the native path rejects.
 
     Args:
         memory_fraction_kind: ``"of_total"`` (vLLM / SGLang) or ``"of_free"``
@@ -4177,6 +4605,7 @@ def estimate_kv_cache(
             wideep_num_slots=wideep_num_slots,
             nextn=int(nextn),
             systems_path=systems_path,
+            allow_hf_config_download=allow_hf_config_download,
             colocated_encoder=colocated_encoder,
             reserved_bytes=reserved_bytes,
             encoder_parallel=encoder_parallel,
@@ -4185,6 +4614,13 @@ def estimate_kv_cache(
         # A selected catalog explicitly rejected the request. Fallback cannot qualify a different root.
         raise
     except Exception as exc:  # native model build unsupported (model/backend/perf DB)
+        if isinstance(exc, InvalidEngineConfigurationError):
+            # A corrupt or ambiguous checkpoint (or an invalid caller control)
+            # must not degrade into the naive estimator: it would build a
+            # capacity from the same metadata the native path just rejected.
+            # The typed error is also what the Rust bridge treats as
+            # non-fallback-safe.
+            raise
         if sparse_kv_offload is not None or spec_state_mode is not None:
             raise ValueError("sparse_kv_offload and spec_state_mode require native memory estimation") from exc
         if isinstance(exc, NotImplementedError) and (int(cp_size) > 1 or int(dcp_size) > 1):
@@ -4216,6 +4652,9 @@ def estimate_kv_cache(
                 f"model={model_path}, backend={backend}, gpu_sku={system}: {exc}"
             ) from exc
         version = _config_only_backend_version(system, backend, backend_version, systems_path)
+        # Load and validate once under the fallback's download policy. Resolve
+        # omitted MoE widths from this estimator's geometry below, before any
+        # weight pricing, instead of probing through the online native loader.
         naive = NaiveKVCacheEstimator.from_model_path(
             model_path,
             tp_size=int(tp_size),
@@ -4225,8 +4664,8 @@ def estimate_kv_cache(
             backend_version=version,
             system=system,
             systems_paths=systems_path,
-            moe_ep_size=int(moe_ep_size or 1),
-            moe_tp_size=int(moe_tp_size or 1),
+            moe_ep_size=1 if moe_ep_size is None else moe_ep_size,
+            moe_tp_size=1 if moe_tp_size is None else moe_tp_size,
         )
         naive._require_scalar_capacity()
         if naive._selected_decoder is not None and nextn:
@@ -4259,6 +4698,19 @@ def estimate_kv_cache(
         if model_class is not None or naive._selected_decoder is not None:
             naive._validate_attention_tp()
         experts = naive.geometry.get("num_experts") if naive.geometry.get("num_routed_layers", 1) else 0
+        if (
+            not experts
+            and moe_ep_size not in (None, 1)
+            and (
+                naive._is_gemma4
+                or naive.architecture == "Gemma4ForConditionalGeneration"
+                or (naive._selected_decoder or {}).get("model_type") == "gemma4_text"
+            )
+        ):
+            # The metadata the fallback just loaded is authoritative. The
+            # earlier ``validate_dense_gemma4_moe_ep`` read may have failed
+            # transiently, so apply the rule to the loaded geometry as well.
+            raise dense_gemma4_moe_ep_error(moe_ep_size) from exc
         if experts and (moe_tp_size is not None or moe_ep_size is not None):
             ranks = build_model_config(
                 tp_size=tp_size,
@@ -4268,12 +4720,32 @@ def estimate_kv_cache(
                 moe_tp_size=moe_tp_size,
                 moe_ep_size=moe_ep_size,
             )
-            naive.moe_tp_size, naive.moe_ep_size = ranks.resolve_moe_parallelism()
+            try:
+                naive.moe_tp_size, naive.moe_ep_size = ranks.resolve_moe_parallelism()
+            except (ValueError, TypeError, KeyError) as error:
+                # Match the native gate: a routed layout the engine rejects is a
+                # terminal configuration error, not a fallback-eligible miss.
+                raise InvalidEngineConfigurationError(str(error)) from error
             # vLLM distributes the remainder one expert at a time over the first EP ranks.
             if experts < naive.moe_ep_size or (backend != "vllm" and experts % naive.moe_ep_size):
                 raise ValueError(
                     f"{experts} experts cannot partition uniformly over moe_ep_size {naive.moe_ep_size}"
                 ) from exc
+        else:
+            # Both widths omitted, or a dense checkpoint (which ignores them).
+            # The loaded config is authoritative: an earlier classification read
+            # that failed transiently must not make an omitted routed pair look
+            # dense and price it unsharded. A dense checkpoint keeps the caller's
+            # explicit value and 1 for an omitted one, as direct construction
+            # does, and a routed one at attention width one resolves `1x1`.
+            naive.moe_tp_size, naive.moe_ep_size = _resolve_moe_dimensions(
+                is_moe=bool(experts),
+                tp_size=int(tp_size),
+                attention_dp_size=int(attention_dp_size),
+                cp_size=int(cp_size),
+                moe_tp_size=moe_tp_size,
+                moe_ep_size=moe_ep_size,
+            )
         raw = naive._selected_decoder
         expert_tp = naive.moe_tp_size
         if backend in ("sglang", "vllm") and moe_tp_size is None and moe_ep_size is None:

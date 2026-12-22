@@ -473,15 +473,16 @@ jobs:
         with:
           github-env: "true"
       - name: Download the public model configurations the embedded tests read
-        # AISim distributes no model configuration and this job receives no secret, so the five
-        # configurations come from Hugging Face. The KV-cache round trip opens no connection:
-        # it reads what this step cached.
+        # AISim distributes no model configuration and this job receives no secret, so the seven
+        # configurations come from Hugging Face. The KV-cache round trip and Gemma bridge tests
+        # read what this step cached, including when config downloads are disabled.
         run: >-
           aisim data fetch --category model-config --model
-          MiniMaxAI/MiniMax-M2.5,Qwen/Qwen3-0.6B,Qwen/Qwen3-32B,Qwen/Qwen3.8-2.4T-A95B-FP8,openai/gpt-oss-20b
+          MiniMaxAI/MiniMax-M2.5,Qwen/Qwen3-0.6B,Qwen/Qwen3-32B,Qwen/Qwen3.8-2.4T-A95B-FP8,openai/gpt-oss-20b,nvidia/Gemma-4-31B-IT-NVFP4,nvidia/Gemma-4-26B-A4B-NVFP4
       - name: Test with Python embedding enabled
         run: |
           export AIC_REQUIRE_EMBEDDED_ROUND_TRIP=1
+          export AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1
           export PYO3_PYTHON="${pythonLocation}/bin/python"
           cargo test --workspace --features embed-python,replay-bench
 
