@@ -990,6 +990,51 @@ async function main() {
       },
     );
     await check(
+      "summary latency counts only completed requests with output",
+      async () => {
+        const data = structuredClone(report);
+        const request = (
+          uuid,
+          terminal_status,
+          output_length,
+          ttft_ms,
+          e2e_latency_ms,
+        ) => ({
+          uuid,
+          phase: "profile",
+          arrival_time_ms: data.phases.profile.start_ms,
+          terminal_time_ms: data.phases.profile.start_ms + e2e_latency_ms,
+          terminal_status,
+          output_length,
+          ttft_ms,
+          e2e_latency_ms,
+        });
+        const canceled = request("partial", "canceled", 1, 100, 100);
+        data.requests = [
+          request("first", "completed", 1, 200, 200),
+          request("second", "completed", 2, 300, 600),
+          request("empty", "completed", 0, 0, 0),
+          canceled,
+        ];
+        const stat = (label) =>
+          page
+            .locator("#stats .stat")
+            .filter({ hasText: label })
+            .locator("strong")
+            .innerText();
+        await fixture(data, "summary-latency");
+        assert.equal(await stat("Recorded terminal requests"), "4");
+        assert.equal(await stat("Recorded completed"), "3");
+        assert.equal(await stat("Mean TTFT"), "250 ms");
+        assert.equal(await stat("Mean E2E"), "0.4 s");
+
+        data.requests = [canceled];
+        await fixture(data, "summary-all-canceled");
+        assert.match(await stat("Mean TTFT"), /^N\/A/);
+        assert.match(await stat("Mean E2E"), /^N\/A/);
+      },
+    );
+    await check(
       "missing metric observations remain N/A instead of zero",
       async () => {
         const data = structuredClone(report);
