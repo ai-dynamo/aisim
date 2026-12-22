@@ -791,6 +791,7 @@ def _precision_facts(config: ModelConfig) -> dict[str, tuple[str, str]]:
         if inferred.get("quant_algo") in {
             "fp8",
             "fp8_block",
+            "mxfp8",
             "nvfp4",
             "mxfp4",
             "mixed_precision",
@@ -862,6 +863,11 @@ def _precision_facts(config: ModelConfig) -> dict[str, tuple[str, str]]:
             if scheme in (None, "static", "dynamic"):
                 result["gemm_quant_mode"] = "fp8" if dynamic else "fp8_static", source
             result["moe_quant_mode"] = "fp8", source
+    elif algorithm == "mxfp8" and method == "mxfp8":
+        from aisim_core.sdk.models.helpers import _validate_plain_mxfp8_exclusions
+
+        _validate_plain_mxfp8_exclusions(raw)
+        result = dict.fromkeys(("gemm_quant_mode", "moe_quant_mode"), ("fp8_block", source))
     elif algorithm == "nvfp4" and method in {"nvfp4", "modelopt", ""}:
         result = dict.fromkeys(("gemm_quant_mode", "moe_quant_mode"), ("nvfp4", source))
     scheme = _kv_cache_scheme(quant)
