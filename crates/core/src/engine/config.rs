@@ -2567,7 +2567,13 @@ impl EngineConfig {
         }
         if self.sglang.schedule_policy == SglangSchedulePolicy::ShortestPrefillFirst {
             ensure!(
-                self.backend == Backend::Sglang && self.afd.is_none(),
+                self.backend == Backend::Sglang
+                    && self.afd.is_none()
+                    && !matches!(
+                        &self.timing_model,
+                        TimingModelConfig::External { provider, .. }
+                            if matches!(provider.as_str(), "afd" | "aic-afd")
+                    ),
                 "sglang.schedule_policy=shortest_prefill_first requires backend=sglang without AFD"
             );
             // SGLang refuses the policy without a radix cache (`schedule_policy.py:333-335`), and its
@@ -6141,6 +6147,32 @@ mod tests {
             ),
         ] {
             assert!(error.contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn shortest_prefill_first_checks_external_provider_without_afd_metadata() {
+        for provider in ["afd", "aic-afd", "aic"] {
+            let mut config = EngineConfig {
+                timing_model: TimingModelConfig::External {
+                    provider: provider.to_string(),
+                    config: serde_json::json!({}),
+                },
+                ..EngineConfig::for_backend(Backend::Sglang)
+            };
+            assert!(config.afd.is_none());
+            config.sglang.schedule_policy = SglangSchedulePolicy::ShortestPrefillFirst;
+            if provider == "aic" {
+                config.validate().unwrap();
+            } else {
+                let error = config.validate().unwrap_err().to_string();
+                assert!(
+                    error.contains(
+                        "sglang.schedule_policy=shortest_prefill_first requires backend=sglang without AFD"
+                    ),
+                    "{provider}: {error}"
+                );
+            }
         }
     }
 
