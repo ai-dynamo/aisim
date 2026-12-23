@@ -205,12 +205,25 @@ fn decode_capacity_state(
     (actual_available, logical_available, page_growth_needed)
 }
 
+/// Tokens a decode step reserves per request: an MTP verify step may accept
+/// every draft token.
+pub(super) fn decode_max_burst(config: &SglangConfig) -> usize {
+    if config.worker_type == crate::engine::common::protocols::WorkerType::Prefill {
+        1
+    } else {
+        config.speculative_max_tokens.unwrap_or(1)
+    }
+}
+
+/// Whether the next decode step fits without retraction, sized as that step
+/// sizes it (`check_decode_mem` with the speculative reserve).
 pub(super) fn decode_memory_fits(
     running: &[SglangRequest],
     kv_manager: &SglangKvManager,
     config: &SglangConfig,
 ) -> bool {
-    let (_, available, needed) = decode_capacity_state(running, kv_manager, config, 1);
+    let (_, available, needed) =
+        decode_capacity_state(running, kv_manager, config, decode_max_burst(config));
     available >= needed
 }
 
@@ -651,11 +664,7 @@ fn simulate_step(
         ));
     }
 
-    let max_burst = if config.worker_type == crate::engine::common::protocols::WorkerType::Prefill {
-        1
-    } else {
-        config.speculative_max_tokens.unwrap_or(1)
-    };
+    let max_burst = decode_max_burst(config);
     let mut pressure_events = Vec::new();
     let retracted = check_decode_mem_for_burst(
         running,

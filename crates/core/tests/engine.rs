@@ -13,8 +13,8 @@ use aisim_core::engine::generalized::{EngineIdentity, SameTimestampRetry, Schedu
 use aisim_core::engine::{
     Backend, Command, EncoderShape, Engine, EngineConfig, EngineFactory, FrontendConfig,
     FrontendStage, ImageSpec, IterationMs, NativeHostOffloadConfig, PassCompletionEffects,
-    RankWork, Request, SglangConfig, SglangHiCacheConfig, SglangHiCacheWritePolicy, TimingModel,
-    TimingModelConfig, VisionShape,
+    RankWork, Request, SglangConfig, SglangHiCacheConfig, SglangHiCacheWritePolicy,
+    SglangOverlapOutputReleaseConfig, TimingModel, TimingModelConfig, VisionShape,
 };
 use aisim_core::replay::{
     AggregatedRoundRobinPlacement, EncoderSpec, NoEngineEvents, NoReplayMetadata,
@@ -1242,6 +1242,239 @@ fn sglang_recv_interval_replay_receives_and_completes_every_arrival() {
     assert_eq!(admitted(&skipped, "late"), Some(12.0));
     assert_eq!(admitted(&every, "idle"), Some(40.0));
     assert_eq!(admitted(&skipped, "idle"), Some(40.0));
+}
+
+// Independently authored sequences for SGLang v0.5.23's overlap-loop result
+// processing (`event_loop_overlap`, `is_disable_overlap_for_batch`), see
+// https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler.py#L2061-L2156
+// No upstream implementation or tests are copied.
+fn sglang_overlap_replay(
+    overlap: Option<SglangOverlapOutputReleaseConfig>,
+    dp_size: u32,
+) -> ReplaySpec {
+    let mut config = engine_config(TimingModelConfig::Fixed {
+        prefill_ms: 100.0,
+        decode_ms: 10.0,
+    });
+    config.dp_size = dp_size;
+    config.rank.backend = Backend::Sglang;
+    // MTP that never accepts a draft: one token per decode pass.
+    config.rank.aic_nextn = Some(1);
+    config.rank.aic_nextn_accept_rates = Some("0.0".to_string());
+    config.rank.sglang.overlap_output_release = overlap;
+    let mut replay = spec(config);
+    replay.requests = vec![
+        request("a", 0.0, 4, 3),
+        request("b", 50.0, 4, 2),
+        request("idle", 400.0, 4, 1),
+    ];
+    replay
+}
+
+fn overlap(
+    result_processing_ms: f64,
+    decode_result_processing_ms: Option<f64>,
+    disable_consecutive_prefill_overlap: bool,
+) -> Option<SglangOverlapOutputReleaseConfig> {
+    Some(SglangOverlapOutputReleaseConfig {
+        result_processing_ms,
+        decode_result_processing_ms,
+        disable_consecutive_prefill_overlap,
+    })
+}
+
+fn per_request<'a>(report: &'a ReplayReport, id: &str) -> &'a aisim_core::replay::PerRequestRecord {
+    report
+        .per_request
+        .iter()
+        .find(|request| request.request_id.as_deref() == Some(id))
+        .unwrap()
+}
+
+#[test]
+fn sglang_overlap_replay_releases_results_after_the_next_batch_runs() {
+    // `a` prefills over 0..100 and `b` over 100..200. With the overlap loop,
+    // `a`'s first token waits for `b`'s prefill forward; later results follow
+    // the launch of the next decode, and the last one its own pass end.
+    // `idle` finishes with its first token and nothing runs next, so an empty
+    // iteration processes it.
+    let first_token = |report: &ReplayReport, id: &str| {
+        let record = per_request(report, id);
+        assert_eq!(
+            record.ttft_ms,
+            record
+                .first_token_ms
+                .map(|first_ms| first_ms - record.arrival_time_ms)
+        );
+        assert!(record.last_token_ms >= record.first_token_ms);
+        record.first_token_ms.unwrap()
+    };
+    let unset = run_canonical_engine_replay(sglang_overlap_replay(None, 1));
+    let on = run_canonical_engine_replay(sglang_overlap_replay(overlap(4.0, None, false), 1));
+    let off = run_canonical_engine_replay(sglang_overlap_replay(overlap(4.0, None, true), 1));
+    assert_deterministic(
+        &on,
+        &run_canonical_engine_replay(sglang_overlap_replay(overlap(4.0, None, false), 1)),
+    );
+    for report in [&unset, &on, &off] {
+        assert_eq!(report.request_counts.completed_requests, 3);
+        assert_eq!(report.request_counts.total_output_tokens, 6);
+        assert_eq!(report.per_request.len(), 3);
+    }
+    for (report, first, last) in [
+        (&unset, [100.0, 200.0, 500.0], [220.0, 210.0]),
+        (&on, [204.0, 204.0, 504.0], [224.0, 214.0]),
+        (&off, [104.0, 204.0, 504.0], [224.0, 214.0]),
+    ] {
+        assert_eq!(["a", "b", "idle"].map(|id| first_token(report, id)), first);
+        assert_eq!(
+            ["a", "b"].map(|id| per_request(report, id).last_token_ms.unwrap()),
+            last
+        );
+    }
+}
+
+#[test]
+fn sglang_overlap_replay_uniform_processing_delay_keeps_tpot_at_c1() {
+    // One request at a time: one processing time for both pass kinds delays
+    // every token alike, so TTFT and end-to-end latency grow by it and TPOT
+    // does not move. A separate decode time moves only the last token.
+    let replay = |overlap| {
+        let mut replay = sglang_overlap_replay(overlap, 1);
+        replay.requests = vec![request("solo", 0.0, 4, 6), request("next", 1000.0, 4, 3)];
+        run_canonical_engine_replay(replay)
+    };
+    let today = replay(None);
+    let uniform = replay(overlap(7.0, None, false));
+    let split = replay(overlap(7.0, Some(9.0), false));
+    for id in ["solo", "next"] {
+        let [today, uniform, split] =
+            [&today, &uniform, &split].map(|report| per_request(report, id));
+        assert!(today.itl_ms.unwrap() > 0.0);
+        assert_eq!(uniform.itl_ms, today.itl_ms, "{id}");
+        assert_eq!(uniform.ttft_ms.unwrap(), today.ttft_ms.unwrap() + 7.0);
+        assert_eq!(
+            uniform.e2e_latency_ms.unwrap(),
+            today.e2e_latency_ms.unwrap() + 7.0
+        );
+        let tokens = (today.output_length - 1) as f64;
+        assert!((split.itl_ms.unwrap() - (today.itl_ms.unwrap() + 2.0 / tokens)).abs() < 1e-9);
+        assert_eq!(split.ttft_ms, uniform.ttft_ms);
+    }
+}
+
+#[test]
+fn sglang_overlap_replay_below_max_running_changes_no_scheduling_decision() {
+    // Below max running, holding results changes only when tokens leave:
+    // under KV pressure with retraction, and with the receive skipper, every
+    // admission, readmission and output count stays as without the block, and
+    // no token leaves earlier than its pass ends. (At max running, a finished
+    // request's held slot delays an admission; see the next test.)
+    let scenarios = |overlap| {
+        let mut pressure = sglang_overlap_replay(overlap, 1);
+        let mut config: ReplayEngineConfig =
+            serde_json::from_value(pressure.engine.clone()).unwrap();
+        config.rank.num_gpu_blocks = 14;
+        config.rank.max_num_batched_tokens = 32;
+        config.rank.sglang.chunked_prefill_size = 32;
+        config.rank.sglang.schedule_conservativeness = 0.3;
+        config.rank.timing_model = TimingModelConfig::Fixed {
+            prefill_ms: 10.0,
+            decode_ms: 1.0,
+        };
+        pressure.engine = serde_json::to_value(&config).unwrap();
+        pressure.requests = vec![
+            request("r1", 0.0, 4, 30),
+            request("r2", 10.5, 4, 30),
+            request("fresh", 11.0, 32, 40),
+        ];
+        let mut skipper = pressure.clone();
+        config.rank.num_gpu_blocks = 64;
+        config.rank.sglang.scheduler_recv_interval = 10;
+        skipper.engine = serde_json::to_value(&config).unwrap();
+        skipper.requests = vec![
+            request("first", 0.0, 4, 20),
+            request("late", 13.5, 4, 5),
+            request("later", 17.5, 8, 3),
+        ];
+        [pressure, skipper].map(run_canonical_engine_replay)
+    };
+    let [pressure, skipper] = scenarios(None);
+    let [held_pressure, held_skipper] = scenarios(overlap(2.0, Some(3.0), false));
+    assert!(
+        pressure
+            .per_request
+            .iter()
+            .any(|request| request.readmission_count > 0),
+        "the KV pool is tight enough to retract"
+    );
+    // The skipper leaves `late` (13.5 ms) unread until the read after ten
+    // decode iterations, at 20 ms.
+    assert_eq!(per_request(&skipper, "late").first_admit_ms, Some(20.0));
+    for (today, held) in [(&pressure, &held_pressure), (&skipper, &held_skipper)] {
+        assert_eq!(held.request_counts.completed_requests, 3);
+        assert_eq!(
+            held.request_counts.total_output_tokens,
+            today.request_counts.total_output_tokens
+        );
+        for record in &today.per_request {
+            let other = per_request(held, record.request_id.as_deref().unwrap());
+            assert_eq!(other.first_admit_ms, record.first_admit_ms);
+            assert_eq!(other.readmission_count, record.readmission_count);
+            assert_eq!(other.output_length, record.output_length);
+            assert!(other.first_token_ms > record.first_token_ms);
+            assert!(other.last_token_ms > record.last_token_ms);
+        }
+    }
+}
+
+#[test]
+fn sglang_overlap_replay_holds_a_finished_request_slot_at_max_running() {
+    // Fixed 100 ms prefill and 10 ms decode, one token per decode, every
+    // request at 0. The loop forms the next batch before it processes the
+    // result that finishes a request, so that request still holds its slot.
+    let replay = |slots: usize, requests: Vec<ReplayRequest>| {
+        let mut replay = sglang_overlap_replay(overlap(2.0, Some(3.0), false), 1);
+        let mut config: ReplayEngineConfig = serde_json::from_value(replay.engine.clone()).unwrap();
+        config.rank.max_num_seqs = slots;
+        replay.engine = serde_json::to_value(&config).unwrap();
+        replay.requests = requests;
+        run_canonical_engine_replay(replay)
+    };
+    // Max running 1: `a` decodes its last token over 110..120 while `b`
+    // waits. The next iteration has no batch and processes `a`'s result at
+    // once (120 + 3), rather than after `b`'s prefill; `b` is admitted at the
+    // same instant through the driver's retry.
+    let one = replay(1, vec![request("a", 0.0, 4, 3), request("b", 0.0, 4, 2)]);
+    assert_eq!(per_request(&one, "a").last_token_ms, Some(123.0));
+    assert_eq!(per_request(&one, "b").first_admit_ms, Some(120.0));
+    // Max running 2: `a` finishes at 120 while `c` decodes on, so `b` waits
+    // for one more decode of `c` (120..130) before it is admitted.
+    let two = replay(
+        2,
+        vec![
+            request("a", 0.0, 4, 3),
+            request("c", 0.0, 4, 6),
+            request("b", 0.0, 4, 2),
+        ],
+    );
+    assert_eq!(per_request(&two, "a").last_token_ms, Some(123.0));
+    assert_eq!(per_request(&two, "b").first_admit_ms, Some(130.0));
+    for report in [&one, &two] {
+        assert_eq!(
+            report.request_counts.completed_requests,
+            report.per_request.len()
+        );
+    }
+}
+
+#[test]
+fn sglang_overlap_replay_rejects_attention_dp() {
+    let replay = sglang_overlap_replay(overlap(0.0, None, false), 2);
+    assert_eq!(
+        run_engine_replay(replay).unwrap_err(),
+        ReplayError::InvalidSpec("sglang.overlap_output_release requires dp_size=1".to_string())
+    );
 }
 
 #[test]
