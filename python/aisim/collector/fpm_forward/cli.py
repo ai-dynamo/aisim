@@ -70,6 +70,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     validation.add_argument("--repeatability-cv-threshold", type=float, default=0.05)
     validation.add_argument("--repeatability-source-agreement-threshold", type=float, default=0.05)
+    readiness = parser.add_argument_group(
+        "Readiness check",
+        "Report whether the collected cells of a campaign are ready, and launch nothing. The backend is the one "
+        "of the saved plan.",
+    )
+    readiness.add_argument("--readiness-source-campaign", default=None, help="Existing frozen campaign directory.")
+    readiness.add_argument("--readiness-source-checkpoint", default=None, help="Its fpm_forward.json checkpoint.")
     add_fpm_arguments(parser)
     add_fpm_generator_arguments(parser)
     return parser
@@ -78,7 +85,15 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
-    if not (args.model_path or args.model_architecture or args.model_cases or args.repeatability_source_campaign):
+    readiness_paths = (args.readiness_source_campaign, args.readiness_source_checkpoint)
+    readiness = any(readiness_paths)
+    if not (
+        args.model_path
+        or args.model_architecture
+        or args.model_cases
+        or args.repeatability_source_campaign
+        or readiness
+    ):
         parser.error("FPM requires --model-path, --model-architecture, or --model-cases")
     if args.resume_retry_failed and not args.resume:
         parser.error("--resume-retry-failed requires --resume")
@@ -92,6 +107,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("repeatability requires source campaign, source checkpoint and a separate output directory")
     if repeatability and (args.smoke or args.limit is not None):
         parser.error("repeatability cannot use --smoke or --limit")
+    if readiness and not all(readiness_paths):
+        parser.error("the readiness check requires --readiness-source-campaign and --readiness-source-checkpoint")
+    if readiness and repeatability:
+        parser.error("the readiness check and repeatability are separate commands; give the options of one")
+    if readiness:
+        from .readiness import assess_campaign
+
+        try:
+            report = assess_campaign(args.readiness_source_campaign, args.readiness_source_checkpoint)
+        except _INPUT_ERRORS as error:
+            parser.error(str(error))
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0 if report["ready_for_full_collection"] else 1
     if not repeatability and not args.gpu:
         parser.error("FPM requires --gpu for a new campaign")
 
@@ -110,8 +138,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 load_repeatability_source,
                 run_repeatability,
             )
+            from .selfbench_api import READER_REPEATABILITY
 
-            plan = load_repeatability_source(args.repeatability_source_campaign)
+            plan = load_repeatability_source(args.repeatability_source_campaign, reader=READER_REPEATABILITY)
             generator_overrides = _load_generator_overrides(args)
             if not generator_overrides and not args.plan_only:
                 generator_overrides = load_repeatability_deployment(args.repeatability_source_campaign)

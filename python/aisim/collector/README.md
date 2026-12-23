@@ -196,7 +196,8 @@ this entry point, runs Dynamo's vLLM worker as described here, and `sglang` runs
 SGLang's own engine as described under [SGLang cells](#sglang-cells). The
 compatibility route
 `python3 collector/collect.py --ops fpm_forward` remains supported and must be
-selected alone. Both routes require a resolved model, `--gpu`, and
+selected alone; it has no default engine and refuses a command without
+`--backend`. Both routes require a resolved model, `--gpu`, and
 `--fpm-max-gpus`. The campaign derives a latency-blind prefill/decode
 design from the model's AIC attention cases, asks Generator for three rendered
 artifacts per cell — a keepalive Pod, LeaderWorkerSet, or Grove PodCliqueSet
@@ -457,7 +458,10 @@ none, a KV-cache dtype that SGLang
 does not take (`--fpm-kv-cache-dtypes int8`), and, for an MoE model, every
 cell other than the one-GPU cell, the pure TP cells, the TEP cells and the
 DEP cells ([MoE cells](#moe-cells)).
-Repeatability validation and the runtime probe remain vLLM only.
+The runtime probe remains vLLM only. The readiness check and the
+repeatability comparison of a collected campaign read an SGLang campaign
+through this command
+([below](#readiness-and-repeatability-of-an-sglang-campaign)).
 
 An SGLang plan may give the settings of the request of its cells. A given
 option is part of the plan and of its hash, also where it gives the default.
@@ -2361,6 +2365,131 @@ Not run on an engine:
 
 The unit tests cover the plan, the command, the gate with two rank files, and
 the validation and publication of two rank files whose times were typed in.
+
+#### Readiness and repeatability of an SGLang campaign
+
+Two readers of a collected campaign read an SGLang campaign, both through
+`python -m collector.fpm_forward`. Neither takes a model, a system or
+`--backend`: the campaign folder holds its plan, and the backend is the
+plan's. The campaign folder is the folder under `--fpm-artifact-root` that
+is named by the first 16 characters of the plan hash, and the checkpoint is
+`fpm_forward.json` of `--checkpoint-dir`. A smoke leaves its campaign in the
+folder `smoke` of that folder, with the checkpoint `fpm_forward_smoke.json`.
+
+The readiness check reads the files of the campaign and launches nothing:
+
+```bash
+python -m collector.fpm_forward \
+  --readiness-source-campaign <campaign folder> \
+  --readiness-source-checkpoint <checkpoint dir>/fpm_forward.json
+```
+
+It prints a report as JSON and exits with 0 when every cell of the plan is
+`ready`, and with 1 when a cell is not. What the check does not read is
+refused with a message and exit code 2, without a report: a campaign of a
+backend other than SGLang, a folder without a plan, a checkpoint of another
+campaign. A cell is ready when
+
+- the checkpoint holds a passed attempt of it, without a cleanup error;
+- the result files of that attempt validate against the plan, as they do
+  when the cell is collected;
+- the rows of a publication can be built from them, and not every row is
+  a decode row whose context no engine computed;
+- its execution evidence is qualified.
+
+`blockers` of a cell says what holds it back, and `blockers` of the report
+lists them by phase and cell. The check takes no onboarding request, so it
+says nothing of the runtime memory, of query coverage, of repeatability or
+of serving accuracy.
+
+The repeatability comparison launches every cell of the campaign again,
+five times unless `--repeatability-samples` says otherwise, and compares
+the times of each point over the launches and with the campaign. Every
+cell of the campaign must have passed:
+
+```bash
+python -m collector.fpm_forward \
+  --repeatability-source-campaign <campaign folder> \
+  --repeatability-source-checkpoint <checkpoint dir>/fpm_forward.json \
+  --repeatability-output-dir <a new folder outside the campaign>
+```
+
+The launches use the deployment inputs that the campaign archived
+(`generator-overrides.json`), or those given with `--generator-config` and
+`--generator-set`, which must be the inputs of the campaign. A launch needs
+the source revision that collected the campaign: the command refuses another
+revision, and a change to a tracked file counts as one. With
+`--plan-only` the command prints the frozen plan of the comparison and
+launches nothing. The report is `repeatability.json` of the output folder.
+The command exits with 0 when its `status` is `passed`, with 1 for another
+status, and with 2 and a message for a source or an option it refuses.
+
+Two launches are compared by what their result files record of how they
+measured: the release the results are held to, the time the results name,
+the protocol as the run resolved it, and for each point the cached state,
+the requests the scheduler saw, the estimate and the basis of every sample.
+The dataset of a text run is compared by its digest, its pool, its count of
+conversations and its URL, and not by where a pod kept the file. The
+SGLang launcher names no graph for a sample, so the graph each sample ran
+on is not compared: a comparison lists `observed_per_call_graph_dispatch`
+under `unobserved`.
+
+A launch whose engine differs from that of the campaign is refused, and the
+refusal names the places that differ. Held equal are the engine, its
+release, build and arguments, the layout, the graphs it captured, the KV
+cache, the model, the GPUs and the libraries of the machine (`engine.host`),
+and the verdict of each check of the pod. The limits the engine reported
+(`engine.limits`, the size of the KV pool among them) and `engine.native`
+are not held equal.
+
+The archive holds an entry for `DYN_BENCH_KV_WARMUP` and for
+`DYN_BENCH_PREFILL_REAL_SEED` whether or not one was written, so a launch
+from the archive asks for real cached state by its word where the campaign
+left the state to the run. The comparison leaves the word of the request
+out and reads what each run resolved.
+
+A smoke campaign is no source of a comparison. Its cells ran under the
+limits of a smoke, which no launch of a repeat runs under, so the command
+refuses it before a launch and asks for a formal collection of the plan.
+The readiness check reads a smoke campaign.
+
+The execution evidence of an SGLang cell is the record of its result
+files: the engine block and the checks of each rank result. The validation
+holds them to the request file and to the record of the launch where those
+name a value; the limits and the machine an engine reports are its own
+word. An SGLang run writes no observation of its workers and none of the
+CPUs its processes ran on. Both reports say so. The readiness report states
+it under `execution_evidence` and under `warnings` of every cell, also of a
+cell whose files could not be read, and the repeatability report under
+`execution`, as does the aggregate file beside it:
+
+- the execution evidence is the record of the result files;
+- the CPUs the processes of a cell ran on were not recorded. For a cell on
+  Slurm the count of CPUs allocated on each node is recorded
+  (`slurm-cpu-allocation.json` of the cell folder) and checked against
+  `--fpm-slurm-cpus-per-task` before the cell starts, so a CPU policy of
+  the plan (`--fpm-slurm-cpus-per-task`, `--fpm-slurm-cpu-bind`) is what
+  the job asked of Slurm, and nothing shows that the binding held.
+
+Neither holds a cell back. Both are rows of the capability table
+(`worker_observation` and `cpu_observation` in `runtime/sglbench_rules.py`),
+and so is the list of the readers (`campaign_reader`). The guided route,
+`aisim onboard`, is not on that list: its readers refuse an SGLang campaign
+with the text of the row, which names the two options above.
+
+The collection validation (`aisim onboard validate-collection`) is one of
+those readers, so an SGLang campaign has no collection validation. The two
+options above give a repeatability comparison and a statement of the
+execution evidence, as this section describes them. The interpolation gate
+of the validation runs on no SGLang campaign. The command itself stops
+before it opens a campaign: a request of `aisim onboard` names vLLM alone,
+and the command asks for the plan directory that `aisim onboard plan`
+wrote.
+
+Not verified on an engine: no repeat of a collected SGLang cell has run on
+GPUs. Whether two real launches of one cell record the same engine and the
+same protocol is not shown. The unit tests repeat a campaign whose times
+were typed in.
 
 ### Prefill batch sizes
 

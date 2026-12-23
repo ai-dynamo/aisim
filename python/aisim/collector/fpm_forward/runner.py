@@ -2294,13 +2294,17 @@ def _validate_runtime_collection(
     )["measured_point_count"]
 
 
+# The default of ``backend`` below: the caller names no backend.
+_BACKEND_OF_THE_PLAN: Any = object()
+
+
 def _runtime_collection_summary(
     cell: FPMCell,
     raw_root: Path,
     *,
     expected_plan_sha256: str | None = None,
     expected_attempt_id: str | None = None,
-    backend: str = "vllm",
+    backend: str | None = _BACKEND_OF_THE_PLAN,
     is_moe: bool | None = None,
     points_source: SglangPointsSource | None = None,
     plan: FPMCollectionPlan | None = None,
@@ -2308,8 +2312,18 @@ def _runtime_collection_summary(
     """Return auditable unique-axis counts from a validated native grid.
 
     ``backend``, ``is_moe`` and ``points_source`` are those of the plan the cell belongs to
-    (``validate_native_collection``).
+    (``validate_native_collection``). Each one the caller does not name is read from a ``plan`` of a
+    backend of the self-benchmark registry. A caller that names no backend and hands over no such plan
+    validates a vLLM collection.
     """
+    from .selfbench_registry import selfbench_backend
+
+    registry = plan is not None and selfbench_backend(getattr(plan, "backend", None)) is not None
+    if backend is _BACKEND_OF_THE_PLAN:
+        backend = plan.backend if registry else "vllm"
+    if registry:
+        is_moe = plan_is_moe(plan) if is_moe is None else is_moe
+        points_source = plan_points_source(plan) if points_source is None else points_source
 
     collection = validate_native_collection(
         cell,

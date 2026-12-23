@@ -30,7 +30,12 @@ from collector.fpm_forward.planner import build_collection_plan
 from collector.fpm_forward.runtime import selfbench_contract as contract
 from collector.fpm_forward.runtime import sglbench_rules as rules
 from collector.fpm_forward.selfbench_api import Backend, PointGeneration
-from collector.fpm_forward.selfbench_registry import BACKENDS, selfbench_backend
+from collector.fpm_forward.selfbench_registry import (
+    BACKENDS,
+    OUTSIDE_THE_CONTRACT,
+    selfbench_backend,
+    selfbench_backend_names,
+)
 from collector.fpm_forward.types import ParallelTopology
 
 from aisim_core.sdk.fpm_identity import LEGACY_EXECUTION_IDENTITY
@@ -66,6 +71,8 @@ SHARED_MODULES = (
     "runner.py",
     "native_artifact.py",
     "database.py",
+    "repeatability.py",
+    "readiness.py",
 )
 
 GLM_ARCHITECTURE = "GlmMoeDsaForCausalLM"
@@ -107,6 +114,82 @@ def test_selfbench_backend_gives_the_backend_of_a_registry_name_and_none_for_eve
     # of a dict: nothing is raised for it either.
     for name in ("vllm", "trtllm", None, "", "SGLANG", "sglang ", 7, ("sglang",), ["sglang"]):
         assert selfbench_backend(name) is None
+
+
+def test_the_backends_with_a_self_benchmark_are_those_of_the_registry_and_those_outside_the_contract(monkeypatch):
+    assert OUTSIDE_THE_CONTRACT == ("vllm",)
+    assert not set(OUTSIDE_THE_CONTRACT) & set(BACKENDS)
+    assert selfbench_backend_names() == ("sglang", "vllm")
+
+    # A backend that joins the registry is named with no edit, in its place of the order; a name that stands
+    # in both places is named once.
+    monkeypatch.setitem(BACKENDS, "alpha", BACKENDS["sglang"])
+    monkeypatch.setitem(BACKENDS, "vllm", BACKENDS["sglang"])
+    assert selfbench_backend_names() == ("alpha", "sglang", "vllm")
+
+
+class _CasePlanWasAsked(Exception):
+    pass
+
+
+def _collect_py(monkeypatch, capsys, *argv: str) -> tuple[str, list[str]]:
+    """What ``collect.py`` says of ``argv`` on its error stream, and the backends it asked a case plan for."""
+    from collector import collect, model_cases
+
+    asked = []
+
+    def case_plan(**arguments):
+        asked.append(arguments["backend"])
+        raise _CasePlanWasAsked
+
+    monkeypatch.setattr(model_cases, "build_collection_case_plan", case_plan)
+    monkeypatch.setattr(sys, "argv", ["collect.py", *argv])
+    # ``collect.py`` puts the model of the command line into the environment before it asks for a case plan.
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", "")
+    with pytest.raises((SystemExit, _CasePlanWasAsked)) as stopped:
+        collect.main()
+    assert stopped.type is _CasePlanWasAsked or stopped.value.code == 2
+    return capsys.readouterr().err.rpartition("error: ")[2].strip(), asked
+
+
+def test_collect_py_refuses_an_fpm_collection_without_a_backend_before_anything_is_planned(monkeypatch, capsys):
+    fpm = ("--ops", "fpm_forward", "--model-path", MODEL)
+
+    assert _collect_py(monkeypatch, capsys, *fpm) == ("fpm_forward requires --backend: one of sglang, vllm", [])
+    # The refusal stands before the one that asks for a model.
+    said, asked = _collect_py(monkeypatch, capsys, "--ops", "fpm_forward")
+    assert (said, asked) == ("fpm_forward requires --backend: one of sglang, vllm", [])
+
+    # The text names the backends of the list: one that joins the registry is named with no edit.
+    with monkeypatch.context() as patch:
+        patch.setitem(BACKENDS, "alpha", BACKENDS["sglang"])
+        said, asked = _collect_py(patch, capsys, *fpm)
+    assert (said, asked) == ("fpm_forward requires --backend: one of alpha, sglang, vllm", [])
+
+
+@pytest.mark.parametrize("backend", ["sglang", "vllm", "trtllm"])
+def test_collect_py_takes_an_fpm_collection_of_a_backend_that_is_named_as_far_as_its_plan(monkeypatch, capsys, backend):
+    # A backend that is typed is not the default: trtllm too goes on to the plan, which refuses it there.
+    said, asked = _collect_py(monkeypatch, capsys, "--backend", backend, "--ops", "fpm_forward", "--model-path", MODEL)
+
+    assert (said, asked) == ("", [backend])
+
+
+def test_collect_py_keeps_trtllm_as_the_backend_of_every_other_op_without_a_backend(monkeypatch, capsys):
+    assert _collect_py(monkeypatch, capsys, "--ops", "gemm", "--model-path", MODEL) == ("", ["trtllm"])
+    assert _collect_py(monkeypatch, capsys, "--model-path", MODEL) == ("", ["trtllm"])
+
+
+def test_a_plan_refuses_a_backend_outside_the_list_and_names_the_backends_of_the_list(tmp_path, monkeypatch):
+    for backend in ("trtllm", None, "SGLANG"):
+        with pytest.raises(ValueError) as refused:
+            build_collection_plan(**_plan_inputs(tmp_path, backend=backend))
+        assert str(refused.value) == f"FPM collection supports only these backends: sglang, vllm; got {backend!r}"
+
+    monkeypatch.setitem(BACKENDS, "alpha", BACKENDS["sglang"])
+    with pytest.raises(ValueError) as refused:
+        build_collection_plan(**_plan_inputs(tmp_path, backend="trtllm"))
+    assert str(refused.value) == "FPM collection supports only these backends: alpha, sglang, vllm; got 'trtllm'"
 
 
 @pytest.mark.parametrize("name", list(BACKENDS))

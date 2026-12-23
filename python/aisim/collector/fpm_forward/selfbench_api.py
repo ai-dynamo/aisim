@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+    from pathlib import Path
 
     from aisim.fpm_contract import FpmLaunchSpec, FpmLayout
 
@@ -42,6 +43,13 @@ CHANNEL_COLLECTOR = "the environment of the collector"
 # container holds, whatever the key holds: the entry is named by the key and has no value.
 CHANNEL_POD_COMMAND = "K8sConfig.worker_extra_pod_spec.mainContainer"
 POD_COMMAND_KEYS = ("args", "command")
+
+# The readers of a collected campaign, by the names a backend is asked about them (``check_campaign_reader``).
+# The repeatability comparison and the readiness check of the collector's command name themselves. A caller
+# that names none is taken for the guided route (``aisim onboard``), whose workspace and profile it reads.
+READER_REPEATABILITY = "repeatability"
+READER_READINESS = "readiness"
+READER_ONBOARD = "onboard"
 
 
 class OperatorEntry(NamedTuple):
@@ -329,5 +337,80 @@ class Backend(Protocol):
         """How the rows of a cell publish the points of ``collection``: the time, the policy and its repeats.
 
         ``collection`` is the validated collection of the cell, as ``database.aggregate_cell`` holds it.
+        """
+        ...
+
+    def check_campaign_reader(self, reader: str) -> None:
+        """Refuse a reader of a collected campaign that cannot read a campaign of the backend.
+
+        ``reader`` is one of the names above (``READER_REPEATABILITY``, ``READER_READINESS``,
+        ``READER_ONBOARD``). Raises ``ValueError`` with the refusal, which says what to run instead.
+        """
+        ...
+
+    def execution_evidence_basis(self, plan: FPMCollectionPlan) -> dict[str, Any]:
+        """Where the execution evidence of the cells of ``plan`` comes from, before a file of a cell is read.
+
+        Returns ``source`` and ``warnings`` as ``execution_evidence`` returns them for a cell of the plan.
+        A report states both for every cell and once for the campaign, also for a cell whose files could
+        not be read.
+        """
+        ...
+
+    def execution_evidence(
+        self,
+        plan: FPMCollectionPlan,
+        cell: FPMCell,
+        raw_root: Path,
+        collection: NativeCollection,
+        *,
+        evidence_version: int = 2,
+    ) -> dict[str, Any]:
+        """What shows how a collected cell was executed, for the readiness and the repeatability reports.
+
+        ``raw_root`` is the ``raw`` folder of the cell folder and ``collection`` its validated collection:
+        the caller validates first. Where the evidence comes from is the backend's to say: the observations
+        its workers wrote, or the record its results hold of the engine. So is whether a cell is held back
+        for an observation that it lacks, the one of the CPUs its processes ran on among them.
+
+        Returns a mapping with these keys:
+
+        - ``status``: ``qualified``, ``incomplete`` (evidence is missing) or ``failed`` (evidence contradicts
+          the plan). Only a qualified cell is ready, and only qualified launches are compared.
+        - ``missing_evidence`` and ``failures``: the sentences behind the other two statuses.
+        - ``source`` and ``scope``: where the evidence comes from, as a word and as a sentence for the
+          operator.
+        - ``cpu_affinity``: a mapping with ``status``, ``policy_required``, ``missing_evidence`` and
+          ``failures``. What it lacks is in ``missing_evidence`` above as well where the backend holds a
+          cell back for it, and in ``warnings`` where it does not.
+        - ``warnings``: what the operator is told and no cell is held back for.
+        - ``identity``: what two launches of the cell must share to be compared, as JSON data. A backend
+          whose evidence is the observations of its workers returns them under ``observed_workers`` in its
+          place, and the reports compare the identity fields of those.
+        """
+        ...
+
+    def measurement_evidence(
+        self, cell: FPMCell, raw_root: Path, collection: NativeCollection, *, evidence_version: int = 2
+    ) -> dict[str, Any]:
+        """How the points of a collected cell were measured, as ``compare_measurements`` compares it.
+
+        Returns a mapping with ``schema_version`` (``evidence_version``), ``runtime_run_id``, ``reasons`` (why
+        the evidence of the cell is not established; empty when it is), ``status`` and ``points``: by the key
+        of its coordinates (repeatability.py ``_point_key``), each point with ``status`` (``recorded`` or
+        ``unestablished``) and ``reasons``. Everything else in it is the backend's own and is read by its
+        comparison alone.
+        """
+        ...
+
+    def compare_measurements(
+        self, reference: dict[str, Any], candidate: dict[str, Any], *, point_key: str, same_context: bool = True
+    ) -> dict[str, Any]:
+        """Whether two launches measured one point under the same recorded conditions.
+
+        ``reference`` and ``candidate`` are what ``measurement_evidence`` returned for the two launches.
+        ``same_context`` says that both ran the same list of points; a point of a subset is not held to be
+        the point of the whole list. Returns ``status`` (``comparable``, ``unestablished`` or ``mismatch``)
+        and ``reasons``. The times are not read: whether they agree is the caller's to say.
         """
         ...

@@ -263,7 +263,7 @@ def test_readiness_and_holdout_validation_are_given_the_backend_and_expert_flag_
 
 
 def test_a_backend_other_than_vllm_and_sglang_is_still_refused(tmp_path):
-    with pytest.raises(ValueError, match="supports only backend=vllm and backend=sglang, got 'trtllm'"):
+    with pytest.raises(ValueError, match="supports only these backends: sglang, vllm; got 'trtllm'"):
         build_collection_plan(**_plan_inputs(tmp_path, backend="trtllm"))
 
 
@@ -821,7 +821,7 @@ def test_the_vllm_observers_stay_off_for_an_sglang_plan():
         assert (observes(plan("vllm"), cell), observes(plan("sglang"), cell)) == (True, False)
 
 
-def test_repeatability_refuses_an_sglang_campaign(tmp_path):
+def test_the_guided_reader_of_a_campaign_refuses_an_sglang_campaign(tmp_path):
     campaigns = {}
     for backend in ("vllm", "sglang"):
         plan = build_collection_plan(**_plan_inputs(tmp_path, backend=backend))
@@ -830,7 +830,8 @@ def test_repeatability_refuses_an_sglang_campaign(tmp_path):
         (campaigns[backend] / "collection-plan.json").write_text(json.dumps(plan.to_dict()))
 
     assert load_repeatability_source(campaigns["vllm"]).sha256 == VLLM_PLAN_SHA256
-    with pytest.raises(ValueError, match="supports only vLLM campaigns; the source has backend 'sglang'"):
+    # A caller that names no reader is a part of the guided route, which reads vLLM's campaigns.
+    with pytest.raises(ValueError, match="the onboard reader of a collected campaign does not read a campaign of"):
         load_repeatability_source(campaigns["sglang"])
 
 

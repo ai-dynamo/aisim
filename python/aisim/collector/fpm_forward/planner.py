@@ -1172,7 +1172,7 @@ def build_collection_plan(
     system_spec: dict[str, Any] | None = None,
     smoke: bool = False,
 ) -> FPMCollectionPlan:
-    from .selfbench_registry import selfbench_backend
+    from .selfbench_registry import selfbench_backend, selfbench_backend_names
 
     if runtime_launch is not None and runtime_launch.get("schema_version") == "aisimulate-runtime-probe-launch/v1":
         if runtime_probe_context is not None:
@@ -1184,8 +1184,10 @@ def build_collection_plan(
     # A backend of the self-benchmark registry is planned through its own two checks (selfbench_api.py,
     # ``Backend``); a vLLM plan enters neither.
     selfbench = selfbench_backend(backend)
-    if backend != "vllm" and selfbench is None:
-        raise ValueError(f"FPM collection supports only backend=vllm and backend=sglang, got {backend!r}")
+    if backend not in selfbench_backend_names():
+        raise ValueError(
+            f"FPM collection supports only these backends: {', '.join(selfbench_backend_names())}; got {backend!r}"
+        )
     if selfbench is None:
         # Some options set a field of the self-benchmark request and nothing else (config.py,
         # ``SELFBENCH_PLAN_FIELDS``). Only the cells of a backend of the registry are given a request, so a

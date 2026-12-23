@@ -546,8 +546,9 @@ def aggregate_cell(
         selfbench = selfbench_backend(plan.backend)
         if selfbench is not None:
             # A backend of the self-benchmark registry says how its rows publish a point. The latency of a row
-            # is the largest wall time of its ranks, which is the only time a collection holds
-            # (``NativePointMeasurement.rank_wall_times``), so a backend that publishes another time is refused.
+            # is the largest wall time of its ranks, so a backend that publishes another time is refused, and
+            # so is a collection whose times are another time than the wall time: a collection holds the one
+            # time its results name (``NativeCollection.measurement_metric``).
             # The sidecar of a publication states the policy and the repeats of rows without a power window
             # and without a median itself (``write_formal_database``) and asks no backend: a backend that
             # returned others here would publish rows that the sidecar contradicts.
@@ -556,6 +557,11 @@ def aggregate_cell(
                 raise ValueError(
                     f"{cell.cell_id}: backend {plan.backend!r} publishes the time {published.metric!r} of a point, "
                     "and a collection holds the wall time of each rank only"
+                )
+            if collection.measurement_metric != published.metric:
+                raise ValueError(
+                    f"{cell.cell_id}: the results of the cell name the time {collection.measurement_metric!r}, and "
+                    f"backend {plan.backend!r} publishes the time {published.metric!r} of a point"
                 )
             policy_columns = {
                 "warmup_repeats": published.warmup_repeats,

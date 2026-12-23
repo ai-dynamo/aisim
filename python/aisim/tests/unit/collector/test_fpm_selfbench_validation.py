@@ -1394,6 +1394,47 @@ def test_a_run_that_measured_once_a_coordinate_the_frozen_points_name_twice_is_r
     )
 
 
+def test_the_summary_of_a_cell_reads_from_the_plan_what_its_caller_does_not_name(tmp_path):
+    plan, generated = _manifest_plan(tmp_path), _dense_plan(tmp_path)
+    cell = _cell(plan, "prefill")
+    root = tmp_path / "cell"
+    pod = _collect(root, plan, cell)
+    held = {"expected_plan_sha256": plan.sha256, "expected_attempt_id": FAKE_ATTEMPT_ID}
+
+    def summary(**keywords) -> dict:
+        return runner._runtime_collection_summary(cell, root / "raw", **held, **keywords)
+
+    # The backend: the folder holds results of the contract, which are no collection of vLLM.
+    assert summary(plan=plan)["measured_point_count"] == len(_points("prefill"))
+    # The source of the points: the cell measured a points file, and the other plan generates its grid.
+    assert _refused(lambda: summary(plan=generated)) == _evidence(
+        cell,
+        pod,
+        "points_source",
+        expected="the generated grid",
+        found_source="manifest",
+        found_digest=plan.options.benchmark_points_sha256,
+    )
+    # Whether the model has expert layers.
+    with_experts = dataclasses.replace(plan, capability=dataclasses.replace(plan.capability, is_moe=True))
+    assert _refused(lambda: summary(plan=with_experts)) == _evidence(cell, pod, "expert_layers", found=False)
+    # What the caller names is taken as named.
+    assert summary(plan=with_experts, is_moe=False) == summary(plan=plan)
+    assert summary(plan=generated, points_source=plan_points_source(plan)) == summary(plan=plan)
+    with pytest.raises(ValueError, match="Collector provenance has invalid runtime identity"):
+        summary(plan=plan, backend="vllm")
+    # A caller with neither a plan nor a backend validates a collection of vLLM, and so does one with the
+    # plan of a backend outside the registry, which names nothing here.
+    outside = dataclasses.replace(plan, backend="FAKE")
+    for keywords in ({}, {"plan": outside}):
+        with pytest.raises(ValueError, match="Collector provenance has invalid runtime identity"):
+            summary(**keywords)
+    assert summary(plan=outside, backend="sglang") == summary(plan=plan)
+    # No backend at all is not the backend of the plan.
+    with pytest.raises(ValueError, match="no native FPM producer is admitted for backend None"):
+        summary(plan=plan, backend=None)
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # The published rows
 # ---------------------------------------------------------------------------------------------------------------
@@ -1577,6 +1618,61 @@ def test_the_rows_carry_what_the_backend_says_of_its_measurement_and_no_time_but
     assert str(refused.value) == (
         f"{cell.cell_id}: backend 'sglang' publishes the time 'gpu_time' of a point, and a collection holds the "
         "wall time of each rank only"
+    )
+
+
+def _onto_the_gpu_clock(result: dict) -> None:
+    """Change a rank result, or the merged one, of a run on the clock of the host into what a run on the clock
+    of a GPU writes: the request leaves the clock to the run, the run names the time of the GPU, and every
+    sample and every step record carries one. The FAKE time of the GPU is a quarter of the wall time, so a
+    reader that takes the other time shows."""
+    result["request"]["measurement"]["clock"] = "auto"
+    result["protocol"]["timing"] = {
+        "metric": "gpu_time",
+        "clock": "gpu",
+        "requested": "auto",
+        "status": "complete",
+        "reason": None,
+    }
+    for row in result["results"]:
+        for fpm in row["fpms"]:
+            for sample in fpm["samples"]:
+                sample["gpu_time"] = sample["wall_time"] / 4
+            kept = [fpm["samples"][index]["gpu_time"] for index in fpm["estimate"]["sample_indices"]]
+            fpm["gpu_time"] = contract.estimate_value(fpm["estimate"]["method"], kept)
+            fpm["estimate"]["spread"] = contract.estimate_spread(kept, fpm["gpu_time"])
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_a_collection_holds_the_time_its_results_name_and_carries_the_name(tmp_path, monkeypatch, phase):
+    plan = _dense_plan(tmp_path)
+    cell = _cell(plan, phase)
+    root = tmp_path / "cell"
+    pod = _collect(root, plan, cell)
+
+    collection = _validate(plan, cell, root)
+    assert collection.measurement_metric == "wall_time"
+    on_the_host = [measurement.rank_wall_times for measurement in collection.points]
+
+    # SGLang's evidence check takes no time but the wall time, and its capability table no clock but the
+    # host's. A backend that takes the clock of a GPU is stood in for by leaving that check out.
+    _edit_results(pod, _onto_the_gpu_clock)
+    monkeypatch.setattr(SglangBackend, "validate_evidence", lambda _backend, _evidence, _cell: None)
+    collection = _validate(plan, cell, root)
+    assert collection.measurement_metric == "gpu_time"
+    result = json.loads((pod / "benchmark.json").read_text())
+    by_id = {row["point"]["benchmark_id"]: row["fpms"][0] for row in result["results"]}
+    assert [measurement.rank_wall_times for measurement in collection.points] == [
+        ((0, by_id[measurement.point["benchmark_id"]]["gpu_time"]),) for measurement in collection.points
+    ]
+    assert [measurement.rank_wall_times for measurement in collection.points] != on_the_host
+
+    # The rows of a publication hold the wall time, so such a cell is not published as if its times were.
+    with pytest.raises(ValueError) as refused:
+        database.aggregate_cell(plan, cell, root, expected_attempt_id=FAKE_ATTEMPT_ID)
+    assert str(refused.value) == (
+        f"{cell.cell_id}: the results of the cell name the time 'gpu_time', and backend 'sglang' publishes the "
+        "time 'wall_time' of a point"
     )
 
 

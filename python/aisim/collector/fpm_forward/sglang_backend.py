@@ -1949,11 +1949,10 @@ class SglangBackend:
     def published_measurement(self, collection: NativeCollection) -> PublishedMeasurement:
         """How the rows of an SGLang cell publish its points: one sample of the wall time, with no repeat.
 
-        The name of the published time is a constant of this backend, ``wall_time``. A collection has no
-        field for the time a result names (``protocol.timing.metric``), so it is not read from
-        ``collection``: ``validate_evidence`` holds every rank result of a collected cell to the same name
-        before the collection exists, and the capability table admits no clock but the host's, whose time
-        it is.
+        The name of the published time is a constant of this backend, ``wall_time``. It is not read from
+        the name the collection carries (``measurement_metric``, the time its results name): the two are
+        one for a collected cell, since ``validate_evidence`` holds every rank result to this name before
+        the collection exists, and the capability table admits no clock but the host's, whose time it is.
 
         The policy and the two repeat counts are those the sidecar of a publication states for rows that
         carry neither a power window nor a median (database.py ``write_formal_database``). The sidecar
@@ -1966,4 +1965,74 @@ class SglangBackend:
             measurement_policy=SINGLE_SAMPLE_MEASUREMENT_POLICY,
             warmup_repeats=0,
             measurement_repeats=1,
+        )
+
+    def check_campaign_reader(self, reader: str) -> None:
+        """Refuse a reader of a collected campaign that does not read an SGLang campaign.
+
+        The repeatability comparison and the readiness check of the collector's command read one. The guided
+        route does not: it reads the workspace and the profile that it wrote for the campaign itself, and
+        neither exists for an SGLang campaign. The row of the capability table names the readers and says
+        what to run.
+        """
+        table = self.capabilities(None)
+        _refuse(selfbench_contract.capability_refusal(table, sglbench_rules.FEATURE_CAMPAIGN_READER, reader))
+
+    def _observation_statements(self, version: str | None) -> dict[str, str | None]:
+        """What the capability table of release ``version`` says in the place of the observations of the
+        workers and of the CPUs: the text of the row for an observation that is not required, and None for
+        one that is."""
+        table = self.capabilities(version)
+        return {
+            "worker_statement": selfbench_contract.capability_refusal(
+                table, sglbench_rules.FEATURE_WORKER_OBSERVATION, True
+            ),
+            "cpu_statement": selfbench_contract.capability_refusal(table, sglbench_rules.FEATURE_CPU_OBSERVATION, True),
+        }
+
+    def execution_evidence_basis(self, plan: FPMCollectionPlan) -> dict[str, Any]:
+        """Where the execution evidence of an SGLang cell comes from and what it states, from the capability
+        table alone (selfbench_evidence.py ``evidence_basis``)."""
+        from . import selfbench_evidence
+
+        basis = selfbench_evidence.evidence_basis(plan, **self._observation_statements(plan.backend_version))
+        return {"source": basis["source"], "warnings": basis["warnings"]}
+
+    def execution_evidence(
+        self,
+        plan: FPMCollectionPlan,
+        cell: FPMCell,
+        raw_root: Path,
+        collection: NativeCollection,
+        *,
+        evidence_version: int = 2,
+    ) -> dict[str, Any]:
+        """The execution evidence of an SGLang cell: the record of its result files.
+
+        An SGLang run writes no observation of its workers and none of the CPUs its processes ran on. The
+        capability table says so in two rows, and their texts are what the evidence states in the place of
+        the observations: the cell is held back for neither. A table that required an observation would
+        leave the cell incomplete, since the result files hold none (selfbench_evidence.py).
+        """
+        from . import selfbench_evidence
+
+        statements = self._observation_statements(collection.backend_version)
+        return selfbench_evidence.execution_evidence(plan, raw_root, collection, **statements)
+
+    def measurement_evidence(
+        self, cell: FPMCell, raw_root: Path, collection: NativeCollection, *, evidence_version: int = 2
+    ) -> dict[str, Any]:
+        """How the points of an SGLang cell were measured, from its result files (selfbench_evidence.py)."""
+        from . import selfbench_evidence
+
+        return selfbench_evidence.measurement_evidence(raw_root, collection, evidence_version=evidence_version)
+
+    def compare_measurements(
+        self, reference: dict[str, Any], candidate: dict[str, Any], *, point_key: str, same_context: bool = True
+    ) -> dict[str, Any]:
+        """Whether two launches of an SGLang cell measured one point alike (selfbench_evidence.py)."""
+        from . import selfbench_evidence
+
+        return selfbench_evidence.compare_measurements(
+            reference, candidate, point_key=point_key, same_context=same_context
         )

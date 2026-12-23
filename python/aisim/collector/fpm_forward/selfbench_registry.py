@@ -16,6 +16,9 @@ from .sglang_backend import SglangBackend
 # The engines whose cells are planned and run through the contract, by the name a plan gives its backend.
 BACKENDS: dict[str, Backend] = {"sglang": SglangBackend()}
 
+# The engines that have a self-benchmark and whose cells are planned and run outside the contract.
+OUTSIDE_THE_CONTRACT: tuple[str, ...] = ("vllm",)
+
 
 def selfbench_backend(name: object) -> Backend | None:
     """The backend of ``BACKENDS`` that ``name`` names, or None.
@@ -25,3 +28,13 @@ def selfbench_backend(name: object) -> Backend | None:
     itself, with its own text.
     """
     return BACKENDS.get(name) if isinstance(name, str) else None
+
+
+def selfbench_backend_names() -> tuple[str, ...]:
+    """The name of every backend that has a self-benchmark, sorted: ``BACKENDS`` and ``OUTSIDE_THE_CONTRACT``.
+
+    A text that tells an operator which backends an FPM collection takes builds its list here, and so does a
+    check that refuses every other backend: a backend that joins ``BACKENDS`` is then named and accepted with
+    no edit of the text or of the check.
+    """
+    return tuple(sorted({*BACKENDS, *OUTSIDE_THE_CONTRACT}))

@@ -170,6 +170,10 @@ class NativeCollection:
     # "native_graph_policy" for GLM-5.3-Flash, None for a cell without an execution identity. Readers of the
     # measurement records apply the contract's rules by this value, never by the artifact's own fields.
     execution_mode: str | None = None
+    # The time that ``rank_wall_times`` of the points hold, by the name a result of the self-benchmark
+    # contract gives it (``protocol.timing.metric``). None for the rank artifacts of vLLM, which hold the
+    # wall time alone.
+    measurement_metric: str | None = None
 
 
 def _zero_kv_prefill_sample(measurements: list[NativePointMeasurement]) -> NativePointMeasurement | None:

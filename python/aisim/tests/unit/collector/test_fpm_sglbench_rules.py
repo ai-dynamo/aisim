@@ -276,6 +276,11 @@ TEXTS_OF_THE_TABLE = [
     ("measurement.agreement.tolerance", 0.1, ONE_RANK, "has no agreement rule"),
     ("measurement.agreement.max_repeats", 2, ONE_RANK, "has no agreement rule"),
     (rules.FEATURE_SPECULATIVE_DECODING, True, ONE_RANK, "speculative decoding is not supported"),
+    # The readers of a collected campaign: the guided route is not one of them.
+    (rules.FEATURE_CAMPAIGN_READER, "onboard", ONE_RANK, "the onboard reader of a collected campaign does not read"),
+    # What a reader states in the place of an observation that an SGLang run does not write.
+    (rules.FEATURE_WORKER_OBSERVATION, True, ONE_RANK, "an SGLang run writes no observation of its workers"),
+    (rules.FEATURE_CPU_OBSERVATION, True, ONE_RANK, "an SGLang run writes no observation of its CPU affinity"),
 ]
 
 

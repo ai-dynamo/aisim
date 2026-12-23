@@ -413,10 +413,35 @@ _POINTS_FILE_TEXT = "--fpm-benchmark-points-file is not supported with --backend
 _NO_POINT_TEXT = "{phase}: the file holds no point for a phase that runs: add {phase} points to the file"
 _NO_POINT_OTHER_PHASE_TEXT = ", or plan the {other} phase alone with --fpm-worker-type {other}"
 
-# The names of the three rules outside the request. A planner asks about them with the values of a plan.
+# What the readers of a collected campaign are told (collector/fpm_forward/sglang_backend.py
+# ``check_campaign_reader`` and ``execution_evidence``). The value of the first row is the name of the reader
+# that asks (collector/fpm_forward/selfbench_api.py ``READER_*``). The other two say what a reader may require
+# of a collected cell: their texts are what the reports of the repeatability comparison and of the readiness
+# check state of a cell, which is held back for neither.
+_CAMPAIGN_READER_TEXT = (
+    "the {value} reader of a collected campaign does not read a campaign of --backend sglang: repeat its cells "
+    "with --repeatability-source-campaign and check them with --readiness-source-campaign, both options of "
+    "python -m collector.fpm_forward"
+)
+_WORKER_OBSERVATION_TEXT = (
+    "the execution evidence is the record of the result files: an SGLang run writes no observation of its "
+    "workers, and the reports read the engine block and the checks that each rank result records"
+)
+_CPU_OBSERVATION_TEXT = (
+    "the CPUs the processes of the cell ran on were not recorded: an SGLang run writes no observation of its "
+    "CPU affinity; for a cell on Slurm the count of CPUs allocated on each node is recorded and checked against "
+    "--fpm-slurm-cpus-per-task before the cell starts, so a CPU policy of the plan is what the job asked of "
+    "Slurm and nothing shows that the binding held"
+)
+
+# The names of the rules outside the request. A planner asks about the first three with the values of a plan,
+# and a reader of a collected campaign about the others.
 FEATURE_SPECULATIVE_DECODING = "speculative_decoding"  # whether the plan asks for speculative decoding
 FEATURE_POWER = "power"  # whether the plan asks for the power of a point
 FEATURE_POINTS_FILE = "points_file"  # the value of ``points_file_refusal`` for the plan's points file
+FEATURE_CAMPAIGN_READER = "campaign_reader"  # the name of the reader that loads the campaign
+FEATURE_WORKER_OBSERVATION = "worker_observation"  # whether the observations of the workers are required
+FEATURE_CPU_OBSERVATION = "cpu_observation"  # whether the observation of the CPUs of a cell is required
 
 _ENVIRONMENT_KEYS = {INPUT_BLOCKER_VARIABLE: {"values": ["1"], "message": _BLOCKER_VALUE_TEXT}}
 
@@ -557,6 +582,11 @@ CAPABILITIES: dict[str, Any] = {
         FEATURE_SPECULATIVE_DECODING: {"values": [False, None], "message": _SPECULATIVE_TEXT},
         FEATURE_POWER: {"values": [False, None], "message": _POWER_TEXT},
         FEATURE_POINTS_FILE: {"values": [None], "message": _POINTS_FILE_TEXT},
+        FEATURE_CAMPAIGN_READER: {"values": ["repeatability", "readiness"], "message": _CAMPAIGN_READER_TEXT},
+        # False says that nothing is required. A reader of a collected cell asks with True, and the text is
+        # what it states in the place of the observation.
+        FEATURE_WORKER_OBSERVATION: {"values": [False], "message": _WORKER_OBSERVATION_TEXT},
+        FEATURE_CPU_OBSERVATION: {"values": [False], "message": _CPU_OBSERVATION_TEXT},
     },
 }
 

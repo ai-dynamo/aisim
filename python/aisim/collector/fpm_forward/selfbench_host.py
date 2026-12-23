@@ -1298,7 +1298,9 @@ def validate_collection(
     of each point from the state of its row (``_SEED_REGIMES``), the points in the order of their ids, the
     warm-up record of a decode cell (enabled and eligible, without a skip reason, with the method of
     ``protocol.state.decode_context`` and the dataset record of ``protocol.content``), no execution mode and
-    no input provenance, and the release and the attempt of the provenance file.
+    no input provenance, and the release and the attempt of the provenance file. The time of each rank of
+    a point is the one the results name (``protocol.timing.metric``, one name for the ranks of a run, which
+    share a clock), and the collection carries that name (``measurement_metric``).
     """
     from .native_artifact import (
         COLLECTOR_PROVENANCE_FILENAME,
@@ -1431,8 +1433,10 @@ def validate_collection(
     except ValueError as error:
         raise _InvalidGlmMeasurement(refusal("evidence", cell_id=cell.cell_id, folder=pod, error=error)) from error
 
-    # The rank results hold the same points with the same states in one order (``validate_rank_set``).
+    # The rank results hold the same points with the same states in one order, and one clock, which names
+    # the time they publish (``validate_rank_set``).
     rows = payloads[0]["results"]
+    metric = payloads[0]["protocol"]["timing"]["metric"]
     measurements = []
     for index in sorted(range(len(rows)), key=lambda index: rows[index]["point"]["benchmark_id"]):
         point, state = rows[index]["point"], rows[index]["state"]
@@ -1440,8 +1444,7 @@ def validate_collection(
             NativePointMeasurement(
                 point=dict(point),
                 rank_wall_times=tuple(
-                    (rank, float(payload["results"][index]["fpms"][0][contract.METRIC_WALL_TIME]))
-                    for rank, payload in enumerate(payloads)
+                    (rank, float(payload["results"][index]["fpms"][0][metric])) for rank, payload in enumerate(payloads)
                 ),
                 kv_seed_regime=_SEED_REGIMES.get((point["point_type"], state), _SEED_REGIME_NOT_APPLICABLE),
             )
@@ -1472,4 +1475,5 @@ def validate_collection(
         kvwarm_initialization_strategies=(None,) * len(payloads),
         artifact_schema_version=contract.RESULT_SCHEMA_VERSION,
         execution_mode=None,
+        measurement_metric=metric,
     )
