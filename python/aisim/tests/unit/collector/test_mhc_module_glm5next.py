@@ -87,7 +87,8 @@ def test_vllm_targeted_glm_plan_is_glm_only(monkeypatch, model_path):
 
 
 def test_sglang_plans_one_row_per_dsv4_site_and_model(monkeypatch):
-    cases = _planned_rows(monkeypatch, "sglang")
+    # Qwen3.8-Flash-Next's GatedResidual rows (mhc_qwen4exp_*) are their own architecture's.
+    cases = [case for case in _planned_rows(monkeypatch, "sglang") if not case["id"].startswith("mhc_qwen4exp_")]
     # skips.py: GLM has no route in the SGLang mHC collector.
     assert [case["params"] for case in cases] == [
         ["pre", "deepseek-ai/DeepSeek-V4-Flash"],
@@ -134,12 +135,18 @@ def test_each_architecture_runs_only_on_its_audited_release(monkeypatch, backend
 
 @pytest.mark.parametrize("backend", ["vllm", "sglang"])
 def test_audited_releases_never_overlap_across_architectures(monkeypatch, backend):
-    # mhc_module_perf is keyed (op_name, hc_mult, hidden_size) without an
-    # architecture column, and DeepSeek-V4-Flash and GLM-5.3-Flash share
-    # (4, 4096). Disjoint audited releases guarantee the two architectures'
-    # distinct invocations never land in one <backend>/<version> table.
+    # mhc_module_perf's architecture-free view is keyed (op_name, hc_mult,
+    # hidden_size), and DeepSeek-V4-Flash and GLM-5.3-Flash share (4, 4096).
+    # Architectures one release audits must write disjoint keys, so their
+    # distinct invocations never land on one key of a <backend>/<version> table
+    # (Qwen3.8-Flash-Next's GatedResidual ops share no op_name or hidden size).
     module = _load(monkeypatch, backend)
+    from collector.op_plans import OP_PLANS
     from collector.version_resolver import _check_compat
+
+    keys: dict[str, set] = {}
+    for case in OP_PLANS["mhc_module"].expand():
+        keys.setdefault(case.architecture, set()).add((case.site, case.hc_mult, case.hidden_size))
 
     candidates = [
         "0.24.0",
@@ -156,7 +163,12 @@ def test_audited_releases_never_overlap_across_architectures(monkeypatch, backen
     ]
     for version in candidates:
         admitted = [arch for arch, spec in module._ARCHITECTURE_COMPAT.items() if _check_compat(spec, version)]
-        assert len(admitted) <= 1, (version, admitted)
+        written = [key for arch in admitted for key in keys.get(arch, ())]
+        assert len(written) == len(set(written)), (version, admitted)
+    # DeepSeek-V4 and GLM-5.3-Flash would collide, so no release audits both.
+    for version in candidates:
+        admitted = {arch for arch, spec in module._ARCHITECTURE_COMPAT.items() if _check_compat(spec, version)}
+        assert not {DSV4, GLM} <= admitted, (version, admitted)
 
 
 def test_vllm_glm_sites_follow_the_0_32_0_model_and_config_surface():

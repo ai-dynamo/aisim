@@ -499,6 +499,7 @@ def test_auto_geometry_uses_resolved_source_identity(feature, monkeypatch):
             "attention_backend": expected["attention_backend"],
             "kvcache_quant_mode": expected["kvcache_quant_mode"],
             "systems_paths": None,
+            "nextn": 0,
         }
 
 
@@ -851,3 +852,16 @@ def test_auto_dcp_cannot_shard_distinct_kv_heads(tmp_path):
     )
     with pytest.raises(ValueError, match="not exceed KV-head replication=1"):
         estimate_kv_bytes_per_token(str(tmp_path), tp_size=8, pp_size=1, dcp_size=2)
+
+
+def test_auto_kv_geometry_counts_the_mtp_depth_either_way():
+    # The sweep forbids aic_nextn with speculation, so an MTP sample carries its depth only in
+    # speculation; the automatic KV geometry reads it as the compiler's _mtp_depth does.
+    from aisim.config.engine import MtpDepthSearch
+
+    mtp = MtpDepthSearch(kind="mtp", depth={"choices": [0, 3]}, acceptance_rates=[0.8, 0.6, 0.4]).at_depth(3)
+    ngram = {"kind": "ngram", "num_speculative_tokens": 2, "acceptance_rates": [0.5, 0.5]}
+    assert deploy_module._draft_depth({"speculation": mtp.model_dump(mode="json", exclude_none=True)}) == 3
+    assert deploy_module._draft_depth({"aic_nextn": 3}) == 3
+    assert deploy_module._draft_depth({"speculation": ngram}) == 0
+    assert deploy_module._draft_depth({}) == 0

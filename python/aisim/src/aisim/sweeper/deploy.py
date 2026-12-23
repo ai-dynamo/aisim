@@ -65,6 +65,16 @@ def _performance_model_metadata(sample: dict[str, Any], role: str, *, backend_ve
     return {"provider": "aic", "config": config}
 
 
+def _draft_depth(sample: dict[str, Any]) -> int:
+    """MTP draft depth for the KV geometry: `speculation: {kind: mtp}` or the legacy `aic_nextn`, as the
+    compiler's `_mtp_depth` reads them."""
+    if sample.get("speculation") is not None:
+        speculation = SPECULATION_ADAPTER.validate_python(sample["speculation"])
+        if getattr(speculation, "kind", None) == "mtp":
+            return int(speculation.num_speculative_tokens)
+    return int(sample.get("aic_nextn") or 0)
+
+
 def _engine_args_payload(
     sample: dict[str, Any],
     role: str,
@@ -214,6 +224,7 @@ def _engine_args_payload(
             estimate_kv_bytes_per_token(
                 forward_pass_estimator.model_path if forward_pass_estimator is not None else str(sample["model_name"]),
                 **_kv_geometry_args(sample, role, backend_version, forward_pass_estimator),
+                nextn=_draft_depth(sample),
             )
             if configured_bytes == "auto"
             else int(configured_bytes)
@@ -235,6 +246,7 @@ def _engine_args_payload(
             estimate_kv_bytes_per_token(
                 prefill_estimator.model_path if prefill_estimator is not None else str(sample["model_name"]),
                 **_kv_geometry_args(sample, "prefill", backend_version, prefill_estimator),
+                nextn=_draft_depth(sample),
             )
             if transfer_geometry == "auto"
             else int(transfer_geometry)

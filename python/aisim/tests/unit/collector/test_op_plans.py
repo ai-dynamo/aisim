@@ -588,6 +588,9 @@ for op in OP_PLANS:
         if op in {"gdp", "nvsa_context_module", "nvsa_generation_module", "nemotron_shortcut_moe"}:
             assert bool(plan(op, backend, 100).cases) == (backend == "trtllm"), (op, backend)
             continue
+        if op == "qwen38_module":  # TRT-LLM leaves Qwen3.8-Flash-Next out (collector/skips.py)
+            assert bool(plan(op, backend, 100).cases) == (backend != "trtllm"), (op, backend)
+            continue
         assert plan(op, backend, 100).cases, (op, backend)
 """
     env = dict(os.environ)
@@ -638,6 +641,26 @@ def test_moe_plan_runs_gpt_oss_w4a16_on_the_runner_sglang_picks_by_ep():
             if case.model_name.startswith("openai/gpt-oss") and case.moe_type == "w4a8_mxfp4_mxfp8"
         }
         assert w4a8 == {("flashinfer_mxfp4",)}
+
+
+ZIPF_ENTRY = {"backend": ["trtllm", "vllm"], "op": "moe", "distribution": "zipf"}
+
+
+@pytest.mark.parametrize("backend", ["trtllm", "vllm"])
+def test_moe_zipf_cases_stay_out_of_backends_without_a_zipf_generator(monkeypatch, backend):
+    """The zipf entry leaves the cases out even where no model entry drops their model first."""
+    monkeypatch.delenv("COLLECTOR_MODEL_PATH", raising=False)
+    assert ZIPF_ENTRY in skips.SKIPS
+    model_entries = [entry for entry in skips.SKIPS if entry.get("op", "moe") == "moe" and "model" in entry]
+    monkeypatch.setattr(skips, "SKIPS", [entry for entry in skips.SKIPS if entry not in model_entries])
+
+    op_plan = plan("moe", backend, 100)
+    assert not [case for case in op_plan.cases if case.distribution == "zipf"]
+    removed = sum(region.cases for region in op_plan.removed if region.reason == repr(ZIPF_ENTRY))
+    zipf_cases = [case for case in OP_PLANS["moe"].expand() if case.distribution == "zipf"]
+    assert removed == len(zipf_cases) > 0
+    # SGLang keeps them.
+    assert {case for case in plan("moe", "sglang", 100).cases if case.distribution == "zipf"} == set(zipf_cases)
 
 
 @pytest.mark.parametrize("sm", SMS)

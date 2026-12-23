@@ -169,6 +169,25 @@ separate model rows even when all geometry fields are identical.
 vllm_xpu's own policy). A mode an SM or one backend cannot run is an entry in
 `collector/skips.py`.
 
+A MoE row may add cases outside the shared grid with `model_sweeps`. Each entry
+has three fields:
+
+- `sweep` names a sweep in `common_case_values.moe.model_sweeps`, which gives
+  the token counts and routing distributions.
+- `parallel_sizes` lists the `[tp, ep]` layouts the model serves.
+- `quantization_modes` is optional and selects a non-empty subset of the row's
+  own modes.
+
+Every layout runs every distribution and token count of the sweep, and the
+cases are never crossed with the shared grid
+(`case_generator.get_model_sweep_moe_test_cases`). A sweep may not repeat a
+distribution of the shared grid, whose rows would collide with the grid's. An
+unknown sweep, a repeated distribution, a mode the row does not declare, or a
+layout that cannot shard the row raises.
+Qwen3.8-Flash-Next uses this for its MTP target-verify MoE under Zipf routing
+(`zipf_verify`;
+[MoE workload sampling](../../../../docs/perf-model/collector/moe-sampling.md#zipf-routing)).
+
 Artifact-keyed vLLM MoE rows also require the model's `config.json`: the copy
 restored to `src/aisim_core/model_configs/<org>--<model>_config.json`, or the
 one `aisim data fetch --category model-config` downloaded. The collector uses

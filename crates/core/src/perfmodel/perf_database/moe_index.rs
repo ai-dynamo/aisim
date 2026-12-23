@@ -81,44 +81,55 @@ impl<S: Ord, V> MoeIndex<S, V> {
         MoeIndex { by_quant }
     }
 
-    pub(super) fn resolve_uniform(
-        &self,
+    /// The requested distribution's value for `shape`, or the `"uniform"`
+    /// one when the quant has no rows of the requested distribution — except
+    /// for a distribution that [`requires_own_rows`], which never falls back.
+    pub(super) fn resolve_uniform<'a>(
+        &'a self,
         quant: &str,
-        requested_distribution: &str,
+        requested_distribution: &'a str,
         shape: &S,
-    ) -> (&str, Option<&V>) {
-        let Some(index) = self.quant(quant) else {
-            return ("uniform", None);
-        };
-        let (distribution, by_shape) = index.resolve_named_or(requested_distribution, "uniform");
+    ) -> (&'a str, Option<&'a V>) {
+        let (distribution, by_shape) = self.resolve_uniform_shapes(quant, requested_distribution);
         (
             distribution,
             by_shape.and_then(|by_shape| by_shape.get(shape)),
         )
     }
 
-    pub(super) fn resolve_uniform_shapes(
-        &self,
+    pub(super) fn resolve_uniform_shapes<'a>(
+        &'a self,
         quant: &str,
-        requested_distribution: &str,
-    ) -> (&str, Option<&BTreeMap<S, V>>) {
-        let Some(index) = self.quant(quant) else {
-            return ("uniform", None);
-        };
-        index.resolve_named_or(requested_distribution, "uniform")
+        requested_distribution: &'a str,
+    ) -> (&'a str, Option<&'a BTreeMap<S, V>>) {
+        match self.quant(quant) {
+            Some(index) => index.resolve_named_or(requested_distribution, "uniform"),
+            None if requires_own_rows(requested_distribution) => (requested_distribution, None),
+            None => ("uniform", None),
+        }
     }
 }
 
+/// Whether a lookup of `distribution` reads only that distribution's rows.
+/// A `zipf_<s>` routing is fitted to one model's serving and collected only
+/// at the layouts that deployment runs (collector `model_sweeps`), so the
+/// `"uniform"` rows never stand in for it.
+pub(crate) fn requires_own_rows(distribution: &str) -> bool {
+    distribution.starts_with("zipf_")
+}
+
 impl<S: Ord, V> MoeQuantIndex<S, V> {
-    fn resolve_named_or(
-        &self,
-        requested_distribution: &str,
+    fn resolve_named_or<'a>(
+        &'a self,
+        requested_distribution: &'a str,
         fallback: &'static str,
-    ) -> (&str, Option<&BTreeMap<S, V>>) {
+    ) -> (&'a str, Option<&'a BTreeMap<S, V>>) {
         if let Some((distribution, by_shape)) =
             self.by_distribution.get_key_value(requested_distribution)
         {
             (distribution.as_str(), Some(by_shape))
+        } else if requires_own_rows(requested_distribution) {
+            (requested_distribution, None)
         } else {
             (fallback, self.by_distribution.get(fallback))
         }
@@ -171,6 +182,51 @@ mod tests {
         assert_eq!(
             index.quant("fp8").unwrap().resolve_first("missing", &shape),
             ("power_law", Some(&1))
+        );
+    }
+
+    #[test]
+    fn zipf_distributions_never_fall_back_to_uniform() {
+        let shape = MoeShapeKey {
+            topk: 10,
+            num_experts: 512,
+            hidden_size: 2560,
+            inter_size: 640,
+            moe_tp_size: 1,
+            moe_ep_size: 2,
+        };
+        let other = MoeShapeKey {
+            moe_ep_size: 4,
+            ..shape
+        };
+        let mut index = MoeIndex::<_, u32>::default();
+        *index.entry("fp8_block".into(), "uniform".into(), shape) = 1;
+        *index.entry("fp8_block".into(), "zipf_1.04".into(), shape) = 2;
+        *index.entry("nvfp4".into(), "uniform".into(), shape) = 3;
+
+        assert!(requires_own_rows("zipf_1.04"));
+        assert!(!requires_own_rows("power_law_1.2"));
+        assert_eq!(
+            index.resolve_uniform("fp8_block", "zipf_1.04", &shape),
+            ("zipf_1.04", Some(&2))
+        );
+        // A layout the zipf rows do not cover is a miss, not the uniform row.
+        assert_eq!(
+            index.resolve_uniform("fp8_block", "zipf_1.04", &other),
+            ("zipf_1.04", None)
+        );
+        // No zipf rows for the quant, or no rows at all: still a zipf miss.
+        assert_eq!(
+            index.resolve_uniform("nvfp4", "zipf_1.04", &shape),
+            ("zipf_1.04", None)
+        );
+        assert_eq!(
+            index.resolve_uniform("bfloat16", "zipf_1.04", &shape),
+            ("zipf_1.04", None)
+        );
+        assert_eq!(
+            index.resolve_uniform("nvfp4", "power_law_1.2", &shape),
+            ("uniform", Some(&3))
         );
     }
 }

@@ -2600,7 +2600,7 @@ def _linear_attention_hybrids():
     return names
 
 
-def _sglang_hybrid_pool_bytes(name, tp_size, element_bytes, pp_size=1):
+def _sglang_hybrid_pool_bytes(name, tp_size, element_bytes, pp_size=1, backend="sglang"):
     """Per-rank bytes one token adds to SGLang's hybrid linear KV pool, from the raw HF config alone.
 
     ``get_cell_size_per_token`` (sglang v0.5.10 ``model_runner_kv_cache_mixin.py``; v0.5.23
@@ -2628,7 +2628,12 @@ def _sglang_hybrid_pool_bytes(name, tp_size, element_bytes, pp_size=1):
     if "linear_attn_config" in text:
         return layers * (text["kv_lora_rank"] + text["qk_rope_head_dim"]) * element_bytes
     heads = max(1, text["num_key_value_heads"] // tp_size)  # ModelConfig.get_num_kv_heads
-    return layers * heads * (text["head_dim"] + text["head_dim"]) * element_bytes
+    index_key = 0
+    if backend == "sglang" and "indexer_compress_ratio" in text:
+        # Qwen3.8-Flash-Next QSA: SGLang's QSATokenToKVPool also keeps a replicated BF16 compressed indexer
+        # key, one per indexer_compress_ratio tokens, on each full-attention layer (mem_cache/qsa_kv_pool.py).
+        index_key = text["indexer_kv_heads"] * text["indexer_head_dim"] * 2 // text["indexer_compress_ratio"]
+    return layers * (heads * (text["head_dim"] + text["head_dim"]) * element_bytes + index_key)
 
 
 @pytest.mark.parametrize("name", ["zai-org/GLM-5.3-Flash", "nvidia/GLM-5.3-Flash-NVFP4"])
@@ -2703,7 +2708,7 @@ def test_linear_attention_hybrids_price_kv_for_their_full_attention_layers_only(
 
     assert estimate_kv_bytes_per_token(
         hybrid_checkpoint, tp_size=tp_size, pp_size=1, backend=backend, kvcache_quant_mode=kv_mode
-    ) == _sglang_hybrid_pool_bytes(name, tp_size, element_bytes)
+    ) == _sglang_hybrid_pool_bytes(name, tp_size, element_bytes, backend=backend)
 
 
 @pytest.mark.parametrize("pp_size", [2, 3, 4, 8])
@@ -2742,6 +2747,9 @@ def test_pipeline_stage_pricing_has_hand_derived_anchors():
         ("Qwen/Qwen3.5-122B-A10B", 12 * 2 * 2 * 256 * 2),
         ("Qwen/Qwen3.5-397B-A17B", 15 * 2 * 2 * 256 * 2),
         ("Qwen/Qwen3.8-2.4T-A95B", 23 * 2 * 4 * 256 * 2),
+        # Qwen3.8-Flash-Next on SGLang: 12 QSA layers of 2 KV heads, plus one BF16 indexer key of 128 values per
+        # 4 tokens on each.
+        ("Qwen/Qwen3.8-Flash-Next", 12 * (2 * 2 * 256 * 2 + 128 * 2 // 4)),
         # Kimi K3: 24 MLA layers of (512 latent + 64 rope) elements; the other 69 layers are KDA state.
         ("moonshotai/Kimi-K3", 24 * (512 + 64) * 2),
     ],
@@ -2750,6 +2758,34 @@ def test_linear_attention_hybrid_rates_match_the_hand_derived_values(name, per_t
     from aisim.capacity import estimate_kv_bytes_per_token
 
     assert estimate_kv_bytes_per_token(hybrid_checkpoint, tp_size=1, pp_size=1, backend="sglang") == per_token_bytes
+
+
+@pytest.mark.parametrize("name", ["Qwen/Qwen3.8-Flash-Next"])
+@pytest.mark.parametrize(("indexer_dtype", "index_key_bytes"), [("bfloat16", 128 * 2 // 4), ("fp8_e4m3", 128 // 4)])
+@pytest.mark.parametrize(("kv_mode", "full_bytes"), [("bfloat16", 2 * 2 * 256 * 2), ("fp8", 2 * 2 * 256)])
+def test_qsa_rate_prices_the_indexer_dtype_of_the_sglang_model(
+    monkeypatch, name, hybrid_checkpoint, indexer_dtype, index_key_bytes, kv_mode, full_bytes
+):
+    """The estimator and the SGLang model read one QSA indexer dtype (``qwen4_exp_sglang.QSA_INDEXER_DTYPE``).
+
+    Each of the 12 QSA layers keeps one compressed indexer key of 128 values per 4 tokens, two bytes each in BF16
+    (SGLang's default) and one in FP8 (``--qsa-indexer-dtype fp8_e4m3``).
+    """
+    from aisim.capacity import estimate_kv_bytes_per_token
+    from aisim_core.sdk.common import KVCacheQuantMode
+    from aisim_core.sdk.config import ModelConfig
+    from aisim_core.sdk.models import get_model, qwen4_exp_sglang
+
+    monkeypatch.setattr(qwen4_exp_sglang, "QSA_INDEXER_DTYPE", indexer_dtype)
+    expected = 12 * (full_bytes + index_key_bytes)
+    estimate = estimate_kv_bytes_per_token(
+        hybrid_checkpoint, tp_size=1, pp_size=1, backend="sglang", kvcache_quant_mode=kv_mode
+    )
+    assert estimate == expected
+    config = ModelConfig(tp_size=1, moe_tp_size=1, moe_ep_size=1, kvcache_quant_mode=KVCacheQuantMode[kv_mode])
+    model = get_model(hybrid_checkpoint, config, "sglang")
+    assert model._qsa_indexer_dtype == indexer_dtype
+    assert model._qsa_kv_bytes_per_token() == expected
 
 
 @pytest.mark.parametrize("tp_size", [1, 4])
@@ -8152,3 +8188,35 @@ def test_breakdown_charges_a_colocated_encoder_and_reserved_bytes(monkeypatch):
     assert plain_estimate["total_kv_size_bytes"] - reserved_estimate["total_kv_size_bytes"] == 100 << 20
     assert plain_estimate["memory_breakdown"]["reserved_bytes"] == 0
     assert reserved_estimate["memory_breakdown"]["reserved_bytes"] == 100 << 20
+
+
+@pytest.mark.parametrize(("backend", "graph_backend"), [("sglang", "bogus"), ("vllm", "breakable")])
+def test_prefill_graph_backend_never_takes_the_naive_fallback(tmp_path, backend, graph_backend):
+    # An invalid value, or one the backend has no flag for, is invalid configuration: it fails
+    # instead of returning a config-only estimate that drops it.
+    checkpoint = _write_config(
+        tmp_path,
+        {
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "hidden_size": 4096,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "num_hidden_layers": 32,
+            "intermediate_size": 14336,
+            "vocab_size": 128256,
+            "max_position_embeddings": 8192,
+            "torch_dtype": "bfloat16",
+        },
+    )
+    options = dict(
+        max_num_tokens=8192,
+        max_batch_size=64,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        gpu_memory_capacity_bytes_override=80 * _GIB,
+        allow_naive_fallback=True,
+    )
+    with pytest.raises(ValueError):
+        memory.estimate_kv_cache(checkpoint, "h200_sxm", backend, **options, cuda_graph_backend_prefill=graph_backend)
+    assert memory.estimate_kv_cache(checkpoint, "h200_sxm", backend, **options)["source"] == "native"
