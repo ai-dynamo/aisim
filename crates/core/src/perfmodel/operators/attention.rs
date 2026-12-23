@@ -143,7 +143,7 @@ fn attn_prefill_hs_ratio(backend: &str, head_size: u32) -> f64 {
 /// reference point; otherwise the nearest collected head_size in log space
 /// (1-D normalised-log argmin == `|log2 h − log2 target|` argmin; ties keep
 /// the first candidate). Mirrors Python `_ref_head_size`.
-fn ref_head_size(available: &[u32], target: u32) -> Option<u32> {
+pub(crate) fn ref_head_size(available: &[u32], target: u32) -> Option<u32> {
     let avail: Vec<u32> = available.iter().copied().filter(|&h| h != 0).collect();
     if avail.is_empty() {
         return None;

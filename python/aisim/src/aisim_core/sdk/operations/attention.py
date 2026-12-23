@@ -332,7 +332,7 @@ def resolved_lane_order_for_op(
             from aisim_core.sdk.engine_table_view import fetch_attention_lane_geometry_density
 
             window_size = int(geometry.get("window_size", 0))
-            tiers = ("exact", "window_zero", "xshape") if window_size > 0 else ("exact", "xshape")
+            tiers = ("exact", "xshape", "window_zero", "xshape_window_zero") if window_size > 0 else ("exact", "xshape")
             geometry_density: dict[str, tuple[int, int, bool]] | None = None
             primary_geometry_density: dict[str, tuple[int, int, bool]] = {}
             for tier in tiers:

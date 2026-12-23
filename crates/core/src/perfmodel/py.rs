@@ -1053,7 +1053,7 @@ impl AicEngine {
     /// Geometry- and phase-aware per-lane density
     /// `(lane, slice_count, row_count, has_true_prefill)` for one attention
     /// QUERY table at the requested specificity `match_tier` (`"exact"`,
-    /// `"window_zero"`, or `"xshape"`).
+    /// `"xshape"`, `"window_zero"`, or `"xshape_window_zero"`).
     ///
     /// Querying `shared` and `primary` tables at the same `match_tier` keeps
     /// unrelated cross-head-size primary rows (e.g. Qwen D256) from matching
@@ -1075,8 +1075,9 @@ impl AicEngine {
         use crate::perf_database::attention::GeometryMatchTier;
         let tier = match match_tier {
             "exact" => GeometryMatchTier::Exact,
-            "window_zero" => GeometryMatchTier::WindowZero,
             "xshape" => GeometryMatchTier::CrossHeadSize,
+            "window_zero" => GeometryMatchTier::WindowZero,
+            "xshape_window_zero" => GeometryMatchTier::CrossHeadSizeWindowZero,
             other => {
                 return Err(PyValueError::new_err(format!(
                     "attention_lane_geometry_density: unknown match_tier {other:?}"

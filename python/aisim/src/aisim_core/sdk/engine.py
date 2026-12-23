@@ -1043,12 +1043,19 @@ def _resolve_attention_lane_orders(
                 geometry=geometry,
             )
         elif isinstance(op, GenerationAttention):
-            n_kv_lookup = 0 if op._n == op._n_kv else op._n_kv
+            dcp_size = max(1, int(getattr(op, "_dcp_size", 1)))
+            n_kernel = op._n * dcp_size
+            n_kv_lookup = 0 if n_kernel == op._n_kv else op._n_kv
+            window_size = (
+                (op._window_size + dcp_size - 1) // dcp_size
+                if op._window_size > 0 and dcp_size > 1
+                else op._window_size
+            )
             geometry = {
                 "kv_quant": op._kv_cache_dtype.name,
                 "n_kv_lookup": n_kv_lookup,
                 "head_size": op._head_size,
-                "window_size": op._window_size,
+                "window_size": window_size,
             }
             op._lane_order = resolved_lane_order_for_op(
                 database,
