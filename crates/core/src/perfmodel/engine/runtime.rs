@@ -1715,6 +1715,11 @@ impl Engine {
                         check_op(child, spec, nextn, silicon_mode, has_offload_nvsa)?;
                     }
                 }
+                Op::TokenSwitch(switch) => {
+                    for child in switch.ops() {
+                        check_op(child, spec, nextn, silicon_mode, has_offload_nvsa)?;
+                    }
+                }
                 _ => {}
             }
             Ok(())
@@ -8324,7 +8329,23 @@ pub(crate) mod tests {
         cfg.spec_state_mode = None;
         assert!(matches!(
             Engine::build(
-                EngineSpec::new(cfg.clone(), vec![], vec![gdp_replay]),
+                EngineSpec::new(cfg.clone(), vec![], vec![gdp_replay.clone()]),
+                Arc::clone(&db_silicon),
+            ),
+            Err(AicError::InvalidEngineConfig(_))
+        ));
+        // A token switch is checked through its branches.
+        let switched = |op: &Op| {
+            Op::TokenSwitch(crate::operators::TokenSwitchOp {
+                name: "switch".into(),
+                max_tokens: 128,
+                at_most: Box::new(op.clone()),
+                above: vec![op.clone()],
+            })
+        };
+        assert!(matches!(
+            Engine::build(
+                EngineSpec::new(cfg.clone(), vec![], vec![switched(&gdp_replay)]),
                 Arc::clone(&db_silicon),
             ),
             Err(AicError::InvalidEngineConfig(_))
@@ -8385,6 +8406,11 @@ pub(crate) mod tests {
             ),
             Err(AicError::InvalidEngineConfig(_))
         ));
+        Engine::build(
+            EngineSpec::new(cfg.clone(), vec![], vec![switched(&nvsa_offload)]),
+            Arc::clone(&db_sol),
+        )
+        .unwrap();
         Engine::build(EngineSpec::new(cfg, vec![], vec![nvsa_offload]), db_sol).unwrap();
     }
 

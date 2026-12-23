@@ -952,6 +952,7 @@ impl Op {
                 op.primary.uses_global_num_tokens()
                     || op.fallback.iter().any(Op::uses_global_num_tokens)
             }
+            Op::TokenSwitch(op) => op.ops().any(Op::uses_global_num_tokens),
             _ => false,
         }
     }
@@ -971,6 +972,7 @@ impl Op {
                 op.primary.uses_eager_decode_lane()
                     || op.fallback.iter().any(Op::uses_eager_decode_lane)
             }
+            Op::TokenSwitch(op) => op.ops().any(Op::uses_eager_decode_lane),
             Op::Dsv41Stage(stage) => stage.children.iter().any(Op::uses_eager_decode_lane),
             _ => false,
         }
@@ -1389,6 +1391,45 @@ mod tests {
             ..gemm_switch()
         });
         assert_eq!(batch_only.memo_field(), None);
+    }
+
+    #[test]
+    fn token_switch_forwards_the_global_token_and_eager_lane_dependencies() {
+        // A switch over MoE branches memoizes by token count, so the memo must
+        // also see what its branches read beyond it.
+        let moe = |attention_dp_size, kernel: Option<&str>| {
+            let mut op = crate::operators::MoeOp::new(
+                "moe",
+                4096,
+                2048,
+                2,
+                8,
+                1,
+                1,
+                crate::common::enums::MoeQuantMode::Nvfp4,
+                "uniform",
+            );
+            op.attention_dp_size = attention_dp_size;
+            op.moe_kernel_source = kernel.map(Into::into);
+            Op::Moe(op)
+        };
+        let switch = |above: Op| {
+            Op::TokenSwitch(TokenSwitchOp {
+                name: "moe".into(),
+                max_tokens: 128,
+                at_most: Box::new(moe(1, None)),
+                above: vec![above],
+            })
+        };
+        let plain = switch(moe(1, None));
+        assert_eq!(plain.memo_field(), Some(MemoField::NumTokens));
+        assert!(!plain.uses_global_num_tokens());
+        assert!(!plain.uses_eager_decode_lane());
+        assert!(switch(moe(2, None)).uses_global_num_tokens());
+        assert!(switch(moe(1, Some("flashinfer_masked_nvfp4_graph"))).uses_eager_decode_lane());
+        let gemms = Op::TokenSwitch(gemm_switch());
+        assert!(!gemms.uses_global_num_tokens());
+        assert!(!gemms.uses_eager_decode_lane());
     }
 
     #[test]

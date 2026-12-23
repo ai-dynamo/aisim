@@ -639,6 +639,7 @@ impl Availability<'_> {
         };
         let (covered, what) = match op {
             Op::Qwen38Hc(o) => {
+                self.qwen38_hc_exact()?;
                 // Fused sites run fused only for one row on SM10x and fall
                 // back to the plain call otherwise, so both must be covered
                 // where both are reachable.
@@ -698,6 +699,52 @@ impl Availability<'_> {
                 self.db.data_root.display(),
             )))
         }
+    }
+
+    /// The mHC reader merges every resolved source into one table, so with
+    /// the shared layer on a nearest-earlier or cross-backend file could
+    /// answer a Qwen3.8 HC lookup with another runtime's row, labelled
+    /// silicon. Refuse a borrowed file that holds this architecture's rows;
+    /// borrowed files of other models are never read for Qwen3.8.
+    fn qwen38_hc_exact(&mut self) -> Result<(), AicError> {
+        use crate::operators::qwen38::ARCHITECTURE;
+        const NAME: &str = "mhc_module_perf.parquet";
+        let key = format!("qwen38_hc_exact:{NAME}");
+        if self.tables.contains_key(&key) {
+            return Ok(());
+        }
+        let sources = self
+            .db
+            .source_resolver
+            .prioritized_sources_for(NAME, &self.db.data_root)?;
+        for source in sources {
+            let path = source.source.path();
+            if matches!(source.channel, "primary" | "declared_reuse") || !path.is_file() {
+                continue;
+            }
+            let reader = PerfReader::open(path)?;
+            let kernel = reader.col_optional("kernel_source");
+            let architecture = reader.col_optional("architecture");
+            for row in reader.rows()? {
+                let row = row?;
+                if kernel_source_ok(source.source.kernel_sources(), kernel, &row)?
+                    && row.str_optional(architecture)? == Some(ARCHITECTURE)
+                {
+                    return Err(AicError::PerfDatabase(format!(
+                        "Qwen3.8-Flash-Next SILICON reads {ARCHITECTURE} {NAME} rows only from \
+                         the exact runtime {}/{}, but the shared layer also loads them from {} \
+                         ({} channel, version {}); set enable_shared_layer=False",
+                        self.db.backend,
+                        self.db.version,
+                        path.display(),
+                        source.channel,
+                        source.version,
+                    )));
+                }
+            }
+        }
+        self.tables.insert(key, true);
+        Ok(())
     }
 
     fn glm53_silicon(&mut self, op: &Op) -> Result<(), AicError> {
@@ -1779,6 +1826,65 @@ mod tests {
         build(load(false)).unwrap();
         let hybrid = load(true).with_mode(DatabaseMode::Hybrid, TransferPolicy::ALL);
         validate_glm53_sources(&hybrid, [&op].into_iter()).unwrap();
+    }
+
+    #[test]
+    fn qwen38_silicon_rejects_hc_rows_borrowed_from_another_runtime() {
+        // SGLang 0.5.23 holds only DeepSeek-V4 mHC rows and 0.5.21 a Qwen3.8
+        // `mix` row. With the shared layer on, the merged mHC table would answer
+        // the Qwen HC lookup with the 0.5.21 row; readiness must refuse it.
+        use crate::operators::qwen38::{ARCHITECTURE, tests::hc};
+        let write = |root: &std::path::Path, version: &str, architecture: &'static str| {
+            let dir = root.join("data/gb300/mhc/sglang").join(version);
+            std::fs::create_dir_all(&dir).unwrap();
+            write_parquet(
+                &dir.join("mhc_module_perf.parquet"),
+                &[
+                    Col::Str("architecture", vec![architecture; 2]),
+                    Col::Str("op_name", vec!["mix"; 2]),
+                    Col::I64("num_tokens", vec![16, 1024]),
+                    Col::I64("hc_mult", vec![4; 2]),
+                    Col::I64("hidden_size", vec![2560; 2]),
+                    Col::F64("latency", vec![0.01; 2]),
+                    Col::Str("kernel_source", vec!["fixture"; 2]),
+                ],
+            );
+        };
+        let database = |primary: &'static str, earlier: &'static str, shared| {
+            let root = tempfile::tempdir().unwrap();
+            let systems = crate::test_systems::path("");
+            std::fs::copy(systems.join("gb300.yaml"), root.path().join("gb300.yaml")).unwrap();
+            write(root.path(), "0.5.23", primary);
+            write(root.path(), "0.5.21", earlier);
+            let db = PerfDatabase::load_resolved(
+                root.path(),
+                "gb300",
+                "sglang",
+                "0.5.23",
+                shared,
+                false,
+                false,
+            )
+            .unwrap()
+            .with_mode(DatabaseMode::Silicon, TransferPolicy::ALL);
+            (root, db)
+        };
+        let op = Op::Qwen38Hc(hc("mix"));
+        let (_root, borrowed) = database("DeepseekV4ForCausalLM", ARCHITECTURE, true);
+        let error = validate(&borrowed, [&op].into_iter()).unwrap_err();
+        assert!(
+            error.to_string().contains("enable_shared_layer=False"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("0.5.21"), "{error}");
+        // Without sharing, the exact runtime has no Qwen3.8 rows: a miss.
+        let (_root, exact) = database("DeepseekV4ForCausalLM", ARCHITECTURE, false);
+        let error = validate(&exact, [&op].into_iter()).unwrap_err();
+        assert!(error.to_string().contains("has no"), "{error}");
+        // Qwen3.8 rows on the exact runtime and another model's rows earlier
+        // (the published layout) pass with the shared layer on.
+        let (_root, published) = database(ARCHITECTURE, "DeepseekV4ForCausalLM", true);
+        validate(&published, [&op].into_iter()).unwrap();
     }
 
     #[test]
