@@ -59,7 +59,7 @@ NonNegativeFloat = Annotated[float, Field(strict=True, ge=0, allow_inf_nan=False
 Fraction = Annotated[float, Field(strict=True, gt=0, le=1, allow_inf_nan=False)]
 EngineMode = Literal["aggregated", "disaggregated"]
 Backend = Literal["vllm", "sglang", "trtllm"]
-NextnAcceptanceSampling = Literal["independent", "trtllm_forced"]
+NextnAcceptanceSampling = Literal["independent", "geometric", "trtllm_forced"]
 KvBytesPerToken = PositiveInt | Literal["auto"]
 AFDExpertParallel = PositiveInt | Literal["n_f_nodes", "f_gpu_count"]
 
@@ -1408,8 +1408,10 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
     strict_provenance: StrictBool | None = None
     context_length: PositiveInt | Literal["max"] = "max"
     speculation: SpeculationConfig | None = None
-    # How MTP rounds draw accepted drafts: per-rank streams, or TensorRT-LLM's
-    # forced acceptance shared by every attention-DP rank.
+    # How MTP rounds draw accepted drafts: per-rank streams (`independent`
+    # leading-ones or `geometric` uniform conditional rate solving
+    # sum_{i=1}^K p^i = expected), or TensorRT-LLM's forced acceptance shared
+    # by every attention-DP rank.
     nextn_acceptance_sampling: NextnAcceptanceSampling = "independent"
     workers: WorkersPredictionConfig = Field(default_factory=WorkersPredictionConfig)
     kv_transfer: KvTransferConfig | None = None
@@ -2353,8 +2355,24 @@ def _validate_speculation(engine, *, modes: set[str], backends: set[str]) -> Non
 
 
 def _validate_nextn_acceptance_sampling(engine: EnginePredictionConfig) -> None:
-    """TensorRT-LLM forced acceptance replays TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS = nextn_accepted."""
+    """Validate how scalar expected acceptance counts are expanded and sampled."""
     if engine.nextn_acceptance_sampling == "independent":
+        return
+    if engine.nextn_acceptance_sampling == "geometric":
+        if engine.speculation is not None:
+            if (
+                isinstance(engine.speculation, NgramSpeculationConfig)
+                or engine.speculation.acceptance_rates is not None
+            ):
+                raise ValueError(
+                    "nextn_acceptance_sampling=geometric cannot be combined with explicit acceptance_rates"
+                )
+            return
+        if not engine.nextn or engine.nextn_accepted is None:
+            raise ValueError(
+                "nextn_acceptance_sampling=geometric requires nextn > 0 and nextn_accepted, "
+                "or speculation without explicit acceptance_rates"
+            )
         return
     if engine.backend != "trtllm":
         raise ValueError("nextn_acceptance_sampling=trtllm_forced requires backend=trtllm")

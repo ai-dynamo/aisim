@@ -807,6 +807,108 @@ def test_trtllm_acceptance_sampling_compiles_and_round_trips(sampling) -> None:
 
 
 @pytest.mark.parametrize(
+    ("backend", "version"),
+    [("sglang", "0.5.14"), ("vllm", "0.24.0"), ("trtllm", "1.4.0rc6")],
+)
+def test_geometric_acceptance_sampling_round_trips_and_lowers(monkeypatch, tmp_path, backend, version) -> None:
+    import itertools
+    import operator
+
+    import aisim.runner as runner
+    from aisim.compiler import _worker_engine_args
+
+    monkeypatch.setattr(runner, "materialize_aic_num_gpu_blocks", lambda raw, **_: dict(raw))
+
+    engine = _engine()
+    engine.update(
+        backend=backend,
+        backend_version=version,
+        context_length=4096,
+        systems_paths=[str(tmp_path)],
+        nextn=5,
+        nextn_accepted=4.25,
+        nextn_acceptance_sampling="geometric",
+    )
+    engine["workers"]["aggregated"] = {"kv_cache": {"capacity": {"type": "fixed", "blocks": 64}}}
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    saved = config.model_dump(mode="json")
+    assert saved["engine"]["nextn_acceptance_sampling"] == "geometric"
+    assert CorePredictionConfig.model_validate(saved).engine.nextn_acceptance_sampling == "geometric"
+
+    worker = config.engine.workers.aggregated
+    payload = _worker_engine_args(config.engine, worker, "aggregated", transfer_bytes_per_token=None)
+    assert payload["nextn_acceptance_sampling"] == "geometric"
+    rank = runner._materialize_engine_role(backend, version, {}, payload, "aggregated")["rank"]
+    assert "nextn_acceptance_sampling" not in rank
+    rates = [float(rate) for rate in rank["aic_nextn_accept_rates"].split(",")]
+    assert len(rates) == 5
+    assert all(rate == rates[0] for rate in rates)
+    assert 0.0 < rates[0] < 1.0
+    assert sum(itertools.accumulate(rates, operator.mul)) == pytest.approx(4.25, abs=1e-12)
+
+
+def test_geometric_acceptance_sampling_supports_scheme_speculation_and_rejects_invalid(monkeypatch, tmp_path) -> None:
+    import itertools
+    import operator
+
+    import aisim.runner as runner
+    from aisim.compiler import _worker_engine_args
+
+    monkeypatch.setattr(runner, "materialize_aic_num_gpu_blocks", lambda raw, **_: dict(raw))
+
+    engine = _engine()
+    engine.update(
+        backend="sglang",
+        backend_version="0.5.14",
+        systems_paths=[str(tmp_path)],
+        nextn_acceptance_sampling="geometric",
+        speculation={"kind": "mtp", "params": {"depth": 3}, "expected_accepted_tokens": 1.5},
+    )
+    engine["workers"]["aggregated"] = {"kv_cache": {"capacity": {"type": "fixed", "blocks": 64}}}
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    worker = config.engine.workers.aggregated
+    payload = _worker_engine_args(config.engine, worker, "aggregated", transfer_bytes_per_token=None)
+    assert payload["nextn_acceptance_sampling"] == "geometric"
+    rank = runner._materialize_engine_role("sglang", "0.5.14", {}, payload, "aggregated")["rank"]
+    assert "nextn_acceptance_sampling" not in rank
+    rates = [float(rate) for rate in rank["aic_nextn_accept_rates"].split(",")]
+    assert len(rates) == 3
+    assert all(rate == rates[0] for rate in rates)
+    assert sum(itertools.accumulate(rates, operator.mul)) == pytest.approx(1.5, abs=1e-12)
+
+    # Reject geometric with no speculation / nextn.
+    no_spec = _engine()
+    no_spec["nextn_acceptance_sampling"] = "geometric"
+    with pytest.raises(ValidationError, match="nextn_acceptance_sampling=geometric"):
+        CorePredictionConfig.model_validate({"engine": no_spec})
+
+    # Reject geometric with explicit acceptance_rates on MTP scheme.
+    with_rates = _engine()
+    with_rates.update(
+        nextn_acceptance_sampling="geometric",
+        speculation={
+            "kind": "mtp",
+            "params": {"depth": 2},
+            "expected_accepted_tokens": 0.75,
+            "acceptance_rates": [0.5, 0.5],
+        },
+    )
+    with_rates["workers"]["aggregated"] = {"kv_cache": {"capacity": {"type": "fixed", "blocks": 64}}}
+    with pytest.raises(ValidationError, match="explicit acceptance_rates"):
+        CorePredictionConfig.model_validate({"engine": with_rates})
+
+    # Reject geometric with ngram speculation.
+    with_ngram = _engine()
+    with_ngram.update(
+        nextn_acceptance_sampling="geometric",
+        speculation={"kind": "ngram", "num_speculative_tokens": 2, "acceptance_rates": [0.5, 0.5]},
+    )
+    with_ngram["workers"]["aggregated"] = {"timing": {"forward_model": "op_level"}}
+    with pytest.raises(ValidationError, match="explicit acceptance_rates"):
+        CorePredictionConfig.model_validate({"engine": with_ngram})
+
+
+@pytest.mark.parametrize(
     ("output_tokens", "last_token_times"),
     [
         (3, (2.0, 3.0)),

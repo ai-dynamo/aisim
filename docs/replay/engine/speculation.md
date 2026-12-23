@@ -37,7 +37,7 @@ verification round, including draft operations for schemes that model them.
 | `engine.speculation.disable_eagle_block_drop` | `false` | Fixed for MTP | Registered schemes only. Prefix-cache hits keep their last matched block; see [prefix caching](#prefix-caching). |
 | `engine.nextn` | `0` (off) | fixed | MTP/EAGLE draft tokens, 0 to 5. For a measured SD-round FPM profile, must equal its recorded draft depth. AFD decode communication also uses the model’s MTP work scale. |
 | `engine.nextn_accepted` | Unset | fixed | Required when `nextn > 0`. Expected accepted **draft** tokens per round, excluding the base token, in `[0, nextn]`. |
-| `engine.nextn_acceptance_sampling` | `independent` | Rejected | How rounds draw the accepted count from `nextn_accepted`: `independent` (each attention-DP rank samples its own seeded stream) or `trtllm_forced` (TensorRT-LLM's forced acceptance, identical on every rank). `trtllm_forced` requires `backend: trtllm`, `nextn > 0` and `nextn_accepted`, and rejects `engine.speculation` and AFD. See [TensorRT-LLM forced acceptance](#trtllm-forced-acceptance). |
+| `engine.nextn_acceptance_sampling` | `independent` | Rejected | How rounds draw the accepted count from `nextn_accepted` (or scalar `expected_accepted_tokens`): `independent` (leading-ones `[1, ..., frac, 0]`, each attention-DP rank samples its own seeded stream), `geometric` (uniform conditional rate `[p, ..., p]` solving $\sum_{i=1}^{K} p^i = \text{expected}$ to preserve step-count variance under closed-loop concurrency, lowered before native replay to `independent`), or `trtllm_forced` (TensorRT-LLM's forced acceptance, identical on every rank). `geometric` rejects explicit `acceptance_rates` and `ngram`. `trtllm_forced` requires `backend: trtllm`, `nextn > 0` and `nextn_accepted`, and rejects `engine.speculation` and AFD. See [TensorRT-LLM forced acceptance](#trtllm-forced-acceptance). |
 
 `recommend` retains the flat ngram and legacy `nextn` inputs, fixed for every
 candidate. [MTP depth choices](../../sweeper/search-space.md#mtp-draft-depth) compare positive depths and an optional depth-zero baseline in one search.
@@ -285,6 +285,16 @@ For a measured mean total acceptance length of 2.78 with three draft tokens,
 set `nextn: 3` and `nextn_accepted: 1.78`: the base token accounts for the
 remaining one token per round. A mean is an assumption, not a complete
 empirical acceptance distribution.
+
+The default `independent` expansion pins leading positions to `1.0`, so each
+round emits only `floor(expected) + 1` or `ceil(expected) + 1` tokens. Under
+closed-loop high concurrency that low step-count variance can synchronize
+requests into completion waves and inflate TTFT on later waves. Set
+`nextn_acceptance_sampling: geometric` to solve for a uniform conditional rate
+`p` in `[0, 1]` satisfying `p + p^2 + ... + p^K = expected` and pass
+`[p, ..., p]` to the independent per-rank sampler, preserving the exact mean
+while restoring realistic step-count variance (or provide explicit per-position
+`engine.speculation.acceptance_rates` for fixed MTP).
 
 The vLLM scheduler charges known and draft verification positions against
 `max_batched_tokens`. A partial round can verify fewer drafts when its token

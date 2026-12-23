@@ -819,6 +819,11 @@ def _afd_role(engine, worker, role, workload, *, model_config):
         "startup_time": worker.startup_seconds,
         "aic_model_path": engine.model,
         **afd_worker_runtime(settings),
+        **(
+            {"nextn_acceptance_sampling": "geometric"}
+            if engine.nextn and engine.nextn_acceptance_sampling == "geometric"
+            else {}
+        ),
     }
     metadata = performance_metadata[role]
     metadata.update(
@@ -1445,8 +1450,8 @@ def _worker_engine_args(
     if engine.nextn:
         payload["aic_nextn"] = engine.nextn
         payload["aic_nextn_accepted"] = engine.nextn_accepted
-        if engine.nextn_acceptance_sampling != "independent":
-            payload["nextn_acceptance_sampling"] = engine.nextn_acceptance_sampling
+    if engine.nextn_acceptance_sampling != "independent":
+        payload["nextn_acceptance_sampling"] = engine.nextn_acceptance_sampling
     host_offload = cache.host_offload
     if host_offload is not None or cache.hicache is not None:
         payload["kv_cache_bytes_per_token"] = _resolve_kv_bytes_per_token(

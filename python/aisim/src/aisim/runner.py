@@ -563,6 +563,7 @@ def _materialize_afd_engine_role(
         "nextn_accepted",
         "aic_nextn_accept_rates",
         "aic_mtp_seed",
+        "nextn_acceptance_sampling",
         "kv_transfer_bytes_per_token",
         "kv_transfer_bandwidth",
         "kv_transfer_timing_mode",
@@ -834,6 +835,9 @@ def _materialize_afd_engine_role(
             engine["sglang"][name] = value
     if "timing_model" in raw and raw["timing_model"] != engine["timing_model"]:
         raise ValueError("AFD timing_model conflicts with the native AFD provider")
+    sampling = raw.get("nextn_acceptance_sampling", "independent")
+    if sampling == "trtllm_forced":
+        raise ValueError("nextn_acceptance_sampling=trtllm_forced is unsupported for AFD")
     if nextn > 0:
         # MTP benefit side: the timing config's nextn prices verification
         # and approximate draft work (cost side). The burst sampler that emits the
@@ -851,13 +855,27 @@ def _materialize_afd_engine_role(
             raise InvalidRunnerError(
                 "AFD metadata nextn>0 requires nextn_accepted (average accepted draft tokens per step)"
             )
+        if sampling == "geometric":
+            if raw.get("aic_nextn_accept_rates") is not None:
+                raise ValueError(
+                    "AFD nextn_acceptance_sampling=geometric cannot be combined with aic_nextn_accept_rates"
+                )
+            if nextn_accepted is None:
+                raise ValueError("AFD nextn_acceptance_sampling=geometric requires nextn > 0 and nextn_accepted")
         engine["aic_nextn"] = nextn
         if raw.get("aic_nextn_accept_rates") is not None:
             if nextn_accepted is not None:
                 raise ValueError("AFD cannot combine nextn_accepted with aic_nextn_accept_rates")
             engine["aic_nextn_accept_rates"] = raw["aic_nextn_accept_rates"]
         else:
-            engine["aic_nextn_accept_rates"] = _accept_rates_for_expected(nextn, nextn_accepted, role="afd")
+            engine["aic_nextn_accept_rates"] = _accept_rates_for_expected(
+                nextn,
+                nextn_accepted,
+                role="afd",
+                sampling=sampling if isinstance(sampling, str) else str(sampling),
+            )
+    elif sampling == "geometric":
+        raise ValueError("AFD nextn_acceptance_sampling=geometric requires nextn > 0 and nextn_accepted")
     elif any(raw.get(k) is not None for k in ("aic_nextn_accepted", "nextn_accepted", "aic_nextn_accept_rates")):
         raise ValueError("AFD acceptance settings require nextn > 0")
     if "aic_mtp_seed" in raw:
@@ -1938,12 +1956,29 @@ def _materialize_engine_role(
         "aic_nextn_accepted",
         ("aic_nextn_accepted", "nextn_accepted"),
     )
+    sampling = rank.get("nextn_acceptance_sampling", "independent")
+    if sampling == "geometric":
+        if accept_rates is not None:
+            raise ValueError(
+                f"engine provider {role} nextn_acceptance_sampling=geometric cannot be combined with "
+                "aic_nextn_accept_rates"
+            )
+        if nextn_accepted is None:
+            raise ValueError(f"engine provider {role} nextn_acceptance_sampling=geometric requires aic_nextn_accepted")
+        # Lower to uniform per-position rates and omit from the wire rank dict so
+        # native replay uses the default independent sampler.
+        rank.pop("nextn_acceptance_sampling", None)
     if nextn_accepted is not None:
         if nextn is None:
             raise ValueError(f"engine provider {role} aic_nextn_accepted requires aic_nextn")
         if accept_rates is not None:
             raise ValueError(f"engine provider {role} cannot set both aic_nextn_accepted and aic_nextn_accept_rates")
-        rank["aic_nextn_accept_rates"] = _accept_rates_for_expected(nextn, nextn_accepted, role=role)
+        rank["aic_nextn_accept_rates"] = _accept_rates_for_expected(
+            nextn,
+            nextn_accepted,
+            role=role,
+            sampling=sampling if isinstance(sampling, str) else "independent",
+        )
 
     mtp_seed = _pop_alias(rank, "aic_mtp_seed", ("aic_mtp_seed", "mtp_seed"))
     if mtp_seed is not None:
@@ -2146,7 +2181,37 @@ def _positive_int(value: JSONValue, name: str) -> int:
     return value
 
 
-def _accept_rates_for_expected(nextn: int, value: JSONValue, *, role: str) -> str:
+def _geometric_accept_rates(nextn: int, expected: float) -> list[float]:
+    """Solve for uniform conditional rate p in [0, 1] with sum_{i=1}^nextn p^i = expected."""
+
+    if expected == 0.0:
+        return [0.0] * nextn
+    if expected == float(nextn):
+        return [1.0] * nextn
+    if nextn == 1:
+        return [expected]
+    lo, hi = 0.0, 1.0
+    for _ in range(64):
+        mid = 0.5 * (lo + hi)
+        # Evaluate sum_{i=1}^nextn mid^i with Horner's method to avoid cancellation near 1.
+        acc = 0.0
+        for _ in range(nextn):
+            acc = mid * (1.0 + acc)
+        if acc < expected:
+            lo = mid
+        else:
+            hi = mid
+    p = 0.5 * (lo + hi)
+    return [p] * nextn
+
+
+def _accept_rates_for_expected(
+    nextn: int,
+    value: JSONValue,
+    *,
+    role: str,
+    sampling: str = "independent",
+) -> str:
     """Lower an explicit expected accepted-token count to conditional rates."""
 
     if (
@@ -2156,13 +2221,21 @@ def _accept_rates_for_expected(nextn: int, value: JSONValue, *, role: str) -> st
         or not 0.0 <= float(value) <= nextn
     ):
         raise ValueError(f"engine provider {role} aic_nextn_accepted must be finite and within [0, {nextn}]")
+    if sampling not in ("independent", "geometric", "trtllm_forced"):
+        raise ValueError(
+            f"engine provider {role} nextn_acceptance_sampling must be one of "
+            f"'independent', 'geometric', or 'trtllm_forced', got {sampling!r}"
+        )
     expected = float(value)
-    whole = int(expected)
-    fraction = expected - whole
-    rates = [1.0] * whole
-    if len(rates) < nextn:
-        rates.append(fraction)
-    rates.extend([0.0] * (nextn - len(rates)))
+    if sampling == "geometric":
+        rates = _geometric_accept_rates(nextn, expected)
+    else:
+        whole = int(expected)
+        fraction = expected - whole
+        rates = [1.0] * whole
+        if len(rates) < nextn:
+            rates.append(fraction)
+        rates.extend([0.0] * (nextn - len(rates)))
     return ",".join(format(rate, ".17g") for rate in rates)
 
 

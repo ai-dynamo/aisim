@@ -177,6 +177,29 @@ def test_explicit_accepted_count_reaches_expected_progress():
     assert _accept_rates_for_expected(2, 2, role="aggregated") == "1,1"
 
 
+def test_geometric_accepted_count_solves_uniform_conditional_rates():
+    import itertools
+    import operator
+
+    for nextn in range(1, 8):
+        assert _accept_rates_for_expected(nextn, 0, role="aggregated", sampling="geometric") == ",".join(["0"] * nextn)
+        assert _accept_rates_for_expected(nextn, nextn, role="aggregated", sampling="geometric") == ",".join(
+            ["1"] * nextn
+        )
+
+    for nextn, expected in ((1, 0.4), (2, 1.25), (3, 1.5), (5, 4.25), (7, 5.1)):
+        raw = _accept_rates_for_expected(nextn, expected, role="aggregated", sampling="geometric")
+        rates = [float(rate) for rate in raw.split(",")]
+        assert len(rates) == nextn
+        assert all(rate == rates[0] for rate in rates)
+        assert 0.0 < rates[0] < 1.0
+        mean = sum(itertools.accumulate(rates, operator.mul))
+        assert mean == pytest.approx(expected, abs=1e-12)
+
+    with pytest.raises(ValueError, match="nextn_acceptance_sampling"):
+        _accept_rates_for_expected(2, 1.25, role="aggregated", sampling="bogus")
+
+
 def test_kv_relative_capacity_cache_separates_model_controls(monkeypatch):
     import aisim.sweeper.kv_load as kv
 
