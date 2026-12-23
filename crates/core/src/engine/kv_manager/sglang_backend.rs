@@ -243,6 +243,11 @@ pub struct SglangKvManager {
     mamba_cache: Option<crate::engine::SglangMambaCacheConfig>,
     mamba_active_requests: usize,
     mamba_waiting_copies: usize,
+    /// Lazy boundary slots the decode step last formed handed out; the host loop takes them
+    /// when it launches that step's forward.
+    mamba_formed_boundary_states: usize,
+    /// Lazy boundary slots held by host-loop forwards that are launched and not yet observed.
+    mamba_unobserved_boundary_states: usize,
     mamba_capacity_error: Option<String>,
 }
 
@@ -343,6 +348,8 @@ impl SglangKvManager {
             mamba_cache: None,
             mamba_active_requests: 0,
             mamba_waiting_copies: 0,
+            mamba_formed_boundary_states: 0,
+            mamba_unobserved_boundary_states: 0,
             mamba_capacity_error: None,
         }
     }
@@ -387,11 +394,31 @@ impl SglangKvManager {
     }
 
     /// Slots in use: each running request's working and tracking slots, each waiting request's
-    /// matched copy, and every cached device state (SGLang `HybridReqToTokenPool`).
+    /// matched copy, the lazy boundary slots of unobserved host-loop forwards, and every cached
+    /// device state (SGLang `HybridReqToTokenPool`).
     fn mamba_used_states(&self, config: crate::engine::SglangMambaCacheConfig) -> usize {
         self.mamba_active_requests * config.active_request_states()
             + self.mamba_waiting_copies
+            + self.mamba_unobserved_boundary_states
             + self.cache.mamba_checkpoint_count()
+    }
+
+    /// The lazy boundary slots of the decode step formed since the last call.
+    pub(crate) fn take_formed_boundary_states(&mut self) -> usize {
+        std::mem::take(&mut self.mamba_formed_boundary_states)
+    }
+
+    /// Under the host loop the next step is formed before a launched forward is observed, so
+    /// the lazy boundary slots that forward holds stay in use until then.
+    pub(crate) fn hold_boundary_states_until_observed(&mut self, states: usize) {
+        self.mamba_unobserved_boundary_states += states;
+    }
+
+    pub(crate) fn release_observed_boundary_states(&mut self, states: usize) {
+        self.mamba_unobserved_boundary_states = self
+            .mamba_unobserved_boundary_states
+            .checked_sub(states)
+            .expect("an observed forward releases only the boundary slots it held");
     }
 
     fn mamba_free_states(&self) -> usize {
@@ -1457,6 +1484,7 @@ impl SglangKvManager {
     }
 
     pub fn release_decode_reservation(&mut self, reservation: DecodeTokenReservation) {
+        self.mamba_formed_boundary_states = reservation.mamba_boundary_states;
         let pages = &reservation.pages[reservation.next..];
         if pages.is_empty() {
             return;

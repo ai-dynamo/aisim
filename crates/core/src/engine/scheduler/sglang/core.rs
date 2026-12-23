@@ -1814,7 +1814,14 @@ impl SglangCore {
                 } else {
                     cache_materialized_prefix(&mut req, &mut self.kv_manager, &self.config);
                 }
-                if self.host.is_some() && self.kv_manager.hicache_enabled() {
+                // A HiCache backup covers only the published prefix. With Mamba states, only a
+                // checkpoint is published, and its commit above backs it up when observed; a
+                // chunk end between checkpoints has nothing to back up and must not be
+                // published, which would set a state where SGLang has none.
+                if self.host.is_some()
+                    && self.kv_manager.hicache_enabled()
+                    && self.config.mamba_cache.is_none()
+                {
                     chunk_commits.push((req.uuid, req.materialized_tokens));
                 }
                 self.waiting.push_front(req);
@@ -1978,6 +1985,7 @@ impl SglangCore {
                 // This iteration's forward launches once it is priced; until
                 // then the scheduler observes the previous one, which never
                 // depends on it.
+                let boundary_states = self.kv_manager.take_formed_boundary_states();
                 let launched = forward.then(|| ForwardOutputs {
                     prefill: prefill_pass,
                     output_signals: std::mem::take(&mut decode.output_signals),
@@ -1985,8 +1993,13 @@ impl SglangCore {
                         chunk_commits.append(&mut decode.cache_commits);
                         chunk_commits
                     },
+                    mamba_boundary_states: boundary_states,
                     ..Default::default()
                 });
+                if launched.is_some() {
+                    self.kv_manager
+                        .hold_boundary_states_until_observed(boundary_states);
+                }
                 let (end_ms, observed) = host.observe(selected_ms);
                 debug_assert!(
                     observed.is_some() || observed_terminals.is_empty(),
@@ -1999,6 +2012,8 @@ impl SglangCore {
                 };
                 let observed_forward = observed.as_ref().map(|outputs| outputs.prefill);
                 let observed = observed.unwrap_or_default();
+                self.kv_manager
+                    .release_observed_boundary_states(observed.mamba_boundary_states);
                 // `maybe_cache_unfinished_req`: the observed forward's prefixes enter the
                 // radix cache now, after this iteration's batch was selected. The commits
                 // are in batch order, which `running` keeps unless this pass retracted and

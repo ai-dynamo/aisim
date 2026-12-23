@@ -73,6 +73,8 @@ pub(super) struct ForwardOutputs {
     pub(super) cache_commits: Vec<(Uuid, usize)>,
     /// Cancelled running requests whose KV cannot be cached or released before observation.
     pub(super) cancelled_requests: Vec<SglangRequest>,
+    /// Lazy Mamba boundary slots this forward holds until it is observed.
+    pub(super) mamba_boundary_states: usize,
 }
 
 impl ForwardOutputs {

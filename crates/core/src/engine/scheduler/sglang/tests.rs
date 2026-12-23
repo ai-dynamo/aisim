@@ -302,6 +302,85 @@ mod mamba_tests {
     }
 
     #[rstest::rstest]
+    fn mamba_lazy_boundary_slot_is_held_until_its_forward_is_observed(
+        #[values(false, true)] host_loop: bool,
+    ) {
+        // Lazy mode: two running requests hold two slots each, leaving one spare. The first
+        // crosses its 64-token boundary one decode step before the second. Under the host loop
+        // the second step is formed before the first one's forward is observed, so the spare
+        // slot is still taken and the second request tracks nothing to donate.
+        let mut args = test_args(4096, 1, 1024);
+        let sglang = args.sglang.as_mut().unwrap();
+        sglang.host_loop = host_loop;
+        sglang.mamba_cache = Some(SglangMambaCacheConfig {
+            prefill_checkpoint_interval: 64,
+            decode_checkpoint_interval: 64,
+            max_states: 5,
+            strategy: crate::engine::SglangMambaStrategy::ExtraBufferLazy,
+            max_states_per_path: None,
+            max_host_states: None,
+        });
+        let mut core = SglangCore::new_with_kv_capture(args, 0);
+        core.receive(direct_request((0..62).collect(), 8));
+        core.receive(direct_request((1000..1061).collect(), 8));
+        let mut now = 0.0;
+        for _ in 0..32 {
+            now = core.try_execute_hidden_pass(now).unwrap().end_ms;
+            if core.is_drained() {
+                break;
+            }
+        }
+        assert!(core.is_drained());
+        assert_eq!(
+            core.kv_manager.cache().mamba_checkpoint_count(),
+            if host_loop { 1 } else { 2 }
+        );
+    }
+
+    #[test]
+    fn mamba_hicache_chunk_backups_mark_no_state_between_checkpoints() {
+        // Under the host loop with HiCache, every chunk records a backup for when its forward
+        // is observed. A 128-token chunk under a 256-token checkpoint grid ends on no
+        // checkpoint, so observing it must not set a recurrent state at 128: HiCache leaves
+        // the states the run publishes as they are without it.
+        let run = |hicache: bool| {
+            let mut args = test_args(4096, 1, 128);
+            args.kv_cache_bytes_per_token = Some(1_000);
+            let sglang = args.sglang.as_mut().unwrap();
+            sglang.host_loop = true;
+            sglang.hicache = hicache.then(|| crate::engine::SglangHiCacheConfig::new(4096));
+            sglang.mamba_cache = Some(SglangMambaCacheConfig {
+                prefill_checkpoint_interval: 256,
+                decode_checkpoint_interval: 256,
+                max_states: 32,
+                strategy: Default::default(),
+                max_states_per_path: None,
+                max_host_states: hicache.then_some(32),
+            });
+            let mut core = SglangCore::new_with_kv_capture(args, 0);
+            let prompt: Vec<u32> = (0..384).collect();
+            core.receive(direct_request(prompt.clone(), 2));
+            let mut now = 0.0;
+            let mut states = Vec::new();
+            for _ in 0..16 {
+                now = core.try_execute_hidden_pass(now).unwrap().end_ms;
+                assert_eq!(
+                    checkpoint(&core, &prompt[..192]),
+                    0,
+                    "no state may end a hit between checkpoints"
+                );
+                states.push(checkpoint(&core, &prompt));
+                if core.is_drained() {
+                    break;
+                }
+            }
+            assert!(core.is_drained());
+            states
+        };
+        assert_eq!(run(true), run(false));
+    }
+
+    #[rstest::rstest]
     fn mamba_state_pressure_evicts_the_least_recent_state_and_drains(
         #[values(false, true)] host_loop: bool,
     ) {
