@@ -547,6 +547,88 @@ def test_sglang_prefill_decode_interval_reaches_native_scheduler(tmp_path, inter
     assert (running["output_length"], waiting["output_length"]) == (6, 2)
 
 
+@pytest.mark.parametrize("min_free_slots", [None, 1, 2], ids=["default", "disabled", "two"])
+def test_sglang_min_free_slots_delay_reaches_native_scheduler(tmp_path, min_free_slots) -> None:
+    trace = tmp_path / "min-free-slots.jsonl"
+    trace.write_text(
+        "\n".join(
+            json.dumps(row)
+            for row in [
+                {"request_id": "short", "timestamp": 0, "input_length": 8, "output_length": 3, "hash_ids": [1]},
+                {"request_id": "long", "timestamp": 0, "input_length": 8, "output_length": 10, "hash_ids": [2]},
+                {"request_id": "late", "timestamp": 0.5, "input_length": 8, "output_length": 2, "hash_ids": [3]},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    engine = _engine()
+    engine["backend"] = "sglang"
+    engine["workers"]["aggregated"]["scheduler"] = {"max_sequences": 2}
+    if min_free_slots is not None:
+        engine["workers"]["aggregated"]["scheduler"]["min_free_slots_delay"] = min_free_slots
+    report = _run(
+        {
+            "engine": engine,
+            "traffic": {
+                "source": {"type": "trace", "paths": [str(trace)], "format": "mooncake", "block_size": 8},
+                "load": {"type": "trace_timestamps"},
+            },
+        }
+    )
+    late = max(report.metadata["native_report"]["per_request"], key=lambda row: row["arrival_time_ms"])
+
+    # Every forward takes 1 ms. Both slots run from pass 0; the short request
+    # finishes at 3 ms. One free slot admits the late request at once; with a
+    # threshold of two it waits until the long request finishes at 10 ms.
+    assert late["arrival_time_ms"] == pytest.approx(0.5)
+    assert late["first_admit_ms"] == pytest.approx(10.0 if min_free_slots == 2 else 3.0)
+    assert report.metrics["completed_requests"] == 3
+
+
+@pytest.mark.parametrize("policy", [None, "fcfs", "shortest_prefill_first"])
+def test_sglang_shortest_prefill_first_reaches_native_scheduler(tmp_path, policy) -> None:
+    trace = tmp_path / "schedule-policy.jsonl"
+    trace.write_text(
+        "\n".join(
+            json.dumps(row)
+            for row in [
+                {"request_id": "running", "timestamp": 0, "input_length": 8, "output_length": 10, "hash_ids": [1]},
+                {
+                    "request_id": "long",
+                    "timestamp": 0.4,
+                    "input_length": 64,
+                    "output_length": 2,
+                    "hash_ids": list(range(10, 18)),
+                },
+                {"request_id": "short", "timestamp": 0.6, "input_length": 8, "output_length": 2, "hash_ids": [20]},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    engine = _engine()
+    engine["backend"] = "sglang"
+    engine["workers"]["aggregated"]["scheduler"] = {"max_sequences": 1}
+    if policy is not None:
+        engine["workers"]["aggregated"]["scheduler"]["schedule_policy"] = policy
+    report = _run(
+        {
+            "engine": engine,
+            "traffic": {
+                "source": {"type": "trace", "paths": [str(trace)], "format": "mooncake", "block_size": 8},
+                "load": {"type": "trace_timestamps"},
+            },
+        }
+    )
+    rows = sorted(report.metadata["native_report"]["per_request"], key=lambda row: row["arrival_time_ms"])
+    long, short = rows[1], rows[2]
+
+    # One slot: the first request runs until 10 ms while the other two wait. Arrival order
+    # admits the long prompt next; shortest-prefill-first admits the 8 uncached tokens first.
+    assert (long["arrival_time_ms"], short["arrival_time_ms"]) == (pytest.approx(0.4), pytest.approx(0.6))
+    assert (short["first_admit_ms"] < long["first_admit_ms"]) == (policy == "shortest_prefill_first")
+    assert report.metrics["completed_requests"] == 3
+
+
 @pytest.mark.parametrize("interval", [None, 1, 10], ids=["default", "every_iteration", "ten"])
 def test_sglang_scheduler_recv_interval_reaches_native_scheduler(tmp_path, interval) -> None:
     trace = tmp_path / "recv-interval.jsonl"
