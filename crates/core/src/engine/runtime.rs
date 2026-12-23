@@ -203,6 +203,12 @@ impl EngineFactory {
             self.config.sglang.mamba_cache.is_none() || identity.dp_size.get() == 1,
             "sglang.mamba_cache currently requires dp_size=1"
         );
+        // Attention-DP ranks would release held outputs on one group-wide
+        // overlap decision, which is not modeled.
+        anyhow::ensure!(
+            self.config.sglang.overlap_output_release.is_none() || identity.dp_size.get() == 1,
+            "sglang.overlap_output_release requires dp_size=1"
+        );
         if let Some(build) = &self.scheduler {
             anyhow::ensure!(
                 self.config.speedup_ratio == 0.0 || self.config.speedup_ratio == 1.0,
@@ -314,6 +320,30 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn overlap_output_release_rejects_attention_dp_ranks() {
+        let config: EngineConfig = serde_json::from_value(serde_json::json!({
+            "backend": "sglang",
+            "aic_nextn": 1,
+            "sglang": {"overlap_output_release": {}}
+        }))
+        .unwrap();
+        let factory = EngineFactory::new(config).unwrap();
+        let identity = EngineIdentity::new(0);
+        assert!(
+            factory
+                .build_rank(identity.rank(0, NonZeroU32::new(1).unwrap()))
+                .is_ok()
+        );
+        for dp_rank in 0..2 {
+            let rank = factory.build_rank(identity.rank(dp_rank, NonZeroU32::new(2).unwrap()));
+            assert_eq!(
+                rank.err().unwrap().to_string(),
+                "sglang.overlap_output_release requires dp_size=1"
+            );
         }
     }
 

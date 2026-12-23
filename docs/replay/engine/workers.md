@@ -951,7 +951,6 @@ and the weights in
 [`environ.py:675-678`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/environ.py#L675-L678).
 
 <a id="sglang-overlap-output-release"></a>
-<a id="sglang-overlap-first-token"></a>
 
 ### SGLang overlap-loop output release
 
@@ -1023,7 +1022,10 @@ a prefill without speculative decoding without waiting for its forward.
 One processing time for both pass kinds delays every token alike, so TTFT and
 end-to-end latency grow by it and TPOT, (last token - first token) / (output
 tokens - 1), does not change. Different values change TPOT by their
-difference / (output tokens - 1). Decode tokens followed by a prefill wait for
+difference / (output tokens - 1), as long as no result's release falls before
+the release of an earlier pass's result. Results leave in pass order, so a
+later result whose processing ends first waits for the earlier one, which
+shortens its effective delay. Decode tokens followed by a prefill wait for
 that prefill, which changes the time between tokens and, when the last token
 waits, TPOT.
 

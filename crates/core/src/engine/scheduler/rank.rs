@@ -133,6 +133,17 @@ impl HeldOutputs {
     fn is_empty(&self) -> bool {
         self.latest.is_none() && self.returned.is_empty()
     }
+
+    /// Queue outputs behind those still held. They leave in pass order, so a
+    /// release never precedes an earlier entry's: a cancel that empties the
+    /// front entry then cannot expose a deadline before the current time.
+    fn push_returned(&mut self, release_ms: f64, outputs: Vec<Output>) {
+        let release_ms = self
+            .returned
+            .back()
+            .map_or(release_ms, |(previous_ms, _)| release_ms.max(*previous_ms));
+        self.returned.push_back((release_ms, outputs));
+    }
 }
 
 impl SchedulerRank {
@@ -194,7 +205,7 @@ impl SchedulerRank {
         *outputs = rejected;
         match release_ms {
             // Results leave in pass order behind those still held.
-            Some(release_ms) => held.returned.push_back((release_ms, tokens)),
+            Some(release_ms) => held.push_returned(release_ms, tokens),
             None => held.latest = Some((end_ms, tokens)),
         }
     }
@@ -820,7 +831,7 @@ impl RankEngine for SchedulerRank {
                 }
                 None => previous_returned_ms.unwrap_or(previous_end_ms),
             };
-            held.returned.push_back((returned_ms, outputs));
+            held.push_returned(returned_ms, outputs);
         }
         self.pass_prefilled = prefilled;
         Ok(RankPass {
@@ -1398,6 +1409,27 @@ mod tests {
         EncoderShape, HostOffloadObservation, HostOffloadObservationData, ImageSpec,
         NativeHostOffloadConfig, PressureKind, TimingModelConfig,
     };
+
+    #[test]
+    fn a_cancel_never_exposes_a_held_release_before_an_earlier_one() {
+        // A prefill result processed at 500 ms is ahead of a decode result
+        // whose own processing ends at 410 ms; the decode result leaves with
+        // it, in pass order. Cancelling the prefill's request at 425 ms must
+        // not move the next release back to 410 ms.
+        let output = |request_id| Output {
+            request_id,
+            token_id: Some(1),
+            completed: false,
+            rejected: false,
+            cached_tokens: None,
+        };
+        let (prefill, decode) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut held = HeldOutputs::default();
+        held.push_returned(500.0, vec![output(prefill)]);
+        held.push_returned(410.0, vec![output(decode)]);
+        assert!(held.discard(prefill));
+        assert_eq!(held.returned.front().map(|(at_ms, _)| *at_ms), Some(500.0));
+    }
 
     #[test]
     fn attention_dp_prefill_cadence_reaches_the_vllm_scheduler() {

@@ -481,7 +481,8 @@ class RunnerCapabilities:
     supports_tokenization: bool = False
     supports_detokenization: bool = False
     supports_scheduler_launch: bool = False
-    supports_sglang_overlap_output_release: bool = False
+    # Keyword-only so positional construction keeps the meaning of the fields after it.
+    supports_sglang_overlap_output_release: bool = field(default=False, kw_only=True)
     supports_deferred_encoder_overlay: bool = False
     supports_mtp_host_offload: bool = False
     supports_kv_connector: bool = field(default=False, kw_only=True)
@@ -756,7 +757,11 @@ class RunnerCapabilities:
                 raise ValueError("engine.detokenization is unsupported for AFD")
             if not self.supports_detokenization:
                 raise ValueError("runner does not support engine.detokenization; use --stack engine")
-        agg_rank = (deployment.agg_engine_args or {}).get("rank", deployment.agg_engine_args)
+        agg_args = deployment.agg_engine_args or {}
+        # `rank: null` falls back to the flat role fields during materialization.
+        agg_rank = agg_args.get("rank")
+        if agg_rank is None:
+            agg_rank = agg_args
         if (
             isinstance(agg_rank, Mapping)
             and agg_rank.get("launch") is not None

@@ -2057,13 +2057,16 @@ def test_sglang_overlap_output_release_reaches_native_replay_and_keeps_c1_tpot(b
     )
 
 
-def test_sglang_overlap_output_release_requires_capability_and_offline_replay() -> None:
+@pytest.mark.parametrize("shape", ["flat", "nested", "null_rank"])
+def test_sglang_overlap_output_release_requires_capability_and_offline_replay(shape) -> None:
     from aisimulate.sweeper import RunnerCapabilities
 
-    deployment = replace(
-        _detokenization_deployment(None, 1),
-        agg_engine_args=_engine_args() | {"sglang": {"overlap_output_release": {"result_processing_ms": 5.0}}},
-    )
+    args = _engine_args() | {"sglang": {"overlap_output_release": {"result_processing_ms": 5.0}}}
+    if shape == "nested":
+        args = {"rank": args}
+    elif shape == "null_rank":
+        args = args | {"rank": None}
+    deployment = replace(_detokenization_deployment(None, 1), agg_engine_args=args)
     spec = _spec(deployment=deployment)
     with pytest.raises(ValueError, match="does not support scheduler.overlap_output_release"):
         RunnerCapabilities(supported_backend_topologies=(("*", "*"),)).require_compatible(spec)
@@ -2073,6 +2076,15 @@ def test_sglang_overlap_output_release_requires_capability_and_offline_replay() 
         replace(engine, supported_execution_modes=("offline", "online")).require_compatible(
             replace(spec, execution_mode="online")
         )
+
+
+def test_runner_capabilities_keeps_positional_fields_before_overlap_output_release() -> None:
+    from dataclasses import fields
+
+    from aisimulate.sweeper import RunnerCapabilities
+
+    by_name = {field.name: field for field in fields(RunnerCapabilities)}
+    assert by_name["supports_sglang_overlap_output_release"].kw_only
 
 
 def test_sglang_pd_prefill_compiles_pipeline_stages():
