@@ -1074,3 +1074,225 @@ def test_explicit_flashinfer_override_resolves_the_shipped_b200_generation_label
     db = get_database("b200_sxm", "vllm", version, allow_unlisted_version=True)
     walk = resolved_lane_order_for_op(db, "_generation_attention_data", "flashinfer")
     assert walk[0] == expected_head, walk
+
+
+# ---------------------------------------------------------------------------
+# Geometry- and phase-aware prefill donor selection (ai-dynamo/aisim#714)
+# ---------------------------------------------------------------------------
+
+
+def _write_vllm_geometry_systems_root(
+    tmp_path,
+    *,
+    donor_rows: dict[str, list],
+    primary_rows: dict[str, list],
+    include_primary: bool = True,
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import yaml
+
+    root = tmp_path / "systems"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "b200_sxm.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "data_dir": "data/b200_sxm",
+                "gpu": {
+                    "sm_version": 100,
+                    "mem_bw": 8_000_000_000_000.0,
+                    "mem_bw_empirical_scaling_factor": 0.8,
+                    "mem_empirical_constant_latency": 0.000003,
+                    "bfloat16_tc_flops": 2_250_000_000_000_000.0,
+                    "fp8_tc_flops": 4_500_000_000_000_000.0,
+                },
+                "node": {
+                    "num_gpus_per_node": 8,
+                    "inter_node_bw": 50_000_000_000.0,
+                    "intra_node_bw": 900_000_000_000.0,
+                    "p2p_latency": 0.00001,
+                },
+                "misc": {"nccl_version": "2.26.2"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / "attention_lane_defaults.yaml").write_text(
+        yaml.safe_dump({"vllm": {"0.30.0": {100: "default"}}}),
+        encoding="utf-8",
+    )
+    donor_dir = root / "data/b200_sxm/attention/vllm/0.30.0"
+    donor_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table(donor_rows), donor_dir / "context_attention_perf.parquet")
+    if include_primary:
+        primary_dir = root / "data/b200_sxm/attention/vllm/0.31.0"
+        primary_dir.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.table(primary_rows), primary_dir / "context_attention_perf.parquet")
+    return root
+
+
+def _llama_d128_geometry() -> dict[str, object]:
+    return {
+        "fmha_quant": "bfloat16",
+        "kv_quant": "bfloat16",
+        "n_kv_lookup": 8,
+        "head_size": 128,
+        "window_size": 0,
+    }
+
+
+def _ctx_rows(entries: list[tuple[str, int, int, float]]) -> dict[str, list]:
+    return {
+        "kernel_source": [e[0] for e in entries],
+        "attn_dtype": ["bfloat16"] * len(entries),
+        "kv_cache_dtype": ["bfloat16"] * len(entries),
+        "num_heads": [64] * len(entries),
+        "num_key_value_heads": [8] * len(entries),
+        "head_dim": [e[1] for e in entries],
+        "batch_size": [1] * len(entries),
+        "isl": [e[2] for e in entries],
+        "window_size": [0] * len(entries),
+        "latency": [e[3] for e in entries],
+    }
+
+
+@pytest.mark.parametrize("override", [None, "flashinfer"], ids=["unset", "flashinfer"])
+def test_real_loader_prefill_prefers_shared_true_prefill_over_primary_one_token_lane(tmp_path, override):
+    """#714: shared true-prefill donor must beat a primary decode-labelled
+    one-token lane for exact Llama D128 prefill, under both unset override and
+    explicit ``override='flashinfer'``."""
+    from aisim_core.sdk.engine import _evaluate_single_op
+    from aisim_core.sdk.operations.attention import ContextAttention, resolved_lane_order_for_op
+    from aisim_core.sdk.perf_database import PerfDatabase
+
+    systems_root = _write_vllm_geometry_systems_root(
+        tmp_path,
+        donor_rows=_ctx_rows([("vllm_flashinfer_trtllmprefill", 128, 4096, 234.760717)]),
+        primary_rows=_ctx_rows([("vllm_flashinfer_trtllmdecode", 128, 1, 0.054101)]),
+    )
+    db = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.31.0",
+        systems_root=str(systems_root),
+        strict_provenance=False,
+        database_mode="HYBRID",
+    )
+    order = resolved_lane_order_for_op(
+        db,
+        "_context_attention_data",
+        override,
+        geometry=_llama_d128_geometry(),
+    )
+    assert order.index("vllm_flashinfer_trtllmprefill") < order.index("vllm_flashinfer_trtllmdecode"), order
+
+    op = ContextAttention("ctx", 1.0, 64, 8, KVCacheQuantMode.bfloat16, FMHAQuantMode.bfloat16, 0, 128)
+    op._lane_order = order
+    selected = float(_evaluate_single_op(db, op, is_context=True, batch_size=1, s=4096))
+    op._lane_order = ["vllm_flashinfer_trtllmprefill"]
+    prefill_only = float(_evaluate_single_op(db, op, is_context=True, batch_size=1, s=4096))
+    op._lane_order = ["vllm_flashinfer_trtllmdecode"]
+    one_token_only = float(_evaluate_single_op(db, op, is_context=True, batch_size=1, s=4096))
+    assert selected == pytest.approx(prefill_only)
+    assert selected > 234.0
+    assert selected != pytest.approx(one_token_only)
+
+
+@pytest.mark.parametrize(
+    "qwen_lane",
+    ["vllm_flashinfer_qwen", "vllm_flashinfer_trtllmdecode"],
+    ids=["distinct_lane", "same_label_as_donor"],
+)
+def test_real_loader_unrelated_qwen_d256_rows_do_not_change_llama_d128_prefill(tmp_path, qwen_lane):
+    """#714: adding Qwen D256 full-prefill rows to vllm/0.31.0 must leave Llama
+    D128's resolved lane order and latency unchanged — even when Qwen shares the
+    same lane label as an older one-token D128 donor."""
+    from aisim_core.sdk.engine import _evaluate_single_op
+    from aisim_core.sdk.operations.attention import ContextAttention, resolved_lane_order_for_op
+    from aisim_core.sdk.perf_database import PerfDatabase
+
+    donor_rows = _ctx_rows(
+        [
+            ("vllm_flashinfer_trtllmprefill", 128, 4096, 234.760717),
+            ("vllm_flashinfer_trtllmdecode", 128, 1, 0.054101),
+        ]
+    )
+    base_root = _write_vllm_geometry_systems_root(
+        tmp_path / "base",
+        donor_rows=donor_rows,
+        primary_rows={},
+        include_primary=False,
+    )
+    with_qwen_root = _write_vllm_geometry_systems_root(
+        tmp_path / "with_qwen",
+        donor_rows=donor_rows,
+        primary_rows=_ctx_rows([(qwen_lane, 256, 4096, 12.0)]),
+    )
+
+    db_base = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.30.0",
+        systems_root=str(base_root),
+        strict_provenance=False,
+        database_mode="HYBRID",
+    )
+    db_with_qwen = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.31.0",
+        systems_root=str(with_qwen_root),
+        strict_provenance=False,
+        database_mode="HYBRID",
+    )
+
+    base_order = resolved_lane_order_for_op(db_base, "_context_attention_data", geometry=_llama_d128_geometry())
+    qwen_order = resolved_lane_order_for_op(db_with_qwen, "_context_attention_data", geometry=_llama_d128_geometry())
+    assert qwen_order[:2] == base_order[:2] == ["vllm_flashinfer_trtllmprefill", "vllm_flashinfer_trtllmdecode"]
+
+    op = ContextAttention("ctx", 1.0, 64, 8, KVCacheQuantMode.bfloat16, FMHAQuantMode.bfloat16, 0, 128)
+    op._lane_order = base_order
+    base_latency = float(_evaluate_single_op(db_base, op, is_context=True, batch_size=1, s=4096))
+    op._lane_order = ["vllm_flashinfer_trtllmprefill"]
+    prefill_only = float(_evaluate_single_op(db_base, op, is_context=True, batch_size=1, s=4096))
+    op._lane_order = qwen_order
+    qwen_latency = float(_evaluate_single_op(db_with_qwen, op, is_context=True, batch_size=1, s=4096))
+    assert base_latency == pytest.approx(prefill_only)
+    assert base_latency > 234.0
+    assert qwen_latency == pytest.approx(base_latency)
+
+
+def test_real_loader_one_token_fallback_prefers_primary_and_current_never_reads_next(tmp_path):
+    """#714: when no true-prefill slice exists for D128, fall back cleanly to
+    one-token rows (primary before shared); and version 0.30.0 never reads
+    rows that live only in 0.31.0."""
+    from aisim_core.sdk.operations.attention import resolved_lane_order_for_op
+    from aisim_core.sdk.perf_database import PerfDatabase
+
+    systems_root = _write_vllm_geometry_systems_root(
+        tmp_path,
+        donor_rows=_ctx_rows([("vllm_flashinfer_trtllmprefill", 128, 1, 0.08)]),
+        primary_rows=_ctx_rows([("vllm_flashinfer_trtllmdecode", 128, 1, 0.05)]),
+    )
+    db_next = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.31.0",
+        systems_root=str(systems_root),
+        strict_provenance=False,
+        database_mode="HYBRID",
+    )
+    order_next = resolved_lane_order_for_op(db_next, "_context_attention_data", geometry=_llama_d128_geometry())
+    assert order_next.index("vllm_flashinfer_trtllmdecode") < order_next.index("vllm_flashinfer_trtllmprefill")
+
+    db_current = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.30.0",
+        systems_root=str(systems_root),
+        strict_provenance=False,
+        database_mode="HYBRID",
+    )
+    order_current = resolved_lane_order_for_op(db_current, "_context_attention_data", geometry=_llama_d128_geometry())
+    assert "vllm_flashinfer_trtllmprefill" in order_current
+    assert "vllm_flashinfer_trtllmdecode" not in order_current

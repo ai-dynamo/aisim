@@ -1049,6 +1049,77 @@ impl AicEngine {
             }
         })
     }
+
+    /// Geometry- and phase-aware per-lane density
+    /// `(lane, slice_count, row_count, has_true_prefill)` for one attention
+    /// QUERY table at the requested specificity `match_tier` (`"exact"`,
+    /// `"window_zero"`, or `"xshape"`).
+    ///
+    /// Querying `shared` and `primary` tables at the same `match_tier` keeps
+    /// unrelated cross-head-size primary rows (e.g. Qwen D256) from matching
+    /// an exact donor slice (e.g. Llama D128), even when both share a lane
+    /// label.
+    #[pyo3(signature = (attribute, fmha_quant, kv_quant, n_kv_lookup, head_size, window_size, match_tier="exact"))]
+    #[allow(clippy::too_many_arguments)]
+    fn attention_lane_geometry_density(
+        &self,
+        py: Python<'_>,
+        attribute: &str,
+        fmha_quant: Option<&str>,
+        kv_quant: &str,
+        n_kv_lookup: u32,
+        head_size: u32,
+        window_size: u32,
+        match_tier: &str,
+    ) -> PyResult<Vec<(String, u32, u32, bool)>> {
+        use crate::perf_database::attention::GeometryMatchTier;
+        let tier = match match_tier {
+            "exact" => GeometryMatchTier::Exact,
+            "window_zero" => GeometryMatchTier::WindowZero,
+            "xshape" => GeometryMatchTier::CrossHeadSize,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "attention_lane_geometry_density: unknown match_tier {other:?}"
+                )));
+            }
+        };
+        py.detach(|| {
+            let db = self.inner.database();
+            match attribute {
+                "_context_attention_data" => {
+                    let fmha = fmha_quant.ok_or_else(|| {
+                        PyValueError::new_err(
+                            "attention_lane_geometry_density: fmha_quant is required for _context_attention_data",
+                        )
+                    })?;
+                    Ok(db
+                        .attention
+                        .context_lanes_for_geometry_tier(
+                            fmha,
+                            kv_quant,
+                            n_kv_lookup,
+                            head_size,
+                            window_size,
+                            tier,
+                        )
+                        .unwrap_or_default())
+                }
+                "_generation_attention_data" => Ok(db
+                    .attention
+                    .generation_lanes_for_geometry_tier(
+                        kv_quant,
+                        n_kv_lookup,
+                        head_size,
+                        window_size,
+                        tier,
+                    )
+                    .unwrap_or_default()),
+                other => Err(PyValueError::new_err(format!(
+                    "attention_lane_geometry_density: unknown attribute {other:?}"
+                ))),
+            }
+        })
+    }
 }
 
 /// Inspect the compiled baseline for authoring a pinned external profile.

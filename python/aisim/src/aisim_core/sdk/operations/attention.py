@@ -166,11 +166,103 @@ def _source_tiered_lane_walk_order(
     return pinned + primary_order + shared_only_order
 
 
+def _geometry_tiered_lane_walk_order(
+    density: dict[str, tuple[int, int]],
+    primary_density: dict[str, tuple[int, int]],
+    geometry_density: dict[str, tuple[int, int, bool]],
+    primary_geometry_density: dict[str, tuple[int, int, bool]],
+    lane_order: tuple[str, ...],
+    override_lanes: tuple[str, ...] = (),
+    *,
+    require_true_prefill: bool = False,
+) -> tuple[str, ...]:
+    """Order lanes using geometry-matched (and for prefill, phase-aware) coverage.
+
+    Tiers:
+    1. Pinned head (override synonyms first, then remaining pinned lanes),
+       keeping phase-appropriate override synonym ordering when
+       ``require_true_prefill`` is set.
+    2. Geometry-matched true-prefill lanes (primary, then shared-only) ranked
+       by geometry coverage ``(-slices, -rows, lane)`` — when
+       ``require_true_prefill`` is false, all geometry-matched lanes (primary,
+       then shared-only).
+    3. Geometry-matched one-token fallback lanes (primary, then shared-only)
+       when ``require_true_prefill`` is true.
+    4. Remaining table-wide tail from :func:`_source_tiered_lane_walk_order`.
+    """
+    table_tail = _source_tiered_lane_walk_order(density, primary_density, lane_order, override_lanes)
+    if not geometry_density:
+        return table_tail
+
+    pinned, _ = split_attention_lane_tiers(lane_order)
+    pinned_set = set(pinned)
+    synonyms = tuple(lane for lane in pinned if lane in override_lanes)
+    other_pinned = tuple(lane for lane in pinned if lane not in override_lanes)
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    for group in (synonyms, other_pinned):
+        if require_true_prefill:
+            candidates = (
+                [lane for lane in group if lane in primary_geometry_density and primary_geometry_density[lane][2]]
+                + [lane for lane in group if lane in geometry_density and geometry_density[lane][2]]
+                + [lane for lane in group if lane in primary_geometry_density]
+                + [lane for lane in group if lane in geometry_density]
+                + [lane for lane in group if lane in primary_density]
+                + list(group)
+            )
+        else:
+            candidates = (
+                [lane for lane in group if lane in primary_geometry_density]
+                + [lane for lane in group if lane in geometry_density]
+                + [lane for lane in group if lane in primary_density]
+                + list(group)
+            )
+        for lane in candidates:
+            if lane not in seen:
+                ordered.append(lane)
+                seen.add(lane)
+
+    non_pinned_primary = sorted(
+        (lane for lane in primary_geometry_density if lane not in pinned_set),
+        key=lambda lane: (-primary_geometry_density[lane][0], -primary_geometry_density[lane][1], lane),
+    )
+    non_pinned_shared = sorted(
+        (lane for lane in geometry_density if lane not in pinned_set),
+        key=lambda lane: (-geometry_density[lane][0], -geometry_density[lane][1], lane),
+    )
+
+    if require_true_prefill:
+        tier_lists = (
+            [lane for lane in non_pinned_primary if primary_geometry_density[lane][2]],
+            [lane for lane in non_pinned_shared if geometry_density[lane][2]],
+            non_pinned_primary,
+            non_pinned_shared,
+        )
+    else:
+        tier_lists = (non_pinned_primary, non_pinned_shared)
+
+    for lanes in tier_lists:
+        for lane in lanes:
+            if lane not in seen:
+                ordered.append(lane)
+                seen.add(lane)
+
+    for lane in table_tail:
+        if lane not in seen:
+            ordered.append(lane)
+            seen.add(lane)
+
+    return tuple(ordered)
+
+
 def resolved_lane_order_for_op(
     database,
     table_attr: str,
     override: str | None = None,
     architecture: str | None = None,
+    geometry: dict[str, object] | None = None,
 ) -> list[str]:
     """Kernel-lane precedence for an attention op, RESOLVED python-side.
 
@@ -236,6 +328,46 @@ def resolved_lane_order_for_op(
                     f"available lanes: {sorted(density)!r}."
                 )
         primary_density = fetch_attention_lane_density(database, table_attr, shared_layer=False)
+        if geometry is not None:
+            from aisim_core.sdk.engine_table_view import fetch_attention_lane_geometry_density
+
+            window_size = int(geometry.get("window_size", 0))
+            tiers = ("exact", "window_zero", "xshape") if window_size > 0 else ("exact", "xshape")
+            geometry_density: dict[str, tuple[int, int, bool]] | None = None
+            primary_geometry_density: dict[str, tuple[int, int, bool]] = {}
+            for tier in tiers:
+                matched = fetch_attention_lane_geometry_density(
+                    database,
+                    table_attr,
+                    geometry=geometry,
+                    match_tier=tier,
+                )
+                if matched is None:
+                    geometry_density = None
+                    break
+                if matched:
+                    geometry_density = matched
+                    primary_matched = fetch_attention_lane_geometry_density(
+                        database,
+                        table_attr,
+                        geometry=geometry,
+                        shared_layer=False,
+                        match_tier=tier,
+                    )
+                    primary_geometry_density = primary_matched or {}
+                    break
+            if geometry_density:
+                return list(
+                    _geometry_tiered_lane_walk_order(
+                        density,
+                        primary_density,
+                        geometry_density,
+                        primary_geometry_density,
+                        order,
+                        override_lanes,
+                        require_true_prefill=(table_attr == "_context_attention_data"),
+                    )
+                )
         return list(_source_tiered_lane_walk_order(density, primary_density, order, override_lanes))
     except UnsupportedAttentionBackendError:
         raise

@@ -265,6 +265,77 @@ def fetch_attention_lane_density(
     return dict(density)
 
 
+def fetch_attention_lane_geometry_density(
+    database,
+    attribute: str,
+    *,
+    geometry: dict[str, object],
+    shared_layer: bool | None = None,
+    match_tier: str = "exact",
+) -> dict[str, tuple[int, int, bool]] | None:
+    """``{kernel_source: (slice_count, row_count, has_true_prefill)}`` for one
+    attention QUERY table filtered to *geometry* at specificity *match_tier*
+    (``"exact"``, ``"window_zero"``, or ``"xshape"``).
+
+    Returns ``None`` when the probe engine handle does not expose
+    ``attention_lane_geometry_density`` (e.g. legacy test stubs), letting
+    callers fall back to table-wide density.
+    """
+    from aisim_core.sdk import engine as _engine
+
+    original_database = database
+    effective_shared_layer = bool(database.enable_shared_layer) if shared_layer is None else bool(shared_layer)
+    fmha_quant = geometry.get("fmha_quant") if attribute == "_context_attention_data" else None
+    kv_quant = str(geometry["kv_quant"])
+    n_kv_lookup = int(geometry["n_kv_lookup"])
+    head_size = int(geometry["head_size"])
+    window_size = int(geometry["window_size"])
+    cache_key = (
+        attribute,
+        effective_shared_layer,
+        str(fmha_quant) if fmha_quant is not None else None,
+        kv_quant,
+        n_kv_lookup,
+        head_size,
+        window_size,
+        match_tier,
+    )
+    memo = original_database.__dict__.get("_attention_lane_geometry_density_cache")
+    if memo is None or memo[0] != _engine._PROBE_CACHE_GENERATION:
+        cache = {}
+        original_database.__dict__["_attention_lane_geometry_density_cache"] = (
+            _engine._PROBE_CACHE_GENERATION,
+            cache,
+        )
+    else:
+        cache = memo[1]
+    if cache_key in cache:
+        cached = cache[cache_key]
+        return None if cached is None else dict(cached)
+    if effective_shared_layer != bool(database.enable_shared_layer):
+        database = copy.copy(database)
+        database._shared_layer_mode = effective_shared_layer
+        database.__dict__.pop("_table_view_probe_spec", None)
+        database._source_reports_materialized = True
+    handle = _probe_engine_handle(database)
+    fn = getattr(handle._engine, "attention_lane_geometry_density", None)
+    if fn is None:
+        cache[cache_key] = None
+        return None
+    rows = fn(
+        attribute,
+        str(fmha_quant) if fmha_quant is not None else None,
+        kv_quant,
+        n_kv_lookup,
+        head_size,
+        window_size,
+        match_tier,
+    )
+    density = {lane: (slices, count, bool(has_prefill)) for lane, slices, count, has_prefill in rows}
+    cache[cache_key] = density
+    return dict(density)
+
+
 def load_view(database, attribute: str, filename_enum):
     """``LoadedOpData`` over the engine table view — the op classes' binding
     helper. Keeps the retired loaders' wrapper contract intact: ``.loaded``

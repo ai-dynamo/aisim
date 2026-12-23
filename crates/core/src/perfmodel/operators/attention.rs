@@ -988,6 +988,7 @@ fn ctx_headsize_ref_grid(
             .filter(|lane| !lane_order.contains(lane)),
     );
     let mut chosen: Option<(String, u32)> = None;
+    let mut one_token_fallback: Option<(String, u32)> = None;
     for lane in candidates {
         let head_sizes =
             match db
@@ -1009,11 +1010,26 @@ fn ctx_headsize_ref_grid(
             ref_hs,
             window_size,
         )? {
-            chosen = Some((lane, ref_hs));
-            break;
+            // Prefer a reference slice with true prefill rows (seq_len > 1)
+            // over decode-labelled one-token rows; fall back to the first
+            // one-token-only candidate only when no lane has true prefill.
+            if db.attention.context_slice_has_true_prefill(
+                &lane,
+                fmha_quant,
+                kv_quant,
+                n_kv_lookup,
+                ref_hs,
+                window_size,
+            )? {
+                chosen = Some((lane, ref_hs));
+                break;
+            }
+            if one_token_fallback.is_none() {
+                one_token_fallback = Some((lane, ref_hs));
+            }
         }
     }
-    let Some((ref_lane, ref_hs)) = chosen else {
+    let Some((ref_lane, ref_hs)) = chosen.or(one_token_fallback) else {
         return Ok(None);
     };
     let spec = &db.system_spec;
@@ -2514,6 +2530,81 @@ mod tests {
         assert_eq!(result.latency_ms, table.latency_ms + extras * 1.1);
         assert_eq!(result.energy_wms, table.energy_wms);
         assert_eq!(result.source, Source::Mixed);
+    }
+
+    #[test]
+    fn ctx_headsize_ref_grid_prefers_true_prefill_over_one_token_candidate() {
+        use crate::perf_database::energy_test_fixtures::{
+            Col, write_energy_systems_root, write_parquet,
+        };
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let data = write_energy_systems_root(tmp.path());
+        write_parquet(
+            &data.join("context_attention_perf.parquet"),
+            &[
+                Col::Str("kernel_source", vec!["lane_one_token", "lane_prefill"]),
+                Col::Str("attn_dtype", vec!["bfloat16"; 2]),
+                Col::Str("kv_cache_dtype", vec!["bfloat16"; 2]),
+                Col::I64("num_heads", vec![64, 64]),
+                Col::I64("num_key_value_heads", vec![8, 8]),
+                Col::I64("head_dim", vec![128, 128]),
+                Col::I64("batch_size", vec![1, 1]),
+                Col::I64("isl", vec![1, 4096]),
+                Col::I64("window_size", vec![0, 0]),
+                Col::F64("latency", vec![0.05, 200.0]),
+            ],
+        );
+        let db = PerfDatabase::load(tmp.path(), "testsys", "vllm", "1.0").expect("db must load");
+
+        // lane_one_token is first in lane_order, but lane_prefill has seq > 1.
+        let (grid, ref_hs, _boundary) = ctx_headsize_ref_grid(
+            &db,
+            &["lane_one_token".to_string(), "lane_prefill".to_string()],
+            FmhaQuantMode::Bfloat16,
+            KvCacheQuantMode::Bfloat16,
+            8,
+            96,
+            0,
+        )
+        .expect("no error")
+        .expect("must select a ref grid");
+        assert_eq!(ref_hs, 128);
+        assert_eq!(grid.reference_provenance, Some("xshape"));
+        assert!(
+            db.util_grids
+                .get_or_try_build(
+                    "ctx_attn_xhs:lane_prefill:bfloat16:bfloat16:8:128:0:xshape",
+                    || Ok(None)
+                )
+                .unwrap()
+                .is_some(),
+            "expected lane_prefill grid to be built"
+        );
+        assert!(
+            db.util_grids
+                .get_or_try_build(
+                    "ctx_attn_xhs:lane_one_token:bfloat16:bfloat16:8:128:0:xshape",
+                    || Ok(None)
+                )
+                .unwrap()
+                .is_none(),
+            "expected lane_one_token grid to be skipped when true prefill exists"
+        );
+
+        // When only the one-token lane exists, keep it as the deliberate fallback.
+        let (fallback_grid, fallback_hs, _) = ctx_headsize_ref_grid(
+            &db,
+            &["lane_one_token".to_string()],
+            FmhaQuantMode::Bfloat16,
+            KvCacheQuantMode::Bfloat16,
+            8,
+            96,
+            0,
+        )
+        .expect("no error")
+        .expect("must fall back to one-token lane");
+        assert_eq!(fallback_hs, 128);
+        assert_eq!(fallback_grid.reference_provenance, Some("xshape"));
     }
 
     // ------------------------------------------------------------------
