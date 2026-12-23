@@ -671,7 +671,11 @@ impl AttentionTable {
     ///
     /// For cross-head-size tiers, each lane is scored strictly on the single
     /// `ref_head_size` slice the consumer borrows at that window — unrelated
-    /// head sizes in the same lane are never summed.
+    /// head sizes in the same lane are never summed. When `forced_heads` is
+    /// provided (typically resolved from the merged `shared` table), primary
+    /// probes evaluate that exact head size rather than re-deriving a
+    /// different reference head from primary-only rows.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn context_lanes_for_geometry_tier(
         &self,
         fmha_quant: &str,
@@ -680,6 +684,7 @@ impl AttentionTable {
         head_size: u32,
         window_size: u32,
         tier: GeometryMatchTier,
+        forced_heads: Option<&BTreeMap<String, u32>>,
     ) -> Result<Vec<(String, u32, u32, bool)>, AicError> {
         if matches!(
             tier,
@@ -698,21 +703,29 @@ impl AttentionTable {
         let mut out = Vec::new();
         for (lane, slices) in &grids.by_lane {
             let selected_head = if xshape {
-                let mut sizes: Vec<u32> = Vec::new();
-                for key in slices.keys() {
-                    if key.fmha_quant == fmha_quant
-                        && key.kv_quant == kv_quant
-                        && key.n_kv_lookup == n_kv_lookup
-                        && !sizes.contains(&key.head_size)
-                    {
-                        sizes.push(key.head_size);
+                if let Some(map) = forced_heads {
+                    let Some(&ref_hs) = map.get(lane) else {
+                        continue;
+                    };
+                    ref_hs
+                } else {
+                    let mut sizes: Vec<u32> = Vec::new();
+                    for key in slices.keys() {
+                        if key.fmha_quant == fmha_quant
+                            && key.kv_quant == kv_quant
+                            && key.n_kv_lookup == n_kv_lookup
+                            && !sizes.contains(&key.head_size)
+                        {
+                            sizes.push(key.head_size);
+                        }
                     }
+                    let Some(ref_hs) =
+                        crate::operators::attention::ref_head_size(&sizes, head_size)
+                    else {
+                        continue;
+                    };
+                    ref_hs
                 }
-                let Some(ref_hs) = crate::operators::attention::ref_head_size(&sizes, head_size)
-                else {
-                    continue;
-                };
-                ref_hs
             } else {
                 head_size
             };
@@ -726,6 +739,58 @@ impl AttentionTable {
             if let Some(slice) = slices.get(&lookup_key) {
                 let (rows, prefill) = slice_density_and_prefill(&slice.grid);
                 out.push((lane.clone(), 1, rows, prefill));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Per-lane chosen `ref_head_size` for cross-head-size context tiers.
+    pub(crate) fn context_ref_heads_for_geometry_tier(
+        &self,
+        fmha_quant: &str,
+        kv_quant: &str,
+        n_kv_lookup: u32,
+        head_size: u32,
+        window_size: u32,
+        tier: GeometryMatchTier,
+    ) -> Result<Vec<(String, u32)>, AicError> {
+        if !matches!(
+            tier,
+            GeometryMatchTier::CrossHeadSize | GeometryMatchTier::CrossHeadSizeWindowZero
+        ) || (tier == GeometryMatchTier::CrossHeadSizeWindowZero && window_size == 0)
+        {
+            return Ok(Vec::new());
+        }
+        let target_window = if tier == GeometryMatchTier::CrossHeadSize {
+            window_size
+        } else {
+            0
+        };
+        let grids = self.load_context()?;
+        let mut out = Vec::new();
+        for (lane, slices) in &grids.by_lane {
+            let mut sizes: Vec<u32> = Vec::new();
+            for key in slices.keys() {
+                if key.fmha_quant == fmha_quant
+                    && key.kv_quant == kv_quant
+                    && key.n_kv_lookup == n_kv_lookup
+                    && !sizes.contains(&key.head_size)
+                {
+                    sizes.push(key.head_size);
+                }
+            }
+            let Some(ref_hs) = crate::operators::attention::ref_head_size(&sizes, head_size) else {
+                continue;
+            };
+            let lookup_key = ContextKey {
+                fmha_quant: Cow::Owned(fmha_quant.to_string()),
+                kv_quant: Cow::Owned(kv_quant.to_string()),
+                n_kv_lookup,
+                head_size: ref_hs,
+                window_size: target_window,
+            };
+            if slices.contains_key(&lookup_key) {
+                out.push((lane.clone(), ref_hs));
             }
         }
         Ok(out)
@@ -928,7 +993,9 @@ impl AttentionTable {
     /// Per-lane `(lane, slice_count, row_count, false)` for generation slices
     /// matching the requested geometry at the specified specificity `tier`.
     /// For cross-head-size tiers, each lane is scored strictly on the single
-    /// `ref_head_size` slice the consumer borrows at that window.
+    /// `ref_head_size` slice the consumer borrows at that window; when
+    /// `forced_heads` is provided, primary probes evaluate that exact merged
+    /// reference head instead of re-deriving from primary-only rows.
     /// `has_true_prefill` is always `false` for decode tables.
     pub(crate) fn generation_lanes_for_geometry_tier(
         &self,
@@ -937,6 +1004,7 @@ impl AttentionTable {
         head_size: u32,
         window_size: u32,
         tier: GeometryMatchTier,
+        forced_heads: Option<&BTreeMap<String, u32>>,
     ) -> Result<Vec<(String, u32, u32, bool)>, AicError> {
         if matches!(
             tier,
@@ -955,20 +1023,28 @@ impl AttentionTable {
         let mut out = Vec::new();
         for (lane, slices) in &grids.by_lane {
             let selected_head = if xshape {
-                let mut sizes: Vec<u32> = Vec::new();
-                for key in slices.keys() {
-                    if key.kv_quant == kv_quant
-                        && key.n_kv_lookup == n_kv_lookup
-                        && !sizes.contains(&key.head_size)
-                    {
-                        sizes.push(key.head_size);
+                if let Some(map) = forced_heads {
+                    let Some(&ref_hs) = map.get(lane) else {
+                        continue;
+                    };
+                    ref_hs
+                } else {
+                    let mut sizes: Vec<u32> = Vec::new();
+                    for key in slices.keys() {
+                        if key.kv_quant == kv_quant
+                            && key.n_kv_lookup == n_kv_lookup
+                            && !sizes.contains(&key.head_size)
+                        {
+                            sizes.push(key.head_size);
+                        }
                     }
+                    let Some(ref_hs) =
+                        crate::operators::attention::ref_head_size(&sizes, head_size)
+                    else {
+                        continue;
+                    };
+                    ref_hs
                 }
-                let Some(ref_hs) = crate::operators::attention::ref_head_size(&sizes, head_size)
-                else {
-                    continue;
-                };
-                ref_hs
             } else {
                 head_size
             };
@@ -985,6 +1061,55 @@ impl AttentionTable {
                     row_count += 1;
                 });
                 out.push((lane.clone(), 1, row_count, false));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Per-lane chosen `ref_head_size` for cross-head-size generation tiers.
+    pub(crate) fn generation_ref_heads_for_geometry_tier(
+        &self,
+        kv_quant: &str,
+        n_kv_lookup: u32,
+        head_size: u32,
+        window_size: u32,
+        tier: GeometryMatchTier,
+    ) -> Result<Vec<(String, u32)>, AicError> {
+        if !matches!(
+            tier,
+            GeometryMatchTier::CrossHeadSize | GeometryMatchTier::CrossHeadSizeWindowZero
+        ) || (tier == GeometryMatchTier::CrossHeadSizeWindowZero && window_size == 0)
+        {
+            return Ok(Vec::new());
+        }
+        let target_window = if tier == GeometryMatchTier::CrossHeadSize {
+            window_size
+        } else {
+            0
+        };
+        let grids = self.load_generation()?;
+        let mut out = Vec::new();
+        for (lane, slices) in &grids.by_lane {
+            let mut sizes: Vec<u32> = Vec::new();
+            for key in slices.keys() {
+                if key.kv_quant == kv_quant
+                    && key.n_kv_lookup == n_kv_lookup
+                    && !sizes.contains(&key.head_size)
+                {
+                    sizes.push(key.head_size);
+                }
+            }
+            let Some(ref_hs) = crate::operators::attention::ref_head_size(&sizes, head_size) else {
+                continue;
+            };
+            let lookup_key = GenerationKey {
+                kv_quant: kv_quant.to_string(),
+                n_kv_lookup,
+                head_size: ref_hs,
+                window_size: target_window,
+            };
+            if slices.contains_key(&lookup_key) {
+                out.push((lane.clone(), ref_hs));
             }
         }
         Ok(out)
@@ -2379,6 +2504,7 @@ mod tests {
                 128,
                 0,
                 GeometryMatchTier::Exact,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2434,6 +2560,7 @@ mod tests {
                 128,
                 4096,
                 GeometryMatchTier::WindowZero,
+                None,
             )
             .unwrap();
         assert_eq!(win_zero, exact);
@@ -2446,6 +2573,7 @@ mod tests {
                     128,
                     0,
                     GeometryMatchTier::WindowZero,
+                    None,
                 )
                 .unwrap()
                 .is_empty()
@@ -2461,6 +2589,7 @@ mod tests {
                 96,
                 0,
                 GeometryMatchTier::CrossHeadSize,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -2482,6 +2611,7 @@ mod tests {
                     96,
                     4096,
                     GeometryMatchTier::CrossHeadSize,
+                    None,
                 )
                 .unwrap()
                 .is_empty()
@@ -2494,6 +2624,7 @@ mod tests {
                 96,
                 4096,
                 GeometryMatchTier::CrossHeadSizeWindowZero,
+                None,
             )
             .unwrap();
         assert_eq!(xshape_win_zero, xshape);
@@ -2506,6 +2637,7 @@ mod tests {
                     96,
                     0,
                     GeometryMatchTier::CrossHeadSizeWindowZero,
+                    None,
                 )
                 .unwrap()
                 .is_empty()

@@ -1559,3 +1559,189 @@ def test_real_loader_generation_dcp_geometry_resolves_kernel_slice(tmp_path):
     lat_dcp2 = float(_evaluate_single_op(db, op_dcp2, is_context=False, batch_size=1, s=1024))
     assert lat_dcp1 == pytest.approx(1.0)
     assert lat_dcp2 == pytest.approx(2.0)
+
+
+def test_real_loader_primary_xshape_uses_shared_ref_head_size(tmp_path):
+    """CodeRabbit #1404 R2: when lane_a has primary H64 + donor H128 and lane_b
+    has primary H128, querying H96 must score primary on the merged ref_head_size
+    (H128), so lane_b beats lane_a on both context and generation paths."""
+    from aisim_core.sdk.common import DatabaseMode
+    from aisim_core.sdk.engine import _evaluate_single_op
+    from aisim_core.sdk.operations.attention import ContextAttention, GenerationAttention, resolved_lane_order_for_op
+    from aisim_core.sdk.perf_database import PerfDatabase
+
+    # Context path
+    ctx_donor = _ctx_rows_with_window(
+        [
+            ("lane_a", 128, 4096, 0, 120.0),
+        ]
+    )
+    ctx_primary = _ctx_rows_with_window(
+        [
+            ("lane_a", 64, 4096, 0, 10.0),
+            ("lane_b", 128, 4096, 0, 240.0),
+        ]
+    )
+    ctx_root = _write_vllm_geometry_systems_root(tmp_path / "ctx", donor_rows=ctx_donor, primary_rows=ctx_primary)
+    db_ctx = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.31.0",
+        systems_root=str(ctx_root),
+        strict_provenance=False,
+        database_mode="HYBRID",
+    )
+    db_ctx.set_default_database_mode(DatabaseMode.EMPIRICAL)
+    ctx_geom = {
+        "fmha_quant": "bfloat16",
+        "kv_quant": "bfloat16",
+        "n_kv_lookup": 8,
+        "head_size": 96,
+        "window_size": 0,
+    }
+    ctx_order = resolved_lane_order_for_op(db_ctx, "_context_attention_data", geometry=ctx_geom)
+    assert ctx_order[:2] == ["lane_b", "lane_a"], ctx_order
+    ctx_op = ContextAttention("ctx", 1.0, 64, 8, KVCacheQuantMode.bfloat16, FMHAQuantMode.bfloat16, 0, 96)
+    ctx_op._lane_order = ctx_order
+    sel_ctx = float(_evaluate_single_op(db_ctx, ctx_op, is_context=True, batch_size=1, s=4096))
+    ctx_op._lane_order = ["lane_b"]
+    b_ctx = float(_evaluate_single_op(db_ctx, ctx_op, is_context=True, batch_size=1, s=4096))
+    assert sel_ctx == pytest.approx(b_ctx)
+
+    # Generation path
+    def _gen_rows(entries):
+        return {
+            "kernel_source": [e[0] for e in entries],
+            "kv_cache_dtype": ["bfloat16"] * len(entries),
+            "num_heads": [64] * len(entries),
+            "num_key_value_heads": [8] * len(entries),
+            "head_dim": [e[1] for e in entries],
+            "batch_size": [1] * len(entries),
+            "isl": [1024] * len(entries),
+            "step": [0] * len(entries),
+            "window_size": [0] * len(entries),
+            "latency": [e[2] for e in entries],
+        }
+
+    gen_root = _write_vllm_gen_geometry_systems_root(
+        tmp_path / "gen",
+        donor_rows=_gen_rows([("lane_a", 128, 3.0)]),
+        primary_rows=_gen_rows([("lane_a", 64, 0.5), ("lane_b", 128, 6.0)]),
+    )
+    db_gen = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.31.0",
+        systems_root=str(gen_root),
+        strict_provenance=False,
+        database_mode="HYBRID",
+    )
+    db_gen.set_default_database_mode(DatabaseMode.EMPIRICAL)
+    gen_geom = {
+        "kv_quant": "bfloat16",
+        "n_kv_lookup": 8,
+        "head_size": 96,
+        "window_size": 0,
+    }
+    gen_order = resolved_lane_order_for_op(db_gen, "_generation_attention_data", geometry=gen_geom)
+    assert gen_order[:2] == ["lane_b", "lane_a"], gen_order
+    gen_op = GenerationAttention("gen", 1.0, 64, 8, KVCacheQuantMode.bfloat16, 0, 96)
+    gen_op._lane_order = gen_order
+    sel_gen = float(_evaluate_single_op(db_gen, gen_op, is_context=False, batch_size=1, s=1024))
+    gen_op._lane_order = ["lane_b"]
+    b_gen = float(_evaluate_single_op(db_gen, gen_op, is_context=False, batch_size=1, s=1024))
+    assert sel_gen == pytest.approx(b_gen)
+
+
+def test_real_loader_xshape_disabled_uses_window_zero_exact(tmp_path):
+    """CodeRabbit #1404 R2: when transfer_policy disables XSHAPE, H96/W4096 must
+    skip requested-window XSHAPE (H128/W4096) and rank by window-zero own-shape
+    coverage (H96/W0) so unused H128/W4096 rows cannot promote lane_a over lane_b."""
+    from aisim_core.sdk.common import DatabaseMode
+    from aisim_core.sdk.engine import _evaluate_single_op
+    from aisim_core.sdk.operations.attention import ContextAttention, resolved_lane_order_for_op
+    from aisim_core.sdk.perf_database import PerfDatabase
+
+    rows = _ctx_rows_with_window(
+        [
+            ("lane_a", 96, 4096, 0, 100.0),
+            ("lane_a", 128, 4096, 4096, 12.0),
+            ("lane_b", 96, 2048, 0, 60.0),
+            ("lane_b", 96, 4096, 0, 200.0),
+        ]
+    )
+    root = _write_vllm_geometry_systems_root(tmp_path, donor_rows=rows, primary_rows={}, include_primary=False)
+    db = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.30.0",
+        systems_root=str(root),
+        strict_provenance=False,
+        database_mode="EMPIRICAL",
+    )
+    db.set_default_database_mode(DatabaseMode.EMPIRICAL)
+    db.set_transfer_policy(frozenset())
+
+    geom = {
+        "fmha_quant": "bfloat16",
+        "kv_quant": "bfloat16",
+        "n_kv_lookup": 8,
+        "head_size": 96,
+        "window_size": 4096,
+    }
+    order = resolved_lane_order_for_op(db, "_context_attention_data", geometry=geom)
+    assert order[:2] == ["lane_b", "lane_a"], order
+
+    op = ContextAttention("ctx", 1.0, 64, 8, KVCacheQuantMode.bfloat16, FMHAQuantMode.bfloat16, 4096, 96)
+    op._lane_order = order
+    selected = float(_evaluate_single_op(db, op, is_context=True, batch_size=1, s=4096))
+    op._lane_order = ["lane_b"]
+    b_only = float(_evaluate_single_op(db, op, is_context=True, batch_size=1, s=4096))
+    assert selected == pytest.approx(b_only)
+
+
+def test_real_loader_pinned_override_one_token_not_skipped_for_other_backend(tmp_path):
+    """CodeRabbit #1404 R2: an explicit override with an eligible H128 one-token
+    slice must stay pinned during H96 XSHAPE selection instead of being skipped
+    in favor of another backend's true-prefill H128 slice."""
+    from aisim_core.sdk.common import DatabaseMode
+    from aisim_core.sdk.engine import _evaluate_single_op
+    from aisim_core.sdk.operations.attention import ContextAttention, resolved_lane_order_for_op
+    from aisim_core.sdk.perf_database import PerfDatabase
+
+    rows = _ctx_rows_with_window(
+        [
+            ("vllm_flashinfer_trtllmdecode", 128, 1, 0, 0.05),
+            ("vllm_triton_attn", 128, 4096, 0, 234.0),
+        ]
+    )
+    root = _write_vllm_geometry_systems_root(tmp_path, donor_rows=rows, primary_rows={}, include_primary=False)
+    db = PerfDatabase(
+        system="b200_sxm",
+        backend="vllm",
+        version="0.30.0",
+        systems_root=str(root),
+        strict_provenance=False,
+        database_mode="EMPIRICAL",
+    )
+    db.set_default_database_mode(DatabaseMode.EMPIRICAL)
+
+    geom = {
+        "fmha_quant": "bfloat16",
+        "kv_quant": "bfloat16",
+        "n_kv_lookup": 8,
+        "head_size": 96,
+        "window_size": 0,
+    }
+    order = resolved_lane_order_for_op(db, "_context_attention_data", "flashinfer", geometry=geom)
+    assert order.index("vllm_flashinfer_trtllmdecode") < order.index("vllm_triton_attn"), order
+
+    op = ContextAttention("ctx", 1.0, 64, 8, KVCacheQuantMode.bfloat16, FMHAQuantMode.bfloat16, 0, 96)
+    op._lane_order = order
+    selected = float(_evaluate_single_op(db, op, is_context=True, batch_size=1, s=4096))
+    op._lane_order = ["vllm_flashinfer_trtllmdecode"]
+    override_only = float(_evaluate_single_op(db, op, is_context=True, batch_size=1, s=4096))
+    op._lane_order = ["vllm_triton_attn"]
+    other_only = float(_evaluate_single_op(db, op, is_context=True, batch_size=1, s=4096))
+    assert selected == pytest.approx(override_only)
+    assert selected != pytest.approx(other_only)

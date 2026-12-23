@@ -1059,7 +1059,7 @@ impl AicEngine {
     /// unrelated cross-head-size primary rows (e.g. Qwen D256) from matching
     /// an exact donor slice (e.g. Llama D128), even when both share a lane
     /// label.
-    #[pyo3(signature = (attribute, fmha_quant, kv_quant, n_kv_lookup, head_size, window_size, match_tier="exact"))]
+    #[pyo3(signature = (attribute, fmha_quant, kv_quant, n_kv_lookup, head_size, window_size, match_tier="exact", forced_heads=None))]
     #[allow(clippy::too_many_arguments)]
     fn attention_lane_geometry_density(
         &self,
@@ -1071,6 +1071,7 @@ impl AicEngine {
         head_size: u32,
         window_size: u32,
         match_tier: &str,
+        forced_heads: Option<std::collections::BTreeMap<String, u32>>,
     ) -> PyResult<Vec<(String, u32, u32, bool)>> {
         use crate::perf_database::attention::GeometryMatchTier;
         let tier = match match_tier {
@@ -1102,6 +1103,7 @@ impl AicEngine {
                             head_size,
                             window_size,
                             tier,
+                            forced_heads.as_ref(),
                         )
                         .unwrap_or_default())
                 }
@@ -1113,10 +1115,75 @@ impl AicEngine {
                         head_size,
                         window_size,
                         tier,
+                        forced_heads.as_ref(),
                     )
                     .unwrap_or_default()),
                 other => Err(PyValueError::new_err(format!(
                     "attention_lane_geometry_density: unknown attribute {other:?}"
+                ))),
+            }
+        })
+    }
+
+    /// Per-lane chosen `ref_head_size` for cross-head-size geometry tiers, so
+    /// primary-only density probes score the exact reference head resolved on
+    /// the merged table.
+    #[pyo3(signature = (attribute, fmha_quant, kv_quant, n_kv_lookup, head_size, window_size, match_tier="xshape"))]
+    #[allow(clippy::too_many_arguments)]
+    fn attention_lane_geometry_ref_heads(
+        &self,
+        py: Python<'_>,
+        attribute: &str,
+        fmha_quant: Option<&str>,
+        kv_quant: &str,
+        n_kv_lookup: u32,
+        head_size: u32,
+        window_size: u32,
+        match_tier: &str,
+    ) -> PyResult<Vec<(String, u32)>> {
+        use crate::perf_database::attention::GeometryMatchTier;
+        let tier = match match_tier {
+            "xshape" => GeometryMatchTier::CrossHeadSize,
+            "xshape_window_zero" => GeometryMatchTier::CrossHeadSizeWindowZero,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "attention_lane_geometry_ref_heads: unsupported match_tier {other:?}"
+                )));
+            }
+        };
+        py.detach(|| {
+            let db = self.inner.database();
+            match attribute {
+                "_context_attention_data" => {
+                    let fmha = fmha_quant.ok_or_else(|| {
+                        PyValueError::new_err(
+                            "attention_lane_geometry_ref_heads: fmha_quant is required for _context_attention_data",
+                        )
+                    })?;
+                    Ok(db
+                        .attention
+                        .context_ref_heads_for_geometry_tier(
+                            fmha,
+                            kv_quant,
+                            n_kv_lookup,
+                            head_size,
+                            window_size,
+                            tier,
+                        )
+                        .unwrap_or_default())
+                }
+                "_generation_attention_data" => Ok(db
+                    .attention
+                    .generation_ref_heads_for_geometry_tier(
+                        kv_quant,
+                        n_kv_lookup,
+                        head_size,
+                        window_size,
+                        tier,
+                    )
+                    .unwrap_or_default()),
+                other => Err(PyValueError::new_err(format!(
+                    "attention_lane_geometry_ref_heads: unknown attribute {other:?}"
                 ))),
             }
         })

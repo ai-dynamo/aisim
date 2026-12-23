@@ -272,12 +272,15 @@ def fetch_attention_lane_geometry_density(
     geometry: dict[str, object],
     shared_layer: bool | None = None,
     match_tier: str = "exact",
+    forced_heads: dict[str, int] | None = None,
 ) -> dict[str, tuple[int, int, bool]] | None:
     """``{kernel_source: (slice_count, row_count, has_true_prefill)}`` for one
     attention QUERY table filtered to *geometry* at specificity *match_tier*
-    (``"exact"``, ``"window_zero"``, or ``"xshape"``).
+    (``"exact"``, ``"xshape"``, ``"window_zero"``, or ``"xshape_window_zero"``).
 
-    Returns ``None`` when the probe engine handle does not expose
+    When *forced_heads* is provided (resolved from the merged ``shared`` table),
+    cross-head-size probes score each lane strictly on that exact reference
+    head size. Returns ``None`` when the probe engine handle does not expose
     ``attention_lane_geometry_density`` (e.g. legacy test stubs), letting
     callers fall back to table-wide density.
     """
@@ -290,6 +293,7 @@ def fetch_attention_lane_geometry_density(
     n_kv_lookup = int(geometry["n_kv_lookup"])
     head_size = int(geometry["head_size"])
     window_size = int(geometry["window_size"])
+    forced_key = tuple(sorted((str(k), int(v)) for k, v in forced_heads.items())) if forced_heads is not None else None
     cache_key = (
         attribute,
         effective_shared_layer,
@@ -299,6 +303,7 @@ def fetch_attention_lane_geometry_density(
         head_size,
         window_size,
         match_tier,
+        forced_key,
     )
     memo = original_database.__dict__.get("_attention_lane_geometry_density_cache")
     if memo is None or memo[0] != _engine._PROBE_CACHE_GENERATION:
@@ -322,6 +327,83 @@ def fetch_attention_lane_geometry_density(
     if fn is None:
         cache[cache_key] = None
         return None
+    if forced_heads is not None:
+        rows = fn(
+            attribute,
+            str(fmha_quant) if fmha_quant is not None else None,
+            kv_quant,
+            n_kv_lookup,
+            head_size,
+            window_size,
+            match_tier,
+            dict(forced_heads),
+        )
+    else:
+        rows = fn(
+            attribute,
+            str(fmha_quant) if fmha_quant is not None else None,
+            kv_quant,
+            n_kv_lookup,
+            head_size,
+            window_size,
+            match_tier,
+        )
+    density = {lane: (slices, count, bool(has_prefill)) for lane, slices, count, has_prefill in rows}
+    cache[cache_key] = density
+    return dict(density)
+
+
+def fetch_attention_lane_geometry_ref_heads(
+    database,
+    attribute: str,
+    *,
+    geometry: dict[str, object],
+    shared_layer: bool | None = None,
+    match_tier: str = "xshape",
+) -> dict[str, int] | None:
+    """``{kernel_source: ref_head_size}`` resolved on *database* for a
+    cross-head-size geometry tier."""
+    from aisim_core.sdk import engine as _engine
+
+    original_database = database
+    effective_shared_layer = bool(database.enable_shared_layer) if shared_layer is None else bool(shared_layer)
+    fmha_quant = geometry.get("fmha_quant") if attribute == "_context_attention_data" else None
+    kv_quant = str(geometry["kv_quant"])
+    n_kv_lookup = int(geometry["n_kv_lookup"])
+    head_size = int(geometry["head_size"])
+    window_size = int(geometry["window_size"])
+    cache_key = (
+        attribute,
+        effective_shared_layer,
+        str(fmha_quant) if fmha_quant is not None else None,
+        kv_quant,
+        n_kv_lookup,
+        head_size,
+        window_size,
+        match_tier,
+    )
+    memo = original_database.__dict__.get("_attention_lane_geometry_ref_heads_cache")
+    if memo is None or memo[0] != _engine._PROBE_CACHE_GENERATION:
+        cache = {}
+        original_database.__dict__["_attention_lane_geometry_ref_heads_cache"] = (
+            _engine._PROBE_CACHE_GENERATION,
+            cache,
+        )
+    else:
+        cache = memo[1]
+    if cache_key in cache:
+        cached = cache[cache_key]
+        return None if cached is None else dict(cached)
+    if effective_shared_layer != bool(database.enable_shared_layer):
+        database = copy.copy(database)
+        database._shared_layer_mode = effective_shared_layer
+        database.__dict__.pop("_table_view_probe_spec", None)
+        database._source_reports_materialized = True
+    handle = _probe_engine_handle(database)
+    fn = getattr(handle._engine, "attention_lane_geometry_ref_heads", None)
+    if fn is None:
+        cache[cache_key] = None
+        return None
     rows = fn(
         attribute,
         str(fmha_quant) if fmha_quant is not None else None,
@@ -331,9 +413,9 @@ def fetch_attention_lane_geometry_density(
         window_size,
         match_tier,
     )
-    density = {lane: (slices, count, bool(has_prefill)) for lane, slices, count, has_prefill in rows}
-    cache[cache_key] = density
-    return dict(density)
+    ref_heads = {lane: int(ref_hs) for lane, ref_hs in rows}
+    cache[cache_key] = ref_heads
+    return dict(ref_heads)
 
 
 def load_view(database, attribute: str, filename_enum):

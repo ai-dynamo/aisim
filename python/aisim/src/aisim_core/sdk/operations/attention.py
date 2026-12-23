@@ -329,10 +329,23 @@ def resolved_lane_order_for_op(
                 )
         primary_density = fetch_attention_lane_density(database, table_attr, shared_layer=False)
         if geometry is not None:
-            from aisim_core.sdk.engine_table_view import fetch_attention_lane_geometry_density
+            from aisim_core.sdk.common import TransferKind
+            from aisim_core.sdk.engine_table_view import (
+                fetch_attention_lane_geometry_density,
+                fetch_attention_lane_geometry_ref_heads,
+            )
 
+            transfer_policy = getattr(database, "transfer_policy", None)
+            xshape_enabled = transfer_policy is None or TransferKind.XSHAPE in transfer_policy
             window_size = int(geometry.get("window_size", 0))
-            tiers = ("exact", "xshape", "window_zero", "xshape_window_zero") if window_size > 0 else ("exact", "xshape")
+            if window_size > 0:
+                tiers = (
+                    ("exact", "xshape", "window_zero", "xshape_window_zero")
+                    if xshape_enabled
+                    else ("exact", "window_zero")
+                )
+            else:
+                tiers = ("exact", "xshape") if xshape_enabled else ("exact",)
             geometry_density: dict[str, tuple[int, int, bool]] | None = None
             primary_geometry_density: dict[str, tuple[int, int, bool]] = {}
             for tier in tiers:
@@ -347,12 +360,21 @@ def resolved_lane_order_for_op(
                     break
                 if matched:
                     geometry_density = matched
+                    forced_heads = None
+                    if tier in ("xshape", "xshape_window_zero"):
+                        forced_heads = fetch_attention_lane_geometry_ref_heads(
+                            database,
+                            table_attr,
+                            geometry=geometry,
+                            match_tier=tier,
+                        )
                     primary_matched = fetch_attention_lane_geometry_density(
                         database,
                         table_attr,
                         geometry=geometry,
                         shared_layer=False,
                         match_tier=tier,
+                        forced_heads=forced_heads,
                     )
                     primary_geometry_density = primary_matched or {}
                     break
