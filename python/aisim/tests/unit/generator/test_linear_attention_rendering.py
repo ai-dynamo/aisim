@@ -236,6 +236,20 @@ def test_sweeper_candidate_rejects_a_lane_it_cannot_launch(overrides, message):
         _sweeper_request(linear_attention_decode_backend=lane, **overrides)
 
 
+@pytest.mark.parametrize(
+    "field", ["linear_attention_prefill_backend", "linear_attention_decode_backend", "linear_attention_verify_backend"]
+)
+def test_sweeper_candidate_rejects_a_false_lane_selector(field):
+    # False is not a lane: it fails validation instead of falling back to SGLang's default lane.
+    with pytest.raises(SweeperCandidateError, match="must be one of"):
+        _sweeper_request(**{field: False})
+    # A False ReplaySSM switch is a valid "off" and renders no flag.
+    assert (
+        "--enable-linear-replayssm-spec"
+        not in generate_from_request(_sweeper_request(linear_attention_replayssm_spec=False))["cli_args_agg"]
+    )
+
+
 VERIFY_FLAG = "--linear-attn-verify-backend"
 REPLAYSSM_FLAG = "--enable-linear-replayssm-spec"
 

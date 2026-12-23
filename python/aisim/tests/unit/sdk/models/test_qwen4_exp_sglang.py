@@ -1641,3 +1641,20 @@ def test_fused_in_proj_keeps_the_resident_weights(checkpoint, monkeypatch, nextn
     in_proj = sum(op.get_weights() for op in split.context_ops if op._name.startswith("context_gdn_in_proj"))
     assert switch.get_weights() == in_proj
     assert fused.get_resident_weights_bytes() == split.get_resident_weights_bytes()
+
+
+@pytest.mark.parametrize(
+    ("quant", "text", "explicit"),
+    [
+        (FP8_QUANT, None, common.MoEQuantMode.bfloat16),
+        (NVFP4_NVIDIA_QUANT, None, common.MoEQuantMode.bfloat16),
+        (NVFP4_RADIX_QUANT, _text_config(ple_embedding_dtype="float8_e4m3fn"), common.MoEQuantMode.fp8_block),
+    ],
+    ids=["fp8", "nvidia_nvfp4", "radixark_nvfp4"],
+)
+def test_explicit_moe_quant_mode_prices_the_mtp_experts(checkpoint, quant, text, explicit):
+    # An explicit moe_quant_mode prices every routed expert, the MTP layer's too, as
+    # Qwen4ExpModel does on the other backends; the checkpoint split applies only unset.
+    model = build(checkpoint(quant=quant, text=text), tp=1, nextn=3, moe_quant_mode=explicit)
+    assert model.config.moe_quant_mode == explicit
+    assert model._mtp_moe_quant == explicit

@@ -4263,6 +4263,7 @@ def estimate_kv_cache(
             or linear_attention_decode_backend is not None
             or linear_attention_verify_backend is not None
             or linear_attention_replayssm_spec
+            or cuda_graph_backend_prefill is not None
             or attention_backend is not None
             or colocated_encoder
             or reserved_bytes

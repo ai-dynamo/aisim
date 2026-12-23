@@ -281,7 +281,7 @@ def run_prediction(
                 f"runner prediction_provenance.{role}.database_mode must be SILICON, HYBRID, EMPIRICAL, SOL, or null"
             )
         notes = entry.get("notes")
-        if notes is not None and (
+        if "notes" in entry and (
             not isinstance(notes, list) or any(not isinstance(note, str) or not note.strip() for note in notes)
         ):
             raise PredictionExecutionError(

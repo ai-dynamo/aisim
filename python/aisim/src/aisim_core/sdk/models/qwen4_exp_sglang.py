@@ -195,13 +195,16 @@ def _ple_table_dtype(cfg: common.Qwen4ExpConfig, raw_config: dict) -> str:
     return "bfloat16"
 
 
-def _mtp_moe_quant_mode(raw_config: dict, default: common.MoEQuantMode) -> common.MoEQuantMode:
-    """MTP routed-expert precision of the checkpoint.
+def _mtp_moe_quant_mode(raw_config: dict, default: common.MoEQuantMode, *, explicit: bool) -> common.MoEQuantMode:
+    """MTP routed-expert precision of the checkpoint, or ``default`` when the
+    caller set ``moe_quant_mode`` explicitly (as ``Qwen4ExpModel._mtp_moe_quant_mode``).
 
     RadixArk NVFP4 excludes ``mtp.*`` (BF16); nvidia NVFP4 lists the MTP experts
     as block FP8 (FP8_PB_WO in config.json, FP8_BLOCK_SCALES in
     hf_quant_config.json); the Qwen FP8 checkpoint block-quantizes every expert.
     """
+    if explicit:
+        return default
     for pattern in quant_exclude_patterns(raw_config):
         p = str(pattern)
         if p in ("mtp.*", "model.mtp.*") or (p.startswith("mtp.layers") and "experts" in p):
@@ -283,7 +286,11 @@ class Qwen4ExpSglangModel(Qwen35Model):
         self._ple_placement = cfg.ple_placement or "pinned"
         self._qsa_indexer_dtype = QSA_INDEXER_DTYPE
         self._ple_dtype = _ple_table_dtype(cfg, self._qwen38_raw_config)
-        self._mtp_moe_quant = _mtp_moe_quant_mode(self._qwen38_raw_config, model_config.moe_quant_mode)
+        self._mtp_moe_quant = _mtp_moe_quant_mode(
+            self._qwen38_raw_config,
+            model_config.moe_quant_mode,
+            explicit=bool(getattr(model_config, "_moe_quant_mode_is_explicit", False)),
+        )
         # Hyper-connection norm fusion (``combine_and_normalize`` feeding the
         # next ``mix``) runs only without DP/CP/EP or an all-to-all backend
         # (qwen4_exp.py ``hc_norms``).

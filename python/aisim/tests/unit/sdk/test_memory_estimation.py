@@ -8188,3 +8188,35 @@ def test_breakdown_charges_a_colocated_encoder_and_reserved_bytes(monkeypatch):
     assert plain_estimate["total_kv_size_bytes"] - reserved_estimate["total_kv_size_bytes"] == 100 << 20
     assert plain_estimate["memory_breakdown"]["reserved_bytes"] == 0
     assert reserved_estimate["memory_breakdown"]["reserved_bytes"] == 100 << 20
+
+
+@pytest.mark.parametrize(("backend", "graph_backend"), [("sglang", "bogus"), ("vllm", "breakable")])
+def test_prefill_graph_backend_never_takes_the_naive_fallback(tmp_path, backend, graph_backend):
+    # An invalid value, or one the backend has no flag for, is invalid configuration: it fails
+    # instead of returning a config-only estimate that drops it.
+    checkpoint = _write_config(
+        tmp_path,
+        {
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "hidden_size": 4096,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "num_hidden_layers": 32,
+            "intermediate_size": 14336,
+            "vocab_size": 128256,
+            "max_position_embeddings": 8192,
+            "torch_dtype": "bfloat16",
+        },
+    )
+    options = dict(
+        max_num_tokens=8192,
+        max_batch_size=64,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        gpu_memory_capacity_bytes_override=80 * _GIB,
+        allow_naive_fallback=True,
+    )
+    with pytest.raises(ValueError):
+        memory.estimate_kv_cache(checkpoint, "h200_sxm", backend, **options, cuda_graph_backend_prefill=graph_backend)
+    assert memory.estimate_kv_cache(checkpoint, "h200_sxm", backend, **options)["source"] == "native"

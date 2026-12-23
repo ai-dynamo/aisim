@@ -52,7 +52,7 @@ def worker_lanes(role: str, lanes: Mapping[str, Any]) -> dict[str, Any]:
     return {
         field: value
         for field, value in lanes.items()
-        if value is not None and value is not False and not (field == _REPLAYSSM_SPEC and role == "prefill")
+        if value is not None and not (field == _REPLAYSSM_SPEC and role == "prefill")
     }
 
 

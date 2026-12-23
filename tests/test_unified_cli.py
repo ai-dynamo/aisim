@@ -3311,6 +3311,7 @@ def test_predict_reports_effective_timing_provenance_without_details(
             }
         },
         {"aggregated": {"estimator": "op_level", "timing_source": "aic", "data_version": "0.24.0", "notes": [""]}},
+        {"aggregated": {"estimator": "op_level", "timing_source": "aic", "data_version": "0.24.0", "notes": None}},
     ],
 )
 def test_predict_rejects_malformed_runner_provenance_before_output(tmp_path, monkeypatch, capsys, provenance):
