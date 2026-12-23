@@ -444,7 +444,7 @@ def test_wide_qsa_decode_cases_take_every_context_on_their_one_key_with_no_budge
     assert set(points) == {(batch, 0, x) for batch in batches for x in WIDE_KV_LENGTHS}
 
 
-@pytest.mark.parametrize(("sm", "eager"), [(89, WIDE_DECODE_BATCHES), (90, (384, 512)), (120, (384, 512))])
+@pytest.mark.parametrize(("sm", "eager"), [(90, (384, 512)), (120, (384, 512))])
 def test_skips_leave_out_the_wide_batches_serving_runs_eagerly(sm, eager):
     """Under 160 GiB below TP 4 serving's decode graph stops short of them; one eager row
     would fail the system's whole qwen38 table (one CUDA-graph mode per component and phase)."""
@@ -452,6 +452,18 @@ def test_skips_leave_out_the_wide_batches_serving_runs_eagerly(sm, eager):
     assert not [case for case in _wide(op_plan.cases) if case.batch_size in eager]
     counted = {region.region: region.cases for region in op_plan.removed if "batch_size" in region.region}
     assert counted == {f"component=qsa,phase=generation,tp_size=1,batch_size={batch}": 13 for batch in eager}
+
+
+def test_sm89_decode_rows_below_tp4_stop_where_the_serving_graph_stops():
+    """On SM89 below TP 4 serving's decode graph stops at 32 (48 on the L4), so every graph-timed
+    QSA, PLE and PLE-gather decode row past 32 is left out: one eager row would fail the table."""
+    generation = [
+        case
+        for case in plan("qwen38_module", "sglang", 89).cases
+        if case.phase == "generation" and case.component != "qsa_indexer" and case.tp_size < 4
+    ]
+    assert {case.component for case in generation} == {"qsa", "ple", "ple_gather"}
+    assert max(case.batch_size for case in generation) == 32
 
 
 def test_sglang_times_the_wide_decode_points_on_builds_of_their_own():

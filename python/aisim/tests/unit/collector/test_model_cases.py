@@ -1301,6 +1301,27 @@ def test_mla_module_metadata_and_micro_sweeps_are_yaml_backed():
     ]
 
 
+@pytest.mark.parametrize(
+    "model_path",
+    [
+        "Qwen/Qwen3.8-Flash-Next",
+        "Qwen/Qwen3.8-Flash-Next-FP8",
+        "RadixArk/Qwen3.8-Flash-Next-NVFP4",
+        "nvidia/Qwen3.8-Flash-Next-NVFP4",
+    ],
+)
+def test_qsa_module_targeted_run_on_any_qwen38_checkpoint_plans_the_canonical_row(monkeypatch, model_path):
+    # Every checkpoint keeps the QSA layer in BF16, so a targeted run on any of them plans the one
+    # canonical QSA row instead of none.
+    from collector.case_generator import get_mla_module_model_specs
+
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", model_path)
+    specs = get_mla_module_model_specs(attention_type="qsa", backend="vllm")
+    assert [(spec.model_path, spec.tensor_parallel_sizes) for spec in specs] == [
+        ("Qwen/Qwen3.8-Flash-Next", (1, 2, 4, 8))
+    ]
+
+
 def test_mla_module_targeted_artifacts_keep_requested_checkpoint(monkeypatch):
     from collector.case_generator import get_mla_module_model_specs
 

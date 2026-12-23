@@ -139,13 +139,17 @@ model_case_values:
     # weights of the real serving layer and takes compute/KV/GEMM precision as
     # explicit declared sweep axes (base_ops/mla_module.yaml), so the -FP8
     # artifact provably cannot change the invoked kernel or the persisted
-    # row key — both checkpoints keep the QSA layer in bf16 (FP8 excludes
-    # self_attn.*/indexer), and the shape-only MSA tables carry no quant
-    # column. The alias keeps a targeted run on either path populating the
-    # plan while rows stay keyed to the single canonical model.
+    # row key — every checkpoint keeps the QSA layer in bf16 (FP8 excludes
+    # self_attn.*/indexer; RadixArk NVFP4 ignores *.self_attn.*; nvidia NVFP4
+    # quantizes only the routed and MTP experts and the PLE table), and the
+    # shape-only MSA tables carry no quant column. The aliases keep a targeted
+    # run on any path populating the plan while rows stay keyed to the single
+    # canonical model.
     - model_path: Qwen/Qwen3.8-Flash-Next
       model_aliases:
         - Qwen/Qwen3.8-Flash-Next-FP8
+        - RadixArk/Qwen3.8-Flash-Next-NVFP4
+        - nvidia/Qwen3.8-Flash-Next-NVFP4
       attention_type: qsa
       # 24 query heads x head_dim 256, 2 KV heads. The module is collected at
       # one TP rank's shard, which is the only shape that reproduces serving:

@@ -494,11 +494,12 @@ SKIPS: list[dict] = [
     # wide QSA decode batches (arg_groups/memory_hook.py:89-180 via
     # runtime_limits.serving_memory_defaults; arg_groups/cuda_graph_hook.py
     # generate_decode_cuda_graph_batch_sizes). It stops at 256 on SM90 (H100, H200)
-    # and SM120 (RTX PRO 6000), and at 32-48 on SM89, so those batches would time
-    # eagerly. The QSA decode rows below 256 are graph-timed, and the Rust qwen38 loader
-    # admits one CUDA-graph mode per component and phase (perf_database/qwen38.rs load),
-    # so one eager row would fail the system's whole table. (On SM89 the regular decode
-    # rows past 32-48 already time eagerly.)
+    # and SM120 (RTX PRO 6000), so those batches would time eagerly. The QSA decode rows
+    # below 256 are graph-timed, and the Rust qwen38 loader admits one CUDA-graph mode
+    # per component and phase (perf_database/qwen38.rs load), so one eager row would fail
+    # the system's whole table. On SM89 the graph stops at 32 on 35-60 GiB parts (L40S,
+    # L40, RTX 6000 Ada) and at 48 on the 24 GiB L4, so every QSA, PLE and PLE-gather
+    # decode batch past 32 is left out there (L4 loses its graph-timed 40 and 48).
     {
         "backend": "sglang",
         "op": "qwen38_module",
@@ -512,10 +513,10 @@ SKIPS: list[dict] = [
         "backend": "sglang",
         "op": "qwen38_module",
         "sm": 89,
-        "component": "qsa",
+        "component": ["qsa", "ple", "ple_gather"],
         "phase": "generation",
         "tp_size": [1, 2],
-        "batch_size": [192, 256, 384, 512],
+        "batch_size": [40, 48, 64, 96, 128, 192, 256, 384, 512],
     },
     # TRT-LLM's and vLLM's GDN run functions take no SSM state dtype and run the
     # float32 state (op_plans._gdn_rows_without_state_dtype), so a bfloat16-state
