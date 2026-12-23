@@ -666,6 +666,16 @@ def test_documented_sglang_mamba_cache_example_validates_and_lowers(monkeypatch)
             {"mamba_cache": {"max_states": 320, "max_states_per_path": 0}},
             "max_states_per_path",
         ),
+        ({"mamba_cache": {"max_states": 3}}, "must fit one request's 3 state slots"),
+        ({"mamba_cache": {"max_states": 2, "strategy": "extra_buffer_lazy"}}, "must fit one request's 2 state slots"),
+        (
+            {"block_size": 64, "mamba_cache": {"max_states": 320, "prefill_checkpoint_interval": 96}},
+            "prefill_checkpoint_interval must be a multiple of block_size",
+        ),
+        (
+            {"mamba_cache": {"max_states": 320, "decode_checkpoint_interval": 100}},
+            "decode_checkpoint_interval must be a multiple of prefill_checkpoint_interval",
+        ),
     ],
 )
 def test_prediction_rejects_invalid_sglang_mamba_cache(update, message) -> None:
@@ -2902,6 +2912,22 @@ def test_afd_prediction_rejects_sglang_overlap_output_release():
         },
     }
     with pytest.raises(ValidationError, match="overlap_output_release is unsupported for AFD"):
+        CorePredictionConfig.model_validate(raw)
+
+
+@pytest.mark.parametrize("mamba", [False, True])
+def test_afd_prediction_rejects_sglang_mamba_cache(mamba):
+    worker = {
+        "type": "afd",
+        "afd": {"n_a_nodes": 1, "n_f_nodes": 1, "tp_a": 1, "a_batch_size": 8},
+    }
+    if mamba:
+        worker["kv_cache"] = {"mamba_cache": {"max_states": 16}}
+    raw = {"engine": {**_engine(), "backend": "sglang", "workers": {"aggregated": worker}}}
+    if mamba:
+        with pytest.raises(ValidationError, match="AFD kv_cache.mamba_cache is unsupported"):
+            CorePredictionConfig.model_validate(raw)
+    else:
         CorePredictionConfig.model_validate(raw)
 
 

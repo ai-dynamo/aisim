@@ -2821,8 +2821,22 @@ def _validate_prediction_mamba_cache(engine: EnginePredictionConfig) -> None:
         if not worker.kv_cache.prefix_caching:
             raise ValueError("kv_cache.mamba_cache requires prefix_caching=true")
         hicache = worker.kv_cache.hicache is not None
-        if hicache != (worker.kv_cache.mamba_cache.max_host_states is not None):
+        mamba = worker.kv_cache.mamba_cache
+        if hicache != (mamba.max_host_states is not None):
             raise ValueError("kv_cache.mamba_cache.max_host_states is required with hicache and only with it")
+        # The native checks, here so that a violation is a configuration error.
+        active = 3 if mamba.strategy == "extra_buffer" else 2
+        if mamba.max_states <= active:
+            raise ValueError(
+                f"kv_cache.mamba_cache.max_states must fit one request's {active} state slots and one cached checkpoint"
+            )
+        block_size = worker.kv_cache.block_size
+        if block_size is not None and mamba.prefill_checkpoint_interval % block_size:
+            raise ValueError("kv_cache.mamba_cache.prefill_checkpoint_interval must be a multiple of block_size")
+        if mamba.decode_checkpoint_interval % mamba.prefill_checkpoint_interval:
+            raise ValueError(
+                "kv_cache.mamba_cache.decode_checkpoint_interval must be a multiple of prefill_checkpoint_interval"
+            )
 
 
 def _validate_prediction_host_offload(engine: EnginePredictionConfig) -> None:
