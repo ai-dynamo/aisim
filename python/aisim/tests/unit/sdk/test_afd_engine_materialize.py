@@ -110,6 +110,23 @@ def test_mtp_wires_depth_and_accept_rates_into_the_rank_config():
     assert "nextn" not in engine["timing_model"]["config"]
 
 
+def test_afd_geometric_acceptance_sampling_lowers_and_rejects_explicit_rates():
+    deployment = _deployment(_metadata(nextn=3, nextn_accepted=1.5))
+    deployment.agg_engine_args["nextn_acceptance_sampling"] = "geometric"
+    spec = _spec(deployment)
+    engine = _materialize_afd_engine_role(spec.backend_deployment, spec, spec.backend_deployment.afd_roles[0])["rank"]
+
+    assert "nextn_acceptance_sampling" not in engine
+    assert engine["aic_nextn"] == 3
+    assert engine["aic_nextn_accept_rates"] == _accept_rates_for_expected(3, 1.5, role="afd", sampling="geometric")
+
+    bad = _deployment(_metadata(nextn=2))
+    bad.agg_engine_args["nextn_acceptance_sampling"] = "geometric"
+    bad.agg_engine_args["aic_nextn_accept_rates"] = "0.5,0.5"
+    with pytest.raises(ValueError, match="cannot be combined with aic_nextn_accept_rates"):
+        _materialize_afd_engine_role(bad, _spec(bad), bad.afd_roles[0])
+
+
 @pytest.mark.parametrize("layout", ["four_stage", "two_stage"])
 def test_pipeline_layout_passes_through_to_native_configuration(layout):
     deployment = _deployment(_metadata())
