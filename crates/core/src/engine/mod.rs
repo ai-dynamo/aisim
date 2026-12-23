@@ -54,9 +54,10 @@ pub use config::{
     G2Scope, G3OffloadConfig, G3Scope, KvcrConfig, KvcrG3Config, KvcrLocalG2Config,
     KvcrLocalG2Policy, NativeHostOffloadConfig, NextnAcceptanceSampling, PassLaunchConfig,
     PreemptionMode, SglangConfig, SglangHiCacheConfig, SglangHiCacheWritePolicy,
-    SglangMambaCacheConfig, SglangOverlapOutputReleaseConfig, SglangPrefillDelayerConfig,
-    SglangSchedulePolicy, SlidingWindowStateConfig, SparseKvOffloadConfig, SpecStateMode,
-    StateCacheConfig, TrtllmCapacityPolicy, TrtllmConfig, TrtllmHybridSnapshotConfig, WorkerType,
+    SglangMambaCacheConfig, SglangMambaStrategy, SglangOverlapOutputReleaseConfig,
+    SglangPrefillDelayerConfig, SglangSchedulePolicy, SlidingWindowStateConfig,
+    SparseKvOffloadConfig, SpecStateMode, StateCacheConfig, TrtllmCapacityPolicy, TrtllmConfig,
+    TrtllmHybridSnapshotConfig, WorkerType,
 };
 pub(crate) use config::{MAX_PIPELINE_FILL_PASSES, afd_total_gpus};
 pub use external_kv_connector::{KvConnector, KvConnectorConfig};

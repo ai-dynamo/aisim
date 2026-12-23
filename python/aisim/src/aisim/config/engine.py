@@ -371,6 +371,20 @@ class HiCacheConfig(StrictModel):
     latency_to_first_byte_ms: NonNegativeFloat = 0.0
 
 
+class SglangMambaCacheConfig(StrictModel):
+    """SGLang hybrid (Mamba/GDN) prefix reuse with an extra state buffer, per attention-DP rank.
+
+    ``max_states`` is the deployment's effective ``max_mamba_cache_size``; the other fields
+    default to SGLang v0.5.23's checkpoint grid and state-cache options."""
+
+    max_states: PositiveInt
+    prefill_checkpoint_interval: PositiveInt = 64
+    decode_checkpoint_interval: PositiveInt = 256
+    strategy: Literal["extra_buffer", "extra_buffer_lazy"] = "extra_buffer"
+    max_states_per_path: PositiveInt | None = None
+    max_host_states: PositiveInt | None = None
+
+
 class HostOffloadConfig(StrictModel):
     """Native G2. ``dp_rank_local`` gives each DP rank its own cache; ``cluster_shared``
     is one deployment-wide pool whose ``num_host_blocks`` is the pool total."""
@@ -597,6 +611,7 @@ class KvCachePredictionConfig(StrictModel):
     capacity: KvCapacityPredictionConfig = Field(default_factory=KvCapacityPredictionConfig)
     host_offload: HostOffloadConfig | None = None
     hicache: HiCacheConfig | None = None
+    mamba_cache: SglangMambaCacheConfig | None = None
     g3_offload: G3OffloadConfig | None = None
     kvcr: KvcrConfig | None = None
     state_cache: StateCachePredictionConfig | None = None
@@ -1607,6 +1622,7 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
         _validate_prediction_host_offload(self)
         _validate_prediction_kv_connector(self)
         _validate_prediction_hicache(self)
+        _validate_prediction_mamba_cache(self)
         _validate_prediction_state_cache(self)
         _validate_backend_block_sizes(backends={self.backend}, modes={self.mode}, workers=self.workers)
         _validate_prediction_scheduler_backend(self)
@@ -1757,6 +1773,8 @@ class KvCacheRecommendationConfig(StrictModel):
     def _reject_hicache_recommendation(cls, value: Any) -> Any:
         if isinstance(value, dict) and value.get("hicache") is not None:
             raise ValueError("hicache currently supports prediction only; recommendation is not supported")
+        if isinstance(value, dict) and value.get("mamba_cache") is not None:
+            raise ValueError("mamba_cache currently supports prediction only; recommendation is not supported")
         return value
 
 
@@ -2791,6 +2809,34 @@ def _validate_prediction_kv_connector(engine: EnginePredictionConfig) -> None:
     }
     if len(paths) != parallel.replicas * parallel.attention_data:
         raise ValueError("engine.kv_connector.endpoint maps two ranks to the same socket path")
+
+
+def _validate_prediction_mamba_cache(engine: EnginePredictionConfig) -> None:
+    for role in ("aggregated", "prefill", "decode"):
+        worker = getattr(engine.workers, role)
+        if worker is None or is_afd_worker(worker) or worker.kv_cache.mamba_cache is None:
+            continue
+        if engine.backend != "sglang" or engine.mode != "aggregated" or role != "aggregated":
+            raise ValueError("kv_cache.mamba_cache requires backend=sglang and mode=aggregated")
+        if not worker.kv_cache.prefix_caching:
+            raise ValueError("kv_cache.mamba_cache requires prefix_caching=true")
+        hicache = worker.kv_cache.hicache is not None
+        mamba = worker.kv_cache.mamba_cache
+        if hicache != (mamba.max_host_states is not None):
+            raise ValueError("kv_cache.mamba_cache.max_host_states is required with hicache and only with it")
+        # The native checks, here so that a violation is a configuration error.
+        active = 3 if mamba.strategy == "extra_buffer" else 2
+        if mamba.max_states <= active:
+            raise ValueError(
+                f"kv_cache.mamba_cache.max_states must fit one request's {active} state slots and one cached checkpoint"
+            )
+        block_size = worker.kv_cache.block_size
+        if block_size is not None and mamba.prefill_checkpoint_interval % block_size:
+            raise ValueError("kv_cache.mamba_cache.prefill_checkpoint_interval must be a multiple of block_size")
+        if mamba.decode_checkpoint_interval % mamba.prefill_checkpoint_interval:
+            raise ValueError(
+                "kv_cache.mamba_cache.decode_checkpoint_interval must be a multiple of prefill_checkpoint_interval"
+            )
 
 
 def _validate_prediction_host_offload(engine: EnginePredictionConfig) -> None:
