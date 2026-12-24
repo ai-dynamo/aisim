@@ -93,7 +93,7 @@ from aisim_core.data.loaders import LoaderError
 from aisim_core.data.names_check import _is_aisim_envelope
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "40"
+VALIDATOR_VERSION = "41"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -143,6 +143,7 @@ class TreeReport:
     eval_records: int = 0
     findings: list[Finding] = field(default_factory=list)
     manifests: dict[str, Manifest] = field(default_factory=dict, repr=False)
+    category_roots: dict[str, str] = field(default_factory=dict, repr=False, init=False)
 
     @property
     def errors(self) -> list[Finding]:
@@ -388,6 +389,7 @@ def _check_indexes(
     declared.add(index_rel)
     manifests: dict[str, Manifest] = {}
     category_roots = {name: ref.root for name, ref in dataset.categories.items()}
+    report.category_roots = category_roots
     documents = {index_rel}
     indexes_valid = True
     owners_known = True

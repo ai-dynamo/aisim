@@ -913,7 +913,7 @@ def test_moved_support_selection_enforces_request_owner(tmp_path, origin):
     assert validate_tree(tmp_path).ok
 
     expected = ["request-rows"] if origin == "official" else []
-    for selected in (physical, moved.path):
+    for selected in (physical, moved.path, name):
         assert [f.code for f in check_publishable(tmp_path, [selected])] == expected
 
 

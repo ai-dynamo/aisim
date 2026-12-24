@@ -57,6 +57,7 @@ from aisim_core.data.hygiene import CandidatePolicy, Finding, bounded_json_bytes
 from aisim_core.data.mirror import (
     INTERNAL_REPO,
     NEVER_PROMOTED,
+    TreeReport,
     _parse_document,
     _read_document,
     list_tree,
@@ -318,8 +319,11 @@ def _select(source: Path, directories: list[str], plan: PromotionPlan) -> None:
                         plan.findings.append(Finding("unreadable", f"selected file cannot be read: {exc}", rel))
 
 
-def _check_closure(source: Path, plan: PromotionPlan, manifests: Mapping[str, Manifest]) -> None:
+def _check_closure(source: Path, plan: PromotionPlan, report: TreeReport) -> None:
+    # Selection lists physical files. Resolve stored keys with the layout that validated the source.
     chosen = set(plan.files)
+    manifests = report.manifests
+    roots = report.category_roots
     snapshots = snapshot_documents(source, chosen)
     eval_records = {p.relative_to(source).as_posix() for p in record_paths(source / "eval", recursive=True)}
     configs: set[str] = set()
@@ -329,7 +333,7 @@ def _check_closure(source: Path, plan: PromotionPlan, manifests: Mapping[str, Ma
             plan.manifests.append(rel)
             configs.add(manifest.configuration_id)
             for a in manifest.artifacts:
-                if a.path not in chosen:
+                if storage_path(a.path, roots) not in chosen:
                     plan.findings.append(Finding("closure", f"artifact {a.path} is outside the selection", rel))
     for rel in sorted(chosen):
         if rel in snapshots:
@@ -339,9 +343,9 @@ def _check_closure(source: Path, plan: PromotionPlan, manifests: Mapping[str, Ma
                 plan.findings.append(Finding("snapshot-invalid", str(exc).splitlines()[0], rel))
                 continue
             for artifact in (snapshot.members, snapshot.acquisition):
-                if artifact is not None and artifact.path not in chosen:
+                if artifact is not None and storage_path(artifact.path, roots) not in chosen:
                     plan.findings.append(Finding("closure", f"artifact {artifact.path} is outside the selection", rel))
-            outside = sorted({m.manifest_path for m in members} - chosen)
+            outside = sorted({storage_path(m.manifest_path, roots) for m in members} - chosen)
             if outside:
                 plan.findings.append(
                     Finding("snapshot-spans", f"snapshot has members outside the selection: {outside[:3]}", rel)
@@ -439,7 +443,7 @@ def plan_promotion(
             )
         if entry and rel in entry.original_sha256:
             plan.lineage[rel] = entry.original_sha256[rel]
-    _check_closure(source, plan, shared.manifests)
+    _check_closure(source, plan, shared)
     for f in shared.findings:  # unreferenced files would be copied without any content check
         if f.code == "orphan-file" and f.path in plan.files:
             plan.findings.append(Finding("orphan-file", f.message, f.path))

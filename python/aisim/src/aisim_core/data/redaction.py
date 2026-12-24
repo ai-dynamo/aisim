@@ -999,8 +999,7 @@ def check_publishable(
     category_roots: dict[str, str] = {}
     index_rel = "catalog/dataset.json"
     documents = {index_rel}
-    support = set()
-    restricted_support: set[tuple[str, str]] = set()
+    support: list[tuple[str, Artifact]] = []
     indexed = {}
     valid_indexes = True
     limit = CandidatePolicy().max_json_bytes
@@ -1023,7 +1022,7 @@ def check_publishable(
                 if category.category != category_name:
                     raise ValueError("category index identity mismatch")
                 indexes[category_path] = category
-                support.update(storage_path(a.path, category_roots) for a in category.support)
+                support.extend((storage_path(a.path, category_roots), a) for a in category.support)
                 for entry in category.entries:
                     path = storage_path(entry.manifest.path, category_roots)
                     documents.add(path)
@@ -1033,12 +1032,6 @@ def check_publishable(
             for rel, index in indexes.items():
                 if rel in chosen_set:
                     findings.extend(scan_value(index.model_dump(mode="json", by_alias=True), policy, rel, "index"))
-                for artifact in getattr(index, "support", ()):
-                    physical = storage_path(artifact.path, category_roots)
-                    if physical in chosen_set:
-                        findings.extend(_check_support(root, artifact, policy))
-                        if artifact.artifact_schema in {OBSERVATIONS_SCHEMA, REQUESTS_SCHEMA}:
-                            restricted_support.add((physical, artifact.artifact_schema))
         except (OSError, ValueError, RecursionError) as exc:
             findings.append(Finding("document-invalid", str(exc).splitlines()[0], index_rel))
             valid_indexes = False  # An invalid index cannot authorize the wider limit.
@@ -1095,6 +1088,19 @@ def check_publishable(
         if a.artifact_schema in {OBSERVATIONS_SCHEMA, REQUESTS_SCHEMA}
     }
     chosen_set.update(tables)
+    # Check each support declaration once, including tables selected through a manifest.
+    restricted_support: set[tuple[str, str]] = set()
+    for physical, artifact in support:
+        if physical not in chosen_set:
+            continue
+        try:
+            findings.extend(_check_support(root, artifact, policy))
+            if artifact.artifact_schema in {OBSERVATIONS_SCHEMA, REQUESTS_SCHEMA}:
+                restricted_support.add((physical, artifact.artifact_schema))
+        except (OSError, ValueError, RecursionError) as exc:
+            findings.append(Finding("document-invalid", str(exc).splitlines()[0], physical))
+            valid_indexes = False
+
     selected_artifacts = {storage_path(rel, category_roots) for rel in chosen}
     if selected_artifacts:
         # Both indexed and conventional owners may themselves refer to a selected manifest.
@@ -1134,7 +1140,7 @@ def check_publishable(
                 selected.update(oversized.intersection(storage_path(a.path, category_roots) for a in owner.artifacts))
     # Support files can be manifest artifacts too. Keep them in owner discovery, but never
     # grant them the larger payload limit.
-    reserved = documents | support
+    reserved = documents | {physical for physical, _ in support}
     needs_owners = bool(selected - reserved - supplied)
     if needs_owners:
         # A directly selected file with no owner never reaches _check_manifest.

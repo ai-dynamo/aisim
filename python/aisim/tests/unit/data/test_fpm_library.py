@@ -2934,13 +2934,14 @@ def _declare_other_json(root, profile, relative, *, content=None, logical=False)
     write_snapshots(root / "catalog/schemas")
 
 
-def test_large_fpm_provenance_survives_promotion(tmp_path, json_limit_profile):
+@pytest.mark.parametrize("logical", [False, True])
+def test_large_fpm_provenance_survives_promotion(tmp_path, json_limit_profile, logical):
     from aisim_core.data.mirror import validate_tree
     from aisim_core.data.promote import apply_promotion, plan_promotion
     from tests.unit.data.test_mirror_promotion import PUBLIC, _public, _request, _reviewers, _target
 
     root = tmp_path / "mirror"
-    _declare_other_json(root, json_limit_profile, LARGE_JSON, content={"note": "public"})
+    _declare_other_json(root, json_limit_profile, LARGE_JSON, content={"note": "public"}, logical=logical)
     assert (root / LARGE_JSON).stat().st_size > 4 * 1024 * 1024
     _public(root, ENTRY)
     draft = plan_promotion(root, _request(root, [ENTRY], source_repo=REPO), _reviewers())
@@ -2952,8 +2953,51 @@ def test_large_fpm_provenance_survives_promotion(tmp_path, json_limit_profile):
     target = _target(tmp_path)
     apply_promotion(plan, root, target)
     assert (target / LARGE_JSON).read_bytes() == (root / LARGE_JSON).read_bytes()
+    assert (target / MANIFEST).read_bytes() == (root / MANIFEST).read_bytes()
     report = validate_tree(target, repo=PUBLIC, profile="public")
     assert report.ok and report.configurations == 1, report.errors
+
+
+@pytest.mark.parametrize("logical", [False, True])
+@pytest.mark.parametrize("kind", ["observations", "requests"])
+def test_manifest_selection_checks_implicit_table_support(root, json_limit_profile, logical, kind):
+    from aisim_core.data import Artifact
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.e2e import OBSERVATIONS_SCHEMA, REQUESTS_SCHEMA, rows_to_table
+    from aisim_core.data.mirror import validate_tree
+    from aisim_core.data.parquet import write_parquet
+    from aisim_core.data.promote import register_manifests
+    from aisim_core.data.redaction import RedactionPolicy, check_publishable
+    from tests.unit.data.test_mirror_promotion import _config
+
+    make_entry(root, json_limit_profile, version=7)
+    if kind == "observations":
+        schema, rows, expected = OBSERVATIONS_SCHEMA, _config().observations, "e2e-owner"
+    else:
+        schema, rows, expected = REQUESTS_SCHEMA, _config(clean=False).requests, "request-rows"
+    physical = f"data/fpm/{kind}.parquet"
+    write_parquet(rows_to_table(schema, rows), root / physical, schema)
+    table = _artifact(root, physical, "fpm-provenance", "parquet", schema, rows=len(rows))
+    support = Artifact.model_validate(table)
+    if logical:
+        table["path"] = f"data/{kind}.parquet"
+    document = json.loads((root / MANIFEST).read_text())
+    document["artifacts"] = [a for a in document["artifacts"] if a["role"] in PREDICTION_ROLES] + [table]
+    (root / MANIFEST).write_text(json.dumps(document))
+    register_manifests(root, [MANIFEST], REPO, support={"fpm": [support]})
+    build_catalog(root)
+    report = validate_tree(root, repo=REPO, profile="mirror")
+    assert report.ok, report.errors
+
+    # A non-E2E manifest cannot establish the self-collected exception for a support table.
+    public = validate_tree(root, repo=REPO, profile="public")
+    assert {f.code for f in public.errors} == {expected}
+    assert any(f.path == physical and "verified E2E owner" in f.message for f in public.errors)
+    for selection in ([physical], [MANIFEST, physical], [MANIFEST]):
+        for preload in (None, report.manifests):
+            assert check_publishable(root, selection, manifests=preload) == public.errors
+    if kind == "requests":
+        assert not check_publishable(root, [MANIFEST], policy=RedactionPolicy(allow_request_rows=True))
 
 
 @pytest.mark.parametrize("conflict", [None, "artifact_id", "role"])
@@ -3421,8 +3465,8 @@ def test_snapshot_binding_preserves_extensions_for_moved_manifest(root, json_lim
     from aisim_core.data.catalog import build_catalog
     from aisim_core.data.e2e import SnapshotMember, load_e2e, read_snapshot, write_configuration, write_snapshot
     from aisim_core.data.mirror import validate_tree
-    from aisim_core.data.promote import register_manifests
-    from tests.unit.data.test_mirror_promotion import _config
+    from aisim_core.data.promote import plan_promotion, register_manifests
+    from tests.unit.data.test_mirror_promotion import _config, _public, _request, _reviewers
 
     _declare_other_json(root, json_limit_profile, LARGE_JSON, content={})
     original = write_configuration(root, _config(), prefix="data")
@@ -3448,6 +3492,10 @@ def test_snapshot_binding_preserves_extensions_for_moved_manifest(root, json_lim
     for profile in ("mirror", "public"):
         report = validate_tree(root, repo=REPO, profile=profile)
         assert report.ok, report.errors
+    directories = ["data/fpm", "data/e2e"]
+    _public(root, *directories)
+    draft = plan_promotion(root, _request(root, directories, source_repo=REPO), _reviewers())
+    assert draft.content_ok, draft.findings
 
 
 def test_moved_snapshot_tables_use_physical_payload_membership(root, json_limit_profile):
@@ -3462,9 +3510,9 @@ def test_moved_snapshot_tables_use_physical_payload_membership(root, json_limit_
         write_snapshot,
     )
     from aisim_core.data.mirror import validate_tree
-    from aisim_core.data.promote import register_manifests
+    from aisim_core.data.promote import plan_promotion, register_manifests
     from aisim_core.data.redaction import check_publishable
-    from tests.unit.data.test_mirror_promotion import _config
+    from tests.unit.data.test_mirror_promotion import _config, _public, _request, _reviewers
 
     _declare_other_json(root, json_limit_profile, LARGE_JSON, content={})
     manifest = write_configuration(root, _config(), prefix="data")
@@ -3493,6 +3541,16 @@ def test_moved_snapshot_tables_use_physical_payload_membership(root, json_limit_
         report = validate_tree(root, repo=REPO, profile=profile)
         assert report.ok, report.errors
     assert check_publishable(root, [physical]) == []
+    directories = ["data/fpm", "data/e2e"]
+    _public(root, *directories)
+    draft = plan_promotion(root, _request(root, directories, source_repo=REPO), _reviewers())
+    assert draft.content_ok, draft.findings
+    # Selecting the entry brings along the support document, but not its generation directory.
+    partial = plan_promotion(root, _request(root, [ENTRY, "data/e2e"], source_repo=REPO), _reviewers())
+    assert physical in partial.files and not tables.intersection(partial.files)
+    assert {f.message for f in partial.findings if f.code == "closure"} == {
+        f"artifact {a.path} is outside the selection" for a in (snapshot.members, snapshot.acquisition)
+    }
 
 
 @pytest.mark.parametrize("logical", [False, True])
