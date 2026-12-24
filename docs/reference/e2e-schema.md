@@ -92,7 +92,7 @@ including existing parent components. Failed rollback retains its staging direct
 | `implementation` | no | image digest, git revisions, model and config revisions |
 | `source_ids` | no | the source's own spellings and IDs |
 | `evidence_gaps` | no | `{field, reason}` for facts the source did not record |
-| `observation_version_projections` | no | Minor 4: explicit null extension paths per observation and request for exactly verified legacy pins; see [observation versions](#observation-versions-and-snapshot-membership) |
+| `observation_version_projections` | no | Minor 4: paths of explicit nulls and widened integers for exactly verified legacy pins; see [observation versions](#observation-versions-and-snapshot-membership) |
 | `ext` | no | `{namespace: {schema, ...}}` |
 
 ### Observations (`aisim-e2e-observations/v1`)
@@ -124,12 +124,16 @@ When a member pins `observation_sha256`, the stored version must match the pin a
 requests must reproduce it. If the normalized digest differs and the rows have extensions, verification also
 tries the extensions exactly as loaded, then omits null mapping fields while preserving numeric types.
 Since minor 4, the manifest body can also carry `observation_version_projections`, keyed by observation ID.
-Each entry records explicit null extension paths in `observation` and in each row of `requests`, in request
-order. A path is a list of mapping keys and list indices. The writer records a projection only after the
-original rows exactly reproduce the legacy pin, before Arrow adds nulls for another observation's columns.
-Verification can then omit newly introduced null mapping fields while retaining the original explicit nulls.
-All non-null values, declared fields, list elements and request order still participate in the digest.
-The projection is retained on subsequent publications and discarded when the observation version changes.
+The writer adds an entry only when the input rows reproduce the pin and the stored rows need extra information
+to reproduce it after an append. Each path in `observation` or `requests` consists of mapping keys and list indices.
+A path marks an explicit null extension field to retain or an integer that Arrow widened to an equal float.
+For example, if only `reading` widens from `1` to `1.0`, the projection restores `1` for hashing while preserving
+the original `2.0` in a different field. It never rounds a fractional value or converts a boolean.
+
+By default `requests` holds one path set per request in table order. When path sets repeat, `requests` holds
+the distinct sets and `request_indices` lists one zero-based index per request. All non-null values, declared
+fields, list elements and request order still participate in the digest. Later publications keep a projection
+only while needed to reproduce the same pin. The writer rejects a staged manifest over 4 MiB before publishing.
 
 Republication keeps a version that still matches one of these representations. Otherwise it computes a new
 version from the stored values. Unversioned observations stay unversioned. Members without an observation

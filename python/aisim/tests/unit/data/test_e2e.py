@@ -1267,6 +1267,20 @@ def test_digest_normalizes_only_equivalent_extension_values():
     assert len({digest(v) for v in values}) == len(values)
 
 
+def _legacy_observation_pin(observation, requests, **_kwargs):
+    from aisim_core.data import e2e
+
+    # Reproduce the digest in the old writer without relying on the new normalization.
+    return e2e._sha(
+        e2e._canonical(
+            {
+                "observation": observation.model_dump(exclude={"observation_sha256"}),
+                "requests": [r.model_dump() for r in requests],
+            }
+        )
+    )
+
+
 @pytest.mark.parametrize("table_name", ["observations", "requests"])
 @pytest.mark.parametrize("extra", [None, 1.0])
 @pytest.mark.parametrize("append", ["none", "plain", "column"])
@@ -1280,19 +1294,8 @@ def test_legacy_snapshot_rechecks_exact_persisted_extension_values(
     rows = getattr(cfg, table_name)
     rows[0] = rows[0].model_copy(update={"source_extension": extra})
 
-    def legacy_digest(observation, requests, **_kwargs):
-        # Reproduce the digest in the old writer without relying on the new normalization.
-        return e2e._sha(
-            e2e._canonical(
-                {
-                    "observation": observation.model_dump(exclude={"observation_sha256"}),
-                    "requests": [r.model_dump() for r in requests],
-                }
-            )
-        )
-
     with monkeypatch.context() as writer:
-        writer.setattr(e2e, "_observation_sha256", legacy_digest)
+        writer.setattr(e2e, "_observation_sha256", _legacy_observation_pin)
         manifest = write_configuration(tmp_path, cfg)
     loaded = load_e2e(tmp_path, manifest)
     obs = loaded.observations[0]
@@ -1346,6 +1349,112 @@ def test_legacy_snapshot_rechecks_exact_persisted_extension_values(
     )
     corrected = load_e2e(tmp_path, manifest)
     assert corrected.observations[0].observation_sha256 != member.observation_sha256
+    assert member.observation_id not in corrected.body.observation_version_projections
+    with pytest.raises(ValueError, match="snapshot member observation version differs"):
+        e2e.verify_snapshot_members(tmp_path, [member])
+
+
+def test_legacy_append_compacts_repeated_request_paths(tmp_path, monkeypatch):
+    from aisim_core.data import e2e
+    from aisim_core.data.hygiene import CandidatePolicy
+
+    cfg = _dev_config()
+    nulls = {f"optional_field_{i}": None for i in range(12)}
+    cfg.requests = [cfg.requests[0].model_copy(update={"request_id": str(i), **nulls}) for i in range(5000)]
+    with monkeypatch.context() as writer:
+        writer.setattr(e2e, "_observation_sha256", _legacy_observation_pin)
+        path = write_configuration(tmp_path, cfg)
+    loaded = load_e2e(tmp_path, path)
+    member = SnapshotMember.from_observation(loaded.observations[0], path)
+    e2e.verify_snapshot_members(tmp_path, [member])
+
+    unchanged = replace(cfg, body=loaded.body, observations=loaded.observations, requests=loaded.requests)
+    write_configuration(tmp_path, unchanged)
+    assert (tmp_path / path).stat().st_size <= CandidatePolicy().max_json_bytes
+    assert not load_e2e(tmp_path, path).body.observation_version_projections
+    e2e.verify_snapshot_members(tmp_path, [member])
+
+    added = aiperf_to_configuration(
+        _aiperf_summary(), _aiperf_records(), cfg.body, observation_id="dev:second", device_count=8
+    )
+    added.requests[0] = added.requests[0].model_copy(update={"added": "second-only"})
+    appended = replace(
+        unchanged,
+        observations=[*unchanged.observations, *added.observations],
+        metrics=[*unchanged.metrics, *added.metrics],
+        requests=[*unchanged.requests, *added.requests],
+    )
+    write_configuration(tmp_path, appended)
+    assert (tmp_path / path).stat().st_size <= CandidatePolicy().max_json_bytes
+    projection = load_e2e(tmp_path, path).body.observation_version_projections[member.observation_id]
+    assert len(projection.requests) == 1
+    e2e.verify_snapshot_members(tmp_path, [member])
+
+
+def test_oversized_e2e_manifest_preserves_published_generation(tmp_path):
+    from aisim_core.data.hygiene import CandidatePolicy
+
+    cfg = _dev_config()
+    path = write_configuration(tmp_path, cfg)
+    original = (tmp_path / path).read_bytes()
+    files = {p for p in tmp_path.rglob("*") if p.is_file()}
+    body = cfg.body.model_copy(update={"ext": {"large": "a" * CandidatePolicy().max_json_bytes}})
+    with pytest.raises(ValueError, match="JSON exceeds"):
+        write_configuration(tmp_path, replace(cfg, body=body))
+    assert (tmp_path / path).read_bytes() == original
+    assert {p for p in tmp_path.rglob("*") if p.is_file()} == files
+    assert load_e2e(tmp_path, path).observations
+
+
+@pytest.mark.parametrize("table_name", ["observations", "requests"])
+@pytest.mark.parametrize("other", [None, 2.0])
+def test_legacy_append_widens_only_original_integers(tmp_path, monkeypatch, table_name, other):
+    from aisim_core.data import e2e
+
+    cfg = _dev_config()
+    rows = getattr(cfg, table_name)
+    for index, row in enumerate(rows):
+        rows[index] = row.model_copy(update={"count": 1, "other": other})
+    # The original writer hashed the caller's rows, retaining nulls and distinguishing 2.0 from 2.
+    observation = cfg.observations[0]
+    pin = _legacy_observation_pin(observation, cfg.requests)
+    cfg.observations[0] = observation.model_copy(update={"observation_sha256": pin})
+    path = write_configuration(tmp_path, cfg)
+    loaded = load_e2e(tmp_path, path)
+    member = SnapshotMember.from_observation(loaded.observations[0], path)
+    assert member.observation_sha256 == pin
+    e2e.verify_snapshot_members(tmp_path, [member])
+
+    added = aiperf_to_configuration(
+        _aiperf_summary(), _aiperf_records(), cfg.body, observation_id="dev:second", device_count=8
+    )
+    rows = getattr(added, table_name)
+    rows[0] = rows[0].model_copy(update={"count": 1.5, "added": "second-only"})
+    appended = replace(
+        cfg,
+        body=loaded.body,
+        observations=[*loaded.observations, *added.observations],
+        metrics=[*loaded.metrics, *added.metrics],
+        requests=[*loaded.requests, *added.requests],
+    )
+    for _ in range(2):
+        write_configuration(tmp_path, appended)
+        e2e.verify_snapshot_members(tmp_path, [member])
+        loaded = load_e2e(tmp_path, path)
+        appended = replace(appended, body=loaded.body, observations=loaded.observations, requests=loaded.requests)
+    assert set(loaded.body.observation_version_projections) == {member.observation_id}
+    rows = getattr(loaded, table_name)
+    original = rows[0]
+    assert type(original.count) is float
+    for changed in (True, 2.0, 1.25):
+        rows[0] = original.model_copy(update={"count": changed})
+        with monkeypatch.context() as reader:
+            reader.setattr(e2e, "load_e2e", lambda root, path: loaded)
+            with pytest.raises(ValueError, match="snapshot member observation version differs"):
+                e2e.verify_snapshot_members(tmp_path, [member])
+    write_configuration(tmp_path, appended)
+    corrected = load_e2e(tmp_path, path)
+    assert corrected.observations[0].observation_sha256 != pin
     assert member.observation_id not in corrected.body.observation_version_projections
     with pytest.raises(ValueError, match="snapshot member observation version differs"):
         e2e.verify_snapshot_members(tmp_path, [member])

@@ -130,8 +130,10 @@ null elements), non-integral values and request order remain part of the digest.
 verification also tries the older representation with all extension fields exactly as loaded, then a representation
 omitting null extension fields while preserving numeric types for raw caller pins with sparse integral floats.
 Every representation includes request rows in persisted order and requires the stored version to match the pin.
-Republication retains an existing observation digest when it still verifies against a supported persisted
-representation; corrected contents receive a fresh digest. Appending observations therefore preserves those valid legacy pins.
+When an append would otherwise change a verified legacy pin, schema minor 4 records extension paths for
+explicit nulls and integers exactly widened by Arrow. Repeated request rows share path sets. The writer omits
+this metadata when the stored rows verify directly, including on unchanged republication. Corrected contents
+receive a fresh digest. A staged manifest over 4 MiB fails before the writer publishes any new files.
 If none reproduces the pin, preserve the originals and consult the data owner before regenerating from trusted
 source rows and updating downstream references.
 

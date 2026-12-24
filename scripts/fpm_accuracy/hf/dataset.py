@@ -21,7 +21,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from pydantic import ValidationError
 
-from aisim_core.data import CategoryIndex, DatasetIndex, Entry, Manifest
+from aisim_core.data import Artifact, CategoryIndex, DatasetIndex, Entry, Manifest
 from aisim_core.data.fetch import (
     Cache,
     DataFetchError,
@@ -285,11 +285,22 @@ class HfDataset:
             raise ConfigurationError(f"unknown FPM configuration IDs: {sorted(wanted - known)}")
         current: list[str] = []
         history: dict[str, str] = {}
-        # Logical and physical references to the same file must agree, regardless of order.
-        pins: dict[str, tuple[str, int]] = {}
+        # Match the Hub fetch planner and mirror, including aliases in the category support list.
+        pins: dict[str, tuple[str, int, str, str, int | None]] = {}
+
+        def check_declaration(artifact: Artifact) -> None:
+            physical = self._physical(artifact.path)
+            pin = (artifact.sha256, artifact.bytes, artifact.format, artifact.artifact_schema, artifact.rows)
+            if pins.setdefault(physical, pin) != pin:
+                raise DataError(f"conflicting FPM declarations for {physical}")
+
+        check_declaration(reference.index)
+        for artifact in index.support:
+            check_declaration(artifact)
         for entry in index.entries:
             if wanted is not None and entry.configuration_id not in wanted:
                 continue
+            check_declaration(entry.manifest)
             envelope_path = self._safe_path(entry.manifest.path)
             self._verify_file(envelope_path, entry.manifest.sha256, description=entry.manifest.path)
             envelope = Manifest.model_validate_json(envelope_path.read_bytes())
@@ -300,10 +311,7 @@ class HfDataset:
                 raise DataError(f"envelope {entry.manifest.path} must declare one {_LEGACY_LEAF_ROLE} artifact")
             leaf = leaves[0]
             for artifact in envelope.artifacts:
-                physical = self._physical(artifact.path)
-                pin = (artifact.sha256, artifact.bytes)
-                if pins.setdefault(physical, pin) != pin:
-                    raise DataError(f"conflicting FPM declarations for {physical}")
+                check_declaration(artifact)
             logical = _logical_fpm_path(leaf.path, self._category_roots)
             self._verify_file(self._safe_path(logical), leaf.sha256, description=leaf.path)
             self._measurement_hashes[logical] = {

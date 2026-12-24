@@ -221,6 +221,54 @@ def test_logical_catalog_references_reach_measurement_case(tmp_path, monkeypatch
     assert _signature(reader.measurement_case(CONFIGURATION_PATH)) == _signature(control)
 
 
+@pytest.mark.parametrize("owner", ["envelope", "support"])
+@pytest.mark.parametrize("conflict", [None, "sha256", "bytes", "format", "schema", "rows"])
+def test_logical_library_aliases_use_the_same_verification_fields(tmp_path, monkeypatch, owner, conflict):
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.mirror import validate_tree
+
+    _, unified = _legacy_and_unified(tmp_path, truth_name="truth.json")
+    path = unified / fpm_migration.target_path(f"{CONFIGURATION_PATH}/aisim-manifest.json")
+    envelope = json.loads(path.read_text())
+    library = next(a for a in envelope["artifacts"] if a["role"] == "fpm-library")
+    alias = {**library, "artifact_id": "other-declaration"}
+    library["path"] = library["path"].replace("data/fpm/", "data/", 1)
+    if conflict == "sha256":
+        alias[conflict] = "0" * 64
+    elif conflict in {"bytes", "rows"}:
+        alias[conflict] = (alias.get(conflict) or 0) + 1
+    elif conflict is not None:
+        alias[conflict] += "-other"
+
+    if owner == "envelope":
+        envelope["artifacts"].append(alias)
+    else:
+        index_path = unified / fpm_migration.CATEGORY_INDEX
+        index = json.loads(index_path.read_text())
+        index["support"] = [alias]
+        index_path.write_text(json.dumps(index))
+    path.write_text(json.dumps(envelope))
+    _refresh_index_hashes(unified)
+    build_catalog(unified)
+
+    _FakeTransport.root, _FakeTransport.opened = unified, []
+    monkeypatch.setattr(dataset_module, "HfTransport", _FakeTransport)
+    report = validate_tree(unified)
+    if conflict is not None:
+        assert not report.ok
+        with pytest.raises(DataError, match="conflicting digests or verification fields"):
+            HfDataset.from_hub(REPO, cache_dir=tmp_path / "cache")
+        with pytest.raises(DataError, match="conflicting FPM declarations"):
+            HfDataset.from_local(unified, revision=REVISION, repo_id=REPO)
+    else:
+        assert report.ok, report.findings
+        hub = HfDataset.from_hub(REPO, cache_dir=tmp_path / "cache")
+        local = HfDataset.from_local(unified, revision=REVISION, repo_id=REPO)
+        assert _signature(local.measurement_case(CONFIGURATION_PATH)) == _signature(
+            hub.measurement_case(CONFIGURATION_PATH)
+        )
+
+
 @pytest.mark.parametrize("conflict", [False, True])
 @pytest.mark.parametrize("logical", [False, True])
 def test_envelope_and_leaf_must_agree_on_the_library_digest(tmp_path: Path, conflict: bool, logical: bool) -> None:
