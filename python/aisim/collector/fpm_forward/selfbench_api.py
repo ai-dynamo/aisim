@@ -104,6 +104,11 @@ class Infrastructure(NamedTuple):
     layout: FpmLayout
     # The executor of the plan: ``kubernetes`` or ``slurm``.
     executor: str
+    # Whether the plan of the cell measures power. It is true for every cell of such a plan, also for a smoke
+    # start, whose request asks for no power window: a backend whose image must be able to measure the window
+    # checks it in the preflight of every start. The one cell it is false for is a cell whose deployment
+    # inputs switch on an adapter of Dynamo's vLLM worker that has no power window.
+    power_required: bool = False
 
 
 class Launch(NamedTuple):
@@ -142,12 +147,14 @@ class CellEvidence(NamedTuple):
     # The release of the backend's distribution that the provenance file of the pod records as installed.
     runtime_version: str
     # What the caller holds of the plan of the cell. None stands for what a caller without a plan cannot say:
-    # the hash of the plan, the attempt, whether the planner takes the model for one with expert layers, and
-    # where the points of a cell come from (``native_artifact.plan_points_source``).
+    # the hash of the plan, the attempt, whether the planner takes the model for one with expert layers,
+    # where the points of a cell come from (``native_artifact.plan_points_source``), and whether the plan
+    # measures power.
     plan_sha256: str | None
     attempt_id: str | None
     has_expert_layers: bool | None
     points: SglangPointsSource | None
+    measures_power: bool | None = None
 
 
 class PublishedMeasurement(NamedTuple):
@@ -175,6 +182,15 @@ class Backend(Protocol):
     point_generation: PointGeneration
     # Whether a plan measures the power of each point when the operator does not say.
     power_by_default: bool
+    # The measurement policy of the rows of a publication that carries power: the one name every row and the
+    # sidecar of such a publication hold, and the name ``published_measurement`` gives for a collection that
+    # carries power (``NativeCollection.powered``). None for a backend that measures no power, whose
+    # collections with power are refused when they are published.
+    power_measurement_policy: str | None
+    # The key of the resolved configuration of a cell that holds True for an engine that ran without graphs, by
+    # its dotted path (database.py ``_observed_backend_markers``). A plan without graphs (--fpm-enforce-eager)
+    # expects it in the configuration every cell leaves.
+    eager_marker: str
     # Whether the pure TP layout is planned for a model with expert layers.
     moe_pure_tp: bool
 

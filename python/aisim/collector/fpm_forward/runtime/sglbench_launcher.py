@@ -1390,6 +1390,27 @@ def _check_dp_attention(view: object, experts: dict) -> None:
         )
 
 
+def _hold_to_the_experts_of_the_pod(request: dict, experts: dict, field: str, value: object) -> None:
+    """Ask one row of the capability table once more with the expert layers the pod found, and end the run
+    as rejected when the row refuses ``value``.
+
+    The request was held to the table with the expert layers it names itself (``_request_problem``). A row
+    that depends on them decides again here, for a model whose expert layers only the pod finds. The text of
+    the refusal is the row's, with the expert keys of the model config.
+    """
+    layout = request["target"]["layout"]
+    facts = contract.capability_facts(
+        ranks=layout["dp"],
+        nodes=layout["nodes"],
+        has_expert_layers=bool(experts),
+        power_window=request["measurement"]["power_window_seconds"] is not None,
+    )
+    refusal = contract.capability_refusal(rules.capabilities(), field, value, facts)
+    if refusal is not None:
+        found = ", ".join(f"{key}={_shown(value)}" for key, value in experts.items())
+        raise _rejected(f"{refusal} (the pod found {found} in the model config)" if found else refusal)
+
+
 def _is_text_run(request: dict, experts: dict) -> bool:
     """Whether the prompts of this run are dataset text.
 
@@ -1410,12 +1431,7 @@ def _is_text_run(request: dict, experts: dict) -> bool:
     word = request["content"]["source"]
     if word == contract.AUTO:
         return bool(experts)
-    layout = request["target"]["layout"]
-    facts = contract.capability_facts(ranks=layout["dp"], nodes=layout["nodes"], has_expert_layers=bool(experts))
-    refusal = contract.capability_refusal(rules.capabilities(), "content.source", word, facts)
-    if refusal is not None:
-        found = ", ".join(f"{key}={_shown(value)}" for key, value in experts.items())
-        raise _rejected(f"{refusal} (the pod found {found} in the model config)" if found else refusal)
+    _hold_to_the_experts_of_the_pod(request, experts, "content.source", word)
     return word == contract.CONTENT_DATASET_TEXT
 
 
@@ -2312,10 +2328,21 @@ def main(argv: list[str] | None = None) -> int:
                 raise _rejected(problem)
             os.makedirs(recorder_dir)
             os.environ[recorder.ENV_RECORDER_DIR] = recorder_dir
+            # The recorder of every scheduler process reads the energy counters of the GPUs in a run whose
+            # request asks for a power window, and in no other run, whatever the pod had set.
+            if request["measurement"]["power_window_seconds"] is None:
+                os.environ.pop(recorder.ENV_POWER, None)
+            else:
+                os.environ[recorder.ENV_POWER] = "1"
 
             server_args, view, experts, version = _start_up_checks(
                 request, document, engine_argv, os.environ, parts, checks
             )
+            # A power window is measured for a model without expert layers (sglbench_rules.py, the note on
+            # power). The row decided on the request's own word for the model; it decides once more on what
+            # the pod found, so a run with a window ends here for a model whose expert layers only the pod
+            # finds.
+            _hold_to_the_experts_of_the_pod(request, experts, "target.model.has_expert_layers", bool(experts))
             text_run = _is_text_run(request, experts)
             # From here on the run knows its content source, so that a text run that is refused for its layout
             # or fails on its dataset, before any prompt exists, is still written as a text run.

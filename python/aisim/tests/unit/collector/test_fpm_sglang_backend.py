@@ -42,7 +42,7 @@ from collector.fpm_forward.selfbench_api import REQUEST_FILENAME, Infrastructure
 from collector.fpm_forward.selfbench_registry import selfbench_backend
 from collector.fpm_forward.types import ParallelTopology
 
-from aisim.fpm_contract import FpmLaunchSpec, FpmLayout
+from aisim.fpm_contract import FPM_POWER_WINDOW_FLAG, FpmLaunchSpec, FpmLayout
 
 from ._results_dir import redirect_results_dir
 from .test_fpm_selfbench_contract import RUNTIME
@@ -117,7 +117,10 @@ SGLANG_FLAGS = {
     "--chunked-prefill-size",
     "--max-prefill-tokens",
     "--max-running-requests",
+    "--disable-cuda-graph",
 }
+# The flag of a cell whose request asks for a power window, which runs without graphs.
+POWER_FLAGS = {"--disable-cuda-graph"}
 # What the launcher refuses when it is switched on or is not 1 (sglbench_launcher.py ``_RESOLVED_CHECKS``; the
 # overlap schedule is refused from the recorder headers, sglbench_driver.py), with SGLang's aliases.
 REFUSED_BY_THE_LAUNCHER = {
@@ -502,7 +505,7 @@ def test_reference_cell_request_and_launch(tmp_path, monkeypatch, name, phase):
     argv = f"{engine} {token_budget}".split() if phase == "prefill" else engine.split()
     command = (*LAUNCHER.split(), *REQUEST.split(), *argv)
     assert launch.engine_argv == tuple(argv)
-    assert set(_flags(argv)) <= SGLANG_FLAGS
+    assert set(_flags(argv)) <= SGLANG_FLAGS - POWER_FLAGS
     # The launcher's own reader of its command line takes the command and hands SGLang's parser the arguments.
     assert launcher._read_command_line(list(command[2:])) == (f"/tmp/fpm-bench/{REQUEST_FILENAME}", argv)
     # The gate waits for the time budget of the request, the headroom and the last point with a full retry.
@@ -788,7 +791,7 @@ NEW_TOKEN_CAP = "workload.points.caps.prefill_new_token_samples"
 TOKEN_BUDGET_FIELD = "engine.limits.max_num_batched_tokens"
 
 
-def test_the_table_of_the_collectors_flags_is_closed_over_seventeen_flags():
+def test_the_table_of_the_collectors_flags_is_closed_over_eighteen_flags():
     table = sglang_backend._COLLECTOR_FLAGS
 
     to_a_field = {flag: row.field for flag, row in table.items() if row.field is not None}
@@ -797,6 +800,7 @@ def test_the_table_of_the_collectors_flags_is_closed_over_seventeen_flags():
         "--benchmark-warmup-iterations": "measurement.warmup_iterations",
         "--max-model-len": "engine.limits.context_length",
         "--benchmark-points-file": "workload.points.source",
+        "--enforce-eager": "engine.graphs.policy",
         "--prefill-max-new-token-samples": NEW_TOKEN_CAP,
         "--prefill-max-kv-read-token-samples": "workload.points.caps.prefill_cached_token_samples",
         "--prefix-max-batch-size-samples": "workload.points.caps.prefill_batch_size_samples",
@@ -806,13 +810,19 @@ def test_the_table_of_the_collectors_flags_is_closed_over_seventeen_flags():
         "--max-num-seqs": "engine.limits.max_num_seqs",
     }
     assert set(to_a_field.values()) <= set(contract.REQUEST_FIELDS)
+    # One switch gives the request a word: a plan without graphs.
+    with_a_word = {flag: row.constant for flag, row in table.items() if row.field is not None and not row.takes_value}
+    assert with_a_word == {"--enforce-eager": "disabled"}
+    # The power window of a cell is no flag of the table: the host takes it out of the list before the
+    # backend reads it.
+    assert FPM_POWER_WINDOW_FLAG not in table
     # The flags that give a request nothing: the collector's deadline, whose value is held, and what starts
     # vLLM's workers, logs its requests and switches its scheduling and its prefix cache.
     with_a_value = {flag for flag, row in table.items() if row.field is None and row.takes_value}
     assert with_a_value == {"--benchmark-timeout", "--distributed-executor-backend", "--distributed-timeout-seconds"}
-    switches = {flag for flag, row in table.items() if not row.takes_value}
+    switches = {flag for flag, row in table.items() if row.field is None and not row.takes_value}
     assert switches == {"--no-enable-log-requests", "--no-async-scheduling", "--no-enable-prefix-caching"}
-    assert len(table) == len(to_a_field) + len(with_a_value) + len(switches) == 17
+    assert len(table) == len(to_a_field) + len(with_a_value) + len(switches) == 18
     # Only the deadline is checked without a field.
     assert [flag for flag in with_a_value if table[flag].value is not None] == ["--benchmark-timeout"]
 
@@ -835,6 +845,8 @@ def test_every_row_of_the_table_in_one_list():
         "engine.limits.context_length": 4096,
         # The list holds a points file, so the points of the cell are those of the file.
         "workload.points.source": "manifest",
+        # The list holds the switch of a plan without graphs.
+        "engine.graphs.policy": "disabled",
         NEW_TOKEN_CAP: 7,
         "workload.points.caps.prefill_cached_token_samples": 7,
         "workload.points.caps.prefill_batch_size_samples": 7,
@@ -923,9 +935,12 @@ def test_reading_of_single_flags(flags, expected):
         ("--benchmark-timeout 7200", "the vLLM flag --benchmark-timeout has no SGLang translation"),
         # What the runner adds for a vLLM cell with memory or execution observation, or with a runtime probe.
         ("--worker-cls fpm_memory_worker.FpmExecutionWorker", "the vLLM flag --worker-cls has no SGLang translation"),
-        # A run without graphs and an explicit capture list: the launcher has nothing to answer them with.
-        ("--enforce-eager", "the vLLM flag --enforce-eager has no SGLang translation"),
+        # An explicit capture list: the launcher has nothing to answer it with. The switch of a plan without
+        # graphs takes no value.
         ("--compilation-config {}", "the vLLM flag --compilation-config has no SGLang translation"),
+        ("--enforce-eager=1", "--enforce-eager takes no value, got '1'"),
+        # The power window is no flag a backend reads: a list that still holds it is refused by its name.
+        (f"{FPM_POWER_WINDOW_FLAG} 2.0", f"the vLLM flag {FPM_POWER_WINDOW_FLAG} has no SGLang translation"),
         # The MoE flags of a vLLM cell.
         ("--kernel-config {}", "the vLLM flag --kernel-config has no SGLang translation"),
         ("--enable-eplb", "the vLLM flag --enable-eplb has no SGLang translation"),
@@ -1028,7 +1043,7 @@ def test_engine_arguments_hold_flags_of_sglang_only(tmp_path, monkeypatch):
     # flag and the request file, and nothing else.
     flags = _flags(launch.engine_argv)
     written = set(flags)
-    assert written == SGLANG_FLAGS and len(flags) == len(written)
+    assert written == SGLANG_FLAGS - POWER_FLAGS and len(flags) == len(written)
     assert launch.spec.engine_command[2:5] == (launcher.REQUEST_FLAG, "/tmp/fpm-bench/request.json", "--")
     assert (sglang_backend._REQUEST_FLAG, sglang_backend._ARGUMENT_SEPARATOR) == (
         launcher.REQUEST_FLAG,
@@ -1093,9 +1108,23 @@ def _declared_arguments(files: list[Path]) -> dict[str, ast.Call | None]:
 
 @pytest.mark.parametrize("version", rules.TESTED_RELEASES)
 def test_sglang_flags_are_declared_at_each_tested_release(version):
-    declared = _declared_arguments(_sglang_field_files(version))
+    files = _sglang_field_files(version)
+    declared = _declared_arguments(files)
 
-    assert sorted(SGLANG_FLAGS - set(declared)) == []
+    assert sorted(SGLANG_FLAGS - POWER_FLAGS - set(declared)) == []
+    # The flag of a run without graphs is no field of the field files: the parser registers it by name
+    # (srt/server_args.py), and its field has no flag of its own.
+    assert "--disable-cuda-graph" not in declared
+    parser = ast.parse((files[0].parents[2] / "server_args.py").read_text())
+    registered = {
+        node.args[0].value
+        for node in ast.walk(parser)
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "attr", None) == "add_argument"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+    }
+    assert sorted(POWER_FLAGS - registered) == []
     # What the launcher refuses is a real flag of that release, so leaving it out is a choice and no accident.
     assert sorted(REFUSED_BY_THE_LAUNCHER - set(declared)) == []
 
@@ -1188,7 +1217,8 @@ def test_render_wants_the_layout_the_generator_places_to_be_the_one_of_the_reque
 @pytest.mark.parametrize(
     ("field", "value", "start"),
     [
-        ("engine.graphs.policy", "disabled", "engine.graphs.policy = disabled is not supported: "),
+        ("engine.graphs.policy", "disabled", "SGLang FPM eager collection is supported only with "),
+        ("measurement.power_window_seconds", 2.0, "SGLang FPM power requires --fpm-enforce-eager and an explicit "),
         ("engine.graphs.policy", "explicit", "SGLang FPM collection requires --fpm-prefill-cudagraph-policy runtime: "),
         (
             "workload.points.caps.prefill_new_token_samples",
@@ -1199,7 +1229,15 @@ def test_render_wants_the_layout_the_generator_places_to_be_the_one_of_the_reque
         ("target.layout.pp", 2, "pipeline parallelism is not supported (pp_size=2)"),
         ("engine.environment", {rules.INPUT_BLOCKER_VARIABLE: "1"}, f"{rules.INPUT_BLOCKER_VARIABLE} must be unset"),
     ],
-    ids=["no-graphs", "explicit-graphs", "cap-below-the-floor", "two-nodes", "pipeline", "blocker-with-one-rank"],
+    ids=[
+        "no-graphs",
+        "power-with-graphs",
+        "explicit-graphs",
+        "cap-below-the-floor",
+        "two-nodes",
+        "pipeline",
+        "blocker-with-one-rank",
+    ],
 )
 def test_render_refuses_what_the_capability_table_refuses_with_the_text_of_the_table(
     tmp_path, monkeypatch, field, value, start
@@ -1213,7 +1251,9 @@ def test_render_refuses_what_the_capability_table_refuses_with_the_text_of_the_t
     # The text is the first refusal of the table, which is what the pod ends such a request with.
     (first, *_others) = contract.request_refusals(BACKEND.capabilities(RELEASE), document)
     assert str(refused.value) == first["message"]
-    assert first["field"] == field and first["message"].startswith(start)
+    # A request with a power window is refused for the first field that is not what a window is measured for.
+    assert first["field"] == ("engine.graphs.policy" if field.startswith("measurement.power") else field)
+    assert first["message"].startswith(start)
 
 
 # ---------------------------------------------------------------------------------------------------------------

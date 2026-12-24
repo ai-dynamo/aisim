@@ -792,9 +792,9 @@ class FPMCollectionOptions:
     enforce_eager: bool = False
     # Request Dynamo's per-point power window (never rendered for smoke runs,
     # which share the formal plan). False preserves legacy saved-plan
-    # identity; fresh CLI plans enable it unless --no-fpm-measure-power, and
-    # never for a backend of the self-benchmark registry whose plans measure
-    # no power (from_args).
+    # identity; fresh CLI plans enable it unless --no-fpm-measure-power. For a
+    # backend of the self-benchmark registry whose plans measure power only
+    # when asked, the option must be given (from_args).
     measure_power: bool = False
     benchmark_points_json: str | None = None
     benchmark_points_sha256: str | None = None
@@ -1156,8 +1156,8 @@ class FPMCollectionOptions:
             points_json, points_sha256 = _freeze_benchmark_points(points_path)
         measure_power = getattr(args, "fpm_measure_power", None)
         # On unless it is switched off, except for a backend of the self-benchmark registry whose plans measure
-        # no power (selfbench_api.py, ``Backend.power_by_default``). Asking for it is carried as True from here,
-        # so that the backend can refuse the request by name when the plan is made (``check_plan_inputs``).
+        # power only when asked (selfbench_api.py, ``Backend.power_by_default``). The backend decides which of
+        # its plans may ask when the plan is made (``check_plan_inputs``, ``check_plan``).
         from .selfbench_registry import selfbench_backend
 
         selfbench = selfbench_backend(getattr(args, "backend", None))
@@ -1371,7 +1371,10 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         "--fpm-enforce-eager",
         action="store_true",
         default=None,
-        help="Disable both CUDA graphs and torch.compile via worker --enforce-eager; included in the frozen plan.",
+        help=(
+            "Freeze eager execution in the plan. vLLM uses worker --enforce-eager to disable CUDA graphs "
+            "and torch.compile. SGLang uses --disable-cuda-graph for opt-in power collection."
+        ),
     )
     group.add_argument(
         "--fpm-measure-power",
@@ -1380,8 +1383,7 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         help=(
             "Measure each point's GPU power over a separate window after its latency sample (Dynamo "
             "--benchmark-power-window-s); on by default, included in the frozen plan, never run by --smoke. "
-            "Off with --backend sglang, whose plans measure no power: the option is refused there, and "
-            "--no-fpm-measure-power changes nothing."
+            "Opt-in with SGLang 0.5.23 for the eager TP2 pilot points."
         ),
     )
     group.add_argument(

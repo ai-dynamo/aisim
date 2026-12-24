@@ -136,21 +136,24 @@ def _request(plan, cell, *, attempt_id: str = FAKE_ATTEMPT_ID) -> dict:
     return selfbench_host.build_request(plan, cell, values, attempt_id=attempt_id)[0]
 
 
-def _collect(root: Path, plan, cell, *, points=None, request=None, edit=None, release=POD_SGLANG_VERSION) -> Path:
+def _collect(
+    root: Path, plan, cell, *, points=None, request=None, edit=None, release=POD_SGLANG_VERSION, **extra
+) -> Path:
     """Write a collected cell of ``plan`` into the cell folder ``root`` and return its pod folder.
 
     The folder gets the request file and the record of the launch of ``request`` (the request of ``cell``
     without one), the provenance file of a pod with the SGLang ``release`` installed, and the result files of a
     complete FAKE run of that request over ``points`` (the points of the phase without them). ``edit`` changes
     the rank results before they are written; the writer refuses what the contract refuses, so a result that
-    the contract refuses is made by ``_edit_file`` afterwards.
+    the contract refuses is made by ``_edit_file`` afterwards. ``extra`` replaces arguments of the builder of
+    a rank result (``_rank_artifacts``), such as the measurements of a run with a power window.
     """
     if request is None:
         request = _request(plan, cell)
     pod = _pod(root, cell, sglang_version=release, request=request)
     phase = cell.workload_kind
     payloads = _rank_artifacts(
-        phase, _points(phase) if points is None else points, dp=cell.topology.dp, request=request
+        phase, _points(phase) if points is None else points, dp=cell.topology.dp, request=request, **extra
     )
     if edit is not None:
         edit(payloads)
@@ -1100,12 +1103,14 @@ def test_a_power_block_in_a_step_record_is_refused(tmp_path):
     def with_a_power_block(result: dict) -> None:
         result["results"][0]["fpms"][0]["power"] = {"FAKE": "the readings of a power window"}
 
-    # The contract validator takes the block as a mapping of any content, in a rank file and in the merged
-    # file, so the files stay one run of the contract.
+    # The request of the cell asks for no power window, so the contract validator refuses a step record that
+    # holds a power block, whatever the block holds.
     _edit_results(pod, with_a_power_block)
     assert "power" in json.loads((pod / "benchmark_merged.json").read_text())["results"][0]["fpms"][0]
 
-    assert _refused(lambda: _validate(plan, cell, root)) == _evidence(cell, pod, "power", rank=0, benchmark_id=1)
+    text = _refused(lambda: _validate(plan, cell, root))
+    assert text.startswith(refusal("contract", cell_id=cell.cell_id, folder=pod, error=""))
+    assert text.endswith("results[0].fpms[0].power: must not be there: the request asks for no power window"), text
 
 
 def _two_rank_results(root: Path, cell) -> tuple[Path, str, list[dict]]:
@@ -1174,23 +1179,17 @@ def test_the_release_and_the_named_time_of_every_rank_result_are_held_by_its_ran
     assert str(refused.value) == refusal("metric", rank=1, found="gpu_time", expected="wall_time")
 
 
-def test_a_power_block_is_refused_in_whichever_rank_row_and_step_record_holds_it(tmp_path):
+def test_the_evidence_check_of_the_backend_holds_nothing_of_a_power_block(tmp_path):
     cell = _stand_in_cell(dp=2)
     root = tmp_path / "cell"
     _pod_folder, _output_path, payloads = _two_rank_results(root, cell)
     BACKEND.validate_evidence(_evidence_of_the_files(root, payloads), cell)
 
-    # The block stands in the second rank alone, in its last row, and in a step record after the first of
-    # that row. A rank file holds one step record a row, so such a result reaches the backend only when it
-    # is handed over directly.
+    # The power block of a step record is the contract validator's and the host's to hold, which hold it for
+    # every backend. Results that reach the evidence check directly are accepted with one.
     rows = payloads[1]["results"]
-    assert len(rows) > 1 and all(len(row["fpms"]) == 1 for row in rows)
-    record = rows[-1]["fpms"][0]
-    rows[-1]["fpms"].append({**record, "power": {"FAKE": "the readings of a power window"}})
-    with pytest.raises(ValueError) as refused:
-        BACKEND.validate_evidence(_evidence_of_the_files(root, payloads), cell)
-    assert str(refused.value) == refusal("power", rank=1, benchmark_id=rows[-1]["point"]["benchmark_id"])
-    assert rows[-1]["point"]["benchmark_id"] != rows[0]["point"]["benchmark_id"]
+    rows[-1]["fpms"][0]["power"] = {"FAKE": "the readings of a power window"}
+    BACKEND.validate_evidence(_evidence_of_the_files(root, payloads), cell)
 
 
 def test_the_measured_time_of_a_result_is_held_to_the_sum_of_its_rows_within_the_tolerance_of_a_float_sum(tmp_path):
@@ -1718,6 +1717,7 @@ def _campaign(
     smoke: bool = False,
     retry_failed: bool = False,
     publish: bool = False,
+    run=None,
 ):
     """Run the cells of ``plan`` through the cell loop of the runner on a cluster double, or resume the campaign.
 
@@ -1729,8 +1729,9 @@ def _campaign(
     ``results`` the pod leaves a dataset under a name of the pattern of the result files and no result.
 
     ``smoke`` runs the smoke of the plan, ``retry_failed`` starts the failed cells of a resumed campaign again,
-    and ``publish`` publishes the rows of the campaign under ``tmp_path``. Returns the errors of the run, the
-    cells of the checkpoint and the pods.
+    and ``publish`` publishes the rows of the campaign under ``tmp_path``. ``run`` stands for the run of a pod:
+    it is handed the pod, leaves what it likes in its folder and returns the rank results of its run. Returns
+    the errors of the run, the cells of the checkpoint and the pods.
     """
     cells = {cell.cell_id: cell for cell in plan.cells}
     pods = []
@@ -1784,12 +1785,21 @@ def _campaign(
             }
             (self.pod / PROVENANCE_FILENAME).write_text(json.dumps(provenance))
 
+        def _exec(self, _pod, command, *, timeout):
+            # The receipt of the points file of a plan with one: the collector has the pod write it beside its
+            # results before and after the run, once the staged file has the digest of the plan.
+            receipt, target = command[3], command[5]
+            (self.pod / Path(target).name).write_text(json.dumps(json.loads(receipt), sort_keys=True))
+
         def execute(self, _pods, *, timeout_seconds):
             if not results:
                 (self.pod / "benchmark_x.json").write_text(json.dumps([{"FAKE": "a conversation of a dataset"}]))
                 return
             phase = self.cell.workload_kind
-            payloads = _rank_artifacts(phase, _points(phase), dp=self.cell.topology.dp, request=self.request)
+            if run is not None:
+                payloads = run(self)
+            else:
+                payloads = _rank_artifacts(phase, _points(phase), dp=self.cell.topology.dp, request=self.request)
             artifact.write_artifacts(str(self.pod / "benchmark.json"), payloads)
 
         def collect(self, _pods, *, require_benchmark=True):

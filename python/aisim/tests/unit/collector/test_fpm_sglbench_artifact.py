@@ -1244,7 +1244,8 @@ def test_build_fpm_holds_the_observed_counters_to_the_point(observed, error):
         ({"scheduled_requests": {}}, ValueError),
         ({"estimate": {}}, ValueError),
         ({"samples": []}, ValueError),
-        # This producer measures no GPU time and no power, and the contract ties both keys to runs that do.
+        # This producer measures no GPU time, and the contract ties the key to runs that do. The power block
+        # of a record is given by its own argument, not among the extras.
         ({"gpu_time": 0.01}, ValueError),
         ({"power": {}}, ValueError),
         ([("worker_id", "w")], TypeError),
@@ -1276,8 +1277,11 @@ def test_build_measurement_checks_every_fpm_and_orders_the_ranks():
         artifact.build_measurement(point, {0: {**fpms[0], "counter_id": 6}})
     with pytest.raises(ValueError, match=r"benchmark_id=5 rank=0: fpm lacks \['samples'\]"):
         artifact.build_measurement(point, {0: {key: value for key, value in fpms[0].items() if key != "samples"}})
-    with pytest.raises(ValueError, match="benchmark_id=5 rank=0: fpm may not contain"):
-        artifact.build_measurement(point, {0: {**fpms[0], "power": {}}})
+    with pytest.raises(ValueError, match=r"benchmark_id=5 rank=0: fpm may not contain \['gpu_time'\]"):
+        artifact.build_measurement(point, {0: {**fpms[0], "gpu_time": 0.01}})
+    # The power block of a record is the contract validator's to hold: a measurement takes a record with one.
+    with_power = {rank: {**fpm, "power": artifact.unavailable_power("window_short")} for rank, fpm in fpms.items()}
+    assert artifact.build_measurement(point, with_power)["rank_fpms"][0]["power"]["status"] == "unavailable"
     with pytest.raises(TypeError, match="fpm wall_time must be a float"):
         artifact.build_measurement(point, {0: {**fpms[0], "wall_time": 1}})
 
@@ -1966,3 +1970,98 @@ def test_agg_artifact_passes_the_gate_in_agg_mode_and_no_cell(tmp_path, phase):
     )
     # ... and a gate started for one phase refuses it as well.
     assert _gate(written["rank_files"], phase).returncode == GATE_INVALID
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The power window of a point: what the two boundary lines of the leader and the batch lines give
+# ---------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("issue", "reason"),
+    [
+        ("none", None),
+        ("follower_missing", "rank_steps_mismatch"),
+        ("follower_wrong_requests", "rank_steps_mismatch"),
+        ("follower_drift", "latency_drift"),
+        ("follower_no_copy", "latency_evidence_invalid"),
+        ("gpu_mapping", "gpu_mapping_unavailable"),
+        ("counter_reset", "counter_reset"),
+        ("short", "window_short"),
+        ("nvml", "nvml_error"),
+        ("longer_request", "window_short"),
+        ("one_rank_twice", "rank_steps_mismatch"),
+    ],
+)
+def test_a_decode_power_window_needs_the_steps_of_every_tensor_parallel_rank(issue, reason):
+    run = "pw-decode-run"
+    rids = [f"{run}-{slot}" for slot in range(4)]
+    point = {"point_type": "decode", "batch_size": 4}
+    headers = {
+        "leader": {"gpu_uuid": "GPU-a", "ranks": {"attn_tp_rank": 0}},
+        "follower": {"gpu_uuid": "GPU-b", "ranks": {"attn_tp_rank": 1}},
+    }
+    # FAKE: sixteen decode steps of 250 ms on both ranks.
+    batches = {
+        name: [
+            {
+                "forward_iter": i,
+                "mode": "DECODE",
+                "rids": rids[:],
+                "copy_done": True,
+                "out_ts": 0.25 * i,
+                "launch_ts": 0.25 * i - 0.1,
+            }
+            for i in range(1, 17)
+        ]
+        for name in headers
+    }
+
+    def boundary(event, step, energy):
+        return {
+            "event": event,
+            "run": run,
+            "forward_iter": step,
+            "t0": 0.25 * step,
+            "t1": 0.25 * step + 0.0001,
+            "gpus": [{"gpu_uuid": uuid, "energy_mj": energy} for uuid in ("GPU-a", "GPU-b")],
+        }
+
+    # FAKE: the window opens at step 3 and closes at step 13, with 750 J on each GPU between the two.
+    events = [boundary("open", 3, 1500), boundary("close", 13, 751500)]
+    if issue == "follower_missing":
+        batches["follower"].pop(7)
+    if issue == "follower_wrong_requests":
+        batches["follower"][7]["rids"][-1] = "foreign"
+    if issue == "follower_drift":
+        for offset, line in enumerate(batches["follower"][8:], 1):
+            line["out_ts"] += offset * 0.1
+    if issue == "follower_no_copy":
+        batches["follower"][7]["copy_done"] = False
+    if issue == "gpu_mapping":
+        headers["follower"]["gpu_uuid"] = "GPU-c"
+    if issue == "one_rank_twice":
+        # Both logs are of tensor-parallel rank 0: the steps of rank 1 were not recorded.
+        headers["follower"]["ranks"]["attn_tp_rank"] = 0
+    if issue == "counter_reset":
+        events[-1]["gpus"][1]["energy_mj"] = 1000
+    if issue == "short":
+        events[-1].update(t0=2.0, t1=2.0001)
+    if issue == "nvml":
+        events[-1]["error"] = "nvml_error"
+    # The length a window must have is the one the request asks for.
+    minimum = 3.0 if issue == "longer_request" else 2.0
+
+    power, diagnostics = artifact.power_window(
+        point, events, headers, batches, "leader", run, minimum_seconds=minimum, decode_outputs=17
+    )
+
+    assert power["unavailable_reason"] == reason
+    if reason is None:
+        assert power["window_iterations"] == 10
+        assert power["kv_drift_tokens"] == 40
+        assert power["window_s"] == 2.5
+        assert sum(entry["energy_wms"] for entry in power["gpu_energy"]) == 1500000
+        assert len(diagnostics["step_wall_times_by_scheduler"]["follower"]) == 10
+    else:
+        assert power == artifact.unavailable_power(reason)

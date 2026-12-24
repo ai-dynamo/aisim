@@ -1494,15 +1494,25 @@ def test_the_request_fields_are_held_against_the_table_with_the_facts_of_every_c
     # The default presets of a model with expert layers plan cells of one rank and DEP cells of two.
     plan = _plan(tmp_path, "--fpm-time-budget", "600", "--fpm-content", "dataset_text", inputs_of=_moe_plan_inputs)
     assert sorted({cell.topology.dp for cell in plan.cells}) == [1, 2]
-    assert asked == [{"ranks": ranks, "has_expert_layers": True} for _field in range(2) for ranks in (1, 2)]
+    # The first question of every plan is that of its graphs and its points, whose rows depend on whether the
+    # plan measures power alone.
+    of_the_options = {"power_window": False}
+    assert asked == [
+        of_the_options,
+        *(
+            {"ranks": ranks, "has_expert_layers": True, "power_window": False}
+            for _field in range(2)
+            for ranks in (1, 2)
+        ),
+    ]
 
     asked.clear()
     _plan(tmp_path, "--fpm-content-seed", "s1")
-    assert asked == [{"ranks": 1, "has_expert_layers": False}]
-    # Options that ask nothing of the request ask the table nothing about it.
+    assert asked == [of_the_options, {"ranks": 1, "has_expert_layers": False, "power_window": False}]
+    # Options that ask nothing of the request ask the table nothing more.
     asked.clear()
     _plan(tmp_path)
-    assert asked == []
+    assert asked == [of_the_options]
 
 
 def test_the_backend_checks_a_plan_without_options_as_it_does_with_options_that_ask_nothing(tmp_path):
@@ -1525,7 +1535,8 @@ def test_the_backend_checks_a_plan_without_options_as_it_does_with_options_that_
 
 
 def test_an_sglang_plan_asks_for_the_engines_own_graphs_under_either_name(tmp_path):
-    table_text = contract.capability_refusal(_sglang_table(), "engine.graphs.policy", "explicit")
+    without_power = contract.capability_facts()
+    table_text = contract.capability_refusal(_sglang_table(), "engine.graphs.policy", "explicit", without_power)
 
     def refusal(*argv: str) -> str:
         with pytest.raises(ValueError) as refused:
@@ -1538,9 +1549,10 @@ def test_an_sglang_plan_asks_for_the_engines_own_graphs_under_either_name(tmp_pa
         **_plan_inputs(tmp_path, options=_made("--backend", "sglang", "--fpm-prefill-cudagraph-policy", "runtime"))
     )
     assert _plan(tmp_path).sha256 == with_the_alias.sha256 == SGLANG_PLAN_SHA256
-    # A run without graphs is refused by the same rule, with the text of the table for the word a request of
-    # its cells would hold, whatever the policy field of the options holds.
-    without_graphs = contract.capability_refusal(_sglang_table(), "engine.graphs.policy", "disabled")
-    assert without_graphs not in (None, table_text)
+    # A plan without graphs that measures no power is refused by the same rule, with the text of the table
+    # for the word a request of its cells would hold, whatever the policy field of the options holds.
+    without_graphs = contract.capability_refusal(_sglang_table(), "engine.graphs.policy", "disabled", without_power)
+    assert without_graphs.startswith("SGLang FPM eager collection is supported only with --fpm-measure-power")
+    assert without_graphs != table_text
     assert refusal("--fpm-graph-policy", "disabled") == refusal("--fpm-enforce-eager") == without_graphs
     assert refusal("--fpm-graph-policy", "engine", "--fpm-enforce-eager") == without_graphs

@@ -570,8 +570,20 @@ REQUEST_REFUSALS = [
     ),
     (
         {"engine.graphs.policy": "disabled"},
-        "engine.graphs.policy = disabled is not supported: an SGLang run measures with the graphs SGLang "
-        "captures by itself",
+        "SGLang FPM eager collection is supported only with --fpm-measure-power: a plan without CUDA graphs is "
+        "the plan of a power collection; leave --fpm-enforce-eager out, or give --fpm-measure-power with a points "
+        "file",
+    ),
+    # A power window is measured for one layout without graphs: a request of another layout that asks for
+    # one is refused for the first field outside it.
+    (
+        {"measurement.power_window_seconds": 2.0},
+        "SGLang FPM power requires v0.5.23 and dense TP2/DP1: target.layout.tp = 1 is outside what the power "
+        "window was measured for; leave --fpm-measure-power out to collect the cell without power; "
+        "SGLang FPM power requires --fpm-enforce-eager and an explicit points file: engine.graphs.policy = "
+        "engine; give both options, or leave --fpm-measure-power out to collect the cell without power; "
+        "SGLang FPM power requires --fpm-enforce-eager and an explicit points file: workload.points.source = "
+        "generated; give both options, or leave --fpm-measure-power out to collect the cell without power",
     ),
     # A model the request itself says has expert layers; the pod has read no model config yet.
     (
@@ -1884,9 +1896,9 @@ def _process_state(monkeypatch, tmp_path):
     monkeypatch.setattr(launcher.urllib.request, "urlopen", _refuse_the_network)
     monkeypatch.setattr(content, "DEFAULT_DATASET_CACHE_DIR", str(tmp_path / "FAKE-default-cache"))
     # The launcher sets these variables for the life of its process: the first in every launch, the second
-    # in a launch with several attention-DP ranks. Setting and deleting them here makes pytest take the
-    # launcher's values out again after the test.
-    for name in (RECORDER_ENV, BLOCKER_ENV):
+    # in a launch with several attention-DP ranks, the third in a launch whose request asks for a power
+    # window. Setting and deleting them here makes pytest take the launcher's values out again after the test.
+    for name in (RECORDER_ENV, BLOCKER_ENV, recorder.ENV_POWER):
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
     saved = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
@@ -7403,3 +7415,66 @@ def test_a_fault_in_the_pool_note_changes_neither_the_outcome_nor_the_exit_code(
     assert lines[-2:] == [note, f"[sglbench] complete: wrote {launch.rank_path}, {launch.merged_path}"]
     # A note that could not be worked out is no entry of the result.
     assert [entry for entry in on_disk["diagnostics"] if entry["kind"] == POOL_CUT_KIND] == []
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# A request that asks for a power window
+# ---------------------------------------------------------------------------------------------------------------
+
+POWER_MANIFEST = json.dumps(
+    {
+        "schema_version": 3,
+        "prefill": [{"batch_size": 2, "total_prefill_tokens": 64, "total_kv_read_tokens": 0}],
+        "decode": [],
+    }
+)
+POWER_REQUEST = {"measurement.power_window_seconds": 2.0, "engine.graphs.policy": "disabled"}
+
+
+def test_a_request_with_a_power_window_switches_the_recorder_to_its_power_mode(tmp_path, monkeypatch):
+    def prepare(world, _pod_dir):
+        # The FAKE engine of a run without graphs captured none.
+        world.limits = dataclasses.replace(world.limits, decode_graph_sizes=(), prefill_graph_sizes=())
+
+    launch = _launch(
+        tmp_path, monkeypatch, "prefill", tp_size=2, manifest=POWER_MANIFEST, request=POWER_REQUEST, prepare=prepare
+    )
+
+    # The recorder of every scheduler process reads the variable when it starts, and writes the format of a
+    # run with a power window. No energy counter can be read here, so the window of the point is unavailable.
+    assert os.environ[recorder.ENV_POWER] == "1"
+    on_disk = _assert_accepted(launch)
+    assert on_disk["request"]["measurement"]["power_window_seconds"] == 2.0
+    assert on_disk["engine"]["native"]["recorder_format"] == driver.POWER_RECORD_FORMAT
+    assert [row["fpms"][0]["power"]["status"] for row in on_disk["results"]] == ["unavailable"]
+
+
+def test_a_power_window_is_refused_for_a_model_whose_expert_layers_only_the_pod_finds(tmp_path, monkeypatch):
+    def prepare(world, _pod_dir):
+        world.limits = dataclasses.replace(world.limits, decode_graph_sizes=(), prefill_graph_sizes=())
+        world.experts = {"num_experts": 8}
+
+    # The request takes the model for a dense one, so the capability table had nothing to refuse in it.
+    fields = {**POWER_REQUEST, "target.model.has_expert_layers": False, "target.layout.moe_tp": 1}
+    launch = _launch_text(
+        tmp_path, monkeypatch, "prefill", word=None, tp_size=2, manifest=POWER_MANIFEST, request=fields, prepare=prepare
+    )
+
+    refusal = (
+        "SGLang FPM power requires v0.5.23 and dense TP2/DP1: target.model.has_expert_layers = true is outside "
+        "what the power window was measured for; leave --fpm-measure-power out to collect the cell without power "
+        "(the pod found num_experts=8 in the model config)"
+    )
+    on_disk = _assert_failed_before_the_grid(launch, 64, f"rejected: {refusal}")
+    (row,) = _rows(on_disk, "model.has_expert_layers")
+    assert (row["verdict"], row["requested"], row["resolved"]) == ("adjusted", False, True)
+
+
+def test_a_request_without_a_power_window_clears_an_inherited_power_mode(tmp_path, monkeypatch):
+    launch = _launch(tmp_path, monkeypatch, env={recorder.ENV_POWER: "1"})
+
+    assert launch.code == 0
+    assert recorder.ENV_POWER not in os.environ
+    on_disk = _assert_accepted(launch)
+    assert on_disk["engine"]["native"]["recorder_format"] == driver.RECORD_FORMAT
+    assert not [row for row in on_disk["results"] if "power" in row["fpms"][0]]

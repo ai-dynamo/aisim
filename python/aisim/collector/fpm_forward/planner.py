@@ -473,7 +473,12 @@ def _backend_policies(
         expected_markers["config.engine_args.attention_config.backend"] = f"AttentionBackendEnum.{native_attention}"
         expected_markers["config.engine_args.attention_config.indexer_kv_dtype"] = "fp8"
     if options.enforce_eager:
-        expected_markers["config.engine_args.enforce_eager"] = "True"
+        # A backend of the self-benchmark registry names the key its own resolved configuration holds.
+        from .selfbench_registry import selfbench_backend
+
+        selfbench = selfbench_backend(backend)
+        eager_marker = "config.engine_args.enforce_eager" if selfbench is None else selfbench.eager_marker
+        expected_markers[eager_marker] = "True"
     if moe != "auto":
         extra_cli_args += ["--kernel-config", json.dumps({"moe_backend": moe})]
         expected_markers["config.engine_args.kernel_config.moe_backend"] = moe
@@ -1289,7 +1294,9 @@ def build_collection_plan(
     # Eager timing and the shared text corpus belong to DeepSeek V4.1 alone. GLM-5.3-Flash also has an execution
     # identity, but its producer requires the runtime's CUDA graph policy and seeds its own tokens.
     eager_required = capability.architecture == "DeepseekV41ForCausalLM"
-    if options.enforce_eager and not eager_required:
+    # A backend of the self-benchmark registry decides by itself which of its plans run without graphs
+    # (``Backend.check_plan_inputs``, or ``Backend.check_plan`` for a rule that reads the model).
+    if options.enforce_eager and not eager_required and selfbench is None:
         raise ValueError("explicit eager FPM collection is currently qualified only for DeepSeek V4.1")
     # The producer contract of these two models hangs on the execution identity, which comes from the architectures
     # field of config.json. Without it the identity is the legacy one, and the reader would skip the contract.

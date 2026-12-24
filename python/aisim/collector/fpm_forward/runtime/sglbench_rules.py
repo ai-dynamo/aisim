@@ -304,15 +304,12 @@ _GRAPH_POLICY_EXPLICIT_TEXT = (
     "SGLang FPM collection requires --fpm-prefill-cudagraph-policy runtime: an explicit capture list is a vLLM "
     "list, and SGLang captures its own sizes, which the launcher reads from the engine"
 )
-# Planning meets the same two things (collector/fpm_forward/sglang_backend.py ``check_plan_inputs``). A list
-# of sizes is refused there with another text, by the vLLM option that gives it,
-# --fpm-cudagraph-capture-sizes ("<option> is a vLLM engine setting and is not supported with --backend
-# sglang"). A run without graphs is --fpm-enforce-eager in the options of a plan: its word is ``disabled``
-# whatever the policy field holds (collector/fpm_forward/config.py ``graph_policy_word``), and the plan is
-# refused with the first text below. The wording of the two texts below is this module's own.
-_GRAPH_POLICY_DISABLED_TEXT = (
-    "{field} = {value} is not supported: an SGLang run measures with the graphs SGLang captures by itself"
-)
+# Planning meets the same things (collector/fpm_forward/sglang_backend.py ``check_plan_inputs``). A list of
+# sizes is refused there with another text, by the vLLM option that gives it, --fpm-cudagraph-capture-sizes
+# ("<option> is a vLLM engine setting and is not supported with --backend sglang"). A run without graphs is
+# --fpm-enforce-eager in the options of a plan: its word is ``disabled`` whatever the policy field holds
+# (collector/fpm_forward/config.py ``graph_policy_word``). It is the run of a plan that measures power, and of
+# no other plan (``_EAGER_WITHOUT_POWER_TEXT``, ``_POWER_EAGER_TEXT``).
 _GRAPH_SIZES_TEXT = (
     "{field} = {value} is not supported: SGLang captures its own sizes, which the launcher reads from the engine"
 )
@@ -381,11 +378,49 @@ _DECODE_REPEATS_TEXT = (
     + str(len(sglbench_artifact.DECODE_KEPT_STEP_INDICES))
     + " are kept"
 )
-# A plan is refused with this text as well (collector/fpm_forward/sglang_backend.py ``check_plan_inputs``).
-_POWER_TEXT = (
-    "--fpm-measure-power is not supported with --backend sglang: the launcher has no power window, so an "
-    "SGLang plan measures no power and its rows carry no power_w; leave the option out"
+# Power. An SGLang run measures the power of a point in a window that follows the latency samples of the point
+# (sglbench_driver.py ``_measure_power``). The window has run for one layout at one release, with graphs off and
+# with the points of a file, and the table opens it for that and for nothing else:
+#   - SGLang 0.5.23 (``POWER_RELEASE``);
+#   - a model without expert layers on two GPUs under tensor parallelism, with one attention-DP rank
+#     (``POWER_TENSOR_PARALLEL_SIZE``);
+#   - CUDA graphs off, which is --fpm-enforce-eager in the options of a plan and ``engine.graphs.policy`` =
+#     ``disabled`` in a request;
+#   - the points of a points file, of which the launcher measures the power of two and reports the window of
+#     every other one as unavailable (sglbench_driver.py ``POWER_POINTS``);
+#   - a window of ``POWER_WINDOW_SECONDS`` seconds, the length the collector asks of every backend.
+# Each row below holds for a cell whose request asks for a power window (the fact ``power_window``). A plan is
+# refused with the same texts (collector/fpm_forward/sglang_backend.py ``check_plan_inputs`` and
+# ``check_plan``), and each text says how the plan is made without power.
+#
+# A run without graphs and without a power window is refused, as a request and as a plan: no SGLang run
+# without graphs has been held against a run with them, and a row says nothing of the graphs it was measured
+# with. A plan that measures power has no smoke start that could ask for such a run, because its points are
+# those of a file, which a smoke start refuses (collector/fpm_forward/runner.py ``_cell_points``).
+POWER_RELEASE = "0.5.23"
+POWER_TENSOR_PARALLEL_SIZE = 2
+POWER_WINDOW_SECONDS = 2.0
+_WITHOUT_POWER = "leave --fpm-measure-power out to collect the cell without power"
+_POWER_SCOPE_TEXT = (
+    "SGLang FPM power requires v0.5.23 and dense TP2/DP1: {field} = {value} is outside what the power window "
+    "was measured for; " + _WITHOUT_POWER
 )
+_POWER_EAGER_TEXT = (
+    "SGLang FPM power requires --fpm-enforce-eager and an explicit points file: {field} = {value}; give both "
+    "options, or " + _WITHOUT_POWER
+)
+_EAGER_WITHOUT_POWER_TEXT = (
+    "SGLang FPM eager collection is supported only with --fpm-measure-power: a plan without CUDA graphs is "
+    "the plan of a power collection; leave --fpm-enforce-eager out, or give --fpm-measure-power with a points "
+    "file"
+)
+_POWER_WINDOW_TEXT = (
+    "{field} = {value} is not supported: an SGLang run measures power in a window of "
+    + str(POWER_WINDOW_SECONDS)
+    + " seconds, the length the collector asks for with --fpm-measure-power"
+)
+_WITH_POWER = {"power_window": True}
+_WITHOUT_POWER_WINDOW = {"power_window": False}
 _GC_TEXT = "{field} = {value} is not supported: an SGLang run leaves the garbage collection of the engine as it is"
 _CLOCK_TEXT = "{field} = {value} is not supported: an SGLang run times a step on the clock of the scheduler process"
 _POINT_TIMEOUT_TEXT = "{field} = {value} is not supported: the time limits of an engine call are fixed in an SGLang run"
@@ -434,10 +469,9 @@ _CPU_OBSERVATION_TEXT = (
     "Slurm and nothing shows that the binding held"
 )
 
-# The names of the rules outside the request. A planner asks about the first three with the values of a plan,
-# and a reader of a collected campaign about the others.
+# The names of the rules outside the request. A planner asks about the points file with the values of a plan,
+# and a reader of a collected campaign about the last three. Nothing asks about the first.
 FEATURE_SPECULATIVE_DECODING = "speculative_decoding"  # whether the plan asks for speculative decoding
-FEATURE_POWER = "power"  # whether the plan asks for the power of a point
 FEATURE_POINTS_FILE = "points_file"  # the value of ``points_file_refusal`` for the plan's points file
 FEATURE_CAMPAIGN_READER = "campaign_reader"  # the name of the reader that loads the campaign
 FEATURE_WORKER_OBSERVATION = "worker_observation"  # whether the observations of the workers are required
@@ -470,7 +504,15 @@ CAPABILITIES: dict[str, Any] = {
     "fields": {
         "run.time_budget_seconds": {"minimum": TIME_BUDGET_MINIMUM_SECONDS, "message": _TIME_BUDGET_TEXT},
         "run.stop_grace_seconds": {"values": [contract.DEFAULT_STOP_GRACE_SECONDS], "message": _STOP_GRACE_TEXT},
+        "target.backend_version": {"when": _WITH_POWER, "values": [POWER_RELEASE], "message": _POWER_SCOPE_TEXT},
         "target.model.revision": {"values": [None], "message": _REVISION_TEXT},
+        "target.model.has_expert_layers": {"when": _WITH_POWER, "values": [False], "message": _POWER_SCOPE_TEXT},
+        "target.layout.tp": {
+            "when": _WITH_POWER,
+            "values": [POWER_TENSOR_PARALLEL_SIZE],
+            "message": _POWER_SCOPE_TEXT,
+        },
+        "target.layout.dp": {"when": _WITH_POWER, "values": [1], "message": _POWER_SCOPE_TEXT},
         "target.layout.pp": {"maximum": 1, "message": _PIPELINE_TEXT},
         "target.layout.cp": {"maximum": 1, "message": _CONTEXT_PARALLEL_TEXT},
         "target.layout.nodes": {"maximum": 1, "message": _NODES_TEXT},
@@ -495,9 +537,16 @@ CAPABILITIES: dict[str, Any] = {
             {"when": {"multiple_ranks": True}, "keys": _ENVIRONMENT_KEYS, "message": _VARIABLE_TEXT},
         ],
         "engine.prefix_cache": {"values": [True], "message": _PREFIX_CACHE_TEXT},
+        # The row of a cell with a power window comes first: a plan that measures power under any other
+        # policy is told what such a plan needs, and not to ask for the graphs of the engine.
         "engine.graphs.policy": [
+            {"when": _WITH_POWER, "values": [contract.GRAPHS_DISABLED], "message": _POWER_EAGER_TEXT},
             {"refused_values": [contract.GRAPHS_EXPLICIT], "message": _GRAPH_POLICY_EXPLICIT_TEXT},
-            {"values": [contract.GRAPHS_ENGINE], "message": _GRAPH_POLICY_DISABLED_TEXT},
+            {
+                "when": _WITHOUT_POWER_WINDOW,
+                "refused_values": [contract.GRAPHS_DISABLED],
+                "message": _EAGER_WITHOUT_POWER_TEXT,
+            },
         ],
         "engine.graphs.decode_batch_sizes": {"values": [None], "message": _GRAPH_SIZES_TEXT},
         "engine.graphs.prefill_token_sizes": {"values": [None], "message": _GRAPH_SIZES_TEXT},
@@ -552,6 +601,11 @@ CAPABILITIES: dict[str, Any] = {
             f"workload.points.caps.{name}": {"minimum": _CAP_MINIMUM, "message": text}
             for name, text in _CAP_TEXTS.items()
         },
+        "workload.points.source": {
+            "when": _WITH_POWER,
+            "values": [contract.POINTS_MANIFEST],
+            "message": _POWER_EAGER_TEXT,
+        },
         "workload.imbalanced": {"values": [False], "message": _IMBALANCED_TEXT},
         "content.source": {
             "when": {"has_expert_layers": True},
@@ -561,7 +615,7 @@ CAPABILITIES: dict[str, Any] = {
         "state.prefill_prefix": {"values": [contract.AUTO, contract.STATE_REAL], "message": _STATE_TEXT},
         "state.decode_context": {"values": [contract.AUTO, contract.STATE_REAL], "message": _STATE_TEXT},
         "measurement.decode_repeats": {"values": [None], "message": _DECODE_REPEATS_TEXT},
-        "measurement.power_window_seconds": {"values": [None], "message": _POWER_TEXT},
+        "measurement.power_window_seconds": {"values": [None, POWER_WINDOW_SECONDS], "message": _POWER_WINDOW_TEXT},
         "measurement.gc_policy": {"values": ["default"], "message": _GC_TEXT},
         "measurement.clock": {"refused_values": [contract.CLOCK_GPU], "message": _CLOCK_TEXT},
         "measurement.point_timeout_seconds": {"values": [None], "message": _POINT_TIMEOUT_TEXT},
@@ -580,7 +634,6 @@ CAPABILITIES: dict[str, Any] = {
         # ``_RESOLVED_CHECKS``, the row of ``speculative_algorithm``). The row holds the text for the code
         # that admits a profile.
         FEATURE_SPECULATIVE_DECODING: {"values": [False, None], "message": _SPECULATIVE_TEXT},
-        FEATURE_POWER: {"values": [False, None], "message": _POWER_TEXT},
         FEATURE_POINTS_FILE: {"values": [None], "message": _POINTS_FILE_TEXT},
         FEATURE_CAMPAIGN_READER: {"values": ["repeatability", "readiness"], "message": _CAMPAIGN_READER_TEXT},
         # False says that nothing is required. A reader of a collected cell asks with True, and the text is

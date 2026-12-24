@@ -483,12 +483,13 @@ def test_the_vllm_only_inputs_of_a_plan_are_refused_by_name(tmp_path, inputs, fl
     [
         ({"fpm_prefill_cudagraph_policy": None}, "requires --fpm-prefill-cudagraph-policy runtime"),
         ({"fpm_prefill_cudagraph_policy": "explicit"}, "requires --fpm-prefill-cudagraph-policy runtime"),
-        # A plan without graphs is refused by the rule of the table on the graph policy, with the text for the
-        # word a request of its cells would hold, also beside the engine's own policy.
+        # A plan without graphs that measures no power is refused by a row of the table of its own, also
+        # beside the engine's own policy.
         (
             {"fpm_enforce_eager": True},
-            r"^engine\.graphs\.policy = disabled is not supported: an SGLang run measures with the graphs SGLang "
-            "captures by itself$",
+            "^SGLang FPM eager collection is supported only with --fpm-measure-power: a plan without CUDA graphs "
+            "is the plan of a power collection; leave --fpm-enforce-eager out, or give --fpm-measure-power with a "
+            "points file$",
         ),
         ({"fpm_worker_type": "aggregated", "fpm_cudagraph_mode": "NONE"}, "^--fpm-cudagraph-mode is a vLLM"),
         (
@@ -534,7 +535,7 @@ def test_the_power_option_is_off_by_default_for_sglang_alone(arguments, measured
     assert FPMCollectionOptions.from_args(argparse.Namespace(**values)).measure_power is measured
 
 
-def test_an_sglang_plan_measures_no_power_and_refuses_to_be_asked_for_it(tmp_path):
+def test_an_sglang_plan_measures_no_power_unless_it_is_asked_for_it_without_graphs_and_with_a_points_file(tmp_path):
     plan = build_collection_plan(**_plan_inputs(tmp_path))
     # No power in the plan, so no power window in a cell and the plan identity of a plan without the option.
     assert plan.options.measure_power is False
@@ -543,11 +544,27 @@ def test_an_sglang_plan_measures_no_power_and_refuses_to_be_asked_for_it(tmp_pat
     switched_off = build_collection_plan(**_plan_inputs(tmp_path, options=_options(fpm_measure_power=False)))
     assert switched_off.sha256 == plan.sha256
 
+    # A plan that measures power runs without graphs on the points of a file: each is asked for by name.
+    without = "leave --fpm-measure-power out to collect the cell without power"
     _refused(
         tmp_path,
-        "^--fpm-measure-power is not supported with --backend sglang: the launcher has no power window, so an "
-        "SGLang plan measures no power and its rows carry no power_w; leave the option out$",
+        "^SGLang FPM power requires --fpm-enforce-eager and an explicit points file: "
+        rf"engine\.graphs\.policy = engine; give both options, or {without}$",
         options=_options(fpm_measure_power=True),
+    )
+    # The same under the capture policy a command line has by default: the plan is not sent to the graphs
+    # of the engine first.
+    _refused(
+        tmp_path,
+        "^SGLang FPM power requires --fpm-enforce-eager and an explicit points file: "
+        rf"engine\.graphs\.policy = explicit; give both options, or {without}$",
+        options=_options(fpm_measure_power=True, fpm_prefill_cudagraph_policy="explicit"),
+    )
+    _refused(
+        tmp_path,
+        "^SGLang FPM power requires --fpm-enforce-eager and an explicit points file: "
+        rf"workload\.points\.source = generated; give both options, or {without}$",
+        options=_options(fpm_measure_power=True, fpm_enforce_eager=True),
     )
 
 

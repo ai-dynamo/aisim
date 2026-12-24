@@ -1147,28 +1147,41 @@ RULE_KEYS = (
 )
 
 # The facts of a cell that a rule can ask for in "when". ``capability_facts`` builds them.
-CAPABILITY_FACTS = ("multiple_ranks", "multiple_nodes", "has_expert_layers")
+CAPABILITY_FACTS = ("multiple_ranks", "multiple_nodes", "has_expert_layers", "power_window")
 
 
-def capability_facts(ranks: int = 1, nodes: int = 1, has_expert_layers: bool = False) -> dict[str, Any]:
+def capability_facts(
+    ranks: int = 1, nodes: int = 1, has_expert_layers: bool = False, power_window: bool = False
+) -> dict[str, Any]:
     """The facts of a cell that a capability rule can depend on, from plan values.
 
     ``ranks`` is the number of data-parallel ranks of the cell (``target.layout.dp``), ``nodes`` its number of
-    nodes, ``has_expert_layers`` the classification of its model.
+    nodes, ``has_expert_layers`` the classification of its model, and ``power_window`` whether its request asks
+    for a power window (``measurement.power_window_seconds`` is not null). With the last one a backend can say
+    in its table which cells it measures power for: a rule of another field that holds only for a request
+    with a window, or only for one without.
     """
     _int(ranks, "ranks", minimum=1)
     _int(nodes, "nodes", minimum=1)
     _bool(has_expert_layers, "has_expert_layers")
-    return {"multiple_ranks": ranks > 1, "multiple_nodes": nodes > 1, "has_expert_layers": has_expert_layers}
+    _bool(power_window, "power_window")
+    return {
+        "multiple_ranks": ranks > 1,
+        "multiple_nodes": nodes > 1,
+        "has_expert_layers": has_expert_layers,
+        "power_window": power_window,
+    }
 
 
 def request_facts(request: Any) -> dict[str, Any]:
     """``capability_facts`` of a request document."""
-    target = read_request(request)["target"]
+    read = read_request(request)
+    target = read["target"]
     return capability_facts(
         ranks=target["layout"]["dp"],
         nodes=target["layout"]["nodes"],
         has_expert_layers=target["model"]["has_expert_layers"],
+        power_window=read["measurement"]["power_window_seconds"] is not None,
     )
 
 
@@ -2116,11 +2129,99 @@ def expected_scheduled_requests(point: dict[str, Any]) -> dict[str, int]:
     return dict(zip(SCHEDULED_REQUEST_KEYS, values, strict=True))
 
 
-def _check_fpm(fpm: Any, path: str, point: dict[str, Any], timing: dict[str, Any], numbers: Any, backend: str) -> int:
+# The power block of a step record: what one rank measured in the power window of one point.
+#
+# A request asks for it with ``measurement.power_window_seconds``, the shortest window in seconds. Every
+# step record of a result of such a request holds the block under ``power``, and no step record of any other
+# result does, so whether a result carries power is read from its request alone. The window follows the
+# latency samples of the point and adds none: ``wall_time``, ``samples`` and ``estimate`` say nothing of it.
+#
+#   status              ``measured`` or ``unavailable``. A point whose window could not be measured still has
+#                       its latency; the block then says why it has no power.
+#   unavailable_reason  null when measured, else a word of the backend for the cause.
+#   gpu_energy          measured: one entry for each GPU this rank read, ``{"gpu_uuid": text, "energy_wms":
+#                       number}``, the energy that GPU drew over the window in watt-milliseconds (millijoules),
+#                       above zero, each GPU once. The ranks of a cell together name each of its GPUs once,
+#                       which a reader of all ranks holds. Unavailable: an empty list.
+#   window_s            measured: the length of the window in seconds, at least the length the request asks
+#                       for. Unavailable: null.
+#   window_iterations   measured: the number of steps the window covered, at least 1. Unavailable: null.
+#   kv_drift_tokens     measured: by how many tokens the cached state grew over the window, 0 or more, and 0
+#                       for a prefill point, whose repeats are equal requests. Unavailable: null.
+#   step_wall_times_s   measured: the wall times in seconds of the steps of the window on this rank, or null
+#                       where the backend records none. A reader decides from them whether the latency held
+#                       over the window. Unavailable: null.
+#
+# The power of a point is not in the block: a reader computes it from the blocks of all ranks (the energy of
+# all GPUs over the window and the number of GPUs).
+POWER_MEASURED = "measured"
+POWER_UNAVAILABLE = "unavailable"
+POWER_STATUSES = (POWER_MEASURED, POWER_UNAVAILABLE)
+POWER_KEYS = (
+    "status",
+    "unavailable_reason",
+    "gpu_energy",
+    "window_s",
+    "window_iterations",
+    "kv_drift_tokens",
+    "step_wall_times_s",
+)
+_POWER_WINDOW_KEYS = ("window_s", "window_iterations", "kv_drift_tokens", "step_wall_times_s")
+
+
+def _check_power(power: Any, path: str, point: dict[str, Any], window: float) -> None:
+    """The power block of one step record. ``window`` is the window length the request asks for, in seconds."""
+    block = _mapping(power, path)
+    _keys(block, path, POWER_KEYS)
+    status = _word(block["status"], f"{path}.status", POWER_STATUSES)
+    if status == POWER_UNAVAILABLE:
+        reason = _text(block["unavailable_reason"], f"{path}.unavailable_reason")
+        if not reason.strip():
+            _fail(f"{path}.unavailable_reason", "must not be blank")
+        if block["gpu_energy"] != []:
+            _fail(f"{path}.gpu_energy", "must be an empty list where the status is 'unavailable'")
+        for key in _POWER_WINDOW_KEYS:
+            if block[key] is not None:
+                _fail(f"{path}.{key}", "must be null where the status is 'unavailable'")
+        return
+    if block["unavailable_reason"] is not None:
+        _fail(f"{path}.unavailable_reason", "must be null where the status is 'measured'")
+    energy = _list(block["gpu_energy"], f"{path}.gpu_energy")
+    if not energy:
+        _fail(f"{path}.gpu_energy", "must name at least one GPU where the status is 'measured'")
+    seen: set[str] = set()
+    for index, entry in enumerate(energy):
+        place = f"{path}.gpu_energy[{index}]"
+        _keys(_mapping(entry, place), place, ("gpu_uuid", "energy_wms"))
+        uuid = _text(entry["gpu_uuid"], f"{place}.gpu_uuid")
+        if uuid in seen:
+            _fail(f"{place}.gpu_uuid", f"names the GPU {_shown(uuid)} a second time")
+        seen.add(uuid)
+        _number(entry["energy_wms"], f"{place}.energy_wms", above=0)
+    _number(block["window_s"], f"{path}.window_s", minimum=window)
+    _int(block["window_iterations"], f"{path}.window_iterations", minimum=1)
+    drift = _int(block["kv_drift_tokens"], f"{path}.kv_drift_tokens", minimum=0)
+    if point["point_type"] == PHASE_PREFILL and drift != 0:
+        _fail(f"{path}.kv_drift_tokens", f"must be 0 for a prefill point, got {drift}")
+    if block["step_wall_times_s"] is not None:
+        for index, value in enumerate(_list(block["step_wall_times_s"], f"{path}.step_wall_times_s")):
+            _number(value, f"{path}.step_wall_times_s[{index}]")
+
+
+def _check_fpm(
+    fpm: Any,
+    path: str,
+    point: dict[str, Any],
+    timing: dict[str, Any],
+    numbers: Any,
+    backend: str,
+    power_window: float | None = None,
+) -> int:
     """One step record of one rank for one point. Returns its rank.
 
     Of the two times of the record, the one the run publishes (``timing["metric"]``) is held to the kept
-    samples. The other one is checked as a time and is not held to them.
+    samples. The other one is checked as a time and is not held to them. ``power_window`` is the window
+    length the request asks for: the record holds a power block exactly when it is not None.
     """
     record = _mapping(fpm, path)
     for key in ("counter_id", "dp_rank", "wall_time", "scheduled_requests", "estimate", "samples"):
@@ -2222,8 +2323,16 @@ def _check_fpm(fpm: Any, path: str, point: dict[str, Any], timing: dict[str, Any
         _number(stated_spread, f"{path}.estimate.spread", minimum=0)
         if not math.isclose(stated_spread, spread, rel_tol=1e-9, abs_tol=1e-12):
             _fail(f"{path}.estimate.spread", f"is {stated_spread!r}, the kept samples give {spread!r}")
-    if "power" in record:
-        _mapping(record["power"], f"{path}.power")
+    if power_window is None:
+        if "power" in record:
+            _fail(f"{path}.power", "must not be there: the request asks for no power window")
+    else:
+        if "power" not in record:
+            _fail(
+                f"{path}.power",
+                f"is required: the request asks for a power window of {power_window!r} seconds",
+            )
+        _check_power(record["power"], f"{path}.power", point, power_window)
     return rank
 
 
@@ -2462,7 +2571,15 @@ def validate_result(payload: Any, rules: Any = None) -> None:
         _check_point_id(point, f"{path}.point", seen, expected)
         fpms = _list(row["fpms"], f"{path}.fpms")
         found = [
-            _check_fpm(fpm, f"{path}.fpms[{position}]", point, timing, numbers.get(point["point_type"]), backend)
+            _check_fpm(
+                fpm,
+                f"{path}.fpms[{position}]",
+                point,
+                timing,
+                numbers.get(point["point_type"]),
+                backend,
+                request["measurement"]["power_window_seconds"],
+            )
             for position, fpm in enumerate(fpms)
         ]
         if ranks is None and found and found == sorted(set(found)):

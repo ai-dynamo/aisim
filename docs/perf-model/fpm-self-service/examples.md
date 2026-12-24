@@ -1063,7 +1063,7 @@ export FPM_PARQUET="$FPM_RUN/systems/data/h200_sxm/sglang/$FPM_SGLANG_VERSION/fp
 ```
 
 Expect `backend` `sglang`, `backend_version` equal to `FPM_SGLANG_VERSION`,
-metadata schema 7 and no power: an SGLang plan measures none. The
+and metadata schema 7. This TP1 plan collects latency only. The
 `validate-collection` and `finalize` steps of B4 and B5 do not take an SGLang
 campaign. [E6](#e6-check-readiness-and-repeatability) gives the two collector
 commands that stand in for part of the first. Runtime memory remains unverified

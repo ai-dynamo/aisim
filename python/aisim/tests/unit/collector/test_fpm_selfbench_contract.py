@@ -1264,7 +1264,12 @@ def test_request_refusals_runs_every_field_and_gives_the_text_of_the_one_field_f
         "state.decode_context",
     ]
     facts = contract.request_facts(document)
-    assert facts == {"multiple_ranks": True, "multiple_nodes": False, "has_expert_layers": False}
+    assert facts == {
+        "multiple_ranks": True,
+        "multiple_nodes": False,
+        "has_expert_layers": False,
+        "power_window": False,
+    }
     values = {"run.stop_grace_seconds": 10, "target.model.revision": "v2", "engine.environment": {}}
     values["state.decode_context"] = "synthetic"
     assert refusals == [
@@ -1363,7 +1368,7 @@ def _blocks_of_another_backend(payload):
     payload["protocol"]["ranks"] = {"alignment": "barrier", "release_timeout_seconds": 5}
     payload["results"][0]["point"]["partition"] = [1, 1]
     payload["results"][0]["fpms"][0]["scheduled_requests"]["num_prefill_requests"] = 1
-    payload["results"][0]["fpms"][0] |= {"power": {"watts": 300.0}, "worker_id": "cell-0001-node0"}
+    payload["results"][0]["fpms"][0] |= {"kv_usage": {"blocks": 300.0}, "worker_id": "cell-0001-node0"}
     payload |= {"iteration_groups": [{"group": 1}], "warmup_evidence": {"steps": 5}}
 
 
@@ -2018,7 +2023,7 @@ def _deep_grid_input(payload, value):
 
 
 def _deep_key_of_a_step_record(payload, value):
-    payload["results"][0]["fpms"][0]["power"] = {"deep": value}
+    payload["results"][0]["fpms"][0]["kv_usage"] = {"deep": value}
 
 
 @pytest.mark.parametrize("rules", [None, FakeRules()], ids=["without rules", "with rules"])

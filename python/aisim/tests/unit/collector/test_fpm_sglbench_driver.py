@@ -58,6 +58,7 @@ import itertools
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -75,6 +76,7 @@ import sglbench_artifact as artifact
 import sglbench_content as content
 import sglbench_driver as driver
 import sglbench_grid as grid
+import sglbench_recorder as recorder
 import sglbench_rules as rules
 
 pytestmark = pytest.mark.unit
@@ -373,6 +375,12 @@ class _FakeCall:
 
     @property
     def key(self) -> tuple[int, str, int]:
+        rid = self.rids[0]
+        if rid.startswith(("pw-", "seed-pw-")):
+            # A call of a power window: its seed call, or a call of the window itself.
+            tag = rid.removeprefix("seed-")
+            benchmark_id = int(tag.split("-")[2][len(FAKE_RUN_TAG) :])
+            return benchmark_id, "power_seed" if rid.startswith("seed-") else "power", 0
         parts = content.parse_request_id(self.rids[0])
         return parts["benchmark_id"], parts["stage"], parts["attempt"]
 
@@ -4884,3 +4892,318 @@ def test_the_grid_hook_is_called_once_when_the_grid_is_planned_and_before_any_re
     raising.execute(on_grid=hook)
     assert raising.run.reason == "internal_error: RuntimeError: FAKE hook failure"
     assert (raising.engine.calls, raising.run.exit_code) == ([], 70)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The power window of a point
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _ask_for_power(document: dict) -> None:
+    """Make the request of a FAKE run one that asks for a power window, as SGLang's capability table accepts it:
+    without graphs, with the window length of the collector."""
+    document["measurement"]["power_window_seconds"] = rules.POWER_WINDOW_SECONDS
+    document["engine"]["graphs"] = {"policy": "disabled"}
+
+
+def _power_header(index: int, header: dict) -> dict:
+    """The header of a FAKE scheduler process of a run with a power window: no captured graph, overlap on."""
+    return {
+        **header,
+        "format": driver.POWER_RECORD_FORMAT,
+        "power_mode": True,
+        "enable_overlap": True,
+        "gpu_uuid": f"GPU-{index}",
+        "prefill_graph_sizes": [],
+        "decode_graph_sizes": [],
+    }
+
+
+def _power_limits() -> grid.Limits:
+    return _limits(
+        1,
+        max_req_input_len=16384,
+        max_total_num_tokens=131072,
+        max_prefill_tokens=16384,
+        chunked_prefill_size=16384,
+        prefill_graph_sizes=(),
+        decode_graph_sizes=(),
+    )
+
+
+def _start_with_power(tmp_path: Path, mode: str, points: list[dict], **options) -> _FakeRun:
+    """``_start`` for a run that asks for a power window: two FAKE scheduler processes of one rank, the points
+    of a points file, and no graph."""
+    manifest = {"schema_version": 3, "prefill": [], "decode": [], mode: points}
+    options.setdefault("edit_header", _power_header)
+    return _start(
+        tmp_path,
+        mode,
+        processes=2,
+        limits=_power_limits(),
+        manifest=grid.parse_points_manifest(json.dumps(manifest)),
+        edit_request=_ask_for_power,
+        prefill_graphs_replay=False,
+        **options,
+    )
+
+
+SMALL_PREFILL = [{"batch_size": 2, "total_prefill_tokens": 64, "total_kv_read_tokens": 0}]
+POWER_HEADER_FAULTS = {
+    "format 3": ({"format": 3}, "sched-4100.jsonl: format 3, expected 4"),
+    "no power mode": ({"power_mode": False}, "SGLang power requires eager mode with overlap on (sched-4100.jsonl)"),
+    "no overlap": ({"enable_overlap": False}, "SGLang power requires eager mode with overlap on (sched-4100.jsonl)"),
+    "a prefill graph": (
+        {"prefill_graph_sizes": [64]},
+        "SGLang power requires eager mode with overlap on (sched-4100.jsonl)",
+    ),
+    "a decode graph": (
+        {"decode_graph_sizes": [1]},
+        "SGLang power requires eager mode with overlap on (sched-4100.jsonl)",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", POWER_HEADER_FAULTS)
+def test_a_run_with_a_power_window_requires_format_four_headers_without_graphs_and_with_overlap(tmp_path, name):
+    entries, reason = POWER_HEADER_FAULTS[name]
+    fake = _start_with_power(
+        tmp_path, "prefill", SMALL_PREFILL, edit_header=lambda index, header: _power_header(index, header) | entries
+    )
+
+    _assert_failed_before_the_grid(fake, f"sglang:recorder_header_invalid: {reason}")
+
+
+def test_a_run_with_a_power_window_reports_the_window_of_a_point_outside_the_two_as_unavailable(tmp_path):
+    fake = _start_with_power(tmp_path, "prefill", SMALL_PREFILL)
+
+    assert (fake.run.status, fake.run.reason) == ("complete", None)
+    payload = fake.payload()
+    (row,) = payload["results"]
+    # The point keeps its latency, and its step record says why it has no power. No call was sent for it.
+    assert row["fpms"][0]["wall_time"] == _expected_sample(fake.built.points[0])
+    assert row["fpms"][0]["power"] == artifact.unavailable_power("unsupported_power_point")
+    assert not [call for call in fake.engine.calls if call.key[1].startswith("power")]
+    assert _native(payload)["recorder_format"] == driver.POWER_RECORD_FORMAT == 4
+
+
+@pytest.mark.parametrize("stage", ["power_seed", "power"])
+def test_a_failed_engine_call_of_the_power_window_leaves_the_point_its_latency(tmp_path, stage):
+    fake = _start_with_power(
+        tmp_path, "decode", [{"batch_size": 4, "total_kv_read_tokens": 32768}], faults={(1, stage, 0): "raise"}
+    )
+
+    # The run is complete: the window is no latency sample, and its block says what went wrong.
+    assert (fake.run.status, fake.run.reason) == ("complete", None)
+    (row,) = fake.payload()["results"]
+    assert row["fpms"][0]["wall_time"] == _expected_sample(fake.built.points[0])
+    assert row["fpms"][0]["power"] == artifact.unavailable_power("power_engine_call")
+
+
+def test_a_run_without_a_power_window_refuses_headers_of_the_power_format(tmp_path):
+    fake = _start(tmp_path, edit_header=lambda _index, header: {**header, "format": 4})
+
+    _assert_failed_before_the_grid(fake, "sglang:recorder_header_invalid: sched-4100.jsonl: format 4, expected 3")
+
+
+def test_the_two_points_of_the_power_window_are_those_of_the_tested_run():
+    # Four requests of 2,048 new tokens, and four requests with 8,192 tokens of context: per request, as a
+    # point of the grid holds them.
+    assert set(driver.POWER_POINTS) == {("prefill", 4, 2048, 0), ("decode", 4, 0, 8192)}
+    assert (artifact.POWER_GATE_MIN_STEPS, recorder._POWER_MIN_DECODE_INTERVALS) == (10, 10)
+
+
+@pytest.mark.parametrize("cache_mismatch", [False, True])
+def test_the_decode_power_window_through_the_driver_and_the_recorder(tmp_path, monkeypatch, cache_mismatch):
+    # FAKE TP2 engine: four 8192-token contexts, each decode step exactly 250 ms.
+    monkeypatch.setattr(sys.modules[__name__], "FAKE_DECODE_BASE_TICKS", TICKS_PER_SECOND // 4 - 4)
+    monkeypatch.setattr(sys.modules[__name__], "FAKE_DECODE_STEP_TENTHS", (1,) * 6)
+    fake = _start_with_power(
+        tmp_path,
+        "decode",
+        [{"batch_size": 4, "total_kv_read_tokens": 32768}],
+        execute=False,
+        faults={(1, "power", 0): "cached_off"} if cache_mismatch else None,
+    )
+    # The recorder of the leader, on the FAKE clock, with FAKE counters of 300 W on each of the two GPUs.
+    monkeypatch.setattr(recorder, "time", SimpleNamespace(monotonic=fake.clock.read))
+    monkeypatch.setattr(
+        recorder,
+        "_power_energy_reader",
+        lambda: lambda: [{"gpu_uuid": f"GPU-{i}", "energy_mj": int(fake.clock.read() * 300_000)} for i in range(2)],
+    )
+    window = recorder._PowerWindow()
+    leader = fake.engine.logs[0]
+    write_batch = leader.batch
+
+    def record_power(batch, start):
+        write_batch(batch, start)
+        event = window.observe(
+            mode=batch["mode"], rids=batch["rids"], forward_iter=leader.forward_iter, out_ts=fake.clock.read()
+        )
+        if event is not None:
+            leader.write(event)
+
+    monkeypatch.setattr(leader, "batch", record_power)
+    fake.execute()
+
+    assert (fake.run.status, fake.run.reason) == ("complete", None)
+    payload = fake.payload()
+    (result,) = payload["results"]
+    (fpm,) = result["fpms"]
+    assert fpm["wall_time"] == 0.25
+    power = fpm["power"]
+    if cache_mismatch:
+        assert power == artifact.unavailable_power("decode_cache_mismatch")
+    else:
+        assert (power["status"], power["window_s"], power["window_iterations"]) == ("measured", 2.5, 10)
+        assert power["gpu_energy"] == [{"gpu_uuid": f"GPU-{i}", "energy_wms": 750_000} for i in range(2)]
+        assert power["kv_drift_tokens"] == 40 and power["step_wall_times_s"] == [0.25] * 10
+    # The window is a seed call and one call of the same prompts with a step for each repeat.
+    seed, tagged = [call for call in fake.engine.calls if call.key[1].startswith("power")]
+    assert seed.key[1] == "power_seed" and tagged.key[1] == "power"
+    assert seed.prompts == tagged.prompts and [len(prompt) for prompt in tagged.prompts] == [8189] * 4
+    assert seed.max_new_tokens == 1 and tagged.max_new_tokens == 18
+
+    # The host qualifies the block of the rank as that of a cell on two GPUs: 750 J on each in 2.5 s.
+    from collector.fpm_forward.native_artifact import _point_power_w, _validate_power
+
+    cell = SimpleNamespace(cell_id="fake-cell", topology=SimpleNamespace(total_gpus=2))
+    block = _validate_power(result["point"], power)
+    assert _point_power_w(cell, result["point"], [block]) == (
+        (None, "unavailable") if cache_mismatch else (300.0, "measured")
+    )
+
+
+@pytest.mark.parametrize(
+    ("surplus_ids", "power_first", "retry", "power_shots"),
+    [(1, False, False, 0), (3, False, False, 0), (4, False, False, 1), (9, False, False, 2), (9, True, True, 2)],
+)
+def test_the_prefill_power_window_spends_no_first_token_of_a_latency_call(
+    tmp_path, surplus_ids, power_first, retry, power_shots
+):
+    # 510 points of four requests need 4,095 first tokens, of which eight are the reserve of one re-stage. A
+    # call of the window takes four that are left over, and none when fewer than four are.
+    lengths = [*range(1, 510), 2048]
+    if power_first:
+        lengths = [lengths[-1], *lengths[:-1]]
+    points = [{"batch_size": 4, "total_prefill_tokens": 4 * n, "total_kv_read_tokens": 0} for n in lengths]
+    fake = _start_with_power(
+        tmp_path,
+        "prefill",
+        points,
+        tokens=(TOKEN_LOW, TOKEN_LOW + 4095 + surplus_ids),
+        faults={(510, "meas", 0): "cached_off"} if retry else None,
+    )
+
+    assert (fake.run.status, fake.run.reason) == ("complete", None)
+    payload = fake.payload()
+    assert _native(payload)["first_token_need"]["total"] == 4095
+    assert len(payload["results"]) == 510
+    assert _native(payload)["restaged_points"] == ([510] if retry else [])
+    for point, result in zip(fake.built.points, payload["results"], strict=True):
+        assert result["fpms"][0]["wall_time"] == _expected_sample(point)
+    measured = payload["results"][0 if power_first else -1]["fpms"][0]
+    assert measured["power"] == artifact.unavailable_power("token_range_too_small")
+    assert sum(call.key[1] == "power" for call in fake.engine.calls) == power_shots
+
+
+# The set-up of the energy reader can take longer than the idle gap between two calls and stays outside the window.
+@pytest.mark.parametrize("setup_seconds", [0.0, 0.125, 0.5])
+@pytest.mark.parametrize(("step_seconds", "intervals"), [(1.5, 2), (3.0, 1)])
+def test_a_slow_prefill_window_is_opened_by_three_calls_and_counts_its_intervals(
+    tmp_path, monkeypatch, step_seconds, intervals, setup_seconds
+):
+    fake = _start_with_power(tmp_path, "prefill", SMALL_PREFILL, execute=False)
+    run = fake.run
+    run._leaders = ["leader"]
+    run._followers = ["follower"]
+    run._plan = content.ContentPlan("0", TOKEN_LOW, TOKEN_HIGH)
+    run._first_tokens = {"restage_reserve": 8}
+    run._spare_first_tokens = 100
+    events, batches = [], []
+    headers = {
+        name: {"gpu_uuid": uuid, "ranks": {"attn_tp_rank": rank}}
+        for rank, (name, uuid) in enumerate([("leader", "GPU-a"), ("follower", "GPU-b")])
+    }
+    now = [0.0]
+    monkeypatch.setattr(recorder, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def initialize_energy():
+        now[0] += setup_seconds
+        return lambda: [
+            {"gpu_uuid": header["gpu_uuid"], "energy_mj": int(now[0] * 300_000)} for header in headers.values()
+        ]
+
+    monkeypatch.setattr(recorder, "_power_energy_reader", initialize_energy)
+    window = recorder._PowerWindow()
+    run.logs = SimpleNamespace(
+        poll=lambda: None,
+        forget=lambda: None,
+        faults=[],
+        headers=headers,
+        power_events=lambda _: events,
+        batches=lambda _: batches,
+    )
+
+    def generate(prompts, rids, outputs):
+        step = len(batches) + 1
+        launch = now[0] + 0.125  # FAKE idle between two calls
+        now[0] = launch + step_seconds
+        batch = {
+            "mode": "EXTEND",
+            "forward_iter": step,
+            "rids": rids,
+            "out_ts": now[0],
+            "launch_ts": launch,
+            "copy_done": True,
+            "prefix_lens": [0] * 4,
+            "extend_lens": list(map(len, prompts)),
+            "extend_num_tokens": sum(map(len, prompts)),
+        }
+        batches.append(batch)
+        event = window.observe(mode="EXTEND", rids=rids, forward_iter=step, out_ts=batch["out_ts"])
+        if event is not None:
+            events.append(event)
+        return [
+            {
+                "rid": rid,
+                "prompt_tokens": len(prompt),
+                "cached_tokens": 0,
+                "completion_tokens": outputs,
+                "finish_type": "length",
+                "num_retractions": 0,
+            }
+            for rid, prompt in zip(rids, prompts, strict=True)
+        ]
+
+    point = grid.Point(1, grid.PREFILL, 4, 2048, 0)
+    engine = SimpleNamespace(generate=generate, stop_requested=lambda: False)
+    power, diagnostics = run._measure_power(engine, point, point.as_dict(), step_seconds)
+
+    assert power["status"] == "measured"
+    assert power["window_iterations"] == intervals
+    assert power["window_s"] == intervals * (step_seconds + 0.125)
+    assert diagnostics["idle_s"] == intervals * 0.125
+    assert diagnostics["idle_fraction"] == 0.125 / (step_seconds + 0.125)
+    assert [entry["energy_wms"] / (1000 * power["window_s"]) for entry in power["gpu_energy"]] == [300.0] * 2
+    assert [event["forward_iter"] for event in events] == [3, 3 + intervals]
+
+
+@pytest.mark.parametrize(("version", "leader", "accepted"), [(4, True, True), (4, False, False), (3, True, False)])
+def test_recorder_logs_take_power_lines_from_a_leader_of_the_power_format_alone(tmp_path, version, leader, accepted):
+    name = "sched-123.jsonl"
+    event = {"type": "power", "event": "open", "run": "pw-decode-run", "forward_iter": 3}
+    records = [{"type": "header", "format": version, "leader": leader}, event]
+    (tmp_path / name).write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+
+    logs = driver.RecorderLogs(tmp_path)
+    logs.poll()
+
+    assert logs.power_events(name) == ([event] if accepted else [])
+    assert bool(logs.faults) is not accepted
+    assert logs.batches(name) == []
+    logs.forget()
+    assert logs.power_events(name) == []
+    logs.poll()
+    assert logs.power_events(name) == []

@@ -242,6 +242,19 @@ import sglbench_rules as rules
 # releases a run is taken for are not among these names: the list is ``sglbench_rules.TESTED_RELEASES``, and
 # the facts check holds the release of the headers to it (``BenchmarkRun._check_facts``).
 RECORD_FORMAT = 3
+# The format of the recorder in a run that measures power: the same lines, with the GPU of each scheduler
+# process in its header and the two boundary lines of every power window in the leader log
+# (sglbench_recorder.py ``POWER_RECORD_FORMAT``).
+POWER_RECORD_FORMAT = 4
+# The points whose power window is measured, as (phase, batch size, new tokens and cached tokens of one
+# request): the two points the window has run for (sglbench_rules.py, the note on power). The window of every
+# other point is reported as unavailable, with the word ``unsupported_power_point``.
+POWER_POINTS = frozenset({(grid.PREFILL, 4, 2048, 0), (grid.DECODE, 4, 0, 8192)})
+# A window is planned this much longer than the length the request asks for, so that the time between its two
+# boundary reads reaches that length.
+POWER_WINDOW_MARGIN = 1.25
+# The most engine steps one power window takes.
+POWER_MAX_STEPS = 2000
 RECORDER_CLASS_NAME = "SglbenchRecorderScheduler"
 LOG_FILE_PREFIX = "sched-"
 LOG_FILE_SUFFIX = ".jsonl"
@@ -766,6 +779,7 @@ class RecorderLogs:
         self.headers: dict[str, dict] = {}
         self.faults: list[dict] = []
         self._batches: dict[str, list[dict]] = {}
+        self._power_events: dict[str, list[dict]] = {}
         self._offsets: dict[str, int] = {}
         self._partial: dict[str, bytes] = {}
         self._lines: dict[str, int] = {}
@@ -785,13 +799,20 @@ class RecorderLogs:
         """The kept batch lines of one file, oldest first. The list grows with every poll; do not change it."""
         return self._batches.setdefault(name, [])
 
+    def power_events(self, name: str) -> list[dict]:
+        """The kept power boundary lines of one file, oldest first. Only a leader log of format 4 holds any."""
+        return self._power_events.setdefault(name, [])
+
     def forget(self) -> None:
         """Drop the batch lines read so far, so that a long run does not hold every line of it in memory.
 
-        The lines stay counted: ``seq`` goes on from where it was. Headers and faults are kept.
+        The lines stay counted: ``seq`` goes on from where it was. Headers and faults are kept. The power
+        boundary lines are dropped with the batch lines.
         """
         for lines in self._batches.values():
             lines.clear()
+        for events in self._power_events.values():
+            events.clear()
 
     def _read(self, name: str) -> None:
         offset = self._offsets.get(name, 0)
@@ -834,6 +855,12 @@ class RecorderLogs:
                 self._take_batch(name, number, record)
             else:
                 self._reader_fault(name, number, "a batch line in a file without a header")
+        elif kind == "power":
+            header = self.headers.get(name, {})
+            if header.get("format") == POWER_RECORD_FORMAT and header.get("leader") is True:
+                self.power_events(name).append(record)
+            else:
+                self._reader_fault(name, number, "a power line in a file without a format 4 leader header")
         else:
             self._reader_fault(name, number, f"unknown line type {kind!r}")
 
@@ -1034,6 +1061,8 @@ class BenchmarkRun:
         self._content_seed = self._request["content"]["seed"]
         # Output tokens of the global warm-up; 0 skips it.
         self._warmup_iterations = self._request["measurement"]["warmup_iterations"]
+        # The length of the power window the request asks for, in seconds; None for a run without power.
+        self._power_window = self._request["measurement"]["power_window_seconds"]
         # These raise for a value that no result file and no request id can carry, for every rank.
         for rank in range(self._dp_size):
             artifact.rank_output_path(self._output_path, rank)
@@ -1449,8 +1478,19 @@ class BenchmarkRun:
             raise _Failure(f"{REASON_HEADER}: {len(headers)} recorder headers, expected {expected}: {list(headers)}")
         leaders = []
         for name, header in headers.items():
-            if not _is_int(header.get("format")) or header["format"] != RECORD_FORMAT:
-                raise _Failure(f"{REASON_HEADER}: {name}: format {header.get('format')!r}, expected {RECORD_FORMAT}")
+            record_format = RECORD_FORMAT if self._power_window is None else POWER_RECORD_FORMAT
+            if not _is_int(header.get("format")) or header["format"] != record_format:
+                raise _Failure(f"{REASON_HEADER}: {name}: format {header.get('format')!r}, expected {record_format}")
+            # A power window is measured on steps without a captured graph, launched by overlap scheduling:
+            # the recorder says of each process that it reads the energy counters, that overlap is on and
+            # that the engine captured no graph.
+            if self._power_window is not None and (
+                header.get("power_mode") is not True
+                or header.get("enable_overlap") is not True
+                or header.get("prefill_graph_sizes") != []
+                or header.get("decode_graph_sizes") != []
+            ):
+                raise _Failure(f"{REASON_HEADER}: SGLang power requires eager mode with overlap on ({name})")
             # SGLang logs a class replacement that failed and builds the stock scheduler
             # (srt/plugins/hook_registry.py ``HookRegistry.apply_hooks``), and a plugin that registers later
             # displaces the recorder. The class name in the header is the only sign of either.
@@ -1764,7 +1804,7 @@ class BenchmarkRun:
         return {
             "limits": self._limits.as_dict(),
             "staging": STAGING_ONE_BATCH_CALL if self._dp_size == 1 else STAGING_BALANCED_BATCH_CALL,
-            "recorder_format": RECORD_FORMAT,
+            "recorder_format": RECORD_FORMAT if self._power_window is None else POWER_RECORD_FORMAT,
             "scheduler_processes": len(self.logs.headers),
             "enable_overlap": self._enable_overlap,
             "content": {"issued": None if plan is None else plan.stats(), "pool": pool_facts},
@@ -2774,8 +2814,128 @@ class BenchmarkRun:
                 )
                 for rank, (samples, counters) in enumerate(observed)
             }
+            if self._power_window is not None:
+                # The window follows the latency samples of the point and adds none: each record is built
+                # again from the same samples, with the power block and what was seen beside the window.
+                power, diagnostics = self._measure_power(engine, point, record, rank_fpms[0]["wall_time"])
+                extra = {"worker_id": self._label}
+                if diagnostics:
+                    extra["sglbench_power_window"] = diagnostics
+                rank_fpms = {
+                    rank: artifact.build_fpm(
+                        record, rank, samples, scheduled_requests=counters, extra=extra, power=power
+                    )
+                    for rank, (samples, counters) in enumerate(observed)
+                }
             return artifact.build_measurement(record, rank_fpms)
         raise _Failure(f"{REASON_CACHE}: {miss}")
+
+    def _measure_power(self, engine: object, point: grid.Point, record: dict, latency: float) -> tuple[dict, dict]:
+        """Run the power window of one point after its latency samples and return its power block.
+
+        ``latency`` is the time the point was just measured with, from which the number of steps of the
+        window is planned: enough for the length the request asks for and a margin
+        (``POWER_WINDOW_MARGIN``), at most ``POWER_MAX_STEPS``. The recorder of the leader opens the window
+        on the requests whose ids start with the tag of the window and closes it once the length has passed,
+        reading the energy counter of every GPU at both ends (sglbench_recorder.py).
+
+        A decode window is one call on four requests of the context of the point: a seed call stages the
+        context, and the call of the window runs the steps on it. A prefill window is a row of calls, each of
+        four fresh prompts of the point, until the leader has closed the window. The prompts of those calls
+        take first tokens that the latency calls of the run do not need: the window spends what is left over
+        the reserve for a re-stage, and a run that has none left reports the window as unavailable.
+
+        Returns the block and what was seen beside the window (sglbench_artifact.py ``power_window``). Only
+        the two points of ``POWER_POINTS`` are measured, in a run with one attention-DP rank; every other
+        point gets a block that says unavailable. A failed engine call of the window is no failure of the
+        run: the point keeps its latency, and its block says ``power_engine_call``.
+        """
+        if self._dp_size != 1:
+            return artifact.unavailable_power("unsupported_power_layout"), {}
+        if (point.phase, point.batch_size, point.new_tokens, point.cached_tokens) not in POWER_POINTS:
+            return artifact.unavailable_power("unsupported_power_point"), {}
+        decode = point.phase == grid.DECODE
+        run = f"pw-{point.phase}-{self._run_tag}{point.benchmark_id}"
+        leader = self._leaders[0]
+        repeats = min(POWER_MAX_STEPS, math.ceil(self._power_window * POWER_WINDOW_MARGIN / latency))
+        self._require_no_fault()
+        self._refuse_late_batches()
+        # The requests of the window are no call of the sweep: the check for late batches starts again
+        # with the next call.
+        self._checked = None
+        self.logs.forget()
+
+        def generate(prompts: list[list[int]], tag: str, outputs: int) -> list[dict]:
+            rids = [f"{tag}-{index}" for index in range(len(prompts))]
+            what = f"the power window of benchmark_id={point.benchmark_id}"
+            try:
+                responses = engine.generate(prompts, rids, outputs)
+            except Exception as error:
+                raised = f"{type(error).__name__}: {error}"
+                self._require_no_stop(engine, f"{what}, which raised {raised}")
+                raise _Failure(f"{REASON_ENGINE_CALL}: {raised}") from error
+            self._require_no_stop(engine, what)
+            self._check_responses(rids, prompts, outputs, responses)
+            self.logs.poll()
+            return responses
+
+        outputs = None
+        batch = point.batch_size
+        try:
+            if decode:
+                # The seed call stages the context of the point as the latency call did. The call of the
+                # window then runs the steps: the first ones, which the latency call also ran before its
+                # kept steps, and one for each repeat.
+                prompts = [self._plan.decode_prompt(0, slot, point.cached_tokens) for slot in range(batch)]
+                generate(prompts, f"seed-{run}", _ONE_OUTPUT_TOKEN)
+                outputs = 8 + max(artifact.POWER_GATE_MIN_STEPS, repeats)
+                responses = generate(prompts, run, outputs)
+                cached = grid.expected_cached_tokens(grid.DECODE, point.cached_tokens, self._limits.page_size)
+                if any(response["cached_tokens"] != cached for response in responses):
+                    return artifact.unavailable_power("decode_cache_mismatch"), {}
+            else:
+                # The leader opens its window after the third result of the tag, so three calls come
+                # before the ones that fill the window.
+                reserve = self._first_tokens["restage_reserve"]
+                for shot in range(min(POWER_MAX_STEPS, repeats + 3)):
+                    if self._spare_first_tokens - reserve < batch or self._plan.remaining_zero_cached(0) < batch:
+                        return artifact.unavailable_power("token_range_too_small"), {}
+                    self._spare_first_tokens -= batch
+                    prompts = [self._plan.prefill_prompt(0, slot, 0, point.new_tokens) for slot in range(batch)]
+                    generate(prompts, f"{run}-{shot}", _ONE_OUTPUT_TOKEN)
+                    if any(
+                        line.get("event") == "close" or line.get("error") for line in self.logs.power_events(leader)
+                    ):
+                        break
+
+            events = self.logs.power_events(leader)
+            closed = next((event for event in events if event.get("event") == "close"), None)
+            if closed is not None:
+                # A leader can answer a call before a follower has written the same step.
+                deadline = self._clock() + self.settings.log_wait_seconds
+                while (
+                    any(
+                        not (lines := self.logs.batches(name)) or lines[-1]["forward_iter"] < closed["forward_iter"]
+                        for name in self._followers
+                    )
+                    and self._clock() < deadline
+                ):
+                    self._sleep(POLL_SECONDS)
+                    self.logs.poll()
+            return artifact.power_window(
+                record,
+                events,
+                self.logs.headers,
+                {name: self.logs.batches(name) for name in self.logs.headers},
+                leader,
+                run,
+                minimum_seconds=self._power_window,
+                decode_outputs=outputs,
+            )
+        except _Failure as error:
+            return artifact.unavailable_power("power_engine_call"), {"error": str(error)}
+        finally:
+            self.logs.forget()
 
     @staticmethod
     def _sample(wall_time: float, start: float, end: float) -> dict:

@@ -39,8 +39,10 @@ import copy
 import dataclasses
 import hashlib
 import json
+import logging
 import re
 import shlex
+from collections import Counter
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -58,6 +60,8 @@ from .selfbench_api import (
     OperatorEntry,
 )
 from .selfbench_registry import selfbench_backend
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
@@ -170,6 +174,55 @@ def _policy_keys_not_taken(value: Any, taken: dict[str, Any], name: str = "") ->
     return not_taken
 
 
+def _take_power_window(cell: FPMCell, arguments: Sequence[Any]) -> tuple[list[str], float | None]:
+    """Take the power window out of the collector's argument list of a cell.
+
+    The collector decides from the plan whether a cell measures power, and for how long at least, and writes
+    it as the flag ``aisim.fpm_contract.FPM_POWER_WINDOW_FLAG`` of Dynamo's vLLM worker with the length in
+    seconds (runner.py ``_cell_generator_overrides``): for every cell of a plan that measures power, apart
+    from a smoke start, which measures none, and from a cell whose deployment inputs switch on one of the two
+    adapters of Dynamo's vLLM worker that have no power window. That length is
+    ``measurement.power_window_seconds`` of the
+    request of the cell for every backend, and no backend reads the flag: the list a backend is handed
+    (``Backend.read_collector_flags``) is the list without it.
+
+    Returns the list without the flag and the length, None for a list without the flag. Raises ``ValueError``
+    for a flag that is given twice or whose value is no number of seconds above zero.
+    """
+    from aisim.fpm_contract import FPM_POWER_WINDOW_FLAG
+
+    kept: list[str] = []
+    found: list[str | None] = []
+    words = [str(word) for word in arguments]
+    position = 0
+    while position < len(words):
+        flag, joined, value = words[position].partition("=")
+        position += 1
+        if flag != FPM_POWER_WINDOW_FLAG:
+            kept.append(words[position - 1])
+            continue
+        if not joined:
+            value = None
+            if position < len(words) and not words[position].startswith("--"):
+                value = words[position]
+                position += 1
+        found.append(value)
+    if not found:
+        return kept, None
+    if len(found) > 1:
+        raise ValueError(f"cell {cell.cell_id}: the argument list of the cell gives {FPM_POWER_WINDOW_FLAG} twice")
+    try:
+        window = float("nan") if found[0] is None else float(found[0])
+    except ValueError:
+        window = float("nan")
+    if not (0 < window < float("inf")):
+        raise ValueError(
+            f"cell {cell.cell_id}: {FPM_POWER_WINDOW_FLAG} of the argument list of the cell is {found[0]!r}, and a "
+            "power window is a number of seconds above zero"
+        )
+    return kept, window
+
+
 def _hold_policy_keys(backend: Backend, cell: FPMCell) -> None:
     """Refuse a backend policy of ``cell`` that sets a key the request of a cell does not take
     (``_POLICY_KEYS``), with every such key by its dotted name and no value."""
@@ -206,13 +259,20 @@ def request_values(
     replaced by ``vllm`` for that call only: the phase, the warm-up iterations, the context length, the
     limits of one rank, the caps of the grid and whether the points come from a file are read from the
     argument list it returns (``read_collector_flags`` of the plan's backend), the model path from its
-    ``ServiceConfig`` and the result file from its environment. The base of the call is the archived form
+    ``ServiceConfig`` and the result file from its environment. The power window of the cell is read from
+    that list here, for every backend, and is taken out of the list before the backend reads it
+    (``_take_power_window``): a cell whose list holds none measures no power. The base of the call is the archived form
     of the inputs with a placeholder for each private entry (``_placeholder_base``), and not the inputs
-    resolved from the caller's environment. Nothing that is read from the returned overrides depends on the
-    value of a private entry, so the values are those of the resolved inputs, and they are equal wherever
-    they are derived: for the sampling record of a cell and for the refresh of that record on a resume,
-    neither of which has the caller's values bound, and for both renders of a cell, the one that binds them
-    and the one that does not. A refusal of that call is raised as it is.
+    resolved from the caller's environment. With one exception, nothing that is read from the returned
+    overrides depends on the value of a private entry, so the values are those of the resolved inputs, and
+    they are equal wherever they are derived: for the sampling record of a cell and for the refresh of that
+    record on a resume, neither of which has the caller's values bound, and for both renders of a cell, the
+    one that binds them and the one that does not. The exception is the power window: the collector gives
+    none to a cell whose inputs hold the switch of one of two adapters of Dynamo's vLLM worker with the
+    value 1, and the value of such an entry is private. With the placeholder the cell has a window, and with
+    the bound value it has none, so the render that binds the values refuses the request
+    (``_hold_request_to_cell``). A backend whose plans can measure power refuses such an entry itself, by
+    its name (``Backend.check_deployment``). A refusal of that call is raised as it is.
 
     A value comes from the first of these that gives one: what the backend decides by itself
     (``request_facts`` of the backend); the collector's argument list; a field of the plan that the operator
@@ -249,7 +309,9 @@ def request_values(
     _hold_policy_keys(backend, cell)
     as_vllm = dataclasses.replace(plan, backend="vllm")
     overrides = runner._cell_generator_overrides(as_vllm, cell, _placeholder_base(generator_overrides), smoke=smoke)
-    of_the_list = backend.read_collector_flags(overrides["params"]["agg"]["extra_cli_args"])
+    arguments, power_window = _take_power_window(cell, overrides["params"]["agg"]["extra_cli_args"])
+    of_the_list = backend.read_collector_flags(arguments)
+    of_the_list["measurement.power_window_seconds"] = power_window
     # The text the runner stages as the points file of the cell, and its digest (runner.py ``_stage_points_file``).
     points = runner._cell_points(as_vllm, cell, smoke=smoke)
     from_a_file = of_the_list["workload.points.source"] == selfbench_contract.POINTS_MANIFEST
@@ -560,7 +622,9 @@ def operator_entries(
         _placeholder_base(_without_entries(generator_overrides, retired)),
         smoke=smoke,
     )
-    collector_fields = backend.read_collector_flags(overrides["params"]["agg"]["extra_cli_args"])
+    arguments, power_window = _take_power_window(cell, overrides["params"]["agg"]["extra_cli_args"])
+    collector_fields = backend.read_collector_flags(arguments)
+    collector_fields["measurement.power_window_seconds"] = power_window
 
     def read(values: Mapping[str, str] | None = None) -> EntryReading:
         entries = [*_entries_of(generator_overrides, values), *_entries_of(of_the_policy, policy=True)]
@@ -615,12 +679,14 @@ def _hold_request_to_cell(
 
     ``overrides`` and ``arguments`` are the overrides of the cell and the argument list taken out of them,
     as the render derived them. ``request_values`` reads the same three things of its own call of the
-    collector: the argument list, the model path of the service and the result file. Each must stand in
-    ``request`` with the value this render got, so a request of another cell, of another plan, of other
-    deployment inputs or of another smoke setting is not rendered.
+    collector: the argument list, with the power window of the cell, the model path of the service and the
+    result file. Each must stand in ``request`` with the value this render got, so a request of another
+    cell, of another plan, of other deployment inputs or of another smoke setting is not rendered.
     """
     held = selfbench_contract.read_request(request)
+    arguments, power_window = _take_power_window(cell, arguments)
     given = backend.read_collector_flags(arguments)
+    given["measurement.power_window_seconds"] = power_window
     given["run.cell_id"] = cell.cell_id
     given["run.plan_sha256"] = plan.sha256
     given["run.output_path"] = _output_path(overrides)
@@ -650,11 +716,12 @@ def _startup_environment(
 
     It is the startup check of a cell outside the registry (runner.py ``_public_startup_overrides``), with
     two differences. The collector derives the entries again as those of a vLLM cell, as
-    ``request_values`` does. And three entries that it derives for every cell are not looked for in the
-    frozen request: the two warm-up defaults (config.py ``FPM_KV_WARMUP_DEFAULTS``) and the result file of
-    the cell (``aisim.fpm_contract.FPM_ENGINE_BENCHMARK_OUTPUT_ENV``). ``render_cell`` takes them out of what
-    the Generator is sent, so they are taken out of the derived entries here, and the result holds none of
-    them: the gate reads the result file from ``fpm_env.sh``.
+    ``request_values`` does. And four entries that it derives are not looked for in the frozen request: the
+    two warm-up defaults (config.py ``FPM_KV_WARMUP_DEFAULTS``), the result file of the cell
+    (``aisim.fpm_contract.FPM_ENGINE_BENCHMARK_OUTPUT_ENV``) and the mark of a plan that measures power
+    (runner.py ``POWER_WINDOW_REQUIRED_ENV``). ``render_cell`` takes them out of what the Generator is sent,
+    so they are taken out of the derived entries here, and the result holds none of them: the gate reads the
+    result file from ``fpm_env.sh``.
 
     Raises ``ValueError`` with the texts of that check: for a frozen request that changed after it was
     written, for a declared control that is archived by reference, and for a derived entry that the frozen
@@ -680,7 +747,9 @@ def _startup_environment(
     exports = []
     for item in generated["K8sConfig"]["extra_env"]:
         name, value = item["name"], item["value"]
-        if name in private or name in FPM_KV_WARMUP_DEFAULTS or name == FPM_ENGINE_BENCHMARK_OUTPUT_ENV:
+        if name in private or name in FPM_KV_WARMUP_DEFAULTS:
+            continue
+        if name in (FPM_ENGINE_BENCHMARK_OUTPUT_ENV, runner.POWER_WINDOW_REQUIRED_ENV):
             continue
         recorded = saved.get(name)
         if recorded is None or (
@@ -783,12 +852,15 @@ def render_cell(
 
     The steps keep what that render protects. The deployment inputs are refused by the backend before
     anything is written. The collector derives the overrides of the cell as those of a vLLM cell, and the
-    render takes out of them the argument list, which the request stands for, and three entries of the
-    environment, which are retired names that the pod does not read: the two warm-up defaults
+    render takes out of them the argument list, which the request stands for, and four entries of the
+    environment. Three are retired names that the pod does not read: the two warm-up defaults
     (config.py ``FPM_KV_WARMUP_DEFAULTS``) and the result file of the cell
     (``aisim.fpm_contract.FPM_ENGINE_BENCHMARK_OUTPUT_ENV``). So neither ``run.sh`` nor the frozen request
     of the Generator names the result file; the request and ``fpm_env.sh`` do, with the one path of the
-    launch. The request must hold what the argument list gives and the path of that entry, which is read
+    launch. The fourth is the mark the collector sets for every cell of a plan that measures power, a smoke
+    start included (runner.py ``POWER_WINDOW_REQUIRED_ENV``): the backend is told of it
+    (``Infrastructure.power_required``) and decides what its pod is given. The request must hold what the
+    argument list gives and the path of that entry, which is read
     before the entry is taken out (``_hold_request_to_cell``). A private entry reaches no file: it
     is taken out before the Generator is called, and the ``run.sh`` the Generator wrote must not overwrite
     it. ``generator-request.json`` holds what the Generator was sent, with a digest reference for each
@@ -834,8 +906,12 @@ def render_cell(
     # deployment inputs, and every other word is refused (``operator_entries``), so the two names here are
     # the collector's own. The result file of the cell: the request and the launch carry its path, which
     # ``_hold_request_to_cell`` has read from the entry above, and ``operator_entries`` refuses an entry of
-    # the operator under its name before the settings of the cell are derived.
-    not_sent = {*FPM_KV_WARMUP_DEFAULTS, FPM_ENGINE_BENCHMARK_OUTPUT_ENV}
+    # the operator under its name before the settings of the cell are derived. The mark of a plan that
+    # measures power is the collector's own as well, which refuses an entry under its name: the render of the
+    # backend is told that the plan measures power, and the pod gets what the backend's launch gives it.
+    power_mark = runner.POWER_WINDOW_REQUIRED_ENV
+    power_required = any(item["name"] == power_mark for item in overrides["K8sConfig"]["extra_env"])
+    not_sent = {*FPM_KV_WARMUP_DEFAULTS, FPM_ENGINE_BENCHMARK_OUTPUT_ENV, power_mark}
     environment = [item for item in overrides["K8sConfig"]["extra_env"] if item["name"] not in not_sent]
     # Private entries are omitted before generating any Pod, script or staged file. Their values are kept
     # solely for the worker process.
@@ -866,7 +942,10 @@ def render_cell(
     )
     executor = getattr(plan.options, "executor", "kubernetes")
     launch = backend.render(
-        request, Infrastructure(staging_dir=runner.REMOTE_WORKDIR, layout=layout, executor=executor)
+        request,
+        Infrastructure(
+            staging_dir=runner.REMOTE_WORKDIR, layout=layout, executor=executor, power_required=power_required
+        ),
     )
 
     # The Generator places the cell as the deployment of the backend that hosts it, with the engine limits
@@ -1003,9 +1082,10 @@ _REFUSALS = {
         "the installed release"
     ),
     "metric": "rank result {rank}: protocol.timing.metric is {found!r}, and the rows of a cell publish {expected!r}",
-    "power": (
-        "rank result {rank}: the step record of point {benchmark_id} holds a power block, and a cell of this "
-        "backend measures no power"
+    "power_window": "the power windows of cell {cell_id} in {folder} are refused: {error}",
+    "no_power_window": (
+        "the plan measures power, and measurement.power_window_seconds of the request is null: the cell "
+        "measured no power window"
     ),
     "measured_seconds": (
         "rank result {rank}: run.measured_seconds is {found!r}, and the largest rank time of each point sums to "
@@ -1256,6 +1336,7 @@ def validate_collection(
     expected_attempt_id: str | None = None,
     expected_moe: bool | None = None,
     expected_points: SglangPointsSource | None = None,
+    expected_power: bool | None = None,
 ) -> NativeCollection:
     """Validate the collected result files of one cell of a registry backend and return its measurements.
 
@@ -1301,13 +1382,28 @@ def validate_collection(
     no input provenance, and the release and the attempt of the provenance file. The time of each rank of
     a point is the one the results name (``protocol.timing.metric``, one name for the ranks of a run, which
     share a clock), and the collection carries that name (``measurement_metric``).
+
+    7. The power of each point, for a cell whose request asks for a power window. The contract has held
+       that every step record of such a cell holds a power block and that no step record of any other cell
+       does, and it has refused a result whose block is not of the shape of the contract, where a collection
+       outside the registry keeps the latency of such a point and drops its power. The blocks of all ranks
+       of a point are then combined by the rules of every collection that measures power
+       (``native_artifact._validate_power`` and ``_point_power_w``): a block is at least the shortest
+       window the collector takes, the ranks together name each GPU of the cell once, they agree on the
+       window, and a decode window holds its latency on every rank. A point whose window a rank reports as
+       unavailable, or whose decode latency drifted, keeps its latency and has no power. The collection
+       says that it carries power (``NativeCollection.powered``), and ``power_w`` of each point is its mean
+       power per GPU in watts or None. One line of the log says for how many points of the cell power was
+       measured and why the others have none.
     """
     from .native_artifact import (
         COLLECTOR_PROVENANCE_FILENAME,
         NativeCollection,
         NativePointMeasurement,
         _InvalidGlmMeasurement,
+        _point_power_w,
         _validate_collector_provenance,
+        _validate_power,
     )
 
     contract = selfbench_contract
@@ -1427,6 +1523,7 @@ def validate_collection(
         attempt_id=expected_attempt_id,
         has_expert_layers=expected_moe,
         points=expected_points,
+        measures_power=expected_power,
     )
     try:
         backend.validate_evidence(evidence, cell)
@@ -1437,9 +1534,23 @@ def validate_collection(
     # the time they publish (``validate_rank_set``).
     rows = payloads[0]["results"]
     metric = payloads[0]["protocol"]["timing"]["metric"]
+    power_window = staged["request"]["measurement"]["power_window_seconds"] is not None
     measurements = []
+    power_statuses: Counter[str] = Counter()
     for index in sorted(range(len(rows)), key=lambda index: rows[index]["point"]["benchmark_id"]):
         point, state = rows[index]["point"], rows[index]["state"]
+        power_w = None
+        if power_window:
+            try:
+                blocks = [
+                    _validate_power(point, payload["results"][index]["fpms"][0].get("power")) for payload in payloads
+                ]
+                power_w, status = _point_power_w(cell, point, blocks)
+            except ValueError as error:
+                raise _InvalidGlmMeasurement(
+                    refusal("power_window", cell_id=cell.cell_id, folder=pod, error=error)
+                ) from error
+            power_statuses[status] += 1
         measurements.append(
             NativePointMeasurement(
                 point=dict(point),
@@ -1447,7 +1558,18 @@ def validate_collection(
                     (rank, float(payload["results"][index]["fpms"][0][metric])) for rank, payload in enumerate(payloads)
                 ),
                 kv_seed_regime=_SEED_REGIMES.get((point["point_type"], state), _SEED_REGIME_NOT_APPLICABLE),
+                power_w=power_w,
             )
+        )
+    if power_statuses:
+        # The line of every collection that measures power (native_artifact.py ``validate_native_collection``).
+        skipped = {status: count for status, count in sorted(power_statuses.items()) if status != "measured"}
+        logger.info(
+            "FPM %s: power measured for %d of %d points (without power: %s)",
+            cell.cell_id,
+            power_statuses.get("measured", 0),
+            len(measurements),
+            ", ".join(f"{count} {status}" for status, count in skipped.items()) or "none",
         )
     kvwarm_meta = None
     if cell.workload_kind == contract.PHASE_DECODE:
@@ -1476,4 +1598,5 @@ def validate_collection(
         artifact_schema_version=contract.RESULT_SCHEMA_VERSION,
         execution_mode=None,
         measurement_metric=metric,
+        power_window=power_window,
     )

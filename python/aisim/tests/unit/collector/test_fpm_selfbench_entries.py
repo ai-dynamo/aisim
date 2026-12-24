@@ -298,7 +298,8 @@ RESULT_FILE = Refused(
 )
 _lines(["DYN_FPM_BENCHMARK_OUTPUT_PATH"], ("/results/benchmark.json", "/elsewhere/benchmark.json", ""), RESULT_FILE)
 POWER_WINDOW = Refused(
-    "the power window must be supplied through --fpm-measure-power", "Remove it; an SGLang plan measures no power"
+    "the power window must be supplied through --fpm-measure-power",
+    "Remove it; --fpm-measure-power of the plan decides whether a cell measures power",
 )
 _lines(["DYN_BENCHMARK_POWER_WINDOW_S"], ("5", ""), POWER_WINDOW)
 

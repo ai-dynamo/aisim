@@ -79,10 +79,12 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import itertools
 import json
 import math
 import os
 import secrets
+import statistics
 from typing import Any
 
 try:
@@ -190,13 +192,14 @@ _SAMPLE_INPUT_KEYS = ("wall_time", "start", "end")
 _MEASUREMENT_KEYS = ("point", "state", "state_method", "rank_fpms")
 _POINT_INT_KEYS = ("benchmark_id", "total_prefill_tokens", "total_kv_read_tokens", "batch_size")
 _POINT_KEYS = ("point_type", *_POINT_INT_KEYS, "sample_reasons")
-# The keys of a step record this module owns, and two it never writes: this producer measures no GPU time
-# and no power. The contract ties ``gpu_time`` to the timing status of a run and carries ``power`` as a shape
-# alone; the collector host refuses a step record of an SGLang cell that holds ``power``
-# (collector/fpm_forward/sglang_backend.py ``SglangBackend.validate_evidence``). A caller may not supply any
-# of them.
+# The keys of a step record this module owns, and one it never writes: this producer measures no GPU time,
+# and the contract ties ``gpu_time`` to the timing status of a run. ``power`` is the power block of the record
+# (selfbench_contract.py ``POWER_KEYS``), which ``build_fpm`` takes by its own argument: a run whose request
+# asks for a power window writes one into every step record, and no other run writes any. A caller may not
+# supply any of them among the evidence keys.
 _FPM_CORE_KEYS = ("counter_id", "dp_rank", "wall_time", "scheduled_requests", "estimate", "samples")
-_FPM_REFUSED_KEYS = ("gpu_time", "power")
+_FPM_REFUSED_KEYS = ("gpu_time",)
+_FPM_REFUSED_EXTRA_KEYS = (*_FPM_REFUSED_KEYS, "power")
 
 
 def _rules() -> Any:
@@ -449,6 +452,7 @@ def build_fpm(
     *,
     scheduled_requests: dict[str, int],
     extra: dict[str, Any] | None = None,
+    power: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One step record: what one rank ran for one point, every raw sample of it, and the value kept.
 
@@ -469,6 +473,10 @@ def build_fpm(
         or ``power``, and must be JSON data without NaN or infinity, with a str for every dict key at every
         depth: a value that cannot be written, or a key that json would have to turn into text, raises here,
         at the point that produced it. A tuple is accepted and is written as a list.
+    power
+        The power block of the record (``power_window`` or ``unavailable_power``), for a run whose request
+        asks for a power window; None for every other run. The contract validator holds its keys when the
+        result is built.
 
     The record holds ``samples[]`` (index, time, basis, start, end; ``graph`` is null: the recorder does not
     say which captured graph ran a batch) and ``estimate``: the method, the indices of the kept samples, their
@@ -522,12 +530,201 @@ def build_fpm(
         "samples": records,
     }
     if extra is not None:
-        refused = [key for key in _require_mapping(extra, "extra") if key in fpm or key in _FPM_REFUSED_KEYS]
+        refused = [key for key in _require_mapping(extra, "extra") if key in fpm or key in _FPM_REFUSED_EXTRA_KEYS]
         if refused:
             raise ValueError(f"extra may not contain the fpm keys {refused}")
         _require_json(extra, "extra")
         fpm.update(copy.deepcopy(extra))
+    if power is not None:
+        _require_json(_require_mapping(power, "power"), "power")
+        fpm["power"] = copy.deepcopy(power)
     return fpm
+
+
+# What a window must hold of the decode steps before its latency is compared, and how far the median of the
+# last steps may lie from the median of the first ones: the numbers of the host's gate on the same steps
+# (collector/fpm_forward/native_artifact.py ``_decode_latency_gate``, with the constants of
+# ``aisim.fpm_contract``, which the pod cannot import).
+POWER_GATE_MIN_STEPS = 10
+POWER_GATE_EDGE_STEPS = 5
+POWER_GATE_MAX_DRIFT = 0.1
+# The scheduler processes of a run that measures power: two, one for each of the two GPUs
+# (sglbench_rules.py, the note on power).
+POWER_SCHEDULER_PROCESSES = 2
+
+
+def unavailable_power(reason: str) -> dict[str, Any]:
+    """The power block of a point whose window was not measured, with the word for the cause."""
+    return {
+        "status": contract.POWER_UNAVAILABLE,
+        "unavailable_reason": reason,
+        "gpu_energy": [],
+        "window_s": None,
+        "window_iterations": None,
+        "kv_drift_tokens": None,
+        "step_wall_times_s": None,
+    }
+
+
+def _window_steps(lines: list[dict], first: int, last: int) -> list[dict]:
+    return [line for line in lines if first <= line["forward_iter"] <= last]
+
+
+def _counter_values(event: dict) -> dict[str, Any]:
+    """The energy counter of every GPU of a boundary line, by GPU; empty when a GPU is named twice."""
+    gpus = event.get("gpus", [])
+    values = {entry["gpu_uuid"]: entry["energy_mj"] for entry in gpus}
+    return values if len(values) == len(gpus) else {}
+
+
+def power_window(
+    point: dict[str, Any],
+    events: list[dict],
+    headers: dict[str, dict],
+    batches: dict[str, list[dict]],
+    leader: str,
+    run: str,
+    *,
+    minimum_seconds: float,
+    decode_outputs: int | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The power block of one point from the two boundary lines of its window, and what was seen beside it.
+
+    ``events`` are the power lines of the leader log (sglbench_recorder.py: an ``open`` and a ``close`` line,
+    each with the energy counter of every GPU and the readings of the leader's clock before and after the
+    counters were read), ``headers`` and ``batches`` the header and the batch lines of every scheduler process
+    by log name, ``leader`` the name of the leader log and ``run`` the tag every request id of the window
+    starts with. ``minimum_seconds`` is the length the request asks for: the time from the end of the opening
+    read to the start of the closing read must be at least that long. ``decode_outputs`` is the number of
+    output tokens of the one call of a decode window.
+
+    The two boundaries are held against the batch log of every scheduler process, and only differences of
+    readings of one process's clock are used. The window counts when every process ran the same steps on the
+    requests of the window alone, each step is the step of the point (the same batch, for a prefill point the
+    same new tokens and no cached token), every step was copied to the host, and for a decode point the
+    latency holds on every process by the gate the host applies to the leader's steps. Anything else gives a
+    block that says unavailable with a word for the cause; the point keeps its latency.
+
+    Returns the block and a mapping of diagnostics, empty for an unavailable block: the time of the window
+    in which no batch ran on the leader (``idle_s``, and as a share of the window), the run tag and the step
+    times of every scheduler process.
+    """
+    events = [event for event in events if event.get("run") == run]
+    if any(event.get("error") for event in events):
+        return unavailable_power("nvml_error"), {}
+    if [event.get("event") for event in events] != ["open", "close"]:
+        return unavailable_power("window_short"), {}
+    opened, closed = events
+    first, last = opened["forward_iter"], closed["forward_iter"]
+    window = closed["t0"] - opened["t0"]
+    boundaries = (opened["t0"], opened["t1"], closed["t0"], closed["t1"])
+    if not all(math.isfinite(stamp) for stamp in boundaries) or tuple(sorted(boundaries)) != boundaries:
+        return unavailable_power("latency_evidence_invalid"), {}
+    if closed["t0"] - opened["t1"] < minimum_seconds or first >= last:
+        return unavailable_power("window_short"), {}
+    processes = list(range(POWER_SCHEDULER_PROCESSES))
+    if sorted(header["ranks"]["attn_tp_rank"] for header in headers.values()) != processes:
+        return unavailable_power("rank_steps_mismatch"), {}
+    uuids = [header.get("gpu_uuid") for header in headers.values()]
+    before, after = _counter_values(opened), _counter_values(closed)
+    if (
+        len(uuids) != POWER_SCHEDULER_PROCESSES
+        or any(not isinstance(uuid, str) or not uuid for uuid in uuids)
+        or len(set(uuids)) != len(uuids)
+        or before.keys() != after.keys()
+        or before.keys() != set(uuids)
+    ):
+        return unavailable_power("gpu_mapping_unavailable"), {}
+    energy = []
+    for uuid, start in before.items():
+        end = after[uuid]
+        if type(start) is not int or type(end) is not int or start < 0 or end == start:
+            return unavailable_power("nvml_error"), {}
+        if end < start:
+            return unavailable_power("counter_reset"), {}
+        energy.append({"gpu_uuid": uuid, "energy_wms": end - start})
+
+    decode = point["point_type"] == contract.PHASE_DECODE
+    lead = _window_steps(batches[leader], first, last)
+    if [line["forward_iter"] for line in lead] != list(range(first, last + 1)):
+        return unavailable_power("rank_steps_mismatch"), {}
+    if opened["t0"] < lead[0]["out_ts"] or closed["t0"] < lead[-1]["out_ts"]:
+        return unavailable_power("latency_evidence_invalid"), {}
+    batch_size = point["batch_size"]
+    expected_ids = [line["rids"] for line in lead]
+    expected_mode = "DECODE" if decode else "EXTEND"
+    if decode:
+        # The engine call was held to its output length and to no retraction. One call gives the context
+        # at which the consecutive steps of the window start.
+        decodes = [line for line in batches[leader] if line["mode"] == "DECODE"]
+        indices = {line["forward_iter"]: index for index, line in enumerate(decodes)}
+        if (
+            decode_outputs is None
+            or len(decodes) != decode_outputs - 1
+            or first not in indices
+            or abs(indices[first] - 3) > 8
+            or any(ids != expected_ids[0] for ids in expected_ids)
+        ):
+            return unavailable_power("shape_changed"), {}
+
+    rank_times = {}
+    for name in headers:
+        lines = _window_steps(batches[name], first, last)
+        if [(line["forward_iter"], line["rids"]) for line in lines] != list(
+            zip(range(first, last + 1), expected_ids, strict=True)
+        ):
+            return unavailable_power("rank_steps_mismatch"), {}
+        if any(
+            line["mode"] != expected_mode
+            or len(line["rids"]) != batch_size
+            or len(set(line["rids"])) != batch_size
+            or not all(rid.startswith(run + "-") for rid in line["rids"])
+            for line in lines
+        ):
+            return unavailable_power("shape_changed"), {}
+        if not decode:
+            fresh = point["total_prefill_tokens"]
+            if any(line["prefix_lens"] != [0] * batch_size for line in lines):
+                return unavailable_power("prefill_cache_mismatch"), {}
+            if any(
+                line["extend_num_tokens"] != fresh or line["extend_lens"] != [fresh // batch_size] * batch_size
+                for line in lines
+            ):
+                return unavailable_power("shape_changed"), {}
+        times = [new["out_ts"] - old["out_ts"] for old, new in itertools.pairwise(lines)]
+        if not all(line["copy_done"] for line in lines) or any(not math.isfinite(time) or time <= 0 for time in times):
+            return unavailable_power("latency_evidence_invalid"), {}
+        if decode:
+            # The host applies this gate to the steps of the block, which are the leader's. It is applied
+            # here to every process, whose clocks the block cannot hold.
+            if len(times) < POWER_GATE_MIN_STEPS:
+                return unavailable_power("latency_evidence_insufficient"), {}
+            initial = statistics.median(times[:POWER_GATE_EDGE_STEPS])
+            final = statistics.median(times[-POWER_GATE_EDGE_STEPS:])
+            drift, bound = abs(final - initial), POWER_GATE_MAX_DRIFT * initial
+            if drift > bound and not math.isclose(drift, bound, rel_tol=1e-9):
+                return unavailable_power("latency_drift"), {}
+        rank_times[name] = times
+
+    idle = sum(
+        max(0, min(new["launch_ts"], closed["t0"]) - max(old["out_ts"], opened["t0"]))
+        for old, new in itertools.pairwise(lead)
+    )
+    block = {
+        "status": contract.POWER_MEASURED,
+        "unavailable_reason": None,
+        "gpu_energy": energy,
+        "window_s": window,
+        "window_iterations": last - first,
+        "kv_drift_tokens": batch_size * (last - first) if decode else 0,
+        "step_wall_times_s": rank_times[leader],
+    }
+    return block, {
+        "idle_s": idle,
+        "idle_fraction": idle / window,
+        "run": run,
+        "step_wall_times_by_scheduler": rank_times,
+    }
 
 
 def _check_fpm(point: dict[str, Any], dp_rank: int, fpm: Any) -> None:

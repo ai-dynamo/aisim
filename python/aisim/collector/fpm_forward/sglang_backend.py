@@ -330,6 +330,11 @@ def _coordinates(points: Any) -> Counter:
     )
 
 
+# The switches of the two adapters of Dynamo's vLLM worker that run without a power window (runner.py
+# ``_cell_generator_overrides``).
+_ADAPTERS_WITHOUT_POWER = ("DYN_FPM_DSV41_REAL_KV", "DYN_FPM_GLM53FLASH_REAL_KV")
+
+
 def _refused(reason: str) -> ValueError:
     """The refusal of one cell, for what no row of the capability table can say."""
     return ValueError(f"SGLang self-benchmark cell refused: {reason}")
@@ -396,6 +401,8 @@ class _Row:
     takes_value: bool = True
     # Checks the value and returns what the request field holds. A row without a field checks the value only.
     value: Callable[[str, str], Any] | None = None
+    # What the request field holds when a flag without a value is given.
+    constant: Any = None
 
 
 def _cap(name: str) -> _Row:
@@ -408,9 +415,11 @@ _DROPPED_SWITCH = _Row(takes_value=False)
 # Every flag the collector's argument list of a cell may hold (``params.agg.extra_cli_args`` of the overrides
 # that runner.py ``_cell_generator_overrides`` returns for the cell as a vLLM cell). A flag that is not here
 # refuses the cell, so a flag the runner or a backend policy adds is never left out of the request unseen;
-# --enforce-eager and --compilation-config are refused that way, because the launcher has nothing to answer
-# them with, and so are the flags of a runtime observer and every MoE flag of a vLLM cell (--kernel-config,
-# --enable-eplb). The list never holds the model, the served name, a parallel size, the KV-cache dtype or the
+# --compilation-config is refused that way, because the launcher has nothing to answer it with, and so are the
+# flags of a runtime observer and every MoE flag of a vLLM cell (--kernel-config, --enable-eplb). The power
+# window of a cell is not in the list a backend reads: the host takes it into the request of the cell
+# (selfbench_host.py ``_take_power_window``). The list never holds the model, the served name, a parallel
+# size, the KV-cache dtype or the
 # memory share: for a vLLM cell the Generator writes those from its own parameters, and the request of an
 # SGLang cell takes them from the plan and the cell (selfbench_host.py ``request_values``).
 _COLLECTOR_FLAGS: dict[str, _Row] = {
@@ -418,6 +427,11 @@ _COLLECTOR_FLAGS: dict[str, _Row] = {
     "--benchmark-warmup-iterations": _Row(field="measurement.warmup_iterations", value=_whole_number),
     "--max-model-len": _Row(field="engine.limits.context_length", value=_context_length),
     _POINTS_FILE_FLAG: _Row(field="workload.points.source", value=_manifest_source),
+    # A plan without graphs (--fpm-enforce-eager). The request says it with the word of the plan's options
+    # (config.py ``graph_policy_word``), which is the same word, and ``render`` writes SGLang's own switch.
+    "--enforce-eager": _Row(
+        field="engine.graphs.policy", takes_value=False, constant=selfbench_contract.GRAPHS_DISABLED
+    ),
     # The five caps the collector can write. The sixth cap of a request, the end of the decode batch axis
     # (``decode_max_batch_size``), has no flag in the list: the cell bounds the batch on the engine.
     _NEW_TOKEN_CAP_FLAG: _cap("prefill_new_token_samples"),
@@ -640,7 +654,8 @@ def _result_file_entry(name: str, _row: _Entry, _value: str | None, _context: _C
 def _power_window_entry(_name: str, _row: _Entry, _value: str | None, _context: _Context) -> _Decision:
     # The words of the collector for a cell of every backend (runner.py ``_cell_generator_overrides``).
     return _entry_refused(
-        "the power window must be supplied through --fpm-measure-power", "Remove it; an SGLang plan measures no power"
+        "the power window must be supplied through --fpm-measure-power",
+        "Remove it; --fpm-measure-power of the plan decides whether a cell measures power",
     )
 
 
@@ -1082,9 +1097,17 @@ class SglangBackend:
         point_admission="sglbench_feasibility_rules",
         precondition="sglang_engine_initialized",
     )
-    # The launcher has no power window, so an SGLang plan measures no power. The option is off unless it is
-    # given, and ``check_plan_inputs`` refuses it when it is given (the deviation note there).
+    # An SGLang plan measures power only when the operator asks for it (--fpm-measure-power): the launcher
+    # measures the power window of two points of one layout at one release, with graphs off (the note on power
+    # at runtime/sglbench_rules.py ``POWER_RELEASE``), and the capability table refuses the option for every
+    # other plan.
     power_by_default = False
+    # The policy of rows with power. AISim's reader of a published table holds the name for this backend
+    # (crates/core/src/perfmodel/perf_database/fpm_forward.rs).
+    power_measurement_policy = "sglbench_single_sample_power_window_v1"
+    # SGLang's resolved argument for a run without graphs, in the dump the launcher writes
+    # (runtime/sglbench_launcher.py ``_dump_resolved_arguments``).
+    eager_marker = "config.server_args.disable_cuda_graph"
     # SGLang has the pure TP layout: with its default expert-parallel size of 1 every tensor-parallel rank holds
     # a slice of every expert, so --tp-size N alone is pure TP (``render``, the note on the expert-parallel
     # size). The DeepSeek-V4.1 profile of capabilities.py (``resolve_model_capability``)
@@ -1161,12 +1184,19 @@ class SglangBackend:
         from .config import graph_policy_word
 
         table = self.capabilities(runtime_version)
+        # The rows of the table that depend on whether a cell measures power are asked with what the plan
+        # says of it (the note on power at runtime/sglbench_rules.py).
+        power = bool(options.measure_power)
+        facts = selfbench_contract.capability_facts(power_window=power)
         # An explicit capture list is a vLLM list, and SGLang captures its own sizes, which the launcher reads
         # from the engine: a plan must ask for the engine's own graphs with --fpm-prefill-cudagraph-policy runtime.
-        # A plan without graphs (--fpm-enforce-eager) is refused by the same rule, with the text of the table
-        # for the word ``disabled``, whatever its policy field holds: the word is the one the request of its
-        # cells would hold (config.py ``graph_policy_word``).
-        _refuse(selfbench_contract.capability_refusal(table, "engine.graphs.policy", graph_policy_word(options)))
+        # The word is the one the request of the plan's cells would hold (config.py ``graph_policy_word``):
+        # ``disabled`` for a plan without graphs (--fpm-enforce-eager), whatever its policy field holds. A
+        # plan that measures power must hold that word and no other plan may, which the same row says: no
+        # SGLang run without graphs has been held against a run with them, and a row says nothing of the
+        # graphs it was measured with.
+        graphs = graph_policy_word(options)
+        _refuse(selfbench_contract.capability_refusal(table, "engine.graphs.policy", graphs, facts))
         for flag, given in (
             ("--fpm-cudagraph-mode", options.cudagraph_mode is not None),
             ("--fpm-cudagraph-capture-sizes", options.cudagraph_capture_sizes is not None),
@@ -1175,19 +1205,24 @@ class SglangBackend:
         ):
             if given:
                 raise ValueError(f"{flag} is a vLLM engine setting and is not supported with --backend sglang")
-        # Deviation note (no power window).
+        # Deviation note (power is measured for two points of one layout, and only when asked for).
         # What differs: a vLLM plan measures the GPU power of each point by default (--fpm-measure-power, Dynamo's
-        # --benchmark-power-window-s). The launcher has no power window, so an SGLang plan measures none: the
-        # option is off by default for this backend (config.py, FPMCollectionOptions.from_args, which asks
-        # ``power_by_default`` above) and refused here when it is given.
-        # Direction of the error: none in a table. The rows of an SGLang table carry no power, as those of a vLLM
-        # campaign that was collected with --no-fpm-measure-power.
-        # Why refused and not ignored: a plan that held measure_power would say its rows carry power when they
-        # carry none. Refusing keeps the saved plan true to the rows, and the default command needs no option.
-        # How to retire it: give the launcher a power window that writes the power block the host validates
-        # (native_artifact.py, _validate_power), and drop this refusal with its rows of the capability table
-        # (runtime/sglbench_rules.py). The default stays off.
-        _refuse(selfbench_contract.capability_refusal(table, sglbench_rules.FEATURE_POWER, bool(options.measure_power)))
+        # --benchmark-power-window-s). An SGLang plan measures none unless the option is given (``power_by_default``
+        # above), and with the option it must be a plan without graphs and with a points file, of a dense model
+        # on two GPUs at one release (``check_plan`` holds the model, the layout and the release). The launcher
+        # measures the power window of two points of that file and reports the window of every other point
+        # as unavailable, so those rows carry a latency and no power.
+        # Direction of the error: none in a table. A row carries the power the launcher measured or none.
+        # Why refused and not ignored outside that scope: a plan that held measure_power would say its rows
+        # carry power when they carry none.
+        # How to retire it: run the power window for another layout, release or point, and add it to the rows
+        # of the capability table (runtime/sglbench_rules.py, the note on power).
+        source = (
+            selfbench_contract.POINTS_GENERATED
+            if options.benchmark_points_json is None
+            else selfbench_contract.POINTS_MANIFEST
+        )
+        _refuse(selfbench_contract.capability_refusal(table, "workload.points.source", source, facts))
         if options.benchmark_points_json is not None:
             # A points file is read as the launcher reads it in the pod, and held against the two rules that need
             # no engine (runtime/sglbench_rules.py ``points_file_refusal``): every request of a point is the
@@ -1237,6 +1272,25 @@ class SglangBackend:
 
         from .config import PARALLEL_AXES
 
+        power = options is not None and bool(options.measure_power)
+        if power:
+            # What a plan that measures power may hold, before any other refusal of its cells: the release,
+            # a model without expert layers by the planner's rule and by SGLang's, and two GPUs under tensor
+            # parallelism with one attention-DP rank (the note on power at runtime/sglbench_rules.py). The
+            # pod holds the request of a cell against the same rows.
+            table = self.capabilities(backend_version)
+            experts = capability.is_moe or sglbench_rules.has_expert_layers(capability.model_config.payload)
+            for topology in topologies:
+                facts = selfbench_contract.capability_facts(
+                    ranks=topology.dp, has_expert_layers=experts, power_window=True
+                )
+                for field, value in (
+                    ("target.backend_version", backend_version),
+                    ("target.model.has_expert_layers", experts),
+                    ("target.layout.tp", topology.tp),
+                    ("target.layout.dp", topology.dp),
+                ):
+                    _refuse(selfbench_contract.capability_refusal(table, field, value, facts))
         if execution != LEGACY_EXECUTION_IDENTITY:
             # A result of the contract has no key for the execution mode that a cell with an execution identity
             # (DeepSeek V4.1 and GLM-5.3-Flash) is validated and published by, and the collection of an SGLang
@@ -1358,7 +1412,9 @@ class SglangBackend:
         rank_counts = sorted({topology.dp for topology in topologies}) or [1]
         for field, value in requested.items():
             for ranks in rank_counts:
-                facts = selfbench_contract.capability_facts(ranks=ranks, has_expert_layers=has_expert_layers)
+                facts = selfbench_contract.capability_facts(
+                    ranks=ranks, has_expert_layers=has_expert_layers, power_window=power
+                )
                 _refuse(selfbench_contract.capability_refusal(table, field, value, facts))
 
     def check_plan_entries(
@@ -1456,6 +1512,8 @@ class SglangBackend:
                 if joined:
                     raise _refused(f"{flag} takes no value, got {value!r}")
                 given[flag] = None
+                if row.field is not None:
+                    values[row.field] = row.constant
                 continue
             if not joined:
                 if position == len(tokens) or tokens[position].startswith("--"):
@@ -1567,6 +1625,24 @@ class SglangBackend:
             raise _refused(
                 "K8sConfig.k8s_image must name the SGLang image; the Generator's default is a runtime image of Dynamo"
             )
+        # The collector gives no power window to a cell whose inputs switch one of these adapters on, by the
+        # value of the entry (runner.py ``_cell_generator_overrides``). The request of a cell is derived
+        # without the values of such entries, so it would ask for the window all the same. An SGLang cell
+        # runs neither adapter, so the entry is refused by its name.
+        if getattr(plan.options, "measure_power", False):
+            held = {
+                item.get("name")
+                for deployment in deployments
+                for item in deployment.get("extra_env") or []
+                if isinstance(item, dict)
+            }
+            for name in _ADAPTERS_WITHOUT_POWER:
+                if name in held:
+                    raise _refused(
+                        f"K8sConfig.extra_env holds {name}, the switch of an adapter of Dynamo's vLLM worker "
+                        "that measures no power, and the plan measures power; remove the entry, which has no "
+                        "effect on an SGLang cell"
+                    )
 
     def render(self, request: dict[str, Any], infrastructure: Infrastructure) -> Launch:
         """The launch of one SGLang cell: the launcher's command with SGLang's arguments, and what the gate needs.
@@ -1751,6 +1827,10 @@ class SglangBackend:
             # same note), so it is multiplied by that size. That keeps the cap a rank asks for, not the one
             # SGLang resolves.
             argv += ["--max-running-requests", str(limits["max_num_seqs"] * data_parallel)]
+        if engine["graphs"]["policy"] == selfbench_contract.GRAPHS_DISABLED:
+            # A run without graphs: SGLang captures none for prefill or decode. The launcher holds the
+            # recorder headers of a run with a power window to it (runtime/sglbench_driver.py).
+            argv += ["--disable-cuda-graph"]
 
         staging = infrastructure.staging_dir
         engine_command = (
@@ -1815,10 +1895,9 @@ class SglangBackend:
         - ``engine.version`` of every rank result is the release that the provenance file of the pod records
           as installed.
         - Every rank result names the time that the rows of the cell publish (``published_measurement``).
-        - No step record of a rank result holds a power block. An SGLang cell measures no power
-          (``check_plan_inputs``, the note on the power window), and the launcher writes no such block
-          (runtime/sglbench_artifact.py ``_FPM_REFUSED_KEYS``). The contract validator takes the key as a
-          shape, so a result that holds it would be published as rows without power.
+        - Nothing is held of the power blocks here. The contract validator holds that the step records of
+          a result carry a power block exactly when its request asks for a power window, and the host
+          combines the blocks of the ranks (selfbench_host.py ``validate_collection``).
         - ``run.measured_seconds`` of every rank result is the sum over the points, in the order of the rows,
           of the largest time any rank took for the point, as the launcher writes it
           (runtime/sglbench_artifact.py ``build_rank_artifact``). The contract validator holds the number only
@@ -1827,6 +1906,9 @@ class SglangBackend:
         - The request of a plan whose model the planner takes for one with expert layers says that the model
           has them. The other direction is not held: ``check_plan`` admits a model that the planner plans as
           a dense one and in which SGLang finds expert layers, and its request says so.
+        - The request of a plan that measures power asks for a power window. Every cell of such an SGLang
+          plan measures one: the plan has a points file, so it has no smoke start. Without this a request
+          file that lost its window would publish the latency of a run without graphs as rows without power.
         - The points are those of the plan (``native_artifact.plan_points_source``): the generated grid, or
           the points file by its digest. For a points file the measured coordinates are also counted against
           those of the frozen file for the phase of the cell. A matching digest alone does not say which
@@ -1900,10 +1982,6 @@ class SglangBackend:
             metric = result["protocol"]["timing"]["metric"]
             if metric != _PUBLISHED_METRIC:
                 raise ValueError(refusal("metric", rank=rank, found=metric, expected=_PUBLISHED_METRIC))
-        for rank, result in enumerate(results):
-            for row in result["results"]:
-                if any("power" in record for record in row["fpms"]):
-                    raise ValueError(refusal("power", rank=rank, benchmark_id=row["point"]["benchmark_id"]))
         summed = 0.0
         for index in range(len(results[0]["results"])):
             summed += max(result["results"][index]["fpms"][0][_PUBLISHED_METRIC] for result in results)
@@ -1914,6 +1992,8 @@ class SglangBackend:
 
         if evidence.has_expert_layers is True and not request["target"]["model"]["has_expert_layers"]:
             raise ValueError(refusal("expert_layers", found=request["target"]["model"]["has_expert_layers"]))
+        if evidence.measures_power is True and request["measurement"]["power_window_seconds"] is None:
+            raise ValueError(refusal("no_power_window"))
         expected_points = evidence.points
         if expected_points is None:
             return
@@ -1957,12 +2037,17 @@ class SglangBackend:
         The policy and the two repeat counts are those the sidecar of a publication states for rows that
         carry neither a power window nor a median (database.py ``write_formal_database``). The sidecar
         computes them without asking a backend, so no other policy can be returned here while that holds.
+        The rows of a collection with power carry the power policy of this backend
+        (``power_measurement_policy``), which the sidecar of such a publication holds, with the same counts:
+        the power window adds no latency sample.
         """
         from .database import SINGLE_SAMPLE_MEASUREMENT_POLICY
 
         return PublishedMeasurement(
             metric=_PUBLISHED_METRIC,
-            measurement_policy=SINGLE_SAMPLE_MEASUREMENT_POLICY,
+            measurement_policy=(
+                self.power_measurement_policy if collection.powered else SINGLE_SAMPLE_MEASUREMENT_POLICY
+            ),
             warmup_repeats=0,
             measurement_repeats=1,
         )

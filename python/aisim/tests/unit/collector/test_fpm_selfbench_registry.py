@@ -370,16 +370,16 @@ def test_the_power_default_of_a_backend_of_the_registry_is_the_one_the_backend_g
 
 
 @pytest.mark.parametrize("name", list(BACKENDS))
-def test_a_backend_whose_table_refuses_power_does_not_measure_it_by_default(name):
+def test_a_backend_that_measures_power_by_default_names_the_policy_of_its_rows_with_power(name):
     backend = selfbench_backend(name)
-    table = backend.capabilities(None)
-    refused = None
-    if rules.FEATURE_POWER in table.get("features", {}):
-        refused = contract.capability_refusal(table, rules.FEATURE_POWER, True)
 
-    # The command without the power option must be one the backend's own table accepts.
-    assert not (backend.power_by_default and refused is not None)
-    assert name != "sglang" or refused is not None
+    # Rows with power are published under the backend's own policy, so a backend without one may not measure
+    # power when the operator does not say.
+    assert not (backend.power_by_default and backend.power_measurement_policy is None)
+    if name == "sglang":
+        # SGLang measures power only when it is asked to, and names the policy AISim's reader holds for it.
+        assert backend.power_by_default is False
+        assert backend.power_measurement_policy == "sglbench_single_sample_power_window_v1"
 
 
 def test_the_point_generation_words_of_a_plan_are_those_its_backend_gives(tmp_path, monkeypatch):
@@ -524,12 +524,6 @@ TABLE_REFUSALS = [
         id="graph policy",
     ),
     pytest.param(
-        {"fpm_measure_power": True},
-        (rules.FEATURE_POWER, True),
-        ("measurement", "power_window_seconds", 1.5),
-        id="power",
-    ),
-    pytest.param(
         {"fpm_kv_cache_dtypes": ["int8"]},
         ("engine.kv_cache_dtype", "int8"),
         ("engine", "kv_cache_dtype", "int8"),
@@ -541,7 +535,8 @@ TABLE_REFUSALS = [
 @pytest.mark.parametrize(("option", "rule", "requested"), TABLE_REFUSALS)
 def test_a_refusal_of_the_table_has_one_text_for_a_plan_and_for_a_request(tmp_path, option, rule, requested):
     table = _sglang_table()
-    text = contract.capability_refusal(table, *rule)
+    # The facts of a cell of one rank that measures no power, which the plan and the request below are of.
+    text = contract.capability_refusal(table, *rule, contract.capability_facts())
     assert text is not None
 
     assert _refusal(**_plan_inputs(tmp_path, options=_options(**option))) == text
@@ -738,8 +733,20 @@ def test_the_refusals_of_an_sglang_plan_come_in_one_order(tmp_path, monkeypatch)
         ("--fpm-runtime-launch is not supported with --backend sglang", {"runtime_launch": None}),
         ("--fpm-runtime-configuration is not supported with --backend sglang", {"runtime_configuration": "collection"}),
         # The rule on the graph policy holds the word a request of the cells would hold: a plan without graphs
-        # is refused for that, whatever its policy field says, and the explicit policy behind it.
-        ("engine.graphs.policy = disabled is not supported", {"fpm_enforce_eager": False}),
+        # holds ``disabled`` whatever its policy field says, which is the word of a plan that measures power.
+        # The vLLM settings stand behind it, then what a plan that measures power must give: its points file,
+        # which is read first, and without the file the file itself.
+        ("--fpm-cudagraph-mode is a vLLM engine setting", {"fpm_cudagraph_mode": None}),
+        ("--fpm-decoder-replay is a vLLM engine setting", {"fpm_decoder_replay": False}),
+        ("--fpm-benchmark-points-file is not supported with --backend sglang", {"fpm_benchmark_points_file": None}),
+        (
+            "SGLang FPM power requires --fpm-enforce-eager and an explicit points file: workload.points.source = "
+            "generated",
+            {"fpm_measure_power": None},
+        ),
+        # A plan without graphs that measures no power, and behind it the explicit policy, which the word of a
+        # plan without graphs had covered.
+        ("SGLang FPM eager collection is supported only with --fpm-measure-power", {"fpm_enforce_eager": False}),
         (
             "requires --fpm-prefill-cudagraph-policy runtime",
             {
@@ -748,12 +755,8 @@ def test_the_refusals_of_an_sglang_plan_come_in_one_order(tmp_path, monkeypatch)
                 "fpm_max_cudagraph_capture_size": 2,
             },
         ),
-        ("--fpm-cudagraph-mode is a vLLM engine setting", {"fpm_cudagraph_mode": None}),
         ("--fpm-cudagraph-capture-sizes is a vLLM engine setting", {"fpm_cudagraph_capture_sizes": None}),
         ("--fpm-max-cudagraph-capture-size is a vLLM engine setting", {"fpm_max_cudagraph_capture_size": None}),
-        ("--fpm-decoder-replay is a vLLM engine setting", {"fpm_decoder_replay": False}),
-        ("--fpm-measure-power is not supported with --backend sglang", {"fpm_measure_power": None}),
-        ("--fpm-benchmark-points-file is not supported with --backend sglang", {"fpm_benchmark_points_file": None}),
         # With the model resolved: the execution identity and the cells, then what no cell of the plan could be
         # rendered with, the KV-cache label before the flags of the model.
         ("does not support a model with an FPM execution identity", {"execution_identity": plan_execution_identity}),

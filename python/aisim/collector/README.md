@@ -301,7 +301,8 @@ power block without `step_wall_times_s`. `--fpm-measure-power` (default on, exce
 [onboarding guide](../../../docs/perf-model/fpm-self-service/implementation.md#how-the-collection-grid-is-determined)
 for its requirements and publication rules. Formal
 `fpm_forward_perf.parquet` output uses metadata schema 7, or schema 8 once any
-row comes from a power-window (schema-3 artifact) run, even if every
+row comes from a power-window run (a schema-3 artifact, or for SGLang a
+result whose request asks for the window), even if every
 `power_w` is null (see the
 [schema-8 contract](../../../docs/perf-model/methods/whole-forward.md#measured-power-schema-8)), and records
 `collector_attempt_id`, `runtime_run_id`, `runtime_grid_digest`, and
@@ -390,8 +391,11 @@ the version from `fpm_env.sh` and checks the files of a version-4 cell with
 the merged file against `request.json` and against `launch.json`, the record
 of the launch that the render writes beside it; a cell without
 `request.json`, `launch.json` or its merged file is refused. Publication is
-the one described above, and the rows are published with `backend: sglang`
-under the same measurement policy.
+the one described above, and the rows are published with `backend: sglang`.
+Rows without power are published with metadata schema 7 under
+`dynamo_native_single_sample_v1`, and the rows of a plan that measures
+power with metadata schema 8 under
+`sglbench_single_sample_power_window_v1`.
 
 Starting the launcher from a request file has run in the unit tests only,
 and with it the result files of schema version 4, the gate's check of them
@@ -411,7 +415,10 @@ sizes, and for a generated deployment only at the batch sizes that both
 lists capture. The reader does not compare the two lists: the identity it
 matches a cell by holds no graph list. The cell passes no graph list of its
 own and the plan has no option that carries one; the first deviation note
-below says the same from the side of the cell.
+below says the same from the side of the cell. A table collected with
+`--fpm-measure-power` is another case: its cells run without CUDA graphs
+(the paragraph on power below), so its rows are those of an engine that
+captures none.
 
 ```bash
 python3 -m collector.fpm_forward \
@@ -433,7 +440,7 @@ An SGLang plan must give:
 |---|---|
 | `--fpm-runtime-backend-version` | The SGLang release of the image. The launcher accepts `0.5.22` and `0.5.23` (`TESTED_VERSIONS` in `runtime/sglbench_compat.py`), and the pod refuses any other installed release before the engine starts. |
 | `--fpm-backend-version` | The data label: the table directory and the `backend_version` and `aic_database_version` of every row. Without it the plan would take the newest curated SGLang version as its database version (`aic_database_version`) and check precision against that version's operator tables, while `backend_version` and the directory carried the pod's release. |
-| `--fpm-prefill-cudagraph-policy runtime`, or its second spelling `--fpm-graph-policy engine` | The default policy passes a vLLM capture list. SGLang captures its own graph sizes, and the launcher reads them from the engine. |
+| `--fpm-prefill-cudagraph-policy runtime`, or its second spelling `--fpm-graph-policy engine` | The default policy passes a vLLM capture list. SGLang captures its own graph sizes, and the launcher reads them from the engine. A plan that measures power gives `--fpm-enforce-eager` in its place (the paragraph on power below). |
 | An image | On Kubernetes `K8sConfig.k8s_image`, through `--generator-config` or `--generator-set`: the Generator's default is a runtime image of Dynamo. On Slurm `--fpm-slurm-container-image`. |
 
 It may not give `--fpm-model-profile`, `--fpm-runtime-instrumentation`,
@@ -443,9 +450,10 @@ It may not give `--fpm-model-profile`, `--fpm-runtime-instrumentation`,
 (`--fpm-moe-backend`, `--fpm-attention-backend`, `--fpm-enable-wideep true`,
 `--fpm-enable-eplb true`). The second spellings of these settings are
 refused with them: `--fpm-graph-sizes` is `--fpm-cudagraph-capture-sizes`,
-`--fpm-graph-policy disabled` is `--fpm-enforce-eager`, and
-`--fpm-graph-policy explicit` is the default policy, which the table above
-rules out. `--fpm-max-prefill-cudagraph-size` and its second spelling
+and `--fpm-graph-policy explicit` is the default policy, which the table
+above rules out. `--fpm-enforce-eager`, or its second spelling
+`--fpm-graph-policy disabled`, is refused in a plan that measures no
+power. `--fpm-max-prefill-cudagraph-size` and its second spelling
 `--fpm-max-prefill-graph-size` are refused under the policy an SGLang plan
 must give. Planning also refuses a model with an FPM execution
 identity (DeepSeek V4.1, GLM-5.3-Flash), a model of the architecture
@@ -514,6 +522,20 @@ checks both TP logs. Power-enabled runs publish schema 8 and leave power
 null for points without qualifying evidence. Use a separate destination
 from schema-7 latency tables. SGLang latency-only plans use the runtime's
 CUDA graph policy.
+
+Planning refuses `--fpm-measure-power` for any other release, a model
+with expert layers, a tensor-parallel size other than 2, more than one
+attention-DP rank, a plan with CUDA graphs and a plan without a points
+file, and each refusal names the setting and what to pass instead. Such
+a plan also refuses a deployment entry under `DYN_FPM_DSV41_REAL_KV` or
+`DYN_FPM_GLM53FLASH_REAL_KV`, the switches of two vLLM adapters that
+measure no power. The cell's request carries the length of the window
+(`measurement.power_window_seconds`, 2 seconds), and the launcher reads
+it there: a power cell has no smoke start, because a plan with a points
+file has none. Every step record of such a cell holds a power block, a
+measured window or the word `unavailable` with its cause, and validation
+refuses a cell whose blocks do not cover the GPUs of the cell exactly
+once or disagree on the window between ranks.
 
 A cell starts points for the time budget of its request
 (`run.time_budget_seconds`), which `--fpm-time-budget` sets; the default is
@@ -915,7 +937,8 @@ serving deployment, and the last two apply to DEP cells only
   decode graph list. The launcher refuses mixed chunk and the cell passes no
   graph list, so the table measures SGLang's defaults for both. For the
   decode rows this sets the scope of the table, given at the top of this
-  section: they are those of SGLang's own graph sizes.
+  section: they are those of SGLang's own graph sizes. A cell of a plan that
+  measures power passes `--disable-cuda-graph` and runs without graphs.
 - Context length (`sglang_backend.py`, `_context_length`).
   `--fpm-max-model-len -1`, the
   default, means vLLM's auto-fit. For SGLang no context length is passed and the
@@ -931,7 +954,9 @@ serving deployment, and the last two apply to DEP cells only
   consult that pin for any backend.
 - Power (`sglang_backend.py`, `SglangBackend.check_plan_inputs`). A vLLM plan
   measures the GPU power of each point by default. An SGLang plan measures
-  none, and the option that asks for it is refused.
+  it only with `--fpm-measure-power`, for two points of a dense model at
+  TP 2 and DP 1 on SGLang 0.5.23 without CUDA graphs; outside that scope
+  the option is refused.
 - KV cache of a `bfloat16` cell (`runtime/sglbench_rules.py`,
   `KV_ARGUMENTS`; `sglang_backend.py`, `SglangBackend.render`). A cell
   whose KV-cache dtype is `bfloat16` passes `--kv-cache-dtype auto`, as the

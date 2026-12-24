@@ -174,6 +174,15 @@ class NativeCollection:
     # contract gives it (``protocol.timing.metric``). None for the rank artifacts of vLLM, which hold the
     # wall time alone.
     measurement_metric: str | None = None
+    # Whether the request of the cell asked for a power window, for a result of the self-benchmark contract:
+    # every step record then holds a power block, and ``power_w`` of each point is what the blocks of all its
+    # ranks give. False for the rank artifacts of vLLM and TRT-LLM, which say the same by their version.
+    power_window: bool = False
+
+    @property
+    def powered(self) -> bool:
+        """Whether the collection carries the power of its points: its rows are published with ``power_w``."""
+        return self.power_window or self.artifact_schema_version == FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION
 
 
 def _zero_kv_prefill_sample(measurements: list[NativePointMeasurement]) -> NativePointMeasurement | None:
@@ -4001,6 +4010,7 @@ def validate_native_collection(
     expected_attempt_id: str | None = None,
     expected_moe: bool | None = None,
     expected_points: SglangPointsSource | None = None,
+    expected_power: bool | None = None,
     deployment: FpmDeploymentProfile | None = None,
 ) -> NativeCollection:
     """Validate a complete native rank set and return synchronized measurements.
@@ -4023,6 +4033,10 @@ def validate_native_collection(
     the generated grid of the backend, or the points file the plan froze. It is read for a registry backend
     only, in the same evidence check. A caller without a plan passes nothing, and the comparison is then not
     made.
+
+    ``expected_power`` says whether that plan measures power. It is read for a registry backend only, whose
+    evidence check decides what the request of a cell of such a plan must hold. A caller without a plan
+    passes nothing, and the comparison is then not made.
     """
     from .selfbench_registry import selfbench_backend
 
@@ -4038,6 +4052,7 @@ def validate_native_collection(
             expected_attempt_id=expected_attempt_id,
             expected_moe=expected_moe,
             expected_points=expected_points,
+            expected_power=expected_power,
         )
 
     admitted_schemas = _NATIVE_SCHEMAS_BY_BACKEND.get(expected_backend)

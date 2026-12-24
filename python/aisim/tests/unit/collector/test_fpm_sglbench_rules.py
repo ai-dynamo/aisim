@@ -169,10 +169,26 @@ ONE_RANK = contract.capability_facts(ranks=1)
 EXPERTS = contract.capability_facts(ranks=1, has_expert_layers=True)
 RANKS = contract.capability_facts(ranks=2, has_expert_layers=True)
 
-POWER_TEXT = (
-    "--fpm-measure-power is not supported with --backend sglang: the launcher has no power window, so an "
-    "SGLang plan measures no power and its rows carry no power_w; leave the option out"
-)
+# The facts of a cell whose request asks for a power window: the one layout it is measured for, and two others.
+POWER = contract.capability_facts(ranks=1, power_window=True)
+POWER_EXPERTS = contract.capability_facts(ranks=1, has_expert_layers=True, power_window=True)
+POWER_RANKS = contract.capability_facts(ranks=2, power_window=True)
+WITHOUT_POWER = "leave --fpm-measure-power out to collect the cell without power"
+
+
+def _power_scope_text(field, shown):
+    return (
+        f"SGLang FPM power requires v0.5.23 and dense TP2/DP1: {field} = {shown} is outside what the power window "
+        f"was measured for; {WITHOUT_POWER}"
+    )
+
+
+def _power_eager_text(field, shown):
+    return (
+        f"SGLang FPM power requires --fpm-enforce-eager and an explicit points file: {field} = {shown}; give both "
+        f"options, or {WITHOUT_POWER}"
+    )
+
 
 # A points file whose one point does not divide over its two requests, and what the grid module says to it.
 UNEVEN_POINTS = _points_file(7)
@@ -188,8 +204,8 @@ CAPS_OF_TWO_OR_MORE = {
     "decode_context_token_samples": "decode_max_kv_read_token_samples",
     "decode_batch_size_samples": "decode_max_batch_size_samples",
 }
-# The two rules outside the request whose value says whether a plan asks for something.
-FEATURES_A_PLAN_ASKS_FOR = (rules.FEATURE_POWER, rules.FEATURE_SPECULATIVE_DECODING)
+# The rule outside the request whose value says whether a plan asks for something.
+FEATURES_A_PLAN_ASKS_FOR = (rules.FEATURE_SPECULATIVE_DECODING,)
 
 # Refusals that other code of the collector gives for the same thing: the text is that code's, in full.
 TEXTS_OF_OTHER_CODE = [
@@ -220,8 +236,27 @@ TEXTS_GIVEN_AT_PLANNING = [
         "SGLang FPM collection requires --fpm-prefill-cudagraph-policy runtime: an explicit capture list is a vLLM "
         "list, and SGLang captures its own sizes, which the launcher reads from the engine",
     ),
-    ("measurement.power_window_seconds", 1.5, ONE_RANK, POWER_TEXT),
-    (rules.FEATURE_POWER, True, ONE_RANK, POWER_TEXT),
+    # A plan that measures power: the release, the model, the layout, the graphs and the points.
+    ("target.backend_version", "0.5.22", POWER, _power_scope_text("target.backend_version", "0.5.22")),
+    (
+        "target.model.has_expert_layers",
+        True,
+        POWER_EXPERTS,
+        _power_scope_text("target.model.has_expert_layers", "true"),
+    ),
+    ("target.layout.tp", 4, POWER, _power_scope_text("target.layout.tp", "4")),
+    ("target.layout.dp", 2, POWER_RANKS, _power_scope_text("target.layout.dp", "2")),
+    ("engine.graphs.policy", "engine", POWER, _power_eager_text("engine.graphs.policy", "engine")),
+    ("workload.points.source", "generated", POWER, _power_eager_text("workload.points.source", "generated")),
+    # A plan without graphs that measures no power.
+    (
+        "engine.graphs.policy",
+        "disabled",
+        ONE_RANK,
+        "SGLang FPM eager collection is supported only with --fpm-measure-power: a plan without CUDA graphs is "
+        "the plan of a power collection; leave --fpm-enforce-eager out, or give --fpm-measure-power with a points "
+        "file",
+    ),
     (
         rules.FEATURE_POINTS_FILE,
         UNEVEN_REFUSAL,
@@ -253,7 +288,6 @@ TEXTS_OF_THE_TABLE = [
     ("engine.environment", {BLOCKER: "true"}, RANKS, f"{BLOCKER} must be declared as 1"),
     ("engine.environment", {BLOCKER: "1", "OTHER": "x"}, RANKS, "engine.environment declares OTHER"),
     ("engine.prefix_cache", False, ONE_RANK, "engine.prefix_cache = false is not supported"),
-    ("engine.graphs.policy", "disabled", ONE_RANK, "engine.graphs.policy = disabled is not supported"),
     ("engine.graphs.decode_batch_sizes", [1, 2], ONE_RANK, "engine.graphs.decode_batch_sizes = [1, 2] is not"),
     ("engine.graphs.prefill_token_sizes", [16], ONE_RANK, "engine.graphs.prefill_token_sizes = [16] is not"),
     (
@@ -269,6 +303,8 @@ TEXTS_OF_THE_TABLE = [
     ("state.prefill_prefix", "synthetic", ONE_RANK, "stages real cached state only (accepted: auto, real)"),
     ("state.decode_context", "synthetic", ONE_RANK, "stages real cached state only (accepted: auto, real)"),
     ("measurement.decode_repeats", 3, ONE_RANK, "one run of 6 decode steps, of which 3 are kept"),
+    ("measurement.power_window_seconds", 1.5, ONE_RANK, "measures power in a window of 2.0 seconds"),
+    ("measurement.power_window_seconds", 3.0, POWER, "measurement.power_window_seconds = 3.0 is not supported"),
     ("measurement.gc_policy", "freeze", ONE_RANK, "measurement.gc_policy = freeze is not supported"),
     ("measurement.clock", "gpu", ONE_RANK, "times a step on the clock of the scheduler process"),
     ("measurement.point_timeout_seconds", 30, ONE_RANK, "measurement.point_timeout_seconds = 30 is not supported"),
@@ -415,6 +451,23 @@ def test_the_refusal_of_local_control_broadcast_shows_the_value_as_json_text(val
         ("workload.points.caps.prefill_batch_size_samples", 1, ONE_RANK),
         ("workload.points.caps.decode_max_batch_size", 1, ONE_RANK),
         (rules.FEATURE_POINTS_FILE, None, ONE_RANK),
+        # What a cell with a power window holds: the one release, a dense model on two GPUs with one rank,
+        # no graphs, the points of a file and a window of two seconds.
+        ("target.backend_version", "0.5.23", POWER),
+        ("target.model.has_expert_layers", False, POWER),
+        ("target.layout.tp", 2, POWER),
+        ("target.layout.dp", 1, POWER),
+        ("engine.graphs.policy", "disabled", POWER),
+        ("workload.points.source", "manifest", POWER),
+        ("measurement.power_window_seconds", 2.0, POWER),
+        # The same rows hold nothing of a cell without a power window.
+        ("target.backend_version", "0.5.22", ONE_RANK),
+        ("target.model.has_expert_layers", True, EXPERTS),
+        ("target.layout.tp", 4, ONE_RANK),
+        ("target.layout.dp", 2, RANKS),
+        ("workload.points.source", "generated", ONE_RANK),
+        ("measurement.power_window_seconds", None, ONE_RANK),
+        ("engine.graphs.policy", "engine", ONE_RANK),
         # A plan that does not ask for a feature says so with false or with null.
         *((feature, value, ONE_RANK) for feature in FEATURES_A_PLAN_ASKS_FOR for value in (False, None)),
     ],
