@@ -1027,18 +1027,42 @@ def _resolve_attention_lane_orders(
 
     for op in ops:
         if isinstance(op, ContextAttention):
+            n_kv_lookup = 0 if op._n == op._n_kv else op._n_kv
+            geometry = {
+                "fmha_quant": op._fmha_quant_mode.name,
+                "kv_quant": op._kvcache_quant_mode.name,
+                "n_kv_lookup": n_kv_lookup,
+                "head_size": op._head_size,
+                "window_size": op._window_size,
+            }
             op._lane_order = resolved_lane_order_for_op(
                 database,
                 "_context_attention_data",
                 override,
                 architecture,
+                geometry=geometry,
             )
         elif isinstance(op, GenerationAttention):
+            dcp_size = max(1, int(getattr(op, "_dcp_size", 1)))
+            n_kernel = op._n * dcp_size
+            n_kv_lookup = 0 if n_kernel == op._n_kv else op._n_kv
+            window_size = (
+                (op._window_size + dcp_size - 1) // dcp_size
+                if op._window_size > 0 and dcp_size > 1
+                else op._window_size
+            )
+            geometry = {
+                "kv_quant": op._kv_cache_dtype.name,
+                "n_kv_lookup": n_kv_lookup,
+                "head_size": op._head_size,
+                "window_size": window_size,
+            }
             op._lane_order = resolved_lane_order_for_op(
                 database,
                 "_generation_attention_data",
                 override,
                 architecture,
+                geometry=geometry,
             )
         elif isinstance(op, FPMForwardOp):
             _resolve_attention_lane_orders(op._sol_ops, database, override, architecture)
