@@ -2653,10 +2653,30 @@ mod tests {
             "expected explicit lane_one_token pin to be preserved"
         );
 
-        // When only the one-token lane exists, keep it as the deliberate fallback.
+        // When only the one-token lane exists, the unranked fallback scan
+        // (empty lane_order) keeps it as the deliberate fallback.
+        let tmp_one_token = tempfile::tempdir().expect("tmpdir");
+        let data_one_token = write_energy_systems_root(tmp_one_token.path());
+        write_parquet(
+            &data_one_token.join("context_attention_perf.parquet"),
+            &[
+                Col::Str("kernel_source", vec!["lane_one_token"]),
+                Col::Str("attn_dtype", vec!["bfloat16"]),
+                Col::Str("kv_cache_dtype", vec!["bfloat16"]),
+                Col::I64("num_heads", vec![64]),
+                Col::I64("num_key_value_heads", vec![8]),
+                Col::I64("head_dim", vec![128]),
+                Col::I64("batch_size", vec![1]),
+                Col::I64("isl", vec![1]),
+                Col::I64("window_size", vec![0]),
+                Col::F64("latency", vec![0.05]),
+            ],
+        );
+        let db_one_token_only = PerfDatabase::load(tmp_one_token.path(), "testsys", "vllm", "1.0")
+            .expect("db must load");
         let (fallback_grid, fallback_hs, _) = ctx_headsize_ref_grid(
-            &db_pinned,
-            &["lane_one_token".to_string()],
+            &db_one_token_only,
+            &[],
             FmhaQuantMode::Bfloat16,
             KvCacheQuantMode::Bfloat16,
             8,
@@ -2667,6 +2687,17 @@ mod tests {
         .expect("must fall back to one-token lane");
         assert_eq!(fallback_hs, 128);
         assert_eq!(fallback_grid.reference_provenance, Some("xshape"));
+        assert!(
+            db_one_token_only
+                .util_grids
+                .get_or_try_build(
+                    "ctx_attn_xhs:lane_one_token:bfloat16:bfloat16:8:128:0:xshape",
+                    || Ok(None)
+                )
+                .unwrap()
+                .is_some(),
+            "expected unranked fallback scan to select lane_one_token when it is the only lane"
+        );
     }
 
     // ------------------------------------------------------------------
