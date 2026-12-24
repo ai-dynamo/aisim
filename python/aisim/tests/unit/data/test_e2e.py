@@ -410,6 +410,36 @@ def test_provenance_manifest_mismatch_detected(tmp_path):
 # ---------------------------------------------------------------- snapshot
 
 
+@pytest.mark.parametrize("document", ["catalog", "manifest"])
+@pytest.mark.parametrize("malformed", ["duplicate", "oversized"])
+def test_snapshot_binding_checks_only_required_documents(tmp_path, document, malformed):
+    from aisim_core.data.hygiene import CandidatePolicy, DuplicateJsonKeyError
+
+    catalog = tmp_path / "catalog/dataset.json"
+    catalog.parent.mkdir()
+    logical = "data/old/manifest.json"
+    canonical = "data/e2e/local/manifest.json"
+    path = catalog if document == "catalog" else tmp_path / canonical
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if malformed == "duplicate":
+        path.write_text('{"categories": {}, "categories": {}}')
+    else:
+        path.write_bytes(b"{}" + b" " * (CandidatePolicy().max_json_bytes - 1))
+    observation = _dev_config().observations[0]
+    member = SnapshotMember.from_observation(observation, logical if document == "catalog" else canonical)
+    kwargs = {"source_scope": {"kind": "test"}, "selection_policy": "all", "completeness": "complete"}
+    if malformed == "duplicate":
+        with pytest.raises(DuplicateJsonKeyError):
+            write_snapshot(tmp_path, "invalid.json", [member], **kwargs)
+    else:
+        with pytest.raises(ValueError, match="byte limit"):
+            write_snapshot(tmp_path, "invalid.json", [member], **kwargs)
+    assert not (tmp_path / "invalid.json").exists()
+    external = member.model_copy(update={"manifest_path": "data/e2e/external/manifest.json"})
+    write_snapshot(tmp_path, "external.json", [external], **kwargs)
+    assert read_snapshot(tmp_path, "external.json")[1] == [external]
+
+
 def test_snapshot_round_trip_and_tamper(tmp_path):
     members = [
         SnapshotMember(
@@ -436,6 +466,46 @@ def test_snapshot_round_trip_and_tamper(tmp_path):
     (tmp_path / "snap.json").write_text(data.replace(snap.snapshot_id, "0" * 64))
     with pytest.raises(ValueError, match="snapshot ID"):
         read_snapshot(tmp_path, "snap.json")
+
+
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ((1, 1.5), [1.0, 1.5]),
+        (({"a": 1}, {"b": 2}), [{"a": 1, "b": None}, {"a": None, "b": 2}]),
+    ],
+)
+def test_snapshot_id_uses_persisted_member_extensions(tmp_path, values, expected):
+    from aisim_core.data.e2e import snapshot_id, verify_snapshot_members
+
+    first = _dev_config()
+    second = aiperf_to_configuration(
+        _aiperf_summary(), _aiperf_records(), first.body, observation_id="dev:second", device_count=8
+    )
+    cfg = replace(
+        first,
+        observations=[*first.observations, *second.observations],
+        metrics=[*first.metrics, *second.metrics],
+        requests=[*first.requests, *second.requests],
+    )
+    path = write_configuration(tmp_path, cfg)
+    rows = sorted(load_e2e(tmp_path, path).observations, key=lambda o: o.observation_id)
+    members = [
+        SnapshotMember.from_observation(row, path).model_copy(update={"source_extension": value})
+        for row, value in zip(rows, values, strict=True)
+    ]
+    members[0] = members[0].model_copy(update={"label": "original"})
+    snapshot = write_snapshot(
+        tmp_path, "snap.json", members, source_scope={}, selection_policy="all", completeness="complete"
+    )
+    loaded, stored = read_snapshot(tmp_path, "snap.json")
+    assert loaded.snapshot_id == snapshot.snapshot_id == snapshot_id(stored, {}, "all")
+    assert [m.source_extension for m in stored] == expected
+    assert [m.label for m in stored] == ["original", None]
+    assert [m.observation_sha256 for m in stored] == [row.observation_sha256 for row in rows]
+    verify_snapshot_members(tmp_path, stored)
+    changed = stored[0].model_copy(update={"label": "updated"})
+    assert snapshot_id([changed, stored[1]], {}, "all") != snapshot.snapshot_id
 
 
 def test_loader_refuses_foreign_table_schema(tmp_path):
@@ -993,6 +1063,481 @@ def test_aiperf_request_corrections_version_snapshots_without_changing_raw_audit
         assert snapshot.snapshot_id == snapshot_id([explicit], {"kind": "test"}, "all")
         ids.append(snapshot.snapshot_id)
     assert ids[0] != ids[1]
+
+
+def test_snapshot_verification_groups_interleaved_requests_in_persisted_order(tmp_path):
+    from aisim_core.data.e2e import verify_snapshot_members
+
+    first = _dev_config()
+    second = aiperf_to_configuration(
+        _aiperf_summary(), _aiperf_records(), first.body, observation_id="dev:second", device_count=8
+    )
+    combined = replace(
+        first,
+        observations=[*first.observations, *second.observations],
+        metrics=[*first.metrics, *second.metrics],
+        requests=[row for pair in zip(first.requests, second.requests, strict=True) for row in pair],
+    )
+    manifest = write_configuration(tmp_path, combined)
+    loaded = load_e2e(tmp_path, manifest)
+    assert len(loaded.observations) == 2 and len(loaded.requests) == 4
+    assert [r.observation_id for r in loaded.requests] == [
+        o.observation_id for _ in range(2) for o in loaded.observations
+    ]
+    members = [SnapshotMember.from_observation(o, manifest) for o in loaded.observations]
+    verify_snapshot_members(tmp_path, members)
+    verify_snapshot_members(tmp_path, members[:1])  # another observation's rows cannot enter this digest
+
+
+@pytest.mark.parametrize("versioned", [False, True])
+def test_snapshot_verification_releases_each_configuration_before_loading_next(tmp_path, monkeypatch, versioned):
+    import gc
+    import weakref
+
+    from aisim_core.data import e2e
+
+    by_configuration = []
+    for index in range(3):
+        body = _dev_body().model_copy(update={"model_id": f"test-model-{index}"})
+        configurations = [
+            aiperf_to_configuration(
+                _aiperf_summary(), _aiperf_records(), body, observation_id=f"dev:{index}:{sample}", device_count=8
+            )
+            for sample in range(2)
+        ]
+        data = replace(
+            configurations[0],
+            observations=[o for cfg in configurations for o in cfg.observations],
+            metrics=[m for cfg in configurations for m in cfg.metrics],
+            requests=[r for cfg in configurations for r in cfg.requests],
+        )
+        path = write_configuration(tmp_path, data)
+        observations = load_e2e(tmp_path, path).observations
+        members = [SnapshotMember.from_observation(o, path) for o in observations]
+        if not versioned:
+            members = [m.model_copy(update={"observation_sha256": None}) for m in members]
+        by_configuration.append(members)
+    # Nonadjacent members of each configuration must share one load without retaining other configurations.
+    members = [m for group in zip(*by_configuration, strict=True) for m in group]
+    load = e2e.load_e2e
+    calls, live_requests = [], []
+
+    def tracked_load(*args, **kwargs):
+        gc.collect()
+        assert not any(ref() is not None for ref in live_requests), "retained requests from another configuration"
+        loaded = load(*args, **kwargs)
+        live_requests.extend(weakref.ref(row) for row in loaded.requests)
+        calls.append(args[1])
+        return loaded
+
+    monkeypatch.setattr(e2e, "load_e2e", tracked_load)
+    e2e.verify_snapshot_members(tmp_path, members)
+    assert calls == [group[0].manifest_path for group in by_configuration]
+    gc.collect()
+    assert not any(ref() is not None for ref in live_requests)
+
+
+@pytest.mark.parametrize("table_name", ["observations", "requests"])
+@pytest.mark.parametrize("extension_value", ["source-specific", {"phase": "profile"}, [1, 2.5]])
+def test_snapshot_versions_use_persisted_extension_fields(tmp_path, table_name, extension_value):
+    from aisim_core.data.e2e import verify_snapshot_members
+
+    first = _dev_config()
+    second = aiperf_to_configuration(
+        _aiperf_summary(), _aiperf_records(), first.body, observation_id="dev:second", device_count=8
+    )
+    cfg = replace(
+        first,
+        observations=[*first.observations, *second.observations],
+        metrics=[*first.metrics, *second.metrics],
+        requests=[*first.requests, *second.requests],
+    )
+    rows = getattr(cfg, table_name)
+    rows[0] = rows[0].model_copy(update={"source_extension": extension_value})
+    original_observations = [o.model_dump() for o in cfg.observations]
+    original_requests = [r.model_dump() for r in cfg.requests]
+
+    manifest = write_configuration(tmp_path, cfg)
+    loaded = load_e2e(tmp_path, manifest)
+    stored_rows = getattr(loaded, table_name)
+    assert stored_rows[0].model_extra["source_extension"] == extension_value
+    assert all(row.model_extra["source_extension"] is None for row in stored_rows[1:])
+    assert [o.model_dump() for o in cfg.observations] == original_observations
+    assert [r.model_dump() for r in cfg.requests] == original_requests
+    assert all(o.observation_sha256 is not None for o in loaded.observations)
+    write_snapshot(
+        tmp_path,
+        "extensions.json",
+        [SnapshotMember.from_observation(o, manifest) for o in loaded.observations],
+        source_scope={"kind": "test"},
+        selection_policy="all",
+        completeness="complete",
+    )
+    _, members = read_snapshot(tmp_path, "extensions.json")
+    verify_snapshot_members(tmp_path, members)
+    write_configuration(tmp_path, cfg)
+    verify_snapshot_members(tmp_path, members)
+    rows[0] = rows[0].model_copy(update={"source_extension": "corrected"})
+    write_configuration(tmp_path, cfg)
+    with pytest.raises(ValueError, match="snapshot member observation version differs"):
+        verify_snapshot_members(tmp_path, members)
+
+
+@pytest.mark.parametrize("table_name", ["observations", "requests"])
+@pytest.mark.parametrize(
+    "before, appended, stored, correction",
+    [
+        (None, "second-only", None, "first-changed"),
+        ({"x": 1}, {"y": 2}, {"x": 1, "y": None}, {"x": 3}),
+        ([None, {"x": 1}], [{"y": 2}], [None, {"x": 1, "y": None}], [{"x": 1}, None]),
+        (1, 1.5, 1.0, 1.25),
+    ],
+    ids=["column", "struct", "list", "number"],
+)
+def test_appending_sparse_extensions_preserves_existing_snapshot(
+    tmp_path, table_name, before, appended, stored, correction
+):
+    from aisim_core.data.e2e import verify_snapshot_members
+    from aisim_core.data.mirror import validate_tree
+    from aisim_core.data.promote import register_manifests
+
+    first = _dev_config()
+    original_rows = getattr(first, table_name)
+    if before is not None:
+        original_rows[0] = original_rows[0].model_copy(update={"source_extension": before})
+    manifest = write_configuration(tmp_path, first, prefix="data")
+    original = load_e2e(tmp_path, manifest).observations[0]
+    snapshot = write_snapshot(
+        tmp_path,
+        "data/e2e/pinned.json",
+        [SnapshotMember.from_observation(original, manifest)],
+        source_scope={"kind": "test"},
+        selection_policy="first",
+        completeness="complete",
+    )
+    _, members = read_snapshot(tmp_path, "data/e2e/pinned.json")
+    second = aiperf_to_configuration(
+        _aiperf_summary(), _aiperf_records(), first.body, observation_id="dev:second", device_count=8
+    )
+    rows = getattr(second, table_name)
+    rows[0] = rows[0].model_copy(update={"source_extension": appended})
+    combined = replace(
+        first,
+        observations=[*first.observations, *second.observations],
+        metrics=[*first.metrics, *second.metrics],
+        requests=[*first.requests, *second.requests],
+    )
+    assert write_configuration(tmp_path, combined, prefix="data") == manifest
+    loaded = load_e2e(tmp_path, manifest)
+    value = getattr(loaded, table_name)[0].model_extra["source_extension"]
+    assert value == stored
+    if isinstance(stored, float):
+        assert isinstance(value, float)
+    assert loaded.observations[0].observation_sha256 == original.observation_sha256
+    verify_snapshot_members(tmp_path, members)
+    current, _ = read_snapshot(tmp_path, "data/e2e/pinned.json")
+    assert current.snapshot_id == snapshot.snapshot_id
+    register_manifests(tmp_path, [manifest], "synthetic/append-test")
+    for profile in ("mirror", "public"):
+        report = validate_tree(tmp_path, profile=profile)
+        assert not [f for f in report.errors if f.code == "snapshot-invalid"]
+
+    # A genuine correction (including a moved null list element) must still invalidate the pin.
+    rows = getattr(combined, table_name)
+    rows[0] = rows[0].model_copy(update={"source_extension": correction})
+    write_configuration(tmp_path, combined, prefix="data")
+    with pytest.raises(ValueError, match="snapshot member observation version differs"):
+        verify_snapshot_members(tmp_path, members)
+
+
+def test_digest_normalizes_only_equivalent_extension_values():
+    from aisim_core.data.e2e import _observation_sha256
+
+    cfg = _dev_config()
+    observation = cfg.observations[0]
+
+    def digest(value):
+        row = observation.model_copy(update={"source_extension": value})
+        return _observation_sha256(row, cfg.requests)
+
+    assert digest({"a": [1, None, {"b": 2}]}) == digest({"a": [1.0, None, {"b": 2.0, "c": None}]})
+    assert digest({"a": [1, None]}) != digest({"a": [None, 1]})
+    assert digest(None) == _observation_sha256(observation, cfg.requests)
+    values = (None, False, 0, True, 1, 1.25, "", {}, [], [None], 2**53, 2**53 + 1)
+    assert len({digest(v) for v in values}) == len(values)
+
+
+def _legacy_observation_pin(observation, requests, **_kwargs):
+    from aisim_core.data import e2e
+
+    # Reproduce the digest in the old writer without relying on the new normalization.
+    return e2e._sha(
+        e2e._canonical(
+            {
+                "observation": observation.model_dump(exclude={"observation_sha256"}),
+                "requests": [r.model_dump() for r in requests],
+            }
+        )
+    )
+
+
+@pytest.mark.parametrize("table_name", ["observations", "requests"])
+@pytest.mark.parametrize("extra", [None, 1.0])
+@pytest.mark.parametrize("append", ["none", "plain", "column"])
+@pytest.mark.parametrize("tamper", ["timing", "order", "old_extension", "new_extension"])
+def test_legacy_snapshot_rechecks_exact_persisted_extension_values(
+    tmp_path, monkeypatch, table_name, extra, append, tamper
+):
+    from aisim_core.data import e2e
+
+    cfg = _dev_config()
+    rows = getattr(cfg, table_name)
+    rows[0] = rows[0].model_copy(update={"source_extension": extra})
+
+    with monkeypatch.context() as writer:
+        writer.setattr(e2e, "_observation_sha256", _legacy_observation_pin)
+        manifest = write_configuration(tmp_path, cfg)
+    loaded = load_e2e(tmp_path, manifest)
+    obs = loaded.observations[0]
+    member = SnapshotMember.from_observation(obs, manifest)
+    assert member.observation_sha256 != e2e._observation_sha256(obs, loaded.requests)
+    e2e.verify_snapshot_members(tmp_path, [member])
+
+    snapshot = write_snapshot(
+        tmp_path, "legacy.json", [member], source_scope={}, selection_policy="all", completeness="complete"
+    )
+    republished = replace(cfg, observations=loaded.observations, requests=loaded.requests)
+    if append != "none":
+        added = _dev_config()
+        added.observations[0] = added.observations[0].model_copy(update={"observation_id": "dev:2"})
+        added.requests = [r.model_copy(update={"observation_id": "dev:2"}) for r in added.requests]
+        if append == "column":
+            added_rows = getattr(added, table_name)
+            added_rows[0] = added_rows[0].model_copy(update={"another_extension": "only-second"})
+        republished = replace(
+            republished,
+            observations=[*republished.observations, *added.observations],
+            requests=[*republished.requests, *added.requests],
+        )
+    assert write_configuration(tmp_path, republished) == manifest
+    current, members = read_snapshot(tmp_path, "legacy.json")
+    assert current.snapshot_id == snapshot.snapshot_id
+    e2e.verify_snapshot_members(tmp_path, members)
+    loaded = load_e2e(tmp_path, manifest)
+    assert loaded.observations[0].observation_sha256 == member.observation_sha256
+    # A subsequent publication must retain the saved projection, rather than infer it from null-filled rows.
+    republished = replace(republished, body=loaded.body, observations=loaded.observations, requests=loaded.requests)
+    write_configuration(tmp_path, republished)
+    e2e.verify_snapshot_members(tmp_path, members)
+    loaded = load_e2e(tmp_path, manifest)
+
+    # Leave the stored digest and member untouched: a projection must still bind real edits and request order.
+    if tamper == "timing":
+        loaded.requests[0] = loaded.requests[0].model_copy(update={"ttft_ms": 999.0})
+    elif tamper == "order":
+        loaded.requests[0], loaded.requests[1] = loaded.requests[1], loaded.requests[0]
+    else:
+        rows = getattr(loaded, table_name)
+        name = "source_extension" if tamper == "old_extension" else "another_extension"
+        rows[0] = rows[0].model_copy(update={name: "changed"})
+    with monkeypatch.context() as reader:
+        reader.setattr(e2e, "load_e2e", lambda root, path: loaded)
+        with pytest.raises(ValueError, match="snapshot member observation version differs"):
+            e2e.verify_snapshot_members(tmp_path, [member])
+    write_configuration(
+        tmp_path, replace(republished, body=loaded.body, observations=loaded.observations, requests=loaded.requests)
+    )
+    corrected = load_e2e(tmp_path, manifest)
+    assert corrected.observations[0].observation_sha256 != member.observation_sha256
+    assert member.observation_id not in corrected.body.observation_version_projections
+    with pytest.raises(ValueError, match="snapshot member observation version differs"):
+        e2e.verify_snapshot_members(tmp_path, [member])
+
+
+def test_legacy_append_compacts_repeated_request_paths(tmp_path, monkeypatch):
+    from aisim_core.data import e2e
+    from aisim_core.data.hygiene import CandidatePolicy
+
+    cfg = _dev_config()
+    nulls = {f"optional_field_{i}": None for i in range(12)}
+    cfg.requests = [cfg.requests[0].model_copy(update={"request_id": str(i), **nulls}) for i in range(5000)]
+    with monkeypatch.context() as writer:
+        writer.setattr(e2e, "_observation_sha256", _legacy_observation_pin)
+        path = write_configuration(tmp_path, cfg)
+    loaded = load_e2e(tmp_path, path)
+    member = SnapshotMember.from_observation(loaded.observations[0], path)
+    e2e.verify_snapshot_members(tmp_path, [member])
+
+    unchanged = replace(cfg, body=loaded.body, observations=loaded.observations, requests=loaded.requests)
+    write_configuration(tmp_path, unchanged)
+    assert (tmp_path / path).stat().st_size <= CandidatePolicy().max_json_bytes
+    assert not load_e2e(tmp_path, path).body.observation_version_projections
+    e2e.verify_snapshot_members(tmp_path, [member])
+
+    added = aiperf_to_configuration(
+        _aiperf_summary(), _aiperf_records(), cfg.body, observation_id="dev:second", device_count=8
+    )
+    added.requests[0] = added.requests[0].model_copy(update={"added": "second-only"})
+    appended = replace(
+        unchanged,
+        observations=[*unchanged.observations, *added.observations],
+        metrics=[*unchanged.metrics, *added.metrics],
+        requests=[*unchanged.requests, *added.requests],
+    )
+    write_configuration(tmp_path, appended)
+    assert (tmp_path / path).stat().st_size <= CandidatePolicy().max_json_bytes
+    projection = load_e2e(tmp_path, path).body.observation_version_projections[member.observation_id]
+    assert len(projection.requests) == 1
+    e2e.verify_snapshot_members(tmp_path, [member])
+
+
+def test_oversized_e2e_manifest_preserves_published_generation(tmp_path):
+    from aisim_core.data.hygiene import CandidatePolicy
+
+    cfg = _dev_config()
+    path = write_configuration(tmp_path, cfg)
+    original = (tmp_path / path).read_bytes()
+    files = {p for p in tmp_path.rglob("*") if p.is_file()}
+    body = cfg.body.model_copy(update={"ext": {"large": "a" * CandidatePolicy().max_json_bytes}})
+    with pytest.raises(ValueError, match="JSON exceeds"):
+        write_configuration(tmp_path, replace(cfg, body=body))
+    assert (tmp_path / path).read_bytes() == original
+    assert {p for p in tmp_path.rglob("*") if p.is_file()} == files
+    assert load_e2e(tmp_path, path).observations
+
+
+@pytest.mark.parametrize("table_name", ["observations", "requests"])
+@pytest.mark.parametrize("other", [None, 2.0])
+def test_legacy_append_widens_only_original_integers(tmp_path, monkeypatch, table_name, other):
+    from aisim_core.data import e2e
+
+    cfg = _dev_config()
+    rows = getattr(cfg, table_name)
+    for index, row in enumerate(rows):
+        rows[index] = row.model_copy(update={"count": 1, "other": other})
+    # The original writer hashed the caller's rows, retaining nulls and distinguishing 2.0 from 2.
+    observation = cfg.observations[0]
+    pin = _legacy_observation_pin(observation, cfg.requests)
+    cfg.observations[0] = observation.model_copy(update={"observation_sha256": pin})
+    path = write_configuration(tmp_path, cfg)
+    loaded = load_e2e(tmp_path, path)
+    member = SnapshotMember.from_observation(loaded.observations[0], path)
+    assert member.observation_sha256 == pin
+    e2e.verify_snapshot_members(tmp_path, [member])
+
+    added = aiperf_to_configuration(
+        _aiperf_summary(), _aiperf_records(), cfg.body, observation_id="dev:second", device_count=8
+    )
+    rows = getattr(added, table_name)
+    rows[0] = rows[0].model_copy(update={"count": 1.5, "added": "second-only"})
+    appended = replace(
+        cfg,
+        body=loaded.body,
+        observations=[*loaded.observations, *added.observations],
+        metrics=[*loaded.metrics, *added.metrics],
+        requests=[*loaded.requests, *added.requests],
+    )
+    for _ in range(2):
+        write_configuration(tmp_path, appended)
+        e2e.verify_snapshot_members(tmp_path, [member])
+        loaded = load_e2e(tmp_path, path)
+        appended = replace(appended, body=loaded.body, observations=loaded.observations, requests=loaded.requests)
+    assert set(loaded.body.observation_version_projections) == {member.observation_id}
+    rows = getattr(loaded, table_name)
+    original = rows[0]
+    assert type(original.count) is float
+    for changed in (True, 2.0, 1.25):
+        rows[0] = original.model_copy(update={"count": changed})
+        with monkeypatch.context() as reader:
+            reader.setattr(e2e, "load_e2e", lambda root, path: loaded)
+            with pytest.raises(ValueError, match="snapshot member observation version differs"):
+                e2e.verify_snapshot_members(tmp_path, [member])
+    write_configuration(tmp_path, appended)
+    corrected = load_e2e(tmp_path, path)
+    assert corrected.observations[0].observation_sha256 != pin
+    assert member.observation_id not in corrected.body.observation_version_projections
+    with pytest.raises(ValueError, match="snapshot member observation version differs"):
+        e2e.verify_snapshot_members(tmp_path, [member])
+
+
+@pytest.mark.parametrize("table_name", ["observations", "requests"])
+@pytest.mark.parametrize("extension", [1.0, {"x": 1.0}, [None, {"x": 1.0}]])
+@pytest.mark.parametrize("tamper", ["value", "order"])
+def test_legacy_snapshot_hashed_before_arrow_fills_sparse_float_extensions(
+    tmp_path, monkeypatch, table_name, extension, tamper
+):
+    from aisim_core.data import e2e
+    from aisim_core.data.mirror import validate_tree
+    from aisim_core.data.promote import register_manifests
+
+    cfg = _dev_config()
+    if table_name == "observations":
+        second = aiperf_to_configuration(
+            _aiperf_summary(), _aiperf_records(), cfg.body, observation_id="dev:second", device_count=8
+        )
+        second.observations[0] = second.observations[0].model_copy(update={"another_extension": "second-only"})
+        cfg = replace(
+            cfg,
+            observations=[*cfg.observations, *second.observations],
+            metrics=[*cfg.metrics, *second.metrics],
+            requests=[*cfg.requests, *second.requests],
+        )
+    rows = getattr(cfg, table_name)
+    rows[0] = rows[0].model_copy(update={"source_extension": extension})
+    # The base writer hashed caller rows, BEFORE Arrow filled missing extension fields.
+    # Compute those pins independently; patch only their persistence by the newer writer.
+    pins = {
+        o.observation_id: hashlib.sha256(
+            json.dumps(
+                {
+                    "observation": o.model_dump(exclude={"observation_sha256"}),
+                    "requests": [r.model_dump() for r in cfg.requests if r.observation_id == o.observation_id],
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode()
+        ).hexdigest()
+        for o in cfg.observations
+    }
+
+    def persist_legacy():
+        with monkeypatch.context() as writer:
+            writer.setattr(
+                e2e, "_observation_sha256", lambda observation, requests, **_kwargs: pins[observation.observation_id]
+            )
+            return write_configuration(tmp_path, cfg, prefix="data")
+
+    manifest = persist_legacy()
+    loaded = load_e2e(tmp_path, manifest)
+    observation = loaded.observations[0]
+    requests = [r for r in loaded.requests if r.observation_id == observation.observation_id]
+    pin = pins[observation.observation_id]
+    assert pin != e2e._observation_sha256(observation, requests)
+    assert pin != e2e._observation_sha256(observation, requests, normalize_extensions=False)
+    snapshot = write_snapshot(
+        tmp_path,
+        "data/e2e/legacy-sparse.json",
+        [SnapshotMember.from_observation(observation, manifest)],
+        source_scope={"kind": "test"},
+        selection_policy="first",
+        completeness="complete",
+    )
+    _, members = read_snapshot(tmp_path, "data/e2e/legacy-sparse.json")
+    e2e.verify_snapshot_members(tmp_path, members)
+    register_manifests(tmp_path, [manifest], "synthetic/legacy-test")
+    for profile in ("mirror", "public"):
+        report = validate_tree(tmp_path, profile=profile)
+        assert not [f for f in report.errors if f.code == "snapshot-invalid"]
+    assert read_snapshot(tmp_path, "data/e2e/legacy-sparse.json")[0].snapshot_id == snapshot.snapshot_id
+
+    if tamper == "value":
+        rows[0] = rows[0].model_copy(update={"source_extension": 9.0})
+    else:
+        cfg.requests[0], cfg.requests[1] = cfg.requests[1], cfg.requests[0]
+    persist_legacy()  # Refresh artifact pins, retaining the old observation and snapshot pins.
+    with pytest.raises(ValueError, match="snapshot member observation version differs"):
+        e2e.verify_snapshot_members(tmp_path, members)
 
 
 def test_legacy_snapshot_ids_remain_verifiable_without_the_additive_version_field():

@@ -384,6 +384,87 @@ def test_promotion_follows_indexed_noncanonical_manifest_names(tmp_path, dirty):
         assert validate_tree(target, repo=PUBLIC, profile="public").ok
 
 
+@pytest.mark.parametrize("validation_profile", ["mirror", "public"])
+@pytest.mark.parametrize("nesting", [2, 210])
+def test_tree_manifest_json_nesting_matches_offline_fetch(tmp_path, validation_profile, nesting):
+    from aisim_core.data.fetch import Cache, IntegrityError, Selection, plan
+
+    cache = Cache(tmp_path / "cache")
+    revision = "c" * 40
+    root = cache.commit_root(PUBLIC, revision)
+    relative = "data/eval/fixture/manifest.json"
+    payload = root / "data/eval/fixture/note.json"
+    payload.parent.mkdir(parents=True)
+    payload.write_text("{}")
+    identity = Identity(
+        hardware="h100_sxm",
+        framework="vllm",
+        framework_version="0.11.0",
+        operation_family=None,
+        model="synthetic/model",
+        effective_settings={},
+        unresolved_identity=None,
+    )
+    manifest = Manifest(
+        schema_version="aisim-artifact-manifest/v1",
+        category="eval",
+        purpose="evaluation-record",
+        configuration_id=configuration_id("eval", "evaluation-record", identity),
+        identity=identity,
+        requested_settings=None,
+        artifacts=[
+            Artifact(
+                artifact_id="note",
+                path=payload.relative_to(root).as_posix(),
+                role="note",
+                format="json",
+                schema="unversioned",
+                sha256=hashlib.sha256(payload.read_bytes()).hexdigest(),
+                bytes=payload.stat().st_size,
+            )
+        ],
+        provenance={},
+        evidence_gaps=[],
+    )
+    (root / relative).write_text(manifest.model_dump_json(by_alias=True))
+    register_manifests(root, [relative], PUBLIC)
+    build_catalog(root)
+    write_snapshots(root / "catalog/schemas")
+    assert validate_tree(root, repo=PUBLIC, profile=validation_profile).ok
+
+    value = 0
+    for _ in range(nesting):
+        value = [value]
+    document = manifest.model_dump(mode="json", by_alias=True)
+    document["provenance"]["extra"] = value
+    path = root / relative
+    path.write_text(json.dumps(document))
+    index_path = root / "catalog/eval.json"
+    index = json.loads(index_path.read_text())
+    index["entries"][0]["manifest"].update(
+        bytes=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest()
+    )
+    index_path.write_text(json.dumps(index))
+    dataset_path = root / "catalog/dataset.json"
+    dataset = json.loads(dataset_path.read_text())
+    dataset["categories"]["eval"]["index"].update(
+        bytes=index_path.stat().st_size, sha256=hashlib.sha256(index_path.read_bytes()).hexdigest()
+    )
+    dataset_path.write_text(json.dumps(dataset))
+
+    selection = Selection(category="eval", configuration_ids=(manifest.configuration_id,))
+    if nesting > 200:
+        with pytest.raises(IntegrityError, match="invalid Manifest"):
+            plan(selection, repo=PUBLIC, revision=revision, cache=cache, offline=True)
+    else:
+        assert not plan(selection, repo=PUBLIC, revision=revision, cache=cache, offline=True).missing
+    report = validate_tree(root, repo=PUBLIC, profile=validation_profile)
+    if nesting > 200:
+        assert any(f.code == "manifest-invalid" and f.path == relative for f in report.errors), report.errors
+    else:
+        assert report.ok, report.errors
+
+
 @pytest.mark.parametrize("origin", ["inferencex", "InferenceX-derived", "self-collected"])
 def test_visibility_origin_enforces_inferencex_disclosure(tmp_path, origin):
     root, manifests = _mirror(tmp_path)
@@ -471,6 +552,23 @@ def test_oversized_system_yaml_is_rejected_before_system_loaders(tmp_path, monke
     monkeypatch.setattr(systems, "check_published_system", must_not_read)
     report = validate_tree(root)
     assert [(f.code, f.path) for f in report.errors] == [("yaml-too-large", path.relative_to(root).as_posix())]
+
+
+@pytest.mark.parametrize("profile", ["mirror", "public"])
+def test_invalid_manifest_skips_rebuild_but_keeps_catalog_declarations(tmp_path, monkeypatch, profile):
+    from aisim_core.data import mirror
+
+    root, (manifest,) = _mirror(tmp_path, repo=PUBLIC if profile == "public" else INTERNAL_REPO)
+    build_catalog(root, expected_models=["synthetic/missing-model"], expected_frameworks=["sglang"])
+    assert (root / "catalog/coverage.json").is_file()
+    assert validate_tree(root, profile=profile).ok
+    (root / manifest).write_bytes((root / manifest).read_bytes() + b" ")  # invalidate the index pin
+    (root / "catalog/unused.json").write_text("{}")
+    monkeypatch.setattr(mirror, "build_catalog", lambda *_a, **_kw: pytest.fail("rebuilt with an invalid manifest"))
+    report = validate_tree(root, profile=profile)
+    assert any(f.code == "manifest-invalid" and f.path == manifest for f in report.errors)
+    orphans = {f.path for f in report.findings if f.code == "orphan-file" and f.path and f.path.startswith("catalog/")}
+    assert orphans == {"catalog/unused.json"}
 
 
 @pytest.mark.parametrize("profile", ["mirror", "public"])
@@ -771,14 +869,18 @@ def test_unredacted_run_url_image_digest_patch_and_logs_are_refused(tmp_path):
     assert "image-digest" in codes or "image-name" in codes
 
 
-def _request_row_codes(tmp_path, *, origin="self-collected", source="developer", policy=None):
-    root = tmp_path / "r"
-    root.mkdir(parents=True)
+def _write_requests(root, origin, source):
     body = _body(source=source).model_copy(update={"origin": origin})
     cfg = aiperf_to_configuration(_summary(), _records(), body, observation_id="dev:m", device_count=8)
     cfg = dataclasses.replace(cfg, observations=[o.model_copy(update=CLEAN) for o in cfg.observations], provenance=[])
     assert cfg.requests
-    path = write_configuration(root, cfg, prefix="data")
+    return write_configuration(root, cfg, prefix="data")
+
+
+def _request_row_codes(tmp_path, *, origin="self-collected", source="developer", policy=None):
+    root = tmp_path / "r"
+    root.mkdir(parents=True)
+    path = _write_requests(root, origin, source)
     files = [p.relative_to(root).as_posix() for p in (root / path).parent.iterdir()]
     kwargs = {} if policy is None else {"policy": policy}
     return {f.code for f in check_publishable(root, files, **kwargs)}
@@ -790,6 +892,260 @@ def test_request_rows_published_only_for_self_collected_non_infx(tmp_path):
     assert "request-rows" in _request_row_codes(tmp_path / "c", source="inferencex")
     strict = RedactionPolicy(allow_self_collected_request_rows=False)
     assert "request-rows" in _request_row_codes(tmp_path / "d", policy=strict)
+
+
+@pytest.mark.parametrize("origin", ["official", "self-collected"])
+def test_moved_support_selection_enforces_request_owner(tmp_path, origin):
+    from aisim_core.data.e2e import REQUESTS_SCHEMA
+
+    name = _write_requests(tmp_path, origin, "developer")
+    owner = Manifest.model_validate_json((tmp_path / name).read_bytes())
+    table = next(a for a in owner.artifacts if a.artifact_schema == REQUESTS_SCHEMA)
+    physical = "data/fpm/requests.parquet"
+    (tmp_path / physical).parent.mkdir()
+    (tmp_path / table.path).rename(tmp_path / physical)
+    moved = table.model_copy(update={"path": "data/requests.parquet"})
+    owner = owner.model_copy(update={"artifacts": [moved if a == table else a for a in owner.artifacts]})
+    (tmp_path / name).write_text(owner.model_dump_json(by_alias=True))
+    register_manifests(tmp_path, [name], INTERNAL_REPO, support={"e2e": [moved]})
+    _fpm_catalog_layout(tmp_path, moved=True)
+    build_catalog(tmp_path)
+    assert validate_tree(tmp_path).ok
+
+    expected = ["request-rows"] if origin == "official" else []
+    for selected in (physical, moved.path, name):
+        assert [f.code for f in check_publishable(tmp_path, [selected])] == expected
+
+
+@pytest.mark.parametrize("manifest_name", ["manifest.json", "aisim-manifest.json"])
+@pytest.mark.parametrize("logical", [False, True])
+def test_unselected_unindexed_owner_restricts_shared_request_promotion(tmp_path, logical, manifest_name):
+    from aisim_core.data import CategoryIndex
+    from aisim_core.data.e2e import REQUESTS_SCHEMA
+
+    root = tmp_path / "mirror"
+    owners = []
+    for model, origin, source in (
+        ("synthetic/selected", "self-collected", "developer"),
+        ("synthetic/restrictive", "official", "inferencex"),
+    ):
+        body = _body(model, source).model_copy(update={"origin": origin})
+        cfg = aiperf_to_configuration(_summary(), _records(), body, observation_id="shared", device_count=8)
+        cfg = dataclasses.replace(
+            cfg, observations=[o.model_copy(update=CLEAN) for o in cfg.observations], provenance=[]
+        )
+        name = write_configuration(root, cfg, prefix="data")
+        owner = Manifest.model_validate_json((root / name).read_bytes())
+        table = next(a for a in owner.artifacts if a.artifact_schema == REQUESTS_SCHEMA)
+        physical = "data/fpm/requests.parquet"
+        destination = root / physical
+        destination.parent.mkdir(exist_ok=True)
+        if destination.exists():
+            assert destination.read_bytes() == (root / table.path).read_bytes()
+            (root / table.path).unlink()
+        else:
+            (root / table.path).rename(destination)
+        moved = table.model_copy(update={"path": "data/requests.parquet" if logical else physical})
+        owner = owner.model_copy(update={"artifacts": [moved if a == table else a for a in owner.artifacts]})
+        if origin == "official":
+            (root / name).unlink()
+            name = (Path(name).parent / manifest_name).as_posix()
+        (root / name).write_text(owner.model_dump_json(by_alias=True))
+        owners.append((name, owner))
+
+    selected, restrictive = owners
+    register_manifests(root, [selected[0]], INTERNAL_REPO, support={"e2e": [moved]})
+    _fpm_catalog_layout(root, moved=True)
+    # Keep the restrictive owner valid but outside the index and the promoted category's support.
+    archive = [a for a in restrictive[1].artifacts if a.artifact_schema != REQUESTS_SCHEMA]
+    archive.append(
+        Artifact(
+            artifact_id="archived-manifest", path=restrictive[0], role="archive", format="json",
+            schema="aisim-artifact-manifest/v1",
+            sha256=hashlib.sha256((root / restrictive[0]).read_bytes()).hexdigest(),
+            bytes=(root / restrictive[0]).stat().st_size,
+        )
+    )  # fmt: skip
+    index_path = root / "catalog/fpm.json"
+    index = CategoryIndex.model_validate_json(index_path.read_bytes()).model_copy(update={"support": archive})
+    index_path.write_text(index.model_dump_json(by_alias=True))
+    dataset_path = root / "catalog/dataset.json"
+    dataset = json.loads(dataset_path.read_bytes())
+    dataset["categories"]["fpm"]["index"].update(
+        sha256=hashlib.sha256(index_path.read_bytes()).hexdigest(), bytes=index_path.stat().st_size
+    )
+    dataset_path.write_text(json.dumps(dataset))
+    build_catalog(root)
+    assert validate_tree(root).ok
+    expected = {"infx-aggregates-only", "request-rows"}
+    # A metrics file selects its manifest, which shares a request table with the restrictive owner.
+    metrics = next(a.path for a in selected[1].artifacts if a.role == "e2e-metrics")
+    for key in (physical, selected[0], metrics):
+        for preloaded in (None, {selected[0]: selected[1]}):
+            assert expected <= {f.code for f in check_publishable(root, [key], manifests=preloaded)}
+
+    directory = Path(selected[0]).parent.as_posix()
+    _public(root, directory, "data/fpm")
+    draft = plan_promotion(root, _request(root, [directory]), _reviewers())
+    assert physical in draft.files and restrictive[0] not in draft.files
+    assert expected <= {f.code for f in draft.findings}
+    assert not draft.content_ok
+    approved = plan_promotion(root, _request(root, [directory], draft), _reviewers())
+    target = _target(tmp_path)
+    before = {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
+    with pytest.raises(PromotionError, match="not approved"):
+        apply_promotion(approved, root, target)
+    assert before == {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("manifest_name", ["manifest.json", "aisim-manifest.json"])
+def test_request_owner_discovery_ignores_other_manifest_formats(tmp_path, manifest_name):
+    from aisim_core.data.e2e import REQUESTS_SCHEMA
+
+    name = _write_requests(tmp_path, "self-collected", "developer")
+    owner = Manifest.model_validate_json((tmp_path / name).read_bytes())
+    table = next(a for a in owner.artifacts if a.artifact_schema == REQUESTS_SCHEMA)
+    register_manifests(tmp_path, [name], INTERNAL_REPO)
+    archive = tmp_path / "data/archive" / manifest_name
+    archive.parent.mkdir()
+    archive.write_text('{"schema_version":"checkpoint/v1","files":[]}')
+    assert not check_publishable(tmp_path, [table.path])
+
+
+@pytest.mark.parametrize("logical", [False, True])
+@pytest.mark.parametrize("kind", ["requests", "observations", "observations-clean"])
+def test_moved_support_only_e2e_tables_cannot_bypass_disclosure(tmp_path, logical, kind):
+    from aisim_core.data.e2e import OBSERVATIONS_SCHEMA, REQUESTS_SCHEMA, rows_to_table
+
+    root, manifests = _mirror(tmp_path)
+    configuration = aiperf_to_configuration(
+        _summary(), _records(), _body().model_copy(update={"origin": "official"}),
+        observation_id="official:unowned", device_count=8,
+    )  # fmt: skip
+    if kind == "requests":
+        schema, rows = REQUESTS_SCHEMA, configuration.requests
+        expected = {"request-rows"}
+    else:
+        schema = OBSERVATIONS_SCHEMA
+        rows = [o.model_copy(update=CLEAN) for o in configuration.observations]
+        expected = {"e2e-owner"}
+        if kind == "observations":
+            rows[0] = rows[0].model_copy(update={"raw_artifact_id": "withheld-raw"})
+            expected.add("provenance-withheld")
+    physical = f"data/fpm/{kind}.parquet"
+    path = write_parquet(rows_to_table(schema, rows), root / physical, schema)
+    support = Artifact(
+        artifact_id=kind, path=f"data/{kind}.parquet" if logical else physical,
+        role=f"e2e-{kind}", format="parquet", schema=schema,
+        sha256=hashlib.sha256(path.read_bytes()).hexdigest(), bytes=path.stat().st_size, rows=len(rows),
+    )  # fmt: skip
+    register_manifests(root, manifests, INTERNAL_REPO, support={"e2e": [support]})
+    _fpm_catalog_layout(root, moved=True)
+    build_catalog(root)
+    assert validate_tree(root).ok  # valid private data; no manifest claims the support table
+    for selected in (physical, support.path):
+        findings = check_publishable(root, [selected])
+        assert expected <= {f.code for f in findings}
+        assert all(f.path == physical for f in findings)
+    if kind == "requests":
+        assert not check_publishable(root, [physical], policy=RedactionPolicy(allow_request_rows=True))
+
+    public = tmp_path / "public-copy"
+    shutil.copytree(root, public)
+    report = validate_tree(public, profile="public")
+    assert expected <= {f.code for f in report.errors}
+
+    _public(root, "data/e2e", "data/fpm")
+    request = _request(root, ["data/e2e"])
+    draft = plan_promotion(root, request, _reviewers())
+    assert physical in draft.files  # category support is automatically added to the selection
+    assert not draft.content_ok and expected <= {f.code for f in draft.findings}
+    approved = plan_promotion(root, _request(root, ["data/e2e"], draft), _reviewers())
+    target = _target(tmp_path)
+    before = {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
+    with pytest.raises(PromotionError, match="not approved"):
+        apply_promotion(approved, root, target)
+    assert before == {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("logical", [False, True])
+@pytest.mark.parametrize("preload", ["none", "current", "stale"])
+def test_unindexed_preload_cannot_credit_new_request_support(tmp_path, logical, preload):
+    from aisim_core.data.e2e import REQUESTS_SCHEMA
+
+    root, manifests = _mirror(tmp_path, dev=("synthetic/indexed",))
+    name = _write_requests(root, "official", "developer")
+    stale = Manifest.model_validate_json((root / name).read_bytes())
+    table = next(a for a in stale.artifacts if a.artifact_schema == REQUESTS_SCHEMA)
+    physical = "data/fpm/requests.parquet"
+    (root / physical).parent.mkdir()
+    (root / table.path).rename(root / physical)
+    moved = table.model_copy(update={"path": "data/requests.parquet"})
+    current = stale.model_copy(update={"artifacts": [moved if a == table else a for a in stale.artifacts]})
+    (root / name).write_text(current.model_dump_json(by_alias=True))
+    # The supplied official owner is deliberately outside the index, as allowed by standalone disclosure.
+    register_manifests(root, manifests, INTERNAL_REPO, support={"e2e": [moved]})
+    _fpm_catalog_layout(root, moved=True)
+    supplied = None if preload == "none" else {name: stale if preload == "stale" else current}
+    findings = check_publishable(root, [moved.path if logical else physical], manifests=supplied)
+    assert "request-rows" in {f.code for f in findings}
+    if preload == "stale":
+        assert any(f.code == "document-invalid" and f.path == name for f in findings)
+
+
+@pytest.mark.parametrize("logical", [False, True])
+def test_inferencex_observations_in_non_e2e_manifest_block_promotion(tmp_path, logical):
+    from aisim_core.data.e2e import OBSERVATIONS_SCHEMA, rows_to_table
+
+    root, directory, _ = _op_mirror(tmp_path, "kernel_source", "synthetic")
+    (configuration,) = inferencex_to_configurations([_infx()])
+    rows = [o.model_copy(update=CLEAN) for o in configuration.observations]
+    physical = "data/fpm/archive/observations.parquet"
+    path = write_parquet(rows_to_table(OBSERVATIONS_SCHEMA, rows), root / physical, OBSERVATIONS_SCHEMA)
+    artifact = Artifact(
+        artifact_id="observations", path=physical, role="e2e-observations", format="parquet",
+        schema=OBSERVATIONS_SCHEMA, sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        bytes=path.stat().st_size, rows=len(rows),
+    )  # fmt: skip
+    old = root / directory / "manifest.json"
+    owner = Manifest.model_validate_json(old.read_bytes())
+    owner = owner.model_copy(update={"artifacts": [*owner.artifacts, artifact]})
+    manifest = "data/fpm/archive/manifest.json"
+    (root / manifest).write_text(owner.model_dump_json(by_alias=True))
+    old.unlink()
+    _fpm_catalog_layout(root, moved=True)
+    stored = "data/archive/manifest.json" if logical else manifest
+    register_manifests(root, [manifest], INTERNAL_REPO)
+    if logical:
+        category_path = root / "catalog/op-latency.json"
+        category = json.loads(category_path.read_bytes())
+        category["entries"][0]["manifest"]["path"] = stored
+        category_path.write_text(json.dumps(category))
+        dataset_path = root / "catalog/dataset.json"
+        dataset = json.loads(dataset_path.read_bytes())
+        dataset["categories"]["op-latency"]["index"].update(
+            sha256=hashlib.sha256(category_path.read_bytes()).hexdigest(), bytes=category_path.stat().st_size
+        )
+        dataset_path.write_text(json.dumps(dataset))
+    _fpm_catalog_layout(root, moved=True)
+    build_catalog(root)
+    assert validate_tree(root).ok
+    assert any(f.code == "infx-aggregates-only" and f.path == physical for f in check_publishable(root, [stored]))
+    relaxed = RedactionPolicy(inferencex_disclosure="point-level")
+    assert not check_publishable(root, [stored], policy=relaxed)
+    _public(root, directory, "data/fpm/archive")
+    draft = plan_promotion(root, _request(root, [directory, "data/fpm/archive"]), _reviewers())
+    assert not draft.content_ok
+    assert any(f.code == "infx-aggregates-only" and f.path == physical for f in draft.findings)
+    approved = plan_promotion(root, _request(root, [directory, "data/fpm/archive"], draft), _reviewers())
+    target = _target(tmp_path)
+    with pytest.raises(PromotionError, match="not approved"):
+        apply_promotion(approved, root, target)
+    assert not list(target.iterdir())
+    shutil.rmtree(root / "mirror")
+    assert any(
+        f.code == "infx-aggregates-only" and f.path == physical for f in validate_tree(root, profile="public").errors
+    )
 
 
 def test_text_rules_cover_patch_image_and_secret_values():
@@ -1167,6 +1523,197 @@ def _snapshot_mirror(tmp_path, *, source_scope=None, selection_policy="synthetic
     return root, directories
 
 
+def _fpm_catalog_layout(root, moved):
+    index = root / "catalog/fpm.json"
+    data = b'{"schema_version":"aisim-category-index/v1","category":"fpm","entries":[]}'
+    index.write_bytes(data)
+    dataset_path = root / "catalog/dataset.json"
+    dataset = json.loads(dataset_path.read_bytes())
+    dataset["categories"]["fpm"] = {
+        "root": "data/fpm" if moved else "data",
+        "layout": "category",
+        "index": Artifact(
+            artifact_id="fpm-index", path="catalog/fpm.json", role="index", format="json",
+            schema="aisim-category-index/v1", sha256=hashlib.sha256(data).hexdigest(), bytes=len(data),
+        ).model_dump(by_alias=True),
+    }  # fmt: skip
+    dataset_path.write_text(json.dumps(dataset))
+
+
+@pytest.mark.parametrize("moved", [False, True])
+@pytest.mark.parametrize("logical", [False, True])
+def test_snapshot_members_use_verified_physical_manifest_paths(tmp_path, moved, logical):
+    from aisim_core.data.e2e import read_snapshot, verify_snapshot_members
+
+    root, manifests = _mirror(tmp_path)
+    physical = "data/fpm/old/manifest.json" if moved else "data/old/manifest.json"
+    destination = root / physical
+    destination.parent.mkdir(parents=True)
+    (root / manifests[0]).rename(destination)
+    register_manifests(root, [physical], INTERNAL_REPO)
+    _fpm_catalog_layout(root, moved)
+    stored = "data/old/manifest.json" if logical else physical
+    observation = load_e2e(root, stored).observations[0]
+    snapshot_path = "data/e2e/snapshots/s1/snapshot.json"
+    write_snapshot(
+        root,
+        snapshot_path,
+        [SnapshotMember.from_observation(observation, stored)],
+        source_scope={"kind": "synthetic"},
+        selection_policy="synthetic",
+        completeness="complete",
+    )
+    build_catalog(root)
+    write_snapshots(root / "catalog/schemas")
+    _, members = read_snapshot(root, snapshot_path)
+    verify_snapshot_members(root, members)
+    assert members[0].manifest_path == stored
+    before = destination.read_bytes(), (root / snapshot_path).read_bytes()
+
+    for profile in ("mirror", "public"):
+        report = validate_tree(root, profile=profile)
+        assert report.ok, report.errors
+        assert set(report.manifests) == {physical}
+    assert before == (destination.read_bytes(), (root / snapshot_path).read_bytes())
+
+
+@pytest.mark.parametrize("logical", [False, True])
+@pytest.mark.parametrize("membership", ["historical", "explicit", "bind-local"])
+@pytest.mark.parametrize("change", ["unchanged", "republish", "requests-only", "request-order", "binary-extension"])
+def test_moved_snapshot_members_pin_request_versions(tmp_path, logical, membership, change):
+    from aisim_core.data.e2e import (
+        REQUESTS_SCHEMA,
+        _observation_sha256,
+        read_snapshot,
+        rows_to_table,
+        verify_snapshot_members,
+    )
+
+    root = tmp_path / "mirror"
+    configuration = _config(clean=False)
+    configuration = dataclasses.replace(
+        configuration,
+        observations=[o.model_copy(update=CLEAN) for o in configuration.observations],
+        provenance=[],
+    )
+    original = write_configuration(root, configuration, prefix="data")
+    physical = "data/fpm/old/manifest.json"
+    destination = root / physical
+    destination.parent.mkdir(parents=True)
+    (root / original).rename(destination)
+    register_manifests(root, [physical], INTERNAL_REPO)
+    _fpm_catalog_layout(root, moved=True)
+    stored = "data/old/manifest.json" if logical else physical
+    observation = load_e2e(root, stored).observations[0]
+    member = SnapshotMember.from_observation(observation, stored)
+    versioned = membership != "historical"
+    if membership != "explicit":
+        member = member.model_copy(update={"observation_sha256": None})
+    snapshot_path = "data/e2e/snapshots/s1/snapshot.json"
+    # Historical membership can omit the additive digest, even for a versioned observation.
+    with _unbound_membership(root, physical) if not versioned else contextlib.nullcontext():
+        write_snapshot(
+            root, snapshot_path, [member], source_scope={"kind": "synthetic"},
+            selection_policy="synthetic", completeness="complete",
+        )  # fmt: skip
+    _, members = read_snapshot(root, snapshot_path)
+    assert members[0].observation_sha256 == (observation.observation_sha256 if versioned else None)
+    if change == "republish":
+        previous = Manifest.model_validate_json(destination.read_bytes())
+        assert configuration.requests[0].ttft_ms == 100
+        configuration.requests[0] = configuration.requests[0].model_copy(update={"ttft_ms": 200.0})
+        assert write_configuration(root, configuration, prefix="data") == original
+        (root / original).replace(destination)
+        # The republished configuration no longer owns its earlier immutable generation.
+        for artifact in previous.artifacts:
+            (root / artifact.path).unlink()
+        register_manifests(root, [physical], INTERNAL_REPO)
+        current = load_e2e(root, stored).observations[0]
+        assert current.record_sha256 == observation.record_sha256
+        assert current.observation_sha256 != observation.observation_sha256
+    elif change in {"requests-only", "request-order", "binary-extension"}:
+        manifest = Manifest.model_validate_json(destination.read_bytes())
+        artifact = next(a for a in manifest.artifacts if a.artifact_schema == REQUESTS_SCHEMA)
+        requests = list(configuration.requests)
+        if change == "requests-only":
+            assert requests[0].ttft_ms == 100
+            requests[0] = requests[0].model_copy(update={"ttft_ms": 200.0})
+        elif change == "request-order":
+            requests.reverse()  # the digest binds persisted order, not a sorted request set
+        else:
+            requests[0] = requests[0].model_copy(update={"source_extension": b"synthetic"})
+        path = write_parquet(rows_to_table(REQUESTS_SCHEMA, requests), root / artifact.path, REQUESTS_SCHEMA)
+        updated = artifact.model_copy(
+            update={"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "bytes": path.stat().st_size}
+        )
+        manifest = manifest.model_copy(
+            update={"artifacts": [updated if a == artifact else a for a in manifest.artifacts]}
+        )
+        destination.write_text(manifest.model_dump_json(by_alias=True))
+        register_manifests(root, [physical], INTERNAL_REPO)
+        loaded = load_e2e(root, stored)
+        assert loaded.observations[0] == observation  # both persisted versions remain stale
+        if change == "binary-extension":
+            with pytest.raises(ValueError, match="dev:synthetic/model-a: unsupported digest representation"):
+                _observation_sha256(observation, loaded.requests)
+        else:
+            assert _observation_sha256(observation, loaded.requests) != members[0].observation_sha256
+    changed = change != "unchanged"
+    build_catalog(root)
+    write_snapshots(root / "catalog/schemas")
+    if changed and versioned:
+        with pytest.raises(
+            ValueError, match="unsupported digest representation" if change == "binary-extension" else "snapshot member"
+        ):
+            verify_snapshot_members(root, members)
+    else:
+        verify_snapshot_members(root, members)
+    for profile in ("mirror", "public"):
+        report = validate_tree(root, profile=profile)
+        if changed and versioned:
+            assert ("snapshot-invalid", snapshot_path) in [(f.code, f.path) for f in report.errors]
+            if change == "binary-extension":
+                assert any(
+                    f.code == "snapshot-invalid" and "unsupported digest representation" in f.message
+                    for f in report.errors
+                )
+        else:
+            assert report.ok, report.errors
+
+
+@pytest.mark.parametrize("moved", [False, True])
+@pytest.mark.parametrize("logical", [False, True])
+def test_yaml_sidecars_use_verified_physical_artifact_paths(tmp_path, moved, logical):
+    root, directory, _ = _op_mirror(tmp_path, "kernel_source", "synthetic")
+    manifest_path = f"{directory}/manifest.json"
+    original = _manifest_sidecar(
+        root,
+        manifest_path,
+        "collection_meta.yaml",
+        b"schema_version: 1\n",
+        "yaml",
+        "collection-meta",
+        "aisim-collection-meta/v1",
+    )
+    physical = "data/fpm/old/collection_meta.yaml" if moved else "data/old/collection_meta.yaml"
+    (root / physical).parent.mkdir(parents=True)
+    (root / original).rename(root / physical)
+    manifest = json.loads((root / manifest_path).read_bytes())
+    manifest["artifacts"][-1]["path"] = "data/old/collection_meta.yaml" if logical else physical
+    (root / manifest_path).write_text(json.dumps(manifest))
+    register_manifests(root, [manifest_path], INTERNAL_REPO)
+    _fpm_catalog_layout(root, moved)
+    build_catalog(root)
+    write_snapshots(root / "catalog/schemas")
+    shutil.rmtree(root / "mirror")
+    before = (root / manifest_path).read_bytes()
+
+    for profile in ("mirror", "public"):
+        report = validate_tree(root, profile=profile)
+        assert report.ok, report.errors
+    assert before == (root / manifest_path).read_bytes()
+
+
 @pytest.mark.parametrize(
     ("location", "column"),
     [
@@ -1296,6 +1843,21 @@ def test_evidence_is_never_promoted(tmp_path):
     _evidence(root)
     plan = plan_promotion(root, _request(root, ["evidence/data"]), _reviewers())
     assert "selection-root" in {f.code for f in plan.findings}
+
+
+@pytest.mark.parametrize("name", ["manifest.json", "aisim-manifest.json"])
+def test_private_evidence_manifest_names_do_not_block_unrelated_promotion(tmp_path, name):
+    root, directory = _promotable(tmp_path)
+    _evidence(root, {name: b"{}".ljust(5 * 1024 * 1024)})
+    assert validate_tree(root, repo=INTERNAL_REPO).ok
+
+    draft = plan_promotion(root, _request(root, [directory]), _reviewers())
+    assert draft.content_ok, draft.findings
+    assert all(not path.startswith("evidence/") for path in draft.files)
+    approved = plan_promotion(root, _request(root, [directory], draft), _reviewers())
+    target = _target(tmp_path)
+    apply_promotion(approved, root, target)
+    assert validate_tree(target, repo=PUBLIC, profile="public").ok
 
 
 def test_eval_record_scoring_infx_truth_is_aggregates_only(tmp_path):
@@ -2441,10 +3003,10 @@ def test_category_index_io_error_is_reported(tmp_path, monkeypatch):
     root, _ = _mirror(tmp_path)
     real = mirror._verify
 
-    def deny(root, artifact):
+    def deny(root, artifact, *, data=None):
         if artifact.path == "catalog/e2e.json":
             raise PermissionError("denied fixture index")
-        return real(root, artifact)
+        return real(root, artifact, data=data)
 
     monkeypatch.setattr(mirror, "_verify", deny)
     output = tmp_path / "report.json"
@@ -3397,6 +3959,7 @@ def test_system_publisher_bundle_is_admitted_narrowly(tmp_path):
 def test_catalog_drift_compares_ordered_data_and_schema(tmp_path, change):
     import pyarrow.parquet as pq
 
+    from aisim_core.data.catalog import catalog_files
     from aisim_core.data.mirror import TreeReport, _check_catalog_drift
 
     root, _ = _mirror(tmp_path)
@@ -3421,7 +3984,7 @@ def test_catalog_drift_compares_ordered_data_and_schema(tmp_path, change):
         stale.parent.mkdir(exist_ok=True)
         stale.write_bytes(shard.read_bytes())
     report = TreeReport(None, "mirror")
-    _check_catalog_drift(root, report, set())
+    _check_catalog_drift(root, report, catalog_files(root))
     assert bool(report.errors) is (change != "writer"), report.errors
 
 
@@ -3579,6 +4142,74 @@ def test_promotion_preserves_noncanonical_category_index(tmp_path, monkeypatch, 
     assert updated.categories["e2e"].index.path == "data/indexes/existing.json"
     assert validate_tree(target, profile="public").configurations == 2
     assert (target / manifests[0]).is_file()
+
+
+@pytest.mark.parametrize("logical", [False, True])
+@pytest.mark.parametrize("too_large", [False, True])
+def test_promotion_bounds_unrelated_target_index_before_snapshot(tmp_path, monkeypatch, logical, too_large):
+    from aisim_core.data import CategoryIndex, CategoryReference, DatasetIndex, promote
+    from aisim_core.data.hygiene import CandidatePolicy
+
+    root, _, plan = _approved(tmp_path)
+    target = _target(tmp_path)
+    relative = "data/fpm/eval.json"
+    custom = target / relative
+    custom.parent.mkdir(parents=True)
+    data = (
+        CategoryIndex(schema_version="aisim-category-index/v1", category="eval", entries=[])
+        .model_dump_json(by_alias=True)
+        .encode()
+    )
+    custom.write_bytes(data.ljust(CandidatePolicy().max_json_bytes + int(too_large)))
+    artifact = promote._artifact(target, relative, "aisim-category-index/v1")
+    if logical:
+        artifact = artifact.model_copy(update={"path": "data/eval.json"})
+    categories = {"eval": CategoryReference(root="eval", index=artifact, layout="category")}
+    dataset = target / "catalog/dataset.json"
+    dataset.parent.mkdir()
+    fpm_index = target / "catalog/fpm.json"
+    fpm_index.write_text(
+        CategoryIndex(schema_version="aisim-category-index/v1", category="fpm", entries=[]).model_dump_json(
+            by_alias=True
+        )
+    )
+    # Resolving legacy keys uses the FPM root even when the referenced index belongs to eval.
+    categories["fpm"] = CategoryReference(
+        root="data/fpm",
+        index=promote._artifact(target, "catalog/fpm.json", "aisim-category-index/v1"),
+        layout="category",
+    )
+    dataset.write_text(
+        DatasetIndex(schema_version="aisim-dataset-index/v1", dataset_id=PUBLIC, categories=categories).model_dump_json(
+            by_alias=True
+        )
+    )
+    before = {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
+    snapshot = promote._snapshot
+    reached = False
+
+    def checked_snapshot(*args):
+        nonlocal reached
+        assert not too_large, "snapshotted an oversized unrelated category index"
+        reached = True
+        return snapshot(*args)
+
+    monkeypatch.setattr(promote, "_snapshot", checked_snapshot)
+
+    # Stop immediately after the snapshot in the boundary case; exercise rollback without writing payloads.
+    def stop_after_snapshot(*args):
+        raise RuntimeError("after snapshot")
+
+    monkeypatch.setattr(promote, "register_manifests", stop_after_snapshot)
+    if too_large:
+        with pytest.raises(PromotionError, match="4194304-byte limit"):
+            apply_promotion(plan, root, target, write_ledger=False)
+        assert not reached
+    else:
+        with pytest.raises(RuntimeError, match="after snapshot"):
+            apply_promotion(plan, root, target, write_ledger=False)
+        assert reached
+    assert {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()} == before
 
 
 def test_evidence_duplicate_keys_are_rejected(tmp_path):

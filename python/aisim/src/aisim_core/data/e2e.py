@@ -75,11 +75,13 @@ from aisim_core.data import (
     Manifest,
     _file,
     _relative,
+    _storage_path,
     _verified_bytes,
     _verify,
     configuration_id,
     path_component,
 )
+from aisim_core.data.hygiene import CandidatePolicy, bounded_json_bytes, json_sidecar_value
 from aisim_core.data.loaders import E2eLoader, E2eTables, LoaderError
 from aisim_core.data.names import NameFinding, canonical_name, canonical_unit, name_findings, normalize, split_framework
 from aisim_core.data.parquet import read_parquet, write_parquet
@@ -96,7 +98,7 @@ E2E_TABLE_SCHEMAS = (OBSERVATIONS_SCHEMA, METRICS_SCHEMA, REQUESTS_SCHEMA, SERIE
 PURPOSE = "e2e-configuration"
 # Minor version of the /v1 family. Bump when an optional field, column or registered name is added; a reader
 # of the same major accepts any minor and warns when a file is newer than it knows.
-SCHEMA_MINOR = 3
+SCHEMA_MINOR = 4
 
 # Canonical units. Latency statistics are milliseconds, throughput tokens/s.
 UNIT_MS = "ms"
@@ -256,6 +258,27 @@ class Workload(_Record):
     seed: int | None = None
 
 
+class ObservationVersionProjection(_Record):
+    """Extension paths needed to reproduce an exactly verified legacy observation version.
+
+    Each path marks an explicit null or an integer exactly widened by Arrow. Declared fields,
+    non-null values and list positions always participate in the digest.
+    """
+
+    observation: list[list[str | int]]
+    requests: list[list[list[str | int]]]
+    # Repeated request projections can share a path set. An empty index preserves the per-row layout.
+    request_indices: list[int] = Field(default_factory=list)
+
+    def covers_requests(self, count: int) -> bool:
+        return len(self.request_indices or self.requests) == count and all(
+            0 <= index < len(self.requests) for index in self.request_indices
+        )
+
+    def request_index(self, index: int) -> int:
+        return self.request_indices[index] if self.request_indices else index
+
+
 class E2eManifestBody(_Record):
     """E2E specialization stored in ``provenance["e2e"]`` of the shared envelope."""
 
@@ -299,6 +322,8 @@ class E2eManifestBody(_Record):
     ext: dict[str, JsonValue] = Field(default_factory=dict)
     provenance_artifacts: list[ProvenanceInfo] = Field(default_factory=list)
     evidence_gaps: list[dict[str, JsonValue]] = Field(default_factory=list)
+    # Minor 4: retain the original extension representation when appending rows to exactly verifiable legacy rows.
+    observation_version_projections: dict[str, ObservationVersionProjection] = Field(default_factory=dict)
 
     def identity(self) -> Identity:
         effective = dict(self.identity_settings)
@@ -524,16 +549,163 @@ class RequestRow(_Record):
     attrs: str | None = None  # canonical JSON text: think time, dependency IDs, worker ID, ...
 
 
-def _observation_sha256(observation: ObservationRow, requests: Sequence[RequestRow]) -> str:
+def _digest_extension(value: Any, *, normalize_numbers: bool = True) -> Any:
+    # Arrow fills absent struct fields with null and widens integers in mixed numeric columns.
+    # Null list elements are positional. Only omit null mapping fields inside extensions.
+    if isinstance(value, dict):
+        return {k: _digest_extension(v, normalize_numbers=normalize_numbers) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [_digest_extension(v, normalize_numbers=normalize_numbers) for v in value]
+    if normalize_numbers and isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
+
+
+def _observation_sha256(
+    observation: ObservationRow,
+    requests: Sequence[RequestRow],
+    *,
+    normalize_extensions: bool = True,
+    normalize_extension_numbers: bool = True,
+    projection: ObservationVersionProjection | None = None,
+) -> str:
     """Version the observation and its persisted request rows, including extension fields."""
-    return _sha(
-        _canonical(
-            {
-                "observation": observation.model_dump(exclude={"observation_sha256"}),
-                "requests": [row.model_dump() for row in requests],
-            }
+
+    if projection is not None:
+        request_paths = [{tuple(path) for path in selected} for selected in projection.requests]
+
+    def content(row: ObservationRow | RequestRow, index: int | None = None) -> dict[str, Any]:
+        fields = row.model_dump(exclude={"observation_sha256"} if isinstance(row, ObservationRow) else None)
+        if projection is not None:
+            paths = (
+                {tuple(path) for path in projection.observation}
+                if index is None
+                else request_paths[projection.request_index(index)]
+            )
+
+            def project(value: Any, path: tuple[str | int, ...]) -> Any:
+                if isinstance(value, dict):
+                    return {k: project(v, (*path, k)) for k, v in value.items() if v is not None or (*path, k) in paths}
+                if isinstance(value, list):
+                    return [project(v, (*path, i)) for i, v in enumerate(value)]
+                if isinstance(value, float) and value.is_integer() and path in paths:
+                    return int(value)
+                return value
+
+            for key in row.model_extra or {}:
+                if fields[key] is None and (key,) not in paths:
+                    del fields[key]
+                else:
+                    fields[key] = project(fields[key], (key,))
+            return fields
+        if not normalize_extensions:
+            return fields
+        for key in row.model_extra or {}:
+            if fields[key] is None:
+                del fields[key]
+            else:
+                fields[key] = _digest_extension(fields[key], normalize_numbers=normalize_extension_numbers)
+        return fields
+
+    try:
+        return _sha(
+            _canonical(
+                {
+                    "observation": content(observation),
+                    "requests": [content(row, i) for i, row in enumerate(requests)],
+                }
+            )
         )
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"observation {observation.observation_id}: unsupported digest representation: {exc}") from exc
+
+
+def _matches_observation_sha256(
+    observation: ObservationRow,
+    requests: Sequence[RequestRow],
+    digest: str,
+    projection: ObservationVersionProjection | None = None,
+) -> bool:
+    """Verify a pin against current content using the supported persisted representations."""
+    if digest == _observation_sha256(observation, requests):
+        return True
+    if (
+        projection is not None
+        and projection.covers_requests(len(requests))
+        and digest == _observation_sha256(observation, requests, projection=projection)
+    ):
+        return True
+    if observation.model_extra or any(row.model_extra for row in requests):
+        # Older writers retained explicit nulls and integral floats. Null removal and numeric
+        # normalization are independent because Arrow may fill absent extension fields.
+        return digest == _observation_sha256(
+            observation, requests, normalize_extensions=False
+        ) or digest == _observation_sha256(observation, requests, normalize_extension_numbers=False)
+    return False
+
+
+def _append_projection(
+    original: ObservationRow,
+    original_requests: Sequence[RequestRow],
+    stored: ObservationRow,
+    stored_requests: Sequence[RequestRow],
+    saved: ObservationVersionProjection | None,
+) -> ObservationVersionProjection | None:
+    """Preserve a verified input version only if the stored rows reproduce it exactly."""
+    digest = original.observation_sha256
+    retain_nulls = False
+    if not (
+        saved is not None
+        and saved.covers_requests(len(original_requests))
+        and _observation_sha256(original, original_requests, projection=saved) == digest
+    ):
+        saved = None
+        retain_nulls = _observation_sha256(original, original_requests, normalize_extensions=False) == digest
+        if (
+            not retain_nulls
+            and _observation_sha256(original, original_requests, normalize_extension_numbers=False) != digest
+        ):
+            return None
+
+    def paths(
+        before: ObservationRow | RequestRow, after: ObservationRow | RequestRow, previous: list[list[str | int]]
+    ) -> list[list[str | int]]:
+        selected = list(previous)
+
+        def visit(value: Any, persisted: Any, path: list[str | int]) -> None:
+            if isinstance(value, dict) and isinstance(persisted, dict):
+                for key, item in value.items():
+                    if item is None and retain_nulls:
+                        selected.append([*path, key])
+                    else:
+                        visit(item, persisted.get(key), [*path, key])
+            elif isinstance(value, list) and isinstance(persisted, list):
+                for i, (item, stored_item) in enumerate(zip(value, persisted, strict=False)):
+                    visit(item, stored_item, [*path, i])
+            elif type(value) is int and isinstance(persisted, float) and value == persisted:
+                # Retain only integer paths widened by this write. Other integral floats stay floats.
+                selected.append(path)
+
+        visit(before.model_extra, after.model_extra, [])
+        return [list(path) for path in dict.fromkeys(tuple(path) for path in selected)]
+
+    # A shared set of explicit nulls must not be serialized once per request.
+    requests = []
+    indices = []
+    patterns: dict[tuple[tuple[str | int, ...], ...], int] = {}
+    for index, (before, after) in enumerate(zip(original_requests, stored_requests, strict=True)):
+        selected = paths(before, after, saved.requests[saved.request_index(index)] if saved else [])
+        key = tuple(tuple(path) for path in selected)
+        if key not in patterns:
+            patterns[key] = len(requests)
+            requests.append(selected)
+        indices.append(patterns[key])
+    projection = ObservationVersionProjection(
+        observation=paths(original, stored, saved.observation if saved else []),
+        requests=requests,
+        request_indices=indices if len(indices) > len(requests) else [],
     )
+    return projection if _observation_sha256(stored, stored_requests, projection=projection) == digest else None
 
 
 class SeriesRow(_Record):
@@ -1054,8 +1226,8 @@ def write_configuration(root: Path, data: E2eConfigurationData, *, prefix: str =
     ``prefix`` (e.g. ``"data"``) is prepended to the configuration directory, so
     every path stays relative to the dataset root. Artifacts use immutable generation paths; only the manifest
     is replaced. Older generations remain available for readers that already opened their manifests.
-    Existing observation versions are refreshed from the rows being published;
-    the caller's objects are left untouched. Legacy unversioned rows stay unversioned.
+    Existing observation versions are retained when they still verify, otherwise refreshed from the persisted
+    table representation; the caller's objects are left untouched. Legacy unversioned rows stay unversioned.
     """
     root = Path(root)
     body = data.body
@@ -1076,17 +1248,42 @@ def write_configuration(root: Path, data: E2eConfigurationData, *, prefix: str =
         stray = {r.observation_id for r in rows} - known
         if stray:
             raise ValueError(f"rows reference unknown observations: {sorted(stray)}")
+    # Columnar storage fills absent extension fields with null and may coerce inferred types.
+    # Hash the same representation the reader verifies, across each complete table before grouping by observation.
+    observations = table_to_rows(OBSERVATIONS_SCHEMA, rows_to_table(OBSERVATIONS_SCHEMA, data.observations))
+    requests = table_to_rows(REQUESTS_SCHEMA, rows_to_table(REQUESTS_SCHEMA, data.requests))
     requests_by_observation: dict[str, list[RequestRow]] = {}
-    for request in data.requests:
+    for request in requests:
         requests_by_observation.setdefault(request.observation_id, []).append(request)
-    observations = [
-        o.model_copy(
-            update={"observation_sha256": _observation_sha256(o, requests_by_observation.get(o.observation_id, []))}
+    # Ordinary publications need no metadata. Only compare the input and persisted representations
+    # when the original pin would otherwise change. Both must reproduce the pin.
+    original_requests: dict[str, list[RequestRow]] = {}
+    for request in data.requests:
+        original_requests.setdefault(request.observation_id, []).append(request)
+    projections = {}
+    for index, observation in enumerate(observations):
+        rows = requests_by_observation.get(observation.observation_id, [])
+        digest = observation.observation_sha256
+        if digest is None or _matches_observation_sha256(observation, rows, digest):
+            continue
+        if observation.model_extra or any(row.model_extra for row in rows):
+            projection = _append_projection(
+                data.observations[index],
+                original_requests.get(observation.observation_id, []),
+                observation,
+                rows,
+                body.observation_version_projections.get(observation.observation_id),
+            )
+            if projection is not None:
+                projections[observation.observation_id] = projection
+                continue
+        observations[index] = observation.model_copy(
+            update={"observation_sha256": _observation_sha256(observation, rows)}
         )
-        if o.observation_sha256 is not None
-        else o
-        for o in data.observations
-    ]
+    del original_requests
+    body = body.model_copy(
+        update={"observation_version_projections": projections, "schema_minor": max(body.schema_minor, SCHEMA_MINOR)}
+    )
     # Everything is built in a staging directory first: a failure after the tables (an oversize raw artifact, say)
     # must leave an existing configuration readable, so published files are replaced only once all succeeded.
     root.mkdir(parents=True, exist_ok=True)
@@ -1098,10 +1295,8 @@ def write_configuration(root: Path, data: E2eConfigurationData, *, prefix: str =
             _write_table(stage, generation, "observations", OBSERVATIONS_SCHEMA, observations, "e2e-observations"),
             _write_table(stage, generation, "metrics", METRICS_SCHEMA, data.metrics, "e2e-metrics"),
         ]
-        if data.requests:
-            artifacts.append(
-                _write_table(stage, generation, "requests", REQUESTS_SCHEMA, data.requests, "e2e-requests")
-            )
+        if requests:
+            artifacts.append(_write_table(stage, generation, "requests", REQUESTS_SCHEMA, requests, "e2e-requests"))
         if data.series:
             artifacts.append(_write_table(stage, generation, "series", SERIES_SCHEMA, data.series, "e2e-series"))
         infos = list(body.provenance_artifacts)
@@ -1132,11 +1327,15 @@ def write_configuration(root: Path, data: E2eConfigurationData, *, prefix: str =
                 if ref is not None and ref not in artifact_ids:
                     raise ValueError(f"observation {o.observation_id} references unknown artifact {ref}")
         relative = f"{directory}/manifest.json"
-        _destination(stage, relative).parent.mkdir(parents=True, exist_ok=True)
-        _destination(stage, relative).write_text(
+        staged_manifest = _destination(stage, relative)
+        staged_manifest.parent.mkdir(parents=True, exist_ok=True)
+        staged_manifest.write_text(
             json.dumps(manifest.model_dump(mode="json", by_alias=True), indent=2, sort_keys=True, allow_nan=False)
             + "\n"
         )
+        limit = CandidatePolicy().max_json_bytes
+        if staged_manifest.stat().st_size > limit:
+            raise ValueError(f"manifest JSON exceeds the {limit}-byte limit")
         _publish_staged(stage, root, [*(a.path for a in artifacts), relative])  # the manifest last
     except _PublicationRollbackError:
         stage = None  # keep every remaining backup, with its path in the exception
@@ -1323,7 +1522,9 @@ def snapshot_id(members: Sequence[SnapshotMember], source_scope: Mapping[str, An
 
 def _snapshot_observations(root: Path, manifest_path: str) -> dict[str, ObservationRow]:
     """Read only verified observation metadata; snapshot binding never needs request tables or logs."""
-    manifest = Manifest.model_validate_json(_file(root, manifest_path).read_bytes())
+    data = bounded_json_bytes(_file(root, manifest_path))
+    json_sidecar_value(data)
+    manifest = Manifest.model_validate_json(data)
     body = body_from_manifest(manifest)
     if (
         manifest.category != "e2e"
@@ -1360,15 +1561,15 @@ def write_snapshot(
     """
     root = Path(root)
     _destination(root, path)
-    directory = str(Path(path).parent)
+    directory = Path(path).parent.as_posix()
     # Bind members whose configuration manifest is present under ``root`` to the full version of that observation,
     # also for callers that supplied only ``record_sha256``. External membership can be built with
     # ``SnapshotMember.from_observation`` without copying the source artifacts here.
     observed: dict[str, dict[str, ObservationRow]] = {}
     bound = []
     for member in members:
-        _relative(member.manifest_path)
-        if (root / member.manifest_path).is_file():
+        physical = _storage_path(root, member.manifest_path)
+        if (root / physical).is_file():
             if member.manifest_path not in observed:
                 observed[member.manifest_path] = _snapshot_observations(root, member.manifest_path)
             observation = observed[member.manifest_path].get(member.observation_id)
@@ -1379,12 +1580,14 @@ def write_snapshot(
                 raise ValueError(f"snapshot observation differs: {member.observation_id}")
             if member.observation_sha256 is not None and member.observation_sha256 != actual.observation_sha256:
                 raise ValueError(f"snapshot observation version differs: {member.observation_id}")
-            member = actual
+            member = member.model_copy(update={"observation_sha256": actual.observation_sha256})
         bound.append(member)
-    members = bound
-    ordered = sorted(members, key=lambda m: (m.configuration_id, m.observation_id))
+    ordered = sorted(bound, key=lambda m: (m.configuration_id, m.observation_id))
     if len({m.observation_id for m in ordered}) != len(ordered):
         raise ValueError("duplicate observation in snapshot membership")
+    # Arrow can widen mixed numbers or fill missing struct fields across the member batch.
+    # Hash the values readers will see, including extensions preserved during local binding.
+    ordered = table_to_rows(SNAPSHOT_MEMBERS_SCHEMA, rows_to_table(SNAPSHOT_MEMBERS_SCHEMA, ordered))
     # Tables are named after the document, so sibling snapshots never overwrite each other's frozen members.
     stem = Path(path).stem
     root.mkdir(parents=True, exist_ok=True)
@@ -1445,7 +1648,7 @@ def read_snapshot(
     root = Path(root)
     snapshot = E2eInputSnapshot.model_validate_json(_file(root, path).read_bytes())
     for table in (snapshot.members, snapshot.acquisition):
-        if payload is not None and table is not None and table.path not in payload:
+        if payload is not None and table is not None and _storage_path(root, table.path) not in payload:
             raise ValueError(f"snapshot table {table.path} must be a listed dataset payload file")
     # Parse the bytes that passed the integrity check: a table replaced after it must not be read unverified.
     members = table_to_rows(
@@ -1468,17 +1671,38 @@ def read_snapshot(
 
 def verify_snapshot_members(root: Path, members: Sequence[SnapshotMember]) -> None:
     """Verify that every member still reaches the exact observation it pins."""
-    by_path: dict[str, tuple[str, dict[str, str]]] = {}
+    by_path: dict[str, list[SnapshotMember]] = {}
     for member in members:
-        if member.manifest_path not in by_path:
-            data = load_e2e(root, member.manifest_path)
-            by_path[member.manifest_path] = (
-                data.manifest.configuration_id,
-                {o.observation_id: o.record_sha256 for o in data.observations},
-            )
-        cid, observations = by_path[member.manifest_path]
-        if cid != member.configuration_id or observations.get(member.observation_id) != member.record_sha256:
+        by_path.setdefault(member.manifest_path, []).append(member)
+    for path, configuration_members in by_path.items():
+        # Release tables and request rows before opening the next configuration. Only membership spans the snapshot.
+        _verify_configuration_members(root, path, configuration_members)
+
+
+def _verify_configuration_members(root: Path, path: str, members: Sequence[SnapshotMember]) -> None:
+    data = load_e2e(root, path)
+    observations = {o.observation_id: o for o in data.observations}
+    requests: dict[str, list[RequestRow]] = {}
+    if any(member.observation_sha256 is not None for member in members):
+        for row in data.requests:
+            requests.setdefault(row.observation_id, []).append(row)
+    for member in members:
+        observation = observations.get(member.observation_id)
+        if (
+            data.manifest.configuration_id != member.configuration_id
+            or observation is None
+            or observation.record_sha256 != member.record_sha256
+        ):
             raise ValueError(f"snapshot member does not match configuration contents: {member.observation_id}")
+        if member.observation_sha256 is not None:
+            rows = requests.get(member.observation_id, [])
+            if member.observation_sha256 != observation.observation_sha256 or not _matches_observation_sha256(
+                observation,
+                rows,
+                member.observation_sha256,
+                data.body.observation_version_projections.get(member.observation_id),
+            ):
+                raise ValueError(f"snapshot member observation version differs: {member.observation_id}")
 
 
 # --------------------------------------------------------------------------- InferenceX converter

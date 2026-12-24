@@ -24,6 +24,13 @@ and ``.gitattributes``. Each must be UTF-8 text of at most 4 MiB, pass content
 checks and, in the public profile, pass disclosure scanning. Candidate hygiene
 does not permit contributors to change these repository files.
 
+JSON and YAML are parsed whole, so each file must fit ``max_json_bytes`` (4 MiB).
+One exception covers measured samples stored as JSON: a file under ``data/fpm/``
+may reach ``max_payload_json_bytes`` if every owner is a verified FPM manifest
+using a role in ``LARGE_JSON_ROLES``. It gets the same integrity, strict-parse and
+disclosure checks as a small file. Indexes, manifests and every other document
+keep the 4 MiB limit.
+
 ``aisim-infx-cache`` is a separate private cache that is never promoted
 (:data:`NEVER_PROMOTED`). It uses the same E2E layout, so it can be validated with
 ``repo=INFX_CACHE_REPO``.
@@ -44,7 +51,7 @@ import json
 import re
 import sys
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -52,12 +59,26 @@ from typing import Literal
 import pyarrow.parquet as pq
 from pydantic import ValidationError
 
-from aisim_core.data import CategoryIndex, DatasetIndex, Manifest, _verify, check_manifest, configuration_id
+from aisim_core.data import (
+    Artifact,
+    CategoryIndex,
+    DatasetIndex,
+    Entry,
+    Manifest,
+    _check_manifest,
+    _check_manifest_fields,
+    _file,
+    _verify,
+    configuration_id,
+)
 from aisim_core.data.catalog import CATALOG_DIR, COVERAGE_FILE, _write, build_catalog, catalog_files, known_system_specs
 from aisim_core.data.e2e import SNAPSHOT_SCHEMA, load_e2e, read_snapshot, verify_snapshot_members
 from aisim_core.data.eval import TIER_RANK, load_record, record_dir, record_paths
 from aisim_core.data.evidence import EVIDENCE_ROOT, check_evidence
+from aisim_core.data.fpm_layout import PHYSICAL_PREFIX, storage_path
+from aisim_core.data.fpm_library import LARGE_JSON_ROLES
 from aisim_core.data.hygiene import (
+    MANIFEST_SUFFIXES,
     CandidateFile,
     CandidatePolicy,
     Finding,
@@ -65,11 +86,14 @@ from aisim_core.data.hygiene import (
     check_content,
     check_listing,
     checked_path,
+    is_snapshot_path,
+    json_sidecar_value,
 )
 from aisim_core.data.loaders import LoaderError
+from aisim_core.data.names_check import _is_aisim_envelope
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "12"
+VALIDATOR_VERSION = "43"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -119,6 +143,7 @@ class TreeReport:
     eval_records: int = 0
     findings: list[Finding] = field(default_factory=list)
     manifests: dict[str, Manifest] = field(default_factory=dict, repr=False)
+    category_roots: dict[str, str] = field(default_factory=dict, repr=False, init=False)
 
     @property
     def errors(self) -> list[Finding]:
@@ -219,25 +244,26 @@ def list_tree(root: Path) -> list[CandidateFile]:
     return out
 
 
-def _read_json(root: Path, rel: str, model, report: TreeReport):
-    try:
-        return model.model_validate_json(bounded_json_bytes(root / rel))
-    except (OSError, ValidationError, ValueError) as exc:
-        report.add("document-invalid", f"{model.__name__}: {str(exc).splitlines()[0]}", rel)
-        return None
+def _read_document(path: Path, model):
+    """Read bounded, unambiguous index or manifest bytes before using their declarations."""
+    return _parse_document(bounded_json_bytes(path), model)
 
 
-def _check_manifest_any(root: Path, rel: str, category: str):
-    """Category-specific loader: the same code the evaluators use."""
+def _parse_document(data: bytes, model):
+    json_sidecar_value(data)
+    return model.model_validate_json(data)
+
+
+def _check_manifest_any(root: Path, rel: str, category: str, manifest: Manifest):
+    """Check a pinned, strictly parsed manifest against its category's artifact contract."""
     if category == "e2e":
         return load_e2e(root, rel).manifest
     if category in ("op-latency", "fpm"):
-        return check_manifest(root, rel)
+        return _check_manifest(root, manifest)
     if category == "host-cost":
         from aisim_core.data.host_cost import check_entry
 
         return check_entry(root, rel)
-    manifest = Manifest.model_validate_json((root / rel).read_bytes())
     if manifest.configuration_id != configuration_id(manifest.category, manifest.purpose, manifest.identity):
         raise ValueError("configuration identity hash mismatch")
     for artifact in manifest.artifacts:
@@ -245,70 +271,235 @@ def _check_manifest_any(root: Path, rel: str, category: str):
     return manifest
 
 
-def _check_indexes(root: Path, report: TreeReport, declared: set[str], eligible: set[str]) -> dict[str, Manifest]:
+def _check_index_identity(category: str, entry: Entry, manifest: Manifest) -> None:
+    if (manifest.category, manifest.configuration_id, manifest.identity, manifest.purpose) != (
+        category,
+        entry.configuration_id,
+        entry.identity,
+        entry.purpose,
+    ):
+        raise ValueError("catalog and manifest identity mismatch")
+
+
+def _is_payload_path(path: str) -> bool:
+    return (
+        path.startswith(PHYSICAL_PREFIX)
+        and path.lower().endswith(".json")
+        and not path.endswith(MANIFEST_SUFFIXES)
+        and not is_snapshot_path(path)
+    )
+
+
+def _large_json_payloads(
+    root: Path,
+    manifests: Mapping[str, Manifest],
+    category_roots: Mapping[str, str],
+    documents: set[str],
+    available: set[str],
+    oversized: set[str] | frozenset[str],
+    *,
+    verified_owners: set[str],
+    document_pins: dict[str, tuple[int, str]] | None = None,
+) -> dict[str, tuple[int, str]]:
+    """Return size and digest pins for the payloads allowed by every declaration."""
+    if not oversized:
+        return {}
+    payloads: set[str] = set()
+    owners = {storage_path(rel, category_roots) for rel in manifests}
+    restricted = documents | owners
+    pins: dict[str, tuple[int, str]] = {}
+
+    def classify(manifest: Manifest, *, can_grant: bool) -> None:
+        valid_owner = manifest.category == "fpm"
+        if valid_owner:
+            # Standalone disclosure can receive a provenance-only owner without an index or library check.
+            try:
+                _check_manifest_fields(manifest)
+            except ValueError:
+                valid_owner = False
+        for artifact in manifest.artifacts:
+            path = storage_path(artifact.path, category_roots)
+            if path not in oversized:
+                continue
+            # A second owner must name the same verified bytes, including through a legacy key.
+            pin = (artifact.bytes, artifact.sha256)
+            if (
+                pins.setdefault(path, pin) != pin
+                or not valid_owner
+                or artifact.format != "json"
+                or artifact.role not in LARGE_JSON_ROLES
+            ):
+                restricted.add(path)
+            elif can_grant:
+                payloads.add(path)
+
+    for rel, manifest in manifests.items():
+        classify(manifest, can_grant=storage_path(rel, category_roots) in verified_owners)
+    if payloads - restricted:
+        # Publication discovers conventional names too. An unindexed owner can narrow an existing
+        # exception, but cannot authorize a large payload that no verified owner declared.
+        for rel in available:
+            if not rel.endswith(MANIFEST_SUFFIXES) or rel in owners:
+                continue
+            try:
+                data = bounded_json_bytes(checked_path(root, rel))
+                # Even a legacy file could be replaced by a restrictive owner before the content pass.
+                if document_pins is not None:
+                    document_pins.setdefault(rel, (len(data), hashlib.sha256(data).hexdigest()))
+                value = json_sidecar_value(data)
+                # Ignore legacy files, but require a supported version for every AISim manifest.
+                if not _is_aisim_envelope(value):
+                    continue
+                owner = Manifest.model_validate_json(data)
+            except (OSError, ValueError, RecursionError):
+                return {}  # An unreadable owner could restrict any shared payload.
+            classify(owner, can_grant=False)
+    return {path: pins[path] for path in payloads - restricted}
+
+
+def _check_indexes(
+    root: Path,
+    report: TreeReport,
+    declared: set[str],
+    eligible: set[str],
+    oversized: frozenset[str] = frozenset(),
+    *,
+    document_pins: dict[str, tuple[int, str]],
+) -> tuple[dict[str, Manifest], dict[str, tuple[int, str]], bool]:
+    """Return manifests, eligible JSON payload pins, and whether all indexes were verified and parsed.
+
+    Indexed documents are reserved even when their validation fails; another entry cannot turn a manifest
+    into an oversized payload. Resolve every reference by the same catalog rule as the manifest readers.
+    """
     index_rel = f"{CATALOG_DIR}/dataset.json"
     if not (root / index_rel).is_file():
         report.add("dataset-index-missing", "catalog/dataset.json is missing", index_rel)
-        return {}
-    dataset = _read_json(root, index_rel, DatasetIndex, report)
-    if dataset is None:
-        return {}
+        return {}, {}, False
+    try:
+        data = bounded_json_bytes(checked_path(root, index_rel))
+        dataset = _parse_document(data, DatasetIndex)
+    except (OSError, ValueError, RecursionError) as exc:
+        report.add("document-invalid", f"DatasetIndex: {str(exc).splitlines()[0]}", index_rel)
+        return {}, {}, False
+    # When granting a larger limit, retain the exact declarations that justified it.
+    if oversized:
+        document_pins[index_rel] = (len(data), hashlib.sha256(data).hexdigest())
     if report.repo is not None and dataset.dataset_id != report.repo:
         report.add("dataset-id-mismatch", f"dataset_id {dataset.dataset_id!r} is not {report.repo!r}", index_rel)
     declared.add(index_rel)
     manifests: dict[str, Manifest] = {}
+    category_roots = {name: ref.root for name, ref in dataset.categories.items()}
+    report.category_roots = category_roots
+    documents = {index_rel}
+    indexes_valid = True
+    owners_known = True
+    invalid_payloads: set[str] = set()
     for category, ref in dataset.categories.items():
+        index_path = storage_path(ref.index.path, category_roots)
+        documents.add(index_path)
         try:
-            if ref.index.path not in eligible:
+            if index_path not in eligible:
                 raise ValueError("category index must be a listed dataset payload file")
-            _verify(root, ref.index)
+            try:
+                data = bounded_json_bytes(checked_path(root, index_path))
+            except ValueError as exc:
+                report.add("document-invalid", f"CategoryIndex: {str(exc).splitlines()[0]}", index_path)
+                indexes_valid = False
+                continue
+            _verify(root, ref.index, data=data)
+            if oversized:
+                document_pins[index_path] = (ref.index.bytes, ref.index.sha256)
         except (ValueError, OSError) as exc:
             report.add("index-integrity", str(exc), ref.index.path)
+            indexes_valid = False
             continue
-        declared.add(ref.index.path)
-        entries = _read_json(root, ref.index.path, CategoryIndex, report)
-        if entries is None:
+        declared.add(index_path)
+        try:
+            entries = _parse_document(data, CategoryIndex)
+        except (ValueError, RecursionError) as exc:
+            report.add("document-invalid", f"CategoryIndex: {str(exc).splitlines()[0]}", index_path)
+            indexes_valid = False
             continue
         if entries.category != category:
             report.add("index-category", "category index identity mismatch", ref.index.path)
+            indexes_valid = False
+        declarations: dict[str, tuple] = {}
+
+        def check_declaration(artifact: Artifact) -> None:
+            path = storage_path(artifact.path, category_roots)
+            # Match fetch._Planner._add, including aliases too small to need the FPM size exception.
+            fields = (artifact.sha256, artifact.bytes, artifact.format, artifact.artifact_schema, artifact.rows)
+            if declarations.setdefault(path, fields) != fields:
+                raise ValueError(f"conflicting digests or verification fields for {path}")
+
+        check_declaration(ref.index)
         for artifact in entries.support:  # files every selection of the category needs, pinned by this index
+            artifact_path = storage_path(artifact.path, category_roots)
+            documents.add(artifact_path)
             try:
-                if artifact.path not in eligible:
+                if artifact_path not in eligible:
                     raise ValueError(f"support artifact {artifact.path} must be a listed dataset payload file")
+                check_declaration(artifact)
                 _verify(root, artifact)
             except (ValueError, OSError) as exc:
                 report.add("index-integrity", str(exc).splitlines()[0], artifact.path)
                 continue
-            declared.add(artifact.path)
+            declared.add(artifact_path)
         seen: set[str] = set()
         for entry in entries.entries:
-            path = entry.manifest.path
+            path = storage_path(entry.manifest.path, category_roots)
+            documents.add(path)
             if entry.configuration_id in seen:
                 report.add("duplicate-configuration", entry.configuration_id, path)
             seen.add(entry.configuration_id)
+            owner = None
             try:
                 if path not in eligible:
                     raise ValueError("manifest must be a listed dataset payload file")
-                _verify(root, entry.manifest)
-                manifest = _check_manifest_any(root, path, category)
-                if (manifest.category, manifest.configuration_id, manifest.identity, manifest.purpose) != (
-                    category,
-                    entry.configuration_id,
-                    entry.identity,
-                    entry.purpose,
-                ):
-                    raise ValueError("catalog and manifest identity mismatch")
+                if category == "host-cost" and path != entry.manifest.path:
+                    raise ValueError("host-cost manifest must use a physical path in the category index")
+                if path in oversized or entry.manifest.bytes > CandidatePolicy().max_json_bytes:
+                    raise ValueError("manifest exceeds the structured-content size limit")
+                check_declaration(entry.manifest)
+                data = bounded_json_bytes(checked_path(root, path))
+                _verify(root, entry.manifest, data=data)
+                if oversized:
+                    document_pins[path] = (entry.manifest.bytes, entry.manifest.sha256)
+                owner = _parse_document(data, Manifest)
+                manifest = _check_manifest_any(root, path, category, owner)
+                if manifest != owner:
+                    raise ValueError("category loader returned a different manifest from the pinned owner")
+                _check_index_identity(category, entry, manifest)
                 for artifact in manifest.artifacts:
-                    if artifact.path not in eligible:
+                    if storage_path(artifact.path, category_roots) not in eligible:
                         raise ValueError(f"artifact {artifact.path} must be a listed dataset payload file")
-            except (ValueError, LoaderError, ValidationError, OSError) as exc:
+                    check_declaration(artifact)
+            except (ValueError, LoaderError, ValidationError, OSError, RecursionError) as exc:
                 report.add("manifest-invalid", str(exc).splitlines()[0], path)
+                # An unknown owner could restrict any payload. Once its pinned declarations are
+                # known, an artifact failure can only disqualify files declared by that owner.
+                if owner is None:
+                    owners_known = False
+                elif oversized:
+                    invalid_payloads.update(storage_path(a.path, category_roots) for a in owner.artifacts)
                 continue
             manifests[path] = manifest
             report.configurations += 1
             declared.add(path)
-            declared.update(a.path for a in manifest.artifacts)
-    return manifests
+            declared.update(storage_path(a.path, category_roots) for a in manifest.artifacts)
+    payloads = {}
+    if indexes_valid and owners_known:
+        payloads = _large_json_payloads(
+            root,
+            manifests,
+            category_roots,
+            documents | invalid_payloads,
+            eligible,
+            oversized,
+            verified_owners=set(manifests),
+            document_pins=document_pins,
+        )
+    return manifests, payloads, indexes_valid
 
 
 def _check_eval(root: Path, report: TreeReport, declared: set[str]) -> None:
@@ -362,11 +553,22 @@ def _check_eval(root: Path, report: TreeReport, declared: set[str]) -> None:
 
 def snapshot_documents(root: Path, paths: Iterable[str]) -> set[str]:
     """Find snapshot schemas, preserving custom filenames without misclassifying JSON sidecars."""
+    category_roots = {}
+    index_path = root / CATALOG_DIR / "dataset.json"
+    if index_path.is_file():
+        try:
+            dataset = _read_document(index_path, DatasetIndex)
+            category_roots = {name: ref.root for name, ref in dataset.categories.items()}
+        except (OSError, ValueError, RecursionError):
+            return set()  # The index checks report an invalid layout; no snapshot can be resolved safely.
     found = set()
     for rel in paths:
         if not rel.startswith("data/") or Path(rel).suffix.lower() != ".json":
             continue
-        if Path(rel).name.lower() == "snapshot.json":
+        # Snapshot readers resolve legacy FPM keys. Credit only the physical document they actually read,
+        # leaving a second on-disk file at the logical key to its own checks (or the orphan-file gate).
+        rel = storage_path(rel, category_roots)
+        if is_snapshot_path(rel):
             found.add(rel)  # a malformed document at the conventional path must fail validation too
             continue
         try:
@@ -393,15 +595,20 @@ def _check_snapshots(
             # A fresh checkout only has the dataset payload: tables outside it (e.g. under .git) cannot be loaded.
             snapshot, members = read_snapshot(root, rel, payload=eligible)
             for member in members:
-                checked_path(root, member.manifest_path)
-                manifest = manifests.get(member.manifest_path)
+                physical = _file(root, member.manifest_path).relative_to(root).as_posix()
+                manifest = manifests.get(physical)
                 if manifest is None or manifest.configuration_id != member.configuration_id:
                     raise ValueError(f"snapshot member is not a verified configuration: {member.manifest_path}")
             verify_snapshot_members(root, members)
+            verified = {rel} | {
+                _file(root, a.path).relative_to(root).as_posix()
+                for a in (snapshot.members, snapshot.acquisition)
+                if a is not None
+            }
         except (ValueError, ValidationError, OSError) as exc:
             report.add("snapshot-invalid", str(exc).splitlines()[0], rel)
             continue
-        declared.update({rel, snapshot.members.path} | ({snapshot.acquisition.path} if snapshot.acquisition else set()))
+        declared.update(verified)
 
 
 def _check_schema_snapshots(root: Path, report: TreeReport, declared: set[str]) -> None:
@@ -416,12 +623,7 @@ def _check_schema_snapshots(root: Path, report: TreeReport, declared: set[str]) 
     declared.update(p.relative_to(root).as_posix() for p in directory.glob("*.json"))
 
 
-def _check_catalog_drift(root: Path, report: TreeReport, declared: set[str]) -> None:
-    coverage_rel = f"{CATALOG_DIR}/{COVERAGE_FILE}"
-    if (root / coverage_rel).is_file():
-        declared.add(coverage_rel)
-    existing = catalog_files(root)
-    declared.update(p.relative_to(root).as_posix() for p in existing)
+def _check_catalog_drift(root: Path, report: TreeReport, existing: list[Path]) -> None:
     if not existing:
         report.add("catalog-missing", "no catalog shards; regenerate with build_catalog", f"{CATALOG_DIR}/")
         return
@@ -451,6 +653,48 @@ def _check_catalog_drift(root: Path, report: TreeReport, declared: set[str]) -> 
             report.add("catalog-drift", "stale catalog shard; regenerate the catalog", name)
         elif name in have and not want[name].equals(have[name], check_metadata=True):
             report.add("catalog-drift", "catalog shard differs from the data; regenerate the catalog", name)
+
+
+def _check_file_content(
+    root: Path,
+    file: CandidateFile,
+    policy: CandidatePolicy,
+    payload_pin: tuple[int, str] | None,
+    document_pin: tuple[int, str] | None,
+) -> list[Finding]:
+    """Recheck the bytes about to be parsed. The checkout can change after listing and verification."""
+    suffix = Path(file.path).suffix.lower()
+    pin = document_pin or payload_pin
+    large_payload = document_pin is None and payload_pin is not None
+    try:
+        path = checked_path(root, file.path)
+        if document_pin is not None or suffix in {".json", ".yaml"}:
+            limit = policy.max_payload_json_bytes if large_payload else policy.max_json_bytes
+            try:
+                head = bounded_json_bytes(path, limit)
+            except ValueError:
+                kind = "json" if document_pin is not None else suffix[1:]
+                return [Finding(f"{kind}-too-large", f"{kind.upper()} over {limit} bytes", file.path)]
+            if len(head) != file.size:
+                return [Finding("content-changed", "file size changed since listing", file.path)]
+            if pin is not None and (len(head), hashlib.sha256(head).hexdigest()) != pin:
+                message = (
+                    "payload differs from the verified manifest pin"
+                    if large_payload
+                    else "index or manifest changed since verification"
+                )
+                return [Finding("hash-mismatch", message, file.path)]
+            tail = head[-4:]
+        else:
+            with path.open("rb") as handle:
+                head = handle.read(file.size if file.size <= policy.max_json_bytes else 16)
+                tail = head[-4:]
+                if suffix == ".parquet" and file.size > len(head):
+                    handle.seek(-4, 2)
+                    tail = handle.read(4)
+    except (OSError, ValueError) as exc:
+        return [Finding("content-unreadable", str(exc).splitlines()[0], file.path)]
+    return check_content(policy, file, head, tail, allow_large_json=large_payload)
 
 
 def validate_tree(
@@ -509,25 +753,45 @@ def validate_tree(
         return report
     # Preflight before index/system loaders and catalog rebuilding consume structured data.
     # Evidence blobs are exempt, but their manifests use bounded_json_bytes.
+    limits = CandidatePolicy()
     oversized = [
         file
         for file in listing
-        if Path(file.path).suffix.lower() in (".json", ".yaml") and file.size > CandidatePolicy().max_json_bytes
+        if Path(file.path).suffix.lower() in (".json", ".yaml") and file.size > limits.max_json_bytes
     ]
-    for file in oversized:
+    # JSON in the FPM area may be a declared sidecar or provenance artifact with the wider payload limit. Only a
+    # verified manifest can say so, so these files wait for the indexes, which never parse them as documents.
+    pending = frozenset(
+        file.path for file in oversized if _is_payload_path(file.path) and file.size <= limits.max_payload_json_bytes
+    )
+    blocking = [file for file in oversized if file.path not in pending]
+    for file in blocking:
         kind = Path(file.path).suffix.lower()[1:]
         report.add(f"{kind}-too-large", f"{kind.upper()} exceeds the structured-content size limit", file.path)
-    if oversized:
+    if blocking:
         return report
 
     declared: set[str] = set()
     eligible = {f.path for f in listing if not check_listing(_tree_policy(()), [f])}
-    manifests = _check_indexes(root, report, declared, eligible)
+    document_pins: dict[str, tuple[int, str]] = {}
+    manifests, payloads, indexes_valid = _check_indexes(
+        root, report, declared, eligible, pending, document_pins=document_pins
+    )
     report.manifests = manifests
+    # Second half of the preflight: any other oversized JSON stops validation, as it did before the indexes loaded.
+    undeclared = sorted(pending - payloads.keys())
+    for path in undeclared:
+        report.add(
+            "json-too-large",
+            "JSON exceeds the structured-content size limit and does not qualify for the FPM payload limit",
+            path,
+        )
+    if undeclared:
+        return report
     system_files = _check_system_bundles(root, report)
     declared.update(system_files)
     yaml_sidecars = {
-        artifact.path
+        _file(root, artifact.path).relative_to(root).as_posix()
         for manifest in manifests.values()
         if manifest.category == "op-latency"
         for artifact in manifest.artifacts
@@ -543,8 +807,14 @@ def validate_tree(
     _check_eval(root, report, declared)
     _check_snapshots(root, report, declared, manifests, eligible)
     _check_schema_snapshots(root, report, declared)
-    if not any(f.code == "index-integrity" for f in report.errors):
-        _check_catalog_drift(root, report, declared)
+    # Catalog files are declared even when a rejected index or manifest makes rebuilding unsafe.
+    coverage_rel = f"{CATALOG_DIR}/{COVERAGE_FILE}"
+    if (root / coverage_rel).is_file():
+        declared.add(coverage_rel)
+    existing = catalog_files(root)
+    declared.update(p.relative_to(root).as_posix() for p in existing)
+    if indexes_valid and not any(f.code in {"index-integrity", "manifest-invalid"} for f in report.errors):
+        _check_catalog_drift(root, report, existing)
 
     evidence_findings, _ = check_evidence(root, [f.path for f in evidence if not f.is_symlink], manifests=manifests)
     report.findings.extend(evidence_findings)
@@ -553,21 +823,13 @@ def validate_tree(
     for finding in check_listing(_tree_policy(()), listing):
         report.findings.append(finding)
     skip = report_paths_with_errors(report, "path-", "symlink")
+    tree_policy = _tree_policy(())
     for f in listing:
         if f.is_symlink or f.path in skip:
             continue
-        try:
-            data = (root / f.path).read_bytes() if f.size <= 4 * 1024 * 1024 else None
-            head = data if data is not None else (root / f.path).open("rb").read(16)
-            tail = data[-4:] if data is not None else b""
-            if data is None and f.path.lower().endswith(".parquet"):
-                with (root / f.path).open("rb") as handle:
-                    handle.seek(-4, 2)
-                    tail = handle.read(4)
-        except OSError as exc:
-            report.add("content-unreadable", str(exc).splitlines()[0], f.path)
-            continue
-        report.findings.extend(check_content(_tree_policy(()), f, head, tail))
+        report.findings.extend(
+            _check_file_content(root, f, tree_policy, payloads.get(f.path), document_pins.get(f.path))
+        )
     for f in listing:
         if f.path.lower().endswith(".gz") and f.path not in gz_declared:
             report.add("undeclared-archive", "gzip file is not a declared provenance artifact", f.path)

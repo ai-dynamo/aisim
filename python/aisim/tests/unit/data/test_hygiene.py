@@ -4,16 +4,20 @@
 """Pure candidate-hygiene rules, tested with in-memory fixtures."""
 
 import dataclasses
+import json
 
 import pytest
 
 from aisim_core.data.hygiene import (
     CandidateFile,
     CandidatePolicy,
+    bounded_json_bytes,
     check_candidate,
     check_content,
     check_creator,
     check_listing,
+    is_snapshot_path,
+    oversized_snapshot,
 )
 
 pytestmark = pytest.mark.unit
@@ -32,6 +36,12 @@ def test_creator_allowlist_fails_closed():
     assert codes(check_creator(POLICY, "mallory")) == {"creator-not-allowed"}
     assert codes(check_creator(POLICY, None)) == {"creator-unknown"}
     assert codes(check_creator(CandidatePolicy(), "alice")) == {"creator-not-allowed"}
+
+
+def test_candidate_policy_preserves_positional_root_restriction():
+    policy = CandidatePolicy(frozenset(), 100, 1_000_000, 100_000, 1000, ("data/",))
+    assert "path-root" in codes(check_listing(policy, [CandidateFile("catalog/a.json", 1)]))
+    assert policy.max_payload_json_bytes == CandidatePolicy().max_payload_json_bytes
 
 
 def test_listing_accepts_valid():
@@ -124,6 +134,27 @@ def test_content_parquet_and_json():
     assert "json-invalid" in codes(check_content(POLICY, CandidateFile("data/a.json", 4), b"{NaN"))
     assert "json-incomplete" in codes(check_content(POLICY, CandidateFile("data/a.json", 50), b"{}"))
     assert "json-too-large" in codes(check_content(CandidatePolicy(max_json_bytes=1), ok, b"{}"))
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_contributor_candidate_keeps_four_mib_limit_for_fpm_json(extra):
+    policy = CandidatePolicy(allowed_creators=frozenset({"alice"}))
+    data = b"{}".ljust(4 * 1024 * 1024 + extra)
+    file = CandidateFile("data/fpm/fpm_forward_perf.metadata.json", len(data))
+    report = check_candidate(policy, "alice", [file], {file.path: (data, data[-4:])})
+    assert codes(report.findings) == ({"json-too-large"} if extra else set())
+
+
+def test_bounded_json_read_takes_a_wider_limit_only_when_given(tmp_path):
+    policy = CandidatePolicy()
+    assert policy.max_json_bytes < policy.max_payload_json_bytes
+    path = tmp_path / "samples.json"
+    path.write_bytes(b"[" + b" " * policy.max_json_bytes + b"]")
+    with pytest.raises(ValueError, match=f"exceeds the {policy.max_json_bytes}-byte limit"):
+        bounded_json_bytes(path)
+    assert bounded_json_bytes(path, policy.max_payload_json_bytes) == path.read_bytes()
+    with pytest.raises(ValueError, match="exceeds the 8-byte limit"):
+        bounded_json_bytes(path, 8)
 
 
 @pytest.mark.parametrize(
@@ -242,3 +273,29 @@ def test_yaml_equals_key_is_a_plain_string_and_still_detects_duplicates():
     assert yaml_sidecar_value(b"=: enabled\n") == {"=": "enabled"}
     with pytest.raises(ValueError, match="duplicate YAML key"):
         yaml_sidecar_value(b'=: 1\n"=": 2\n')
+
+
+def test_large_json_override_excludes_yaml_and_snapshots():
+    from aisim_core.data.e2e import SNAPSHOT_SCHEMA
+
+    snapshot = json.dumps({"schema_version": SNAPSHOT_SCHEMA}).encode()
+    policy = CandidatePolicy(max_json_bytes=len(snapshot) - 1, max_payload_json_bytes=len(snapshot))
+    payload = b"{}".ljust(len(snapshot))
+    file = CandidateFile("data/fpm/custom.json", len(snapshot))
+    yaml = CandidateFile("data/fpm/custom.yaml", len(snapshot))
+    assert codes(check_content(policy, file, payload)) == {"json-too-large"}
+    assert not check_content(policy, file, payload, allow_large_json=True)
+    assert codes(check_content(policy, yaml, payload, allow_large_json=True)) == {"yaml-too-large"}
+    assert codes(check_content(policy, file, snapshot, allow_large_json=True)) == {"json-too-large"}
+
+
+def test_snapshot_filename_and_document_size_boundaries():
+    from aisim_core.data.e2e import SNAPSHOT_SCHEMA
+
+    assert is_snapshot_path("data/fpm/Snapshot.JSON")
+    assert not is_snapshot_path("data/fpm/not-snapshot.json")
+    document = {"schema_version": SNAPSHOT_SCHEMA}
+    assert not oversized_snapshot(document, 100, 100)
+    assert oversized_snapshot(document, 101, 100)
+    assert not oversized_snapshot({"schema_version": "other/v1"}, 101, 100)
+    assert not oversized_snapshot([document], 101, 100)

@@ -1,6 +1,62 @@
 {
   "$defs": {
     "JsonValue": {},
+    "ObservationVersionProjection": {
+      "additionalProperties": true,
+      "description": "Extension paths needed to reproduce an exactly verified legacy observation version.\n\nEach path marks an explicit null or an integer exactly widened by Arrow. Declared fields,\nnon-null values and list positions always participate in the digest.",
+      "properties": {
+        "observation": {
+          "items": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array"
+          },
+          "title": "Observation",
+          "type": "array"
+        },
+        "request_indices": {
+          "items": {
+            "type": "integer"
+          },
+          "title": "Request Indices",
+          "type": "array"
+        },
+        "requests": {
+          "items": {
+            "items": {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "title": "Requests",
+          "type": "array"
+        }
+      },
+      "required": [
+        "observation",
+        "requests"
+      ],
+      "title": "ObservationVersionProjection",
+      "type": "object"
+    },
     "ProvenanceInfo": {
       "additionalProperties": true,
       "description": "Tier-3 evidence file linked from the manifest by artifact ID and hash.",
@@ -443,6 +499,13 @@
       "default": null,
       "title": "Multinode"
     },
+    "observation_version_projections": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ObservationVersionProjection"
+      },
+      "title": "Observation Version Projections",
+      "type": "object"
+    },
     "offload_mode": {
       "anyOf": [
         {
@@ -519,7 +582,7 @@
       "title": "Requested Settings"
     },
     "schema_minor": {
-      "default": 3,
+      "default": 4,
       "minimum": 0,
       "title": "Schema Minor",
       "type": "integer"
