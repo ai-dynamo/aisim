@@ -362,7 +362,7 @@ pub(crate) fn dsa_dims_for_backend(architecture: &str, backend: &str) -> &'stati
 }
 
 fn latent_kv_entry_bytes(dims: &DsaDims, quant: KvCacheQuantMode) -> f64 {
-    if dims.output_gate && quant == KvCacheQuantMode::Fp8 {
+    if quant == KvCacheQuantMode::Fp8 {
         dims.fp8_kv_entry_bytes as f64
     } else {
         (dims.kv_lora_rank + dims.qk_rope_head_dim) as f64 * quant.mapping().memory
@@ -3101,6 +3101,141 @@ mod tests {
             (v.energy - 300.0).abs() < 1e-9 * 300.0,
             "energy {}",
             v.energy
+        );
+    }
+
+    #[test]
+    fn latent_kv_entry_bytes_honors_fp8_layout_without_output_gate() {
+        let ungated_flashmla = DsaDims {
+            fp8_kv_entry_bytes: 656,
+            ..DSV32_DIMS
+        };
+        assert!(!ungated_flashmla.output_gate);
+        assert_eq!(
+            latent_kv_entry_bytes(&ungated_flashmla, KvCacheQuantMode::Fp8),
+            656.0
+        );
+        assert_eq!(
+            latent_kv_entry_bytes(&ungated_flashmla, KvCacheQuantMode::Bfloat16),
+            1152.0
+        );
+        assert_eq!(
+            latent_kv_entry_bytes(&ungated_flashmla, KvCacheQuantMode::Int8),
+            576.0
+        );
+
+        // Existing shipped architecture dimensions remain unchanged.
+        assert_eq!(
+            latent_kv_entry_bytes(&DSV32_DIMS, KvCacheQuantMode::Fp8),
+            576.0
+        );
+        assert_eq!(
+            latent_kv_entry_bytes(&GLM_MOE_DSA_DIMS, KvCacheQuantMode::Fp8),
+            576.0
+        );
+        assert_eq!(
+            latent_kv_entry_bytes(&KIMI_K31_DIMS, KvCacheQuantMode::Fp8),
+            576.0
+        );
+        assert_eq!(
+            latent_kv_entry_bytes(&KIMI_K31_FLASHMLA_DIMS, KvCacheQuantMode::Fp8),
+            656.0
+        );
+    }
+
+    /// Hand ledger on `b200_sxm_spec()` (b=1, 16 heads, topk=2048, FP8 KV,
+    /// BF16 GEMM/FMHA, ungated `output_gate=false`):
+    /// - Context (s=1, prefix=4095, effective_kv=2048): packed 656 B vs raw
+    ///   576 B adds 1 * 16 * 2048 * 80 = 2,621,440 bytes to KV traffic only.
+    /// - Generation (s=4096, effective_kv=2048): packed 656 B vs raw 576 B
+    ///   adds 1 * 2048 * 80 = 163,840 bytes to KV traffic only.
+    ///
+    /// Neither phase adds gate IO or absorbed KV weights when `output_gate=false`.
+    #[test]
+    fn ungated_dsa_sol_applies_fp8_kv_entry_bytes_without_gate_terms() {
+        let spec = b200_sxm_spec();
+        let raw_dims = DSV32_DIMS;
+        let packed_dims = DsaDims {
+            fp8_kv_entry_bytes: 656,
+            ..DSV32_DIMS
+        };
+        assert!(!packed_dims.output_gate);
+
+        let ctx_flops =
+            dsa_context_sol_flops(&spec, GemmQuantMode::Bfloat16, FmhaQuantMode::Bfloat16)
+                .expect("ctx flops");
+        let ctx_raw = dsa_context_sol(
+            &spec,
+            &raw_dims,
+            2048,
+            KvCacheQuantMode::Fp8,
+            FmhaQuantMode::Bfloat16,
+            GemmQuantMode::Bfloat16,
+            1,
+            1,
+            4095,
+            16,
+            false,
+            DsaReuseSolPolicy::Sglang,
+            ctx_flops,
+        );
+        let ctx_packed = dsa_context_sol(
+            &spec,
+            &packed_dims,
+            2048,
+            KvCacheQuantMode::Fp8,
+            FmhaQuantMode::Bfloat16,
+            GemmQuantMode::Bfloat16,
+            1,
+            1,
+            4095,
+            16,
+            false,
+            DsaReuseSolPolicy::Sglang,
+            ctx_flops,
+        );
+        assert!((ctx_packed.math_ms - ctx_raw.math_ms).abs() < 1e-12);
+        let expected_ctx_delta_ms = 2_621_440.0 / spec.gpu.mem_bw * 1000.0;
+        let got_ctx_delta_ms = ctx_packed.mem_ms - ctx_raw.mem_ms;
+        assert!(
+            (got_ctx_delta_ms - expected_ctx_delta_ms).abs() < 1e-12,
+            "ctx delta_ms={got_ctx_delta_ms} expected={expected_ctx_delta_ms}"
+        );
+
+        let gen_flops =
+            dsa_generation_sol_flops(&spec, GemmQuantMode::Bfloat16).expect("gen flops");
+        let gen_raw = dsa_generation_sol(
+            &spec,
+            &raw_dims,
+            KvCacheQuantMode::Fp8,
+            GemmQuantMode::Bfloat16,
+            1,
+            4096,
+            16,
+            1,
+            false,
+            DsaReuseSolPolicy::Sglang,
+            gen_flops,
+        );
+        let gen_packed = dsa_generation_sol(
+            &spec,
+            &packed_dims,
+            KvCacheQuantMode::Fp8,
+            GemmQuantMode::Bfloat16,
+            1,
+            4096,
+            16,
+            1,
+            false,
+            DsaReuseSolPolicy::Sglang,
+            gen_flops,
+        );
+        assert!((gen_packed.math_ms - gen_raw.math_ms).abs() < 1e-12);
+        let expected_gen_delta_ms = 163_840.0 / spec.gpu.mem_bw * 1000.0;
+        let got_gen_delta_ms = gen_packed.mem_ms - gen_raw.mem_ms;
+        assert!(
+            (got_gen_delta_ms - expected_gen_delta_ms).abs() < 1e-12,
+            "gen delta_ms={got_gen_delta_ms} expected={expected_gen_delta_ms}"
         );
     }
 }
