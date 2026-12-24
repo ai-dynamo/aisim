@@ -29,8 +29,8 @@ class Request:
     tp: int = 4
     pp: int = 1
     attention_dp: int = 1
-    moe_tp_size: int = 1
-    moe_ep_size: int = 4
+    moe_tp_size: int | None = 1
+    moe_ep_size: int | None = 4
     cp_size: int | None = None
     gemm_quant_mode: str | None = None
     moe_quant_mode: str | None = None
@@ -106,6 +106,44 @@ def test_conflicting_requested_identity_cannot_be_replaced(source, changes):
     _, write, prepared = source
     with pytest.raises(ConfigurationError, match="differs|conflicts"):
         configure_scenario_interpolation(replace(Request(), **changes), write(), prepared)
+
+
+WITHOUT_EXPERT_WIDTHS = {"moe_tp_size": None, "moe_ep_size": None}
+
+
+def _recorded(identity, **changes):
+    return [{**identity, **changes}] * 2
+
+
+@pytest.mark.parametrize("widths", [WITHOUT_EXPERT_WIDTHS, {"moe_tp_size": 1, "moe_ep_size": 1}])
+def test_a_table_with_both_expert_widths_at_one_takes_a_request_that_names_neither_or_both(source, widths):
+    identity, write, prepared = source
+    request = replace(Request(), tp=2, **widths)
+    artifact = write(_recorded(identity, tp=2, moe_tp=1, moe_ep=1))
+    resolved = configure_scenario_interpolation(request, artifact, prepared)
+    # The request keeps what it named: the native model is given no width the caller did not give.
+    assert (resolved.moe_tp_size, resolved.moe_ep_size) == (widths["moe_tp_size"], widths["moe_ep_size"])
+
+
+@pytest.mark.parametrize(
+    ("recorded", "column"),
+    [({"tp": 2, "moe_tp": 2, "moe_ep": 1}, "moe_tp"), ({"tp": 2, "moe_tp": 1, "moe_ep": 2}, "moe_ep"), ({}, "moe_ep")],
+)
+def test_an_unnamed_expert_width_is_refused_against_a_recorded_width_above_one(source, recorded, column):
+    identity, write, prepared = source
+    request = replace(Request(), tp=recorded.get("tp", identity["tp"]), **WITHOUT_EXPERT_WIDTHS)
+    with pytest.raises(ConfigurationError, match=f"Recorded FPM {column} differs from the requested {column}_size"):
+        configure_scenario_interpolation(request, write(_recorded(identity, **recorded)), prepared)
+
+
+@pytest.mark.parametrize(
+    ("widths", "column"),
+    [({"moe_tp_size": 2}, "moe_tp"), ({"moe_ep_size": 1}, "moe_ep"), ({"moe_tp_size": 4, "moe_ep_size": 1}, "moe_tp")],
+)
+def test_a_named_expert_width_that_differs_from_the_recorded_one_is_refused(source, widths, column):
+    _, write, prepared = source
+    with pytest.raises(ConfigurationError, match=f"Recorded FPM {column} differs from the requested {column}_size"):
+        configure_scenario_interpolation(replace(Request(), **widths), write(), prepared)
 
 
 def test_mutated_sources_and_ambiguous_identity_fail_closed(source):
