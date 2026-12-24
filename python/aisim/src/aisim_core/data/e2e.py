@@ -98,7 +98,7 @@ E2E_TABLE_SCHEMAS = (OBSERVATIONS_SCHEMA, METRICS_SCHEMA, REQUESTS_SCHEMA, SERIE
 PURPOSE = "e2e-configuration"
 # Minor version of the /v1 family. Bump when an optional field, column or registered name is added; a reader
 # of the same major accepts any minor and warns when a file is newer than it knows.
-SCHEMA_MINOR = 3
+SCHEMA_MINOR = 4
 
 # Canonical units. Latency statistics are milliseconds, throughput tokens/s.
 UNIT_MS = "ms"
@@ -258,6 +258,17 @@ class Workload(_Record):
     seed: int | None = None
 
 
+class ObservationVersionProjection(_Record):
+    """Explicit null extension paths in an exactly verified legacy observation version.
+
+    Paths contain mapping keys and list indices. Newly filled null mapping fields may be omitted;
+    non-null values, declared fields and list elements always remain part of the version.
+    """
+
+    observation: list[list[str | int]]
+    requests: list[list[list[str | int]]]
+
+
 class E2eManifestBody(_Record):
     """E2E specialization stored in ``provenance["e2e"]`` of the shared envelope."""
 
@@ -301,6 +312,8 @@ class E2eManifestBody(_Record):
     ext: dict[str, JsonValue] = Field(default_factory=dict)
     provenance_artifacts: list[ProvenanceInfo] = Field(default_factory=list)
     evidence_gaps: list[dict[str, JsonValue]] = Field(default_factory=list)
+    # Minor 4: retain the original null projection when appending columns to exactly verifiable legacy rows.
+    observation_version_projections: dict[str, ObservationVersionProjection] = Field(default_factory=dict)
 
     def identity(self) -> Identity:
         effective = dict(self.identity_settings)
@@ -544,11 +557,28 @@ def _observation_sha256(
     *,
     normalize_extensions: bool = True,
     normalize_extension_numbers: bool = True,
+    projection: ObservationVersionProjection | None = None,
 ) -> str:
     """Version the observation and its persisted request rows, including extension fields."""
 
-    def content(row: ObservationRow | RequestRow) -> dict[str, Any]:
+    def content(row: ObservationRow | RequestRow, nulls: list[list[str | int]] | None = None) -> dict[str, Any]:
         fields = row.model_dump(exclude={"observation_sha256"} if isinstance(row, ObservationRow) else None)
+        if nulls is not None:
+            paths = {tuple(path) for path in nulls}
+
+            def project(value: Any, path: tuple[str | int, ...]) -> Any:
+                if isinstance(value, dict):
+                    return {k: project(v, (*path, k)) for k, v in value.items() if v is not None or (*path, k) in paths}
+                if isinstance(value, list):
+                    return [project(v, (*path, i)) for i, v in enumerate(value)]
+                return value
+
+            for key in row.model_extra or {}:
+                if fields[key] is None and (key,) not in paths:
+                    del fields[key]
+                else:
+                    fields[key] = project(fields[key], (key,))
+            return fields
         if not normalize_extensions:
             return fields
         for key in row.model_extra or {}:
@@ -562,8 +592,11 @@ def _observation_sha256(
         return _sha(
             _canonical(
                 {
-                    "observation": content(observation),
-                    "requests": [content(row) for row in requests],
+                    "observation": content(observation, projection.observation if projection is not None else None),
+                    "requests": [
+                        content(row, projection.requests[i] if projection is not None else None)
+                        for i, row in enumerate(requests)
+                    ],
                 }
             )
         )
@@ -571,9 +604,20 @@ def _observation_sha256(
         raise ValueError(f"observation {observation.observation_id}: unsupported digest representation: {exc}") from exc
 
 
-def _matches_observation_sha256(observation: ObservationRow, requests: Sequence[RequestRow], digest: str) -> bool:
+def _matches_observation_sha256(
+    observation: ObservationRow,
+    requests: Sequence[RequestRow],
+    digest: str,
+    projection: ObservationVersionProjection | None = None,
+) -> bool:
     """Verify a pin against current content using the supported persisted representations."""
     if digest == _observation_sha256(observation, requests):
+        return True
+    if (
+        projection is not None
+        and len(projection.requests) == len(requests)
+        and digest == _observation_sha256(observation, requests, projection=projection)
+    ):
         return True
     if observation.model_extra or any(row.model_extra for row in requests):
         # Older writers retained explicit nulls and integral floats. Null removal and numeric
@@ -582,6 +626,25 @@ def _matches_observation_sha256(observation: ObservationRow, requests: Sequence[
             observation, requests, normalize_extensions=False
         ) or digest == _observation_sha256(observation, requests, normalize_extension_numbers=False)
     return False
+
+
+def _extension_null_paths(row: ObservationRow | RequestRow) -> list[list[str | int]]:
+    """Record explicit nulls before a larger table introduces additional null mapping fields."""
+    paths: list[list[str | int]] = []
+
+    def visit(value: Any, path: list[str | int]) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if item is None:
+                    paths.append([*path, key])
+                else:
+                    visit(item, [*path, key])
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                visit(item, [*path, index])
+
+    visit(row.model_extra or {}, [])
+    return paths
 
 
 class SeriesRow(_Record):
@@ -1124,6 +1187,33 @@ def write_configuration(root: Path, data: E2eConfigurationData, *, prefix: str =
         stray = {r.observation_id for r in rows} - known
         if stray:
             raise ValueError(f"rows reference unknown observations: {sorted(stray)}")
+    # Capture only projections proved by the caller's rows, before the full batch fills new null columns.
+    # A saved projection survives subsequent appends; it never excludes a non-null field or a list element.
+    original_requests: dict[str, list[RequestRow]] = {}
+    for request in data.requests:
+        original_requests.setdefault(request.observation_id, []).append(request)
+    projections = {}
+    for observation in data.observations:
+        digest = observation.observation_sha256
+        if digest is None:
+            continue
+        rows = original_requests.get(observation.observation_id, [])
+        saved = body.observation_version_projections.get(observation.observation_id)
+        if saved is None and not observation.model_extra and not any(row.model_extra for row in rows):
+            continue
+        if saved is not None and _matches_observation_sha256(observation, rows, digest, saved):
+            projections[observation.observation_id] = saved
+        elif (
+            _observation_sha256(observation, rows) != digest
+            and _observation_sha256(observation, rows, normalize_extensions=False) == digest
+        ):
+            projection = ObservationVersionProjection(
+                observation=_extension_null_paths(observation),
+                requests=[_extension_null_paths(row) for row in rows],
+            )
+            if projection.observation or any(projection.requests):
+                projections[observation.observation_id] = projection
+    del original_requests
     # Columnar storage fills absent extension fields with null and may coerce inferred types.
     # Hash the same representation the reader verifies, across each complete table before grouping by observation.
     observations = table_to_rows(OBSERVATIONS_SCHEMA, rows_to_table(OBSERVATIONS_SCHEMA, data.observations))
@@ -1131,15 +1221,18 @@ def write_configuration(root: Path, data: E2eConfigurationData, *, prefix: str =
     requests_by_observation: dict[str, list[RequestRow]] = {}
     for request in requests:
         requests_by_observation.setdefault(request.observation_id, []).append(request)
-    observations = [
-        o.model_copy(
-            update={"observation_sha256": _observation_sha256(o, requests_by_observation.get(o.observation_id, []))}
-        )
-        if o.observation_sha256 is not None
-        and not _matches_observation_sha256(o, requests_by_observation.get(o.observation_id, []), o.observation_sha256)
-        else o
-        for o in observations
-    ]
+    for index, observation in enumerate(observations):
+        rows = requests_by_observation.get(observation.observation_id, [])
+        if observation.observation_sha256 is not None and not _matches_observation_sha256(
+            observation, rows, observation.observation_sha256, projections.get(observation.observation_id)
+        ):
+            observations[index] = observation.model_copy(
+                update={"observation_sha256": _observation_sha256(observation, rows)}
+            )
+            projections.pop(observation.observation_id, None)
+    body = body.model_copy(
+        update={"observation_version_projections": projections, "schema_minor": max(body.schema_minor, SCHEMA_MINOR)}
+    )
     # Everything is built in a staging directory first: a failure after the tables (an oversize raw artifact, say)
     # must leave an existing configuration readable, so published files are replaced only once all succeeded.
     root.mkdir(parents=True, exist_ok=True)
@@ -1549,7 +1642,10 @@ def _verify_configuration_members(root: Path, path: str, members: Sequence[Snaps
         if member.observation_sha256 is not None:
             rows = requests.get(member.observation_id, [])
             if member.observation_sha256 != observation.observation_sha256 or not _matches_observation_sha256(
-                observation, rows, member.observation_sha256
+                observation,
+                rows,
+                member.observation_sha256,
+                data.body.observation_version_projections.get(member.observation_id),
             ):
                 raise ValueError(f"snapshot member observation version differs: {member.observation_id}")
 

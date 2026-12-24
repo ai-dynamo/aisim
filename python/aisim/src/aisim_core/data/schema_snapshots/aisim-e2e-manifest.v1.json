@@ -1,6 +1,55 @@
 {
   "$defs": {
     "JsonValue": {},
+    "ObservationVersionProjection": {
+      "additionalProperties": true,
+      "description": "Explicit null extension paths in an exactly verified legacy observation version.\n\nPaths contain mapping keys and list indices. Newly filled null mapping fields may be omitted;\nnon-null values, declared fields and list elements always remain part of the version.",
+      "properties": {
+        "observation": {
+          "items": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array"
+          },
+          "title": "Observation",
+          "type": "array"
+        },
+        "requests": {
+          "items": {
+            "items": {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "title": "Requests",
+          "type": "array"
+        }
+      },
+      "required": [
+        "observation",
+        "requests"
+      ],
+      "title": "ObservationVersionProjection",
+      "type": "object"
+    },
     "ProvenanceInfo": {
       "additionalProperties": true,
       "description": "Tier-3 evidence file linked from the manifest by artifact ID and hash.",
@@ -443,6 +492,13 @@
       "default": null,
       "title": "Multinode"
     },
+    "observation_version_projections": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ObservationVersionProjection"
+      },
+      "title": "Observation Version Projections",
+      "type": "object"
+    },
     "offload_mode": {
       "anyOf": [
         {
@@ -519,7 +575,7 @@
       "title": "Requested Settings"
     },
     "schema_minor": {
-      "default": 3,
+      "default": 4,
       "minimum": 0,
       "title": "Schema Minor",
       "type": "integer"

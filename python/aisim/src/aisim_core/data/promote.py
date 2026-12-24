@@ -57,7 +57,6 @@ from aisim_core.data.hygiene import CandidatePolicy, Finding, bounded_json_bytes
 from aisim_core.data.mirror import (
     INTERNAL_REPO,
     NEVER_PROMOTED,
-    TreeReport,
     _parse_document,
     _read_document,
     list_tree,
@@ -319,11 +318,16 @@ def _select(source: Path, directories: list[str], plan: PromotionPlan) -> None:
                         plan.findings.append(Finding("unreadable", f"selected file cannot be read: {exc}", rel))
 
 
-def _check_closure(source: Path, plan: PromotionPlan, report: TreeReport) -> None:
+def _check_closure(
+    source: Path,
+    plan: PromotionPlan,
+    manifests: Mapping[str, Manifest],
+    *,
+    category_roots: Mapping[str, str] | None = None,
+) -> None:
     # Selection lists physical files. Resolve stored keys with the layout that validated the source.
     chosen = set(plan.files)
-    manifests = report.manifests
-    roots = report.category_roots
+    roots = category_roots or {}
     snapshots = snapshot_documents(source, chosen)
     eval_records = {p.relative_to(source).as_posix() for p in record_paths(source / "eval", recursive=True)}
     configs: set[str] = set()
@@ -443,7 +447,7 @@ def plan_promotion(
             )
         if entry and rel in entry.original_sha256:
             plan.lineage[rel] = entry.original_sha256[rel]
-    _check_closure(source, plan, shared)
+    _check_closure(source, plan, shared.manifests, category_roots=shared.category_roots)
     for f in shared.findings:  # unreferenced files would be copied without any content check
         if f.code == "orphan-file" and f.path in plan.files:
             plan.findings.append(Finding("orphan-file", f.message, f.path))

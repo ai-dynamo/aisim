@@ -1080,26 +1080,18 @@ def check_publishable(
 
     # A selected manifest implicitly selects its E2E tables. Look up every other owner of
     # those tables even when callers selected only the manifest or supplied a partial map.
-    tables = {
-        storage_path(a.path, category_roots)
-        for rel, owner in loaded.items()
-        if owner_selected(rel, owner)
-        for a in owner.artifacts
-        if a.artifact_schema in {OBSERVATIONS_SCHEMA, REQUESTS_SCHEMA}
-    }
+    def implicit_tables(owner: Manifest) -> set[str]:
+        return {
+            storage_path(a.path, category_roots)
+            for a in owner.artifacts
+            if a.artifact_schema in {OBSERVATIONS_SCHEMA, REQUESTS_SCHEMA}
+        }
+
+    def selected_tables() -> set[str]:
+        return {path for rel, owner in loaded.items() if owner_selected(rel, owner) for path in implicit_tables(owner)}
+
+    tables = selected_tables()
     chosen_set.update(tables)
-    # Check each support declaration once, including tables selected through a manifest.
-    restricted_support: set[tuple[str, str]] = set()
-    for physical, artifact in support:
-        if physical not in chosen_set:
-            continue
-        try:
-            findings.extend(_check_support(root, artifact, policy))
-            if artifact.artifact_schema in {OBSERVATIONS_SCHEMA, REQUESTS_SCHEMA}:
-                restricted_support.add((physical, artifact.artifact_schema))
-        except (OSError, ValueError, RecursionError) as exc:
-            findings.append(Finding("document-invalid", str(exc).splitlines()[0], physical))
-            valid_indexes = False
 
     selected_artifacts = {storage_path(rel, category_roots) for rel in chosen}
     if selected_artifacts:
@@ -1111,6 +1103,18 @@ def check_publishable(
             and any(a.format == "json" and storage_path(a.path, category_roots) in large_files for a in owner.artifacts)
             for rel, owner in loaded.items()
         )
+        # A library can select a manifest whose tables have other owners visited earlier.
+        # Keep those links until the full selection is known, independent of file order.
+        waiting: dict[str, list[tuple[str, Manifest]]] = {}
+
+        def defer_tables(rel: str, owner: Manifest) -> None:
+            for path in implicit_tables(owner):
+                waiting.setdefault(path, []).append((rel, owner))
+
+        for rel, owner in loaded.items():
+            if not owner_selected(rel, owner):
+                defer_tables(rel, owner)
+
         candidates = set(indexed)
         candidates.update(path for path in payload_paths if path.endswith(MANIFEST_SUFFIXES))
         for rel in sorted(candidates - supplied - discover):
@@ -1124,6 +1128,8 @@ def check_publishable(
                 related = any(storage_path(a.path, category_roots) in chosen_set for a in owner.artifacts)
                 if related or (rel in indexed and owner_selected(rel, owner)):
                     loaded[rel] = owner
+                else:
+                    defer_tables(rel, owner)
             except (OSError, ValueError, RecursionError) as exc:
                 if rel not in indexed and not direct_artifacts and selected_large_owner:
                     # Large artifacts either retain the document bound or require the classifier
@@ -1131,6 +1137,28 @@ def check_publishable(
                     continue
                 findings.append(Finding("document-invalid", str(exc).splitlines()[0], rel))
                 invalid.add(rel)
+
+        # Follow shared tables to their owners before checking any support declarations.
+        pending = selected_tables()
+        while pending:
+            path = pending.pop()
+            chosen_set.add(path)
+            for rel, owner in waiting.pop(path, ()):
+                loaded[rel] = owner
+                pending.update(implicit_tables(owner) - chosen_set)
+
+    # Check each support declaration once, including tables selected through a manifest.
+    restricted_support: set[tuple[str, str]] = set()
+    for physical, artifact in support:
+        if physical not in chosen_set:
+            continue
+        try:
+            findings.extend(_check_support(root, artifact, policy))
+            if artifact.artifact_schema in {OBSERVATIONS_SCHEMA, REQUESTS_SCHEMA}:
+                restricted_support.add((physical, artifact.artifact_schema))
+        except (OSError, ValueError, RecursionError) as exc:
+            findings.append(Finding("document-invalid", str(exc).splitlines()[0], physical))
+            valid_indexes = False
 
     # Only a selected large payload can require looking for additional, more restrictive owners.
     selected = oversized & chosen_set

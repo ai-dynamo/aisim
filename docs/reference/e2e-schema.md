@@ -92,6 +92,7 @@ including existing parent components. Failed rollback retains its staging direct
 | `implementation` | no | image digest, git revisions, model and config revisions |
 | `source_ids` | no | the source's own spellings and IDs |
 | `evidence_gaps` | no | `{field, reason}` for facts the source did not record |
+| `observation_version_projections` | no | Minor 4: explicit null extension paths per observation and request for exactly verified legacy pins; see [observation versions](#observation-versions-and-snapshot-membership) |
 | `ext` | no | `{namespace: {schema, ...}}` |
 
 ### Observations (`aisim-e2e-observations/v1`)
@@ -122,6 +123,14 @@ elements), fractional values and request order still matter.
 When a member pins `observation_sha256`, the stored version must match the pin and the observation and its
 requests must reproduce it. If the normalized digest differs and the rows have extensions, verification also
 tries the extensions exactly as loaded, then omits null mapping fields while preserving numeric types.
+Since minor 4, the manifest body can also carry `observation_version_projections`, keyed by observation ID.
+Each entry records explicit null extension paths in `observation` and in each row of `requests`, in request
+order. A path is a list of mapping keys and list indices. The writer records a projection only after the
+original rows exactly reproduce the legacy pin, before Arrow adds nulls for another observation's columns.
+Verification can then omit newly introduced null mapping fields while retaining the original explicit nulls.
+All non-null values, declared fields, list elements and request order still participate in the digest.
+The projection is retained on subsequent publications and discarded when the observation version changes.
+
 Republication keeps a version that still matches one of these representations. Otherwise it computes a new
 version from the stored values. Unversioned observations stay unversioned. Members without an observation
 version retain the record digest check.

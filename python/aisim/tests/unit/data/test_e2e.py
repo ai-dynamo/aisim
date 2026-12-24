@@ -1269,8 +1269,11 @@ def test_digest_normalizes_only_equivalent_extension_values():
 
 @pytest.mark.parametrize("table_name", ["observations", "requests"])
 @pytest.mark.parametrize("extra", [None, 1.0])
-@pytest.mark.parametrize("append", [False, True])
-def test_legacy_snapshot_rechecks_exact_persisted_extension_values(tmp_path, monkeypatch, table_name, extra, append):
+@pytest.mark.parametrize("append", ["none", "plain", "column"])
+@pytest.mark.parametrize("tamper", ["timing", "order", "old_extension", "new_extension"])
+def test_legacy_snapshot_rechecks_exact_persisted_extension_values(
+    tmp_path, monkeypatch, table_name, extra, append, tamper
+):
     from aisim_core.data import e2e
 
     cfg = _dev_config()
@@ -1301,10 +1304,13 @@ def test_legacy_snapshot_rechecks_exact_persisted_extension_values(tmp_path, mon
         tmp_path, "legacy.json", [member], source_scope={}, selection_policy="all", completeness="complete"
     )
     republished = replace(cfg, observations=loaded.observations, requests=loaded.requests)
-    if append:
+    if append != "none":
         added = _dev_config()
         added.observations[0] = added.observations[0].model_copy(update={"observation_id": "dev:2"})
         added.requests = [r.model_copy(update={"observation_id": "dev:2"}) for r in added.requests]
+        if append == "column":
+            added_rows = getattr(added, table_name)
+            added_rows[0] = added_rows[0].model_copy(update={"another_extension": "only-second"})
         republished = replace(
             republished,
             observations=[*republished.observations, *added.observations],
@@ -1316,10 +1322,31 @@ def test_legacy_snapshot_rechecks_exact_persisted_extension_values(tmp_path, mon
     e2e.verify_snapshot_members(tmp_path, members)
     loaded = load_e2e(tmp_path, manifest)
     assert loaded.observations[0].observation_sha256 == member.observation_sha256
+    # A subsequent publication must retain the saved projection, rather than infer it from null-filled rows.
+    republished = replace(republished, body=loaded.body, observations=loaded.observations, requests=loaded.requests)
+    write_configuration(tmp_path, republished)
+    e2e.verify_snapshot_members(tmp_path, members)
+    loaded = load_e2e(tmp_path, manifest)
 
-    # Leave the stored digest and member untouched while changing a request.
-    loaded.requests[0] = loaded.requests[0].model_copy(update={"ttft_ms": 999.0})
-    monkeypatch.setattr(e2e, "load_e2e", lambda root, path: loaded)
+    # Leave the stored digest and member untouched: a projection must still bind real edits and request order.
+    if tamper == "timing":
+        loaded.requests[0] = loaded.requests[0].model_copy(update={"ttft_ms": 999.0})
+    elif tamper == "order":
+        loaded.requests[0], loaded.requests[1] = loaded.requests[1], loaded.requests[0]
+    else:
+        rows = getattr(loaded, table_name)
+        name = "source_extension" if tamper == "old_extension" else "another_extension"
+        rows[0] = rows[0].model_copy(update={name: "changed"})
+    with monkeypatch.context() as reader:
+        reader.setattr(e2e, "load_e2e", lambda root, path: loaded)
+        with pytest.raises(ValueError, match="snapshot member observation version differs"):
+            e2e.verify_snapshot_members(tmp_path, [member])
+    write_configuration(
+        tmp_path, replace(republished, body=loaded.body, observations=loaded.observations, requests=loaded.requests)
+    )
+    corrected = load_e2e(tmp_path, manifest)
+    assert corrected.observations[0].observation_sha256 != member.observation_sha256
+    assert member.observation_id not in corrected.body.observation_version_projections
     with pytest.raises(ValueError, match="snapshot member observation version differs"):
         e2e.verify_snapshot_members(tmp_path, [member])
 

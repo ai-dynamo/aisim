@@ -2993,7 +2993,10 @@ def test_manifest_selection_checks_implicit_table_support(root, json_limit_profi
     public = validate_tree(root, repo=REPO, profile="public")
     assert {f.code for f in public.errors} == {expected}
     assert any(f.path == physical and "verified E2E owner" in f.message for f in public.errors)
-    for selection in ([physical], [MANIFEST, physical], [MANIFEST]):
+    # Selecting just the library or its metadata first requires finding the declaring manifest.
+    indirect = [[a["path"]] for a in document["artifacts"] if a["role"] in PREDICTION_ROLES]
+    assert len(indirect) == 2
+    for selection in ([physical], [MANIFEST, physical], [MANIFEST], *indirect):
         for preload in (None, report.manifests):
             assert check_publishable(root, selection, manifests=preload) == public.errors
     if kind == "requests":

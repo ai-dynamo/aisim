@@ -978,7 +978,9 @@ def test_unselected_unindexed_owner_restricts_shared_request_promotion(tmp_path,
     build_catalog(root)
     assert validate_tree(root).ok
     expected = {"infx-aggregates-only", "request-rows"}
-    for key in (physical, selected[0]):
+    # A metrics file selects its manifest, which shares a request table with the restrictive owner.
+    metrics = next(a.path for a in selected[1].artifacts if a.role == "e2e-metrics")
+    for key in (physical, selected[0], metrics):
         for preloaded in (None, {selected[0]: selected[1]}):
             assert expected <= {f.code for f in check_publishable(root, [key], manifests=preloaded)}
 
