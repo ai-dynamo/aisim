@@ -95,8 +95,21 @@ model_case_values:
 ```
 
 The collector loads these values by op name and honors `COLLECTOR_MODEL_PATH`,
-so a targeted run collects one model without editing Python. Two deliberately
-different multi-name forms:
+so a targeted run collects one model without editing Python. `--model-cases`
+selects one YAML file; `collect.py` publishes that path in
+`COLLECTOR_MODEL_CASES` as a JSON list so case generation expands
+`model_case_values` from the selected file. Any built-in file under
+`cases/models/` still reads the rest of that registry, so an architecture
+that enables MoE through a sibling alias profile keeps those cases. Custom
+files named in the same selection stay in the expanded set. A
+`model_case_values` or
+`framework_specific_model_case_values` row that names no `model_path`,
+`model_paths`, `model_aliases`, or `default_model_paths` inherits the file's
+`model_path`. `model_case_values` must be a mapping; a missing or null section
+means the file declares no shapes. A selected artifact with no
+`model_case_values.gemm` row keeps the base GEMM grid; sibling rows for
+another artifact in the same file do not make that selection an error. Two
+deliberately different multi-name forms:
 
 - `model_aliases` resolves multiple artifact names to one canonical physical
   case. Use it only for shape-only ops where the artifact does not affect the
