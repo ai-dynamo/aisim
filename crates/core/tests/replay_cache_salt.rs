@@ -11,9 +11,12 @@ use aisim_core::replay::{
     ReplayDeterminism, ReplayEngineConfig, ReplayEngineFactory, ReplayRequest, ReplaySpec,
     ReplayTopology, Replayer, WorkerPoolSpec,
 };
+use rstest::rstest;
 
-#[test]
-fn cache_salt_isolates_reuse_in_both_topologies_and_aggregated_events() {
+#[rstest]
+fn cache_salt_isolates_reuse_in_both_topologies_and_aggregated_events(
+    #[values(Backend::Sglang, Backend::Vllm, Backend::Trtllm)] backend: Backend,
+) {
     for disagg in [false, true] {
         let tokens = (0..16).collect::<Vec<_>>();
         let salts = [Some("alpha"), Some("alpha"), Some("beta"), None, Some("")];
@@ -28,7 +31,7 @@ fn cache_salt_isolates_reuse_in_both_topologies_and_aggregated_events() {
                     prefill_ms: 1.0,
                     decode_ms: 1.0,
                 },
-                ..EngineConfig::for_backend(Backend::Sglang)
+                ..EngineConfig::for_backend(backend)
             },
             ..Default::default()
         };
@@ -83,7 +86,9 @@ fn cache_salt_isolates_reuse_in_both_topologies_and_aggregated_events() {
             (report, Some(artifacts))
         };
         assert_eq!(report.request_counts.completed_requests, salts.len());
-        for (index, expected_reuse) in [0, 12, 0, 0, 12].into_iter().enumerate() {
+        // TRT-LLM reports a full-prompt hit whole; the others recompute a block.
+        let hit = if backend == Backend::Trtllm { 16 } else { 12 };
+        for (index, expected_reuse) in [0, hit, 0, 0, hit].into_iter().enumerate() {
             let id = format!("request-{index}");
             let record = report
                 .per_request

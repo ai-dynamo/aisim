@@ -253,7 +253,7 @@ impl VllmHostRequestState {
             let session_id = lease.session_id.as_deref().map(Arc::<str>::from);
             (0..prompt_blocks)
                 .map(|index| HostBlockMeta {
-                    cache_salt: None,
+                    cache_salt: lease.cache_salt.clone(),
                     parent: index
                         .checked_sub(1)
                         .map(|parent| block_keys[parent].sequence_hash()),
@@ -302,7 +302,7 @@ impl VllmHostRequestState {
                     return;
                 };
                 meta.push(HostBlockMeta {
-                    cache_salt: None,
+                    cache_salt: lease.cache_salt.clone(),
                     parent: index
                         .checked_sub(1)
                         .map(|parent| self.block_keys[parent].sequence_hash()),
