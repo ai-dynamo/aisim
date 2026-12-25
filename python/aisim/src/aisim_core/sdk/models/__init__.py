@@ -43,6 +43,7 @@ from aisim_core.sdk.models.helpers import (
     attention_op_keys,
     check_is_moe,
     get_model_family,
+    infer_mxfp8_scale_lanes,
     mtp_scale_factor,
     resolve_context_fmha_by_data,
     resolve_dsv4_moe_arch,
@@ -342,6 +343,11 @@ def get_model(
         model_config.speculation = copy.deepcopy(model_config.speculation)
     spec_config = resolve_speculation(model_config)
     model = cls.create(model_info, model_config, backend_name)
+    model._mxfp8_gemm_scale_modes, model._mxfp8_moe_scale_modes = infer_mxfp8_scale_lanes(
+        raw_config,
+        architecture=architecture,
+        gemm_explicit=gemm_explicit,
+    )
     # Backend-specific defaults below construction (e.g. the DCP merge
     # collective: a2a on sglang, ag_rs elsewhere) read the backend identity off
     # the model; families whose constructors do not record it get it here.

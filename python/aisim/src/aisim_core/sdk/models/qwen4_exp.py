@@ -95,6 +95,7 @@ import aisim_core.sdk.operations as ops
 from aisim_core.sdk import common
 from aisim_core.sdk.models.base import BaseModel, register_model
 from aisim_core.sdk.models.helpers import (
+    MXFP8_BLOCK_SIZE,
     _modelopt_key_excluded,
     modelopt_mixed_precision_targets,
     quant_exclude_patterns,
@@ -346,6 +347,22 @@ class Qwen4ExpModel(Qwen35Model):
     # Memory
     # ------------------------------------------------------------------
 
+    def _mtp_moe_mxfp8_scale_modes(self) -> tuple[str, ...]:
+        """Active MXFP8 scale modes for MTP routed experts."""
+        if self._allow_moe_checkpoint_split:
+            patterns = [str(p) for p in quant_exclude_patterns(self._raw_config)]
+            targets = modelopt_mixed_precision_targets(self._raw_config)
+            if targets:
+                for key, algo in targets.items():
+                    lower = key.lower()
+                    if lower.startswith("mtp.") and lower.endswith(".experts"):
+                        if _modelopt_key_excluded(key, patterns):
+                            return ()
+                        return (common.MoEQuantMode.fp8_block.name,) if algo == "mxfp8" else ()
+            if _modelopt_key_excluded("mtp.layers.0.mlp.experts", patterns):
+                return ()
+        return self._mxfp8_moe_scale_modes
+
     def get_resident_weights_bytes(self) -> float:
         """Phase inventory, the QSA projection weights, and the MTP draft layers.
 
@@ -367,8 +384,9 @@ class Qwen4ExpModel(Qwen35Model):
         once, correctly: ``_ple_ops`` passes ``_ple_table_gemm_quant_mode`` to
         the ``Embedding``.
         """
+        mtp_moe_modes = self._mtp_moe_mxfp8_scale_modes()
         draft = sum(
-            op.get_weights()
+            op.get_weights() + self._op_mxfp8_scale_bytes(op, moe_modes=mtp_moe_modes)
             for op in self.generation_ops
             if op._name.startswith(_DRAFT_PREFIX) and not op._name.endswith("logits_gemm")
         )
@@ -378,11 +396,10 @@ class Qwen4ExpModel(Qwen35Model):
             # MTP layers and cycles through them per step. Resident bytes
             # follow the layers; only the per-step work follows the count.
             draft = draft * self._mtp_physical_layers() / max(1, int(self._nextn))
-        qsa_projections = (
-            self._qsa_cache_layers()
-            * self._qsa_projection_elements_per_layer()
-            * self._projection_gemm_quant_mode.value.memory
-        )
+        qsa_width = self._projection_gemm_quant_mode.weight_memory
+        if self._projection_gemm_quant_mode.name in self._mxfp8_gemm_scale_modes:
+            qsa_width += 1 / MXFP8_BLOCK_SIZE
+        qsa_projections = self._qsa_cache_layers() * self._qsa_projection_elements_per_layer() * qsa_width
         return float(super().get_resident_weights_bytes() + qsa_projections + draft)
 
     def get_additional_activation_bytes(self, num_tokens: int) -> float:

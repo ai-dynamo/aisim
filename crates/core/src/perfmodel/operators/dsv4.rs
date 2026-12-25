@@ -231,6 +231,35 @@ impl Dsv4ModuleOp {
         bytes * self.scale_factor
     }
 
+    /// OCP MXFP8 block-32 E8M0 scale bytes for the quantized projection pool.
+    pub fn mxfp8_scale_bytes(&self, gemm_modes: &[GemmQuantMode]) -> f64 {
+        if !gemm_modes.contains(&self.gemm_quant_mode) {
+            return 0.0;
+        }
+        let dims = self.sol_dims();
+        let h = dims.hidden_size as f64;
+        let q_lora = dims.q_lora_rank as f64;
+        let o_lora = dims.o_lora_rank as f64;
+        let head_dim = dims.head_dim as f64;
+        let heads = f64::from(self.num_heads);
+        let o_groups = dims.local_o_groups as f64;
+        let index_n_heads = dims.index_n_heads as f64;
+        let index_head_dim = dims.index_head_dim as f64;
+        let cr = self.attn_kind.compress_ratio() as u32;
+
+        let mut gemm_elems =
+            h * q_lora + q_lora * heads * head_dim + h * head_dim + o_groups * o_lora * h;
+        if cr != 0 {
+            let compressor_mult = if cr == 4 { 2.0 } else { 1.0 };
+            gemm_elems += 2.0 * h * compressor_mult * head_dim;
+        }
+        if cr == 4 {
+            gemm_elems += q_lora * index_n_heads * index_head_dim;
+            gemm_elems += 2.0 * h * 2.0 * index_head_dim;
+        }
+        (gemm_elems / 32.0) * self.scale_factor
+    }
+
     pub(crate) fn sol_dims(&self) -> Dsv4SolDims {
         let pinned = dsv4_dims(&self.architecture);
         let local_o_groups = match self.o_groups {
@@ -827,10 +856,31 @@ impl Dsv4MegaMoeOp {
         let raw = f64::from(self.hidden_size)
             * f64::from(self.inter_size)
             * f64::from(self.num_experts)
-            * self.quant_mode.mapping().memory
+            * self.quant_mode.weight_memory()
             * 3.0;
         let per_ep = (raw / f64::from(self.moe_ep_size)).floor();
         (per_ep / f64::from(self.moe_tp_size)).floor() * self.scale_factor
+    }
+
+    /// OCP MXFP8 block-32 E8M0 scale bytes (1 byte per 32 weights along K).
+    pub fn mxfp8_scale_bytes(&self) -> f64 {
+        let tp = self.moe_tp_size.max(1);
+        let ep = self.moe_ep_size.max(1);
+        if self.hidden_size % 32 == 0 && self.inter_size % (tp * 32) == 0 {
+            let raw_scales = f64::from(self.hidden_size)
+                * f64::from(self.inter_size)
+                * f64::from(self.num_experts)
+                * 3.0
+                / 32.0;
+            let per_ep = (raw_scales / f64::from(ep)).floor();
+            return (per_ep / f64::from(tp)).floor() * self.scale_factor;
+        }
+        let local_inter = self.inter_size.div_ceil(tp);
+        let per_expert_scales =
+            2.0 * f64::from(local_inter) * f64::from(self.hidden_size.div_ceil(32))
+                + f64::from(self.hidden_size) * f64::from(local_inter.div_ceil(32));
+        let total_scales = f64::from(self.num_experts) * per_expert_scales;
+        (total_scales / f64::from(ep)).floor() * self.scale_factor
     }
 
     /// Query measured MegaMoE routed-module latency at the rank-LOCAL token

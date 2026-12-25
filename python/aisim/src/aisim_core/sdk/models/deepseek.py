@@ -11,6 +11,7 @@ from aisim_core.sdk.models.base import BaseModel, register_model
 from aisim_core.sdk.models.blocks.moe import MoEBlockShape
 from aisim_core.sdk.models.blocks.vit import build_encoder_ops
 from aisim_core.sdk.models.helpers import (
+    MXFP8_BLOCK_SIZE,
     _derive_num_moe_layers,
     _derive_num_shared_experts,
     attention_projection_exclusions,
@@ -132,16 +133,22 @@ class DeepSeekModel(BaseModel):
             return None
         h = self._hidden_size
         tp = self.config.tp_size
-        moe_width = self.config.moe_quant_mode.value.memory
-        gemm_width = self.config.gemm_quant_mode.value.memory
-        shared_width = self._shared_expert_quant_mode.value.memory
+        moe_width = self.config.moe_quant_mode.weight_memory + (
+            1 / MXFP8_BLOCK_SIZE if self.config.moe_quant_mode.name in self._mxfp8_moe_scale_modes else 0.0
+        )
+        gemm_width = self.config.gemm_quant_mode.weight_memory + (
+            1 / MXFP8_BLOCK_SIZE if self.config.gemm_quant_mode.name in self._mxfp8_gemm_scale_modes else 0.0
+        )
+        shared_width = self._shared_expert_quant_mode.weight_memory + (
+            1 / MXFP8_BLOCK_SIZE if self._shared_expert_quant_mode.name in self._mxfp8_gemm_scale_modes else 0.0
+        )
         routed = 3 * h * self._moe_inter_size * self._num_experts * moe_width
         routed /= self.config.moe_tp_size * self.config.moe_ep_size
         shared = 3 * h * self._moe_inter_size * shared_width / tp
         router = 2 * h * self._num_experts
         dense = 3 * h * self._inter_size * gemm_width / tp
         embedding = 2 * self._vocab_size * h
-        weights = sum(op.get_weights() for op in self.context_ops)
+        weights = self.get_resident_weights_bytes()
         weights -= embedding * (1 - 1 / tp)
         weights -= self._num_layers * (routed + shared + router)
         weights += self._num_moe_layers * (routed + self._num_shared_experts * shared + router)

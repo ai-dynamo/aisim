@@ -19,6 +19,7 @@
 use crate::operators::{Glm53AttentionOp, Glm53FfnOp, Glm53MhcOp, Glm53PrimitiveOp, Glm53RouterOp};
 use serde::{Deserialize, Serialize};
 
+use crate::common::enums::{GemmQuantMode, MoeQuantMode};
 use crate::common::error::AicError;
 use crate::operators::{
     AfdCombineOp, AfdFCollectiveOp, AfdTransferOp, ContextAttentionOp, ContextMlaOp,
@@ -337,6 +338,130 @@ impl Op {
     /// family multiplies its own scale_factor inside its `weight_bytes`.
     pub fn weight_bytes(&self) -> f64 {
         self.weight_bytes_with_coverage().0
+    }
+
+    /// OCP MXFP8 block-32 E8M0 scale bytes for ops whose quant mode originated
+    /// from checkpoint MXFP8 metadata (1 byte per 32 weights along K).
+    pub fn mxfp8_scale_bytes(
+        &self,
+        gemm_modes: &[GemmQuantMode],
+        moe_modes: &[MoeQuantMode],
+    ) -> f64 {
+        if gemm_modes.is_empty() && moe_modes.is_empty() {
+            return 0.0;
+        }
+        match self {
+            Op::Gemm(o) => {
+                if gemm_modes.contains(&o.quant_mode) {
+                    f64::from(o.n) * f64::from(o.k.div_ceil(32)) * o.scale_factor
+                } else {
+                    0.0
+                }
+            }
+            Op::Embedding(o) => {
+                if gemm_modes.contains(&o.quant_mode) {
+                    f64::from(o.vocab_size) * f64::from(o.hidden_size.div_ceil(32)) * o.scale_factor
+                } else {
+                    0.0
+                }
+            }
+            Op::HostEmbedding(_) => 0.0,
+            Op::Moe(o) => {
+                if moe_modes.contains(&o.quant_mode) {
+                    o.mxfp8_scale_bytes()
+                } else {
+                    0.0
+                }
+            }
+            Op::MoeExpertCompute(o) => {
+                if moe_modes.contains(&o.quant_mode) {
+                    o.mxfp8_scale_bytes()
+                } else {
+                    0.0
+                }
+            }
+            Op::Dsv4MegaMoe(o) => {
+                if moe_modes.contains(&o.quant_mode) {
+                    o.mxfp8_scale_bytes()
+                } else {
+                    0.0
+                }
+            }
+            Op::DsaContext(o) | Op::DsaGeneration(o) => o.mxfp8_scale_bytes(gemm_modes),
+            Op::Dsv4Context(o) | Op::Dsv4Generation(o) => o.mxfp8_scale_bytes(gemm_modes),
+            Op::Dsv41Stage(o) => o
+                .children
+                .iter()
+                .map(|c| c.mxfp8_scale_bytes(gemm_modes, moe_modes))
+                .sum(),
+            Op::TokenScale(o) => o.op.mxfp8_scale_bytes(gemm_modes, moe_modes),
+            Op::Overlap(o) => o
+                .group_a
+                .iter()
+                .chain(&o.group_b)
+                .map(|c| c.mxfp8_scale_bytes(gemm_modes, moe_modes))
+                .sum(),
+            // Follow the exact branch weight_bytes() prices so scale accounting
+            // never diverges from weight accounting when primary is zero-weight
+            // (e.g. MLAModule) or unscaled (e.g. BF16 DSA).
+            Op::Fallback(o) => {
+                let (primary_weights, complete) = o.primary.weight_bytes_with_coverage();
+                if (complete && primary_weights > 0.0) || (!complete && o.fallback.is_empty()) {
+                    o.primary.mxfp8_scale_bytes(gemm_modes, moe_modes)
+                } else {
+                    o.fallback
+                        .iter()
+                        .map(|c| c.mxfp8_scale_bytes(gemm_modes, moe_modes))
+                        .sum()
+                }
+            }
+            // Ops whose weight_bytes() already includes format-specific scales or
+            // precomputed snapshots (FpmForward, MeasuredComposite, Dsv41*, Glm53*, Mhc)
+            // plus weightless kernel/collective ops contribute 0 additional MXFP8 scales.
+            Op::Dsv41Attention(_)
+            | Op::Dsv41Mhc(_)
+            | Op::Dsv41Engram(_)
+            | Op::Dsv41Linear(_)
+            | Op::Glm53Attention(_)
+            | Op::Glm53Mhc(_)
+            | Op::Glm53Router(_)
+            | Op::Glm53Ffn(_)
+            | Op::Glm53Primitive(_)
+            | Op::MeasuredComposite(_)
+            | Op::KimiK31FusedAllReduce(_)
+            | Op::KimiK31FusedMoe(_)
+            | Op::Mhc(_)
+            | Op::FpmForward(_)
+            | Op::Elementwise(_)
+            | Op::ContextAttention(_)
+            | Op::GenerationAttention(_)
+            | Op::EncoderAttention(_)
+            | Op::ContextMla(_)
+            | Op::GenerationMla(_)
+            | Op::MlaModuleContext(_)
+            | Op::MlaModuleGeneration(_)
+            | Op::MlaBmm(_)
+            | Op::MoeDispatch(_)
+            | Op::CustomAllReduce(_)
+            | Op::Nccl(_)
+            | Op::P2P(_)
+            | Op::Vision(_)
+            | Op::MsaContext(_)
+            | Op::MsaGeneration(_)
+            | Op::Mamba2(_)
+            | Op::Gdn(_)
+            | Op::Kda(_)
+            | Op::Gdp(_)
+            | Op::NvsaContext(_)
+            | Op::NvsaGeneration(_)
+            | Op::WideEpContextMla(_)
+            | Op::WideEpGenerationMla(_)
+            | Op::AfdTransfer(_)
+            | Op::AfdFAllGather(_)
+            | Op::AfdFReduceScatter(_)
+            | Op::AfdCombine(_)
+            | Op::MoeAllToAll(_) => 0.0,
+        }
     }
 
     // A trace-only MoE op needs its component branch to account for resident
@@ -1268,5 +1393,386 @@ mod tests {
                     if message == "draft token widths must be positive"
             ));
         }
+    }
+
+    #[test]
+    fn mxfp4_moe_variants_include_block32_scale_bytes() {
+        let mxfp4 = Op::Moe(MoeOp::new(
+            "moe_mxfp4",
+            1024,
+            2048,
+            2,
+            16,
+            2,
+            2,
+            MoeQuantMode::W4a8Mxfp4Mxfp8,
+            "uniform",
+        ));
+        let unscaled = Op::Moe(MoeOp::new(
+            "moe_w4afp8",
+            1024,
+            2048,
+            2,
+            16,
+            2,
+            2,
+            MoeQuantMode::W4afp8,
+            "uniform",
+        ));
+        let expected_elements = 1024.0 * 2048.0 * 16.0 * 3.0 / 4.0;
+        assert_eq!(
+            mxfp4.weight_bytes() - unscaled.weight_bytes(),
+            expected_elements / 32.0
+        );
+        assert_eq!(mxfp4.weight_bytes(), expected_elements * (17.0 / 32.0));
+
+        let expert_compute = Op::MoeExpertCompute(MoeExpertComputeOp {
+            name: "ec_mxfp4".into(),
+            scale_factor: 2.0,
+            hidden_size: 1024,
+            inter_size: 2048,
+            topk: 2,
+            num_experts: 16,
+            moe_ep_size: 4,
+            quant_mode: MoeQuantMode::W4a16Mxfp4Cutlass,
+            workload_distribution: "uniform".into(),
+            attention_dp_size: 1,
+            inference_phase: "context".into(),
+            num_slots: None,
+            kernel_source: None,
+            is_gated: true,
+            enable_eplb: false,
+        });
+        let ec_elems = 1024.0 * 2048.0 * 16.0 * 3.0 / 4.0 * 2.0;
+        assert_eq!(expert_compute.weight_bytes(), ec_elems * (17.0 / 32.0));
+
+        let megamoe = Op::Dsv4MegaMoe(Dsv4MegaMoeOp {
+            name: "megamoe_mxfp4".into(),
+            scale_factor: 1.0,
+            hidden_size: 1024,
+            inter_size: 2048,
+            topk: 2,
+            num_experts: 16,
+            moe_tp_size: 2,
+            moe_ep_size: 2,
+            quant_mode: MoeQuantMode::W4a8Mxfp4Mxfp8Trtllm,
+            workload_distribution: "balanced".into(),
+            is_context: true,
+            source_policy: "random".into(),
+            pre_dispatch: "sglang_jit".into(),
+            num_fused_shared_experts: 0,
+            kernel_source: "deepgemm_megamoe".into(),
+            kernel_dtype: "fp8_fp4".into(),
+        });
+        assert_eq!(megamoe.weight_bytes(), expected_elements * (17.0 / 32.0));
+    }
+
+    #[test]
+    fn mxfp8_scale_bytes_cover_leaf_and_composite_ops() {
+        let mut gemm = GemmOp::new("g", 64, 48, GemmQuantMode::Fp8Block);
+        gemm.scale_factor = 3.0;
+        let gemm_op = Op::Gemm(gemm);
+        assert_eq!(gemm_op.mxfp8_scale_bytes(&[], &[]), 0.0);
+        assert_eq!(gemm_op.mxfp8_scale_bytes(&[GemmQuantMode::Fp8], &[]), 0.0);
+        // k=48 requires ceil(48/32) = 2 blocks per row.
+        assert_eq!(
+            gemm_op.mxfp8_scale_bytes(&[GemmQuantMode::Fp8Block], &[]),
+            64.0 * 2.0 * 3.0
+        );
+
+        let emb = Op::Embedding(EmbeddingOp::new("emb", 128, 40, GemmQuantMode::Fp8Block));
+        let host_emb = Op::HostEmbedding(HostEmbeddingOp::new(
+            "host",
+            128,
+            40,
+            GemmQuantMode::Fp8Block,
+        ));
+        assert_eq!(
+            emb.mxfp8_scale_bytes(&[GemmQuantMode::Fp8Block], &[]),
+            128.0 * 2.0
+        );
+        assert_eq!(
+            host_emb.mxfp8_scale_bytes(&[GemmQuantMode::Fp8Block], &[]),
+            0.0
+        );
+
+        let moe = Op::Moe(MoeOp::new(
+            "moe_fp8",
+            512,
+            1024,
+            2,
+            8,
+            2,
+            2,
+            MoeQuantMode::Fp8Block,
+            "uniform",
+        ));
+        assert_eq!(
+            moe.mxfp8_scale_bytes(&[], &[MoeQuantMode::Fp8Block]),
+            512.0 * 1024.0 * 8.0 * 3.0 / 4.0 / 32.0
+        );
+
+        let overlap = Op::Overlap(OverlapOp::new(
+            "ov",
+            vec![gemm_op.clone()],
+            vec![moe.clone()],
+        ));
+        assert_eq!(
+            overlap.mxfp8_scale_bytes(&[GemmQuantMode::Fp8Block], &[MoeQuantMode::Fp8Block]),
+            64.0 * 2.0 * 3.0 + 512.0 * 1024.0 * 8.0 * 3.0 / 4.0 / 32.0
+        );
+
+        let scaled = Op::TokenScale(TokenScaleOp {
+            op: Box::new(gemm_op.clone()),
+            numerator: 1,
+            denominator: 4,
+        });
+        assert_eq!(
+            scaled.mxfp8_scale_bytes(&[GemmQuantMode::Fp8Block], &[]),
+            64.0 * 2.0 * 3.0
+        );
+
+        // Fallback whose primary owns BF16 weights must stay on primary (0 scales),
+        // never leaking into an MXFP8 fallback chain.
+        let bf16_primary = Op::Gemm(GemmOp::new("bf16", 64, 64, GemmQuantMode::Bfloat16));
+        let fb_primary_owned = Op::Fallback(FallbackOp::new(
+            "fb_primary",
+            bf16_primary,
+            vec![gemm_op.clone()],
+        ));
+        assert_eq!(
+            fb_primary_owned.mxfp8_scale_bytes(&[GemmQuantMode::Fp8Block], &[]),
+            0.0
+        );
+
+        // Fallback whose primary owns 0 weights (elementwise/module stub) prices fallback.
+        let zero_primary = Op::Elementwise(ElementwiseOp::new("ew", 256.0));
+        let fb_uses_fallback =
+            Op::Fallback(FallbackOp::new("fb_fallback", zero_primary, vec![gemm_op]));
+        assert_eq!(
+            fb_uses_fallback.mxfp8_scale_bytes(&[GemmQuantMode::Fp8Block], &[]),
+            64.0 * 2.0 * 3.0
+        );
+    }
+
+    #[test]
+    fn mxfp8_scale_bytes_cover_dsa_dsv4_and_non_aligned_moe_variants() {
+        use crate::common::enums::{FmhaQuantMode, KvCacheQuantMode};
+        use crate::operators::dsa::DsaProjectionQuants;
+        use crate::perf_database::dsv4::AttnKind;
+
+        // 1. DSA with mixed per-projection quant modes and output_gate (Kimi K3.1 vs DSv3.2).
+        let mut dsa = DsaModuleOp::new(
+            "dsa",
+            16,
+            KvCacheQuantMode::Fp8,
+            FmhaQuantMode::Bfloat16,
+            GemmQuantMode::Fp8Block,
+            "DeepseekV32ForCausalLM",
+            2048,
+        );
+        dsa.scale_factor = 2.0;
+        let all_mxfp8 =
+            Op::DsaContext(dsa.clone()).mxfp8_scale_bytes(&[GemmQuantMode::Fp8Block], &[]);
+        // All 4 projection groups are Fp8Block (1 B/elem), so scale bytes = weight_bytes / 32.
+        assert_eq!(all_mxfp8, dsa.weight_bytes() / 32.0);
+        assert_eq!(
+            Op::DsaGeneration(dsa.clone()).mxfp8_scale_bytes(&[GemmQuantMode::Fp8], &[]),
+            0.0
+        );
+
+        // Only o_proj quantized to Fp8Block, q/kv/indexer BF16.
+        let mut dsa_o_only = dsa.clone();
+        dsa_o_only.attn_projection_quant_modes = Some(DsaProjectionQuants {
+            q: GemmQuantMode::Bfloat16,
+            kv: GemmQuantMode::Bfloat16,
+            o: GemmQuantMode::Fp8Block,
+            indexer: GemmQuantMode::Bfloat16,
+        });
+        let dims = crate::perf_database::dsa::dsa_dims("DeepseekV32ForCausalLM");
+        let o_elems = 16.0 * (dims.v_head_dim as f64) * (dims.hidden_size as f64);
+        assert_eq!(
+            Op::DsaContext(dsa_o_only).mxfp8_scale_bytes(&[GemmQuantMode::Fp8Block], &[]),
+            (o_elems / 32.0) * 2.0
+        );
+
+        // Kimi K3.1 has output_gate=true (doubles o_proj + adds h*index_head_dim to indexer).
+        let mut kimi_dsa = DsaModuleOp::new(
+            "kimi_dsa",
+            16,
+            KvCacheQuantMode::Fp8,
+            FmhaQuantMode::Bfloat16,
+            GemmQuantMode::Fp8Block,
+            "KimiK31ForConditionalGeneration",
+            2048,
+        );
+        kimi_dsa.attn_projection_quant_modes = Some(DsaProjectionQuants {
+            q: GemmQuantMode::Bfloat16,
+            kv: GemmQuantMode::Bfloat16,
+            o: GemmQuantMode::Fp8Block,
+            indexer: GemmQuantMode::Bfloat16,
+        });
+        let kdims = crate::perf_database::dsa::dsa_dims("KimiK31ForConditionalGeneration");
+        let kimi_o_elems = 2.0 * 16.0 * (kdims.v_head_dim as f64) * (kdims.hidden_size as f64);
+        assert_eq!(
+            Op::DsaContext(kimi_dsa).mxfp8_scale_bytes(&[GemmQuantMode::Fp8Block], &[]),
+            kimi_o_elems / 32.0
+        );
+
+        // 2. DSv4 module (CSA and HCA) MXFP8 scale bytes only price the gemm_elems pool.
+        let mut dsv4_csa = Dsv4ModuleOp::new(
+            "dsv4_csa",
+            AttnKind::Csa,
+            16,
+            128,
+            8,
+            KvCacheQuantMode::Fp8,
+            FmhaQuantMode::Bfloat16,
+            GemmQuantMode::Fp8Block,
+            "DeepseekV4ForCausalLM",
+        );
+        dsv4_csa.scale_factor = 3.0;
+        let mut dsv4_csa_bf16 = dsv4_csa.clone();
+        dsv4_csa_bf16.gemm_quant_mode = GemmQuantMode::Bfloat16;
+        // Weight delta between BF16 (2 B/elem) and Fp8Block (1 B/elem) isolates gemm_elems * scale_factor.
+        let csa_gemm_elems = dsv4_csa_bf16.weight_bytes() - dsv4_csa.weight_bytes();
+        assert_eq!(
+            Op::Dsv4Context(dsv4_csa.clone()).mxfp8_scale_bytes(&[GemmQuantMode::Fp8Block], &[]),
+            csa_gemm_elems / 32.0
+        );
+        assert_eq!(
+            Op::Dsv4Generation(dsv4_csa).mxfp8_scale_bytes(&[GemmQuantMode::Fp8], &[]),
+            0.0
+        );
+
+        let dsv4_hca = Dsv4ModuleOp::new(
+            "dsv4_hca",
+            AttnKind::Hca,
+            16,
+            128,
+            8,
+            KvCacheQuantMode::Fp8,
+            FmhaQuantMode::Bfloat16,
+            GemmQuantMode::Fp8Block,
+            "DeepseekV4ForCausalLM",
+        );
+        let mut dsv4_hca_bf16 = dsv4_hca.clone();
+        dsv4_hca_bf16.gemm_quant_mode = GemmQuantMode::Bfloat16;
+        let hca_gemm_elems = dsv4_hca_bf16.weight_bytes() - dsv4_hca.weight_bytes();
+        assert_eq!(
+            Op::Dsv4Context(dsv4_hca).mxfp8_scale_bytes(&[GemmQuantMode::Fp8Block], &[]),
+            hca_gemm_elems / 32.0
+        );
+
+        // 3. Non-aligned MoeOp, MoeExpertComputeOp, and Dsv4MegaMoeOp with uneven EP (E=10, ep=4).
+        let mut non_aligned_moe = MoeOp::new(
+            "moe_unaligned",
+            48, // ceil(48/32) = 2
+            40, // tp=1 -> local_inter=40, ceil(40/32) = 2
+            2,
+            10, // E=10, ep=4 -> floor(10 * per_expert / 4)
+            1,
+            4,
+            MoeQuantMode::Fp8Block,
+            "uniform",
+        );
+        non_aligned_moe.scale_factor = 2.0;
+        // Per expert: 2*40*2 (gate+up) + 48*2 (down) = 256; total = 2560; floor(2560/4)*2 = 1280.
+        assert_eq!(
+            Op::Moe(non_aligned_moe).mxfp8_scale_bytes(&[], &[MoeQuantMode::Fp8Block]),
+            1280.0
+        );
+
+        let ec_aligned = Op::MoeExpertCompute(MoeExpertComputeOp {
+            name: "ec_fp8".into(),
+            scale_factor: 2.0,
+            hidden_size: 512,
+            inter_size: 1024,
+            topk: 2,
+            num_experts: 16,
+            moe_ep_size: 4,
+            quant_mode: MoeQuantMode::Fp8Block,
+            workload_distribution: "uniform".into(),
+            attention_dp_size: 1,
+            inference_phase: "context".into(),
+            num_slots: None,
+            kernel_source: None,
+            is_gated: true,
+            enable_eplb: false,
+        });
+        assert_eq!(
+            ec_aligned.mxfp8_scale_bytes(&[], &[MoeQuantMode::Fp8Block]),
+            512.0 * 1024.0 * 16.0 * 3.0 / 4.0 / 32.0 * 2.0
+        );
+
+        let ec_unaligned = Op::MoeExpertCompute(MoeExpertComputeOp {
+            name: "ec_fp8_unaligned".into(),
+            scale_factor: 1.0,
+            hidden_size: 48,
+            inter_size: 40,
+            topk: 2,
+            num_experts: 10,
+            moe_ep_size: 4,
+            quant_mode: MoeQuantMode::Fp8Block,
+            workload_distribution: "uniform".into(),
+            attention_dp_size: 1,
+            inference_phase: "context".into(),
+            num_slots: None,
+            kernel_source: None,
+            is_gated: false,
+            enable_eplb: false,
+        });
+        // Non-gated per expert: 40*2 + 48*2 = 176; floor(10*176/4) = 440.
+        assert_eq!(
+            ec_unaligned.mxfp8_scale_bytes(&[], &[MoeQuantMode::Fp8Block]),
+            440.0
+        );
+
+        let megamoe_aligned = Op::Dsv4MegaMoe(Dsv4MegaMoeOp {
+            name: "mm_fp8".into(),
+            scale_factor: 1.0,
+            hidden_size: 512,
+            inter_size: 1024,
+            topk: 2,
+            num_experts: 16,
+            moe_tp_size: 2,
+            moe_ep_size: 2,
+            quant_mode: MoeQuantMode::Fp8Block,
+            workload_distribution: "balanced".into(),
+            is_context: true,
+            source_policy: "random".into(),
+            pre_dispatch: "sglang_jit".into(),
+            num_fused_shared_experts: 0,
+            kernel_source: "deepgemm_megamoe".into(),
+            kernel_dtype: "fp8_fp4".into(),
+        });
+        assert_eq!(
+            megamoe_aligned.mxfp8_scale_bytes(&[], &[MoeQuantMode::Fp8Block]),
+            512.0 * 1024.0 * 16.0 * 3.0 / 4.0 / 32.0
+        );
+
+        let megamoe_unaligned = Op::Dsv4MegaMoe(Dsv4MegaMoeOp {
+            name: "mm_fp8_unaligned".into(),
+            scale_factor: 1.0,
+            hidden_size: 48,
+            inter_size: 40,
+            topk: 2,
+            num_experts: 10,
+            moe_tp_size: 1,
+            moe_ep_size: 4,
+            quant_mode: MoeQuantMode::Fp8Block,
+            workload_distribution: "balanced".into(),
+            is_context: true,
+            source_policy: "random".into(),
+            pre_dispatch: "sglang_jit".into(),
+            num_fused_shared_experts: 0,
+            kernel_source: "deepgemm_megamoe".into(),
+            kernel_dtype: "fp8_fp4".into(),
+        });
+        // Always gated: 2*40*2 + 48*2 = 256; floor(10*256/4) = 640.
+        assert_eq!(
+            megamoe_unaligned.mxfp8_scale_bytes(&[], &[MoeQuantMode::Fp8Block]),
+            640.0
+        );
     }
 }

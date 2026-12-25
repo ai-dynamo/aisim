@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from aisim_core.sdk.backends.factory import get_backend
+from aisim_core.sdk.common import MoEQuantMode
 from aisim_core.sdk.config import ModelConfig
 from aisim_core.sdk.deepseek_v41 import MODEL_PATH
 from aisim_core.sdk.models import _apply_forward_model_fpm, get_model
@@ -18,7 +19,16 @@ from aisim_core.sdk.speculation.ngram import NgramScheme
 pytestmark = pytest.mark.unit
 
 
-def _model(*, model_path=MODEL_PATH, speculation=None, forward_model="op_level", pp=1, backend="sglang", replay=False):
+def _model(
+    *,
+    model_path=MODEL_PATH,
+    speculation=None,
+    forward_model="op_level",
+    pp=1,
+    backend="sglang",
+    replay=False,
+    moe_quant_mode=None,
+):
     return get_model(
         model_path,
         ModelConfig(
@@ -27,6 +37,7 @@ def _model(*, model_path=MODEL_PATH, speculation=None, forward_model="op_level",
             attention_dp_size=1,
             moe_tp_size=4,
             moe_ep_size=1,
+            moe_quant_mode=moe_quant_mode,
             speculation=speculation,
             forward_model=forward_model,
             decoder_replay=replay,
@@ -55,8 +66,9 @@ def test_ngram_keeps_complete_native_mxfp4_target_inventory(forward_model):
     # TP4, with one native MXFP4 scale byte for every 32 expert elements.
     expected_scales = 40 * 3 * 5120 * 2304 * 384 // 4 // 32
     assert expected_scales == 4_246_732_800
-    target_op_bytes = sum(op.get_weights() for op in plain.context_ops)
-    expected_target = target_op_bytes + expected_scales
+    unscaled = _model(moe_quant_mode=MoEQuantMode.w4afp8)
+    expected_target = sum(op.get_weights() for op in plain.context_ops)
+    assert expected_target - sum(op.get_weights() for op in unscaled.context_ops) == expected_scales
     assert plain.get_resident_weights_bytes() == expected_target
     assert _weights_bytes(plain, "sglang") == expected_target
     assert ngram.spec_scheme.draft_weights_bytes(ngram) == 0
