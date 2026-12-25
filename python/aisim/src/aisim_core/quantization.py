@@ -34,6 +34,11 @@ class GEMMQuantMode(Enum):
         9 / 16, 1, "w4a16_nvfp4", "bfloat16"
     )  # NVFP4 weights + 1 fp8 scale per 16 weights, dequantized into the bf16 MMA lane.
 
+    @property
+    def weight_memory(self) -> float:
+        """Resident weight bytes per element, including format-intrinsic scales."""
+        return float(self.value.memory)
+
 
 class MoEQuantMode(Enum):
     """
@@ -66,6 +71,23 @@ class MoEQuantMode(Enum):
     # Scale-aware NVFP4 weights dequantized into the BF16 MoE compute lane.
     w4a16_mxfp4_humming = QuantMapping(0.5, 1, "w4a16_mxfp4_humming", "bfloat16")
     # Native Humming E2M1/E8M0 block-32 experts with unquantized BF16 inputs.
+
+    @property
+    def weight_memory(self) -> float:
+        """Resident weight bytes per element, including OCP MXFP4 E8M0 block-32 scales.
+
+        ``QuantMapping.memory`` stays at ``0.5`` so empirical transfer profiles
+        (SOL/xquant/xprofile) keep their existing ``(memory, compute)`` buckets.
+        """
+        if self in (
+            MoEQuantMode.w4a16_mxfp4,
+            MoEQuantMode.w4a8_mxfp4_mxfp8,
+            MoEQuantMode.w4a8_mxfp4_mxfp8_trtllm,
+            MoEQuantMode.w4a16_mxfp4_cutlass,
+            MoEQuantMode.w4a16_mxfp4_humming,
+        ):
+            return 17 / 32
+        return float(self.value.memory)
 
 
 class FMHAQuantMode(Enum):

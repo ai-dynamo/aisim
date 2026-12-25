@@ -110,6 +110,8 @@ class BaseModel:
         self.encoder_ops = []
         self.context_ops = []
         self.generation_ops = []
+        self._mxfp8_gemm_scale_modes: tuple[str, ...] = ()
+        self._mxfp8_moe_scale_modes: tuple[str, ...] = ()
 
         # internal only
         self._num_layers = num_layers
@@ -166,6 +168,23 @@ class BaseModel:
         """Architecture-specific buffers beyond the backend's generic workspace."""
         return 0.0
 
+    def _op_mxfp8_scale_bytes(
+        self,
+        op,
+        *,
+        gemm_modes: tuple[str, ...] | None = None,
+        moe_modes: tuple[str, ...] | None = None,
+    ) -> float:
+        """Additional block-32 UE8M0 scale bytes for ops carrying MXFP8 weights."""
+        active_gemm = self._mxfp8_gemm_scale_modes if gemm_modes is None else gemm_modes
+        active_moe = self._mxfp8_moe_scale_modes if moe_modes is None else moe_modes
+        if not active_gemm and not active_moe:
+            return 0.0
+        scale_fn = getattr(op, "_mxfp8_scale_bytes", None)
+        if scale_fn is None:
+            return 0.0
+        return float(scale_fn(list(active_gemm), list(active_moe)))
+
     def get_resident_weights_bytes(self) -> float:
         """Resident target weights per TP/EP rank, before PP division.
 
@@ -174,7 +193,13 @@ class BaseModel:
         Scheme-owned draft weights are accounted for separately, including
         any draft weights absent from the materialized context-op subset.
         """
-        return float(sum(op.get_weights() for op in self.context_ops if not op._name.startswith("draft_")))
+        return float(
+            sum(
+                op.get_weights() + self._op_mxfp8_scale_bytes(op)
+                for op in self.context_ops
+                if not op._name.startswith("draft_")
+            )
+        )
 
     # ------------------------------------------------------------------
     # Context parallelism (CP) declaration + comm factory (1145-style).
@@ -628,6 +653,17 @@ class BaseModel:
         token-linear KV.
         """
         return self.get_kvcache_bytes_per_sequence(seq_len) / self._cp_kv_memory_divisor()
+
+    @classmethod
+    def owns_rank_kv_bytes_per_token(cls) -> bool:
+        """Whether this model class owns its rank-local per-token KV rate.
+
+        Capacity estimation routes models that override
+        :meth:`get_kvcache_rank_bytes_per_token` through the model class instead
+        of the generic ``NaiveKVCacheEstimator`` formula so hybrid/sparse/packed
+        layouts do not need a hardcoded family allowlist.
+        """
+        return cls.get_kvcache_rank_bytes_per_token is not BaseModel.get_kvcache_rank_bytes_per_token
 
     def get_kvcache_rank_bytes_per_token(self) -> float:
         """Rank-local increment in cache bytes per token, excluding fixed request state."""

@@ -262,12 +262,6 @@ class DeepSeekV41Model(BaseModel):
                 ]
             )
         self._resident_weight_bytes = float(sum(op.get_weights() for op in self.context_ops))
-        # Native MXFP4 scales are one UE8M0 byte per 32 weights. The generic
-        # legacy MoE op stores only packed-weight bytes, so preserve the scale
-        # inventory here independently of either phase's execution count.
-        if model_config.moe_quant_mode.name.startswith("w4") and "mxfp4" in model_config.moe_quant_mode.name:
-            expert_elements = d.num_hidden_layers * 3 * h * self._moe_inter_size * self._num_experts / (mtp * ep)
-            self._resident_weight_bytes += expert_elements / 32
 
     def get_additional_activation_bytes(self, num_tokens: int) -> float:
         d = self.extra_params

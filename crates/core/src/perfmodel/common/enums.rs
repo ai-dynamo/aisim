@@ -316,6 +316,11 @@ impl GemmQuantMode {
     pub fn name(self) -> &'static str {
         self.mapping().name
     }
+
+    /// Resident weight bytes per element, including format-intrinsic scales.
+    pub fn weight_memory(self) -> f64 {
+        self.mapping().memory
+    }
 }
 
 /// MoE quantization mode. Mirrors `common.MoEQuantMode`.
@@ -434,6 +439,22 @@ impl MoeQuantMode {
 
     pub fn name(self) -> &'static str {
         self.mapping().name
+    }
+
+    /// Resident weight bytes per element, including OCP MXFP4 E8M0 block-32 scales
+    /// (`0.5 + 1/32 = 17/32` B/elem).
+    ///
+    /// `mapping().memory` stays at `0.5` for MXFP4 variants so SOL/empirical
+    /// transfer profiles (`(memory, compute)` buckets) remain unchanged.
+    pub fn weight_memory(self) -> f64 {
+        match self {
+            Self::W4a16Mxfp4
+            | Self::W4a8Mxfp4Mxfp8
+            | Self::W4a8Mxfp4Mxfp8Trtllm
+            | Self::W4a16Mxfp4Cutlass
+            | Self::W4a16Mxfp4Humming => 17.0 / 32.0,
+            _ => self.mapping().memory,
+        }
     }
 }
 
@@ -817,6 +838,46 @@ mod tests {
                 compute_dtype: Some(ComputeDtype::Fp8)
             }
         );
+    }
+
+    #[test]
+    fn mxfp4_weight_memory_adds_block32_scale_without_changing_profile_memory() {
+        for mode in [
+            MoeQuantMode::W4a16Mxfp4,
+            MoeQuantMode::W4a8Mxfp4Mxfp8,
+            MoeQuantMode::W4a8Mxfp4Mxfp8Trtllm,
+            MoeQuantMode::W4a16Mxfp4Cutlass,
+            MoeQuantMode::W4a16Mxfp4Humming,
+        ] {
+            assert_eq!(mode.mapping().memory, 0.5, "{mode:?}");
+            assert_eq!(mode.weight_memory(), 17.0 / 32.0, "{mode:?}");
+        }
+        for mode in [
+            MoeQuantMode::Bfloat16,
+            MoeQuantMode::Fp8,
+            MoeQuantMode::Int4Wo,
+            MoeQuantMode::Fp8Block,
+            MoeQuantMode::W4afp8,
+            MoeQuantMode::Nvfp4,
+            MoeQuantMode::Nvfp4Wo,
+            MoeQuantMode::W4a16Nvfp4,
+        ] {
+            assert_eq!(mode.weight_memory(), mode.mapping().memory, "{mode:?}");
+        }
+        for mode in [
+            GemmQuantMode::Bfloat16,
+            GemmQuantMode::Int8Wo,
+            GemmQuantMode::Int4Wo,
+            GemmQuantMode::Fp8,
+            GemmQuantMode::Fp8Static,
+            GemmQuantMode::Sq,
+            GemmQuantMode::Fp8Block,
+            GemmQuantMode::Nvfp4,
+            GemmQuantMode::Nvfp4Wo,
+            GemmQuantMode::W4a16Nvfp4,
+        ] {
+            assert_eq!(mode.weight_memory(), mode.mapping().memory, "{mode:?}");
+        }
     }
 
     #[test]
