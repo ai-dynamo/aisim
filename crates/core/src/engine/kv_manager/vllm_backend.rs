@@ -19,6 +19,8 @@
 //! manager owns KV-event metadata, while the pool owns occupancy, duplicate
 //! copies, prefix pins, and eviction.
 
+use std::sync::Arc;
+
 use rustc_hash::FxHashMap;
 use uuid::Uuid;
 
@@ -36,8 +38,8 @@ use crate::engine::cache::vllm_block_pool::{
 };
 pub(crate) use crate::engine::cache::vllm_block_pool::{SourceReleaseOrder, SourceReuseDependency};
 use crate::engine::common::hashing::{
-    BlockHash, SequenceHash, XXH3_SEED, block_hashes, compute_block_hash_for_tokens,
-    compute_next_sequence_hash,
+    BlockHash, SequenceHash, block_hashes_with_salt, cache_salt_seed,
+    compute_block_hash_for_tokens, compute_next_sequence_hash,
 };
 use crate::engine::common::kv_cache_trace;
 use crate::engine::common::protocols::{KvEventPublishers, PrefillCost, SchedulingPolicy};
@@ -159,16 +161,23 @@ const PREFIX_MEMO_SPAN_UNITS: usize = 512;
 const PREFIX_MEMO_SPANS: usize = 2048;
 
 /// Appends the chained hashes of the `unit`-token blocks of `tokens`, which
-/// follow the blocks hashed in `hashes`.
-fn extend_prefix_hashes(hashes: &mut Vec<SequenceHash>, tokens: &[u32], unit: usize) {
+/// follow the blocks hashed in `hashes`, in the namespace of `cache_salt`.
+fn extend_prefix_hashes(
+    hashes: &mut Vec<SequenceHash>,
+    tokens: &[u32],
+    unit: usize,
+    cache_salt: Option<&str>,
+) {
     let mut parent = hashes.last().copied();
-    hashes.extend(block_hashes(tokens, unit).map(|local| {
-        let hash = parent
-            .map(|p| compute_next_sequence_hash(p, local))
-            .unwrap_or(local);
-        parent = Some(hash);
-        hash
-    }));
+    hashes.extend(
+        block_hashes_with_salt(tokens, unit, cache_salt).map(|local| {
+            let hash = parent
+                .map(|p| compute_next_sequence_hash(p, local))
+                .unwrap_or(local);
+            parent = Some(hash);
+            hash
+        }),
+    );
 }
 
 /// The prefix hashes of the prompt spans one engine has hashed twice, so that
@@ -176,9 +185,9 @@ fn extend_prefix_hashes(hashes: &mut Vec<SequenceHash>, tokens: &[u32], unit: us
 /// system prompt) copies those spans instead of hashing the tokens again.
 ///
 /// The key of a span is the identity of its last block, which, like the
-/// span's chained hashes, is a function of every token up to the end of the
-/// span. A span is only marked the first time it is hashed, so that a prompt
-/// that never repeats copies nothing.
+/// span's chained hashes, is a function of the cache salt and every token up
+/// to the end of the span. A span is only marked the first time it is hashed,
+/// so that a prompt that never repeats copies nothing.
 pub(crate) struct PrefixHashMemo {
     unit: usize,
     span_tokens: usize,
@@ -287,6 +296,9 @@ pub(crate) struct BlockRequestLease {
     /// See [`VllmKvManager::processed_tokens`]. Cleared by preemption.
     scheduled_step: Option<ScheduledStep>,
     pub(crate) session_id: Option<String>,
+    /// Nonempty cache namespace of the request, which its block and prefix
+    /// hashes are seeded with. Set before the prefix hashes are configured.
+    pub(crate) cache_salt: Option<Arc<str>>,
 }
 
 impl BlockRequestLease {
@@ -316,6 +328,7 @@ impl BlockRequestLease {
             state_miss: None,
             scheduled_step: None,
             session_id: None,
+            cache_salt: None,
         }
     }
 
@@ -334,7 +347,7 @@ impl BlockRequestLease {
 
     pub(crate) fn configure_prefix_hashes(&mut self, tokens: &[u32], unit: usize) {
         let mut hashes = Vec::with_capacity(tokens.len() / unit);
-        extend_prefix_hashes(&mut hashes, tokens, unit);
+        extend_prefix_hashes(&mut hashes, tokens, unit, self.cache_salt.as_deref());
         self.set_prefix_hashes(tokens.len(), unit, hashes);
     }
 
@@ -364,7 +377,12 @@ impl BlockRequestLease {
             hashes.extend_from_slice(span);
             copied += 1;
         }
-        extend_prefix_hashes(&mut hashes, &tokens[copied * span_tokens..], unit);
+        extend_prefix_hashes(
+            &mut hashes,
+            &tokens[copied * span_tokens..],
+            unit,
+            self.cache_salt.as_deref(),
+        );
         for span in copied..spans {
             if let Some(key) = key(span) {
                 let start = span * PREFIX_MEMO_SPAN_UNITS;
@@ -404,7 +422,8 @@ impl BlockRequestLease {
         };
         tail.push(token);
         if tail.len() == *unit {
-            let local = compute_block_hash_for_tokens(tail, XXH3_SEED);
+            let local =
+                compute_block_hash_for_tokens(tail, cache_salt_seed(self.cache_salt.as_deref()));
             let hash = hashes
                 .last()
                 .map_or(local, |&parent| compute_next_sequence_hash(parent, local));
@@ -1917,7 +1936,11 @@ impl VllmKvManager {
             sequence.discard_completed_block(position);
         }
         if let Some(stores) = stores {
-            self.publish_store_sequence(stores, lease.session_id.as_deref());
+            self.publish_store_sequence(
+                stores,
+                lease.session_id.as_deref(),
+                lease.cache_salt.as_deref(),
+            );
         }
         if let Some(unit) = self.prefix_match_unit
             && self
@@ -3027,7 +3050,11 @@ impl VllmKvManager {
             }));
         }
         if let Some(stores) = stores {
-            self.publish_store_sequence(stores, lease.session_id.as_deref());
+            self.publish_store_sequence(
+                stores,
+                lease.session_id.as_deref(),
+                lease.cache_salt.as_deref(),
+            );
         }
     }
 
@@ -3492,28 +3519,34 @@ impl VllmKvManager {
         &mut self,
         stores: Vec<Option<StoredBlock>>,
         session_id: Option<&str>,
+        cache_salt: Option<&str>,
     ) {
         let mut group: Option<StoreGroup> = None;
         for store in stores {
             let Some(store) = store else {
-                self.flush_store_group(&mut group, session_id);
+                self.flush_store_group(&mut group, session_id, cache_salt);
                 continue;
             };
             if group
                 .as_ref()
                 .is_some_and(|current| !current.can_append(&store))
             {
-                self.flush_store_group(&mut group, session_id);
+                self.flush_store_group(&mut group, session_id, cache_salt);
             }
             match &mut group {
                 Some(current) => current.push(store),
                 None => group = Some(StoreGroup::from_block(store)),
             }
         }
-        self.flush_store_group(&mut group, session_id);
+        self.flush_store_group(&mut group, session_id, cache_salt);
     }
 
-    fn flush_store_group(&mut self, group: &mut Option<StoreGroup>, session_id: Option<&str>) {
+    fn flush_store_group(
+        &mut self,
+        group: &mut Option<StoreGroup>,
+        session_id: Option<&str>,
+        cache_salt: Option<&str>,
+    ) {
         let Some(group) = group.take() else {
             return;
         };
@@ -3524,15 +3557,17 @@ impl VllmKvManager {
             true,
             group.token_ids,
             session_id,
+            cache_salt,
         );
     }
 
     fn publish_removed(&mut self, hashes: Vec<SequenceHash>) {
         if !hashes.is_empty() {
-            self.publish_kv_event(hashes, &[], None, false, None, None);
+            self.publish_kv_event(hashes, &[], None, false, None, None, None);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish_kv_event(
         &mut self,
         full_blocks: Vec<SequenceHash>,
@@ -3541,6 +3576,7 @@ impl VllmKvManager {
         is_store: bool,
         token_ids: Option<Vec<Vec<u32>>>,
         session_id: Option<&str>,
+        cache_salt: Option<&str>,
     ) {
         if !self.enable_prefix_caching || full_blocks.is_empty() {
             return;
@@ -3567,7 +3603,7 @@ impl VllmKvManager {
 
         let data = if is_store {
             KvEventData::Stored(StoredBlocks {
-                cache_salt: None,
+                cache_salt: cache_salt.map(str::to_owned),
                 parent_hash,
                 start_position: None,
                 blocks: full_blocks
@@ -4414,6 +4450,67 @@ mod tests {
         manager.finish_lease(owner, lease);
         assert_eq!(manager.num_active_blocks(), 0);
         assert_eq!(manager.num_inactive_blocks(), 1);
+    }
+
+    #[test]
+    fn salted_prefix_hashes_equal_the_salted_block_identities() {
+        // One hash unit per block, so that both chains hash the same tokens.
+        let prompt: Vec<u32> = (0..2 * 512 * 4).collect();
+        let salted_lease = |salt: Option<&str>| {
+            let (sequence, identities) = RequestSequence::new_with_cache_salt(
+                Uuid::nil(),
+                prompt.clone(),
+                4,
+                4,
+                4,
+                true,
+                true,
+                false,
+                Some(vec![7, 8, 9, 10]),
+                salt,
+            );
+            let mut lease = BlockRequestLease::new(Uuid::nil(), identities);
+            lease.cache_salt = salt.map(Arc::from);
+            (sequence, lease)
+        };
+        let mut memo = PrefixHashMemo::new(4, 4).unwrap();
+        let mut chains = Vec::new();
+        for salt in [None, Some("alpha"), Some("beta")] {
+            let expected = block_hashes_with_salt(&prompt, 4, salt).collect::<Vec<_>>();
+            // Hashed, recorded, then copied from the memo.
+            for _ in 0..3 {
+                let (mut sequence, mut lease) = salted_lease(salt);
+                lease.configure_prefix_hashes_memoized(&prompt, &mut memo);
+                let blocks = lease
+                    .entries
+                    .iter()
+                    .map(|entry| entry.identity.sequence_hash.unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(lease.prefix_hashes.as_ref().unwrap().1, blocks);
+                let local = lease
+                    .entries
+                    .iter()
+                    .map(|entry| entry.identity.local_hash.unwrap());
+                assert!(local.eq(expected.iter().copied()));
+
+                lease.hash_output_tokens(&prompt);
+                for _ in 0..4 {
+                    let (token, _) = sequence.generate_token();
+                    lease.push_output_token(token);
+                }
+                let output = sequence
+                    .complete_block_identity(blocks.len(), blocks.last().copied())
+                    .sequence_hash;
+                assert_eq!(lease.prefix_hash_at(prompt.len() + 4), output);
+                chains.push((salt, blocks[0], output));
+            }
+        }
+        for (left, first, output) in &chains {
+            for (right, other_first, other_output) in &chains {
+                assert_eq!(left == right, first == other_first);
+                assert_eq!(left == right, output == other_output);
+            }
+        }
     }
 
     #[test]

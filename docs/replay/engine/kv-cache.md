@@ -238,30 +238,38 @@ request, so `reused_input_tokens` can exceed the input length. A
 [grouped cache](#other-cache-modes) caps the reported reuse at the input length. The summary's
 `prefix_cache_reused_ratio` sums `reused_input_tokens` and divides by the sum of input tokens. Both summary ratios count completed, admitted requests in their numerators and denominators. The reuse ratio can exceed 1 after preemption. For a single completed 100-token P/D request with 30 reused prefill tokens and 40 reused decode tokens, the request reports 30 reused input tokens and 40 decode reused input tokens. Earlier reports mixed the two stages in the summary and gave 0.4. The corrected summary gives 0.3 for both linear and grouped caches.
 
-### SGLang request cache salt
+<a id="sglang-request-cache-salt"></a>
+
+### Request cache salt
 
 Native `Request`, authored Rust `ReplaySpec.requests`, and configured inline
 Python requests accept this per-request field:
 
 | Field | Default | Rules |
 | --- | --- | --- |
-| `cache_salt` | Absent | Optional string. Empty is equivalent to absent. Nonempty salts require the native SGLang backend. |
+| `cache_salt` | Absent | Optional string. Empty is equivalent to absent. Nonempty salts work on the built-in vLLM, SGLang and TRT-LLM schedulers. A custom scheduler and `engine.kv_connector`, whose store is keyed on token IDs alone, reject them. |
 
 Requests reuse a prefix only within the same salt namespace, even when their
 token IDs match. The namespace also applies to LPM scores, waiting-queue
 deduplication, P/D destination matching, and Belady input-demand forecasts.
 Session IDs remain attribution and do not separate cache contents.
 Built-in trace formats keep their existing unsalted schema; custom deferred
-replay requests carry salt in their `DirectRequest` metadata.
+replay requests carry salt in their `DirectRequest` metadata. Agentic replay
+sets a salt itself once its [token identities wrap](../agentic/warmup.md).
 
 Stored KV events carry `cache_salt`; removals reference the same salted hashes.
 AISim retains its XXH3 block/sequence representation, with unchanged identities
 for unsalted requests. It models the namespace behavior of
 [SGLang v0.5.22](https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d),
-without reproducing SGLang's SHA256 event encoding. Placement adapters hashing
+without reproducing SGLang's SHA256 event encoding. On vLLM and TRT-LLM the salt
+seeds every block hash, so G1, G2 and G3 keep the namespaces apart.
+[vLLM v0.32.0](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/kv_cache_utils.py#L625-L657)
+adds the salt to the first block's hash only and lets the hash chain carry it,
+which separates the same prefixes. TRT-LLM treats an empty salt as a namespace
+of its own; AISim treats it as absent on every backend. Placement adapters hashing
 a salted prompt should use `ReplayRequestHashes::from_tokens_with_cache_salt`.
 
-This is a simulator contract pinned to SGLang v0.5.22. AISim does not check
+The SGLang behavior is a simulator contract pinned to SGLang v0.5.22. AISim does not check
 the installed serving runtime's support for `cache_salt` or the decode radix
 flag; verify both capabilities when deploying an older SGLang version.
 

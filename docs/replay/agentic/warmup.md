@@ -180,7 +180,9 @@ the preparation to `WorkloadDriver::new_agentic_snapshots`. The retained
 `AgenticReplayContext` can prepare further explicit play instances with fresh
 ordinals. Every incarnation receives disjoint logical token identities and
 request-instance identities; primer and profile prefix views share their play's
-mapping. Identity capacity exhaustion fails instead of reusing an old range.
+mapping. Once the u32 token-identity space is used up, later incarnations reuse
+identities under a per-wrap `cache_salt`, so they still never share KV with an
+earlier incarnation; replays that fit in u32 carry no salt and are unchanged.
 These APIs reuse the existing dependency executor and runtime feedback contract.
 
 ## Live trajectory policy

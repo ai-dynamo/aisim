@@ -3159,7 +3159,7 @@ impl WorkloadDriver {
             let arrival_timestamp_ms = self.policy.arrival_timestamp_ms(scheduled_ready_at_ms);
             let (request, replay_hashes) = match self.prompt_mode {
                 PromptMode::Full => {
-                    let (input_length, hash_ids, output_token_ids) =
+                    let (input_length, hash_ids, output_token_ids, cache_salt) =
                         if let PromptTokens::Snapshot {
                             input_length,
                             source_index,
@@ -3180,13 +3180,14 @@ impl WorkloadDriver {
                                 } else {
                                     context.outputs[source_index].clone()
                                 }),
+                                context.cache_salt(slot),
                             )
                         } else {
                             let (input_length, hash_ids) = turn.prompt_tokens.take_deferred();
-                            (input_length, hash_ids, turn.output_token_ids.take())
+                            (input_length, hash_ids, turn.output_token_ids.take(), None)
                         };
                     let request_metadata = DirectRequest {
-                        cache_salt: None,
+                        cache_salt,
                         tokens: Vec::new(),
                         max_output_tokens: if live_warmup {
                             1
@@ -6753,28 +6754,31 @@ mod tests {
     }
 
     #[test]
-    fn profile_identity_exhaustion_is_an_error_before_replacement_mutation() {
+    fn profile_identity_wrap_salts_replacement_play() {
         let mut driver = profile_driver(
             vec![profile_row("a", "a", 0.0)],
             1,
             AgenticProfileOptions::default(),
         );
         let root = driver.pop_ready(0.0, 1).pop().unwrap();
+        assert_eq!(root.request.cache_salt, None);
         driver
             .on_terminal(root.request_uuid, 1.0, ReplayTerminalStatus::Completed)
             .unwrap();
+        // The next play starts past the u32 token-identity space: it reuses
+        // identities under a wrap-specific cache salt instead of failing.
         driver.agentic_profile.as_mut().unwrap().next_ordinals[0] = u64::from(u32::MAX) + 1;
-        let before = driver.agentic_profile_report().unwrap();
+        driver.advance_agentic_profile(1.0).unwrap();
+        let now = driver.next_ready_time_ms().unwrap();
+        let wrapped = driver.pop_ready(now, 1).pop().unwrap();
         assert!(
-            driver
-                .advance_agentic_profile(1.0)
-                .unwrap_err()
-                .to_string()
-                .contains("u32 capacity")
+            wrapped
+                .request
+                .cache_salt
+                .as_deref()
+                .is_some_and(|salt| salt.starts_with("aisim-agentic-identity-wrap:"))
         );
-        let after = driver.agentic_profile_report().unwrap();
-        assert_eq!(before.corpus_cursor, after.corpus_cursor);
-        assert_eq!(before.plays_started, after.plays_started);
+        assert_eq!(driver.agentic_profile_report().unwrap().plays_started, 2);
     }
 
     #[test]

@@ -475,10 +475,14 @@ impl RankEngine for SchedulerRank {
                     "AFD KV capacity {capacity} tokens cannot hold {required} required scheduler positions for {role:?}"
                 );
             }
+            let supports_cache_salt = match &self.core {
+                EngineCore::Vllm(core) => core.supports_cache_salt(),
+                EngineCore::Sglang(_) => true,
+                EngineCore::Custom(_) => false,
+            };
             ensure!(
-                matches!(self.core, EngineCore::Sglang(_))
-                    || request.cache_salt.as_deref().is_none_or(str::is_empty),
-                "cache_salt is supported only for backend=sglang"
+                supports_cache_salt || request.cache_salt.as_deref().is_none_or(str::is_empty),
+                "cache_salt is not supported by a custom scheduler or an external KV connector"
             );
         }
         let pending_suppression = pending_output_suppression(&command, &self.handoff_requests);
@@ -1671,7 +1675,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn cache_salt_rejects_unsupported_backends_before_mutating_request_state(
+    fn vllm_and_trtllm_ranks_accept_a_cache_salt(
         #[values(Backend::Vllm, Backend::Trtllm)] backend: Backend,
         #[values(WorkerType::Aggregated, WorkerType::Prefill, WorkerType::Decode)]
         worker_type: WorkerType,
@@ -1693,7 +1697,7 @@ mod tests {
         .unwrap();
         let request_id = Uuid::from_u128(1);
         let handoff_id = HandoffId::from(Uuid::from_u128(2));
-        let mut request: Request = serde_json::from_value(serde_json::json!({
+        let request: Request = serde_json::from_value(serde_json::json!({
             "request_id": request_id,
             "tokens": [1, 2, 3, 4],
             "max_output_tokens": 2,
@@ -1715,19 +1719,6 @@ mod tests {
             now_ms: 0.0,
             pass_in_flight: false,
         };
-        let before = rank.metrics();
-        let error = rank
-            .apply_command_effects(command(request.clone()), context, None)
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("cache_salt is supported only for backend=sglang")
-        );
-        assert_eq!(rank.metrics(), before);
-        assert!(rank.is_drained());
-        assert!(rank.handoff_requests.is_empty());
-        request.cache_salt = Some(String::new());
         let effects = rank
             .apply_command_effects(command(request), context, None)
             .unwrap();

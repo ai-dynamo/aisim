@@ -832,6 +832,99 @@ fn agentx_g3_restores_the_parent_g2_evicted(#[values(false, true)] disaggregated
     assert_eq!(slow.request_counts.completed_requests, 4);
 }
 
+/// Two plays of one source play: one in the first slot, one past the u32
+/// token-identity space that reuses the first one's token IDs. The wrapped
+/// play must behave as a play with token IDs of its own in every KV tier.
+#[rstest]
+#[case::vllm(Backend::Vllm, false)]
+#[case::vllm_disagg(Backend::Vllm, true)]
+#[case::trtllm(Backend::Trtllm, false)]
+#[case::trtllm_disagg(Backend::Trtllm, true)]
+#[case::sglang(Backend::Sglang, false)]
+fn a_wrapped_play_never_reuses_the_kv_of_the_play_whose_token_ids_it_repeats(
+    #[case] backend: Backend,
+    #[case] disaggregated: bool,
+    #[values(false, true)] warmup: bool,
+) {
+    const LANES: u64 = 3;
+    // Nine unique hash IDs per play.
+    const SLOTS_PER_WRAP: u64 = (1 << 32) / 9;
+    let run = |slot: u64| {
+        let prepared = g2_graph()
+            .prepare_snapshots(LANES as usize, AgenticSnapshotOptions::seeded(42))
+            .unwrap();
+        let context = prepared.context();
+        let first = context.prepare_play_from_start(0, 0).unwrap();
+        let second = context
+            .prepare_play_from_start((slot % LANES) as usize, slot / LANES)
+            .unwrap();
+        let repeats = first.materialize_prefix("seed", 9).unwrap()
+            == second.materialize_prefix("seed", 9).unwrap();
+        let plays = PreparedAgenticSnapshots::from_plays(vec![first, second]).unwrap();
+        let driver = if warmup {
+            WorkloadDriver::new_agentic_warmup(plays, 4, true, 1.0).unwrap()
+        } else {
+            WorkloadDriver::new_agentic_snapshots(plays, 4, true, 1.0).unwrap()
+        };
+        // vLLM alone models G3. Its tiers hold every block of both plays.
+        let mut spec = if backend == Backend::Vllm {
+            g3_spec(disaggregated, 1.0, 1.0)
+        } else {
+            g2_spec(disaggregated, false, None, 1.0)
+        };
+        let ranks = if disaggregated && backend == Backend::Vllm {
+            vec!["rank", "prefill"]
+        } else {
+            vec!["rank"]
+        };
+        for name in ranks {
+            let rank = if name == "prefill" {
+                &mut spec.engine["prefill"]["rank"]
+            } else {
+                &mut spec.engine["rank"]
+            };
+            if backend == Backend::Vllm {
+                rank["num_gpu_blocks"] = 6.into();
+            } else {
+                *rank = serde_json::to_value(EngineConfig {
+                    num_gpu_blocks: 64,
+                    block_size: 4,
+                    max_num_seqs: 1,
+                    max_num_batched_tokens: 16,
+                    timing_model: TimingModelConfig::Fixed {
+                        prefill_ms: 2.0,
+                        decode_ms: 1.0,
+                    },
+                    ..EngineConfig::for_backend(backend)
+                })
+                .unwrap();
+            }
+        }
+        let report = run_g2(spec, driver);
+        let reuse = report
+            .per_request
+            .iter()
+            .map(|row| {
+                (
+                    row.first_admission_reused_input_tokens,
+                    row.first_admission_host_reused_input_tokens,
+                )
+            })
+            .collect::<Vec<_>>();
+        (repeats, reuse, report.committed_prefill_tokens)
+    };
+    let wrapped_slot = SLOTS_PER_WRAP;
+    // The same lane within the first wrap: disjoint token IDs, no salt.
+    let (repeats, own_ids, own_prefill) = run(LANES + wrapped_slot % LANES);
+    assert!(!repeats);
+    let (repeats, wrapped, wrapped_prefill) = run(wrapped_slot);
+    assert!(repeats);
+    assert_eq!(wrapped, own_ids);
+    assert_eq!(wrapped_prefill, own_prefill);
+    // Reuse within a play still happens.
+    assert!(own_ids.iter().any(|(tokens, _)| *tokens > 0));
+}
+
 #[rstest]
 fn agentx_g3_warmup_waits_for_writes_and_reports_only_the_profile(
     #[values(false, true)] disaggregated: bool,

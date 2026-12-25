@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use uuid::Uuid;
 
 use crate::engine::common::sequence::RequestSequence;
@@ -13,6 +15,7 @@ pub(crate) struct RequestKvState {
 }
 
 impl RequestKvState {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn native(
         owner: Uuid,
@@ -25,7 +28,7 @@ impl RequestKvState {
         emit_token_ids: bool,
         planned_output_ids: Option<Vec<u32>>,
     ) -> Self {
-        let (sequence, identities) = RequestSequence::new(
+        Self::native_with_cache_salt(
             owner,
             tokens,
             max_output_tokens,
@@ -35,11 +38,38 @@ impl RequestKvState {
             retain_local_hashes,
             emit_token_ids,
             planned_output_ids,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn native_with_cache_salt(
+        owner: Uuid,
+        tokens: Vec<u32>,
+        max_output_tokens: usize,
+        output_capacity_hint: usize,
+        block_size: usize,
+        enable_prefix_caching: bool,
+        retain_local_hashes: bool,
+        emit_token_ids: bool,
+        planned_output_ids: Option<Vec<u32>>,
+        cache_salt: Option<&str>,
+    ) -> Self {
+        let (sequence, identities) = RequestSequence::new_with_cache_salt(
+            owner,
+            tokens,
+            max_output_tokens,
+            output_capacity_hint,
+            block_size,
+            enable_prefix_caching,
+            retain_local_hashes,
+            emit_token_ids,
+            planned_output_ids,
+            cache_salt,
         );
-        Self {
-            sequence,
-            lease: BlockRequestLease::new(owner, identities),
-        }
+        let mut lease = BlockRequestLease::new(owner, identities);
+        lease.cache_salt = cache_salt.map(Arc::from);
+        Self { sequence, lease }
     }
 
     #[cfg(test)]
