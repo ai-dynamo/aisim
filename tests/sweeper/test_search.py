@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import aisim.sweeper.search as search_mod
-from aisim.sweeper.config import OptimizationGoal, SLATarget, SmartSearchConfig
+from aisim.sweeper.config import OptimizationGoal, SLATarget, SmartSearchConfig, Workload
 from aisim.sweeper.kv_load import KVLoadResolution
 from aisim.sweeper.parallel_enum import (
     DisaggParallelConfig,
@@ -262,19 +262,32 @@ def test_min_gpus_gates_before_optimizer_feedback_and_top_n(monkeypatch, small_r
 
 
 @pytest.mark.parametrize("algorithm", ["bayesian", "random"])
-def test_min_gpus_default_sampler_finds_smallest_qualifying_shape(monkeypatch, algorithm):
+@pytest.mark.parametrize("backend", ["trtllm", "vllm", "sglang"])
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_min_gpus_default_sampler_finds_smallest_qualifying_shape(monkeypatch, algorithm, backend, batch_size):
     # Regression: the Bayesian sampler ignored prefer_smallest, so a large budget
     # and a small trial count could skip every 1-GPU shape and report 2 or more.
     shapes = tuple(_pc(tp=1, replicas=replicas) for replicas in (8, 6, 4, 3, 2, 1))
+    interval_choices = {}
+    if backend in {"vllm", "sglang"}:
+        # Interval-eligible DP2 presets precede DP1, which must still be tried
+        # within the two-trial budget even when both intervals satisfy the SLA.
+        shapes = tuple(
+            ReplicaParallelConfig(ParallelShape(tp=1, dp=dp, moe_tp=1, moe_ep=dp), replicas=replicas)
+            for dp, replicas in ((2, 4), (2, 2), (2, 1), (1, 1))
+        )
+        interval = "prefill_schedule_interval" if backend == "vllm" else "prefill_decode_interval"
+        interval_choices = {interval: [1, 8]}
     branch = BranchSpace(
         deployment_mode="agg",
         parallel_configs=shapes,
-        supported_backends={shape: frozenset({"trtllm"}) for shape in shapes},
+        supported_backends={shape: frozenset({backend}) for shape in shapes},
         knob_choices={
-            "backend": ["trtllm"],
+            "backend": [backend],
             "agg_max_num_batched_tokens": [8192],
             "agg_max_num_seqs": [256, 512],
         },
+        prefill_interval_choices=interval_choices,
     )
     _stub(monkeypatch, branch)
 
@@ -291,12 +304,12 @@ def test_min_gpus_default_sampler_finds_smallest_qualifying_shape(monkeypatch, a
             )
 
     config = SmartSearchConfig(
-        search_space=_config().search_space,
+        search_space={**_config().search_space.model_dump(), "backend": [backend]},
         workload={"isl": 1024, "osl": 128, "request_rate": 10, "num_request_ratio": 2},
         sweep={
             "max_trials": 2,
             "parallel_evals": 1,
-            "candidates_per_round": 1,
+            "candidates_per_round": batch_size,
             "max_eval_seconds": None,
             "algorithm": algorithm,
         },
@@ -305,9 +318,16 @@ def test_min_gpus_default_sampler_finds_smallest_qualifying_shape(monkeypatch, a
     result = Sweeper(runner_factory=_FakeRunnerFactory(Runner()), show_progress=False).run(config, top_n=1)
 
     assert [candidate.used_gpus for candidate in result.selected_candidates] == [1]
+    assert result.candidates[0].used_gpus == 1
     # The first qualifying 1-GPU shape prunes every larger shape; the remaining
-    # trial revisits knob settings at 1 GPU.
-    assert {candidate.used_gpus for candidate in result.candidates} == {1}
+    # trial revisits knob settings at 1 GPU, unless it was already queued.
+    if batch_size == 1:
+        assert {candidate.used_gpus for candidate in result.candidates} == {1}
+    else:
+        assert len(result.candidates) == 2
+        assert all(candidate.used_gpus <= 2 for candidate in result.candidates)
+        if backend in {"vllm", "sglang"}:
+            assert any(candidate.config["attention_dp"] == 1 for candidate in result.candidates)
 
 
 def test_pinned_backend_version_bypasses_latest_resolution(monkeypatch):
@@ -710,10 +730,11 @@ def test_broken_worker_pool_is_friendly_and_always_cleaned_up(monkeypatch):
 class _CleanupProbeRunner(_FakeRunner):
     """Exercise real worker lifecycles without allocating a simulation workload."""
 
-    def __init__(self, directory, mode):
+    def __init__(self, directory, mode, start_barrier=None):
         super().__init__()
         self.directory = directory
         self.mode = mode
+        self.start_barrier = start_barrier
 
     def _mark(self, event):
         import os
@@ -721,6 +742,10 @@ class _CleanupProbeRunner(_FakeRunner):
         Path(self.directory, f"{os.getpid()}.{event}").touch()
 
     def run(self, spec):
+        if self.start_barrier is not None:
+            self.start_barrier.wait()
+        if self.mode == "reuse":
+            self._mark(f"replay-{self.calls}")
         if self.mode == "timeout":
             import signal
             import time
@@ -739,6 +764,124 @@ class _CleanupProbeRunner(_FakeRunner):
             self._mark("closing")
             time.sleep(30)
         self._mark("closed")
+
+
+class _ReusableFactory(_FakeRunnerFactory):
+    def __init__(self, runner):
+        super().__init__(runner)
+        self.peaks = []
+
+    def admit_wave(self, specs):
+        return {}
+
+    def wave_reuse_key(self, specs):
+        return len(specs)
+
+    def live_pressure(self):
+        return None
+
+    def record_peak(self, spec, peak_bytes):
+        self.peaks.append(peak_bytes)
+
+
+@pytest.mark.parametrize("guarded", [False, True], ids=["raw", "resource-guarded"])
+def test_direct_native_sweeper_uses_admitted_workers_only_with_guard(monkeypatch, guarded):
+    from aisim import resource_scheduler
+    from aisim.config.common import ResourceConfig
+    from aisim.resources import GuardedRunnerFactory
+    from aisim.runner import EngineReplayRunnerFactory
+    from aisim.sweeper.sampler import RandomBranchSampler
+
+    pc = _pc()
+    branch = BranchSpace(
+        deployment_mode="agg",
+        parallel_configs=(pc,),
+        supported_backends={pc: frozenset({"vllm"})},
+        knob_choices={"backend": ["vllm"], "agg_max_num_seqs": [256, 512, 768], "agg_max_num_batched_tokens": [8192]},
+    )
+    _stub(monkeypatch, branch)
+    runner = _FakeRunner()
+    pools = []
+
+    class Pool:
+        def __init__(self, *, max_workers, **kwargs):
+            pools.append(max_workers)
+
+        def submit(self, fn, spec):
+            future = Future()
+            future.set_result(search_mod._run_replay_detailed(spec, runner))
+            return future
+
+    monkeypatch.setattr(resource_scheduler, "ProcessPoolExecutor", Pool)
+    monkeypatch.setattr(resource_scheduler, "close_pool", lambda pool: None)
+    monkeypatch.setattr(EngineReplayRunnerFactory, "create", lambda self, worker_id: runner)
+    monkeypatch.setattr(GuardedRunnerFactory, "admit_wave", lambda self, specs: {})
+    factory = EngineReplayRunnerFactory(trace_graph_cache=True)
+    if guarded:
+        factory = GuardedRunnerFactory(factory, "engine", ResourceConfig())
+    config = _config()
+    config.workload.trace_format = "weka"
+    config.workload.trace_path = str(
+        Path(__file__).parents[1] / "e2e/configs/unified_cli/fixtures/traces/weka-two-plays.jsonl"
+    )
+    candidates = _run_sweep(
+        config,
+        runner_factory=factory,
+        sampler_factory=lambda branch, **kwargs: RandomBranchSampler(branch, seed=1),
+        show_progress=False,
+    )
+
+    assert len(candidates) == runner.calls == 3
+    assert pools == ([1] if guarded else [])
+
+
+@pytest.mark.parametrize("exit_mode", ["completed", "callback", "interrupted", "dead-worker"])
+def test_sweeper_reuses_and_reaps_admitted_workers(monkeypatch, tmp_path, exit_mode):
+    from contextlib import nullcontext
+
+    import psutil
+
+    _stub(monkeypatch, _branch(_pc()))
+    factory = _ReusableFactory(_CleanupProbeRunner(tmp_path, "reuse"))
+
+    class Sampler(_FakeSampler):
+        def suggest(self, count):
+            if self.scored and exit_mode == "dead-worker":
+                (first,) = tmp_path.glob("*.replay-0")
+                psutil.Process(int(first.name.split(".")[0])).kill()
+            return super().suggest(len(self.scored) + count)[-count:]
+
+    abort = exit_mode == "interrupted"
+
+    def on_round(round_number, candidates):
+        workers = list(tmp_path.glob("*.replay-0"))
+        assert len(workers) == round_number
+        assert all(not psutil.pid_exists(int(path.name.split(".")[0])) for path in workers)
+        if round_number == 2 and abort:
+            raise RuntimeError("stop after second wave")
+
+    with pytest.raises(RuntimeError, match="stop after second wave") if abort else nullcontext():
+        _run_sweep(
+            _config(max_rounds=2, candidates_per_round=1),
+            runner_factory=factory,
+            sampler_factory=Sampler,
+            show_progress=False,
+            on_round=on_round if exit_mode in {"callback", "interrupted"} else None,
+        )
+
+    pids = [int(path.name.split(".")[0]) for path in tmp_path.glob("*.replay-0")]
+    assert len(factory.peaks) == 2
+    assert all(not psutil.pid_exists(pid) for pid in pids)
+    if exit_mode == "dead-worker":
+        assert len(pids) == 2
+        assert len(list(tmp_path.glob("*.closed"))) == 1
+    elif exit_mode in {"callback", "interrupted"}:
+        assert len(pids) == len(list(tmp_path.glob("*.closed"))) == 2
+    else:
+        (pid,) = pids
+        assert (tmp_path / f"{pid}.replay-1").exists()
+        assert 0 < factory.peaks[0] <= factory.peaks[1]
+        assert (tmp_path / f"{pid}.closed").exists()
 
 
 def _reap_test_pools(pools, workers):
@@ -801,15 +944,22 @@ def test_direct_sweeper_reaps_term_resistant_workers_before_replacement(monkeypa
 @pytest.mark.parametrize("mode", ["normal", "hung_finalizer"])
 def test_direct_sweeper_bounds_shutdown_and_preserves_completed_results(monkeypatch, tmp_path, mode):
     from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
 
     import psutil
 
     from aisim import supervision
 
     _stub(monkeypatch, _branch(_pc()))
-    monkeypatch.setattr(supervision, "_GRACE_SECONDS", 0.5)
+    # Only the hung finalizer needs a short grace, to keep the test fast. A healthy shutdown returns as soon as
+    # the workers exit, and a spawned worker that is still starting when the sweep ends needs longer than 0.5 s
+    # on a loaded host: when the grace expires first, the worker is terminated before its finalizer runs.
+    monkeypatch.setattr(supervision, "_GRACE_SECONDS", 0.5 if mode == "hung_finalizer" else 30.0)
     pools, workers = [], []
     real_wait = search_mod.wait
+    # Both runners must exist before these instant tasks can trigger shutdown;
+    # otherwise the grace period can expire while the second worker is importing.
+    start_barrier = get_context("spawn").Barrier(2, timeout=15)
 
     def make_pool(**kwargs):
         pool = ProcessPoolExecutor(**kwargs)
@@ -825,7 +975,7 @@ def test_direct_sweeper_bounds_shutdown_and_preserves_completed_results(monkeypa
     try:
         candidates = _run_sweep(
             _config(parallel_evals=2, candidates_per_round=2),
-            runner_factory=_FakeRunnerFactory(_CleanupProbeRunner(str(tmp_path), mode)),
+            runner_factory=_FakeRunnerFactory(_CleanupProbeRunner(str(tmp_path), mode, start_barrier)),
             sampler_factory=_FakeSampler,
             show_progress=False,
         )
@@ -1248,6 +1398,51 @@ def test_duplicate_full_samples_use_cache_and_are_replaced(monkeypatch):
     assert len(seen["sampler"].scored) == 5
 
 
+@pytest.mark.parametrize("integer", [True, False])
+def test_traffic_load_cache_uses_materialized_integer_count(monkeypatch, integer):
+    branch = _branch(_pc())
+    _stub(monkeypatch, branch)
+    load_field = "agentic_lanes" if integer else "arrival_speedup_ratio"
+    config = _config(max_rounds=2, max_trials=4, candidates_per_round=2, max_eval_seconds=None)
+    config.workload = Workload(
+        source_type="trace",
+        trace_path=TRACE,
+        trace_format="weka",
+        load_type="trace_timestamps",
+        agentic_lanes=1,
+        load_search_field=load_field,
+        load_range=[1, 2],
+        load_integer=integer,
+        load_log_scale=True,
+    )
+    draws = [1.1, 1.2, 1.3, 1.8]
+
+    class LoadSampler(_FakeSampler):
+        def suggest(self, count):
+            loads = draws[:count]
+            del draws[:count]
+            return [
+                Suggestion(_selection(256) | {"traffic_load": load}, branch.parallel_configs[0], load) for load in loads
+            ]
+
+    factory = _FakeRunnerFactory()
+    monkeypatch.setattr(
+        factory,
+        "capabilities",
+        lambda: RunnerCapabilities(supported_backend_topologies=(("*", "*"),), supports_agentic_lanes=True),
+    )
+    result = Sweeper(
+        runner_factory=factory,
+        sampler_factory=lambda branch, study_id, objectives, **_: LoadSampler(branch, study_id, objectives),
+        show_progress=False,
+    ).run(config)
+
+    expected = [1, 2] if integer else [1.1, 1.2, 1.3, 1.8]
+    assert [spec.workload[load_field] for spec in factory.runner.specs] == expected
+    assert result.counts.cache_hits == (2 if integer else 0)
+    assert not draws
+
+
 def test_cache_identity_preserves_distinct_json_scalar_types():
     parallel = _pc()
     boolean = Suggestion(
@@ -1499,6 +1694,52 @@ def test_materialization_preserves_resolved_estimator_or_reports_failure(monkeyp
         }
 
 
+@pytest.mark.parametrize(
+    "message,outcome,category",
+    [
+        ("Invalid quantized MoE configuration: expert shard is not aligned", "infeasible", "kv_capacity"),
+        ("num_heads must be divisible by tp_size", "failed", "candidate_materialization"),
+        ("unexpected memory estimation failure", "failed", "candidate_materialization"),
+    ],
+)
+def test_kv_load_materialization_preserves_shard_capacity_outcome(monkeypatch, tmp_path, message, outcome, category):
+    from aisim.sweeper import kv_estimate, kv_load
+
+    config = _pareto_config()
+    config.search_space.backend_version = "preflight-version"
+    config.search_space.agg_timing_model = {
+        "type": "external",
+        "provider": "aic",
+        "config": {"backend_version": "custom-version", "systems_paths": [str(tmp_path)]},
+    }
+    seen_versions = []
+
+    def reject_shard(*args, backend_version, **kwargs):
+        seen_versions.append(backend_version)
+        raise ValueError(message)
+
+    monkeypatch.setattr(kv_estimate, "estimate_kv_cache", reject_shard)
+    kv_load._per_rank_capacity_tokens.cache_clear()
+    try:
+        prepared, error = search_mod._materialize_one(
+            {**_selection(256), "kv_load_ratio": 1.0},
+            _pc(),
+            config=config,
+            goal=config.goal,
+            providers={},
+            provider_plans={},
+            runner_factory=_FakeRunnerFactory(),
+        )
+    finally:
+        kv_load._per_rank_capacity_tokens.cache_clear()
+
+    assert seen_versions == ["custom-version"]
+    assert prepared is None
+    assert error.outcome == outcome
+    assert error.reason_category.value == category
+    assert message in error.reason
+
+
 def test_on_candidate_fires_once_per_feasible_outcome_in_suggestion_order(monkeypatch):
     branch = _branch(_pc())  # 8 GPUs
     _stub(monkeypatch, branch)
@@ -1589,7 +1830,115 @@ def test_duplicate_failure_cache_preserves_transient_retries(monkeypatch, capsys
     assert "Search coverage: 4/4 suggestions" in captured.out
 
 
-def test_random_retries_transient_failure_before_exhausting_space(monkeypatch):
+def test_budgeted_bayesian_search_finishes_a_nine_point_space_in_one_round(monkeypatch):
+    branch = _branch(_pc())
+    branch.knob_choices.update(agg_max_num_batched_tokens=[2048, 4096, 8192], agg_max_num_seqs=[32, 64, 128])
+    _stub(monkeypatch, branch)
+    runner = _FakeRunner()
+    result = Sweeper(runner_factory=_FakeRunnerFactory(runner), show_progress=False).run(
+        _config(max_trials=320, candidates_per_round=16, max_eval_seconds=None, algorithm="bayesian"),
+    )
+    assert runner.calls == result.counts.feasible == 9
+    assert result.counts.cache_hits == 0
+
+
+@pytest.mark.parametrize("max_trials", [16, 320])
+@pytest.mark.parametrize("conditional", [False, True])
+def test_finite_bayesian_bounds_persistent_scheduler_timeouts(monkeypatch, max_trials, conditional):
+    from collections import Counter
+    from dataclasses import replace
+
+    from aisim.sweeper.result import ReasonCategory
+    from aisim.sweeper.search_space import ConditionalDimensionSpace
+
+    branch = _branch(_pc())
+    branch.knob_choices.update(agg_max_num_batched_tokens=[8192], agg_max_num_seqs=[32])
+    if conditional:
+        branch.knob_choices["agg_max_num_seqs"] = [32, 64]
+        branch = replace(
+            branch,
+            conditional_dimensions=(
+                ConditionalDimensionSpace(
+                    selector="agg_max_num_seqs", values=(32,), knob_choices={"agg_max_num_batched_tokens": [8192]}
+                ),
+            ),
+        )
+    _stub(monkeypatch, branch)
+    pools = []
+    attempted = []
+
+    class PendingPool:
+        def __init__(self, **kwargs):
+            self._processes = {}
+            self.shutdown_waits = []
+            pools.append(self)
+
+        def submit(self, function, spec):
+            attempted.append(spec.backend_deployment.agg_engine_args["max_num_seqs"])
+            return Future()
+
+        def shutdown(self, *, wait, cancel_futures):
+            self.shutdown_waits.append(wait)
+
+    monkeypatch.setattr(search_mod, "ProcessPoolExecutor", PendingPool)
+    monkeypatch.setattr(search_mod, "wait", lambda pending, **kwargs: (set(), set(pending)))
+    rounds = []
+    result = Sweeper(runner_factory=_FakeRunnerFactory(), show_progress=False).run(
+        _config(max_rounds=20, max_trials=max_trials, candidates_per_round=16, parallel_evals=16, algorithm="bayesian"),
+        on_round=lambda number, candidates: rounds.append(number),
+    )
+
+    assert Counter(attempted) == ({32: 2, 64: 2} if conditional else {32: 2})
+    assert result.counts.timed_out == len(attempted)
+    assert result.counts.feasible == result.counts.cache_hits == 0
+    assert result.selected_candidates == []
+    assert all(record.status is CandidateStatus.TIMED_OUT for record in result.candidates)
+    assert all(record.reason_category is ReasonCategory.RUNTIME_TIMEOUT for record in result.candidates)
+    assert rounds == [1]
+    assert all(pool.shutdown_waits == [True] for pool in pools[:-1])
+    assert pools[-1].shutdown_waits == [False]
+
+
+def test_budgeted_bayesian_search_finishes_mixed_backend_space_in_one_round(monkeypatch):
+    first, second, third = (_pc(tp=tp, replicas=1) for tp in (1, 2, 4))
+    branch = BranchSpace(
+        deployment_mode="agg",
+        parallel_configs=(first, second, third),
+        supported_backends={
+            first: frozenset({"vllm"}),
+            second: frozenset({"vllm"}),
+            third: frozenset({"vllm", "trtllm"}),
+        },
+        knob_choices={
+            "backend": ["vllm", "trtllm"],
+            "agg_max_num_batched_tokens": [8192],
+            "agg_max_num_seqs": [32, 64, 128],
+        },
+    )
+    _stub(monkeypatch, branch)
+    base = _config(max_trials=320, candidates_per_round=16, max_eval_seconds=None, algorithm="bayesian")
+    config = SmartSearchConfig(
+        search_space={
+            **base.search_space.model_dump(),
+            "model_name": "Qwen/Qwen3-30B-A3B",
+            "hardware_sku": "h200_sxm",
+            "backend": ["vllm", "trtllm"],
+        },
+        workload=base.workload,
+        sweep=base.sweep,
+        goal=base.goal,
+    )
+    runner = _FakeRunner()
+    result = Sweeper(runner_factory=_FakeRunnerFactory(runner), show_progress=False).run(config)
+    assert runner.calls == result.counts.feasible == 12
+    assert result.counts.cache_hits == 0
+    assert [spec.backend_deployment.backend for spec in runner.specs].count("vllm") == 9
+    assert [spec.backend_deployment.backend for spec in runner.specs].count("trtllm") == 3
+
+
+@pytest.mark.parametrize("algorithm", ["bayesian", "random"])
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_finite_sampler_retries_transient_failure_before_exhausting_space(monkeypatch, algorithm, timed_out):
     from dataclasses import replace
 
     from aisim.sweeper.result import ReasonCategory
@@ -1608,9 +1957,9 @@ def test_random_retries_transient_failure_before_exhausting_space(monkeypatch):
                 result,
                 candidate=None,
                 observe_metrics=None,
-                outcome="resource_limited",
-                reason="temporary host pressure",
-                reason_category=ReasonCategory.RESOURCE_LIMIT,
+                outcome="infeasible" if timed_out else "resource_limited",
+                reason="exceed runtime" if timed_out else "temporary host pressure",
+                reason_category=ReasonCategory.RUNTIME_TIMEOUT if timed_out else ReasonCategory.RESOURCE_LIMIT,
             )
         return result
 
@@ -1618,10 +1967,12 @@ def test_random_retries_transient_failure_before_exhausting_space(monkeypatch):
     result = Sweeper(
         runner_factory=_FakeRunnerFactory(runner), sampler_factory=make_branch_sampler, show_progress=False
     ).run(
-        _config(max_rounds=3, max_trials=3, candidates_per_round=1, max_eval_seconds=None, algorithm="random"),
+        _config(max_rounds=3, max_trials=3, candidates_per_round=1, max_eval_seconds=None, algorithm=algorithm),
     )
     assert runner.calls == 2
-    assert result.counts.resource_limited == result.counts.feasible == 1
+    assert result.counts.feasible == 1
+    assert result.counts.resource_limited == (0 if timed_out else 1)
+    assert result.counts.timed_out == (1 if timed_out else 0)
     assert result.counts.cache_hits == 0
     assert len(result.selected_candidates) == 1
 
@@ -1732,6 +2083,51 @@ def test_aiperf_objective_separates_missing_samples_from_invalid_values(monkeypa
         assert all(
             c.reason.startswith("runner contract violation:") and "is invalid" in c.reason for c in result.candidates
         )
+
+
+@pytest.mark.parametrize(
+    "goal",
+    [
+        {"target": "total_throughput"},
+        {"target": "pareto", "pareto_objectives": ["total_throughput_per_gpu", "throughput"]},
+    ],
+)
+def test_total_token_objective_never_falls_back_to_a_missing_total(monkeypatch, goal):
+    _stub(monkeypatch, _branch(_pc()))
+
+    class TotalRunner(_FakeRunner):
+        def run(self, spec):
+            # 9 input tokens per output token over one hour on one GPU.
+            metrics = super().run(spec).metrics
+            total = metrics["output_throughput_tok_s"] * 10.0
+            return ReplayReport(metrics={**metrics, "total_throughput_tok_s": total, "duration_ms": 3_600_000.0})
+
+    base = _config()
+    config = SmartSearchConfig(search_space=base.search_space, workload=base.workload, sweep=base.sweep, goal=goal)
+
+    def sweep(runner):
+        return Sweeper(
+            runner_factory=_FakeRunnerFactory(runner), sampler_factory=_FakeSampler, show_progress=False
+        ).run(config, top_n=None)
+
+    # A report without the total is a contract failure, not a zero score.
+    missing = sweep(_FakeRunner())
+    assert {(c.status.value, c.reason_category.value) for c in missing.candidates} == {("failed", "runner_contract")}
+    assert all("total_throughput_tok_s" in c.reason for c in missing.candidates)
+
+    reported = sweep(TotalRunner())
+    assert reported.candidates
+    for candidate in reported.candidates:
+        assert candidate.status.value == "feasible"
+        total = candidate.metrics["total_throughput_tok_s"]
+        assert total == candidate.metrics["output_throughput_tok_s"] * 10.0
+        if candidate.objectives is None:
+            assert candidate.score == total
+        else:
+            assert candidate.objectives == {
+                "total_throughput_per_gpu": total,
+                "throughput": candidate.metrics["output_throughput_tok_s"],
+            }
 
 
 def test_per_user_objective_with_no_tpot_samples_feeds_infeasible_not_observe(monkeypatch):

@@ -421,17 +421,21 @@ Every `Workload` field:
 | `weka_chat_template` | `WekaChatTemplate \| None` | `None` | [Chat-template tokens](../replay/workloads.md#weka-chat-template) to add to replayed prompts: `request_tokens`, `user_tokens`, `assistant_tokens`, `tail_tokens` and `append_tail_tokens`, each a nonnegative integer, with `append_tail_tokens <= tail_tokens <= request_tokens`. `None` replays the trace's lengths. Requires `source_type: trace`, `trace_path`, and `trace_format: weka`. |
 | `arrival_speedup_ratio` | `float` | `1.0` | Scales the trace's inter-arrival times (open-loop trace only). `>1` speeds arrivals up. |
 | `agentic_lanes` | `int \| None` | `None` | Positive number of client play lanes for `weka`, `agentic_mooncake`, or agentic `dynamo` timestamp replay; does not cap concurrent child requests. Requires `source_type: trace`, `trace_path`, and `load_type: trace_timestamps`, with no `replay_concurrency`. |
+| `scale_agentic_lanes_by_attention_dp` | `bool` | `False` | Interpret `agentic_lanes` and its search domain as lanes per attention data-parallel rank. |
 | `agentic_snapshot` | `AgenticSnapshotOptions \| None` | `None` (unset) | Optional object with required unsigned 64-bit `seed` (`0` through `2^64 - 1`) and the optional import fields below. Requires positive `agentic_lanes`, `source_type: trace`, `trace_path`, and `load_type: trace_timestamps`, with no `replay_concurrency`; supported formats are `weka`, `agentic_mooncake`, and agentic `dynamo`. Unset preserves turn-zero execution. |
 | `agentic_snapshot.initial_selections` | `list[AgenticSnapshotSelection] \| None` | `None` (unset) | Exact imported `{source_play_id, t_star_ms}` cuts in lane order, with exactly one selection per `agentic_lanes`. Requires `corpus_cursor`; source IDs must exist in the input corpus and finite cuts must lie within the selected play's request-start bounds in the loaded graph's clock (Weka: play-relative milliseconds). Cuts are not re-sampled. |
 | `agentic_snapshot.corpus_cursor` | `int \| None` | `None` (unset) | Unsigned 64-bit next sequential source draw, including skipped draws. Requires `initial_selections` and must be at least their count; it may exceed the lane count. |
 | `agentic_warmup` | `bool` | `False` | Requires `agentic_snapshot` and positive lanes when enabled. Runs the preparation requests that `agentic_warmup_policy` selects before measured replay, preserving native cache state; see [warmup behavior](../replay/workloads.md#agentic-warmup). Failed preparation is retained as candidate evidence and excluded from ranking. |
-| `agentic_warmup_policy` | `Literal["repeated_prefixes", "live_trajectory_v1", "primers_only"]` | `"repeated_prefixes"` | The default preserves the saved frontier and is omitted from serialized workloads. `live_trajectory_v1` advances the dependency graph with ten additional one-token admissions per lane; it requires `agentic_warmup: true`, `agentic_profile`, and a runner advertising `supports_agentic_live_warmup`. `primers_only` sends only the primers; it requires `agentic_warmup: true` and a runner advertising `supports_agentic_primers_only`. See [live trajectory](../replay/agentic/warmup.md#live-trajectory-policy) and [primers-only](../replay/agentic/warmup.md#primers-only-policy) policies. |
+| `agentic_warmup_policy` | `Literal["repeated_prefixes", "live_trajectory_v1", "primers_only"]` | `"repeated_prefixes"` | The default preserves the saved frontier and is omitted from serialized workloads. `live_trajectory_v1` advances the dependency graph with ten additional one-token admissions per lane by default (configurable via `agentic_warmup_requests_per_lane`); it requires `agentic_warmup: true`, `agentic_profile`, and a runner advertising `supports_agentic_live_warmup`. `primers_only` sends only the primers; it requires `agentic_warmup: true` and a runner advertising `supports_agentic_primers_only`. See [live trajectory](../replay/agentic/warmup.md#live-trajectory-policy) and [primers-only](../replay/agentic/warmup.md#primers-only-policy) policies. |
+| `agentic_warmup_requests_per_lane` | `int \| None` | `None` (10) | Positive number of warmup admissions per lane. Requires `agentic_warmup: true`, cannot be combined with `agentic_warmup_policy: primers_only`, and requires a runner advertising `supports_agentic_warmup_requests_per_lane`. |
+| `ignore_trace_delays` | `bool` | `False` | Zero authored root/remaining-arrival offsets and inter-request dependency delays while preserving dependency triggers: dispatch-triggered children can start as soon as their parent is dispatched, while completion-triggered children still wait for parent completion. Requires `weka`, `agentic_mooncake`, or agentic `dynamo` timestamp trace input and a runner advertising `supports_ignore_trace_delays`. The default `arrival_speedup_ratio: 1.0` is allowed; non-default `arrival_speedup_ratio` values, `arrival_speedup_ratio` searches, and `replay_concurrency` are incompatible. |
 | `agentic_profile` | `AgenticProfileOptions \| None` | `None` (unset) | Optional object; `{}` enables continuous lane replenishment with the defaults below. Requires `agentic_snapshot` and its agentic trace/lane controls; cannot be combined with `max_sim_time_ms`. Unset preserves finite replay. See [continuous profile](../replay/workloads.md#agentic-profile) for the complete configuration, results, and limits. |
 | `agentic_profile.duration_seconds` | `float` | `3600.0` when enabled | Positive finite admission duration, starting at the preparation barrier or simulation start without warmup. Stops new workload requests and replacement plays at the deadline. |
 | `agentic_profile.response_grace_seconds` | `float` | `30.0` when enabled | Nonnegative finite response window after admission closes; remaining client requests are then canceled. |
 | `agentic_profile.cancel_drain_seconds` | `float` | `10.0` when enabled | Nonnegative finite upper bound for cancellation acknowledgements. Supported offline runtimes acknowledge synchronously; server/GPU cleanup is not guaranteed by this budget. |
 | `agentic_profile.tree_idle_cap_seconds` | `float` | `300.0` when enabled | Positive finite idle cap for advancing a play's pending workload timers when that play has no outstanding requests. |
 | `agentic_profile.global_idle_cap_seconds` | `float` | `10.0` when enabled | Positive finite idle cap for advancing pending workload timers when the entire client workload has no outstanding requests. Engine completions and server cleanup keep their actual timestamps. |
+| `agentic_profile.burst_phase_starts` | `bool` | `false` | Start warmup primers together and align the first eligible profiling request of each lane to the phase start. |
 | `replay_concurrency` | `int \| None` | `None` | Closed-loop in-flight cap **for a trace**; when set, trace timestamps are ignored. For synthetic closed-loop use `concurrency` instead. |
 
 Seed-only snapshots retain the existing sampling behavior and serialize as
@@ -444,9 +448,10 @@ The synthetic fields are `isl`, `osl`, `request_rate`, `concurrency`, `kv_load_r
 shared synthetic knobs carried by `ReplaySpec.workload`.
 
 Profile controls are concrete workload values, not search dimensions. The built-in Engine runner
-supports profiles on offline aggregated or P/D vLLM/SGLang replay with HBM-only KV cache.
+supports profiles on offline aggregated or P/D vLLM/SGLang replay, or aggregated TensorRT-LLM replay, with HBM-only KV cache.
 vLLM also supports local or shared [G2 host offload](../replay/engine/kv-cache.md) on static
-workers of any count and attention DP. G3 remains unsupported;
+workers of any count and attention DP, with optional
+[G3](../replay/engine/kv-cache.md#g3-offload) below it;
 speculative decoding follows the narrower [engine SD constraints](../replay/engine/speculation.md).
 Warmup is optional: `repeated_prefixes` retains the saved snapshot frontier,
 `live_trajectory_v1` advances it, and `primers_only` sends only the primers.
@@ -456,9 +461,29 @@ cuts for matched comparisons. The live warmup policy follows the pinned referenc
 request-count contract, not byte-exact HTTP prompt parity; see the
 [profile limits](../replay/workloads.md#agentic-profile). Injected runners must advertise
 `supports_agentic_profile` for `agentic_profile`, `supports_agentic_live_warmup` for
-`live_trajectory_v1`, `supports_agentic_primers_only` for `primers_only`, `supports_weka_client`
+`live_trajectory_v1`, `supports_agentic_primers_only` for `primers_only`,
+`supports_agentic_warmup_requests_per_lane` for `agentic_warmup_requests_per_lane`,
+`supports_ignore_trace_delays` for `ignore_trace_delays`, `supports_weka_client`
 for `weka_client: agentx`, and `supports_weka_chat_template` for `weka_chat_template`; unsupported
 runners fail validation.
+
+### Agentic lane search
+
+Set `load_search_field: agentic_lanes` and `load_integer: true` on `Workload`.
+Supply exactly one domain with `load_choices` or `load_range`. For a range, set
+`load_log_scale: true` to sample on a log scale. Set `agentic_lanes` to a
+positive value from the domain for validation before sampling.
+Each choice and range bound must be a positive integer.
+Each candidate's `ReplaySpec.workload.agentic_lanes` carries the sampled count.
+
+Set `scale_agentic_lanes_by_attention_dp: true` to make the sampled value a
+lane count per attention data-parallel rank. A fixed `agentic_lanes` value
+also supports scaling. AISim uses the same
+[rank count](search-space.md#agentic-lane-load) as the CLI.
+`ReplaySpec.workload.agentic_lanes` then carries the resolved total.
+Each candidate records the total, the attention rank count, and the sampled
+value as `agentic_lanes`, `agentic_lane_ranks`, and `agentic_lanes_per_rank`.
+For imported snapshot selections or `min_gpus`, use a fixed total lane count.
 
 ## Validation (`Workload._validate_workload`)
 
@@ -490,7 +515,18 @@ semantics belong to [Replay](../replay/workloads.md).
 for scalar, strict-SLA and Pareto behavior. With the historical SDK
 `sweep.max_trials: null`, `max_rounds` and `candidates_per_round` define barrier
 rounds. With a total `max_trials`, `algorithm` chooses the seeded Bayesian or
-random sampler. `parallel_evals` bounds replay-worker fan-out;
+random sampler. When a conservative bound on a finite branch's size fits in its
+initial batch allocation and trial budget, `bayesian` uses the random sampler to
+visit every legal point without replacement and then signals exhaustion. Each
+complete configuration may be retried once after a timeout or host-resource
+refusal, within the trial budget. The bound includes
+supported backend/topology pairs, integer and adapter choices, and conditional
+arms. Larger or continuous spaces keep adaptive Bayesian search.
+The first batch uses `candidates_per_round` (or `parallel_evals` when omitted),
+capped by the branch's initial share of `max_trials`. Sampler selection happens
+before any branch runs and stays fixed when unused trials are redistributed,
+even if a later branch's actual first ask can then cover its entire finite space.
+`parallel_evals` bounds replay-worker fan-out;
 `max_eval_seconds` bounds one candidate. Public CLI `optimizer` fields compile
 into this SDK representation and must not be copied verbatim under `sweep`.
 

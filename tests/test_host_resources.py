@@ -1211,6 +1211,26 @@ def test_trace_scalar_lengths_are_counted_before_token_expansion(
     assert "requires supervised" not in plan["reason"]
 
 
+def test_mooncake_refusal_reports_only_a_known_request_total(tmp_path, host, monkeypatch):
+    trace = tmp_path / "requests.jsonl"
+    trace.write_text('{"input_length":64,"output_length":4,"hash_ids":[1]}\n' * 4)
+    workload = {"trace_path": str(trace), "trace_format": "mooncake"}
+    # Leave room for the worker baseline but not the first 64-token prompt.
+    _supervised(monkeypatch, memory_limit_bytes=320 * resources.MIB + resources.WORKER_BASELINE_BYTES)
+    plan = build_plan(workload, stack="engine", host=host)
+    assert plan["estimate"]["lower_bound_bytes"] == 4 * 64
+    assert plan["estimate"]["request_count"] is None
+    with pytest.raises(ResourceLimitError, match="requests=unknown,"):
+        require_plan(plan)
+
+    # A complete scan makes the total available even if the same budget still rejects the trace.
+    assert estimate_workload(workload, stack="engine").request_count == 4
+    cached = build_plan(workload, stack="engine", host=host)
+    assert cached["estimate"]["request_count"] == 4
+    with pytest.raises(ResourceLimitError, match="requests=4,"):
+        require_plan(cached)
+
+
 def test_trace_inspection_streams_large_documents_and_records(tmp_path, host, monkeypatch):
     trace = tmp_path / "large.jsonl"
     # Each valid record exceeds the old 256 KiB limit, total exceeds 16 MiB.
@@ -1753,7 +1773,7 @@ def test_trace_scan_never_reuses_partial_or_failed_inspections(tmp_path, monkeyp
     parses = _count_parses(monkeypatch)
     workload = {"trace_path": str(path), "trace_format": "dynamo"}
     tight = resources.WORKER_BASELINE_BYTES + 1
-    assert estimate_workload(workload, stack="engine", inspection_budget_bytes=tight).request_count == 1
+    assert estimate_workload(workload, stack="engine", inspection_budget_bytes=tight).request_count is None
     complete = estimate_workload(workload, stack="engine")
     assert complete.request_count == 2
     # A completed scan answers later calls; build_plan still compares headroom.

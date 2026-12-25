@@ -357,6 +357,9 @@ pub struct ForwardPassPerfModelConfig {
     /// Full independent model identity, precision and resource profile.
     #[serde(default)]
     pub fpm_profile: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Resolved profile checkpoint: the exact Hub repository or an absolute local directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fpm_checkpoint_source: Option<String>,
 
     /// `tp`, `pp`, `attention_dp`, `moe_tp_size` and `moe_ep_size` hold
     /// [`UNKNOWN_SIZE`] for a fact recorded as `"unknown"`.
@@ -485,6 +488,13 @@ impl<'de> Deserialize<'de> for ForwardPassPerfModelConfig {
     }
 }
 
+/// Checkpoint facts held only while selecting and building a model.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ProfileRegistration {
+    pub registered: bool,
+    pub source: String,
+}
+
 impl ForwardPassPerfModelConfig {
     pub fn new(
         model: impl Into<String>,
@@ -501,6 +511,7 @@ impl ForwardPassPerfModelConfig {
             worker_type,
             backend_version: None,
             fpm_profile: None,
+            fpm_checkpoint_source: None,
             tp: 1,
             pp: 1,
             attention_dp: 1,
@@ -603,7 +614,9 @@ impl ForwardPassPerfModelConfig {
 
     /// Retain registry availability for native candidate selection without
     /// adding transient registry facts to the serialized request.
-    pub(crate) fn resolve_with_registration(self) -> Result<(Self, Option<bool>), AicError> {
+    pub(crate) fn resolve_with_registration(
+        self,
+    ) -> Result<(Self, Option<ProfileRegistration>), AicError> {
         // Normalization already reads snapshot members (learned artifacts and
         // checkpoints), so their I/O failures are snapshot I/O, never missing
         // performance data, exactly as during restoration.
@@ -614,7 +627,7 @@ impl ForwardPassPerfModelConfig {
         }
     }
 
-    fn normalize(mut self) -> Result<(Self, Option<bool>), AicError> {
+    fn normalize(mut self) -> Result<(Self, Option<ProfileRegistration>), AicError> {
         self.estimator_config.resolve_defaults();
         // Resolve the inputs a snapshot owns against its directory before
         // anything validates or reads them.
@@ -658,11 +671,16 @@ impl ForwardPassPerfModelConfig {
         {
             self.speculation = None;
         }
-        let registered = if self.fpm_profile.is_some() {
+        let (registered, supports_sol) = if self.fpm_profile.is_some() {
             self.estimator_config
                 .fpm_interpolation
                 .validate_profile_options()?;
-            if self.dcp.is_some() {
+            let direct_sglang_dcp1 = self.backend == BackendKind::Sglang
+                && self.dcp == Some(1)
+                && self.estimation_mode == EstimationMode::FpmInterpolation
+                && self.estimator_config.fpm_interpolation.method
+                    == super::FpmInterpolationMethod::Direct;
+            if self.dcp.is_some() && !direct_sglang_dcp1 {
                 return Err(invalid_config(
                     "fpm_profile does not describe recorded DCP identity",
                 ));
@@ -681,7 +699,19 @@ impl ForwardPassPerfModelConfig {
             }
             #[cfg(feature = "python")]
             {
-                let facts = crate::py::validate_forward_pass_profile(&self)?;
+                let facts = crate::py::validate_forward_pass_profile(
+                    &self,
+                    self.fpm_checkpoint_source.as_deref(),
+                )?;
+                if self.estimation_mode == EstimationMode::FpmInterpolation
+                    && self.estimator_config.fpm_interpolation.method
+                        == super::FpmInterpolationMethod::Sol
+                {
+                    if let Some(reason) = facts.unsupported_sol_reason {
+                        return Err(invalid_config(&reason));
+                    }
+                }
+                self.fpm_checkpoint_source = Some(facts.source.clone());
                 self.fpm_profile = Some(facts.profile);
                 self.gemm_quant_mode = Some(facts.gemm_quant_mode);
                 self.moe_quant_mode = Some(facts.moe_quant_mode);
@@ -700,21 +730,47 @@ impl ForwardPassPerfModelConfig {
                 {
                     self.fpm_resources()?;
                 }
-                Some(facts.registered)
+                // Auto must have a roofline for the observed state precision.
+                // Preserve explicit SOL's measured-hit/query-time contract:
+                // unsupported KDA transfer still fails at the operator boundary.
+                let supports_sol = facts.supports_sol
+                    && (self.estimator_config.fpm_interpolation.method
+                        != super::FpmInterpolationMethod::Auto
+                        || facts.supports_sol_state);
+                (
+                    Some(ProfileRegistration {
+                        registered: facts.registered,
+                        source: facts.source,
+                    }),
+                    Some(supports_sol),
+                )
             }
             #[cfg(not(feature = "python"))]
             return Err(invalid_config(
                 "FPM profile validation requires the python feature",
             ));
         } else {
-            None
+            (None, None)
         };
-        self.estimator_config.fpm_interpolation.method = self
-            .estimator_config
-            .fpm_interpolation
-            .method
-            .resolve(registered)?;
-        if self.estimator_config.fpm_interpolation.method == super::FpmInterpolationMethod::Direct
+        self.estimator_config.fpm_interpolation.method =
+            self.estimator_config.fpm_interpolation.method.resolve(
+                if self.estimation_mode != EstimationMode::FpmInterpolation
+                    && self.estimator_config.fpm_interpolation.method
+                        == super::FpmInterpolationMethod::Sol
+                {
+                    // The op-level candidate does not use this roofline.
+                    // Auto validates it if selection reaches FPM compilation.
+                    None
+                } else {
+                    supports_sol
+                },
+            )?;
+        // An unused inner method cannot restrict op-level timing, including
+        // after normalized configuration round trips. Automatic selection
+        // checks this again at the direct compiler boundary if it attempts FPM.
+        if self.estimation_mode == EstimationMode::FpmInterpolation
+            && self.estimator_config.fpm_interpolation.method
+                == super::FpmInterpolationMethod::Direct
             && self.database_mode != DatabaseMode::Silicon
         {
             return Err(invalid_config(
@@ -729,7 +785,59 @@ impl ForwardPassPerfModelConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<(), AicError> {
+        if self.gemm_quant_mode.as_deref() == Some("fp8_ootb") {
+            return Err(invalid_config("unknown gemm_quant_mode: 'fp8_ootb'"));
+        }
+        if self.fpm_checkpoint_source.is_some() && self.fpm_profile.is_none() {
+            return Err(invalid_config("fpm_checkpoint_source requires fpm_profile"));
+        }
         crate::perfmodel::execution_profile::validate_config(self)?;
+        crate::perfmodel::config::validate_cuda_graph_batch_sizes(
+            &self.estimator_config.op_level.cuda_graph_batch_sizes,
+            &self.backend,
+            self.nextn,
+        )?;
+        let op = &self.estimator_config.op_level;
+        crate::perfmodel::config::validate_trtllm_op_controls(
+            op.sparse_kv_offload.as_ref(),
+            op.spec_state_mode,
+            &self.backend,
+            self.nextn,
+        )?;
+        if op.sparse_kv_offload.is_some() || op.spec_state_mode.is_some() {
+            if !matches!(
+                self.estimation_mode,
+                EstimationMode::Auto | EstimationMode::OpLevel
+            ) || self.fpm_profile.is_some()
+            {
+                return Err(invalid_config(
+                    "op_level sparse_kv_offload and spec_state_mode require op_level estimation",
+                ));
+            }
+        }
+        if op.sparse_kv_offload.is_some()
+            && self.speculation.as_ref().is_some_and(|s| s.kind != "none")
+        {
+            return Err(invalid_config(
+                "sparse_kv_offload does not support speculative decoding",
+            ));
+        }
+        if !self
+            .estimator_config
+            .op_level
+            .cuda_graph_batch_sizes
+            .is_empty()
+            && matches!(
+                self.estimation_mode,
+                EstimationMode::FpmInterpolation
+                    | EstimationMode::FpmRegression
+                    | EstimationMode::FpmLearned
+            )
+        {
+            return Err(invalid_config(
+                "estimator_config.op_level.cuda_graph_batch_sizes requires op_level or auto estimation_mode",
+            ));
+        }
         if self.estimator_config.state_snapshot.is_some()
             && (self.estimation_mode == EstimationMode::Auto
                 || self.fallback_policy != ForwardPassFallbackPolicy::Deny)
@@ -1135,6 +1243,21 @@ mod tests {
             .unwrap()
             .extend(value.as_object().unwrap().clone());
         serde_json::from_value(base).unwrap()
+    }
+
+    #[test]
+    fn retired_gemm_mode_is_rejected_without_a_profile() {
+        for mode in ["auto", "op_level", "fpm_interpolation", "fpm_regression"] {
+            let cfg = config(serde_json::json!({
+                "estimation_mode": mode, "gemm_quant_mode": "fp8_ootb"
+            }));
+            assert!(
+                cfg.resolve()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unknown gemm_quant_mode: 'fp8_ootb'")
+            );
+        }
     }
 
     fn mixed_config(scenario: &str, mode: &str) -> ForwardPassPerfModelConfig {
@@ -2299,11 +2422,124 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "embed-python")]
+    fn explicit_profile_accepts_text_only_but_rejects_unrecorded_quantization() {
+        pyo3::Python::initialize();
+        let checkpoint = tempfile::tempdir().unwrap();
+        std::fs::write(
+            checkpoint.path().join("config.json"),
+            r#"{"architectures":["TestDecoderForCausalLM"]}"#,
+        )
+        .unwrap();
+        let model = checkpoint.path().to_str().unwrap();
+        let mut cfg = config(serde_json::json!({
+            "model": model, "system": "test_gpu", "backend_version": "0.27.0",
+            "estimation_mode": "fpm_interpolation",
+            "fpm_profile": {
+                "schema_version": 1, "model": model, "model_revision": "test-v1",
+                "architecture": "TestDecoderForCausalLM", "context_length": 4096,
+                "num_experts": 1, "provenance": "Synthetic validation fixture",
+                "deployments": [{
+                    "system": "test_gpu", "backend": "vllm", "backend_version": "0.27.0",
+                    "tp": 1, "dp": 1, "moe_tp": 1, "moe_ep": 1,
+                    "gemm_quant_mode": "bfloat16", "moe_quant_mode": "bfloat16",
+                    "fmha_quant_mode": "bfloat16", "comm_quant_mode": "half", "kv_cache_dtype": "fp8",
+                    "resources": {
+                        "weights_bytes": 100, "activations_bytes": 20, "runtime_overhead_bytes": 30,
+                        "comm_overhead_bytes": 10, "cache_layout": "linear", "kv_bytes_per_token": 10,
+                        "max_num_tokens": 4096, "max_batch_size": 32,
+                        "provenance": "Synthetic rank-local resource fixture"
+                    }
+                }]
+            },
+            "estimator_config": {"fpm_interpolation": {"text_only": true}}
+        }));
+        cfg.clone().resolve().unwrap();
+        cfg.estimator_config
+            .fpm_interpolation
+            .unrecorded_quant_modes = vec![super::super::UnrecordedFpmQuantMode::Fmha];
+        assert!(
+            cfg.resolve()
+                .unwrap_err()
+                .to_string()
+                .contains("fpm_profile does not support unrecorded_quant_modes")
+        );
+    }
+
+    #[test]
     fn unrecorded_profile_quantization_rejects_explicit_overrides() {
         let mut cfg = config(serde_json::json!({"estimation_mode": "fpm_interpolation",
             "estimator_config": {"fpm_interpolation": {"text_only": true, "unrecorded_quant_modes": ["fmha", "comm"]}}}));
         cfg.validate().unwrap();
         cfg.fmha_quant_mode = Some("bfloat16".into());
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn cuda_graph_batch_sizes_round_trips_and_validates() {
+        let cfg = config(serde_json::json!({
+            "backend": "trtllm",
+            "estimation_mode": "op_level",
+            "estimator_config": {"op_level": {"cuda_graph_batch_sizes": [1, 2, 4, 8, 16]}}
+        }));
+        cfg.validate().unwrap();
+        let encoded = serde_json::to_string(&cfg).unwrap();
+        let decoded: ForwardPassPerfModelConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, cfg);
+
+        for bad in [
+            serde_json::json!({"backend": "trtllm", "estimation_mode": "op_level", "estimator_config": {"op_level": {"cuda_graph_batch_sizes": [0, 4]}}}),
+            serde_json::json!({"backend": "trtllm", "estimation_mode": "op_level", "estimator_config": {"op_level": {"cuda_graph_batch_sizes": [4, 4]}}}),
+            serde_json::json!({"backend": "trtllm", "estimation_mode": "op_level", "estimator_config": {"op_level": {"cuda_graph_batch_sizes": [8, 4]}}}),
+            serde_json::json!({"backend": "trtllm", "estimation_mode": "fpm_interpolation", "estimator_config": {"op_level": {"cuda_graph_batch_sizes": [1, 4]}}}),
+            serde_json::json!({"backend": "vllm", "estimation_mode": "op_level", "estimator_config": {"op_level": {"cuda_graph_batch_sizes": [1, 4]}}}),
+            serde_json::json!({"backend": "sglang", "estimation_mode": "op_level", "estimator_config": {"op_level": {"cuda_graph_batch_sizes": [1, 4]}}}),
+        ] {
+            assert!(config(bad).validate().is_err());
+        }
+    }
+
+    #[test]
+    fn trtllm_sparse_and_spec_state_controls_round_trip_and_validate() {
+        let cfg = config(serde_json::json!({
+            "backend": "trtllm", "estimation_mode": "op_level",
+            "estimator_config": {"op_level": {
+                "sparse_kv_offload": {"miss_rate": 0.5, "fetch_overlap": 0.25},
+                "spec_state_mode": "state_replay"
+            }}
+        }));
+        cfg.validate().unwrap();
+        let restored: ForwardPassPerfModelConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(restored, cfg);
+
+        config(serde_json::json!({
+            "backend": "trtllm",
+            "estimation_mode": "op_level",
+            "speculation": {"kind": "none"},
+            "estimator_config": {"op_level": {
+                "sparse_kv_offload": {"miss_rate": 0.25, "fetch_overlap": 0.5}
+            }}
+        }))
+        .validate()
+        .unwrap();
+
+        for bad in [
+            serde_json::json!({"backend": "vllm", "estimator_config": {"op_level": {"spec_state_mode": "state_replay"}}}),
+            serde_json::json!({"backend": "trtllm", "estimation_mode": "fpm_interpolation", "estimator_config": {"op_level": {"spec_state_mode": "state_replay"}}}),
+            serde_json::json!({"backend": "trtllm", "nextn": 2, "estimator_config": {"op_level": {"sparse_kv_offload": {"miss_rate": 0.5, "fetch_overlap": 0.5}}}}),
+            serde_json::json!({"backend": "trtllm", "estimator_config": {"op_level": {"sparse_kv_offload": {"miss_rate": -0.1, "fetch_overlap": 0.5}}}}),
+            serde_json::json!({"backend": "trtllm", "estimator_config": {"op_level": {"sparse_kv_offload": {"miss_rate": 0.5, "fetch_overlap": 1.1}}}}),
+        ] {
+            assert!(config(bad).validate().is_err());
+        }
+        let mut nan = cfg.clone();
+        nan.estimator_config
+            .op_level
+            .sparse_kv_offload
+            .as_mut()
+            .unwrap()
+            .miss_rate = f64::NAN;
+        assert!(nan.validate().is_err());
     }
 }

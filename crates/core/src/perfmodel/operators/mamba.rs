@@ -13,6 +13,152 @@ use crate::perf_database::PerfDatabase;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GdpOp {
+    pub name: String,
+    pub scale_factor: f64,
+    pub kernel_source: String,
+    pub phase: String,
+    pub d_model: u32,
+    pub d_conv: u32,
+    pub num_heads: u32,
+    pub num_groups: u32,
+    pub head_v_dim: u32,
+    pub head_k_dim: u32,
+    pub num_householder: u32,
+    #[serde(default)]
+    pub verify_width: u32,
+    #[serde(default)]
+    pub write_intermediate_state: bool,
+}
+
+impl GdpOp {
+    pub fn weights_bytes(&self) -> f64 {
+        0.0
+    }
+
+    fn validate(&self) -> Result<(), AicError> {
+        if self.d_conv == 0
+            || !matches!(
+                (self.phase.as_str(), self.kernel_source.as_str()),
+                ("context", "causal_conv1d_fwd" | "gdp_recurrent")
+                    | (
+                        "generation" | "verify",
+                        "causal_conv1d_update" | "gdp_decode"
+                    )
+            )
+        {
+            return Err(AicError::InvalidEngineConfig(format!(
+                "invalid GDP phase/kernel/convolution: {}/{}/{}",
+                self.phase, self.kernel_source, self.d_conv
+            )));
+        }
+        Ok(())
+    }
+
+    fn sol_total_bytes(&self, batch: f64, seq: f64) -> f64 {
+        self.sol_total_bytes_with_width(batch, seq, self.verify_width.max(1) as f64)
+    }
+
+    fn sol_total_bytes_with_width(&self, batch: f64, seq: f64, width: f64) -> f64 {
+        let heads = self.num_heads as f64;
+        let groups = self.num_groups as f64;
+        let v = self.head_v_dim as f64;
+        let k = self.head_k_dim as f64;
+        let m = self.num_householder as f64;
+        let conv = (1.0 + m) * groups * k + m * heads * v;
+        let state = heads * v * k;
+        let kernel = self.d_conv as f64;
+        let requests = if self.phase == "verify" && width > 1.0 {
+            batch / width
+        } else {
+            batch
+        };
+        let x = batch * seq;
+        let (read, write) = match self.kernel_source.as_str() {
+            "causal_conv1d_fwd" => (
+                x * conv * 2.0 + conv * kernel * 2.0,
+                x * conv * 2.0 + batch * conv * (kernel - 1.0) * 2.0,
+            ),
+            "causal_conv1d_update" => {
+                let base = requests * width * conv * kernel * 2.0;
+                let intermediate = if self.write_intermediate_state && width > 1.0 {
+                    requests * width * conv * (kernel - 1.0) * 2.0
+                } else {
+                    0.0
+                };
+                (base, base + intermediate)
+            }
+            "gdp_recurrent" => (
+                x * conv * 2.0 + batch * state * 4.0,
+                x * heads * v * 2.0 + batch * state * 4.0,
+            ),
+            "gdp_decode" => {
+                let intermediate = if self.write_intermediate_state && width > 1.0 {
+                    requests * width * state * 4.0
+                } else {
+                    0.0
+                };
+                (
+                    requests * width * conv * 2.0 + requests * state * 4.0,
+                    requests * width * heads * v * 2.0 + requests * state * 4.0 + intermediate,
+                )
+            }
+            _ => unreachable!("validated GDP kernel"),
+        };
+        read + write
+    }
+
+    pub fn sol_latency_ms(&self, db: &PerfDatabase, batch: f64, seq: f64) -> Result<f64, AicError> {
+        self.validate()?;
+        Ok(self.sol_total_bytes(batch, seq) / db.system_spec.gpu.mem_bw.max(1.0) * 1000.0)
+    }
+
+    pub fn query(
+        &self,
+        db: &PerfDatabase,
+        batch: u32,
+        seq: u32,
+    ) -> Result<PerformanceResult, AicError> {
+        self.validate()?;
+        match db.database_mode {
+            DatabaseMode::Sol | DatabaseMode::SolFull => Ok(PerformanceResult::new(
+                self.sol_latency_ms(db, batch as f64, seq as f64)?,
+                Source::Sol,
+            )
+            .clamp_non_negative()
+            .scaled(self.scale_factor)),
+            DatabaseMode::Empirical => Err(AicError::EmpiricalNotImplemented("GDP".into())),
+            DatabaseMode::Silicon | DatabaseMode::Hybrid => {
+                let width = self.verify_width.max(1);
+                let requests = if self.phase == "verify" && width > 1 {
+                    (batch as f64 / width as f64).round_ties_even().max(1.0) as u32
+                } else {
+                    batch
+                };
+                let axis = if self.phase == "verify" { width } else { seq };
+                let sol = |b: f64, s: f64| {
+                    let tokens = if self.phase == "verify" { b * s } else { b };
+                    let width = if self.phase == "verify" {
+                        s
+                    } else {
+                        width as f64
+                    };
+                    self.sol_total_bytes_with_width(tokens, s, width)
+                        / db.system_spec.gpu.mem_bw.max(1.0)
+                        * 1000.0
+                };
+                let value = db.state_space.query_gdp(self, requests, axis, &sol)?;
+                Ok(
+                    PerformanceResult::with_energy(value.latency, value.energy, Source::Silicon)
+                        .clamp_non_negative()
+                        .scaled(self.scale_factor),
+                )
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Mamba2Op {
     pub name: String,
     pub scale_factor: f64,
@@ -283,7 +429,8 @@ pub struct KdaOp {
     pub scale_factor: f64,
     /// KDA kernel name. Context uses `causal_conv1d_fn_qkv3` and
     /// `chunk_kda`; generation uses `causal_conv1d_update` and
-    /// `fused_recurrent_kda_packed_decode`; verify uses
+    /// `fused_recurrent_kda_packed_decode`, or the fused `kda_fused_decode`.
+    /// Verify uses
     /// `causal_conv1d_update` and `fused_sigmoid_gating_delta_rule_update`.
     pub kernel_source: String,
     /// "context" | "generation" | "verify" (matches Python; the SOL byte
@@ -298,9 +445,72 @@ pub struct KdaOp {
     /// Verify-phase token width (speculative block size + 1). Python sends
     /// `op._draft_tokens`; 0 outside verify.
     pub draft_tokens: i64,
+    /// Resolved recurrent cache dtype for FPM SOL. Profile compilation fills
+    /// this from runtime observations. None means unrecorded, including legacy
+    /// JSON; the op-level FP32 contract is unchanged. Never infer it from padding.
+    #[serde(default)]
+    pub recurrent_state_dtype: Option<String>,
 }
 
 impl KdaOp {
+    /// Analytic KDA latency for whole-forward SOL transfer. Keep fractional
+    /// prefill lengths: FPM back-maps total tokens divided by request count.
+    /// This uses the same byte model as the op-level estimate, without probing
+    /// silicon tables or selecting a different kernel from their contents.
+    pub(crate) fn fpm_sol_latency_ms(
+        &self,
+        db: &PerfDatabase,
+        batch_size: f64,
+        seq_len: f64,
+    ) -> Result<f64, AicError> {
+        // The profile binder resolves auto to float32 only for audited runtime
+        // evidence. An unresolved setting has no qualified state byte width.
+        if self.recurrent_state_dtype.as_deref() != Some("float32") {
+            return Err(AicError::SolNotImplemented(format!(
+                "forward_model='fpm' KDA SOL requires observed float32 recurrent state; got {:?}; use direct interpolation",
+                self.recurrent_state_dtype
+            )));
+        }
+        let kernel = self.kernel_source.as_str();
+        let (seq_len, supported) = match self.phase.as_str() {
+            "context" => (
+                seq_len,
+                matches!(
+                    kernel,
+                    "causal_conv1d_fn_qkv3"
+                        | "chunk_kda"
+                        | "chunk_kda_with_fused_gate"
+                        | "flashkda_fwd"
+                ),
+            ),
+            "generation" => (
+                0.0,
+                matches!(
+                    kernel,
+                    "causal_conv1d_update"
+                        | "fused_recurrent_kda_packed_decode"
+                        | "fused_kda_decode"
+                        | "kda_fused_decode"
+                ),
+            ),
+            phase => {
+                return Err(AicError::SolNotImplemented(format!(
+                    "forward_model='fpm' KDA SOL supports autoregressive context/generation, got {phase:?}"
+                )));
+            }
+        };
+        if !supported {
+            return Err(AicError::SolNotImplemented(format!(
+                "forward_model='fpm' KDA SOL has no byte model for kernel {kernel:?} in phase {:?}",
+                self.phase
+            )));
+        }
+        Ok(
+            self.sol_latency_ms_with(db, &self.kernel_source, batch_size, seq_len)
+                * self.scale_factor,
+        )
+    }
+
     pub fn query(
         &self,
         db: &PerfDatabase,
@@ -496,7 +706,7 @@ impl KdaOp {
             // vLLM prefill cores: same chunked-scan byte model as chunk_kda.
             "chunk_kda_with_fused_gate" | "flashkda_fwd" => "chunk_kda",
             // vLLM fused decode = conv update + recurrence + gated norm.
-            "fused_kda_decode" => "fused_recurrent_kda_packed_decode",
+            "fused_kda_decode" => "kda_fused_decode",
             // vLLM chain-verify kernel: same traffic as the sglang verify op.
             "fused_recurrent_kda" => "fused_sigmoid_gating_delta_rule_update",
             other => other,
@@ -567,6 +777,87 @@ impl KdaOp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gdp_sol_bytes_include_intermediate_states() {
+        let mut op = GdpOp {
+            name: "gdp".into(),
+            scale_factor: 1.0,
+            kernel_source: "causal_conv1d_fwd".into(),
+            phase: "context".into(),
+            d_model: 5632,
+            d_conv: 4,
+            num_heads: 40,
+            num_groups: 40,
+            head_v_dim: 64,
+            head_k_dim: 128,
+            num_householder: 3,
+            verify_width: 0,
+            write_intermediate_state: false,
+        };
+        // 28,160 conv channels, 327,680 FP32 state elements; b=1, s=1.
+        assert_eq!(op.sol_total_bytes(1.0, 1.0), 506_880.0);
+        op.kernel_source = "gdp_recurrent".into();
+        assert_eq!(op.sol_total_bytes(1.0, 1.0), 2_682_880.0);
+        op.phase = "generation".into();
+        op.kernel_source = "causal_conv1d_update".into();
+        assert_eq!(op.sol_total_bytes(1.0, 0.0), 450_560.0);
+        op.kernel_source = "gdp_decode".into();
+        assert_eq!(op.sol_total_bytes(1.0, 0.0), 2_682_880.0);
+        op.phase = "verify".into();
+        op.verify_width = 3;
+        assert_eq!(op.sol_total_bytes(6.0, 0.0), 5_611_520.0);
+        op.write_intermediate_state = true;
+        assert_eq!(op.sol_total_bytes(6.0, 0.0), 13_475_840.0);
+        op.kernel_source = "causal_conv1d_update".into();
+        assert_eq!(op.sol_total_bytes(6.0, 0.0), 3_717_120.0);
+    }
+
+    #[test]
+    fn gdp_modes_reject_missing_silicon_without_fallback() {
+        use crate::common::enums::TransferPolicy;
+        use crate::perf_database::energy_test_fixtures::write_energy_systems_root;
+        let root = tempfile::tempdir().unwrap();
+        write_energy_systems_root(root.path());
+        std::fs::create_dir_all(root.path().join("data/test/1.0")).unwrap();
+        let db = |mode| {
+            PerfDatabase::load(root.path(), "testsys", "test", "1.0")
+                .unwrap()
+                .with_mode(mode, TransferPolicy::ALL)
+        };
+        let op = GdpOp {
+            name: "gdp".into(),
+            scale_factor: 1.0,
+            kernel_source: "gdp_decode".into(),
+            phase: "generation".into(),
+            d_model: 5632,
+            d_conv: 4,
+            num_heads: 40,
+            num_groups: 40,
+            head_v_dim: 64,
+            head_k_dim: 128,
+            num_householder: 3,
+            verify_width: 1,
+            write_intermediate_state: false,
+        };
+        for mode in [DatabaseMode::Silicon, DatabaseMode::Hybrid] {
+            let view = db(mode);
+            assert!(matches!(
+                op.query(&view, 1, 0),
+                Err(AicError::PerfDatabase(_))
+            ));
+        }
+        let view = db(DatabaseMode::Empirical);
+        assert!(matches!(
+            op.query(&view, 1, 0),
+            Err(AicError::EmpiricalNotImplemented(_))
+        ));
+        let view = db(DatabaseMode::Sol);
+        let result = op.query(&view, 1, 0).unwrap();
+        // 2,682,880 bytes at the fixture's 7.7e12 bytes/second.
+        assert_eq!(result.source, Source::Sol);
+        assert!((result.latency_ms - 2_682_880.0 / 7.7e12 * 1000.0).abs() < 1e-15);
+    }
 
     /// Census anchor for the capability-major-10 sglang GDN FlashInfer decode lane
     /// (AIC-1745 Task 4, Rust twin of Task 3's
@@ -701,6 +992,65 @@ mod tests {
             num_v_heads: 16,
             head_v_dim: 128,
             draft_tokens,
+            recurrent_state_dtype: Some("float32".into()),
+        }
+    }
+
+    #[test]
+    fn fpm_kda_sol_rejects_unknown_kernels() {
+        let systems_root = crate::test_systems::path("");
+        let db = PerfDatabase::load(&systems_root, "gb300", "sglang", "0.5.14").unwrap();
+        for phase in ["context", "generation"] {
+            let error = kda_op("unknown_kda", phase, 0)
+                .fpm_sol_latency_ms(&db, 2.0, 65.5)
+                .unwrap_err();
+            assert!(matches!(error, AicError::SolNotImplemented(_)));
+            assert!(error.to_string().contains("unknown_kda"));
+        }
+    }
+
+    #[test]
+    fn fpm_kda_sol_rejects_non_fp32_and_unrecorded_recurrent_state() {
+        let systems_root = crate::test_systems::path("");
+        let db = PerfDatabase::load(&systems_root, "gb300", "sglang", "0.5.14").unwrap();
+        for (phase, kernel) in [
+            ("context", "flashkda_fwd"),
+            ("generation", "fused_kda_decode"),
+        ] {
+            let mut op = kda_op(kernel, phase, 0);
+            for dtype in [
+                None,
+                Some("bfloat16"),
+                Some("float16"),
+                Some("auto"),
+                Some("invalid"),
+            ] {
+                op.recurrent_state_dtype = dtype.map(str::to_owned);
+                let error = op.fpm_sol_latency_ms(&db, 2.0, 65.5).unwrap_err();
+                assert!(matches!(error, AicError::SolNotImplemented(_)));
+                assert!(error.to_string().contains("float32 recurrent state"));
+            }
+            op.recurrent_state_dtype = Some("float32".into());
+            let fp32 = op.fpm_sol_latency_ms(&db, 2.0, 65.5).unwrap();
+            assert!(fp32 > 0.0);
+        }
+    }
+
+    #[test]
+    fn fpm_kda_sol_rejects_verify_only_and_cross_phase_kernels() {
+        let systems_root = crate::test_systems::path("");
+        let db = PerfDatabase::load(&systems_root, "gb300", "sglang", "0.5.14").unwrap();
+        for (phase, kernel) in [
+            ("generation", "fused_kda_decode_mtp_dspark"),
+            ("generation", "fused_recurrent_kda"),
+            ("generation", "fused_sigmoid_gating_delta_rule_update"),
+            ("context", "fused_kda_decode"),
+            ("generation", "flashkda_fwd"),
+        ] {
+            let error = kda_op(kernel, phase, 0)
+                .fpm_sol_latency_ms(&db, 1.0, 64.0)
+                .unwrap_err();
+            assert!(matches!(error, AicError::SolNotImplemented(_)));
         }
     }
 
@@ -727,6 +1077,7 @@ mod tests {
         // packed recurrence (plus the folded gated RMSNorm); its byte model
         // must equal the sum of the two constituent models (Python parity).
         let fused = kda_op("kda_fused_decode", "generation", 0);
+        let vllm = kda_op("fused_kda_decode", "generation", 0);
         let conv = kda_op("causal_conv1d_update", "generation", 0);
         let recurrence = kda_op("fused_recurrent_kda_packed_decode", "generation", 0);
         for b in [1.0, 8.0, 256.0] {
@@ -734,6 +1085,10 @@ mod tests {
                 fused.sol_total_bytes(b, 0.0),
                 conv.sol_total_bytes(b, 0.0) + recurrence.sol_total_bytes(b, 0.0)
             );
+            // Per sequence: two FP32 16x128x128 states plus 5 BF16
+            // projections of 2048 elements = 2,117,632 bytes. A four-tap
+            // update reads five and writes one BF16 value on 3x2048 channels.
+            assert_eq!(vllm.sol_total_bytes(b, 0.0), b * (2_117_632.0 + 73_728.0));
         }
     }
 

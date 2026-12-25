@@ -597,9 +597,10 @@ def estimate_kv_bytes_per_token(
 ) -> int:
     """Derive token-only KV bytes/rank, preserving the model's physical layout.
 
-    Kimi's hybrid model owns its token/state split and packed DSA layout. A
-    generic MLA formula cannot represent it; fixed recurrent state is excluded
-    from this token rate and must be configured separately in Replay.
+    Kimi K3 and GLM-5.3-Flash hybrid models own their token/state split and
+    sparse/packed MLA layouts. A generic MLA formula cannot represent them;
+    fixed recurrent state is excluded from this token rate and must be
+    configured separately in Replay.
     """
 
     if fpm_profile is not None:
@@ -634,7 +635,7 @@ def estimate_kv_bytes_per_token(
     from aisim_core.sdk.utils import _load_model_config_documents
 
     raw_config = (
-        NaiveKVCacheEstimator._load_config(model_name, allow_hf_config_download=True)
+        NaiveKVCacheEstimator._load_config(model_name, allow_hf_config_download=True)[0]
         if Path(model_name).is_dir()
         # Memory needs the original serving declaration, before the timing
         # parser normalizes ModelOpt sidecar fields and loses their scope.
@@ -645,7 +646,7 @@ def estimate_kv_bytes_per_token(
     architectures = raw_config.get("architectures") or []
     architecture = architectures[0] if architectures else None
     kvcache_quant_mode = _quant_mode_name("kvcache", kvcache_quant_mode)
-    if ARCHITECTURE_TO_MODEL_FAMILY.get(architecture) == "KIMIK3":
+    if ARCHITECTURE_TO_MODEL_FAMILY.get(architecture) in ("KIMIK3", "GLM53FLASH"):
         from aisim_core.sdk.config_builders import build_model_config
         from aisim_core.sdk.models import get_model
 
@@ -724,32 +725,19 @@ def estimate_kv_bytes_per_token(
 def resolve_model_context_length(model_name: str) -> int:
     """Resolve ``context_length: max`` from a local, cached, or HF config."""
 
-    from aisim_core.decoder_config import decoder_config_key, decoder_config_problem, wrapper_key_problem
     from aisim_core.sdk.memory import NaiveKVCacheEstimator
 
     # Both modules ship in the same distribution; reuse the canonical loader.
-    config = NaiveKVCacheEstimator._load_config(model_name, allow_hf_config_download=True)
-    if not isinstance(config, dict):
-        raise ValueError(f"could not load Hugging Face config for {model_name!r}")
-    if (problem := wrapper_key_problem(config)) is not None:
-        raise ValueError(f"Hugging Face config for {model_name!r}: {problem}")
-    key = decoder_config_key(config)
-    decoder = config.get(key)
-    if key is not None and (problem := decoder_config_problem(key, decoder)) is not None:
-        raise ValueError(f"Hugging Face config for {model_name!r}: {problem}")
-    mappings = [decoder, config] if decoder is not None else [config]
-    for mapping in mappings:
-        for name in (
-            "max_position_embeddings",
-            "model_max_length",
-            "max_sequence_length",
-            "seq_length",
-            "n_positions",
-        ):
-            value = mapping.get(name)
-            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-                return value
-    raise ValueError(f"Hugging Face config for {model_name!r} does not declare a maximum context length")
+    config, _ = NaiveKVCacheEstimator._load_config(model_name, allow_hf_config_download=True)
+    return resolve_model_context_length_from_config(config, model_name)
+
+
+def resolve_model_context_length_from_config(config: dict[str, Any], model_name: str) -> int:
+    """Resolve the same decoder aliases from an already loaded checkpoint."""
+
+    from aisim_core.decoder_config import resolve_model_context_length_from_config as resolve
+
+    return resolve(config, model_name)
 
 
 def _recorded_kv_blocks(resolved: dict[str, Any], lowered: dict[str, Any]) -> int | None:

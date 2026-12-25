@@ -5,6 +5,8 @@
 // Modified Rust simulation of vLLM b3563fc65ae0f5359802593d78e7ea097e1fed31
 // scheduling contracts and of the v0.28.0 (2cf0a6915ce544dc493a0990f2ea38d81601128a)
 // async-scheduling batch queue; immutable sources and license: THIRD_PARTY_NOTICES.md.
+// TensorRT-LLM 7a44720abe0f72f78f45a9db4cf95d1d443aec77 overlap-scheduler and MTP
+// cases adapted (Apache-2.0); see THIRD_PARTY_NOTICES.md.
 
 use rstest::rstest;
 use uuid::Uuid;
@@ -51,6 +53,711 @@ fn prefix_cache_args() -> MockEngineArgs {
         .speedup_ratio(0.0)
         .build()
         .unwrap()
+}
+
+fn sparse_core(gpu: usize, history: usize, arena: usize) -> VllmCore {
+    VllmCore::new(
+        MockEngineArgs::builder()
+            .engine_type(EngineType::Trtllm)
+            .block_size(4)
+            .num_gpu_blocks(gpu)
+            .max_num_batched_tokens(Some(64))
+            .max_num_seqs(Some(8))
+            .enable_prefix_caching(false)
+            .speedup_ratio(0.0)
+            .trtllm_sparse_kv_offload(Some(crate::engine::SparseKvOffloadConfig {
+                host_history_blocks: history,
+                arena_blocks_per_request: arena,
+            }))
+            .build()
+            .unwrap(),
+    )
+}
+
+fn sparse_request(id: u128, output: usize) -> DirectRequest {
+    DirectRequest {
+        uuid: Some(Uuid::from_u128(id)),
+        tokens: vec![id as u32; 4],
+        max_output_tokens: output,
+        ..Default::default()
+    }
+}
+
+fn trtllm_hybrid_args(gpu: usize, slots: usize) -> MockEngineArgs {
+    MockEngineArgs::builder()
+        .engine_type(EngineType::Trtllm)
+        .block_size(4)
+        .num_gpu_blocks(gpu)
+        .max_num_batched_tokens(Some(64))
+        .max_num_seqs(Some(8))
+        .max_concurrent_batches(1)
+        .enable_chunked_prefill(true)
+        .enable_prefix_caching(true)
+        .speedup_ratio(0.0)
+        .kv_cache_bytes_per_token(Some(16))
+        .prefix_match_unit(Some(4))
+        .state_cache(Some(crate::engine::StateCacheConfig {
+            bytes_per_request: 64,
+            max_state_slots: Some(slots),
+            sliding_window: None,
+            num_speculative_states: None,
+            prefill_checkpoint: false,
+            junction_checkpoints: false,
+        }))
+        .trtllm_hybrid_snapshots(Some(crate::engine::TrtllmHybridSnapshotConfig {
+            periodic_snapshot_interval: Some(8),
+            ..Default::default()
+        }))
+        .build()
+        .unwrap()
+}
+
+fn hybrid_submit(core: &mut VllmCore, id: u128, tokens: Vec<u32>, output: usize) -> Uuid {
+    core.receive(DirectRequest {
+        uuid: Some(Uuid::from_u128(id)),
+        tokens,
+        max_output_tokens: output,
+        ..Default::default()
+    })
+}
+
+fn hybrid_step(core: &mut VllmCore) -> crate::engine::scheduler::EnginePassResult {
+    let result = core.try_execute_hidden_pass(0.0).unwrap();
+    core.complete_engine_boundary(result.end_ms);
+    result
+}
+
+#[test]
+fn trtllm_hybrid_fixed_pool_waits_independently_of_token_pool() {
+    let mut core = VllmCore::new(trtllm_hybrid_args(20, 1));
+    let first = hybrid_submit(&mut core, 820_001, vec![1; 4], 4);
+    let second = hybrid_submit(&mut core, 820_002, vec![2; 4], 4);
+    let pass = hybrid_step(&mut core);
+    assert_eq!(
+        pass.admissions.iter().map(|a| a.uuid).collect::<Vec<_>>(),
+        [first]
+    );
+    assert_eq!(core.mocker_metrics().active_decode_blocks, 1);
+    assert_eq!(core.state.requests[&second].status, RequestStatus::Waiting);
+    core.apply_command(SchedulerCommand::CancelRequest { request_id: first })
+        .unwrap();
+    assert_eq!(hybrid_step(&mut core).admissions[0].uuid, second);
+
+    let mut core = VllmCore::new(trtllm_hybrid_args(3, 8));
+    let first = hybrid_submit(&mut core, 820_003, vec![3; 4], 8);
+    let second = hybrid_submit(&mut core, 820_004, vec![4; 4], 4);
+    assert_eq!(hybrid_step(&mut core).admissions[0].uuid, first);
+    assert_eq!(core.state.requests[&second].status, RequestStatus::Waiting);
+}
+
+#[test]
+fn trtllm_attention_dp_balance_hides_context_without_a_kvcm_state_slot() {
+    let mut core = VllmCore::new(trtllm_hybrid_args(20, 1));
+    let running = hybrid_submit(&mut core, 820_051, vec![1; 4], 8);
+    let waiting = hybrid_submit(&mut core, 820_052, vec![2; 4], 8);
+    let pass = hybrid_step(&mut core);
+    assert_eq!(
+        pass.admissions.iter().map(|a| a.uuid).collect::<Vec<_>>(),
+        [running]
+    );
+    assert_eq!(core.state.requests[&waiting].status, RequestStatus::Waiting);
+
+    let status = core.adp_balance_status(pass.end_ms);
+    assert!(status.has_gen_requests);
+    assert!(status.has_free_ctx_slot);
+    assert!(
+        !status.has_ctx_work,
+        "kvcm_v2's occupied state slot makes the waiting context unschedulable"
+    );
+}
+
+fn trtllm_rewind_probe_args() -> MockEngineArgs {
+    let mut args = trtllm_hybrid_args(32, 4);
+    args.max_num_batched_tokens = Some(13);
+    args.enable_chunked_prefill = false;
+    args.trtllm_hybrid_snapshots
+        .as_mut()
+        .unwrap()
+        .spec_state_mode = crate::engine::SpecStateMode::StateReplay;
+    args
+}
+
+fn trtllm_rewind_probe_core(evict_snapshot: bool) -> VllmCore {
+    let mut core = VllmCore::new(trtllm_rewind_probe_args());
+    let source = (0..12).collect::<Vec<_>>();
+    hybrid_submit(&mut core, 820_060, source.clone(), 0);
+    hybrid_step(&mut core);
+    hybrid_step(&mut core);
+
+    if evict_snapshot {
+        for (id, first_token) in [(820_061, 100), (820_062, 200), (820_065, 400)] {
+            hybrid_submit(
+                &mut core,
+                id,
+                (first_token..first_token + 8).collect::<Vec<_>>(),
+                0,
+            );
+            hybrid_step(&mut core);
+        }
+    }
+
+    core.args.max_num_batched_tokens = Some(9);
+    let running = hybrid_submit(&mut core, 820_063, vec![50; 4], 20);
+    let pass = hybrid_step(&mut core);
+    assert_eq!(
+        pass.admissions.iter().map(|a| a.uuid).collect::<Vec<_>>(),
+        [running]
+    );
+
+    let mut waiting_tokens = source[..8].to_vec();
+    waiting_tokens.extend(300..304);
+    hybrid_submit(&mut core, 820_064, waiting_tokens, 4);
+    core
+}
+
+#[test]
+fn trtllm_adp_balance_probe_rewinds_evicted_kvcm_snapshot() {
+    let mut evicted = trtllm_rewind_probe_core(true);
+    let evicted_status = evicted.adp_balance_status(0.0);
+    assert!(evicted_status.has_gen_requests);
+    assert!(
+        !evicted_status.has_ctx_work,
+        "without the backing snapshot the rewound twelve-token prompt exceeds the eight-token budget"
+    );
+
+    let mut backed = trtllm_rewind_probe_core(false);
+    let backed_status = backed.adp_balance_status(0.0);
+    assert!(backed_status.has_gen_requests);
+    assert!(
+        backed_status.has_ctx_work,
+        "the backed eight-token prefix leaves only four uncached prompt tokens"
+    );
+}
+
+#[test]
+fn trtllm_adp_balance_probe_caps_running_prefill_at_snapshot_boundary() {
+    let mut args = trtllm_hybrid_args(32, 5);
+    args.max_num_batched_tokens = Some(10);
+    args.enable_chunked_prefill = true;
+    let mut core = VllmCore::new(args);
+    let long = hybrid_submit(&mut core, 820_070, (0..24).collect(), 0);
+    let short = hybrid_submit(&mut core, 820_071, vec![100], 4);
+    let pass = hybrid_step(&mut core);
+    assert!(pass.admissions.iter().any(|a| a.uuid == long));
+    assert!(pass.admissions.iter().any(|a| a.uuid == short));
+    assert_eq!(core.state.requests[&long].num_computed_tokens, 8);
+    assert_eq!(core.state.requests[&short].num_computed_tokens, 1);
+
+    let status = core.adp_balance_status(pass.end_ms);
+    assert!(status.has_ctx_work);
+    assert!(status.has_gen_requests);
+}
+
+#[test]
+fn trtllm_adp_balance_probe_settles_non_overlapped_finished_kvcm_leases() {
+    let mut args = trtllm_hybrid_args(32, 2);
+    args.max_concurrent_batches = 2;
+    let mut core = VllmCore::new(args);
+    let finished = hybrid_submit(&mut core, 820_080, vec![1; 4], 1);
+    let running = hybrid_submit(&mut core, 820_081, vec![2; 4], 4);
+    let waiting = hybrid_submit(&mut core, 820_082, vec![3; 4], 4);
+    let pass = hybrid_step(&mut core);
+    assert!(pass.admissions.iter().any(|a| a.uuid == finished));
+    assert!(pass.admissions.iter().any(|a| a.uuid == running));
+    assert!(!core.state.requests.contains_key(&finished));
+    assert_eq!(core.state.requests[&waiting].status, RequestStatus::Waiting);
+
+    assert!(
+        !core.adp_balance_status(pass.end_ms).has_ctx_work,
+        "the overlapped probe still charges the finished request's lease"
+    );
+    assert!(
+        core.adp_balance_status(pass.end_ms + 1.0).has_ctx_work,
+        "the non-overlapped probe settles that lease before pricing admission"
+    );
+}
+
+#[test]
+fn trtllm_adp_balance_probe_counts_running_decode_behind_full_budget_prefill() {
+    let mut args = trtllm_hybrid_args(32, 5);
+    args.max_num_batched_tokens = Some(10);
+    args.enable_chunked_prefill = true;
+    let mut core = VllmCore::new(args);
+    let long = hybrid_submit(&mut core, 820_090, (0..24).collect(), 0);
+    let short = hybrid_submit(&mut core, 820_091, vec![100], 4);
+    let pass = hybrid_step(&mut core);
+    assert!(pass.admissions.iter().any(|a| a.uuid == long));
+    assert!(pass.admissions.iter().any(|a| a.uuid == short));
+    assert_eq!(core.state.requests[&long].num_computed_tokens, 8);
+    assert_eq!(core.state.requests[&short].num_computed_tokens, 1);
+
+    // Budget equals the next snapshot-aligned prefill chunk (8 tokens),
+    // exhausting remaining_budget before visiting the trailing decode request.
+    core.args.max_num_batched_tokens = Some(8);
+    let status = core.adp_balance_status(pass.end_ms);
+    assert!(status.has_ctx_work);
+    assert!(status.has_gen_requests);
+}
+
+#[test]
+fn trtllm_hybrid_intermediate_promotion_reserves_verification_width_slots() {
+    let mut args = trtllm_hybrid_args(32, 6);
+    args.aic_nextn = Some(2);
+    let mut core = VllmCore::new(args);
+    let first = hybrid_submit(&mut core, 820_041, vec![1; 4], 4);
+    let second = hybrid_submit(&mut core, 820_042, vec![2; 4], 4);
+    let pass = hybrid_step(&mut core);
+    assert_eq!(
+        pass.admissions.iter().map(|a| a.uuid).collect::<Vec<_>>(),
+        [first]
+    );
+    assert_eq!(core.state.requests[&second].status, RequestStatus::Waiting);
+
+    let mut args = trtllm_hybrid_args(32, 8);
+    args.aic_nextn = Some(2);
+    let mut core = VllmCore::new(args);
+    let first = hybrid_submit(&mut core, 820_043, vec![1; 4], 4);
+    let second = hybrid_submit(&mut core, 820_044, vec![2; 4], 4);
+    let pass = hybrid_step(&mut core);
+    let admitted = pass.admissions.iter().map(|a| a.uuid).collect::<Vec<_>>();
+    assert_eq!(admitted.len(), 2);
+    assert!(admitted.contains(&first));
+    assert!(admitted.contains(&second));
+
+    let mut args = trtllm_hybrid_args(32, 2);
+    args.aic_nextn = Some(2);
+    args.trtllm_hybrid_snapshots
+        .as_mut()
+        .unwrap()
+        .spec_state_mode = crate::engine::SpecStateMode::StateReplay;
+    let mut core = VllmCore::new(args);
+    let first = hybrid_submit(&mut core, 820_045, vec![1; 4], 4);
+    let second = hybrid_submit(&mut core, 820_046, vec![2; 4], 4);
+    let pass = hybrid_step(&mut core);
+    let admitted = pass.admissions.iter().map(|a| a.uuid).collect::<Vec<_>>();
+    assert_eq!(admitted.len(), 2);
+    assert!(admitted.contains(&first));
+    assert!(admitted.contains(&second));
+}
+
+#[test]
+fn trtllm_hybrid_periodic_snapshots_bound_chunks_and_prune_evictions() {
+    let mut core = VllmCore::new(trtllm_hybrid_args(32, 3));
+    let first = hybrid_submit(&mut core, 820_011, (0..20).collect(), 0);
+    hybrid_step(&mut core);
+    assert_eq!(core.state.requests[&first].num_computed_tokens, 8);
+    hybrid_step(&mut core);
+    assert_eq!(core.state.requests[&first].num_computed_tokens, 16);
+    hybrid_step(&mut core);
+    assert!(!core.state.requests.contains_key(&first));
+
+    let long = hybrid_submit(&mut core, 820_012, (0..20).chain(100..104).collect(), 1);
+    let pass = hybrid_step(&mut core);
+    assert_eq!(
+        pass.admissions
+            .iter()
+            .find(|a| a.uuid == long)
+            .unwrap()
+            .reused_input_tokens,
+        20
+    );
+    let short = hybrid_submit(&mut core, 820_013, (0..8).chain(200..216).collect(), 1);
+    let pass = hybrid_step(&mut core);
+    assert_eq!(
+        pass.admissions
+            .iter()
+            .find(|a| a.uuid == short)
+            .unwrap()
+            .reused_input_tokens,
+        0
+    );
+}
+
+#[test]
+fn trtllm_hybrid_branch_snapshot_stops_at_attention_junction() {
+    let mut core = VllmCore::new(trtllm_hybrid_args(32, 5));
+    hybrid_submit(&mut core, 820_021, (0..20).collect(), 0);
+    for _ in 0..3 {
+        hybrid_step(&mut core);
+    }
+    let branch = hybrid_submit(&mut core, 820_022, (0..12).chain(100..108).collect(), 1);
+    let pass = hybrid_step(&mut core);
+    assert_eq!(
+        pass.admissions
+            .iter()
+            .find(|a| a.uuid == branch)
+            .unwrap()
+            .reused_input_tokens,
+        8
+    );
+    assert_eq!(core.state.requests[&branch].num_computed_tokens, 12);
+    let sibling = hybrid_submit(&mut core, 820_023, (0..12).chain(200..208).collect(), 1);
+    let pass = hybrid_step(&mut core);
+    assert_eq!(
+        pass.admissions
+            .iter()
+            .find(|a| a.uuid == sibling)
+            .unwrap()
+            .reused_input_tokens,
+        12
+    );
+}
+
+#[test]
+fn trtllm_hybrid_default_snapshots_chunk_at_junction_and_ignore_when_prefix_cache_off() {
+    let mut args = trtllm_hybrid_args(32, 5);
+    args.trtllm_hybrid_snapshots = None;
+    let mut core = VllmCore::new(args);
+    hybrid_submit(&mut core, 820_031, (0..20).collect(), 0);
+    for _ in 0..3 {
+        hybrid_step(&mut core);
+    }
+    let branch = hybrid_submit(&mut core, 820_032, (0..12).chain(100..108).collect(), 1);
+    hybrid_step(&mut core);
+    assert_eq!(core.state.requests[&branch].num_computed_tokens, 12);
+    let sibling = hybrid_submit(&mut core, 820_033, (0..12).chain(200..208).collect(), 1);
+    let pass = hybrid_step(&mut core);
+    assert_eq!(
+        pass.admissions
+            .iter()
+            .find(|a| a.uuid == sibling)
+            .unwrap()
+            .reused_input_tokens,
+        12
+    );
+
+    let mut nocache = trtllm_hybrid_args(32, 5);
+    nocache.enable_prefix_caching = false;
+    let mut core = VllmCore::new(nocache);
+    let req = hybrid_submit(&mut core, 820_034, (0..20).collect(), 2);
+    hybrid_step(&mut core);
+    assert_eq!(core.state.requests[&req].num_computed_tokens, 20);
+}
+
+#[test]
+fn trtllm_hybrid_rejects_empty_prompt_and_duplicate_deferred_free_uuid() {
+    let mut core = VllmCore::new(trtllm_hybrid_args(16, 4));
+    let empty = hybrid_submit(&mut core, 820_090, Vec::new(), 1);
+    let pass = hybrid_step(&mut core);
+    assert!(pass.admissions.is_empty());
+    assert!(!core.state.requests.contains_key(&empty));
+
+    // Async scheduling (`max_concurrent_batches = 2`) defers freeing a finished
+    // request until the next pass. Reusing its UUID while still in
+    // `finished_in_flight` must be rejected by `SubmitRequest`.
+    let mut async_args = trtllm_hybrid_args(16, 4);
+    async_args.max_concurrent_batches = 2;
+    let mut core = VllmCore::new(async_args);
+    let id = hybrid_submit(&mut core, 820_091, (0..8).collect(), 1);
+    let _ = core.try_execute_hidden_pass(0.0).unwrap();
+    let reused = core.apply_command(SchedulerCommand::Submit(DirectRequest {
+        uuid: Some(id),
+        tokens: (0..8).collect(),
+        max_output_tokens: 1,
+        ..Default::default()
+    }));
+    assert!(reused.is_err());
+}
+
+#[test]
+fn trtllm_hybrid_sparse_arena_does_not_evict_host_load_prefix() {
+    // Tight G1 pool (5 blocks): 1 block stays in G1 prefix, 2 blocks are
+    // restored from G2, the boundary's last block recomputes, and 1 block is
+    // reserved for the sparse KV arena.
+    // Reserving the arena before `start_load` would evict the 1-block G1 prefix
+    // and panic `reserve_exact_prefix`.
+    let mut args = trtllm_hybrid_args(5, 8);
+    // Snapshot every block so the three-block lookup boundary has its state;
+    // the default eight-token interval would stop the restore at block 1.
+    args.trtllm_hybrid_snapshots
+        .as_mut()
+        .unwrap()
+        .periodic_snapshot_interval = Some(4);
+    args.native_host_offload = Some(
+        crate::engine::NativeHostOffloadConfig::new(32)
+            .with_connector(crate::engine::G2Connector::TrtllmKvcmV2)
+            .with_bandwidths(0.0, 0.0),
+    );
+    args.trtllm_sparse_kv_offload = Some(crate::engine::SparseKvOffloadConfig {
+        host_history_blocks: 16,
+        arena_blocks_per_request: 1,
+    });
+    let mut core = VllmCore::new(args);
+
+    #[derive(Default)]
+    struct LoadCapture(std::sync::Mutex<Vec<(Uuid, Vec<crate::engine::HostBlockKey>)>>);
+    impl crate::engine::HostOffloadObserver for LoadCapture {
+        fn record(&self, observation: crate::engine::HostOffloadObservation<'_>) {
+            if let crate::engine::HostOffloadObservationData::LoadQueued { blocks, .. } =
+                observation.event
+            {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((observation.request_id, blocks.to_vec()));
+            }
+        }
+    }
+    let loads = std::sync::Arc::new(LoadCapture::default());
+    core.set_host_offload_observer(loads.clone());
+
+    let mut now_ms = 0.0;
+    let mut step = |core: &mut VllmCore| {
+        let result = core.try_execute_hidden_pass(now_ms).unwrap();
+        now_ms = result.end_ms;
+        core.complete_engine_boundary(now_ms);
+        result
+    };
+    let seed_tokens = (0..16).collect::<Vec<_>>();
+    let seed = hybrid_submit(&mut core, 820_092, seed_tokens.clone(), 0);
+    for _ in 0..8 {
+        if !core.state.requests.contains_key(&seed) {
+            break;
+        }
+        step(&mut core);
+    }
+    // Evict blocks 1..3 of seed from G1 while keeping block 0 in G1.
+    let filler_tokens = (0..4).chain(100..112).collect::<Vec<_>>();
+    let filler = hybrid_submit(&mut core, 820_093, filler_tokens, 0);
+    for _ in 0..8 {
+        if !core.state.requests.contains_key(&filler) {
+            break;
+        }
+        step(&mut core);
+    }
+    // A 16-token follow-up has a `(16 - 1) / 4 == 3`-block lookup boundary:
+    // block 0 comes from G1 and exactly blocks 1..2 are restored from G2.
+    let follow = hybrid_submit(&mut core, 820_094, seed_tokens.clone(), 0);
+    let mut admission = None;
+    for _ in 0..12 {
+        let pass = step(&mut core);
+        if let Some(found) = pass.admissions.into_iter().find(|a| a.uuid == follow) {
+            admission = Some(found);
+        }
+        if !core.state.requests.contains_key(&follow) {
+            break;
+        }
+    }
+    let admission = admission.expect("follow-up admitted with host reuse");
+    assert_eq!(admission.reused_input_tokens, 12);
+    let attribution = admission.cache_tier_attribution.unwrap();
+    assert_eq!(attribution.g1_reused_input_tokens, 4);
+    assert_eq!(attribution.host_reused_input_tokens, 8);
+
+    let sequence_hashes = compute_seq_hash_for_block(&compute_block_hash_for_seq(&seed_tokens, 4));
+    let loaded = &loads.0.lock().unwrap();
+    let load = loaded
+        .iter()
+        .find(|(uuid, _)| *uuid == follow)
+        .expect("follow-up queued a host load");
+    let restored = sequence_hashes[1..3]
+        .iter()
+        .filter(|hash| load.1.iter().any(|key| key.sequence_hash() == **hash))
+        .count();
+    assert_eq!(restored, 2);
+    assert!(
+        !load
+            .1
+            .iter()
+            .any(|key| key.sequence_hash() == sequence_hashes[0])
+    );
+    assert!(
+        !load
+            .1
+            .iter()
+            .any(|key| key.sequence_hash() == sequence_hashes[3])
+    );
+    assert!(!core.state.requests.contains_key(&follow));
+}
+
+#[test]
+fn trtllm_hybrid_host_restores_attention_and_snapshot_together() {
+    let mut args = trtllm_hybrid_args(4, 4);
+    args.native_host_offload = Some(
+        crate::engine::NativeHostOffloadConfig::new(32)
+            .with_connector(crate::engine::G2Connector::TrtllmKvcmV2)
+            .with_bandwidths(0.0, 0.0),
+    );
+    let mut core = VllmCore::new(args);
+    let mut now_ms = 0.0;
+    let mut step = |core: &mut VllmCore| {
+        let result = core.try_execute_hidden_pass(now_ms).unwrap();
+        now_ms = result.end_ms;
+        core.complete_engine_boundary(now_ms);
+        result
+    };
+    let seed = hybrid_submit(&mut core, 820_031, (0..12).collect(), 0);
+    for _ in 0..8 {
+        if !core.state.requests.contains_key(&seed) {
+            break;
+        }
+        step(&mut core);
+    }
+    assert!(!core.state.requests.contains_key(&seed));
+    let pressure = hybrid_submit(&mut core, 820_032, (100..112).collect(), 0);
+    for _ in 0..8 {
+        if !core.state.requests.contains_key(&pressure) {
+            break;
+        }
+        step(&mut core);
+    }
+    assert!(!core.state.requests.contains_key(&pressure));
+    let restored = hybrid_submit(&mut core, 820_033, (0..12).collect(), 1);
+    let mut admission = None;
+    for _ in 0..8 {
+        let pass = step(&mut core);
+        if let Some(found) = pass.admissions.into_iter().find(|a| a.uuid == restored) {
+            admission = Some(found);
+            break;
+        }
+    }
+    let admission = admission.expect("request restored from G2");
+    assert_eq!(admission.reused_input_tokens, 8);
+    assert!(
+        admission
+            .cache_tier_attribution
+            .is_some_and(|tier| tier.host_reused_input_tokens == 8)
+    );
+}
+
+#[rstest]
+#[case::host_history(20, 3, 1)]
+#[case::gpu_arena(5, 20, 1)]
+fn trtllm_sparse_admission_waits_fifo_and_cancel_releases(
+    #[case] gpu: usize,
+    #[case] history: usize,
+    #[case] arena: usize,
+) {
+    let mut core = sparse_core(gpu, history, arena);
+    let first = Uuid::from_u128(810_001);
+    let second = Uuid::from_u128(810_002);
+    core.receive(sparse_request(first.as_u128(), 4));
+    core.receive(sparse_request(second.as_u128(), 4));
+    let step = core.try_execute_hidden_pass(0.0).unwrap();
+    assert_eq!(
+        step.admissions
+            .iter()
+            .map(|entry| entry.uuid)
+            .collect::<Vec<_>>(),
+        [first]
+    );
+    assert_eq!(core.state.requests[&second].status, RequestStatus::Waiting);
+    assert_eq!(core.mocker_metrics().active_decode_blocks, 2);
+    core.apply_command(SchedulerCommand::CancelRequest { request_id: first })
+        .unwrap();
+    let step = core.try_execute_hidden_pass(0.0).unwrap();
+    assert_eq!(
+        step.admissions
+            .iter()
+            .map(|entry| entry.uuid)
+            .collect::<Vec<_>>(),
+        [second]
+    );
+}
+
+#[test]
+fn trtllm_sparse_completion_releases_history_and_rejects_oversize() {
+    let mut core = sparse_core(20, 2, 1);
+    let first = Uuid::from_u128(810_011);
+    let second = Uuid::from_u128(810_012);
+    core.receive(sparse_request(first.as_u128(), 1));
+    core.receive(sparse_request(second.as_u128(), 1));
+    let first_step = core.try_execute_hidden_pass(0.0).unwrap();
+    assert_eq!(
+        first_step
+            .admissions
+            .iter()
+            .map(|entry| entry.uuid)
+            .collect::<Vec<_>>(),
+        [first]
+    );
+    assert!(
+        first_step
+            .output_signals
+            .iter()
+            .any(|signal| signal.uuid == first && signal.completed)
+    );
+    let second_step = core.try_execute_hidden_pass(0.0).unwrap();
+    assert_eq!(
+        second_step
+            .admissions
+            .iter()
+            .map(|entry| entry.uuid)
+            .collect::<Vec<_>>(),
+        [second]
+    );
+
+    let oversized = Uuid::from_u128(810_013);
+    core.receive(sparse_request(oversized.as_u128(), 9));
+    let step = core.try_execute_hidden_pass(0.0).unwrap();
+    assert!(
+        step.output_signals
+            .iter()
+            .any(|signal| signal.uuid == oversized && signal.rejected)
+    );
+}
+
+#[test]
+fn trtllm_sparse_destination_reservations_release_on_cancel() {
+    let mut args = make_args_for_engine(EngineType::Trtllm);
+    args.worker_type = crate::engine::common::protocols::WorkerType::Decode;
+    args.num_gpu_blocks = 20;
+    args.trtllm_sparse_kv_offload = Some(crate::engine::SparseKvOffloadConfig {
+        host_history_blocks: 3,
+        arena_blocks_per_request: 1,
+    });
+    let mut core = VllmCore::new(args);
+    let reserve = |id| SchedulerCommand::ReserveDestination {
+        handoff_id: HandoffId::from(Uuid::from_u128(id + 100)),
+        request: sparse_request(id, 4),
+    };
+    let first = core.apply_command_effects(reserve(810_021), true).unwrap();
+    assert!(
+        first
+            .lifecycle_events
+            .iter()
+            .any(|event| matches!(event, SchedulerLifecycleEvent::DestinationReserved { .. }))
+    );
+    let second = core.apply_command_effects(reserve(810_022), true).unwrap();
+    assert!(second.lifecycle_events.is_empty());
+    let cancelled = core
+        .apply_command_effects(
+            SchedulerCommand::CancelDestination {
+                handoff_id: HandoffId::from(Uuid::from_u128(810_121)),
+            },
+            true,
+        )
+        .unwrap();
+    assert!(cancelled.lifecycle_events.iter().any(|event| matches!(event, SchedulerLifecycleEvent::DestinationReserved { request_id, .. } if *request_id == Uuid::from_u128(810_022))));
+}
+
+#[test]
+fn trtllm_sparse_held_source_releases_history_after_handoff() {
+    let mut core = sparse_core(20, 2, 1);
+    core.args.worker_type = crate::engine::common::protocols::WorkerType::Prefill;
+    let handoff_id = HandoffId::from(Uuid::from_u128(810_131));
+    core.apply_command(SchedulerCommand::SubmitHandoffPrefill {
+        handoff_id,
+        request: sparse_request(810_031, 1),
+    })
+    .unwrap();
+    let first = core.try_execute_hidden_pass(0.0).unwrap();
+    assert!(first.lifecycle_events.iter().any(|event| matches!(event, SchedulerLifecycleEvent::SourceHeld { handoff_id: id, .. } if *id == handoff_id)));
+    let second = Uuid::from_u128(810_032);
+    core.receive(sparse_request(second.as_u128(), 1));
+    let waiting = core.try_execute_hidden_pass(0.0).unwrap();
+    assert!(waiting.admissions.is_empty());
+    core.apply_command(SchedulerCommand::ReleaseSource { handoff_id })
+        .unwrap();
+    let resumed = core.try_execute_hidden_pass(0.0).unwrap();
+    assert_eq!(
+        resumed
+            .admissions
+            .iter()
+            .map(|entry| entry.uuid)
+            .collect::<Vec<_>>(),
+        [second]
+    );
 }
 
 #[test]
@@ -470,6 +1177,45 @@ fn zero_output_request_completes_after_prefill(#[case] engine_type: EngineType) 
 }
 
 #[test]
+fn trtllm_eager_prefill_sync_is_charged_once_only_for_large_chunks() {
+    for (prompts, expected) in [(vec![129], 2.5), (vec![128], 0.0), (vec![80, 80], 0.0)] {
+        let mut durations = Vec::new();
+        for overhead in [0.0, 2.5] {
+            let mut core = VllmCore::new(
+                MockEngineArgs::builder()
+                    .engine_type(EngineType::Trtllm)
+                    .block_size(4)
+                    .num_gpu_blocks(128)
+                    .max_num_batched_tokens(Some(256))
+                    .max_num_seqs(Some(2))
+                    .enable_prefix_caching(false)
+                    .trtllm_hybrid_snapshots(Some(crate::engine::TrtllmHybridSnapshotConfig {
+                        prefill_eager_sync_overhead_ms: overhead,
+                        ..Default::default()
+                    }))
+                    .speedup_ratio(0.0)
+                    .build()
+                    .unwrap(),
+            );
+            for (id, &prompt) in prompts.iter().enumerate() {
+                core.receive(DirectRequest {
+                    uuid: Some(Uuid::from_u128(id as u128 + 1)),
+                    tokens: vec![1; prompt],
+                    max_output_tokens: 2,
+                    ..Default::default()
+                });
+            }
+            let mut collector = crate::engine::trace::TraceCollector::default();
+            let prefill = core.execute_pass(&mut collector, 0.0);
+            let decode = core.execute_pass(&mut collector, prefill.end_ms);
+            durations.push((prefill.end_ms, decode.end_ms - prefill.end_ms));
+        }
+        assert!((durations[1].0 - durations[0].0 - expected).abs() < 1e-9);
+        assert!((durations[1].1 - durations[0].1).abs() < 1e-9);
+    }
+}
+
+#[test]
 fn fully_cached_zero_output_request_is_not_decode_fpm_work() {
     let mut core = VllmCore::new(prefix_cache_args());
     let tokens = vec![1, 2, 3, 4];
@@ -689,26 +1435,93 @@ mod speculative_scheduling {
         })
     }
 
+    /// Both engines sample the first token from the last prompt chunk and
+    /// price no decode forward for it. TensorRT-LLM's one-model MTP heads
+    /// draft in that forward, so the next pass verifies a full round.
     #[rstest]
-    #[case::vllm(EngineType::Vllm, 1, 7.0)]
-    #[case::trtllm_unchanged(EngineType::Trtllm, 4, 18.0)]
-    fn first_prefill_has_no_drafts_and_no_extra_vllm_forward(
-        #[case] engine: EngineType,
-        #[case] output: usize,
-        #[case] expected_ms: f64,
-    ) {
+    #[case::vllm(EngineType::Vllm)]
+    #[case::trtllm(EngineType::Trtllm)]
+    fn first_prefill_has_no_drafts_and_no_extra_forward(#[case] engine: EngineType) {
         let mut core = core(engine);
         let timing = attach_probe(&mut core);
         submit(&mut core, 1, 4, 12);
         let mut collector = crate::engine::trace::TraceCollector::default();
         let first = core.execute_pass(&mut collector, 0.0);
-        assert_eq!(first.output_signals.len(), output);
-        assert_eq!(first.end_ms, expected_ms);
-        let calls = usize::from(engine == EngineType::Trtllm);
-        assert_eq!(timing.0.lock().unwrap().len(), calls);
+        assert_eq!(first.output_signals.len(), 1);
+        assert_eq!(first.end_ms, 7.0);
+        assert!(timing.0.lock().unwrap().is_empty());
         let second = core.execute_pass(&mut collector, first.end_ms);
         assert_eq!(second.output_signals.len(), 4);
         assert_eq!(second.end_ms - first.end_ms, 11.0);
+    }
+
+    /// TensorRT-LLM charges `1 + nextn` budget tokens per generation request
+    /// and gives the rest to context chunks.
+    #[test]
+    fn trtllm_drafts_spend_the_token_budget_before_context_chunks() {
+        let mut core = core(EngineType::Trtllm);
+        let decode = submit(&mut core, 1, 4, 12);
+        let mut collector = crate::engine::trace::TraceCollector::default();
+        let first = core.execute_pass(&mut collector, 0.0);
+        assert_eq!(first.output_signals.len(), 1);
+        let prefill = submit(&mut core, 2, 20, 8);
+        let pass = core.execute_pass(&mut collector, first.end_ms);
+        // 16 tokens: 4 for the verification round, 12 for the new prompt.
+        assert_eq!(core.state.requests[&prefill].num_computed_tokens, 12);
+        assert!(
+            pass.output_signals
+                .iter()
+                .all(|signal| signal.uuid == decode)
+        );
+        assert_eq!(pass.output_signals.len(), 4);
+    }
+
+    /// A round that does not fit whole stops TensorRT-LLM's generation phase
+    /// instead of running with fewer drafts.
+    #[test]
+    fn trtllm_round_that_does_not_fit_waits_for_the_next_pass() {
+        let mut core = core(EngineType::Trtllm);
+        let first = submit(&mut core, 1, 4, 12);
+        let second = submit(&mut core, 2, 4, 12);
+        let mut collector = crate::engine::trace::TraceCollector::default();
+        let pass = core.execute_pass(&mut collector, 0.0);
+        assert_eq!(pass.output_signals.len(), 2);
+        core.args.max_num_batched_tokens = Some(6);
+        let pass = core.execute_pass(&mut collector, pass.end_ms);
+        assert!(
+            pass.output_signals
+                .iter()
+                .all(|signal| signal.uuid == first)
+        );
+        assert_eq!(pass.output_signals.len(), 4);
+        assert_eq!(pass.fpm.unwrap().num_decode_requests, 1);
+        assert_eq!(core.state.requests[&second].sequence.generated_tokens(), 1);
+    }
+
+    /// TensorRT-LLM's stop ends only the generation phase: a prompt already
+    /// in progress still takes the budget left (`scheduler_v2.py`).
+    #[test]
+    fn trtllm_round_that_does_not_fit_leaves_the_budget_to_context_chunks() {
+        let mut core = core(EngineType::Trtllm);
+        let first = submit(&mut core, 1, 4, 12);
+        let second = submit(&mut core, 2, 4, 12);
+        let chunked = submit(&mut core, 3, 30, 4);
+        let mut collector = crate::engine::trace::TraceCollector::default();
+        let pass = core.execute_pass(&mut collector, 0.0);
+        assert_eq!(pass.output_signals.len(), 2);
+        assert_eq!(core.state.requests[&chunked].num_computed_tokens, 8);
+        core.args.max_num_batched_tokens = Some(6);
+        let pass = core.execute_pass(&mut collector, pass.end_ms);
+        // 6 tokens: 4 for the first round; the second round does not fit,
+        // and the in-progress prompt takes the 2 left.
+        assert!(
+            pass.output_signals
+                .iter()
+                .all(|signal| signal.uuid == first)
+        );
+        assert_eq!(pass.output_signals.len(), 4);
+        assert_eq!(core.state.requests[&second].sequence.generated_tokens(), 1);
+        assert_eq!(core.state.requests[&chunked].num_computed_tokens, 10);
     }
 
     #[rstest]
@@ -964,6 +1777,7 @@ mod speculative_scheduling {
                 .kv_cache_bytes_per_token(Some(16))
                 .state_cache(Some(crate::engine::StateCacheConfig {
                     bytes_per_request: 16,
+                    max_state_slots: None,
                     sliding_window: None,
                     num_speculative_states: None,
                     prefill_checkpoint: false,
@@ -1280,6 +2094,25 @@ mod async_scheduling_admission {
         core_with_cache(max_concurrent_batches, 64, false)
     }
 
+    /// A TensorRT-LLM rank: with the overlap scheduler on, `EngineConfig`
+    /// gives it two committed batches, as vLLM async scheduling does.
+    fn trtllm_core(max_concurrent_batches: usize, num_gpu_blocks: usize) -> VllmCore {
+        VllmCore::new(
+            MockEngineArgs::builder()
+                .engine_type(EngineType::Trtllm)
+                .block_size(4)
+                .num_gpu_blocks(num_gpu_blocks)
+                .max_num_batched_tokens(Some(64))
+                .max_num_seqs(Some(8))
+                .enable_chunked_prefill(true)
+                .enable_prefix_caching(false)
+                .speedup_ratio(0.0)
+                .max_concurrent_batches(max_concurrent_batches)
+                .build()
+                .unwrap(),
+        )
+    }
+
     /// `num_gpu_blocks` 4-token blocks, with or without a CPU tier.
     fn core_with_cache(
         max_concurrent_batches: usize,
@@ -1374,6 +2207,64 @@ mod async_scheduling_admission {
         let mut core = engine_after_first_pass(2, 32);
         let arrival = arrive(&mut core, 2, 4, pass_in_flight);
         assert_eq!(passes_before_admission(&mut core, &[arrival]), [skipped]);
+    }
+
+    /// TensorRT-LLM's overlap scheduler fetches new requests at the head of
+    /// an iteration, which runs while the previous pass is on the GPU: a
+    /// request that arrives during pass k joins pass k+2, and a closed-loop
+    /// replacement for a request that pass k finished, sent once iteration
+    /// k+1 returns it, joins pass k+3. Without the overlap scheduler it joins
+    /// the next pass.
+    #[rstest]
+    #[case::overlap_mid_pass(2, true, 1)]
+    #[case::overlap_pass_boundary(2, false, 2)]
+    #[case::serial_mid_pass(1, true, 0)]
+    #[case::serial_pass_boundary(1, false, 0)]
+    fn trtllm_overlap_scheduler_admits_an_arrival_after_the_committed_pass(
+        #[case] max_concurrent_batches: usize,
+        #[case] pass_in_flight: bool,
+        #[case] skipped: usize,
+    ) {
+        let mut core = trtllm_core(max_concurrent_batches, 64);
+        let running = arrive(&mut core, 1, 32, false);
+        assert_eq!(pass(&mut core), [running]);
+        let arrival = arrive(&mut core, 2, 4, pass_in_flight);
+        assert_eq!(passes_before_admission(&mut core, &[arrival]), [skipped]);
+    }
+
+    /// The pass that admits W on a TensorRT-LLM rank whose seven blocks hold
+    /// X and R to completion. W arrives while pass 0 runs and fits only once
+    /// R, which finishes in pass 1, has freed its blocks.
+    fn trtllm_pass_admitting_w(max_concurrent_batches: usize) -> usize {
+        let mut core = trtllm_core(max_concurrent_batches, 7);
+        let mut now = 0.0;
+        arrive_with_prompt(&mut core, 1, 4, 12, false);
+        let r = arrive_with_prompt(&mut core, 2, 8, 2, false);
+        assert_eq!(step(&mut core, &mut now).admissions.len(), 2);
+        let w = arrive_with_prompt(&mut core, 3, 8, 4, true);
+        let finished = step(&mut core, &mut now);
+        assert!(
+            finished
+                .output_signals
+                .iter()
+                .any(|signal| signal.uuid == r && signal.completed)
+        );
+        (2..8)
+            .find(|_| {
+                step(&mut core, &mut now)
+                    .admissions
+                    .iter()
+                    .any(|admission| admission.uuid == w)
+            })
+            .expect("W is admitted")
+    }
+
+    #[test]
+    fn trtllm_overlap_frees_a_finished_request_for_pass_k_plus_2() {
+        // The overlap loop terminates a request in `_process_previous_batch`
+        // of the next iteration, after that iteration has scheduled its batch.
+        assert_eq!(trtllm_pass_admitting_w(1), 2);
+        assert_eq!(trtllm_pass_admitting_w(2), 3);
     }
 
     /// A preempted request was admitted long ago: it resumes at the next pass
@@ -2327,6 +3218,38 @@ mod destination_lifecycle {
             .unwrap();
     }
 
+    #[test]
+    fn trtllm_generation_stop_defers_an_activated_decode_handoff() {
+        let mut args = destination_args(EngineType::Trtllm, 64);
+        args.max_num_batched_tokens = Some(4);
+        args.max_num_seqs = Some(3);
+        args.aic_nextn = Some(2);
+        args.aic_nextn_accept_rates = Some("1,1".into());
+        let mut core = VllmCore::new(args);
+        let first = reserve(&mut core, 1, 4, 6);
+        let second = reserve(&mut core, 2, 4, 6);
+        activate(&mut core, first);
+        activate(&mut core, second);
+        let initial = execute(&mut core, 0.0);
+        assert_eq!(initial.admissions.len(), 2);
+
+        let third = reserve(&mut core, 3, 4, 12);
+        activate(&mut core, third);
+        let pass = execute(&mut core, initial.end_ms);
+        assert_eq!(pass.fpm.unwrap().num_decode_requests, 1);
+        assert_eq!(pass.output_signals.len(), 3);
+        assert!(
+            pass.output_signals
+                .iter()
+                .all(|signal| signal.uuid == Uuid::from_u128(1))
+        );
+        assert!(pass.admissions.is_empty());
+
+        let retry = execute(&mut core, pass.end_ms);
+        assert_eq!(retry.admissions.len(), 1);
+        assert_eq!(retry.admissions[0].uuid, Uuid::from_u128(3));
+    }
+
     /// vLLM schedules `skipped_waiting`, the requests that received remote
     /// KV, before `waiting`, where a preempted request waits. It resumes a
     /// request only with room for its next token, which speculative emission
@@ -2893,6 +3816,61 @@ mod core_behavior {
 
         assert!(signal.completed);
         assert_eq!(signal.handoff_delay_ms, Some(8.0));
+    }
+
+    #[test]
+    fn trtllm_prefill_handoff_includes_recurrent_state_bytes() {
+        let args = MockEngineArgs::builder()
+            .engine_type(EngineType::Trtllm)
+            .block_size(4)
+            .num_gpu_blocks(8)
+            .max_num_batched_tokens(Some(8))
+            .max_num_seqs(Some(1))
+            .enable_chunked_prefill(true)
+            .enable_prefix_caching(false)
+            .worker_type(crate::engine::common::protocols::WorkerType::Prefill)
+            .kv_transfer_bandwidth(Some(1.0))
+            .kv_transfer_bytes_per_token(Some(1_000_000))
+            .kv_cache_bytes_per_token(Some(1_000_000))
+            .state_cache(Some(crate::engine::StateCacheConfig {
+                bytes_per_request: 2_000_000,
+                max_state_slots: None,
+                sliding_window: None,
+                num_speculative_states: None,
+                prefill_checkpoint: false,
+                junction_checkpoints: false,
+            }))
+            .speedup_ratio(0.0)
+            .build()
+            .unwrap();
+        let mut core = VllmCore::new(args);
+        core.apply_command(SchedulerCommand::SubmitHandoffPrefill {
+            handoff_id: HandoffId::from(Uuid::from_u128(84)),
+            request: DirectRequest {
+                tokens: vec![1; 8],
+                max_output_tokens: 1,
+                uuid: Some(Uuid::from_u128(83)),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+
+        let mut collector = crate::engine::trace::TraceCollector::default();
+        let pass = core.execute_pass(&mut collector, 0.0);
+        let timing = pass
+            .lifecycle_events
+            .iter()
+            .find_map(|event| match event {
+                SchedulerLifecycleEvent::SourceHeld {
+                    transfer_timing, ..
+                } => Some(transfer_timing),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(timing.full_prompt_tokens, 8);
+        assert_eq!(timing.kv_bytes_per_token, Some(1_000_000));
+        assert_eq!(timing.state_bytes, 2_000_000);
+        assert_eq!(timing.full_prompt_delay_ms(), Some(10.0));
     }
 
     /// A prefill worker's first token comes from its prefill forward, so its
@@ -3950,6 +4928,545 @@ mod forward_pass_metrics {
             victim_signals[1..]
                 .iter()
                 .all(|signal| signal.cached_tokens.is_none())
+        );
+    }
+}
+
+mod kv_connector {
+    use std::sync::Arc;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::engine::CacheTierAttribution;
+    use crate::engine::external_kv_connector::tests::{scripted, worker};
+    use crate::engine::external_kv_connector::{KvConnector, KvConnectorConfig};
+    use crate::engine::scheduler::EnginePassResult;
+
+    fn request(id: u128, tokens: Vec<u32>, max_output_tokens: usize) -> DirectRequest {
+        DirectRequest {
+            uuid: Some(Uuid::from_u128(id)),
+            tokens,
+            max_output_tokens,
+            ..Default::default()
+        }
+    }
+
+    /// Six four-token blocks and a 22-token budget, behind `connector`.
+    fn six_block_core(connector: &Arc<KvConnector>) -> VllmCore {
+        let mut args = prefix_cache_args();
+        args.num_gpu_blocks = 6;
+        args.max_num_batched_tokens = Some(22);
+        let mut core = VllmCore::new(args);
+        core.set_kv_connector(connector.clone());
+        core
+    }
+
+    /// One pass and its step's loads and saves, in the pass driver's order.
+    fn pass(core: &mut VllmCore, connector: &KvConnector) -> EnginePassResult {
+        let pass = core.try_execute_hidden_pass(0.0).unwrap();
+        assert!(connector.has_step().unwrap() && connector.start_load().unwrap());
+        connector.wait_for_save().unwrap();
+        pass
+    }
+
+    #[test]
+    fn a_failed_lookup_fails_the_pass() {
+        let (connector, _peer) = scripted(30_000, |message| {
+            Some(if message["op"] == "lookup" {
+                json!({"error": "store unreachable"})
+            } else {
+                json!({"ok": true, "v": 1})
+            })
+        });
+        let mut core = six_block_core(&connector.unwrap());
+        let a = core.receive(request(1, (0..8).collect(), 1));
+        let error = core.try_execute_hidden_pass(0.0).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("store unreachable"),
+            "{error:#}"
+        );
+        // The pass stopped at the lookup: the request was not admitted as a miss.
+        assert_eq!(core.state().requests[&a].sequence.num_allocated_tokens(), 0);
+    }
+
+    #[test]
+    fn a_deferred_completion_keeps_its_connector_request_id_reserved() {
+        let mut args = prefix_cache_args();
+        args.max_concurrent_batches = 2;
+        let mut core = VllmCore::new(args);
+        let (connector, peer) = worker(|_| 0);
+        core.set_kv_connector(connector.clone());
+        let id = core.receive(request(1, (0..8).collect(), 1));
+        pass(&mut core, &connector);
+        assert!(!core.state().requests.contains_key(&id));
+
+        let blocks = core.kv_manager.num_active_blocks();
+        assert!(blocks > 0, "completed request still holds its deferred KV");
+        let error = core
+            .apply_command(SchedulerCommand::Submit(request(
+                1,
+                (100..108).collect(),
+                1,
+            )))
+            .unwrap_err();
+        assert!(error.to_string().contains("already active"), "{error:#}");
+        assert!(!core.state().requests.contains_key(&id));
+        assert_eq!(core.kv_manager.num_active_blocks(), blocks);
+
+        // Rejection sends no request to the worker and leaves valid work usable.
+        let next = core.receive(request(2, (200..208).collect(), 1));
+        let result = pass(&mut core, &connector);
+        assert_eq!(result.output_signals.len(), 1);
+        assert_eq!(result.output_signals[0].uuid, next);
+        assert!(result.output_signals[0].completed);
+        core.try_execute_hidden_pass(0.0).unwrap();
+        assert_eq!(core.kv_manager.num_active_blocks(), 0);
+        connector.close().unwrap();
+        drop((core, connector));
+        let registered: Vec<_> = peer
+            .join()
+            .unwrap()
+            .into_iter()
+            .filter(|message| message["op"] == "request")
+            .map(|message| message["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(registered, [id.to_string(), Uuid::from_u128(2).to_string()]);
+    }
+
+    #[test]
+    fn a_request_the_pass_in_flight_runs_is_not_preempted() {
+        // A (8 tokens) and B (4 tokens) fill the 3 blocks in pass 0. A's next
+        // token needs a block that only preempting B frees. vLLM defers that
+        // free behind a consumer connector until pass 0 ends, so A waits one
+        // step instead.
+        let mut args = prefix_cache_args();
+        args.num_gpu_blocks = 3;
+        args.max_concurrent_batches = 2;
+        let mut core = VllmCore::new(args);
+        let (connector, _peer) = worker(|_| 0);
+        core.set_kv_connector(connector.clone());
+        core.receive(request(1, (0..8).collect(), 4));
+        core.receive(request(2, (100..104).collect(), 4));
+        let first = pass(&mut core, &connector);
+        core.complete_engine_boundary(first.end_ms);
+        let blocked = core.try_execute_hidden_pass(first.end_ms).unwrap();
+        assert!(blocked.output_signals.is_empty());
+        assert_eq!(core.state.preemptions_total, 0);
+    }
+
+    #[rstest]
+    #[case::alone(false)]
+    #[case::with_decoding_sibling(true)]
+    fn an_output_only_recompute_chunk_stays_in_flight(#[case] with_sibling: bool) {
+        let mut args = prefix_cache_args();
+        args.num_gpu_blocks = 5;
+        args.max_num_batched_tokens = Some(2);
+        args.max_num_seqs = Some(2);
+        let mut core = VllmCore::new(args);
+        let (connector, _peer) = worker(|message| {
+            if message["id"] == Uuid::from_u128(1).to_string() && message["local"] == 0 {
+                5
+            } else {
+                0
+            }
+        });
+        core.set_kv_connector(connector.clone());
+        if with_sibling {
+            core.receive(request(2, vec![100], 32));
+            pass(&mut core, &connector);
+        }
+        let a = core.receive(request(1, (300..306).collect(), 8));
+        // A knows twelve tokens, eleven computed. Preemption retains eight
+        // locally cached tokens, so its next two-token chunk is all outputs
+        // being recomputed and emits no token.
+        for _ in 0..6 {
+            core.try_execute_hidden_pass(0.0).unwrap();
+            if connector.start_load().unwrap() {
+                connector.wait_for_save().unwrap();
+            }
+        }
+        assert_eq!(core.state.requests[&a].num_computed_tokens, 11);
+        assert_eq!(core.state.requests[&a].sequence.len(), 12);
+        assert!(core.policy_preempt(0.0).is_some());
+        // B has computed seven tokens and occupies two blocks. It computes
+        // token eight beside A's readmission, then needs a third block.
+        core.args.max_num_batched_tokens = Some(if with_sibling { 3 } else { 2 });
+        core.args.max_concurrent_batches = 2;
+        let resumed = pass(&mut core, &connector);
+        assert_eq!(core.state.requests[&a].num_computed_tokens, 10);
+        assert_eq!(core.state.requests[&a].sequence.len(), 12);
+        assert!(resumed.output_signals.iter().all(|signal| signal.uuid != a));
+        if with_sibling {
+            assert_eq!(core.kv_manager.num_active_blocks(), 5);
+            core.complete_engine_boundary(resumed.end_ms);
+            let blocked = core.try_execute_hidden_pass(resumed.end_ms).unwrap();
+            assert!(blocked.output_signals.is_empty());
+            assert_eq!(core.state.preemptions_total, 1);
+        } else {
+            assert!(core.policy_preempt(0.0).is_none());
+        }
+    }
+
+    fn lookup(id: Uuid, local: usize, len: usize) -> Value {
+        json!({"op": "lookup", "id": id.to_string(), "local": local, "len": len})
+    }
+
+    fn step(new: Value, resumed: Value, running: Value, finished: Value) -> Value {
+        json!({"op": "start_load", "step": {
+            "new": new, "resumed": resumed, "running": running, "finished": finished,
+        }})
+    }
+
+    #[test]
+    fn external_tokens_take_blocks_but_no_compute_or_budget_and_are_reusable_at_once() {
+        let mut args = prefix_cache_args();
+        args.max_num_batched_tokens = Some(2);
+        let mut core = VllmCore::new(args);
+        // More than a request can take: its last token is always computed.
+        let (connector, peer) = worker(|_| 100);
+        core.set_kv_connector(connector);
+        let a = core.receive(request(1, (0..10).collect(), 2));
+        let b = core.receive(request(2, (0..10).collect(), 2));
+        core.receive(request(3, (200..204).collect(), 2));
+
+        // `a` loads nine tokens. `b` finds their two full blocks in G1 in the
+        // same pass and loads the ninth; each computes one token. That spends
+        // the budget, so the third request is not looked up.
+        let pass = core.try_execute_hidden_pass(0.0).unwrap();
+        let attribution = |g1, host| CacheTierAttribution {
+            g1_reused_input_tokens: g1,
+            host_reused_input_tokens: host,
+        };
+        let admissions: Vec<_> = pass
+            .admissions
+            .iter()
+            .map(|admission| {
+                (
+                    admission.uuid,
+                    admission.reused_input_tokens,
+                    admission.cache_tier_attribution,
+                )
+            })
+            .collect();
+        assert_eq!(
+            admissions,
+            [
+                (a, 9, Some(attribution(0, 9))),
+                (b, 9, Some(attribution(8, 1)))
+            ]
+        );
+        let fpm = pass.fpm.unwrap();
+        assert_eq!((fpm.sum_prefill_tokens, fpm.sum_prefill_kv_tokens), (2, 18));
+        let cached: Vec<_> = pass
+            .output_signals
+            .iter()
+            .map(|signal| signal.cached_tokens)
+            .collect();
+        assert_eq!(cached, [Some(9), Some(9)]);
+        // Three blocks for `a`, and the partial third block of `b`.
+        assert_eq!(core.kv_manager.num_active_blocks(), 4);
+
+        drop(core);
+        let lookups: Vec<_> = peer
+            .join()
+            .unwrap()
+            .into_iter()
+            .filter(|message| message["op"] == "lookup")
+            .collect();
+        assert_eq!(lookups, [lookup(a, 0, 10), lookup(b, 8, 10)]);
+    }
+
+    #[test]
+    fn a_throttled_attention_dp_pass_admits_a_request_whose_prefill_is_loaded() {
+        let mut args = prefix_cache_args();
+        args.prefill_schedule_interval = 2;
+        let mut core = VllmCore::new(args);
+        let a = Uuid::from_u128(2);
+        let (connector, _peer) = worker(move |message| {
+            if message["id"] == a.to_string() {
+                100
+            } else {
+                0
+            }
+        });
+        core.set_kv_connector(connector.clone());
+        core.receive(request(1, (300..304).collect(), 5));
+        core.prepare_group_pass(0, 2);
+        pass(&mut core, &connector);
+        core.receive(request(2, (0..10).collect(), 2));
+        let b = core.receive(request(3, (100..110).collect(), 2));
+
+        // Off the prefill cadence, beside a running decode: vLLM still admits
+        // a request with only its last token left to compute.
+        core.prepare_group_pass(1, 2);
+        let pass = core.try_execute_hidden_pass(0.0).unwrap();
+        let admitted: Vec<_> = pass
+            .admissions
+            .iter()
+            .map(|admission| admission.uuid)
+            .collect();
+        assert_eq!(admitted, [a]);
+        assert_eq!(core.state().requests[&b].status, RequestStatus::Waiting);
+    }
+
+    #[test]
+    fn a_waiting_request_holds_nothing_and_each_pass_leaves_its_step() {
+        let b = Uuid::from_u128(2);
+        let (connector, peer) = worker(move |message| usize::from(message["id"] == b.to_string()));
+        let mut core = six_block_core(&connector);
+        assert!(!connector.has_step().unwrap() && !connector.start_load().unwrap());
+        let a = core.receive(request(1, (300..320).collect(), 1));
+        core.receive(request(2, (0..24).collect(), 1));
+
+        // `a` takes five of the six blocks and finishes; `b` is looked up
+        // with budget to spare, but does not fit yet.
+        pass(&mut core, &connector);
+        let waiting = &core.state().requests[&b];
+        assert_eq!(waiting.num_computed_tokens, 0);
+        assert_eq!(waiting.sequence.num_allocated_tokens(), 0);
+        // Looked up again, `b` loads one token and computes 22, then the last.
+        pass(&mut core, &connector);
+        pass(&mut core, &connector);
+        connector.close().unwrap();
+        drop((core, connector));
+
+        let (a, b) = (a.to_string(), b.to_string());
+        let request = |id: &str, tokens: std::ops::Range<u32>| {
+            let tokens: Vec<_> = tokens.collect();
+            json!({"op": "request", "id": id, "tokens": tokens})
+        };
+        let saved = json!({"op": "wait_for_save"});
+        assert_eq!(
+            peer.join().unwrap(),
+            [
+                json!({"op": "hello", "v": 1, "dp_rank": 1, "block_size": 4}),
+                request(&a, 300..320),
+                request(&b, 0..24),
+                lookup(Uuid::from_u128(1), 0, 20),
+                lookup(Uuid::from_u128(2), 0, 24),
+                step(
+                    json!([{"id": a, "local": 0, "external": 0, "scheduled": 20}]),
+                    json!([]),
+                    json!([]),
+                    json!([]),
+                ),
+                saved.clone(),
+                lookup(Uuid::from_u128(2), 0, 24),
+                step(
+                    json!([{"id": b, "local": 0, "external": 1, "scheduled": 22}]),
+                    json!([]),
+                    json!([]),
+                    json!([a]),
+                ),
+                saved.clone(),
+                step(
+                    json!([]),
+                    json!([]),
+                    json!([{"id": b, "computed": 23, "scheduled": 1}]),
+                    json!([]),
+                ),
+                saved,
+                json!({"op": "close", "finished": [b]}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_preempted_request_is_resumed_and_prefills_its_generated_tokens_again() {
+        let mut args = prefix_cache_args();
+        args.max_num_batched_tokens = Some(2);
+        let mut core = VllmCore::new(args);
+        // The manager holds the prompt only.
+        let (connector, peer) = worker(|message| if message["local"] == 0 { 100 } else { 0 });
+        core.set_kv_connector(connector.clone());
+        let passes = |core: &mut VllmCore, count| {
+            for _ in 0..count {
+                core.try_execute_hidden_pass(0.0).unwrap();
+                if connector.start_load().unwrap() {
+                    connector.wait_for_save().unwrap();
+                }
+            }
+        };
+        let a = core.receive(request(1, (300..306).collect(), 8));
+
+        // Six prompt tokens and six generated ones, eleven of them computed.
+        passes(&mut core, 6);
+        assert!(core.policy_preempt(0.0).is_some());
+        // Two blocks are still in G1. The other four tokens, all past the
+        // prompt, take two passes of the two-token budget; then `a` decodes.
+        passes(&mut core, 3);
+        drop((core, connector));
+
+        let entry = |local: usize, external: usize, scheduled: usize| {
+            let id = a.to_string();
+            json!([{"id": id, "local": local, "external": external, "scheduled": scheduled}])
+        };
+        let mut received = peer.join().unwrap().split_off(2);
+        received.retain(|message| message["op"] != "wait_for_save");
+        assert_eq!(
+            received,
+            [
+                lookup(a, 0, 6),
+                step(entry(0, 5, 1), json!([]), json!([]), json!([])),
+                lookup(a, 8, 12),
+                step(json!([]), entry(8, 0, 2), json!([]), json!([])),
+                step(
+                    json!([]),
+                    json!([]),
+                    json!([{"id": a.to_string(), "computed": 10, "scheduled": 2}]),
+                    json!([]),
+                ),
+            ]
+        );
+    }
+
+    /// Passes that run before the one admitting a request that arrives after
+    /// pass 0, which admits a first request and has a connector step, and
+    /// `decode_passes` passes that only decode.
+    #[rstest]
+    #[case::in_process_step_in_flight(true, 0, true, 0)]
+    #[case::in_process_step_at_its_end(true, 0, false, 0)]
+    #[case::in_process_decode_pass(true, 1, true, 1)]
+    #[case::step_in_worker_processes(false, 0, true, 1)]
+    fn an_arrival_during_an_in_process_connector_step_joins_the_next_pass(
+        #[case] in_process: bool,
+        #[case] decode_passes: usize,
+        #[case] pass_in_flight: bool,
+        #[case] skipped: usize,
+    ) {
+        let mut args = prefix_cache_args();
+        args.max_concurrent_batches = 2;
+        let mut core = VllmCore::new(args);
+        let (connector, _peer) = worker(|_| 0);
+        core.set_kv_connector(connector.clone());
+        if in_process {
+            core.set_kv_connector_in_process();
+        }
+
+        core.receive(request(1, (0..4).collect(), 8));
+        pass(&mut core, &connector);
+        for _ in 0..decode_passes {
+            core.try_execute_hidden_pass(0.0).unwrap();
+            assert!(!connector.has_step().unwrap());
+        }
+        let submit = SchedulerCommand::Submit(request(2, (100..104).collect(), 1));
+        core.apply_command_effects(submit, !pass_in_flight).unwrap();
+        let admitting_pass = (0..4).position(|_| {
+            let pass = core.try_execute_hidden_pass(0.0).unwrap();
+            if connector.has_step().unwrap() {
+                connector.start_load().unwrap();
+                connector.wait_for_save().unwrap();
+            }
+            !pass.admissions.is_empty()
+        });
+        assert_eq!(admitting_pass, Some(skipped));
+    }
+
+    /// The real client against the real worker (`python -m aisim.kv_connector
+    /// --engine fake`), which fails on an unknown op, a missing field, or a
+    /// step that does not continue what it was told before.
+    #[test]
+    fn the_python_worker_accepts_a_scheduled_run_and_records_what_the_core_admitted() {
+        use std::time::{Duration, Instant};
+
+        struct Worker(std::process::Child);
+        impl Drop for Worker {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let python = std::env::var_os("PYO3_PYTHON").unwrap_or_else(|| "python3".into());
+        // Holds the socket and the worker's files; removed on every exit.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        let spawned = std::process::Command::new(&python)
+            .args(["-m", "aisim.kv_connector", "--engine", "fake"])
+            .args(["--chunk-size", "4", "--block-size", "4", "--socket"])
+            .arg(&socket)
+            .arg("--out-dir")
+            .arg(dir.path())
+            .env(
+                "PYTHONPATH",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../python/aisim/src"),
+            )
+            .spawn();
+        let mut worker = match spawned {
+            Ok(child) => Worker(child),
+            // Only a missing interpreter skips, and not where CI requires Python.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && std::env::var_os("AIC_REQUIRE_EMBEDDED_ROUND_TRIP").is_none() =>
+            {
+                return eprintln!("skipped: cannot start {python:?}: {error}");
+            }
+            Err(error) => panic!("cannot start {python:?}: {error}"),
+        };
+        let config = KvConnectorConfig {
+            endpoint: socket.to_str().unwrap().to_string(),
+            timeout_ms: 30_000,
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let connector = loop {
+            match KvConnector::connect(&config, 0, 1, 4) {
+                Ok(connector) => break connector,
+                // Only a socket that is not there yet is retried, so a
+                // rejected hello shows the worker's reason.
+                Err(error) => {
+                    let exited = worker.0.try_wait().unwrap();
+                    let unbound = error.is::<std::io::Error>();
+                    assert!(
+                        unbound && exited.is_none() && Instant::now() < deadline,
+                        "worker is not ready ({exited:?}): {error:#}"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        };
+
+        let mut core = six_block_core(&connector);
+        let a = core.receive(request(1, (300..320).collect(), 1));
+        let b = core.receive(request(2, (0..24).collect(), 1));
+        // `a` is computed and saved. `b` then needs all six blocks, which
+        // evicts `a` from G1, and prefills in two chunks.
+        for _ in 0..3 {
+            pass(&mut core, &connector);
+        }
+        // `c` extends `a`'s prompt, which only the worker still holds.
+        let c = core.receive(request(3, (300..322).collect(), 1));
+        let admitted = pass(&mut core, &connector);
+        assert_eq!(
+            admitted.admissions[0].cache_tier_attribution,
+            Some(CacheTierAttribution {
+                g1_reused_input_tokens: 0,
+                host_reused_input_tokens: 20,
+            })
+        );
+        connector.close().unwrap();
+        assert!(worker.0.wait().unwrap().success());
+
+        // What the worker recorded, in tokens, and what it was asked.
+        let read = |file: &str| std::fs::read_to_string(dir.path().join(file)).unwrap();
+        let columns = ["id", "local", "hit", "external", "loaded", "saved"];
+        let rows: Vec<Value> = read("requests.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .map(|row| columns.iter().map(|column| row[column].clone()).collect())
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                json!([a, 0, 0, 0, 0, 20]),
+                json!([b, 0, 0, 0, 0, 24]),
+                json!([c, 0, 20, 20, 20, 0]),
+            ]
+        );
+        let stats: Value = serde_json::from_str(&read("stats.json")).unwrap();
+        let totals = &stats["totals"];
+        assert_eq!(
+            json!([stats["client"], totals["lookups"], totals["steps"]]),
+            json!([{"dp_rank": 1}, 4, 4])
         );
     }
 }

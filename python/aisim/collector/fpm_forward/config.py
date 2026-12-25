@@ -10,6 +10,10 @@ import copy
 import hashlib
 import json
 import math
+import os
+import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -83,24 +87,176 @@ PARALLEL_AXES = ("tp", "pp", "dp", "moe_tp", "moe_ep", "cp")
 PARALLEL_PRESETS = ("auto", "tp", "tep", "dep", "pure_tp")
 
 
-def semantic_generator_overrides(overrides: dict[str, Any]) -> dict[str, Any]:
+def semantic_generator_overrides(overrides: dict[str, Any], *, archive_environment: bool = True) -> dict[str, Any]:
     """Freeze launch settings without treating declared versions as compatibility."""
-    normalized = with_kv_warmup_defaults(overrides)
+    normalized = archive_generator_overrides(overrides) if archive_environment else with_kv_warmup_defaults(overrides)
     normalized.pop("generator_dynamo_version", None)
     return normalized
+
+
+PREFILL_CONTENT_ENV = "DYN_BENCH_PREFILL_CONTENT"
+TEXT_PREFILL_CONTENT = "sharegpt_chain"
+COLLECTION_CONTROL_NAMES = {
+    "DYN_BENCH_CONTENT_SEED",
+    PREFILL_CONTENT_ENV,
+    "DYN_BENCH_POOL_TAG",
+    "DYN_BENCH_GIANT_KV_THRESHOLD",
+    "DYN_BENCH_GIANT_KV_REPEATS",
+    "DYN_FORWARDPASS_METRIC_PORT",
+    "FPM_RESULT_WAIT_TIMEOUT_SECONDS",
+    "FPM_FINALIZATION_TIMEOUT_SECONDS",
+}
+CONTENT_MODES = ("", "random", "sharegpt", TEXT_PREFILL_CONTENT)
+
+
+def validate_collection_control(name, value):
+    if not isinstance(value, str) or any(ord(char) < 32 for char in value):
+        raise ValueError(f"collection control {name} requires one literal string value")
+    if name == PREFILL_CONTENT_ENV and value not in CONTENT_MODES:
+        raise ValueError(f"collection control {name} has an unsupported content mode")
+    if name in {"DYN_BENCH_GIANT_KV_THRESHOLD", "DYN_BENCH_GIANT_KV_REPEATS"} and not re.fullmatch(
+        r"0|[1-9][0-9]*", value
+    ):
+        raise ValueError(f"collection control {name} must be a nonnegative integer")
+    if name in {"DYN_FORWARDPASS_METRIC_PORT", "FPM_RESULT_WAIT_TIMEOUT_SECONDS", "FPM_FINALIZATION_TIMEOUT_SECONDS"}:
+        maximum = {
+            "DYN_FORWARDPASS_METRIC_PORT": 65535,
+            "FPM_RESULT_WAIT_TIMEOUT_SECONDS": 43200,
+            "FPM_FINALIZATION_TIMEOUT_SECONDS": 3600,
+        }[name]
+        if not re.fullmatch(r"[1-9][0-9]*", value) or len(value) > len(str(maximum)) or int(value) > maximum:
+            raise ValueError(f"collection control {name} must be an integer from 1 through {maximum}")
+
+
+def archive_generator_overrides(overrides: dict[str, Any]) -> dict[str, Any]:
+    """Archive environment references and digests instead of caller credentials.
+
+    Validated public controls remain literal. Every other environment value is
+    supplied again by name for replay; its digest freezes the original input.
+    The same representation is used for plan hashing and artifact inspection,
+    which do not require access to replay credentials.
+    """
+    archived = with_kv_warmup_defaults(overrides)
+    environment = archived["K8sConfig"]["extra_env"]
+    if not isinstance(environment, list):
+        raise ValueError("archived environment must be a list")
+    names = set()
+    for item in environment:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("name"), str)
+            or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", item["name"])
+            or item["name"] in names
+        ):
+            raise ValueError("archived environment requires unique valid names")
+        names.add(item["name"])
+        if "value_from_env" in item:
+            if (
+                set(item) != {"name", "value_from_env", "value_sha256"}
+                or item["value_from_env"] != item["name"]
+                or not isinstance(item["value_sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", item["value_sha256"])
+            ):
+                raise ValueError("invalid archived environment reference")
+        else:
+            if set(item) != {"name", "value"} or not isinstance(item["value"], str):
+                raise ValueError("archived environment requires literal string values")
+            public = item["name"] in {
+                *FPM_KV_WARMUP_DEFAULTS,
+                "VLLM_SSM_CONV_STATE_LAYOUT",
+                "FPM_READINESS_TIMEOUT_SECONDS",
+            }
+            if item["name"] in COLLECTION_CONTROL_NAMES:
+                try:
+                    validate_collection_control(item["name"], item["value"])
+                except ValueError:
+                    pass  # Retain invalid inputs as digests until binding rejects them.
+                else:
+                    public = True
+            if not public:
+                value = item.pop("value")
+                item.update(value_from_env=item["name"], value_sha256=hashlib.sha256(value.encode()).hexdigest())
+    return archived
+
+
+def generator_environment_identity(entries: list[dict[str, str]]) -> list[tuple[str, str]]:
+    """Compare deployment inputs across archive versions without requiring their original literals."""
+    archived = archive_generator_overrides({"K8sConfig": {"extra_env": entries}})
+    return [
+        (
+            item["name"],
+            item["value_sha256"] if "value_from_env" in item else hashlib.sha256(item["value"].encode()).hexdigest(),
+        )
+        for item in archived["K8sConfig"]["extra_env"]
+    ]
+
+
+_DELIVERY_ENVIRONMENT: ContextVar[dict[str, str] | None] = ContextVar("fpm_delivery_environment", default=None)
+
+
+def delivery_environment_value(name: str) -> str | None:
+    environment = _DELIVERY_ENVIRONMENT.get()
+    return environment[name] if environment is not None and name in environment else os.environ.get(name)
+
+
+@contextmanager
+def bind_generator_environment(overrides: dict[str, Any], environment: dict[str, str]):
+    """Verify delivery literals once while the runner retains the original deployment for hashing and archival."""
+    resolved = resolve_archived_generator_overrides(overrides, environment=environment)
+    token = _DELIVERY_ENVIRONMENT.set({item["name"]: item["value"] for item in resolved["K8sConfig"]["extra_env"]})
+    try:
+        yield
+    finally:
+        _DELIVERY_ENVIRONMENT.reset(token)
+
+
+def resolve_archived_generator_overrides(
+    overrides: dict[str, Any], *, environment: dict[str, str] | None = None
+) -> dict[str, Any]:
+    """Resolve archived references without revealing missing or changed values."""
+    resolved = archive_generator_overrides(overrides)
+    literals = {
+        item["name"]: item["value"] for item in overrides.get("K8sConfig", {}).get("extra_env") or [] if "value" in item
+    }
+    for item in resolved["K8sConfig"]["extra_env"]:
+        if "value_from_env" not in item:
+            continue
+        name = item["value_from_env"]
+        value = literals.get(name, (environment or {}).get(name, delivery_environment_value(name)))
+        if value is None or hashlib.sha256(value.encode()).hexdigest() != item["value_sha256"]:
+            raise ValueError(f"archived environment {name} requires the original value in the caller's environment")
+        if name in COLLECTION_CONTROL_NAMES:
+            validate_collection_control(name, value)
+        item.clear()
+        item.update(name=name, value=value)
+    return resolved
 
 
 def with_kv_warmup_defaults(overrides: dict[str, Any]) -> dict[str, Any]:
     """Resolve declared warm-up switches without replacing explicit choices."""
 
     resolved = copy.deepcopy(overrides)
+    if not isinstance(resolved, dict):
+        raise ValueError("archived deployment inputs must be an object")
     k8s = resolved.setdefault("K8sConfig", {})
+    if not isinstance(k8s, dict):
+        raise ValueError("archived K8sConfig must be an object")
     environment = k8s.setdefault("extra_env", [])
     if environment is None:
         environment = k8s["extra_env"] = []
+    if not isinstance(environment, list):
+        raise ValueError("archived environment must be a list")
     declared = set()
     for item in environment:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            raise ValueError("archived environment requires named entries")
         name = item["name"]
+        if name == "VLLM_SSM_CONV_STATE_LAYOUT" and item.get("value") not in ("SD", "DS"):
+            raise ValueError(f"{name} must be a literal SD or DS")
+        if name == "FPM_READINESS_TIMEOUT_SECONDS":
+            value = item.get("value")
+            if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,3}", value) or int(value) > 3600:
+                raise ValueError(f"{name} must be an integer from 1 through 3600, supplied as a literal")
         if name in FPM_KV_WARMUP_DEFAULTS:
             value = item.get("value")
             if not isinstance(value, str) or value.lower() not in {"on", "1", "true", "off", "0", "false"}:
@@ -343,6 +499,25 @@ def collection_phases(worker_type: str | None) -> tuple[str, ...]:
     raise ValueError("worker_type must be prefill, decode or aggregated")
 
 
+def model_requires_eager(architecture: str | None, collection) -> bool:
+    """Resolve automatic execution from the checkpoint architecture and requested graph settings."""
+    if architecture != "DeepseekV41ForCausalLM":
+        return False
+    if (
+        collection.cudagraph_mode not in (None, "NONE")
+        or collection.cudagraph_capture_sizes is not None
+        or collection.max_cudagraph_capture_size is not None
+        or collection.max_prefill_cudagraph_size is not None
+        or collection.prefill_cudagraph_policy != "runtime"
+    ):
+        raise ValueError(
+            "DeepSeek V4.1 requires eager execution; pass --fpm-enforce-eager, or use "
+            "--fpm-prefill-cudagraph-policy runtime without CUDA graph capture flags "
+            "(cudagraph_mode=NONE)"
+        )
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class FPMCollectionOptions:
     """Resolved FPM case-space controls.
@@ -408,26 +583,31 @@ class FPMCollectionOptions:
     # None preserves legacy saved-plan identity; fresh CLI plans resolve both.
     slurm_cpus_per_task: int | None = None
     slurm_cpu_bind: str | None = None
+    # Freeze the vLLM MoE fallback in the plan identity. Omit the field for legacy plans.
+    default_prefill_content: str | None = None
 
     def resolve_model_execution(self, architecture: str | None) -> FPMCollectionOptions:
-        if architecture != "DeepseekV41ForCausalLM" or self.enforce_eager:
+        if self.enforce_eager or not model_requires_eager(architecture, self):
             return self
-        if (
-            self.cudagraph_mode not in (None, "NONE")
-            or self.cudagraph_capture_sizes is not None
-            or self.max_cudagraph_capture_size is not None
-            or self.max_prefill_cudagraph_size is not None
-            or self.prefill_cudagraph_policy != "runtime"
-        ):
-            raise ValueError(
-                "DeepSeek V4.1 requires eager execution; pass --fpm-enforce-eager, or use "
-                "--fpm-prefill-cudagraph-policy runtime without CUDA graph capture flags "
-                "(cudagraph_mode=NONE)"
-            )
         return replace(self, enforce_eager=True)
+
+    def resolve_prefill_content(
+        self, *, backend: str, is_moe: bool, generator_overrides: dict[str, Any]
+    ) -> FPMCollectionOptions:
+        if backend != "vllm" or not is_moe:
+            return self
+        k8s = generator_overrides.get("K8sConfig", {})
+        extra_env = k8s.get("extra_env") or []
+        pod_spec = k8s.get("worker_extra_pod_spec") or {}
+        pod_env = (pod_spec.get("mainContainer") or {}).get("env") or []
+        if any(item["name"] == PREFILL_CONTENT_ENV for item in (*extra_env, *pod_env)):
+            return self
+        return replace(self, default_prefill_content=TEXT_PREFILL_CONTENT)
 
     def __post_init__(self) -> None:
         collection_phases(self.worker_type)
+        if self.default_prefill_content not in (None, TEXT_PREFILL_CONTENT):
+            raise ValueError(f"unsupported default prefill content {self.default_prefill_content!r}")
         graph_fields = (self.cudagraph_mode, self.cudagraph_capture_sizes, self.max_cudagraph_capture_size)
         if any(value is not None for value in graph_fields) and self.worker_type is None:
             raise ValueError("CUDA graph settings require an explicit --fpm-worker-type")
@@ -648,9 +828,8 @@ class FPMCollectionOptions:
                 raise ValueError("--fpm-benchmark-points-file cannot be combined with --smoke")
             points_json, points_sha256 = _freeze_benchmark_points(points_path)
         measure_power = getattr(args, "fpm_measure_power", None)
-        # On unless it is switched off, except for SGLang: its launcher has no power window, so an SGLang
-        # plan measures no power. Asking for it is carried as True from here, so that planner.py
-        # (_require_sglang_launcher_inputs) can refuse the request by name.
+        # SGLang power is opt-in. The planner requires eager mode, an explicit points file,
+        # SGLang 0.5.23, and a dense TP2/DP1 plan. Other backends default to power on.
         if getattr(args, "backend", None) == "sglang":
             measure_power = measure_power is True
         else:
@@ -766,6 +945,8 @@ class FPMCollectionOptions:
             result["enforce_eager"] = True
         if self.measure_power:
             result["measure_power"] = True
+        if self.default_prefill_content is not None:
+            result["default_prefill_content"] = self.default_prefill_content
         if self.benchmark_points_json is not None:
             result["benchmark_points"] = {
                 "payload": json.loads(self.benchmark_points_json),
@@ -805,6 +986,12 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         help="JSON or YAML FPM model profile with exact deployment identities and rank-local resource bounds.",
     )
     group.add_argument(
+        "--fpm-system-spec",
+        default=None,
+        metavar="PATH",
+        help="Hardware YAML to freeze with --fpm-model-profile; onboard uses its saved campaign spec.",
+    )
+    group.add_argument(
         "--fpm-runtime-instrumentation",
         default=None,
         metavar="PATH",
@@ -826,7 +1013,10 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         "--fpm-enforce-eager",
         action="store_true",
         default=None,
-        help="Disable both CUDA graphs and torch.compile via worker --enforce-eager; included in the frozen plan.",
+        help=(
+            "Freeze eager execution in the plan. vLLM uses worker --enforce-eager to disable CUDA graphs "
+            "and torch.compile. SGLang uses --disable-cuda-graph for opt-in power collection."
+        ),
     )
     group.add_argument(
         "--fpm-measure-power",
@@ -835,8 +1025,7 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         help=(
             "Measure each point's GPU power over a separate window after its latency sample (Dynamo "
             "--benchmark-power-window-s); on by default, included in the frozen plan, never run by --smoke. "
-            "Off with --backend sglang, whose plans measure no power: the option is refused there, and "
-            "--no-fpm-measure-power changes nothing."
+            "Opt-in with SGLang 0.5.23 for the eager TP2 pilot points."
         ),
     )
     group.add_argument(
@@ -1133,6 +1322,7 @@ def reject_fpm_arguments_without_fpm(args: argparse.Namespace) -> None:
         "fpm_kv_cache_dtypes",
         "fpm_model_config",
         "fpm_model_profile",
+        "fpm_system_spec",
         "fpm_runtime_instrumentation",
         "fpm_runtime_launch",
         "fpm_runtime_configuration",

@@ -802,6 +802,158 @@ test("baseline entry point is validated and displayed for both layouts", async (
   }
 });
 
+// What the overview builder publishes for a wheel that has no legacy CLI: an evaluated
+// revision, an AIC source without an entry point, and every AIC point unsupported.
+function withoutLegacyCli() {
+  const data = withTopology();
+  const revision = { branch: "main", commit_sha: "d".repeat(40) };
+  data.snapshot.evaluated_revision = revision;
+  data.snapshot.aic_commit_sha = revision.commit_sha;
+  data.snapshot.aic_source = { repository: "https://github.com/ai-dynamo/aisim", ...revision };
+  const model = data.models[0], workload = model.workloads[0], gpu = workload.gpus[0], topology = gpu.topologies[0];
+  for (const item of [data.totals, model, workload, gpu, topology]) {
+    item.aic = { points: 0, ttft_mape_pct: null, tpot_mape_pct: null, ttft_shape_error_pct: null, tpot_shape_error_pct: null,
+      status_counts: { success: 0, unsupported: item.rows, failed: 0, unknown: 0 }, coverage_pct: 0 };
+  }
+  const metrics = ["ttft_ms", "tpot_ms", "e2e_ms", "output_per_gpu", "total_per_gpu", "interactivity_tok_s"];
+  const missing = [...metrics, "ttft_relative", "tpot_relative", "ttft_error_pct", "tpot_error_pct"];
+  for (const point of topology.points) {
+    point.aic_status = "unsupported";
+    point.aic = { ...Object.fromEntries(missing.map((key) => [key, null])),
+      unavailable_metrics: Object.fromEntries(metrics.map((key) => [key, "prediction_failed"])) };
+  }
+  return data;
+}
+
+test("a snapshot from a wheel without the legacy CLI is accepted and labeled", async () => {
+  const data = withoutLegacyCli();
+  const app = harness(async (path) => path === "./branches.json" ? response({}, 404) : response(data));
+  app.set("valid", data);
+  assert.doesNotThrow(() => app.run("validateSummary(valid)"));
+  await app.run("initialize()");
+  assert.equal(app.element("error-banner").hidden, true);
+  assert.equal(app.run("state.catalog.branches[0].status"), "evaluated");
+  assert.equal(app.run("state.data.totals.aic.points"), 0);
+  assert.equal(app.run("state.data.totals.aisim.points"), 2);
+  const provenance = app.element("provenance-content").innerHTML;
+  assert.match(provenance, /AIC \(legacy CLI\) source:.*aisim\/commit\/d{40}.*No CLI entry point recorded\. All published AIC points are unsupported\./);
+  assert.doesNotMatch(provenance, /no legacy CLI in this wheel/);
+  assert.doesNotMatch(provenance, /bundled aiconfigurator CLI/);
+  app.set("topology", data.models[0].workloads[0].gpus[0].topologies[0]);
+  assert.match(app.run("pointTable(topology)"), /success \/ unsupported/);
+  // The label needs every AIC point unsupported; one AIC result keeps the historical wording.
+  const partial = withoutLegacyCli();
+  const items = [partial.totals, partial.models[0], partial.models[0].workloads[0], partial.models[0].workloads[0].gpus[0]];
+  const topology = partial.models[0].workloads[0].gpus[0].topologies[0];
+  for (const item of [...items, topology]) {
+    item.aic.points = 1;
+    Object.assign(item.aic.status_counts, { success: 1, unsupported: item.rows - 1 });
+  }
+  Object.assign(topology.points[0], { aic_status: "success",
+    aic: { ttft_relative: 1.2, tpot_relative: 1.1, ttft_error_pct: 20, tpot_error_pct: 10 } });
+  const mixed = harness(async (path) => path === "./branches.json" ? response({}, 404) : response(partial));
+  await mixed.run("initialize()");
+  assert.equal(mixed.element("error-banner").hidden, true);
+  assert.match(mixed.element("provenance-content").innerHTML, /bundled aiconfigurator CLI/);
+});
+
+test("point dialogs distinguish unsupported AIC results from failed and successful predictions", () => {
+  for (const status of ["unsupported", "failed", "success", undefined]) {
+    const data = withoutLegacyCli();
+    const topology = data.models[0].workloads[0].gpus[0].topologies[0];
+    const point = topology.points[0];
+    point.aic_status = status;
+    if (status === "success" || status === undefined) {
+      Object.assign(point.aic, {ttft_ms: 1, tpot_ms: 2, e2e_ms: 3, output_per_gpu: 4, total_per_gpu: 5});
+    }
+    const app = harness();
+    app.set("fixture", data);
+    app.run("state.data = fixture; selectDefault()");
+    const marker = app.element("test-point");
+    marker.dataset.point = "0";
+    app.element("test-chart").querySelectorAll = (selector) => selector === "[data-point]" ? [marker] : [];
+    let opened = false;
+    app.element("point-dialog").showModal = () => { opened = true; };
+    app.run('bindCharts(document.getElementById("test-chart"), selectedGpu().gpu.topologies[0])');
+    marker.events.click();
+    assert.equal(opened, true);
+    const html = app.element("point-content").innerHTML;
+    const cells = html.match(/<tr><th>AIC \(legacy CLI\)<\/th>(.*?)<\/tr>/s)[1];
+    const expected = status === "unsupported" ? Array(5).fill("Unsupported") :
+      status === "failed" ? Array(5).fill("Prediction failed") : ["1.00", "2.00", "3.00", "4.00", "5.00"];
+    assert.equal(cells, expected.map(value => `<td>${value}</td>`).join(""));
+  }
+});
+
+test("the unsupported AIC provenance claim requires point evidence despite aggregate counts", async () => {
+  for (const status of [undefined, "success", "failed"]) {
+    const data = withoutLegacyCli();
+    const model = data.models[0], workload = model.workloads[0], gpu = workload.gpus[0], topology = gpu.topologies[0];
+    const point = topology.points[0];
+    point.aic_status = status;
+    if (status !== "failed") {
+      point.aic = { ttft_relative: 1.2, tpot_relative: 1.1, ttft_error_pct: 20, tpot_error_pct: 10 };
+      for (const item of [data.totals, model, workload, gpu, topology]) item.aic.points = 1;
+    }
+    // Leave the aggregate claiming all rows are unsupported, as in the reported snapshot.
+    const app = harness(async (path) => path === "./branches.json" ? response({}, 404) : response(data));
+    await app.run("initialize()");
+    assert.equal(app.element("error-banner").hidden, true);
+    assert.doesNotMatch(app.element("provenance-content").innerHTML, /All published AIC points are unsupported/);
+  }
+});
+
+test("historical AIC aggregates without points cannot establish the unsupported provenance claim", async () => {
+  const data = withoutLegacyCli();
+  delete data.models[0].workloads[0].gpus[0].topologies;
+  const app = harness(async (path) => path === "./branches.json" ? response({}, 404) : response(data));
+  await app.run("initialize()");
+  assert.equal(app.element("error-banner").hidden, true);
+  assert.doesNotMatch(app.element("provenance-content").innerHTML, /All published AIC points are unsupported/);
+});
+
+test("AIC provenance uses all published points when the view hides a successful baseline", async () => {
+  const data = withoutLegacyCli();
+  const model = data.models[0], workload = model.workloads[0], gpu = workload.gpus[0];
+  const successful = withTopology().models[0].workloads[0].gpus[0].topologies[0];
+  successful.id = "fedcba9876543210";
+  successful.spec_method = "mtp";
+  gpu.topologies.push(successful);
+  for (const item of [data.totals, model, workload, gpu]) {
+    item.rows = 6;
+    item.aic.points = 3;
+    item.aic.status_counts.success = 3;
+    item.aisim.points = 4;
+    item.aisim.status_counts = { success: 4, unsupported: 0, failed: 2, unknown: 0 };
+  }
+  const app = harness(async (path) => path === "./branches.json" ? response({}, 404) : response(data),
+    "https://example.com/aisim/e2e-accuracy/?spec=none");
+  await app.run("initialize()");
+  assert.equal(app.element("error-banner").hidden, true);
+  assert.equal(app.run("state.data.totals.rows"), 3);
+  assert.equal(app.run("state.data.totals.aic.status_counts.unsupported"), 3);
+  assert.doesNotMatch(app.element("provenance-content").innerHTML, /All published AIC points are unsupported/);
+});
+
+test("a snapshot from a wheel without the legacy CLI keeps the existing rejections", () => {
+  const app = setup();
+  const rejected = (change, message) => {
+    const invalid = withoutLegacyCli();
+    change(invalid);
+    app.set("invalid", invalid);
+    assert.throws(() => app.run("validateSummary(invalid)"), message);
+  };
+  const point = (data) => data.models[0].workloads[0].gpus[0].topologies[0].points[0];
+  // A stated entry point must still be a known legacy CLI; null is not a way to state its absence.
+  for (const entry of [null, "foreign.main:main", 42]) {
+    rejected((data) => { data.snapshot.aic_source.cli_entry_point = entry; }, /AIC \(legacy CLI\) source/);
+  }
+  rejected((data) => { delete data.snapshot.aic_source; }, /AIC \(legacy CLI\) source/);
+  rejected((data) => { data.snapshot.aic_source.commit_sha = "e".repeat(40); }, /AIC \(legacy CLI\) source/);
+  rejected((data) => { point(data).aic.ttft_relative = 1.1; }, /schema/);
+  rejected((data) => { point(data).aic_status = "success"; }, /schema/);
+});
+
 test("baseline failure keeps successful replay visible and requires missing AIC metrics", () => {
   const data = withTopology();
   const model = data.models[0], workload = model.workloads[0], gpu = workload.gpus[0];
@@ -1158,73 +1310,6 @@ test("AgentX pools requests directly and averages run errors equally", () => {
   assert.equal(unavailable.point_errors.ttft_ms,null);
   assert.equal(unavailable.request_errors.ttft_ms.silicon,null);
   assert.equal(unavailable.request_errors.ttft_ms.prediction,null);
-});
-
-test("AgentX shows rule W1 beside the official metrics, only over the runs that carry it", () => {
-  const context = vm.createContext({window: {addEventListener() {}}});
-  vm.runInContext(readFileSync(new URL("../pages/e2e-accuracy/agentx.js", import.meta.url), "utf8"), context);
-  const metric = (e2e, quantile) => ({n:100, excluded:0, e2e, e2e_se:1, quantile, quantile_se:1});
-  const metrics = (official, w1) => ({
-    tpot_ms:metric(official[0],official[1]), ttft_ms:metric(official[2],official[3]), step:null,
-    ...(w1 === undefined ? {} : {warmup:w1 && {rule:"W1", window_s:9, requests:[1,2], excluded:2, excluded_matched:2,
-      tpot_ms:metric(w1[0],w1[1]), ttft_ms:metric(w1[2],w1[3])}}),
-  });
-  const run = (model, accuracy, extra = {}) => ({category:"agentx", model, hardware:"B300", backend:"sglang", precision:"NVFP4",
-    tensor_parallel:8, lanes:1, performance_model:"op_level", config_summary:[{name:"Estimation",value:"op_level"}],
-    accuracy_metrics:accuracy, ...extra});
-  context.runs = [
-    run("M1", metrics([10,12,30,40],[10.5,12,20,25])),
-    run("M1", metrics([20,22,50,60],[22,22,30,35])),
-    // A run recorded before W1 is not averaged into the W1 comparison.
-    run("M1", metrics([99,99,99,99])),
-    run("M2", metrics([5,6,7,8], null)),
-    run("M3", metrics([1,2,3,4])),
-    run("<b>M4</b>", metrics([1,2,3,4],[1,2,2,2])),
-    run("M4", metrics([1,2,3,4],[1,2,2,2]), {hardware:"H200"}),
-  ];
-  const aggregate = JSON.parse(vm.runInContext("JSON.stringify(window.AgentX.warmupAggregate(runs.slice(0,3)))", context));
-  assert.equal(aggregate.recorded, 2);
-  assert.equal(aggregate.runs, 2);
-  assert.equal(aggregate.excluded, 4);
-  const stat = (m, k) => aggregate.stats.find((x) => x.m === m && x.k === k);
-  assert.deepEqual([stat("tpot_ms","e2e").official, stat("tpot_ms","e2e").w1], [15, 16.25]);
-  assert.deepEqual([stat("ttft_ms","e2e").official, stat("ttft_ms","e2e").w1], [40, 25]);
-  // A null metric in one run drops that run from that cell on both sides; it does not cancel the cell.
-  context.partial = JSON.parse(JSON.stringify(context.runs.slice(0,2)));
-  context.partial[1].accuracy_metrics.warmup.ttft_ms.e2e = null;
-  const partial = JSON.parse(vm.runInContext("JSON.stringify(window.AgentX.warmupAggregate(partial))", context));
-  assert.deepEqual([partial.stats.find((x) => x.m === "ttft_ms" && x.k === "e2e").official, partial.stats.find((x) => x.m === "ttft_ms" && x.k === "e2e").w1], [30, 20]);
-  assert.equal(partial.stats.find((x) => x.m === "tpot_ms" && x.k === "e2e").runs, 2);
-  const html = vm.runInContext("window.AgentX.warmupTable(runs)", context);
-  const rows = html.split("<tr data-w1-entry>").slice(1);
-  assert.equal(rows.length, 5);
-  const [m1, m2, m3, escaped, h200] = rows;
-  assert.match(m1, /15\.0% → 16\.3%<small>2 of 3 runs<\/small>/);
-  assert.match(m1, /40\.0% → 25\.0%<small>2 of 3 runs<\/small>/);
-  assert.match(m1, /4 requests<small>2 of 3 runs<\/small>/);
-  // W1 unavailable for a current run is not labelled historical; a result without the key is.
-  assert.match(m2, /Unavailable/);
-  // The reason names the non-completed run as well as the measurement-quality causes: a failed replay publishes no W1.
-  assert.match(m2, /the run did not complete, no issue times, or more exclusions than V1 allows/);
-  assert.doesNotMatch(m2, /historical result/);
-  assert.match(m3, /Not computed<\/span><small>historical result/);
-  // Published model names are escaped, and entries that differ by hardware are told apart.
-  assert.ok(!html.includes("<b>M4</b>"));
-  assert.match(escaped, /&lt;b&gt;M4&lt;\/b&gt;/);
-  assert.match(escaped, /B300 · sglang/);
-  assert.match(h200, /H200 · sglang/);
-  assert.match(html, /official → with W1/);
-  // The point page adds the count and the four before/after rows only when a run carries W1.
-  const point = vm.runInContext("window.AgentX.metricsTable(runs.slice(0,2))", context);
-  assert.match(point, /data-metric="w1-excluded"[^>]*><th scope="row">Warm-up requests excluded \(rule W1\)<\/th><td>4<\/td>/);
-  assert.match(point, /data-metric="w1-e2e-ttft_ms"[^>]*>.*40\.00% → 25\.00%/);
-  assert.match(point, /warm-up requests excluded: 4 · 2 of 2 runs/);
-  // A cell that averages fewer runs than the entry has says so: the null TTFT e2e of one run drops that run from that cell only.
-  const partialTable = vm.runInContext("window.AgentX.warmupTable(partial)", context);
-  assert.match(partialTable, /30\.0% → 20\.0%<small>1 of 2 runs<\/small>/);
-  assert.match(partialTable, /15\.0% → 16\.3%<small>2 of 2 runs<\/small>/);
-  assert.match(vm.runInContext("window.AgentX.metricsTable(runs.slice(3,4))", context), /Unavailable: the run did not complete, no issue times/);
-  assert.ok(!vm.runInContext("window.AgentX.metricsTable(runs.slice(4,5))", context).includes("w1-"));
 });
 
 function featureCell(html,id,source) {

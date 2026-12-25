@@ -56,7 +56,9 @@ from aisim_core.sdk.errors import InvalidEngineConfigurationError as InvalidEngi
 from aisim_core.sdk.fpm_profile import (
     FpmDeploymentProfile,
     FpmModelProfile,
+    _fpm_kda_state_dtype,
     _load_fpm_timing_profile,
+    _op_attention_backend,
 )
 from aisim_core.sdk.models import get_model
 from aisim_core.sdk.models.helpers import (
@@ -75,7 +77,7 @@ _PerOpValueWithMetadata = tuple[str, float, float, str, _MoeCommFallbackMetadata
 
 # Reuse the exact quant-mode -> Rust ``DataType`` serde-string mappers the live
 # ctypes bridge uses, so the compiled ``EngineConfig`` decodes the same way.
-# The Python quant enum names (``int8_wo`` / ``int4_wo`` / ``sq`` / ``fp8_ootb``)
+# The Python quant enum names (``int8_wo`` / ``int4_wo`` / ``sq``)
 # are NOT valid ``DataType`` variants; these mappers collapse them to the
 # accepted strings (``int8`` / ``int4`` / ...).
 from aisim_core.sdk.rust_engine_step import (
@@ -165,8 +167,20 @@ from aisim_core.sdk.rust_engine_step import (
 #   independent F-node width.
 # - 31 (Kimi K3.1 DSA): DsaModuleOp records the sparse attention backend and
 #   cache layout. Legacy JSON defaults apply; v30 binary specs require recompilation.
+# - 32 (KDA FPM state precision): observed recurrent dtype appended to KdaOp.
+#   Kimi fused all-reduce appends tag 51. Earlier v32 readers reject this tag on decode.
+#   Fused MoE appends tag 52 with the same compatibility rule.
+# - 33 (MSA architecture identity): `MsaModuleOp` gained the checkpoint's own
+#   `architecture` between `scale_factor` and `num_heads` (positional bincode),
+#   so Qwen QSA rows resolve on their own identity instead of the hardcoded M3
+#   architecture.
+#   Pinned-host embedding (`HostEmbeddingOp`) appends tag 53 under schema 33,
+#   preserving existing v33 encodings; pre-tag-53 readers reject tag 53 on decode.
+#   TRT-LLM Nemotron Shortcut appends `Gdp` (tag 54), `NvsaContext` (tag 55), and
+#   `NvsaGeneration` (tag 56) under schema 33 with the same compatibility rule.
 # Single owner: the Rust crate constant. Python re-exports it for
 # diagnostics/tests instead of declaring a twin to keep in sync.
+# Schema 30 adds P2P fabric selectors and independent AFD F-node width.
 ENGINE_SPEC_SCHEMA_VERSION = aisim_core.engine_spec_schema_version()
 ENGINE_CONFIG_SCHEMA_VERSION = 1
 
@@ -180,6 +194,36 @@ class OpConversionError(RuntimeError):
 # --------------------------------------------------------------------------- #
 # Op -> wire. Ops are Rust objects; conversion is delegated to the engine.
 # --------------------------------------------------------------------------- #
+
+
+def _bind_fpm_kda_state_dtype(spec: dict, deployment: FpmDeploymentProfile) -> None:
+    """Carry the selected deployment's recorded state precision into SOL ops.
+
+    The runtime observation importer retains the complete resolved cache
+    configuration in runtime_memory.provenance. Missing evidence remains
+    unknown; the Rust SOL boundary decides which precisions it can price.
+    """
+    kda_ops = []
+
+    def collect(value, phase):
+        if isinstance(value, list):
+            for child in value:
+                collect(child, phase)
+        elif isinstance(value, dict):
+            if "Kda" in value:
+                kda_ops.append((phase, value["Kda"]))
+            else:
+                for child in value.values():
+                    collect(child, phase)
+
+    collect(spec["context_ops"], "prefill")
+    collect(spec["generation_ops"], "decode")
+    if not kda_ops:
+        return
+
+    dtype = _fpm_kda_state_dtype(deployment)
+    for phase, op in kda_ops:
+        op["recurrent_state_dtype"] = dtype if deployment.worker_type in (None, "aggregated", phase) else None
 
 
 def _fpm_spec_dict(op: FPMForwardOp) -> dict:
@@ -377,6 +421,8 @@ def _engine_config_dict(
         "backend_version": _literal_backend_version(system, backend, backend_version, systems_path, database),
         "fpm_parquet_path": fpm_parquet_path,
         "moe_kernel_source": getattr(cfg, "moe_kernel_source", None),
+        "sparse_kv_offload": getattr(cfg, "sparse_kv_offload", None),
+        "spec_state_mode": getattr(cfg, "spec_state_mode", None),
         "kv_block_size": kv_block_size,
         "forward_model": getattr(model, "forward_model", getattr(cfg, "forward_model", None)),
         "decoder_replay": bool(getattr(cfg, "decoder_replay", False)),
@@ -465,6 +511,18 @@ def _transfer_policy_tokens(database: Any, override: str | list[str] | None = No
 # --------------------------------------------------------------------------- #
 
 
+def _compile_engine_with_checkpoint(model_path: str, *args, checkpoint_source: str, **kwargs) -> bytes:
+    """Build the graph and its sidecars from the checkpoint verified during selection."""
+    from aisim_core.sdk.utils import _compiling_checkpoint
+
+    profile = json.loads(kwargs["fpm_profile"])
+    token = _compiling_checkpoint.set((model_path, checkpoint_source, profile["model_revision"]))
+    try:
+        return compile_engine(model_path, *args, **kwargs)
+    finally:
+        _compiling_checkpoint.reset(token)
+
+
 def compile_engine(
     model_path: str,
     system: str,
@@ -487,6 +545,8 @@ def compile_engine(
     comm_quant_mode: str | None = None,
     attention_backend: str | None = None,
     moe_kernel_source: str | None = None,
+    sparse_kv_offload: dict[str, float] | None = None,
+    spec_state_mode: str | None = None,
     moe_backend: str | None = None,
     enable_eplb: bool = False,
     wideep_num_slots: int | None = None,
@@ -538,6 +598,10 @@ def compile_engine(
         raise InvalidEngineConfigurationError(
             "AFD pool compilation requires op_level estimation without an fpm_profile"
         )
+    if (sparse_kv_offload is not None or spec_state_mode is not None) and (
+        backend != "trtllm" or forward_model == "fpm" or fpm_profile is not None
+    ):
+        raise InvalidEngineConfigurationError("sparse_kv_offload and spec_state_mode require TRT-LLM op-level timing")
     if not isinstance(decoder_replay, bool):
         raise InvalidEngineConfigurationError("decoder_replay must be a boolean")
     if encoder_parallel not in (None, "tp", "dp"):
@@ -589,7 +653,14 @@ def compile_engine(
     if profile is not None:
         if moe_kernel_source is not None:
             raise InvalidEngineConfigurationError("FPM profiles do not support moe_kernel_source")
-        if dcp_size is not None:
+        direct_sglang_dcp1 = (
+            backend == "sglang"
+            and type(dcp_size) is int
+            and dcp_size == 1
+            and forward_model == "fpm"
+            and interpolation == "direct"
+        )
+        if dcp_size is not None and not direct_sglang_dcp1:
             raise InvalidEngineConfigurationError("fpm_profile does not describe recorded DCP identity")
         if speculation is not None:
             raise InvalidEngineConfigurationError("FPM profiles support plain autoregressive decoder-only execution")
@@ -652,6 +723,7 @@ def compile_engine(
                 worker_type=worker_type,
                 fpm_options=fpm_config.options,
                 nextn=nextn,
+                dcp_size=dcp_size,
             )
             return bytes(aisim_core.engine_spec_bincode_from_json(spec_json))
         gemm_quant_mode = deployment.gemm_quant_mode
@@ -665,8 +737,7 @@ def compile_engine(
     # does not take a model_path (quant inference is done inside `get_model`).
     from aisim_core.sdk.speculation import SpeculationConfig
 
-    if backend == "vllm" and attention_backend == "FLASHINFER_MLA":
-        attention_backend = "flashinfer"
+    attention_backend = _op_attention_backend(backend, attention_backend)
     resolved_moe_tp = moe_tp_size if moe_tp_size is not None else 1
     resolved_moe_ep = moe_ep_size if moe_ep_size is not None else 1
     try:
@@ -702,6 +773,8 @@ def compile_engine(
             **({"enable_encoder_dp": encoder_parallel == "dp"} if encoder_parallel is not None else {}),
         )
         model_config.fpm_config = fpm_config
+        model_config.sparse_kv_offload = sparse_kv_offload
+        model_config.spec_state_mode = spec_state_mode
         # Apply MTP BEFORE get_model so the walked op lists carry the
         # (L+nextn)/L compute scale; accepted-token progress is applied above core.
         apply_nextn(model_config, nextn)
@@ -756,7 +829,14 @@ def compile_engine(
         strict_provenance,
     )
     if afd_pool_role is None:
-        model = get_model(model_path, model_config, backend, literal_version, database=database)
+        model = get_model(
+            model_path,
+            model_config,
+            backend,
+            literal_version,
+            database=database,
+            **({"model_revision": profile.model_revision} if profile is not None else {}),
+        )
     else:
         from aisim_core.sdk.models.afd import build_afd_model
 
@@ -799,6 +879,8 @@ def compile_engine(
         )
         if deployment.worker_type is not None:
             spec["engine"]["extra"]["worker_type"] = worker_type
+        if forward_model == "fpm":
+            _bind_fpm_kda_state_dtype(spec, deployment)
         spec_json = json.dumps(spec)
 
     return bytes(aisim_core.engine_spec_bincode_from_json(spec_json))
@@ -819,13 +901,16 @@ def _direct_fpm_spec_json(
     worker_type: str = "aggregated",
     fpm_options: dict | None = None,
     nextn: int = 0,
+    dcp_size: int | None = None,
 ) -> str:
     """Build whole-forward timing operations from metadata, without a graph."""
     if _database_mode_name(None, database_mode) != "SILICON":
-        raise ValueError("direct FPM interpolation requires database_mode='SILICON'; it has no analytical SOL model")
+        raise InvalidEngineConfigurationError(
+            "direct FPM interpolation requires database_mode='SILICON'; it has no analytical SOL model"
+        )
     identity = deployment.match_identity()
     execution = deployment.execution_profile
-    if execution is not None:
+    if execution is not None or dcp_size is not None:
         identity += list(deployment.execution_identity(profile.model_revision))
     if fpm_fmha_quant_mode is not None:
         if fpm_fmha_quant_mode not in {"bfloat16", "fp8", "fp8_block"}:
@@ -851,6 +936,7 @@ def _direct_fpm_spec_json(
         "moe_tp_size": deployment.moe_tp,
         "moe_ep_size": deployment.moe_ep,
         "cp_size": deployment.cp,
+        **({"dcp_size": dcp_size} if dcp_size is not None else {}),
         "weight_dtype": _rust_quant_to_dtype(deployment.gemm_quant_mode),
         "moe_dtype": _rust_moe_quant_to_dtype(deployment.moe_quant_mode),
         "activation_dtype": _rust_quant_to_dtype(deployment.fmha_quant_mode),
@@ -880,6 +966,7 @@ def _direct_fpm_spec_json(
                 "phase": phase,
                 "model_path": profile.model,
                 "match_identity": identity,
+                **({"dcp_size": dcp_size} if dcp_size is not None else {}),
                 "original_fmha_quant_mode": deployment.fmha_quant_mode if fpm_fmha_quant_mode is not None else None,
                 # Direct interpolation ignores this legacy operation field.
                 # Zero here is not an inferred resource or memory bound.
@@ -1018,6 +1105,12 @@ def build_engine_spec_json(
     # image configuration is compiled in.
     context_ops = json.loads(_ops_json(model.context_ops))
     generation_ops = json.loads(_ops_json(model.generation_ops))
+    if architecture == "KimiK31ForConditionalGeneration" and getattr(model, "afd_plan", None) is None:
+        from aisim_core.sdk.models.kimi_k31_allreduce import apply_kimi_fused_allreduce
+
+        generation_ops = apply_kimi_fused_allreduce(
+            generation_ops, identity, getattr(database, "systems_root", None) or systems_path
+        )
     vision = None
     if encoder_parallel is not None:
         from aisim_core.sdk.models.blocks.vit import encoder_shape_class

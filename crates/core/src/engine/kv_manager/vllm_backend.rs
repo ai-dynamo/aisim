@@ -3157,6 +3157,42 @@ impl VllmKvManager {
         self.lookup_prefill_cost(sequence, lease).0
     }
 
+    pub(crate) fn active_cached_prefix_blocks(
+        &self,
+        lease: &BlockRequestLease,
+        limit_blocks: usize,
+    ) -> usize {
+        lease
+            .entries
+            .iter()
+            .take(limit_blocks)
+            .filter(|entry| {
+                entry
+                    .identity
+                    .sequence_hash
+                    .and_then(|hash| self.pool.prefix_hit(hash))
+                    .is_some_and(|hit| hit.is_active)
+            })
+            .count()
+    }
+
+    /// Read-only admission probe for waiting requests. Unlike
+    /// [`Self::get_waiting_lease_prefill_cost`], this does not cache a grouped
+    /// hit or state miss on the lease.
+    pub(crate) fn peek_waiting_lease_prefill_cost(
+        &self,
+        sequence: &RequestSequence,
+        lease: &BlockRequestLease,
+    ) -> PrefillCost {
+        if self.grouped_prefix.is_some() {
+            return self.grouped_prefill_cost(sequence, lease).0;
+        }
+        if let Some(cost) = self.repeated_state_miss(sequence, lease) {
+            return cost;
+        }
+        self.lookup_prefill_cost(sequence, lease).0
+    }
+
     /// [`Self::get_lease_prefill_cost`] of a waiting request, which repeats
     /// its lookup every pass and keeps a [`StateMiss`] between them.
     /// A grouped prefix cache keeps its hit on the lease instead (see
@@ -3973,6 +4009,20 @@ mod tests {
         assert!(manager.pool.prefix_hit(first_hashes[1]).unwrap().is_active);
         assert!(!manager.pool.prefix_hit(first_hashes[2]).unwrap().is_active);
         assert!(!manager.pool.prefix_hit(first_hashes[3]).unwrap().is_active);
+        let (_, identities) = RequestSequence::new(
+            Uuid::from_u128(20),
+            (0..16).collect(),
+            0,
+            0,
+            4,
+            true,
+            true,
+            false,
+            None,
+        );
+        let candidate = BlockRequestLease::new(Uuid::from_u128(20), identities);
+        assert_eq!(manager.active_cached_prefix_blocks(&candidate, 1), 1);
+        assert_eq!(manager.active_cached_prefix_blocks(&candidate, 4), 2);
 
         // Time 5: finishing request 1 frees its private tail and leaves all
         // five complete blocks cached but inactive.

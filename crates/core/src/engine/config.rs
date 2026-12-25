@@ -4,6 +4,8 @@
 // Hybrid checkpoint contract adapted and modified from SGLang (Apache-2.0).
 // Copyright 2023-2026 SGLang Team.
 // Source: https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/runtime_context.py
+// TensorRT-LLM 7a44720abe0f72f78f45a9db4cf95d1d443aec77 overlap-scheduler batch depth
+// adapted (Apache-2.0); see THIRD_PARTY_NOTICES.md.
 // See THIRD_PARTY_NOTICES.md for the complete source list and modification scope.
 // Modified behavioral adaptation of SGLang v0.5.22; see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
@@ -24,9 +26,12 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::engine::common::speculative::normalize_conditional_accept_rates;
+use crate::engine::common::speculative::{
+    TrtllmForcedAcceptance, normalize_conditional_accept_rates,
+};
 use crate::engine::handoff::TransferTimingMode;
 use crate::engine::host_offload::HostPolicy;
+use crate::engine::kv_manager::trtllm_kvcm_v2::intermediate_scratch_slots;
 use crate::engine::kv_manager::{
     GroupedPrefixRules, GroupedTransferRules, SourceReleaseOrder, VllmRuleVersion,
 };
@@ -291,6 +296,27 @@ pub enum PreemptionMode {
     Lifo,
     /// Evict the oldest runnable request.
     Fifo,
+}
+
+/// How MTP/EAGLE verification rounds draw their accepted draft count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NextnAcceptanceSampling {
+    /// Each rank samples the conditional acceptance rates from its own seeded
+    /// stream (`aic_mtp_seed` plus the rank's seed offset).
+    #[default]
+    Independent,
+    /// TensorRT-LLM's forced acceptance
+    /// (`TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS`): a fixed pool indexed by
+    /// the forward counter and the row's generation slot, shared by every
+    /// attention-DP rank. The rates must encode a forced count.
+    TrtllmForced,
+}
+
+impl NextnAcceptanceSampling {
+    fn is_independent(&self) -> bool {
+        *self == Self::Independent
+    }
 }
 
 /// SGLang waiting-queue ordering.
@@ -652,12 +678,55 @@ pub enum TrtllmCapacityPolicy {
     GuaranteedNoEvict,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecStateMode {
+    #[default]
+    IntermediatePromotion,
+    StateReplay,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TrtllmHybridSnapshotConfig {
+    pub periodic_snapshot_interval: Option<usize>,
+    pub enable_branch_snapshot: bool,
+    pub force_chunk_at_snapshots: bool,
+    pub spec_state_mode: SpecStateMode,
+    // TODO(trtllm-tolist-fix): models eager >128-token counts.tolist() D2H sync in 1.4.0rc7 masked MoE;
+    // keep 0.0 (or deprecate) once TRT-LLM switches Nemotron Shortcut to fused variable-M NVFP4 MoE.
+    pub prefill_eager_sync_overhead_ms: f64,
+}
+
+impl Default for TrtllmHybridSnapshotConfig {
+    fn default() -> Self {
+        Self {
+            periodic_snapshot_interval: None,
+            enable_branch_snapshot: true,
+            force_chunk_at_snapshots: true,
+            spec_state_mode: SpecStateMode::default(),
+            prefill_eager_sync_overhead_ms: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SparseKvOffloadConfig {
+    pub host_history_blocks: usize,
+    pub arena_blocks_per_request: usize,
+}
+
 /// Serializable TensorRT-LLM scheduler controls.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TrtllmConfig {
     /// Capacity scheduler policy.
     pub capacity_scheduler_policy: TrtllmCapacityPolicy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hybrid_snapshots: Option<TrtllmHybridSnapshotConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sparse_kv_offload: Option<SparseKvOffloadConfig>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -936,6 +1005,9 @@ pub enum G2Connector {
     /// computed block stored, evicted in the CPU block pool's free-queue order.
     #[serde(rename = "simple_cpu_v0_32")]
     SimpleCpuV032,
+    /// Coupled attention and recurrent-state cache in TensorRT-LLM KVCM V2.
+    #[serde(rename = "trtllm_kvcm_v2")]
+    TrtllmKvcmV2,
 }
 
 impl G2Connector {
@@ -994,6 +1066,10 @@ impl G2Connector {
                 preemption_waits_for_all: true,
                 admits_kv_holders_first: true,
                 polled_load_start: Some(LoadCopyStart::LaunchEnd),
+            },
+            Self::TrtllmKvcmV2 => ConnectorRules {
+                polled_load_start: None,
+                ..Self::OffloadingV032.rules()
             },
         }
     }
@@ -1214,6 +1290,27 @@ pub struct PassLaunchConfig {
     pub eager_queue_fraction: f64,
 }
 
+/// TensorRT-LLM attention-DP context-prefill balancing.
+///
+/// Modified simulation contract from NVIDIA TensorRT-LLM commit
+/// `a9aab9605ab233104355a72770a8cc13ce365280`,
+/// `tensorrt_llm/_torch/pyexecutor/py_executor.py` (`_balance_adp_requests`),
+/// Apache-2.0. See THIRD_PARTY_NOTICES.md.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttentionDpBalanceConfig {
+    /// Group passes to wait for context work on every rank before admitting it anyway.
+    #[serde(default = "default_adp_balance_timeout_iters")]
+    pub timeout_iters: usize,
+    /// Group passes to wait once every rank has context work before admitting it.
+    #[serde(default)]
+    pub batching_wait_iters: usize,
+}
+
+const fn default_adp_balance_timeout_iters() -> usize {
+    50
+}
+
 impl PassLaunchConfig {
     fn validate(&self) -> Result<()> {
         for (field, ms) in [
@@ -1245,6 +1342,8 @@ impl PassLaunchConfig {
 pub struct StateCacheConfig {
     /// Bytes occupied by one physical working state or snapshot.
     pub bytes_per_request: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_state_slots: Option<usize>,
     /// Present when the state is a sliding window (DeepSeek V4) rather than a
     /// recurrent state: vLLM can then resume at any retained aligned boundary
     /// the request passed, not only where a step ended.
@@ -1331,7 +1430,7 @@ pub struct EngineConfig {
     /// Optional prompt-plus-output token limit for every backend.
     /// Prompts at or above the limit are rejected; generation stops at the limit.
     /// For afd, None preserves the undeclared memory window; EngineFactory
-    /// derives the runtime scheduler limit from the provider's isl + osl.
+    /// derives the runtime scheduler limit with role-specific SGLang headroom.
     pub max_model_len: Option<usize>,
     /// Maximum concurrently runnable sequences. JSON null removes the explicit
     /// limit; SGLang then derives its request capacity from KV and context size.
@@ -1353,10 +1452,11 @@ pub struct EngineConfig {
     /// Includes chunk continuation and idle rounds; zero disables the interval.
     #[serde(default)]
     pub prefill_decode_interval: usize,
-    /// vLLM `--async-scheduling`. The engine then keeps a second batch queued
-    /// behind the running one, which a request arriving at a busy engine
-    /// misses. Replay defaults to async scheduling unless it uses ngram drafts
-    /// or combines MTP and G2 host offload without a recurrent state cache.
+    /// vLLM `--async-scheduling` or TensorRT-LLM's overlap scheduler
+    /// (`disable_overlap_scheduler: false`). The engine keeps a second batch
+    /// committed behind the running one. vLLM defaults to async scheduling
+    /// except with ngram drafts or MTP and G2 without a recurrent state cache.
+    /// TensorRT-LLM defaults to async on aggregated and decode workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub async_scheduling: Option<bool>,
     /// vLLM async scheduling's CPU launch costs: a pass's outputs leave once
@@ -1369,6 +1469,9 @@ pub struct EngineConfig {
     /// for completed loads. See [`PassLaunchConfig`] for the MTP restriction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<PassLaunchConfig>,
+    /// TensorRT-LLM attention-DP context balancing. Unset disables balancing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_dp_balance: Option<AttentionDpBalanceConfig>,
     /// Whether complete blocks remain reusable after request release.
     #[serde(default = "default_true")]
     pub enable_prefix_caching: bool,
@@ -1399,6 +1502,13 @@ pub struct EngineConfig {
     /// Base seed for deterministic worker-local MTP acceptance sampling.
     #[serde(default = "default_aic_mtp_seed")]
     pub aic_mtp_seed: u64,
+    /// How verification rounds draw accepted drafts; see
+    /// [`NextnAcceptanceSampling`].
+    #[serde(
+        default,
+        skip_serializing_if = "NextnAcceptanceSampling::is_independent"
+    )]
+    pub nextn_acceptance_sampling: NextnAcceptanceSampling,
     /// vLLM `speculative_config.disable_eagle_block_drop`: MTP keeps the
     /// non-speculative prefix-cache rules (no trailing-block drop).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1436,6 +1546,9 @@ pub struct EngineConfig {
     /// Optional KVCR peer G2 fetch. Replay-owned.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kvcr: Option<crate::engine::KvcrConfig>,
+    /// Optional external KV manager reached through a connector worker.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_connector: Option<crate::engine::KvConnectorConfig>,
     /// Optional manual vLLM G1 token/state cache configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_cache: Option<StateCacheConfig>,
@@ -1502,6 +1615,8 @@ struct EngineConfigWire {
     async_scheduling: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     launch: Option<PassLaunchConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attention_dp_balance: Option<AttentionDpBalanceConfig>,
     #[serde(default = "default_true")]
     enable_prefix_caching: bool,
     #[serde(default = "default_true")]
@@ -1520,6 +1635,8 @@ struct EngineConfigWire {
     aic_nextn_accept_rates: Option<String>,
     #[serde(default = "default_aic_mtp_seed")]
     aic_mtp_seed: u64,
+    #[serde(default)]
+    nextn_acceptance_sampling: NextnAcceptanceSampling,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     disable_eagle_block_drop: bool,
     #[serde(default)]
@@ -1551,6 +1668,8 @@ struct EngineConfigWire {
     #[serde(default)]
     kvcr: Option<crate::engine::KvcrConfig>,
     #[serde(default)]
+    kv_connector: Option<crate::engine::KvConnectorConfig>,
+    #[serde(default)]
     kv_transfer_bandwidth: Option<f64>,
     #[serde(default)]
     kv_transfer_timing_mode: TransferTimingMode,
@@ -1574,10 +1693,16 @@ impl<'de> Deserialize<'de> for EngineConfig {
         D: Deserializer<'de>,
     {
         let wire = EngineConfigWire::deserialize(deserializer)?;
+        let fixed_trtllm_state_pool = wire.backend == Backend::Trtllm
+            && wire
+                .state_cache
+                .as_ref()
+                .is_some_and(|s| s.max_state_slots.is_some())
+            && wire.native_host_offload.is_none();
         if wire.state_cache.is_some()
             && (wire.num_gpu_blocks.is_none()
                 || wire.block_size.is_none()
-                || wire.kv_cache_bytes_per_token.is_none())
+                || (!fixed_trtllm_state_pool && wire.kv_cache_bytes_per_token.is_none()))
         {
             return Err(serde::de::Error::custom(
                 "state_cache requires explicit num_gpu_blocks, block_size and kv_cache_bytes_per_token",
@@ -1598,6 +1723,7 @@ impl<'de> Deserialize<'de> for EngineConfig {
             prefill_decode_interval: wire.prefill_decode_interval,
             async_scheduling: wire.async_scheduling,
             launch: wire.launch,
+            attention_dp_balance: wire.attention_dp_balance,
             enable_prefix_caching: wire.enable_prefix_caching,
             enable_chunked_prefill: wire.enable_chunked_prefill,
             speedup_ratio: wire.speedup_ratio,
@@ -1607,6 +1733,7 @@ impl<'de> Deserialize<'de> for EngineConfig {
             aic_nextn: wire.aic_nextn,
             aic_nextn_accept_rates: wire.aic_nextn_accept_rates,
             aic_mtp_seed: wire.aic_mtp_seed,
+            nextn_acceptance_sampling: wire.nextn_acceptance_sampling,
             disable_eagle_block_drop: wire.disable_eagle_block_drop,
             worker_type: wire.worker_type,
             preemption_mode: wire.preemption_mode,
@@ -1620,6 +1747,7 @@ impl<'de> Deserialize<'de> for EngineConfig {
             native_host_offload: wire.native_host_offload,
             g3_offload: wire.g3_offload,
             kvcr: wire.kvcr,
+            kv_connector: wire.kv_connector,
             state_cache: wire.state_cache,
             prefix_match_unit: wire.prefix_match_unit,
             kv_transfer_bandwidth: wire.kv_transfer_bandwidth,
@@ -1651,6 +1779,7 @@ impl Default for EngineConfig {
             prefill_decode_interval: 0,
             async_scheduling: None,
             launch: None,
+            attention_dp_balance: None,
             enable_prefix_caching: true,
             enable_chunked_prefill: true,
             speedup_ratio: 1.0,
@@ -1660,6 +1789,7 @@ impl Default for EngineConfig {
             aic_nextn: None,
             aic_nextn_accept_rates: None,
             aic_mtp_seed: default_aic_mtp_seed(),
+            nextn_acceptance_sampling: NextnAcceptanceSampling::Independent,
             disable_eagle_block_drop: false,
             worker_type: WorkerType::Aggregated,
             preemption_mode: PreemptionMode::Lifo,
@@ -1673,6 +1803,7 @@ impl Default for EngineConfig {
             native_host_offload: None,
             g3_offload: None,
             kvcr: None,
+            kv_connector: None,
             state_cache: None,
             prefix_match_unit: None,
             kv_transfer_bandwidth: None,
@@ -1697,15 +1828,54 @@ impl EngineConfig {
             && let TimingModelConfig::External { provider, config } = &self.timing_model
             && matches!(provider.as_str(), "afd" | "aic-afd")
         {
-            self.max_model_len = Some(Self::afd_workload_window(config)?);
+            let (isl, osl) = Self::afd_workload_lengths(config)?;
+            // SGLang reserves positions for admission and generation. Keep
+            // these runtime limits separate from workload-sized KV memory.
+            let required_window = match self.worker_type {
+                WorkerType::Prefill => isl + 7,
+                WorkerType::Decode => isl + osl + 2,
+                WorkerType::Aggregated => (isl + 7).max(isl + osl + 2),
+            };
+            let window = match self.worker_type {
+                // Native traffic can differ from the provider's reference
+                // lengths. Retain the previous isl+osl admission range.
+                WorkerType::Prefill => required_window.max(isl + osl),
+                _ => required_window,
+            };
+            self.max_model_len =
+                Some(usize::try_from(window).context("AFD scheduler window exceeds usize range")?);
         }
         self.validate()?;
         Ok(self)
     }
 
-    /// Read only the AFD workload needed to resolve an undeclared scheduler
-    /// window. Borrowing the descriptor avoids cloning the model/estimator data.
+    /// Capture the omitted-window policy before resolving the runtime window.
+    /// Timing reference lengths need not describe the requests being replayed.
+    pub(crate) fn afd_request_kv_capacity(&self) -> Result<Option<usize>> {
+        if self.max_model_len.is_none()
+            && self.afd.is_some()
+            && matches!(&self.timing_model, TimingModelConfig::External { provider, .. }
+                if matches!(provider.as_str(), "afd" | "aic-afd"))
+        {
+            Ok(Some(
+                self.num_gpu_blocks
+                    .checked_mul(self.block_size)
+                    .context("AFD KV capacity exceeds usize range")?,
+            ))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Recognize legacy scheduler declarations, which omitted headroom.
+    #[cfg(any(feature = "python", test))]
     pub(crate) fn afd_workload_window(timing: &serde_json::Value) -> Result<usize> {
+        let (isl, osl) = Self::afd_workload_lengths(timing)?;
+        usize::try_from(isl + osl).context("AFD workload window exceeds usize range")
+    }
+
+    /// Borrow the workload without cloning the model/estimator descriptor.
+    fn afd_workload_lengths(timing: &serde_json::Value) -> Result<(u64, u64)> {
         #[derive(Deserialize)]
         struct Workload {
             isl: u32,
@@ -1716,8 +1886,7 @@ impl EngineConfig {
             workload.isl > 0 && workload.osl > 0,
             "AFD isl/osl must be positive"
         );
-        usize::try_from(u64::from(workload.isl) + u64::from(workload.osl))
-            .context("AFD scheduler window exceeds usize range")
+        Ok((u64::from(workload.isl), u64::from(workload.osl)))
     }
 
     /// The public G2 exception requires the complete canonical cost identity;
@@ -1730,6 +1899,9 @@ impl EngineConfig {
     }
 
     pub(crate) fn validate_host_offload_speculation(&self) -> anyhow::Result<()> {
+        if self.backend == Backend::Trtllm {
+            return Ok(());
+        }
         let timing_speculative = match &self.timing_model {
             TimingModelConfig::External { config, .. } => {
                 config.get("nextn").is_some_and(|v| v.as_u64() != Some(0))
@@ -1783,17 +1955,24 @@ impl EngineConfig {
     /// two with async scheduling and one without. Engine replay does not model
     /// pipeline parallelism, which would raise this depth. MTP with G2 runs
     /// synchronously, except with a recurrent state cache.
+    ///
+    /// TensorRT-LLM's overlap scheduler keeps the same two batches: iteration
+    /// k+1 schedules and launches its batch before it waits for pass k and
+    /// processes pass k's outputs (`PyExecutor._executor_loop_overlap`).
     pub(crate) fn max_concurrent_batches(&self) -> usize {
-        if self.backend == Backend::Vllm
-            && self.async_scheduling != Some(false)
-            && !(self.native_host_offload.is_some()
-                && self.aic_nextn.is_some()
-                && !self.has_recurrent_state())
-        {
-            2
-        } else {
-            1
-        }
+        let overlapped = match self.backend {
+            Backend::Vllm => {
+                self.async_scheduling != Some(false)
+                    && !(self.native_host_offload.is_some()
+                        && self.aic_nextn.is_some()
+                        && !self.has_recurrent_state())
+            }
+            Backend::Trtllm => self
+                .async_scheduling
+                .unwrap_or(self.worker_type != WorkerType::Prefill),
+            Backend::Sglang => false,
+        };
+        if overlapped { 2 } else { 1 }
     }
 
     /// The gate of a grouped prefill or decode rank. `VllmCore` construction
@@ -1933,6 +2112,24 @@ impl EngineConfig {
         Ok(())
     }
 
+    /// Whether vLLM would run this engine's KV connector steps in the engine
+    /// process while it keeps a second batch committed. vLLM steps its worker
+    /// in process only with one rank in all: one tensor-parallel and one
+    /// attention-DP rank (pipeline parallelism is not modeled). A connector
+    /// load or save then blocks the engine thread. An engine whose driver
+    /// does not state the tensor-parallel size is taken to use worker
+    /// processes.
+    pub(crate) fn kv_connector_runs_in_process(
+        &self,
+        tensor_parallel_size: Option<u32>,
+        dp_size: u32,
+    ) -> bool {
+        self.kv_connector.is_some()
+            && tensor_parallel_size == Some(1)
+            && dp_size == 1
+            && self.max_concurrent_batches() == 2
+    }
+
     fn validate_state_cache(&self) -> Result<()> {
         if let Some(unit) = self.prefix_match_unit {
             // A grouped cache hashes at the unit itself. The grouped gate
@@ -1958,9 +2155,72 @@ impl EngineConfig {
             );
         }
         if let Some(state_cache) = &self.state_cache {
+            if self.backend == Backend::Trtllm {
+                let mode = self
+                    .trtllm
+                    .hybrid_snapshots
+                    .as_ref()
+                    .map_or(SpecStateMode::IntermediatePromotion, |config| {
+                        config.spec_state_mode
+                    });
+                let scratch = intermediate_scratch_slots(mode, self.aic_nextn)
+                    .ok_or_else(|| anyhow::anyhow!("state slot capacity overflowed"))?;
+                let required = scratch
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("state slot capacity overflowed"))?;
+                ensure!(
+                    state_cache
+                        .max_state_slots
+                        .is_some_and(|capacity| capacity >= required),
+                    "trtllm state_cache.max_state_slots must fit one working state and its speculative scratch"
+                );
+                ensure!(
+                    state_cache.bytes_per_request > 0,
+                    "state_cache.bytes_per_request must be positive"
+                );
+                ensure!(
+                    state_cache.sliding_window.is_none(),
+                    "trtllm state_cache does not support sliding windows"
+                );
+                ensure!(
+                    self.worker_type == WorkerType::Aggregated || !self.enable_prefix_caching,
+                    "trtllm state_cache does not support prefix caching in disaggregated workers"
+                );
+                ensure!(
+                    self.prefix_match_unit.is_none()
+                        || self.prefix_match_unit == Some(self.block_size),
+                    "trtllm state_cache requires block-aligned prefix_match_unit"
+                );
+                ensure!(
+                    self.g3_offload.is_none(),
+                    "state_cache does not support g3_offload"
+                );
+                if let Some(host) = &self.native_host_offload {
+                    ensure!(
+                        host.connector == G2Connector::TrtllmKvcmV2
+                            && self.prefix_match_unit == Some(self.block_size),
+                        "trtllm state_cache with host offload requires trtllm_kvcm_v2 and prefix_match_unit equal to block_size"
+                    );
+                    let bytes = self.kv_cache_bytes_per_token.ok_or_else(|| {
+                        anyhow::anyhow!("native_host_offload requires kv_cache_bytes_per_token")
+                    })?;
+                    state_cache.state_blocks(self.block_size, bytes)?;
+                }
+                if let Some(depth) = state_cache.num_speculative_states {
+                    ensure!(
+                        depth > 0 && self.aic_nextn == Some(depth),
+                        "state_cache.num_speculative_states must match positive aic_nextn"
+                    );
+                }
+                return Ok(());
+            }
             ensure!(
                 self.backend == Backend::Vllm,
                 "state_cache is supported only for backend=vllm"
+            );
+            ensure!(
+                state_cache.max_state_slots.is_none(),
+                "state_cache.max_state_slots is not supported for backend=vllm"
             );
             if let Some(host) = &self.native_host_offload {
                 if state_cache.sliding_window.is_some() {
@@ -2063,6 +2323,44 @@ impl EngineConfig {
 
     /// Validate rank configuration without constructing a scheduler or timing provider.
     pub fn validate(&self) -> Result<()> {
+        if let Some(snapshots) = &self.trtllm.hybrid_snapshots {
+            ensure!(
+                self.backend == Backend::Trtllm,
+                "trtllm.hybrid_snapshots requires backend=trtllm"
+            );
+            ensure!(
+                snapshots.prefill_eager_sync_overhead_ms.is_finite()
+                    && snapshots.prefill_eager_sync_overhead_ms >= 0.0,
+                "trtllm.hybrid_snapshots.prefill_eager_sync_overhead_ms must be finite and non-negative"
+            );
+            ensure!(
+                snapshots
+                    .periodic_snapshot_interval
+                    .is_none_or(|interval| interval > 0
+                        && self.block_size > 0
+                        && interval.is_multiple_of(self.block_size)),
+                "trtllm.hybrid_snapshots.periodic_snapshot_interval must be a positive multiple of block_size"
+            );
+        }
+        if let Some(sparse) = &self.trtllm.sparse_kv_offload {
+            ensure!(
+                self.backend == Backend::Trtllm,
+                "trtllm.sparse_kv_offload requires backend=trtllm"
+            );
+            ensure!(
+                self.aic_nextn.is_none(),
+                "trtllm.sparse_kv_offload does not support aic_nextn"
+            );
+            ensure!(
+                sparse.host_history_blocks > 0,
+                "trtllm.sparse_kv_offload.host_history_blocks must be positive"
+            );
+            ensure!(
+                sparse.arena_blocks_per_request > 0
+                    && sparse.arena_blocks_per_request <= self.num_gpu_blocks,
+                "trtllm.sparse_kv_offload.arena_blocks_per_request must be positive and no greater than num_gpu_blocks"
+            );
+        }
         self.validate_state_cache()?;
         if let Some(mamba) = &self.sglang.mamba_cache {
             mamba.validate(self)?;
@@ -2104,18 +2402,37 @@ impl EngineConfig {
             "prefill_decode_interval is supported only for backend=sglang"
         );
         ensure!(
-            self.backend == Backend::Vllm || self.async_scheduling.is_none(),
-            "async_scheduling is supported only for backend=vllm"
+            matches!(self.backend, Backend::Vllm | Backend::Trtllm)
+                || self.async_scheduling.is_none(),
+            "async_scheduling is supported only for backend=vllm or backend=trtllm"
         );
         if let Some(launch) = &self.launch {
             launch.validate()?;
             ensure!(
-                self.max_concurrent_batches() > 1,
+                self.backend == Backend::Vllm && self.max_concurrent_batches() > 1,
                 "launch requires vLLM async_scheduling"
             );
             ensure!(
                 self.worker_type == WorkerType::Aggregated,
                 "launch is supported only on aggregated workers"
+            );
+        }
+        if let Some(balance) = &self.attention_dp_balance {
+            ensure!(
+                self.worker_type == WorkerType::Aggregated,
+                "attention_dp_balance is supported only on aggregated workers"
+            );
+            ensure!(
+                self.native_host_offload.is_none(),
+                "attention_dp_balance does not support native_host_offload"
+            );
+            ensure!(
+                balance.timeout_iters > 0,
+                "attention_dp_balance.timeout_iters must be positive"
+            );
+            ensure!(
+                self.backend == Backend::Trtllm,
+                "attention_dp_balance is supported only for backend=trtllm"
             );
         }
         ensure!(
@@ -2211,7 +2528,29 @@ impl EngineConfig {
             "pipeline_fill_passes must be at most {MAX_PIPELINE_FILL_PASSES}"
         );
         if let Some(nextn) = self.aic_nextn {
-            normalize_conditional_accept_rates(nextn, self.aic_nextn_accept_rates.as_deref())?;
+            let rates =
+                normalize_conditional_accept_rates(nextn, self.aic_nextn_accept_rates.as_deref())?;
+            if self.nextn_acceptance_sampling == NextnAcceptanceSampling::TrtllmForced {
+                ensure!(
+                    self.backend == Backend::Trtllm,
+                    "nextn_acceptance_sampling=trtllm_forced requires backend=trtllm"
+                );
+                ensure!(
+                    self.aic_nextn_accept_rates
+                        .as_deref()
+                        .is_some_and(|rates| !rates.trim().is_empty()),
+                    "nextn_acceptance_sampling=trtllm_forced requires explicit aic_nextn_accept_rates"
+                );
+                TrtllmForcedAcceptance::from_conditional_rates(&rates)?;
+            }
+            // TensorRT-LLM verifies a whole draft round or none, so a smaller
+            // budget would never schedule a generation step.
+            ensure!(
+                self.backend != Backend::Trtllm
+                    || self.worker_type == WorkerType::Prefill
+                    || self.max_num_batched_tokens > nextn,
+                "backend=trtllm with aic_nextn requires max_num_batched_tokens of at least aic_nextn + 1, one whole verification round"
+            );
             ensure!(
                 self.decode_speedup_ratio == 1.0,
                 "aic_nextn requires decode_speedup_ratio=1.0 because MTP output acceleration is modeled by burst sampling"
@@ -2224,6 +2563,10 @@ impl EngineConfig {
             ensure!(
                 !self.disable_eagle_block_drop,
                 "disable_eagle_block_drop requires aic_nextn"
+            );
+            ensure!(
+                self.nextn_acceptance_sampling == NextnAcceptanceSampling::Independent,
+                "nextn_acceptance_sampling=trtllm_forced requires aic_nextn"
             );
         }
         ensure!(
@@ -2314,9 +2657,10 @@ impl EngineConfig {
                 host.connector.is_default(),
                 "g3_offload requires host_offload.connector=offloading_v0_24"
             );
+            // A decode worker starts from the transferred prefix.
             ensure!(
-                self.worker_type == WorkerType::Aggregated,
-                "g3_offload is supported only for worker_type=aggregated"
+                self.worker_type != WorkerType::Decode,
+                "g3_offload supports aggregated and prefill workers only"
             );
         }
         if let Some(kvcr) = &self.kvcr {
@@ -2342,12 +2686,49 @@ impl EngineConfig {
                 "kvcr supports aggregated and prefill workers only"
             );
         }
+        if let Some(kv_connector) = &self.kv_connector {
+            kv_connector.validate()?;
+            ensure!(
+                self.backend == Backend::Vllm,
+                "kv_connector is supported only for backend=vllm"
+            );
+            ensure!(
+                self.worker_type == WorkerType::Aggregated,
+                "kv_connector is supported only for worker_type=aggregated"
+            );
+            ensure!(
+                self.enable_prefix_caching,
+                "kv_connector requires enable_prefix_caching=true"
+            );
+            // The external manager is the only tier below G1.
+            ensure!(
+                self.native_host_offload.is_none() && self.g3_offload.is_none(),
+                "kv_connector cannot be combined with native_host_offload or g3_offload"
+            );
+            // Externally loaded tokens are folded into scalar token blocks only.
+            ensure!(
+                self.state_cache.is_none() && self.kv_cache_groups.is_empty(),
+                "kv_connector requires a scalar uniform FullAttention KV pool"
+            );
+            ensure!(
+                self.aic_nextn.is_none(),
+                "kv_connector does not support speculative decoding"
+            );
+            // `launch` times vLLM's engine loop without a connector step in it.
+            ensure!(
+                self.launch.is_none(),
+                "kv_connector cannot be combined with launch"
+            );
+        }
         self.validate_host_offload_speculation()?;
         if let Some(host_offload) = &self.native_host_offload {
             host_offload.validate()?;
             ensure!(
-                self.backend == Backend::Vllm,
-                "native_host_offload is supported only for backend=vllm"
+                (self.backend == Backend::Trtllm
+                    && host_offload.connector == G2Connector::TrtllmKvcmV2)
+                    || (self.backend == Backend::Vllm
+                        && host_offload.connector != G2Connector::TrtllmKvcmV2),
+                "native_host_offload requires backend=vllm with a vLLM connector or backend=trtllm with trtllm_kvcm_v2"
             );
             // A held P/D source reaches the connector's finish hook only after
             // its transfer, while vLLM finishes it before. A sliding window
@@ -2365,7 +2746,10 @@ impl EngineConfig {
                 self.enable_prefix_caching,
                 "native_host_offload requires enable_prefix_caching=true"
             );
-            if self.aic_nextn.is_some() && self.has_recurrent_state() {
+            if self.backend != Backend::Trtllm
+                && self.aic_nextn.is_some()
+                && self.has_recurrent_state()
+            {
                 // Replay does not model the EAGLE block drop hiding the last
                 // block, and the recurrent state, that a host load restored.
                 // A sliding window resumes one block lower instead.
@@ -2373,14 +2757,10 @@ impl EngineConfig {
                     self.disable_eagle_block_drop,
                     "native_host_offload with aic_nextn and state_cache requires disable_eagle_block_drop"
                 );
-            } else if self.aic_nextn.is_some() {
+            } else if self.backend != Backend::Trtllm && self.aic_nextn.is_some() {
                 ensure!(
                     self.async_scheduling != Some(true),
                     "native_host_offload with MTP requires async_scheduling=false"
-                );
-                ensure!(
-                    self.g3_offload.is_none(),
-                    "native_host_offload with aic_nextn does not support g3_offload"
                 );
                 ensure!(
                     self.kvcr.is_none() || self.worker_type == WorkerType::Aggregated,
@@ -3003,6 +3383,7 @@ mod tests {
         assert_eq!(
             StateCacheConfig {
                 bytes_per_request: usize::MAX,
+                max_state_slots: None,
                 sliding_window: None,
                 num_speculative_states: None,
                 prefill_checkpoint: false,
@@ -3018,7 +3399,7 @@ mod tests {
     fn state_cache_rejects_non_vllm_and_offload_configs() {
         for (field, value, message) in [
             ("backend", serde_json::json!("sglang"), "backend=vllm"),
-            ("backend", serde_json::json!("trtllm"), "backend=vllm"),
+            ("backend", serde_json::json!("trtllm"), "max_state_slots"),
             (
                 "native_host_offload",
                 serde_json::json!({"num_host_blocks": 8}),
@@ -3137,6 +3518,176 @@ mod tests {
         invalid = config;
         invalid.num_gpu_blocks = 2;
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn trtllm_hybrid_controls_validate() {
+        let mut config = EngineConfig::default();
+        config.trtllm.hybrid_snapshots = Some(TrtllmHybridSnapshotConfig::default());
+        assert!(config.validate().is_err());
+        config.backend = Backend::Trtllm;
+        config
+            .trtllm
+            .hybrid_snapshots
+            .as_mut()
+            .unwrap()
+            .prefill_eager_sync_overhead_ms = f64::NAN;
+        assert!(config.validate().is_err());
+        config
+            .trtllm
+            .hybrid_snapshots
+            .as_mut()
+            .unwrap()
+            .prefill_eager_sync_overhead_ms = 1.0;
+        config
+            .trtllm
+            .hybrid_snapshots
+            .as_mut()
+            .unwrap()
+            .periodic_snapshot_interval = Some(64);
+        assert!(config.validate().is_ok());
+        config
+            .trtllm
+            .hybrid_snapshots
+            .as_mut()
+            .unwrap()
+            .periodic_snapshot_interval = Some(63);
+        assert!(config.validate().is_err());
+        config
+            .trtllm
+            .hybrid_snapshots
+            .as_mut()
+            .unwrap()
+            .periodic_snapshot_interval = None;
+        config.validate().unwrap();
+        config.trtllm.sparse_kv_offload = Some(SparseKvOffloadConfig {
+            host_history_blocks: 16,
+            arena_blocks_per_request: 2,
+        });
+        assert!(config.validate().is_ok());
+        config.aic_nextn = Some(1);
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn trtllm_fixed_state_pool_and_coupled_connector_validate() {
+        let mut config = EngineConfig {
+            block_size: 4,
+            num_gpu_blocks: 8,
+            kv_cache_bytes_per_token: Some(16),
+            prefix_match_unit: Some(4),
+            state_cache: Some(StateCacheConfig {
+                bytes_per_request: 64,
+                max_state_slots: Some(3),
+                sliding_window: None,
+                num_speculative_states: None,
+                prefill_checkpoint: false,
+                junction_checkpoints: false,
+            }),
+            ..EngineConfig::for_backend(Backend::Trtllm)
+        };
+        config.trtllm.hybrid_snapshots = Some(TrtllmHybridSnapshotConfig {
+            periodic_snapshot_interval: Some(8),
+            ..Default::default()
+        });
+        config.validate().unwrap();
+        config.native_host_offload =
+            Some(NativeHostOffloadConfig::new(16).with_connector(G2Connector::TrtllmKvcmV2));
+        config.validate().unwrap();
+        let encoded = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            encoded["native_host_offload"]["connector"],
+            "trtllm_kvcm_v2"
+        );
+        serde_json::from_value::<EngineConfig>(encoded)
+            .unwrap()
+            .validate()
+            .unwrap();
+
+        let mut no_kv_bytes = config.clone();
+        no_kv_bytes.native_host_offload = None;
+        no_kv_bytes.kv_cache_bytes_per_token = None;
+        no_kv_bytes.validate().unwrap();
+        let encoded_no_kv = serde_json::to_value(&no_kv_bytes).unwrap();
+        serde_json::from_value::<EngineConfig>(encoded_no_kv)
+            .unwrap()
+            .validate()
+            .unwrap();
+
+        let mut invalid = config.clone();
+        invalid.backend = Backend::Vllm;
+        assert!(invalid.validate().is_err());
+        invalid = config.clone();
+        invalid.state_cache.as_mut().unwrap().max_state_slots = None;
+        assert!(invalid.validate().is_err());
+        invalid = config.clone();
+        invalid.native_host_offload = None;
+        invalid.worker_type = WorkerType::Prefill;
+        assert!(invalid.validate().is_err());
+        invalid.enable_prefix_caching = false;
+        invalid.validate().unwrap();
+        invalid = config.clone();
+        invalid.aic_nextn = Some(1);
+        invalid.validate().unwrap();
+        invalid.aic_nextn = Some(2);
+        assert!(invalid.validate().is_err());
+        invalid
+            .trtllm
+            .hybrid_snapshots
+            .as_mut()
+            .unwrap()
+            .spec_state_mode = SpecStateMode::StateReplay;
+        invalid.state_cache.as_mut().unwrap().max_state_slots = Some(1);
+        invalid.validate().unwrap();
+
+        let mut vllm = EngineConfig {
+            block_size: 4,
+            num_gpu_blocks: 8,
+            kv_cache_bytes_per_token: Some(16),
+            state_cache: config.state_cache,
+            ..EngineConfig::for_backend(Backend::Vllm)
+        };
+        assert!(vllm.validate().is_err());
+        vllm.state_cache = None;
+        vllm.native_host_offload =
+            Some(NativeHostOffloadConfig::new(16).with_connector(G2Connector::TrtllmKvcmV2));
+        assert!(vllm.validate().is_err());
+    }
+
+    #[test]
+    fn trtllm_sparse_offload_validates_geometry_and_ranges() {
+        let mut config = EngineConfig::for_backend(Backend::Trtllm);
+        config.num_gpu_blocks = 8;
+        let valid = SparseKvOffloadConfig {
+            host_history_blocks: 12,
+            arena_blocks_per_request: 2,
+        };
+        config.trtllm.sparse_kv_offload = Some(valid.clone());
+        config.validate().unwrap();
+        let invalid = [
+            SparseKvOffloadConfig {
+                host_history_blocks: 0,
+                ..valid.clone()
+            },
+            SparseKvOffloadConfig {
+                arena_blocks_per_request: 0,
+                ..valid.clone()
+            },
+            SparseKvOffloadConfig {
+                arena_blocks_per_request: 9,
+                ..valid.clone()
+            },
+        ];
+        for sparse in invalid {
+            config.trtllm.sparse_kv_offload = Some(sparse);
+            assert!(config.validate().is_err());
+        }
+        config.trtllm.sparse_kv_offload = Some(valid);
+        config.aic_nextn = Some(1);
+        assert!(config.validate().is_err());
+        config.aic_nextn = None;
+        config.backend = Backend::Vllm;
+        assert!(config.validate().is_err());
     }
 
     #[test]
@@ -4299,13 +4850,13 @@ mod tests {
             (|config| config.backend = Backend::Sglang, "backend=vllm"),
             (
                 |config| {
-                    config.worker_type = WorkerType::Prefill;
+                    config.worker_type = WorkerType::Decode;
                     config.g3_offload = serde_json::from_value(serde_json::json!(
                         {"scope": "worker_local", "num_g3_blocks": 1}
                     ))
                     .unwrap();
                 },
-                "g3_offload is supported only for worker_type=aggregated",
+                "g3_offload supports aggregated and prefill workers only",
             ),
             (
                 |config| {
@@ -4327,16 +4878,6 @@ mod tests {
                     config.async_scheduling = Some(true);
                 },
                 "requires async_scheduling=false",
-            ),
-            (
-                |config| {
-                    set_canonical_mtp(config, 2);
-                    config.g3_offload = serde_json::from_value(serde_json::json!(
-                        {"scope": "worker_local", "num_g3_blocks": 1}
-                    ))
-                    .unwrap();
-                },
-                "with aic_nextn does not support g3_offload",
             ),
             (
                 |config| {
@@ -4379,6 +4920,7 @@ mod tests {
         config.native_host_offload.as_mut().unwrap().connector = G2Connector::SimpleCpuV032;
         config.state_cache = Some(StateCacheConfig {
             bytes_per_request: 1500,
+            max_state_slots: None,
             sliding_window: None,
             num_speculative_states: None,
             prefill_checkpoint: false,
@@ -4521,6 +5063,102 @@ mod tests {
         let kvcr = config.kvcr.as_mut().unwrap();
         kvcr.local_g2 = Some(KvcrLocalG2Config::new(4));
         change(kvcr.g3.insert(KvcrG3Config::new(8)));
+    }
+
+    #[test]
+    fn kv_connector_parses_and_rejects_unsupported_combinations() {
+        let mut wire = serde_json::to_value(EngineConfig::default()).unwrap();
+        assert!(wire.get("kv_connector").is_none());
+        wire["kv_connector"] = serde_json::json!({"endpoint": "/run/kv-{worker}.sock"});
+        let base: EngineConfig = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            base.kv_connector,
+            Some(crate::engine::KvConnectorConfig {
+                endpoint: "/run/kv-{worker}.sock".into(),
+                timeout_ms: 30_000,
+            })
+        );
+        base.validate().unwrap();
+
+        // In process only with a connector, one rank in all and a queued batch.
+        let synchronous = EngineConfig {
+            async_scheduling: Some(false),
+            ..base.clone()
+        };
+        assert!(base.kv_connector_runs_in_process(Some(1), 1));
+        assert!(!base.kv_connector_runs_in_process(Some(2), 1));
+        assert!(!base.kv_connector_runs_in_process(Some(1), 2));
+        assert!(!base.kv_connector_runs_in_process(None, 1));
+        assert!(!synchronous.kv_connector_runs_in_process(Some(1), 1));
+        assert!(!EngineConfig::default().kv_connector_runs_in_process(Some(1), 1));
+
+        let cases: &[InvalidHostConfigCase] = &[
+            (
+                |config| config.kv_connector.as_mut().unwrap().endpoint.clear(),
+                "kv_connector.endpoint must be nonempty",
+            ),
+            (
+                |config| config.kv_connector.as_mut().unwrap().timeout_ms = 0,
+                "kv_connector.timeout_ms must be positive",
+            ),
+            (
+                |config| config.backend = Backend::Trtllm,
+                "kv_connector is supported only for backend=vllm",
+            ),
+            (
+                |config| config.worker_type = WorkerType::Prefill,
+                "kv_connector is supported only for worker_type=aggregated",
+            ),
+            (
+                |config| config.enable_prefix_caching = false,
+                "kv_connector requires enable_prefix_caching=true",
+            ),
+            (
+                |config| {
+                    let host = native_host_offload_config();
+                    config.block_size = host.block_size;
+                    config.kv_cache_bytes_per_token = host.kv_cache_bytes_per_token;
+                    config.native_host_offload = host.native_host_offload;
+                },
+                "kv_connector cannot be combined with native_host_offload or g3_offload",
+            ),
+            (
+                |config| {
+                    config.kv_cache_bytes_per_token = Some(1024);
+                    config.state_cache = Some(StateCacheConfig {
+                        bytes_per_request: 1024,
+                        max_state_slots: None,
+                        sliding_window: None,
+                        num_speculative_states: None,
+                        prefill_checkpoint: false,
+                        junction_checkpoints: false,
+                    });
+                },
+                "kv_connector requires a scalar uniform FullAttention KV pool",
+            ),
+            (
+                |config| set_canonical_mtp(config, 1),
+                "kv_connector does not support speculative decoding",
+            ),
+            (
+                |config| {
+                    config.launch = Some(PassLaunchConfig {
+                        decode_ms: 5.0,
+                        piecewise_ms: 50.0,
+                        eager_ms: 150.0,
+                        max_cudagraph_capture_size: 512,
+                        eager_queue_fraction: 0.4,
+                    });
+                },
+                "kv_connector cannot be combined with launch",
+            ),
+        ];
+        for &(mutate, expected) in cases {
+            let mut config = base.clone();
+            mutate(&mut config);
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected:?} not in {error:?}");
+        }
     }
 
     #[test]
@@ -4818,41 +5456,137 @@ mod tests {
         }
     }
 
-    #[test]
-    fn async_scheduling_defaults_to_vllm_and_sets_the_batch_queue_depth() {
-        for (backend, depth) in [("vllm", 2), ("sglang", 1), ("trtllm", 1)] {
-            let mut config: EngineConfig =
-                serde_json::from_value(serde_json::json!({ "backend": backend })).unwrap();
-            assert_eq!(config.async_scheduling, None);
-            assert_eq!(config.max_concurrent_batches(), depth);
-            assert!(
-                !serde_json::to_value(&config)
-                    .unwrap()
-                    .as_object()
-                    .unwrap()
-                    .contains_key("async_scheduling")
-            );
-            config.validate().unwrap();
+    #[rstest::rstest]
+    #[case::vllm(Backend::Vllm, WorkerType::Aggregated, 2)]
+    #[case::sglang(Backend::Sglang, WorkerType::Aggregated, 1)]
+    #[case::trtllm_aggregated(Backend::Trtllm, WorkerType::Aggregated, 2)]
+    #[case::trtllm_decode(Backend::Trtllm, WorkerType::Decode, 2)]
+    #[case::trtllm_prefill(Backend::Trtllm, WorkerType::Prefill, 1)]
+    fn async_scheduling_sets_the_batch_queue_depth(
+        #[case] backend: Backend,
+        #[case] worker_type: WorkerType,
+        #[case] default_depth: usize,
+    ) {
+        let mut config = EngineConfig {
+            backend,
+            worker_type,
+            ..EngineConfig::default()
+        };
+        assert_eq!(config.async_scheduling, None);
+        assert_eq!(config.max_concurrent_batches(), default_depth);
+        assert!(
+            serde_json::to_value(&config)
+                .unwrap()
+                .get("async_scheduling")
+                .is_none()
+        );
+        config.validate().unwrap();
 
-            for enabled in [false, true] {
-                config.async_scheduling = Some(enabled);
-                if backend == "vllm" {
-                    config.validate().unwrap();
-                    assert_eq!(config.max_concurrent_batches(), if enabled { 2 } else { 1 });
-                    let decoded: EngineConfig =
-                        serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
-                    assert_eq!(decoded.async_scheduling, Some(enabled));
-                } else {
-                    assert!(
-                        config
-                            .validate()
-                            .unwrap_err()
-                            .to_string()
-                            .contains("async_scheduling is supported only for backend=vllm")
-                    );
-                }
+        for (enabled, depth) in [(false, 1), (true, 2)] {
+            config.async_scheduling = Some(enabled);
+            if backend == Backend::Sglang {
+                assert!(config.validate().unwrap_err().to_string().contains(
+                    "async_scheduling is supported only for backend=vllm or backend=trtllm"
+                ));
+            } else {
+                config.validate().unwrap();
+                assert_eq!(config.max_concurrent_batches(), depth);
+                let decoded: EngineConfig =
+                    serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+                assert_eq!(decoded.async_scheduling, Some(enabled));
+                assert_eq!(decoded.max_concurrent_batches(), depth);
             }
         }
+    }
+
+    #[rstest::rstest]
+    #[case::aggregated(WorkerType::Aggregated, false)]
+    #[case::decode(WorkerType::Decode, false)]
+    #[case::prefill(WorkerType::Prefill, true)]
+    fn trtllm_draft_round_must_fit_the_token_budget(
+        #[case] worker_type: WorkerType,
+        #[case] accepted: bool,
+    ) {
+        let mut config: EngineConfig =
+            serde_json::from_value(serde_json::json!({ "backend": "trtllm" })).unwrap();
+        config.worker_type = worker_type;
+        config.aic_nextn = Some(3);
+        config.max_num_batched_tokens = 4;
+        config.validate().unwrap();
+        config.max_num_batched_tokens = 3;
+        let result = config.validate();
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+        if let Err(error) = result {
+            assert!(error.to_string().contains("one whole verification round"));
+        }
+        config.backend = Backend::Vllm;
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn trtllm_forced_acceptance_requires_trtllm_and_a_forced_count() {
+        let mut config: EngineConfig = serde_json::from_value(serde_json::json!({
+            "backend": "trtllm",
+            "aic_nextn": 3,
+            "aic_nextn_accept_rates": "1,0.6,0",
+            "nextn_acceptance_sampling": "trtllm_forced",
+        }))
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["nextn_acceptance_sampling"],
+            "trtllm_forced",
+        );
+        config.backend = Backend::Vllm;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("requires backend=trtllm")
+        );
+        config.backend = Backend::Trtllm;
+
+        config.aic_nextn_accept_rates = Some("0.85,0.3,0".into());
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("fraction")
+        );
+        config.aic_nextn = Some(1);
+        for rates in [None, Some(""), Some(" \t ")] {
+            config.aic_nextn_accept_rates = rates.map(str::to_owned);
+            assert!(
+                config
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("explicit")
+            );
+        }
+        config.aic_nextn_accept_rates = Some("0.85".into());
+        config.validate().unwrap();
+        config.aic_nextn = None;
+        config.aic_nextn_accept_rates = None;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("requires aic_nextn")
+        );
+        config.nextn_acceptance_sampling = NextnAcceptanceSampling::default();
+        config.aic_nextn = Some(1);
+        config.aic_nextn_accept_rates = Some(" ".into());
+        config.validate().unwrap();
+        assert!(
+            serde_json::to_value(&config)
+                .unwrap()
+                .get("nextn_acceptance_sampling")
+                .is_none()
+        );
     }
 
     #[test]
@@ -4874,8 +5608,14 @@ mod tests {
         assert_eq!(decoded.launch, Some(launch));
         for (edit, message) in [
             (
-                (|config: &mut EngineConfig| config.async_scheduling = Some(false))
-                    as fn(&mut EngineConfig),
+                (|config: &mut EngineConfig| {
+                    config.backend = Backend::Trtllm;
+                    config.async_scheduling = Some(true);
+                }) as fn(&mut EngineConfig),
+                "launch requires vLLM async_scheduling",
+            ),
+            (
+                |config| config.async_scheduling = Some(false),
                 "launch requires vLLM async_scheduling",
             ),
             (
@@ -5175,6 +5915,88 @@ mod tests {
             ..EngineConfig::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn attention_dp_balance_validates_backend_and_timeout() {
+        let mut config: EngineConfig = serde_json::from_value(serde_json::json!({
+            "backend": "trtllm",
+            "attention_dp_balance": {}
+        }))
+        .unwrap();
+        assert_eq!(
+            config.attention_dp_balance,
+            Some(AttentionDpBalanceConfig {
+                timeout_iters: 50,
+                batching_wait_iters: 0,
+            })
+        );
+        config.validate().unwrap();
+
+        config.attention_dp_balance = Some(AttentionDpBalanceConfig {
+            timeout_iters: 0,
+            batching_wait_iters: 0,
+        });
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("attention_dp_balance.timeout_iters must be positive")
+        );
+
+        let config = EngineConfig {
+            attention_dp_balance: Some(AttentionDpBalanceConfig {
+                timeout_iters: 50,
+                batching_wait_iters: 0,
+            }),
+            ..EngineConfig::default()
+        };
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("attention_dp_balance is supported only for backend=trtllm")
+        );
+
+        let config = EngineConfig {
+            backend: Backend::Trtllm,
+            attention_dp_balance: Some(AttentionDpBalanceConfig {
+                timeout_iters: 50,
+                batching_wait_iters: 0,
+            }),
+            native_host_offload: Some(
+                NativeHostOffloadConfig::new(16).with_connector(G2Connector::TrtllmKvcmV2),
+            ),
+            ..EngineConfig::default()
+        };
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("attention_dp_balance does not support native_host_offload")
+        );
+
+        for worker_type in [WorkerType::Prefill, WorkerType::Decode] {
+            let config = EngineConfig {
+                backend: Backend::Trtllm,
+                worker_type,
+                attention_dp_balance: Some(AttentionDpBalanceConfig {
+                    timeout_iters: 50,
+                    batching_wait_iters: 0,
+                }),
+                ..EngineConfig::default()
+            };
+            assert!(
+                config
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("attention_dp_balance is supported only on aggregated workers")
+            );
+        }
     }
 
     #[test]

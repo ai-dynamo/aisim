@@ -22,8 +22,10 @@ from aisim_core.sdk.utils import get_model_config_from_model_path
 
 from .compiler import prediction_to_replay_spec
 from .config.cli import CorePredictionConfig
+from .config.engine import session_affinity_pinned
 from .config_adapter import PredictionAdapterContext, SimulationConfigAdapter
 from .detail import SERVING_LATENCY_METRICS, SERVING_THROUGHPUT_METRICS, prediction_summary
+from .kv_connector.launch import Workers as KvConnectorWorkers
 from .power import normalize_power_summary
 from .resources import ResourceLimitError
 from .sweeper.provider import AdapterReplaySpec
@@ -67,7 +69,11 @@ def compile_prediction_adapters(
     stack: str,
 ) -> dict[str, AdapterReplaySpec]:
     context = PredictionAdapterContext(
-        engine=config.engine.model_dump(mode="json", exclude_none=True),
+        engine={
+            **config.engine.model_dump(mode="json", exclude_none=True),
+            # Saved AFD configs preserve omission; adapters consume effective defaults.
+            "context_length": config.engine.context_length,
+        },
         traffic=config.traffic.model_dump(mode="json", exclude_none=True),
         evaluation=config.evaluation.model_dump(mode="json", exclude_none=True),
     )
@@ -116,19 +122,27 @@ def run_prediction(
     """
     adapter_configs = dict(adapter_configs or {})
     providers = dict(providers or {})
+    kv_workers = KvConnectorWorkers(config)
+    config = kv_workers.config  # names the sockets of launched workers
     encoder = config.engine.workers.encoder
     analytical_epd = encoder is not None and encoder.mode == "analytical"
     adapter_specs = compile_prediction_adapters(config, adapter_configs, providers, stack=stack)
+    capabilities = runner_factory.capabilities()
+    capabilities.require_session_affinity(session_affinity_pinned(config.engine))
     spec = prediction_to_replay_spec(
         config,
         adapter_specs=adapter_specs,
         execution_mode=execution_mode,
+        # Accepting authored geometry does not opt a runner into compiler-owned sizing.
+        estimate_missing_state_cache=(
+            capabilities.supports_state_cache and capabilities.uses_compiler_state_cache_estimate
+        ),
     )
-    runner_factory.capabilities().require_compatible(spec)
+    capabilities.require_compatible(spec)
     if output_requirements is None:
         output_requirements = ReplayOutputRequirements(include_raw_report=not analytical_epd)
     # Refuse before create(), so an unsupported capture never runs the replay.
-    runner_factory.capabilities().require_output_support(output_requirements)
+    capabilities.require_output_support(output_requirements)
     # Capacity is already computed by the runner. Retain its resolved precision
     # for ordinary output too, without recomputing a model or its memory budget.
     capture_memory_details = output_requirements.capture_memory_diagnostics
@@ -143,7 +157,9 @@ def run_prediction(
     runner = runner_factory.create(0)
     try:
         try:
+            kv_workers.start()
             report = runner.run(spec, output_requirements=output_requirements)
+            kv_workers.finished = True
         except (KeyboardInterrupt, ResourceLimitError, UnsupportedVisionFamilyError, UnlistedQueryVersionError):
             # ResourceLimitError from a guarded runner must reach the caller
             # unwrapped so it can be handled distinctly from execution failures.
@@ -158,7 +174,10 @@ def run_prediction(
                 fpm_query_coverage=getattr(exc, "fpm_query_coverage", None),
             ) from exc
     finally:
-        runner.close()
+        try:
+            runner.close()
+        finally:
+            kv_workers.stop()
     native = report.metadata.get("native_report")
     memory_diagnostics = (
         native.get("memory_diagnostics", {})
@@ -188,6 +207,24 @@ def run_prediction(
                 f"analytical EPD report is missing required metadata field(s): {', '.join(missing)}"
             )
         native["summary"]["metric_semantics"] = report.metadata["metric_semantics"]
+        if "state_cache" in report.metadata:
+            native["state_cache"] = report.metadata["state_cache"]
+    # Compiler-resolved geometry is prediction provenance even when a runner
+    # returns only metrics, or raw-report capture was disabled.
+    state_sizes = {
+        role: metadata["state_cache"]
+        for role, metadata in spec.backend_deployment.performance_model_metadata.items()
+        if isinstance(metadata, dict) and "state_cache" in metadata
+    }
+    if state_sizes:
+        # Preserve runner-only diagnostics without mutating its original report.
+        # Compiler geometry and provenance remain authoritative for each role.
+        reported_state = native.get("state_cache")
+        merged_state = dict(reported_state) if isinstance(reported_state, dict) else {}
+        for role, size in state_sizes.items():
+            reported_role = merged_state.get(role)
+            merged_state[role] = {**(reported_role if isinstance(reported_role, dict) else {}), **size}
+        native = {**native, "state_cache": merged_state}
     # The aggregated or the prefill worker hosts the measured frontend stages.
     for role in ("aggregated", "prefill"):
         vl = (spec.backend_deployment.performance_model_metadata.get(role) or {}).get("vl")

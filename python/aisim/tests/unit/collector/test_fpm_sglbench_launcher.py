@@ -1739,10 +1739,9 @@ def _process_state(monkeypatch, tmp_path):
             monkeypatch.delenv(name)
     monkeypatch.setattr(launcher.urllib.request, "urlopen", _refuse_the_network)
     monkeypatch.setattr(launcher, "DEFAULT_DATASET_CACHE_DIR", str(tmp_path / "FAKE-default-cache"))
-    # The launcher sets these variables for the life of its process: the first in every launch, the second
-    # in a launch with several attention-DP ranks. Setting and deleting them here makes pytest take the
-    # launcher's values out again after the test.
-    for name in (RECORDER_ENV, BLOCKER_ENV):
+    # The launcher sets these variables for the life of its process. Setting and deleting them here
+    # makes pytest restore the original environment even if the launcher creates a variable.
+    for name in (RECORDER_ENV, BLOCKER_ENV, recorder.ENV_POWER):
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
     saved = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
@@ -2257,10 +2256,11 @@ def test_end_to_end_run_passes_the_validator_and_the_gate(tmp_path, monkeypatch,
 @pytest.mark.parametrize("mode", ["prefill", "decode"])
 @pytest.mark.parametrize("declared", [None, "", "random", "sharegpt_chain"])
 def test_collector_plan_owns_content_source_despite_inherited_environment(tmp_path, monkeypatch, mode, declared):
+    from collector.fpm_forward import runner
     from collector.fpm_forward import sglang_fpm_builder as builder
 
     from .test_fpm_sglang_builder import _cell as builder_cell
-    from .test_fpm_sglang_builder import _plan, _render, _with_environment
+    from .test_fpm_sglang_builder import _plan, _with_environment
 
     dataset, _ = _write_fake_dataset(tmp_path / "FAKE-dataset", _fake_dataset_records())
     overrides = _with_environment(
@@ -2271,16 +2271,21 @@ def test_collector_plan_owns_content_source_despite_inherited_environment(tmp_pa
         overrides["K8sConfig"]["extra_env"].append({"name": ENV_CONTENT, "value": declared})
     plan = _plan(tmp_path, monkeypatch, generator_overrides=overrides)
     cell_dir = tmp_path / "cell"
-    _render(plan, builder_cell(plan, mode), cell_dir, overrides)
+    cell_dir.mkdir()
+    worker_environment = {}
+    runner._render_cell(plan, builder_cell(plan, mode), cell_dir, overrides, worker_environment=worker_environment)
 
     # Execute the rendered shell, replacing only process startup with an environment capture.
     # The inherited value disagrees with the plan in both the default and explicit text cases.
     script = (cell_dir / "run.sh").read_text()
+    assert str(dataset) not in script
     capture = cell_dir / "capture.sh"
     capture.write_text(script.replace(builder._EXEC_LINE, "env -0"))
     inherited = "random" if declared == "sharegpt_chain" else "sharegpt_chain"
+    command, delivery = runner._worker_command(["bash", str(capture)], worker_environment)
     completed = subprocess.run(
-        ["bash", str(capture)],
+        command,
+        input=delivery["stdin_text"],
         env={**_bare_environ(), "TMPDIR": str(tmp_path), ENV_CONTENT: inherited},
         capture_output=True,
         text=True,
@@ -3242,6 +3247,28 @@ def test_refused_variables_of_sglang(name, value, refusal):
 def test_accepted_variables_of_sglang(name, value):
     launcher._check_sglang_environment({name: value})
     launcher._check_sglang_environment({})
+
+
+@pytest.mark.parametrize(("version", "tp_size"), [("0.5.22", 2), ("0.5.23", 1)])
+def test_power_flag_sets_recorder_environment_and_rejects_unsupported_placement(
+    tmp_path, monkeypatch, version, tp_size
+):
+    monkeypatch.delenv(recorder.ENV_POWER, raising=False)
+
+    def prepare(world, _pod_dir):
+        world.version = version
+
+    launch = _launch(tmp_path, monkeypatch, tp_size=tp_size, flags=["--benchmark-measure-power"], prepare=prepare)
+
+    _assert_failed_before_the_grid(launch, 64, "rejected: SGLang power requires v0.5.23, dense TP2/DP1")
+    assert os.environ[recorder.ENV_POWER] == "1"
+
+
+def test_latency_launch_clears_inherited_recorder_power_environment(tmp_path, monkeypatch):
+    launch = _launch(tmp_path, monkeypatch, env={recorder.ENV_POWER: "1"})
+
+    assert launch.code == 0
+    assert recorder.ENV_POWER not in os.environ
 
 
 @pytest.mark.parametrize("version", ["0.5.21", "0.5.24", "0.5.23.post1", "0.0.0.dev0", "0.5.230"])

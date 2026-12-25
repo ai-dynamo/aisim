@@ -42,6 +42,8 @@ class ForwardPassEstimatorSpec:
     config: dict[str, JSONValue]
     options: dict[str, JSONValue] | None = None
     diagnostics: dict[str, JSONValue] = field(default_factory=dict)
+    # Rendering facts frozen when the estimator is resolved. Older ledgers omit them.
+    hardware_facts: dict[str, JSONValue] | None = field(default=None, metadata={OMIT_IF_NONE: True})
 
     @property
     def model_path(self) -> str:
@@ -458,6 +460,7 @@ class RunnerCapabilities:
     agentic_qualification: str | None = None
     supports_analytical_epd: bool = False
     supported_agentic_backends: tuple[str, ...] = ("*",)
+    supported_agentic_backend_topologies: tuple[tuple[str, str], ...] | None = field(default=None, kw_only=True)
     supports_agentic_host_offload: bool = True
     supports_agentic_speculative_decoding: bool = True
     supports_agentic_snapshots: bool = False
@@ -466,6 +469,8 @@ class RunnerCapabilities:
     supported_engine_model_controls: tuple[str, ...] = ()
     supports_mtp_expected_acceptance: bool = False
     supports_state_cache: bool = False
+    # Accepting explicit geometry does not delegate ownership of missing geometry.
+    uses_compiler_state_cache_estimate: bool = field(default=False, kw_only=True)
     supports_agentic_profile: bool = False
     supports_grouped_kv_cache: bool = False
     supports_native_epd: bool = False
@@ -478,11 +483,16 @@ class RunnerCapabilities:
     supports_scheduler_launch: bool = False
     supports_deferred_encoder_overlay: bool = False
     supports_mtp_host_offload: bool = False
+    supports_kv_connector: bool = field(default=False, kw_only=True)
+    # Replays each session on one worker and rank when scheduler.session_affinity is set.
+    supports_session_affinity: bool = field(default=False, kw_only=True)
 
     supports_agentic_primers_only: bool = False
     supports_weka_chat_template: bool = False
     supports_kvcr_g3: bool = False
     supports_telemetry: bool = False
+    supports_agentic_warmup_requests_per_lane: bool = field(default=False, kw_only=True)
+    supports_ignore_trace_delays: bool = field(default=False, kw_only=True)
 
     def supports_backend_topology(self, backend: str, topology: str) -> bool:
         """Return whether a backend/topology pair is supported.
@@ -494,6 +504,16 @@ class RunnerCapabilities:
         return any(
             (supported_backend in (backend, "*")) and (supported_topology in (topology, "*"))
             for supported_backend, supported_topology in self.supported_backend_topologies
+        )
+
+    def supports_agentic_backend_topology(self, backend: str, topology: str) -> bool:
+        """Return whether an agentic backend/topology pair is supported."""
+
+        if self.supported_agentic_backend_topologies is None:
+            return True
+        return any(
+            (supported_backend in (backend, "*")) and (supported_topology in (topology, "*"))
+            for supported_backend, supported_topology in self.supported_agentic_backend_topologies
         )
 
     def supports_execution_mode(self, mode: str) -> bool:
@@ -535,6 +555,12 @@ class RunnerCapabilities:
 
         if output_requirements.capture_telemetry and not self.supports_telemetry:
             raise ValueError("runner does not support replay telemetry; use --stack engine")
+
+    def require_session_affinity(self, pinned: bool) -> None:
+        """Raise when sessions are pinned but this runner would replay them unpinned."""
+
+        if pinned and not self.supports_session_affinity:
+            raise ValueError("runner does not support scheduler.session_affinity; use --stack engine")
 
     def require_agentic_warmup_policy(self, policy: str) -> None:
         """Raise when the runner does not advertise an agentic warmup policy."""
@@ -591,6 +617,9 @@ class RunnerCapabilities:
         ):
             if not isinstance(args, Mapping):
                 continue
+            if args.get("session_affinity") is True and not self.supports_session_affinity:
+                # A pinned spec on this runner would replay its sessions unpinned.
+                raise ValueError(f"runner does not support scheduler.session_affinity ({role}); use --stack engine")
             rank = args.get("rank", args)
             if not isinstance(rank, Mapping):
                 continue
@@ -684,6 +713,14 @@ class RunnerCapabilities:
                 raise ValueError("runner does not support explicit MTP expected acceptance; use --stack engine")
             if "afd" in rank and rank.get("enable_chunked_prefill") is not None:
                 raise ValueError("enable_chunked_prefill is unsupported for AFD")
+            if rank.get("kv_connector") is not None:
+                if not self.supports_kv_connector:
+                    raise ValueError(
+                        "runner does not support engine.kv_connector; select a stack that advertises this capability"
+                    )
+                # Loads and saves take real time, which only a wall-clock run spends.
+                if spec.execution_mode != "online":
+                    raise ValueError("engine.kv_connector requires online execution")
         if not self.supports_state_cache:
             for args in (deployment.agg_engine_args, deployment.prefill_engine_args, deployment.decode_engine_args):
                 if not args:
@@ -709,30 +746,23 @@ class RunnerCapabilities:
                         "runner does not support the SGLang host loop "
                         "(vision, frontend, sglang.host_loop, sglang.vlm_cache_bytes); use --stack engine"
                     )
-        if deployment.tokenization is not None:
-            if not self.supports_tokenization:
-                raise ValueError("runner does not support engine.tokenization; use --stack engine")
-            if spec.execution_mode != "offline":
-                raise ValueError("engine.tokenization requires offline replay")
-        if deployment.extra_cpu_overhead is not None:
-            if not self.supports_tokenization:
-                raise ValueError("runner does not support engine.extra_cpu_overhead; use --stack engine")
-            if spec.execution_mode != "offline":
-                raise ValueError("engine.extra_cpu_overhead requires offline replay")
+        if deployment.tokenization is not None and not self.supports_tokenization:
+            raise ValueError("runner does not support engine.tokenization; use --stack engine")
+        if deployment.extra_cpu_overhead is not None and not self.supports_tokenization:
+            raise ValueError("runner does not support engine.extra_cpu_overhead; use --stack engine")
         if deployment.detokenization is not None:
             if is_afd:
                 raise ValueError("engine.detokenization is unsupported for AFD")
             if not self.supports_detokenization:
                 raise ValueError("runner does not support engine.detokenization; use --stack engine")
-            if spec.execution_mode != "offline":
-                raise ValueError("engine.detokenization requires offline replay")
         agg_rank = (deployment.agg_engine_args or {}).get("rank", deployment.agg_engine_args)
-        if isinstance(agg_rank, Mapping) and agg_rank.get("launch") is not None:
-            # Only offline replay releases the outputs a vLLM rank holds until it returns them.
-            if not self.supports_scheduler_launch:
-                raise ValueError("runner does not support scheduler.launch; use --stack engine")
-            if spec.execution_mode != "offline":
-                raise ValueError("scheduler.launch requires offline replay")
+        if (
+            isinstance(agg_rank, Mapping)
+            and agg_rank.get("launch") is not None
+            # Only the engine stack releases the outputs a vLLM rank holds until it returns them.
+            and not self.supports_scheduler_launch
+        ):
+            raise ValueError("runner does not support scheduler.launch; use --stack engine")
         if deployment.encoder is not None and deployment.deployment_mode not in {"agg", "disagg"}:
             raise ValueError("encoder pools support only agg/disagg language deployments; AFD is unsupported")
         if deployment.encoder is not None:
@@ -807,6 +837,32 @@ class RunnerCapabilities:
         if warmup_policy == "primers_only" and not agentic_warmup:
             raise ValueError("primers_only requires agentic_warmup")
         self.require_agentic_warmup_policy(warmup_policy)
+        warmup_requests_per_lane = spec.workload.get("agentic_warmup_requests_per_lane")
+        if warmup_requests_per_lane is not None:
+            if type(warmup_requests_per_lane) is not int or warmup_requests_per_lane <= 0:
+                raise ValueError("agentic_warmup_requests_per_lane must be a positive integer")
+            if not agentic_warmup:
+                raise ValueError("agentic_warmup_requests_per_lane requires agentic_warmup")
+            if warmup_policy == "primers_only":
+                raise ValueError("agentic_warmup_requests_per_lane cannot be combined with primers_only")
+            if not self.supports_agentic_warmup_requests_per_lane:
+                raise ValueError("runner does not support agentic_warmup_requests_per_lane")
+        ignore_trace_delays = spec.workload.get("ignore_trace_delays", False)
+        if type(ignore_trace_delays) is not bool:
+            raise ValueError("ignore_trace_delays must be a boolean")
+        if ignore_trace_delays:
+            speedup = spec.workload.get("arrival_speedup_ratio", 1.0)
+            if not isinstance(speedup, (int, float)) or isinstance(speedup, bool) or speedup != 1.0:
+                raise ValueError("ignore_trace_delays cannot be combined with arrival_speedup_ratio")
+            if (
+                spec.workload.get("source_type") != "trace"
+                or spec.workload.get("load_type") != "trace_timestamps"
+                or spec.workload.get("replay_concurrency") is not None
+                or trace_format not in {"weka", "agentic_mooncake", "dynamo"}
+            ):
+                raise ValueError("ignore_trace_delays requires weka, agentic_mooncake, or agentic dynamo input")
+            if not self.supports_ignore_trace_delays:
+                raise ValueError("runner does not support ignore_trace_delays")
         if agentic_snapshot is not None:
             try:
                 snapshot = AgenticSnapshotOptions.model_validate(agentic_snapshot)
@@ -821,7 +877,7 @@ class RunnerCapabilities:
             if not self.supports_agentic_snapshots:
                 raise ValueError("runner does not support agentic snapshots")
         agentic_topology_required = trace_format in {"weka", "agentic_mooncake"} or (
-            trace_format == "dynamo" and agentic_lanes is not None
+            trace_format == "dynamo" and (agentic_lanes is not None or ignore_trace_delays)
         )
         if agentic_topology_required and deployment.deployment_mode not in self.supported_agentic_topologies:
             raise ValueError(
@@ -831,6 +887,11 @@ class RunnerCapabilities:
         if agentic_topology_required:
             if "*" not in self.supported_agentic_backends and deployment.backend not in self.supported_agentic_backends:
                 raise ValueError(f"runner does not support agentic execution with backend {deployment.backend!r}")
+            if not self.supports_agentic_backend_topology(deployment.backend, deployment.deployment_mode):
+                raise ValueError(
+                    f"runner does not support agentic execution with backend {deployment.backend!r} "
+                    f"and topology {deployment.deployment_mode!r}"
+                )
             roles = (
                 [("aggregated", deployment.agg_engine_args)]
                 if deployment.deployment_mode == "agg"
@@ -844,8 +905,6 @@ class RunnerCapabilities:
                 rank.get("native_host_offload") is not None for rank in ranks
             ):
                 raise ValueError("agentic replay requires HBM-only KV cache; host offload is unsupported")
-            if any(rank.get("g3_offload") is not None for rank in ranks):
-                raise ValueError("agentic replay does not support G3 offload")
             _require_agentic_g2_scope(spec, roles)
             for rank in ranks:
                 timing = rank.get("timing_model")

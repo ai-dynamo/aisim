@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Iterable, Sequence
 from contextlib import ExitStack
@@ -36,6 +37,27 @@ from .package_identity import PROGRAM_ENVIRONMENT, program_name
 from .resources import ResourceLimitError, descendants_of, discover_host, resolve_budget
 
 _CONTEXT = "_AISIM_SUPERVISED_BUDGET"
+# An opt-in lifetime binding for callers that detach the CLI supervisor.
+PARENT_PROCESS_ENVIRONMENT = "_AISIM_PARENT_PROCESS"
+# An opt-in cancellation marker for detached callers, independent of inherited
+# signal dispositions. Consume it here rather than forwarding it to workers.
+CANCELLATION_FILE_ENVIRONMENT = "_AISIM_CANCELLATION_FILE"
+# Detached callers can retain worker ownership even if this supervisor dies
+# during launch. The worker registers itself before executing the workload.
+WORKER_REGISTRATION_FD_ENVIRONMENT = "_AISIM_WORKER_REGISTRATION_FD"
+_REGISTER_WORKER = """
+import json
+import os
+import sys
+import psutil
+
+fd = int(sys.argv[1])
+process = psutil.Process()
+record = json.dumps((process.pid, process.create_time())) + '\\n'
+os.write(fd, record.encode())
+os.close(fd)
+os.execvp(sys.argv[2], sys.argv[2:])
+"""
 # Mirrors aisim_core.data.default_systems.DOWNLOAD_MARKER_ENV without importing the data layer here.
 _DOWNLOAD_MARKER = "_AISIM_DOWNLOAD_MARKER"
 _THREAD_VARIABLES = (
@@ -282,6 +304,21 @@ def _run_process(
         exc.plan = {"host": asdict(host) if host is not None else None, "budget": budget, **exc.plan}
         raise
     env = dict(os.environ)
+    # Consume the binding here: workers and nested supervisors must not inherit
+    # it. Creation time also binds a delayed launch after the parent's PID reuse.
+    parent_identity = env.pop(PARENT_PROCESS_ENVIRONMENT, None)
+    cancellation_file = env.pop(CANCELLATION_FILE_ENVIRONMENT, None)
+    registration_fd = env.pop(WORKER_REGISTRATION_FD_ENVIRONMENT, None)
+    cancellation_path = Path(cancellation_file) if cancellation_file is not None else None
+    parent = None
+    if parent_identity is not None:
+        parent_pid, parent_created = json.loads(parent_identity)
+        try:
+            candidate = psutil.Process(parent_pid)
+            if candidate.create_time() == parent_created:
+                parent = candidate
+        except psutil.NoSuchProcess:
+            pass
     env.update(dict.fromkeys(_THREAD_VARIABLES, "1"))
     env["TOKENIZERS_PARALLELISM"] = "false"
     # Preserve the invoked CLI in parser errors from the supervised worker.
@@ -300,16 +337,59 @@ def _run_process(
         # directory stays locked through its writes even if this process exits.
         env[OUTPUT_LOCK_FD_ENVIRONMENT] = str(output_lock)
         pass_fds = (output_lock,)
+    worker_command = list(command)
+    if registration_fd is not None:
+        registration_fd = int(registration_fd)
+        pass_fds += (registration_fd,)
+        worker_command = [sys.executable, "-c", _REGISTER_WORKER, str(registration_fd), *worker_command]
     started = time.monotonic()
-    process = subprocess.Popen(list(command), env=env, start_new_session=os.name == "posix", pass_fds=pass_fds)
-    tree = OwnedTree(process)
+    process = tree = None
     peak = 0
     reason = ""
     status = "completed"
     shutdown_started: float | None = None
     init_started = started
+    launch_cancelled = False
+    previous_sigint = None
+
+    def cancel_launch(_signum, _frame):
+        nonlocal launch_cancelled
+        launch_cancelled = True
+
     try:
+        try:
+            # SIGINT must not unwind Popen before it returns the worker's PID,
+            # or OwnedTree before the cleanup below owns that detached worker.
+            # Preserve ignored/custom handlers and calls from non-main threads.
+            if (
+                threading.current_thread() is threading.main_thread()
+                and signal.getsignal(signal.SIGINT) == signal.default_int_handler
+            ):
+                previous_sigint = signal.signal(signal.SIGINT, cancel_launch)
+            try:
+                process = subprocess.Popen(
+                    worker_command, env=env, start_new_session=os.name == "posix", pass_fds=pass_fds
+                )
+            finally:
+                if registration_fd is not None:
+                    # Only the new worker keeps the writer. EOF tells the caller
+                    # every launch has registered or exited, even if we die here.
+                    os.close(registration_fd)
+            tree = OwnedTree(process)
+        finally:
+            if previous_sigint is not None:
+                signal.signal(signal.SIGINT, previous_sigint)
+        if launch_cancelled:
+            raise KeyboardInterrupt
         while True:
+            # Check after launch ownership is established too: a cancellation
+            # during Popen must close the new worker rather than orphan it.
+            if cancellation_path is not None and cancellation_path.exists():
+                reason, status = "execution cancelled", "cancelled"
+                break
+            if parent_identity is not None and (parent is None or not _live(parent)):
+                reason, status = "execution parent exited", "cancelled"
+                break
             current = discover_host()
             rss = current.process_memory_bytes + tree.sample()
             peak = max(peak, rss)
@@ -339,11 +419,16 @@ def _run_process(
                 break
             time.sleep(_POLL_SECONDS)
     except KeyboardInterrupt:
+        if tree is None:
+            raise
         reason, status = "execution cancelled", "cancelled"
     except (psutil.Error, OSError, ResourceLimitError) as exc:
+        if tree is None:
+            raise
         reason, status = f"cannot monitor execution resources: {exc}", "resource_limited"
     finally:
-        tree.close()
+        if tree is not None:
+            tree.close()
     events_truncated = False
     if events_output is not None and events_path.exists():
         # Copy only complete records after workers have stopped. A final partial
@@ -532,13 +617,6 @@ def _main(argv: Sequence[str] | None, cleanup: ExitStack) -> int:
                         "telemetry capture requires offline native vLLM/SGLang aggregated or disaggregated replay "
                         "without an encoder pool"
                     )
-            if (
-                config.traffic is not None
-                and config.traffic.load.agentic_warmup_policy != "repeated_prefixes"
-                and args.command == "predict"
-                and args.online
-            ):
-                raise ValueError(f"{config.traffic.load.agentic_warmup_policy} requires offline execution")
             encoder = config.engine.workers.encoder
             if encoder is not None:
                 if args.command == "predict" and (args.stack != "engine" or args.online or adapter_raw):
@@ -561,14 +639,18 @@ def _main(argv: Sequence[str] | None, cleanup: ExitStack) -> int:
         worker_command = [sys.executable, "-m", "aisim.resource_worker", "cli"]
         if raw is not None:
             warmup = "repeated_prefixes" if config.traffic is None else config.traffic.load.agentic_warmup_policy
-            if args.stack not in _BUILTIN_STACKS and warmup != "repeated_prefixes":
-                # Only the stack knows its warmup support. Ask a supervised process before output cleanup
-                # (--overwrite, or reuse of a failed run's directory), resource admission or output adapters.
+            from .config.engine import session_affinity_pinned
+
+            pinned = session_affinity_pinned(config.engine)
+            if args.stack not in _BUILTIN_STACKS and (warmup != "repeated_prefixes" or pinned):
+                # Only the stack knows its warmup and session affinity support. Ask a supervised process before
+                # output cleanup (--overwrite, or reuse of a failed run's directory), resource admission or output
+                # adapters.
                 directory = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="aisim-warmup-"))
                 refusal = Path(directory) / "refusal"
                 command = [sys.executable, "-m", "aisim.resource_worker", "warmup-support", str(refusal), args.stack]
                 try:
-                    probe = run_process([*command, warmup], policy=policy)
+                    probe = run_process([*command, warmup, *(["session_affinity"] if pinned else [])], policy=policy)
                 except ResourceLimitError as exc:
                     probe = {"status": "resource_limited", "reason": str(exc)}
                 if probe["status"] == "failed" and probe.get("exit_code", 0) < 0:
@@ -584,6 +666,14 @@ def _main(argv: Sequence[str] | None, cleanup: ExitStack) -> int:
                     except OSError:
                         pass
                     parser.error(f"{args.config}: {reason}")
+                if pinned and (probe.get("status") != "completed" or probe.get("exit_code") != 0):
+                    # Only native replay that the stack confirms honors the pin; without that answer, stop before
+                    # cleanup rather than replay unpinned sessions.
+                    parser.error(
+                        f"{args.config}: could not confirm that stack {args.stack!r} supports "
+                        f"scheduler.session_affinity: its capability check ended with {probe.get('status')} "
+                        f"(exit {probe.get('exit_code')})"
+                    )
                 try:
                     from yaml import safe_dump
 

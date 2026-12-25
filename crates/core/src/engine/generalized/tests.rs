@@ -1291,3 +1291,473 @@ fn a_group_pricing_failure_poisons_the_engine_after_ranks_scheduled() -> Result<
     assert!(engine.execute_pass(1.0).is_err(), "the engine is poisoned");
     Ok(())
 }
+
+#[test]
+fn an_engine_drained_by_releasing_held_outputs_starts_a_new_wave() -> Result<()> {
+    // vLLM `launch`: fixed 100/10 ms passes and 150 ms decode launches. A, B
+    // and C ask for 1, 2 and 4 tokens. B's final output waits for the launch
+    // of the pass after the second; cancelling C leaves no such pass, so the
+    // rank returns it at once but still owns it. Releasing it drains the
+    // engine, so the next arrival's pass is step 0 of a new wave, as after
+    // any other drain.
+    use crate::engine::{
+        Command, EngineConfig, EngineFactory, PassLaunchConfig, Request, TimingModelConfig,
+        WorkerType,
+    };
+    let factory = EngineFactory::new(EngineConfig {
+        worker_type: WorkerType::Aggregated,
+        num_gpu_blocks: 16,
+        block_size: 4,
+        max_num_seqs: 4,
+        max_num_batched_tokens: 16,
+        speedup_ratio: 0.0,
+        timing_model: TimingModelConfig::Fixed {
+            prefill_ms: 100.0,
+            decode_ms: 10.0,
+        },
+        launch: Some(PassLaunchConfig {
+            decode_ms: 150.0,
+            piecewise_ms: 1.0,
+            eager_ms: 150.0,
+            max_cudagraph_capture_size: 16,
+            eager_queue_fraction: 0.0,
+        }),
+        ..EngineConfig::default()
+    })?;
+    let mut engine = factory.build(EngineIdentity { worker_id: 1 }, NonZeroU32::MIN)?;
+    let command = |engine: &mut crate::engine::Engine, command, now_ms| {
+        engine.apply_command_effects(SchedulerCommand::new(0, command), now_ms)
+    };
+    let submit = |n: u128, outputs: usize| {
+        Command::Submit(Request {
+            cache_salt: None,
+            request_id: uuid::Uuid::from_u128(n),
+            tokens: vec![1, 2, 3, 4],
+            max_output_tokens: outputs,
+            output_token_ids: Some((5..5 + outputs as u32).collect()),
+            session_id: None,
+            images: Vec::new(),
+            kv_hint: None,
+        })
+    };
+    for (n, outputs) in [(1, 1), (2, 2), (3, 4)] {
+        command(&mut engine, submit(n, outputs), 0.0)?;
+    }
+    let first = engine.execute_pass(0.0)?.expect("a prefill pass");
+    engine.complete_pass(first.pass_id, first.end_ms)?;
+    let second = engine.execute_pass(100.0)?.expect("a decode pass");
+    assert_eq!(second.end_ms, 110.0);
+    engine.take_due_emissions(110.0)?;
+    engine.complete_pass(second.pass_id, 110.0)?;
+    command(
+        &mut engine,
+        Command::CancelRequest {
+            request_id: uuid::Uuid::from_u128(3),
+            discard_pending_output: false,
+        },
+        110.0,
+    )?;
+    assert!(!engine.is_drained(), "B's final output is held");
+    assert_eq!(engine.next_wave_step(), 2);
+    assert_eq!(engine.next_emission_ms(), Some(110.0));
+    let released = engine.take_due_emissions(110.0)?;
+    assert_eq!(released.by_rank.len(), 1);
+    assert!(engine.is_drained());
+    assert_eq!(engine.next_wave_step(), 0);
+    command(&mut engine, submit(4, 1), 300.0)?;
+    engine.execute_pass(300.0)?.expect("a prefill pass");
+    assert_eq!(engine.next_wave_step(), 1);
+    Ok(())
+}
+
+fn build_trtllm_adp_test_engine(
+    async_scheduling: Option<bool>,
+    timeout_iters: usize,
+    batching_wait_iters: usize,
+    max_num_seqs: usize,
+) -> Result<crate::engine::Engine> {
+    build_trtllm_adp_test_engine_with_limits(
+        async_scheduling,
+        timeout_iters,
+        batching_wait_iters,
+        max_num_seqs,
+        64,
+        256,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_trtllm_adp_test_engine_with_limits(
+    async_scheduling: Option<bool>,
+    timeout_iters: usize,
+    batching_wait_iters: usize,
+    max_num_seqs: usize,
+    max_num_batched_tokens: usize,
+    num_gpu_blocks: usize,
+    enable_chunked_prefill: bool,
+) -> Result<crate::engine::Engine> {
+    use crate::engine::{
+        AttentionDpBalanceConfig, Backend, EngineConfig, EngineFactory, TimingModelConfig,
+    };
+
+    let factory = EngineFactory::new(EngineConfig {
+        num_gpu_blocks,
+        block_size: 4,
+        max_num_seqs,
+        max_num_batched_tokens,
+        enable_chunked_prefill,
+        speedup_ratio: 0.0,
+        async_scheduling,
+        timing_model: TimingModelConfig::Fixed {
+            prefill_ms: 100.0,
+            decode_ms: 10.0,
+        },
+        attention_dp_balance: Some(AttentionDpBalanceConfig {
+            timeout_iters,
+            batching_wait_iters,
+        }),
+        ..EngineConfig::for_backend(Backend::Trtllm)
+    })?;
+    factory.build(EngineIdentity::new(71), NonZeroU32::new(2).unwrap())
+}
+
+fn submit_trtllm_adp_request(
+    engine: &mut crate::engine::Engine,
+    dp_rank: u32,
+    n: u128,
+    now_ms: f64,
+) -> Result<()> {
+    submit_trtllm_adp_request_shape(engine, dp_rank, n, now_ms, 5, 100)
+}
+
+fn submit_trtllm_adp_request_shape(
+    engine: &mut crate::engine::Engine,
+    dp_rank: u32,
+    n: u128,
+    now_ms: f64,
+    prompt_tokens: usize,
+    max_output_tokens: usize,
+) -> Result<()> {
+    use crate::engine::{Command, Request};
+
+    engine
+        .apply_command_effects(
+            SchedulerCommand::new(
+                dp_rank,
+                Command::Submit(Request {
+                    cache_salt: None,
+                    request_id: uuid::Uuid::from_u128(n),
+                    tokens: (0..prompt_tokens)
+                        .map(|index| (n as u32) * 100 + index as u32)
+                        .collect(),
+                    max_output_tokens,
+                    output_token_ids: Some((0..max_output_tokens as u32).collect()),
+                    session_id: None,
+                    images: Vec::new(),
+                    kv_hint: None,
+                }),
+            ),
+            now_ms,
+        )
+        .map(|_| ())
+}
+
+fn adp_uuid(n: u128) -> uuid::Uuid {
+    uuid::Uuid::from_u128(n)
+}
+
+fn run_trtllm_adp_pass(
+    engine: &mut crate::engine::Engine,
+    now_ms: f64,
+) -> Result<(f64, Vec<Vec<uuid::Uuid>>)> {
+    let pass = engine
+        .execute_pass(now_ms)?
+        .expect("both ranks keep decoding");
+    let duration = pass.end_ms - now_ms;
+    let mut admissions = vec![Vec::new(); pass.participating_ranks.get() as usize];
+    for rank in &pass.by_rank {
+        admissions[rank.dp_rank as usize] = rank
+            .effects
+            .admissions
+            .iter()
+            .map(|admission| admission.request_id)
+            .collect();
+    }
+    engine.complete_pass(pass.pass_id, pass.end_ms)?;
+    Ok((duration, admissions))
+}
+
+#[test]
+fn trtllm_attention_dp_balance_defers_partial_and_batches_full_contexts() -> Result<()> {
+    let mut engine = build_trtllm_adp_test_engine(Some(false), 3, 2, 4)?;
+
+    // Cold-start contexts are not deferred: neither rank has generation yet.
+    submit_trtllm_adp_request(&mut engine, 0, 1, 0.0)?;
+    submit_trtllm_adp_request(&mut engine, 1, 2, 0.0)?;
+    let first = engine.execute_pass(0.0)?.expect("cold-start prefill");
+    assert!(
+        first.end_ms >= 100.0,
+        "cold prefill duration {}",
+        first.end_ms
+    );
+    engine.complete_pass(first.pass_id, first.end_ms)?;
+    let mut now_ms = first.end_ms;
+
+    // A context on only one rank waits while both ranks decode, then the
+    // third pass reaches timeout_iters=3 and admits it anyway.
+    submit_trtllm_adp_request(&mut engine, 0, 3, now_ms)?;
+    for expected_deferred in [true, true, false] {
+        let (duration, admissions) = run_trtllm_adp_pass(&mut engine, now_ms)?;
+        if expected_deferred {
+            assert!(duration < 50.0, "deferred pass duration {duration}");
+            assert!(admissions.iter().all(Vec::is_empty), "{admissions:?}");
+        } else {
+            assert!(duration >= 100.0, "released context duration {duration}");
+            assert_eq!(admissions, vec![vec![adp_uuid(3)], Vec::new()]);
+        }
+        now_ms += duration;
+    }
+
+    // With context waiting on both ranks, batching_wait_iters=2 holds it for
+    // two full-generation passes and releases it on the third.
+    submit_trtllm_adp_request(&mut engine, 0, 4, now_ms)?;
+    submit_trtllm_adp_request(&mut engine, 1, 5, now_ms)?;
+    for expected_deferred in [true, true, false] {
+        let (duration, admissions) = run_trtllm_adp_pass(&mut engine, now_ms)?;
+        if expected_deferred {
+            assert!(duration < 50.0, "batched wait pass duration {duration}");
+            assert!(admissions.iter().all(Vec::is_empty), "{admissions:?}");
+        } else {
+            assert!(duration >= 100.0, "batched context duration {duration}");
+            assert_eq!(admissions, vec![vec![adp_uuid(4)], vec![adp_uuid(5)]]);
+        }
+        now_ms += duration;
+    }
+    Ok(())
+}
+
+#[test]
+fn trtllm_attention_dp_balance_batching_wait_independent_of_timeout() -> Result<()> {
+    let mut engine = build_trtllm_adp_test_engine(Some(false), 50, 2, 4)?;
+
+    submit_trtllm_adp_request(&mut engine, 0, 1, 0.0)?;
+    submit_trtllm_adp_request(&mut engine, 1, 2, 0.0)?;
+    let first = engine.execute_pass(0.0)?.expect("cold-start prefill");
+    engine.complete_pass(first.pass_id, first.end_ms)?;
+    let mut now_ms = first.end_ms;
+
+    submit_trtllm_adp_request(&mut engine, 0, 3, now_ms)?;
+    submit_trtllm_adp_request(&mut engine, 1, 4, now_ms)?;
+    for expected_deferred in [true, true, false] {
+        let (duration, admissions) = run_trtllm_adp_pass(&mut engine, now_ms)?;
+        if expected_deferred {
+            assert!(duration < 50.0, "deferred pass duration {duration}");
+            assert!(admissions.iter().all(Vec::is_empty), "{admissions:?}");
+        } else {
+            assert!(duration >= 100.0, "released context duration {duration}");
+            assert_eq!(admissions, vec![vec![adp_uuid(3)], vec![adp_uuid(4)]]);
+        }
+        now_ms += duration;
+    }
+    Ok(())
+}
+
+#[test]
+fn trtllm_attention_dp_balance_defers_partial_with_default_overlap_scheduling() -> Result<()> {
+    let mut engine = build_trtllm_adp_test_engine(None, 4, 0, 4)?;
+
+    submit_trtllm_adp_request(&mut engine, 0, 1, 0.0)?;
+    submit_trtllm_adp_request(&mut engine, 1, 2, 0.0)?;
+    let first = engine.execute_pass(0.0)?.expect("cold-start prefill");
+    engine.complete_pass(first.pass_id, first.end_ms)?;
+    let mut now_ms = first.end_ms;
+
+    // With TRT-LLM's default overlap scheduler, this arrival is first
+    // admissible at pass 3. timeout_iters=4 makes that pass prove the
+    // balancing deferral: overlap alone explains passes 1 and 2, pass 3 is
+    // admissible but still deferred, and pass 4 times out and admits it.
+    submit_trtllm_adp_request(&mut engine, 0, 3, now_ms)?;
+    for expected_deferred in [true, true, true, false] {
+        let (duration, admissions) = run_trtllm_adp_pass(&mut engine, now_ms)?;
+        if expected_deferred {
+            assert!(duration < 50.0, "deferred pass duration {duration}");
+            assert!(admissions.iter().all(Vec::is_empty), "{admissions:?}");
+        } else {
+            assert!(duration >= 100.0, "released context duration {duration}");
+            assert_eq!(admissions, vec![vec![adp_uuid(3)], Vec::new()]);
+        }
+        now_ms += duration;
+    }
+    Ok(())
+}
+
+#[test]
+fn trtllm_attention_dp_balance_counts_pure_decode_passes_toward_timeout() -> Result<()> {
+    let mut engine = build_trtllm_adp_test_engine(Some(false), 3, 0, 4)?;
+
+    submit_trtllm_adp_request(&mut engine, 0, 1, 0.0)?;
+    submit_trtllm_adp_request(&mut engine, 1, 2, 0.0)?;
+    let first = engine.execute_pass(0.0)?.expect("cold-start prefill");
+    engine.complete_pass(first.pass_id, first.end_ms)?;
+    let mut now_ms = first.end_ms;
+
+    for _ in 0..2 {
+        let (duration, admissions) = run_trtllm_adp_pass(&mut engine, now_ms)?;
+        assert!(duration < 50.0, "pure decode duration {duration}");
+        assert!(admissions.iter().all(Vec::is_empty), "{admissions:?}");
+        now_ms += duration;
+    }
+
+    // The two pure-decode passes already advanced ctx_waiting_iters to two,
+    // so the partial context is released by timeout_iters=3 on this pass
+    // rather than after three further passes.
+    submit_trtllm_adp_request(&mut engine, 0, 3, now_ms)?;
+    let (duration, admissions) = run_trtllm_adp_pass(&mut engine, now_ms)?;
+    assert!(duration >= 100.0, "released context duration {duration}");
+    assert_eq!(admissions, vec![vec![adp_uuid(3)], Vec::new()]);
+    Ok(())
+}
+
+#[test]
+fn trtllm_attention_dp_balance_sees_waiting_context_after_cancellation() -> Result<()> {
+    use crate::engine::Command;
+
+    let mut engine = build_trtllm_adp_test_engine(Some(false), 50, 0, 2)?;
+
+    submit_trtllm_adp_request(&mut engine, 0, 1, 0.0)?;
+    submit_trtllm_adp_request(&mut engine, 0, 2, 0.0)?;
+    submit_trtllm_adp_request(&mut engine, 1, 3, 0.0)?;
+    let first = engine.execute_pass(0.0)?.expect("cold-start prefill");
+    engine.complete_pass(first.pass_id, first.end_ms)?;
+    let now_ms = first.end_ms;
+
+    // Rank 0 is at max_num_seqs. Its waiting context becomes visible to the
+    // balance snapshot as soon as cancellation frees a running-member slot;
+    // the stale running queue length must not hide it. Rank 1 also waits with
+    // context work, so every rank is free, generating and context-pending.
+    submit_trtllm_adp_request(&mut engine, 0, 4, now_ms)?;
+    submit_trtllm_adp_request(&mut engine, 1, 5, now_ms)?;
+    engine.apply_command_effects(
+        SchedulerCommand::new(
+            0,
+            Command::CancelRequest {
+                request_id: uuid::Uuid::from_u128(1),
+                discard_pending_output: false,
+            },
+        ),
+        now_ms,
+    )?;
+
+    let (duration, admissions) = run_trtllm_adp_pass(&mut engine, now_ms)?;
+    assert!(
+        duration >= 100.0,
+        "contexts must not stay deferred after cancellation; duration {duration}"
+    );
+    assert_eq!(admissions, vec![vec![adp_uuid(4)], vec![adp_uuid(5)]]);
+    Ok(())
+}
+
+#[test]
+fn trtllm_attention_dp_balance_ignores_stale_running_entry_after_uuid_reuse() -> Result<()> {
+    use crate::engine::Command;
+
+    let mut engine =
+        build_trtllm_adp_test_engine_with_limits(Some(false), 50, 0, 8, 2, 256, false)?;
+
+    submit_trtllm_adp_request_shape(&mut engine, 0, 1, 0.0, 1, 100)?;
+    submit_trtllm_adp_request_shape(&mut engine, 0, 2, 0.0, 1, 100)?;
+    submit_trtllm_adp_request_shape(&mut engine, 1, 3, 0.0, 1, 100)?;
+    let first = engine.execute_pass(0.0)?.expect("cold-start prefill");
+    assert_eq!(
+        first.by_rank[0]
+            .effects
+            .admissions
+            .iter()
+            .map(|admission| admission.request_id)
+            .collect::<Vec<_>>(),
+        vec![adp_uuid(1), adp_uuid(2)]
+    );
+    engine.complete_pass(first.pass_id, first.end_ms)?;
+    let now_ms = first.end_ms;
+
+    // Rank 0's stale running entry for request 1 precedes live decode request
+    // 2. Reusing UUID 1 for a waiting two-token prompt must not let that stale
+    // entry consume the two-token budget ahead of request 2. If it did,
+    // request 2 would disappear from the balance snapshot, `!all_gen` would
+    // release rank 1 immediately, and request 4 would be admitted here.
+    engine.apply_command_effects(
+        SchedulerCommand::new(
+            0,
+            Command::CancelRequest {
+                request_id: adp_uuid(1),
+                discard_pending_output: false,
+            },
+        ),
+        now_ms,
+    )?;
+    submit_trtllm_adp_request_shape(&mut engine, 0, 1, now_ms, 2, 100)?;
+    submit_trtllm_adp_request_shape(&mut engine, 1, 4, now_ms, 1, 100)?;
+
+    let (duration, admissions) = run_trtllm_adp_pass(&mut engine, now_ms)?;
+    assert!(duration < 50.0, "deferred pass duration {duration}");
+    assert!(admissions.iter().all(Vec::is_empty), "{admissions:?}");
+    Ok(())
+}
+
+#[test]
+fn trtllm_attention_dp_balance_waits_for_token_budget_on_every_rank() -> Result<()> {
+    let mut engine =
+        build_trtllm_adp_test_engine_with_limits(Some(false), 3, 0, 16, 8, 256, false)?;
+
+    for n in 1..=8 {
+        submit_trtllm_adp_request_shape(&mut engine, 0, n, 0.0, 1, 100)?;
+    }
+    submit_trtllm_adp_request_shape(&mut engine, 1, 9, 0.0, 1, 100)?;
+    let first = engine.execute_pass(0.0)?.expect("cold-start prefill");
+    engine.complete_pass(first.pass_id, first.end_ms)?;
+    let mut now_ms = first.end_ms;
+
+    submit_trtllm_adp_request_shape(&mut engine, 0, 10, now_ms, 4, 100)?;
+    submit_trtllm_adp_request_shape(&mut engine, 1, 11, now_ms, 4, 100)?;
+    for expected_deferred in [true, true, false] {
+        let (duration, admissions) = run_trtllm_adp_pass(&mut engine, now_ms)?;
+        if expected_deferred {
+            assert!(duration < 50.0, "deferred pass duration {duration}");
+            assert!(admissions.iter().all(Vec::is_empty), "{admissions:?}");
+        } else {
+            assert!(duration >= 100.0, "released context duration {duration}");
+            assert_eq!(admissions, vec![Vec::new(), vec![adp_uuid(11)]]);
+        }
+        now_ms += duration;
+    }
+    Ok(())
+}
+
+#[test]
+fn trtllm_attention_dp_balance_waits_for_kv_capacity_on_every_rank() -> Result<()> {
+    let mut engine =
+        build_trtllm_adp_test_engine_with_limits(Some(false), 3, 0, 16, 64, 64, false)?;
+
+    submit_trtllm_adp_request_shape(&mut engine, 0, 1, 0.0, 1, 100)?;
+    submit_trtllm_adp_request_shape(&mut engine, 0, 2, 0.0, 1, 100)?;
+    submit_trtllm_adp_request_shape(&mut engine, 1, 3, 0.0, 1, 100)?;
+    let first = engine.execute_pass(0.0)?.expect("cold-start prefill");
+    engine.complete_pass(first.pass_id, first.end_ms)?;
+    let mut now_ms = first.end_ms;
+
+    submit_trtllm_adp_request_shape(&mut engine, 0, 4, now_ms, 1, 100)?;
+    submit_trtllm_adp_request_shape(&mut engine, 1, 5, now_ms, 1, 100)?;
+    for expected_deferred in [true, true, false] {
+        let (duration, admissions) = run_trtllm_adp_pass(&mut engine, now_ms)?;
+        if expected_deferred {
+            assert!(duration < 50.0, "deferred pass duration {duration}");
+            assert!(admissions.iter().all(Vec::is_empty), "{admissions:?}");
+        } else {
+            assert!(duration >= 100.0, "released context duration {duration}");
+            assert_eq!(admissions, vec![Vec::new(), vec![adp_uuid(5)]]);
+        }
+        now_ms += duration;
+    }
+    Ok(())
+}

@@ -417,7 +417,11 @@ def _finalized_resources(
 
 
 def _verify_collection(
-    request: SupportRequest, root: Path, *, memory_revision: dict[str, Any] | None = None
+    request: SupportRequest,
+    root: Path,
+    *,
+    memory_revision: dict[str, Any] | None = None,
+    _finalized_source: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[Path, bytes], dict[Path, str]]:
     from collector.fpm_forward.cli import _parser
     from collector.fpm_forward.config import FPMCollectionOptions, collection_phases
@@ -429,6 +433,7 @@ def _verify_collection(
     )
     from collector.fpm_forward.glm53flash_points import GLM_POINTS_ORIGIN, glm_plan_manifest
     from collector.fpm_forward.planner import backend_identity_columns
+    from collector.fpm_forward.repeatability import load_repeatability_deployment
     from collector.fpm_forward.runner import CHECKPOINT_SCHEMA
     from collector.fpm_forward.runtime_memory import (
         cell_from_dict,
@@ -504,9 +509,25 @@ def _verify_collection(
                 plan_only=True,
                 resume=True,
                 deployment=collection_deployment,
+                _finalized_source=_finalized_source,
             )[3:]
         )
     )
+    snapshots: dict[Path, str] = {}
+    if "default_prefill_content" in saved_options:
+        # Historical plans omit the default. For newer plans, derive it from
+        # the verified deployment inputs and the reviewed model kind.
+        overrides_path = _inside(collection_root / "generator-overrides.json", root)
+        overrides_bytes = overrides_path.read_bytes()
+        generator_overrides = load_repeatability_deployment(
+            collection_root, saved_plan=payload, saved_overrides=overrides_bytes
+        )
+        reviewed_collection = reviewed_collection.resolve_prefill_content(
+            backend=request.identity.framework,
+            is_moe=request.identity.model_kind == "moe" and frozen.capability.is_moe is True,
+            generator_overrides=generator_overrides,
+        )
+        snapshots[overrides_path] = _digest(overrides_bytes)
     reviewed_options = reviewed_collection.to_dict()
     for options in (reviewed_options, saved_options):
         options.setdefault("gpu_memory_utilization", request.collection.memory_fraction)
@@ -550,7 +571,8 @@ def _verify_collection(
     checkpoint_rows = database.get("cell_rows")
     published = validate_formal_database_commit(parquet, metadata, frozen, expected_cell_rows=checkpoint_rows)
     dense_cells = published_dense_synthetic_cells(published)
-    snapshots = {path: _digest(path.read_bytes()) for path in (checkpoint_path, collection_path, parquet, metadata)}
+    for path in (checkpoint_path, collection_path, parquet, metadata):
+        snapshots[path] = _digest(path.read_bytes())
     rows, observations = [], []
     expected_topology = {
         "tp": deployment.tp,
@@ -624,7 +646,11 @@ def _verify_collection(
             raise ValueError("formal collection is missing its runtime observation index")
         index = _inside(Path(checkpoint["runtime_observations"]), root)
         observed = verify_collection_runtime(
-            request, index, collection_checkpoint=checkpoint, memory_request=memory_request
+            request,
+            index,
+            collection_checkpoint=checkpoint,
+            memory_request=memory_request,
+            _finalized_source=_finalized_source,
         )
         observations.append(observed["resources"])
         runtime_compatibility = observed["compatibility"]

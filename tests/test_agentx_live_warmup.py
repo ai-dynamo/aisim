@@ -28,6 +28,65 @@ from aisim.sweeper import (
 from aisim.sweeper.config import Workload
 
 
+def test_native_agentic_aggregated_trtllm_replay_completes():
+    args = {
+        "engine_type": "trtllm",
+        "aic_backend": "trtllm",
+        "aic_model_path": "agentic-fixture",
+        "aic_system": "h200_sxm",
+        "aic_tp_size": 1,
+        "block_size": 4,
+        "num_gpu_blocks": 64,
+        "enable_prefix_caching": True,
+        "timing_model": {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+        "worker_type": "aggregated",
+    }
+    trace = Path(__file__).parent / "e2e/configs/unified_cli/fixtures/traces/weka-two-plays.jsonl"
+    spec = ReplaySpec(
+        backend_deployment=BackendDeploymentSpec(
+            deployment_mode="agg",
+            backend="trtllm",
+            backend_version="test",
+            agg_engine_args=args,
+            num_workers=1,
+        ),
+        workload={
+            "source_type": "trace",
+            "load_type": "trace_timestamps",
+            "trace_path": str(trace.resolve()),
+            "trace_format": "weka",
+            "trace_block_size": 4,
+            "agentic_lanes": 2,
+            "agentic_snapshot": {"seed": 42},
+            "agentic_warmup": True,
+            "agentic_warmup_requests_per_lane": 1,
+            "ignore_trace_delays": True,
+            "agentic_profile": {"duration_seconds": 0.02, "response_grace_seconds": 0.01},
+        },
+        goal={"target": "throughput"},
+    )
+    runner = EngineReplayRunnerFactory(determinism="canonical_v1").create(0)
+    try:
+        result = runner.run(spec)
+        delayed_spec = replace(spec, workload={**spec.workload, "ignore_trace_delays": False})
+        delayed_result = runner.run(delayed_spec)
+    finally:
+        runner.close()
+    assert result.metrics["completed_requests"] > 0
+    assert result.metrics.get("failed_requests", 0) == 0
+
+    phases = result.metadata["agentic_phases"]
+    assert len(phases["lanes"]) == 2
+    for lane in phases["lanes"]:
+        assert lane["warmup_expected"] == 1
+        assert lane["warmup_completed"] == 1
+    assert phases["profile_start_ms"] is not None
+    assert phases["finished_at_ms"] is not None
+
+    assert delayed_result.metrics["completed_requests"] > 0
+    assert result.metrics["completed_requests"] > delayed_result.metrics["completed_requests"]
+
+
 @pytest.mark.parametrize("backend,tp,dp", [("vllm", 8, 4), ("vllm", 16, 2), ("sglang", 8, 1)])
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
 @pytest.mark.parametrize("policy", ["repeated_prefixes", "live_trajectory_v1"])
@@ -279,14 +338,9 @@ def test_supervisor_leaves_warmup_support_to_the_installed_stack(tmp_path, monke
 
 @pytest.mark.parametrize("policy", ["live_trajectory_v1", "primers_only"])
 @pytest.mark.parametrize("stack", ["legacy", "engine"])
-def test_supervisor_rejects_online_warmup_before_overwrite(tmp_path, monkeypatch, capsys, policy, stack):
-    prior = tmp_path / "prediction.json"
-    prior.write_bytes(b"previous valid results\n")
-    with pytest.raises(SystemExit) as exc:
+def test_supervisor_leaves_online_warmup_to_the_stack(tmp_path, monkeypatch, policy, stack):
+    with pytest.raises(ReachedExecution):
         supervise_warmup_prediction(tmp_path, monkeypatch, policy, "--online", stack=stack)
-    assert exc.value.code == 2
-    assert f"{policy} requires offline execution" in capsys.readouterr().err
-    assert prior.read_bytes() == b"previous valid results\n"
 
 
 @pytest.mark.parametrize(
@@ -620,7 +674,7 @@ def test_recommendation_refuses_unsupported_warmup_before_any_candidate(policy, 
 
 
 class WarmupStack:
-    """Engine stack that may hide its warmup support; its runners log each replayed policy to ``log``."""
+    """Engine stack that may hide warmup support; its runners log each policy and execution mode."""
 
     def __init__(self, advertise, log):
         self.advertise = advertise
@@ -644,7 +698,15 @@ class LoggingRunner:
 
     def run(self, spec, **kwargs):
         with self.log.open("a") as log:
-            log.write(spec.workload.get("agentic_warmup_policy", "repeated_prefixes") + "\n")
+            log.write(
+                json.dumps(
+                    {
+                        "policy": spec.workload.get("agentic_warmup_policy", "repeated_prefixes"),
+                        "execution_mode": spec.execution_mode,
+                    }
+                )
+                + "\n"
+            )
         return self.runner.run(spec, **kwargs)
 
     def close(self):
@@ -682,39 +744,49 @@ def warmup_cli_config(tmp_path, command, policy):
     return config
 
 
-def run_warmup_cli(tmp_path, monkeypatch, command, stack, policy):
+def run_warmup_cli(tmp_path, monkeypatch, command, stack, policy, *extra):
     from aisim import main as cli
 
     config = warmup_cli_config(tmp_path, command, policy)
     log = tmp_path / f"{stack}.log"
     monkeypatch.setattr(cli, "resolve_runner_factory", lambda name: WarmupStack(name == "advertising", log))
     argv = [command, "--stack", stack, "--config", str(config), "--output-dir", str(tmp_path / stack)]
-    return cli.main([*argv, "--format", "json"]), log
+    return cli.main([*argv, *extra, "--format", "json"]), log
 
 
 @pytest.mark.parametrize("policy", ["live_trajectory_v1", "primers_only"])
 @pytest.mark.parametrize("command", ["predict", "recommend"])
-def test_cli_runs_warmup_only_on_a_stack_that_advertises_it(tmp_path, monkeypatch, capsys, command, policy):
+def test_cli_runs_warmup_only_on_a_stack_that_advertises_it(
+    tmp_path, monkeypatch, capsys, supervised_child_budget, command, policy
+):
     # Call the CLI as the supervisor's child: agentic profiles have no static memory bound.
-    monkeypatch.setenv(
-        "_AISIM_SUPERVISED_BUDGET",
-        json.dumps(
-            {
-                "supervisor_pid": os.getpid(),
-                "memory_limit_bytes": 4_000_000_000,
-                "cpu_limit": 1,
-                "reserved_host_memory_bytes": 1_000_000_000,
-                "events_path": str(tmp_path / "events.jsonl"),
-                "ready_path": str(tmp_path / "ready"),
-            }
-        ),
-    )
+    monkeypatch.setenv("_AISIM_SUPERVISED_BUDGET", supervised_child_budget)
     status, log = run_warmup_cli(tmp_path, monkeypatch, command, "advertising", policy)
     assert status == 0
-    assert set(log.read_text().split()) == {policy}
+    records = [json.loads(line) for line in log.read_text().splitlines()]
+    assert records
+    assert all(record == {"policy": policy, "execution_mode": "offline"} for record in records)
 
     with pytest.raises(SystemExit) as exc:
         run_warmup_cli(tmp_path, monkeypatch, command, "silent", policy)
+    assert exc.value.code == 2
+    assert f"before selecting {policy}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("policy", ["live_trajectory_v1", "primers_only"])
+def test_cli_runs_warmup_online_on_a_stack_that_advertises_it(
+    tmp_path, monkeypatch, capsys, supervised_child_budget, policy
+):
+    monkeypatch.setenv("_AISIM_SUPERVISED_BUDGET", supervised_child_budget)
+    status, log = run_warmup_cli(tmp_path, monkeypatch, "predict", "advertising", policy, "--online")
+    assert status == 0
+    assert [json.loads(line) for line in log.read_text().splitlines()] == [
+        {"policy": policy, "execution_mode": "online"}
+    ]
+
+    # Online execution does not replace the stack's own answer.
+    with pytest.raises(SystemExit) as exc:
+        run_warmup_cli(tmp_path, monkeypatch, "predict", "silent", policy, "--online")
     assert exc.value.code == 2
     assert f"before selecting {policy}" in capsys.readouterr().err
 

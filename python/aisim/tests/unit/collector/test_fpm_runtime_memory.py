@@ -25,7 +25,7 @@ from collector.fpm_forward.types import ParallelTopology
 from aisim_core.fpm_profile import FpmResourceProfile
 
 from .test_fpm_forward import _MODEL_CONFIGS, _args, _mixed_attention_config
-from .test_fpm_profile_collection import _plan, _profile, no_models_or_timing_data  # noqa: F401
+from .test_fpm_profile_collection import _plan, _profile, hardware_profile, no_models_or_timing_data  # noqa: F401
 from .test_fpm_runner import _cell, _native_payload, _write_provenance
 
 pytestmark = pytest.mark.unit
@@ -211,6 +211,54 @@ def _initialized_layer_strided(*, blocks=100, free=98, layout="layer_outer"):
     for group in cache_config.kv_cache_groups:
         group.host_resident, group.role = False, _Role.DEFAULT
     return worker, scheduler, cache_config
+
+
+def _initialized_035(*, blocks=100, free=98, extensible=True):
+    """Two full-attention layers, with a committed segment per layer when extensible."""
+    worker, scheduler, config = _initialized_layer_strided(blocks=blocks, free=free)
+    runner = worker.model_runner
+    layers = worker.vllm_config.compilation_config.static_forward_context
+    group = config.kv_cache_groups[0]
+    config.kv_cache_groups = [group]
+    del scheduler.kv_cache_manager.coordinator.single_type_managers[1:]
+    del group.kv_cache_spec
+    group.manager_config = SimpleNamespace(
+        manager_cls=type("FullAttentionManager", (), {"__module__": "vllm.v1.core.single_type_kv_cache_manager"})
+    )
+    group.block_size = 16
+    group.kv_cache_specs = {}
+    for name in group.layer_names:
+        spec = _typed("vllm.v1.kv_cache_interface", "AttentionSpec")
+        spec.block_size, spec.page_size_bytes, spec.dtype = 16, 64, "torch.bfloat16"
+        spec.tokens_per_state, spec.cache_role = 1, None
+        group.kv_cache_specs[name] = spec
+    config.kv_cache_tensors = config.kv_cache_tensors[:1]
+    runner.cache_config = worker.vllm_config.cache_config
+    runner.cache_config.enable_extensible_kv_cache = extensible
+    runner.extensible_kv_cache = None
+    if extensible:
+        # The reservation and the pre-warmup estimate both differ from committed capacity.
+        config.kv_cache_tensors[0].size = 256 * 128
+        config.kv_cache_tensors[0].layer_stride = 256 * 64
+        worker._fpm_available_cache_bytes = 50 * 128
+        worker._fpm_measured_blocks = blocks + 1
+        runner.cache_config.get_resolved_kv_cache_layout = lambda: SimpleNamespace(is_block_compact=True)
+
+        def committed_tensors(cache, layout, count):
+            assert cache is config and layout.is_block_compact and count == blocks
+            return [
+                SimpleNamespace(size=count * 128, layers=[name], layer_stride=count * 64, block_stride=64, offset=0)
+                for name in group.layer_names
+            ]
+
+        runner.extensible_kv_cache = SimpleNamespace(
+            num_committed_blocks=blocks, bytes_per_block=128, committed_kv_cache_tensors=committed_tensors
+        )
+        for index, name in enumerate(group.layer_names):
+            layers[name].kv_cache = _Tensor(_Storage(100 + index * 256 * 64, blocks * 64))
+    runner.kv_caches_by_layer = {name: layers[name].kv_cache for name in group.layer_names}
+    runner.kv_caches = list(runner.kv_caches_by_layer.values())
+    return worker, scheduler, config
 
 
 def _evidence(tmp_path, monkeypatch, *, version="0.27.0", initialized=None):
@@ -1087,6 +1135,77 @@ def test_new_versions_observe_and_finalize_layer_strided_memory(tmp_path, monkey
     assert resolved["runtime_memory"]["kv_cache_bytes"] == 88 * 128
 
 
+@pytest.mark.parametrize("extensible", [False, True])
+def test_v035_finalizes_only_committed_full_attention_blocks(tmp_path, monkeypatch, extensible):
+    def initialized(**kwargs):
+        return _initialized_035(**kwargs, extensible=extensible)
+
+    cell = _evidence(tmp_path, monkeypatch, version="0.35.0", initialized=initialized)
+    resolved = _resolve(cell, tmp_path, expected_backend_version="0.35.0")
+    # The smaller DP pool has 90 blocks, 2 reserved, and two 64-byte layers in each block.
+    assert resolved["runtime_memory"]["kv_cache_bytes"] == (90 - 2) * 2 * 64
+    assert resolved["cache_groups"] == [
+        {
+            "name": "runtime_group_0",
+            "kind": "attention",
+            "num_layers": 2,
+            "block_size_tokens": 16,
+            "page_size_bytes": 128,
+            "sliding_window": None,
+        }
+    ]
+    provenance = json.loads(resolved["runtime_memory"]["provenance"])
+    assert provenance["backend_version"] == "0.35.0"
+    assert all(
+        item["evidence"]["cache"]["groups"][0]["spec_type"] == "vllm.v1.kv_cache_interface.AttentionSpec"
+        for item in provenance["artifacts"]
+    )
+
+
+def test_v035_finalization_rechecks_manager_evidence(tmp_path, monkeypatch):
+    cell = _evidence(tmp_path, monkeypatch, version="0.35.0", initialized=_initialized_035)
+    for path in tmp_path.glob("*/fpm-memory-*.json"):
+        record = json.loads(path.read_text())
+        del record["cache"]["groups"][0]["manager_type"]
+        path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="full-attention cache manager"):
+        _resolve(cell, tmp_path, expected_backend_version="0.35.0")
+
+
+@pytest.mark.parametrize(
+    "change,match",
+    [
+        ("manager", "unsupported runtime cache manager"),
+        ("sparse", "unsupported runtime cache spec"),
+        ("page", "disagree on page size"),
+        ("alias", "layer bindings"),
+        ("count", "committed cache blocks"),
+        ("storage", "committed cache bytes"),
+        ("layout", "compact committed views"),
+    ],
+)
+def test_v035_refuses_unsupported_cache_or_uncommitted_views(change, match):
+    worker, _, config = _initialized_035()
+    group = config.kv_cache_groups[0]
+    runner = worker.model_runner
+    if change == "manager":
+        group.manager_config.manager_cls = type("SlidingWindowManager", (), {})
+    elif change == "sparse":
+        group.kv_cache_specs["full.1"].tokens_per_state = 2
+    elif change == "page":
+        group.kv_cache_specs["full.1"].page_size_bytes = 32
+    elif change == "alias":
+        runner.kv_caches_by_layer["alias"] = runner.kv_caches[0]
+    elif change == "count":
+        runner.extensible_kv_cache.num_committed_blocks -= 1
+    elif change == "storage":
+        runner.kv_caches[0].storage.size = 256 * 64
+    elif change == "layout":
+        runner.cache_config.get_resolved_kv_cache_layout = lambda: SimpleNamespace(is_block_compact=False)
+    with pytest.raises(ValueError, match=match):
+        observer.worker_memory(worker, backend_version="0.35.0")
+
+
 @pytest.mark.parametrize(
     "connector,layout,enabled,incompatible",
     [
@@ -1427,6 +1546,129 @@ def test_modelopt_nvfp4_allows_bfloat16_attention_and_shared_experts(tmp_path, m
     assert settings["quantization_config"]["quant_method"] == "NVFP4"
 
 
+def _kimi_k31_precision_evidence(backend):
+    # Independently authored identity facts, not a checkpoint or native cache
+    # fixture. This exercises precision intake only, not hybrid memory support.
+    cell = replace(
+        _cell(dp=2),
+        backend_policy=planner.BackendPolicy("native", {}, {}, aic_fields={"attention_backend": backend}),
+        weight_quantization="bfloat16",
+        gemm_quant_mode="bfloat16",
+        moe_quant_mode="w4a16_mxfp4",
+        fmha_quant_mode="bfloat16",
+    )
+    native = _vllm_config(tp=1, dp=2)
+    native.model_config.quantization = "mxfp4"
+    native.quant_config = _typed("vllm.model_executor.layers.quantization.mxfp4", "Mxfp4Config")
+    config = observer.resolved_config(native)
+    config["model_config"]["architectures"] = ["KimiK31ForConditionalGeneration"]
+    native_backend, cache_dtype = {
+        "flashmla": ("FLASHMLA_SPARSE", "fp8_ds_mla"),
+        "trtllm_mla": ("FLASHINFER_MLA_SPARSE", "fp8_e4m3"),
+    }[backend]
+    config["attention_config"] = {"backend": native_backend, "indexer_kv_dtype": "fp8"}
+    config["cache_config"]["cache_dtype"] = cache_dtype
+    return cell, {"kind": "scheduler", "resolved_config": config}
+
+
+def _validate_kimi_k31_precision(cell, payload):
+    return runtime_memory._validate_config(payload, cell, context=4096, tokens=1024, sequences=64, fraction=0.9)
+
+
+@pytest.mark.parametrize(
+    "backend,cache_dtype", [("flashmla", "fp8_ds_mla"), ("trtllm_mla", "fp8_e4m3"), ("trtllm_mla", "fp8")]
+)
+def test_kimi_k31_cache_precision_preserves_native_layout_without_attesting_moe_activations(backend, cache_dtype):
+    cell, payload = _kimi_k31_precision_evidence(backend)
+    payload["resolved_config"]["cache_config"]["cache_dtype"] = cache_dtype
+    config = payload["resolved_config"]
+    assert runtime_memory._resolved_cache_dtype(config, cell) == "fp8"
+    assert config["cache_config"]["cache_dtype"] == cache_dtype
+    assert config["quantization_config"] == {"type": "vllm.model_executor.layers.quantization.mxfp4.Mxfp4Config"}
+    with pytest.raises(ValueError, match="requires initialized MoE backend and activation evidence"):
+        _validate_kimi_k31_precision(cell, payload)
+
+
+@pytest.mark.parametrize("backend", ["flashmla", "trtllm_mla"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "architecture",
+        "missing_architecture",
+        "missing_attention",
+        "native_backend",
+        "indexer",
+        "public_backend",
+        "planned_kv",
+    ],
+)
+def test_kimi_k31_precision_requires_matching_observed_and_planned_identity(backend, change):
+    cell, payload = _kimi_k31_precision_evidence(backend)
+    from .test_k31_runtime_observations import _moe
+
+    cell = replace(cell, moe_quant_mode="w4a8_mxfp4_mxfp8_trtllm")
+    payload["initialized_moe"] = _moe()
+    _validate_kimi_k31_precision(cell, payload)  # Valid complete precision baseline.
+    config = payload["resolved_config"]
+    if change == "architecture":
+        config["model_config"]["architectures"] = ["KimiK3ForConditionalGeneration"]
+    elif change == "missing_architecture":
+        config["model_config"].pop("architectures")
+    elif change == "missing_attention":
+        config.pop("attention_config")
+    elif change == "native_backend":
+        config["attention_config"]["backend"] = "FLASH_ATTN"
+    elif change == "indexer":
+        config["attention_config"]["indexer_kv_dtype"] = "bf16"
+    elif change == "public_backend":
+        cell = replace(cell, backend_policy=planner.BackendPolicy("auto", {}, {}))
+    else:
+        cell = replace(cell, kv_cache_dtype="bfloat16")
+    diagnostic = (
+        "requires the selected native attention backend and FP8 indexer"
+        if change in {"indexer", "native_backend", "missing_attention", "public_backend", "planned_kv"}
+        else "precision"
+    )
+    with pytest.raises(ValueError, match=diagnostic):
+        _validate_kimi_k31_precision(cell, payload)
+
+
+@pytest.mark.parametrize(
+    "backend,cache_dtype",
+    [
+        ("flashmla", "fp8"),
+        ("flashmla", "fp8_e4m3"),
+        ("trtllm_mla", "fp8_ds_mla"),
+        ("trtllm_mla", "fp8_e5m2"),
+        ("flashmla", "auto"),
+        ("trtllm_mla", "bfloat16"),
+    ],
+)
+def test_kimi_k31_precision_never_aliases_distinct_native_cache_layouts(backend, cache_dtype):
+    cell, payload = _kimi_k31_precision_evidence(backend)
+    payload["resolved_config"]["cache_config"]["cache_dtype"] = cache_dtype
+    with pytest.raises(ValueError, match="KV precision/layout"):
+        _validate_kimi_k31_precision(cell, payload)
+
+
+@pytest.mark.parametrize("change", ["method", "quant_class", "base_dtype", "gemm", "moe", "moe_bf16"])
+def test_kimi_k31_mxfp4_precision_cannot_relabel_other_quantization(change):
+    cell, payload = _kimi_k31_precision_evidence("flashmla")
+    config = payload["resolved_config"]
+    if change == "method":
+        config["model_config"]["quantization"] = "compressed-tensors"
+    elif change == "quant_class":
+        config["quantization_config"]["type"] = "vllm.model_executor.layers.quantization.mxfp4.GptOssMxfp4Config"
+    elif change == "base_dtype":
+        config["model_config"]["dtype"] = "torch.float16"
+    elif change == "gemm":
+        cell = replace(cell, gemm_quant_mode="nvfp4")
+    else:
+        cell = replace(cell, moe_quant_mode="bfloat16" if change == "moe_bf16" else "nvfp4")
+    with pytest.raises(ValueError, match="weight precision"):
+        _validate_kimi_k31_precision(cell, payload)
+
+
 @pytest.mark.parametrize(
     "change", ["missing", "missing_mode", "wrong_type", "wrong_max", "unsorted", "eager_with_graphs"]
 )
@@ -1679,11 +1921,11 @@ def test_unaudited_runtime_version_errors_name_every_memory_version(tmp_path, mo
     payload = json.loads((tmp_path / "fpm-memory-worker-dp0-tp0-pp0.json").read_text())
     assert payload["status"] == "unresolved"
     assert payload["error"] == (
-        "ValueError: memory observation currently supports vLLM 0.27.0, 0.32.0, 0.33.0; found 0.31.0"
+        "ValueError: memory observation currently supports vLLM 0.27.0, 0.32.0, 0.33.0, 0.35.0; found 0.31.0"
     )
     with pytest.raises(ValueError) as raised:
         _resolve(_cell(), tmp_path, expected_backend_version="0.31.0")
-    assert str(raised.value) == "runtime memory conversion currently supports vLLM 0.27.0, 0.32.0, 0.33.0"
+    assert str(raised.value) == "runtime memory conversion currently supports vLLM 0.27.0, 0.32.0, 0.33.0, 0.35.0"
 
 
 @pytest.mark.parametrize("resolved_mode", ["PIECEWISE", "NONE"])
@@ -1762,6 +2004,9 @@ def test_worker_and_scheduler_wrappers_delegate_before_observation(monkeypatch, 
             events.append("warmup")
             return "compiled"
 
+        def extend_kv_cache(self, num_blocks):
+            events.append(("commit", num_blocks))
+
     class Scheduler:
         def __init__(self, vllm_config, kv_cache_config, *args, **kwargs):
             events.append(("scheduler", vllm_config, kv_cache_config, args, kwargs))
@@ -1817,6 +2062,23 @@ def test_worker_and_scheduler_wrappers_delegate_before_observation(monkeypatch, 
         ("observe_cpu", ("scheduler",), {"dp_rank": 3}),
     ]
 
+    with monkeypatch.context() as patch:
+        # vLLM 0.35.0 gpu_worker.py:1298-1316 leaves num_kv_blocks unset for a fixed cache.
+        result = SimpleNamespace(num_kv_blocks=None)
+        patch.setattr(Worker, "compile_or_warm_up_model", lambda self: result)
+        before = len(events)
+        assert worker.compile_or_warm_up_model() is result
+        assert [event[0] for event in events[before:]] == ["observe_cpu", "observe_execution", "observe"]
+
+        result = SimpleNamespace(num_kv_blocks=100)
+        before = len(events)
+        assert worker.compile_or_warm_up_model() is result
+        assert [event[0] for event in events[before:]] == ["observe_cpu", "observe_execution"]
+        assert worker._fpm_measured_blocks == 100
+        worker.extend_kv_cache(90)
+        assert events[-2] == ("commit", 90)
+        assert events[-1][0] == "observe"
+
     def fail(_self, *_args):
         raise RuntimeError("real runtime failed")
 
@@ -1824,6 +2086,7 @@ def test_worker_and_scheduler_wrappers_delegate_before_observation(monkeypatch, 
         ("determine_available_memory", ()),
         ("initialize_from_config", ("cache",)),
         ("compile_or_warm_up_model", ()),
+        ("extend_kv_cache", (90,)),
     ):
         with monkeypatch.context() as patch:
             patch.setattr(Worker, method, fail)
@@ -1916,7 +2179,7 @@ def test_ordinary_serving_worker_observes_initialized_runtime_without_dynamo(tmp
         observer.observe_execution(worker, dp_rank=0, tp_rank=2, pp_rank=0)
 
 
-@pytest.mark.parametrize("version", ["0.32.0", "0.33.0"])
+@pytest.mark.parametrize("version", ["0.32.0", "0.33.0", "0.35.0"])
 def test_execution_observation_records_new_versions(tmp_path, monkeypatch, version):
     provenance_path = tmp_path / "serving-provenance.json"
     provenance_path.write_text(json.dumps({"run_id": f"serving-{version}", "purpose": "matched_serving_accuracy"}))
@@ -1998,7 +2261,8 @@ def test_worker_import_error_names_every_audited_version(monkeypatch):
     with pytest.raises(RuntimeError) as raised:
         spec.loader.exec_module(importlib.util.module_from_spec(spec))
     assert str(raised.value).endswith(
-        "execution observation supports vLLM 0.27.0/0.28.0/0.32.0/0.33.0, memory supports 0.27.0/0.32.0/0.33.0"
+        "execution observation supports vLLM 0.27.0/0.28.0/0.32.0/0.33.0/0.35.0, "
+        "memory supports 0.27.0/0.32.0/0.33.0/0.35.0"
     )
 
 
@@ -2040,8 +2304,9 @@ def test_serving_execution_observation_rejects_missing_or_reused_identity(tmp_pa
         observer.observe_execution(SimpleNamespace(), dp_rank=0, tp_rank=0, pp_rank=0)
 
 
-def _pending_plan(version="0.27.0"):
-    profile = _profile()
+def _pending_plan(version="0.27.0", *, profile=None):
+    if profile is None:
+        profile = _profile()
     for deployment in profile["deployments"]:
         deployment["backend_version"] = version
         for key in ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes"):
@@ -2290,10 +2555,10 @@ def test_pending_memory_plans_without_model_and_renders_audited_hooks(tmp_path):
         assert script.count("--no-async-scheduling") == 1
 
 
-@pytest.mark.parametrize("version", ["0.32.0", "0.33.0"])
+@pytest.mark.parametrize("version", ["0.32.0", "0.33.0", "0.35.0"])
 @pytest.mark.usefixtures("no_models_or_timing_data")
-def test_new_memory_versions_plan_audited_hooks(tmp_path, version):
-    plan = _pending_plan(version)
+def test_new_memory_versions_plan_audited_hooks(tmp_path, version, hardware_profile):  # noqa: F811
+    plan = _pending_plan(version, profile=hardware_profile)
     assert plan.to_dict()["runtime_memory_policy"] == {
         "source": "vllm_initialization",
         "supported_vllm_version": version,
@@ -3633,6 +3898,17 @@ def _probe_backed_glm_plan(
         labels["kvcache_quant_mode"],
     ]
     overrides = {"K8sConfig": {"k8s_image": image}}
+    from collector.fpm_forward.runtime_instrumentation import load_instrumentation
+    from collector.fpm_forward.runtime_probe import normalize_probe_launch
+
+    # Synthetic placement follows the packaged four-GPU GB300 nodes.
+    nodes = (tp + 3) // 4
+    probe_context = {
+        "schema_version": "aisimulate-runtime-probe-launch/v1",
+        "launch": normalize_probe_launch(launch),
+        "bundle_sha256": load_instrumentation(manifest).sha256,
+        "node_layout": {"nodes": nodes, "gpus_per_node": tp // nodes},
+    }
     if damage == "manifest":
         manifest.write_text("[")
     elif damage == "file":
@@ -3654,6 +3930,7 @@ def _probe_backed_glm_plan(
         generator_overrides=overrides,
         runtime_instrumentation=str(manifest),
         runtime_launch=launch if with_launch else None,
+        runtime_probe_context=probe_context,
         runtime_configuration=f"gb300-tp{tp}",
     )
     return plan, overrides
