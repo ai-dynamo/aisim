@@ -645,8 +645,8 @@ For `predict` and `recommend`, both `--overwrite` and automatic cleanup of a fai
 active configuration and configured trace inputs, including symlinks and directory entries needed
 to reopen the original paths. Cleanup checks for collisions before removing any outputs and rechecks
 each entry before removal. A collision discovered during cleanup stops further removal.
-Resource-plan and runtime diagnostics also check for collisions with inputs created after preflight.
-The command skips a conflicting diagnostic and retains its original exit status.
+If an input appears after preflight at the path of a resource plan, runtime report or
+`execution-events.jsonl`, the command skips the conflicting diagnostic and retains its original exit status.
 Use a separate output directory when predicting a configuration saved under the previous run's
 `recommendations/` directory.
 An input path containing a symbolic-link loop is rejected before cleanup or replacement of an

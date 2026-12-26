@@ -435,12 +435,21 @@ def _run_process(
         # write interrupted by termination must not masquerade as a finished event.
         target_path = Path(events_output)
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        with target_path.open("x", encoding="utf-8") as target, events_path.open(encoding="utf-8") as source:
-            while line := source.readline(_CHECKPOINT_RECORD_BYTES + 1):
-                if not line.endswith("\n") or len(line) > _CHECKPOINT_RECORD_BYTES:
-                    events_truncated = True
-                    break
-                target.write(line)
+        try:
+            target = target_path.open("x", encoding="utf-8")
+        except FileExistsError as exc:
+            # The CLI may have preserved a late input. The SDK reads its private
+            # event log back, so it must never mistake an existing file for it.
+            if output_lock is None:
+                raise
+            sys.stderr.write(f"could not save {target_path.name}: {exc}\n")
+        else:
+            with target, events_path.open(encoding="utf-8") as source:
+                while line := source.readline(_CHECKPOINT_RECORD_BYTES + 1):
+                    if not line.endswith("\n") or len(line) > _CHECKPOINT_RECORD_BYTES:
+                        events_truncated = True
+                        break
+                    target.write(line)
     code = process.returncode
     if status == "completed" and code:
         status = "resource_limited" if code == 3 else "failed"

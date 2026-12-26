@@ -1903,7 +1903,7 @@ def test_overwrite_preserves_trace_alias_published_during_cleanup(tmp_path, monk
 
 @pytest.mark.parametrize("command", ["predict", "recommend"])
 @pytest.mark.parametrize("input_kind", ["file", "directory_alias"])
-@pytest.mark.parametrize("cleanup_name", ["requests.jsonl", "resource-runtime.json"])
+@pytest.mark.parametrize("cleanup_name", ["requests.jsonl", "resource-runtime.json", "execution-events.jsonl"])
 def test_worker_cleanup_preserves_trace_created_after_parent_preflight(
     tmp_path, monkeypatch, capfd, command, input_kind, cleanup_name
 ):
@@ -1966,7 +1966,13 @@ def test_worker_cleanup_preserves_trace_created_after_parent_preflight(
     monkeypatch.setattr(supervision, "run_process", produce_then_run)
     result = supervision.main([command, "--config", str(config), "--output-dir", str(output), "--overwrite"])
     assert result == 2
-    assert "output cleanup would remove input file" in capfd.readouterr().err
+    stderr = capfd.readouterr().err
+    assert "output cleanup would remove input file" in stderr
+    if cleanup_name == "execution-events.jsonl":
+        assert "could not save execution-events.jsonl" in stderr
+        report = json.loads((output / "resource-runtime.json").read_text())
+        assert report["status"] == "failed"
+        assert report["exit_code"] == 2
     assert trace.exists()
     assert trace.read_bytes() == trace_bytes
     if input_kind == "directory_alias":
