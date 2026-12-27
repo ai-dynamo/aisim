@@ -653,6 +653,29 @@ def test_cap_aware_publication_validates_distinct_dcp_baselines(cap_aware_public
     }
 
 
+@pytest.mark.parametrize("existing_dcp", [False, True])
+def test_cap_aware_publication_rejects_mixed_dcp_presence(cap_aware_publication, existing_dcp):
+    plan, baseline, floor, options = cap_aware_publication
+    unrecorded = [baseline, floor]
+    recorded = [dict(row, dcp=2) for row in unrecorded]
+    existing, incoming = (recorded, unrecorded) if existing_dcp else (unrecorded, recorded)
+    parquet, metadata, _ = write_formal_database(plan, existing, **options)
+    committed = parquet.read_bytes(), metadata.read_bytes()
+
+    with pytest.raises(ValueError, match="DCP must be recorded for every row or omitted from every row"):
+        write_formal_database(plan, incoming, **options)
+
+    assert (parquet.read_bytes(), metadata.read_bytes()) == committed
+    assert validate_formal_database_commit(parquet, metadata, plan)["tgp_limits"] == options["tgp_limits"]
+
+
+@pytest.mark.parametrize("dcp", [None, 0, 3, True, 2.0])
+def test_cap_aware_publication_rejects_invalid_dcp(cap_aware_publication, dcp):
+    plan, baseline, _, options = cap_aware_publication
+    with pytest.raises(ValueError, match="DCP must be a positive integer that divides TP"):
+        write_formal_database(plan, [dict(baseline, dcp=dcp)], **options)
+
+
 @pytest.mark.parametrize(
     "cap_fields",
     [

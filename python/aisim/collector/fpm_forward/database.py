@@ -761,12 +761,20 @@ def _validate_tgp_limits(limits: Any) -> None:
 
 
 def _tgp_row_key(row: dict[str, Any]) -> tuple:
-    return (*[row[name] for name in _ROW_KEY], row.get("dcp") or 0, row["enforced_tgp_cap_mw"] or 0)
+    return (*[row[name] for name in _ROW_KEY], row.get("dcp", 0), row["enforced_tgp_cap_mw"] or 0)
 
 
 def _validate_tgp_rows(rows: list[dict[str, Any]], limits: dict[str, int], *, require_baselines: bool) -> None:
     keys = set()
+    has_dcp = bool(rows) and "dcp" in rows[0]
     for row in rows:
+        # In Parquet, DCP is an optional column with a required value in each row when present.
+        if ("dcp" in row) != has_dcp:
+            raise ValueError("cap-aware FPM DCP must be recorded for every row or omitted from every row")
+        if has_dcp:
+            dcp, tp = row["dcp"], row["tp"]
+            if type(dcp) is not int or not 0 < dcp <= 0xFFFFFFFF or type(tp) is not int or tp <= 0 or tp % dcp:
+                raise ValueError("cap-aware FPM DCP must be a positive integer that divides TP")
         if any(name not in row for name in _TGP_COLUMNS):
             raise ValueError("cap-aware FPM rows require enforced_tgp_cap_mw and nominal_tier_bps")
         cap, tier = (row[name] for name in _TGP_COLUMNS)

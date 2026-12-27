@@ -698,6 +698,8 @@ starting at the minimum.
 
 The enforced cap extends the physical row key. Each capped observation must
 share an execution identity and workload coordinate with a baseline row.
+When a pair records DCP, every row must record a positive DCP size that
+divides its TP size. Pairs may also omit the DCP column entirely.
 Only baselines populate the ordinary workload indexes. Capped observations
 are indexed by workload and enforced setting. Cached prefill and decode rows
 require real KV provenance.
