@@ -638,7 +638,7 @@ does not, is described in [modeled power](../power.md#whole-forward-fpm-power).
 ### Table contract
 
 - The sidecar declares `schema_version: 8` and the power-window policy of its
-  `backend`. The policy must match one of the backend and recipe combinations below.
+  `backend`. The supported policies are listed by backend.
 
   | `backend` | `measurement_policy` |
   |---|---|
@@ -652,7 +652,6 @@ does not, is described in [modeled power](../power.md#whole-forward-fpm-power).
 - Every row must also declare the sidecar's `measurement_policy`; missing,
   null, legacy, unknown or another backend's row policies are rejected. One
   pair therefore cannot hold power-window rows next to latency-only rows.
-
 - The Parquet file must have a `power_w` column (float64, nullable), even when
   every value is null. It is the mean power of one GPU over the row's power
   window, averaged across `topology.total_gpus`, in watts. Every non-null value

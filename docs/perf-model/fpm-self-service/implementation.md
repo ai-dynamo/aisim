@@ -1592,9 +1592,11 @@ The power block records each window step's wall time (`step_wall_times_s`), and 
 
 Schema 8 requires the power-window policy on every row, so the collector refuses to merge a power-window run into an existing schema-6 or 7 pair, or a latency-only run into a schema-8 pair, and leaves the existing pair unchanged. Publish to a clean destination, or collect every cell of a pair with the same `--fpm-measure-power` setting. The rows of a GLM-5.3-Flash producer cell carry `measurement_policy: vllm_native_fpm_prefix_seed_median_v1`, and the sidecar of a pair holds one measurement policy. So the collector also refuses to put such rows into one pair with rows of another policy or with rows that hold no policy, in either order, and leaves the existing pair unchanged. When the other rows are power-window rows, the refusal is the one above. Otherwise its text is `cannot mix GLM-5.3-Flash producer rows and other FPM rows in one database: the sidecar holds one measurement_policy, and 'vllm_native_fpm_prefix_seed_median_v1' binds every row. Publish to a clean destination: <path of the Parquet file>`. One pair holds the rows of one database root, system, backend and version for every model, so publish a GLM-5.3-Flash table to a database root whose pair for that system, backend and version holds no rows of another policy and no rows without a policy.
 
-Dedicated vLLM settled-TGP campaigns publish schema 8 with
-`measurement_policy: dynamo_native_settled_tgp_window_v1` and verified
-`tgp_limits` in the sidecar. Cap-aware Replay qualification is tracked in
+The schema-8 writer accepts settled-TGP measurements from a dedicated vLLM
+campaign. It records `measurement_policy: dynamo_native_settled_tgp_window_v1`
+and verified `tgp_limits` in the sidecar. The campaign producer is tracked
+in [AISIM-2656](https://linear.app/nvidia/issue/AISIM-2656).
+Cap-aware Replay qualification is tracked in
 [AISIM-2657](https://linear.app/nvidia/issue/AISIM-2657).
 The onboarding `--fpm-measure-power` option still collects the ordinary power window.
 See [cap-aware schema-8 profiles](../methods/whole-forward.md#cap-aware-vllm-profiles).

@@ -965,7 +965,8 @@ def validate_formal_database_commit(
         coordinates = {
             (row["batch_size"], row["total_prefill_tokens"], row["total_kv_read_tokens"]) for row in baselines
         }
-        if len(coordinates) != len(baselines):
+        # Cap-aware rows already passed physical-key validation, which includes DCP.
+        if tgp_limits is None and len(coordinates) != len(baselines):
             raise ValueError(f"committed FPM cell contains duplicate coordinates: {cell.cell_id}")
         # New checkpoints bind the actually achieved native coordinates,
         # including legal context clamping. Legacy explicit checkpoints and

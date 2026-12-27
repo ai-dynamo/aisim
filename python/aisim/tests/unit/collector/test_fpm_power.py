@@ -624,7 +624,76 @@ def test_cap_aware_publication_merges_separate_enforced_settings(cap_aware_publi
         write_formal_database(plan, [dict(floor, enforced_tgp_cap_mw=475_100)], **options)
     with pytest.raises(ValueError, match="different TGP contracts"):
         write_formal_database(plan, [floor], **dict(options, tgp_limits=dict(limits, increment_mw=500)))
+    ordinary = dict(baseline, measurement_policy=POWER_WINDOW_MEASUREMENT_POLICY)
+    del ordinary["enforced_tgp_cap_mw"], ordinary["nominal_tier_bps"]
+    with pytest.raises(ValueError, match="different TGP contracts"):
+        write_formal_database(plan, [ordinary], systems_root=options["systems_root"])
     assert (parquet.read_bytes(), metadata.read_bytes()) == committed
+
+
+def test_cap_aware_publication_validates_distinct_dcp_baselines(cap_aware_publication):
+    plan, baseline, floor, options = cap_aware_publication
+    cell_id = baseline["cell_id"]
+    point = {key: baseline[key] for key in ("batch_size", "total_prefill_tokens", "total_kv_read_tokens")}
+    plan.options.benchmark_points_json = json.dumps({"decode": [point]})
+    rows = [dict(row, dcp=dcp) for dcp in (1, 2) for row in (baseline, floor)]
+
+    parquet, metadata, _ = write_formal_database(plan, rows, **options)
+
+    assert (
+        validate_formal_database_commit(parquet, metadata, plan, reused_cell_ids=(cell_id,))["tgp_limits"]
+        == options["tgp_limits"]
+    )
+    table = pq.read_table(parquet)
+    assert set(zip(table["dcp"].to_pylist(), table["enforced_tgp_cap_mw"].to_pylist(), strict=True)) == {
+        (1, None),
+        (1, 475_000),
+        (2, None),
+        (2, 475_000),
+    }
+
+
+@pytest.mark.parametrize(
+    "cap_fields",
+    [
+        {"enforced_tgp_cap_mw": None},
+        {"nominal_tier_bps": None},
+        {"measurement_policy": TGP_MEASUREMENT_POLICY},
+    ],
+)
+def test_cap_aware_publication_requires_tgp_limits(cap_aware_publication, cap_fields):
+    plan, baseline, _, options = cap_aware_publication
+    ordinary = dict(baseline, measurement_policy=POWER_WINDOW_MEASUREMENT_POLICY)
+    del ordinary["enforced_tgp_cap_mw"], ordinary["nominal_tier_bps"]
+
+    with pytest.raises(ValueError, match="cap-aware FPM publication requires tgp_limits"):
+        write_formal_database(plan, [dict(ordinary, **cap_fields)], systems_root=options["systems_root"])
+
+
+def test_cap_aware_publication_requires_vllm(cap_aware_publication):
+    plan, baseline, _, options = cap_aware_publication
+    plan.backend = "trtllm"
+    with pytest.raises(ValueError, match="cap-aware FPM measurement policy requires vLLM"):
+        write_formal_database(plan, [baseline], **options)
+
+
+@pytest.mark.parametrize("tgp_in", ["sidecar", "columns"])
+def test_schema_eight_rejects_tgp_settings_under_an_ordinary_policy(cap_aware_publication, tgp_in):
+    plan, baseline, _, options = cap_aware_publication
+    if tgp_in == "columns":
+        parquet, metadata, _ = write_formal_database(plan, [baseline], **options)
+        sidecar = json.loads(metadata.read_text())
+        sidecar["measurement_policy"] = POWER_WINDOW_MEASUREMENT_POLICY
+        del sidecar["tgp_limits"]
+    else:
+        ordinary = dict(baseline, measurement_policy=POWER_WINDOW_MEASUREMENT_POLICY)
+        del ordinary["enforced_tgp_cap_mw"], ordinary["nominal_tier_bps"]
+        parquet, metadata, _ = write_formal_database(plan, [ordinary], systems_root=options["systems_root"])
+        sidecar = dict(json.loads(metadata.read_text()), tgp_limits=options["tgp_limits"])
+
+    metadata.write_text(json.dumps(sidecar))
+    with pytest.raises(ValueError, match="FPM TGP settings require the cap-aware measurement policy"):
+        validate_formal_database_commit(parquet, metadata, plan)
 
 
 def test_cap_aware_collector_pair_preserves_baseline_in_rust(cap_aware_publication, monkeypatch):
