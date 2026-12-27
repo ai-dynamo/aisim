@@ -897,6 +897,13 @@ schema to pass the check. The checker regenerates discovery summaries outside
 the dataset. It reports inherited drift and fails on any new mismatch or any
 change to either side of an existing mismatch.
 
+New or modified Parquet files must also decode in batches, including page
+checksum verification where checksums exist. A readable footer alone is not
+enough. Changed JSON and YAML must pass the shared strict parsers and 4 MiB
+limit. This extra pass compares paths and digests; it does not clear existing
+publication findings on unchanged files. Compressed evidence archives are
+verified by size and digest, not unpacked or executed.
+
 This is a compatibility result, not a native Hub merge lock. It does not test
 prediction support, measurement semantics, payload disclosure or licensing.
 Keep those results separate. A published table can

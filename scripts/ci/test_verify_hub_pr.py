@@ -94,7 +94,8 @@ def test_verify_fresh_refs_and_invalidate_mid_run_move(tmp_path, monkeypatch, re
     repo, base, head = remote
     seen = []
 
-    def inspect(root):
+    def inspect(root, *, baseline):
+        assert (baseline is None) == (not seen)
         seen.append((root / "docs/verification.md").read_text())
         if move and len(seen) == 2:
             git(repo, "update-ref", move, head if move == "refs/heads/main" else base)
@@ -128,7 +129,8 @@ def test_hydrates_lfs_in_detached_worktrees(tmp_path, remote, monkeypatch):
     assert "oid sha256:" in git(repo, "show", f"{head}:{artifact}")
     seen = []
 
-    def inspect(root):
+    def inspect(root, *, baseline):
+        assert (baseline is None) == (not seen)
         seen.append((root / artifact).read_bytes())
         return Snapshot()
 
