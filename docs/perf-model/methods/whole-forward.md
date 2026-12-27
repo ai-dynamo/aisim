@@ -681,9 +681,8 @@ validation does not establish predictor support or measured serving accuracy.
 
 #### Cap-aware vLLM profiles
 
-Use cap-aware Replay to qualify these pairs. The Gym accuracy dataset
-gate rejects the settled-TGP policy.
-
+Cap-aware Replay qualification is tracked in [AISIM-2657](https://linear.app/nvidia/issue/AISIM-2657).
+The Gym accuracy dataset gate rejects the settled-TGP policy.
 
 The settled-window policy is the discriminator for cap-aware pairs. Readers
 that lack this policy reject the pair. The sidecar also requires

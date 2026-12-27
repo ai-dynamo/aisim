@@ -1594,7 +1594,8 @@ Schema 8 requires the power-window policy on every row, so the collector refuses
 
 Dedicated vLLM settled-TGP campaigns publish schema 8 with
 `measurement_policy: dynamo_native_settled_tgp_window_v1` and verified
-`tgp_limits` in the sidecar. These campaigns use cap-aware Replay qualification.
+`tgp_limits` in the sidecar. Cap-aware Replay qualification is tracked in
+[AISIM-2657](https://linear.app/nvidia/issue/AISIM-2657).
 The onboarding `--fpm-measure-power` option still collects the ordinary power window.
 See [cap-aware schema-8 profiles](../methods/whole-forward.md#cap-aware-vllm-profiles).
 
