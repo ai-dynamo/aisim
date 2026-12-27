@@ -67,7 +67,6 @@ from aisim_core.data import (
     Manifest,
     _check_manifest,
     _check_manifest_fields,
-    _file,
     _verify,
     configuration_id,
 )
@@ -794,7 +793,7 @@ def validate_tree(
     system_files = _check_system_bundles(root, report)
     declared.update(system_files)
     yaml_sidecars = {
-        _file(root, artifact.path).relative_to(root).as_posix()
+        storage_path(artifact.path, report.category_roots)
         for manifest in manifests.values()
         if manifest.category == "op-latency"
         for artifact in manifest.artifacts

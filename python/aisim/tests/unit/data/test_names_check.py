@@ -130,6 +130,36 @@ def test_rejected_child_artifact_does_not_fall_back_to_matching_parent(tmp_path,
     assert not validate_local(child / relative)["ok"]
 
 
+@pytest.mark.parametrize("decoder_limit", [False, True])
+def test_deep_catalog_returns_a_manifest_error(tmp_path, monkeypatch, decoder_limit):
+    from aisim_core.data import hygiene
+
+    relative = _e2e(tmp_path, prefix="data")
+    path = tmp_path / relative
+    manifest = json.loads(path.read_text())
+    manifest["artifacts"][0]["path"] = "data/requests.parquet"
+    path.write_text(json.dumps(manifest))
+    catalog = tmp_path / "catalog/dataset.json"
+    catalog.parent.mkdir()
+    catalog.write_text("[" * 2000 + "]" * 2000)
+
+    # The C decoder's nesting limit varies across Python builds.
+    if decoder_limit:
+
+        def reject_nested(data):
+            assert data == catalog.read_bytes()
+            raise RecursionError("maximum recursion depth exceeded")
+
+        monkeypatch.setattr(hygiene, "json_sidecar_value", reject_nested)
+
+    findings, errors = check_names(tmp_path)
+    assert not findings
+    assert len(errors) == 1 and errors[0].startswith(relative)
+    if decoder_limit:
+        assert "catalog/dataset.json" in errors[0]
+    assert not validate_local(path)["ok"]
+
+
 @pytest.mark.parametrize("logical", [False, True])
 @pytest.mark.parametrize("scope", ["root", "category-directory", "manifest-file"])
 def test_moved_e2e_artifacts_use_catalog_resolution(tmp_path, logical, scope):

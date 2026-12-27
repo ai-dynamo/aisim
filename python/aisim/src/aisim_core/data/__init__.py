@@ -249,7 +249,10 @@ def _file(root: Path, relative: str) -> Path:
         from aisim_core.data.hygiene import bounded_json_bytes, json_sidecar_value
 
         data = bounded_json_bytes(_plain_file(root, "catalog/dataset.json"))
-        json_sidecar_value(data)
+        try:
+            json_sidecar_value(data)
+        except RecursionError as exc:
+            raise ValueError("catalog/dataset.json exceeds the JSON nesting limit") from exc
         index = DatasetIndex.model_validate_json(data)
         relative = storage_path(relative, {name: ref.root for name, ref in index.categories.items()})
     return _plain_file(root, relative)

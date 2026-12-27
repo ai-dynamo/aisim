@@ -1681,9 +1681,7 @@ def test_minor_3_snapshot_ids_survive_arrow_conversion(tmp_path, case, expected_
     assert plan.content_ok, plan.findings
 
 
-@pytest.mark.parametrize("moved", [False, True])
-@pytest.mark.parametrize("logical", [False, True])
-def test_yaml_sidecars_use_verified_physical_artifact_paths(tmp_path, moved, logical):
+def _yaml_sidecar_tree(tmp_path, moved, logical):
     root, directory, _ = _op_mirror(tmp_path, "kernel_source", "synthetic")
     manifest_path = f"{directory}/manifest.json"
     original = _manifest_sidecar(
@@ -1706,12 +1704,40 @@ def test_yaml_sidecars_use_verified_physical_artifact_paths(tmp_path, moved, log
     build_catalog(root)
     write_snapshots(root / "catalog/schemas")
     shutil.rmtree(root / "mirror")
+    return root, manifest_path, physical
+
+
+@pytest.mark.parametrize("moved", [False, True])
+@pytest.mark.parametrize("logical", [False, True])
+def test_yaml_sidecars_use_verified_physical_artifact_paths(tmp_path, moved, logical):
+    root, manifest_path, _ = _yaml_sidecar_tree(tmp_path, moved, logical)
     before = (root / manifest_path).read_bytes()
 
     for profile in ("mirror", "public"):
         report = validate_tree(root, profile=profile)
         assert report.ok, report.errors
     assert before == (root / manifest_path).read_bytes()
+
+
+@pytest.mark.parametrize("profile", ["mirror", "public"])
+def test_cli_reports_yaml_removed_after_index_validation(tmp_path, monkeypatch, profile):
+    from aisim_core.data import mirror
+
+    root, manifest_path, physical = _yaml_sidecar_tree(tmp_path, moved=True, logical=True)
+    check_indexes = mirror._check_indexes
+
+    def remove_after_check(*args, **kwargs):
+        result = check_indexes(*args, **kwargs)
+        assert manifest_path in result[0]
+        (root / physical).unlink()
+        return result
+
+    monkeypatch.setattr(mirror, "_check_indexes", remove_after_check)
+    output = tmp_path / "report.json"
+    assert mirror_main(["validate", "--root", str(root), "--profile", profile, "--output", str(output)]) == 1
+    findings = json.loads(output.read_text())["findings"]
+    assert any(f["code"] == "content-unreadable" and f["path"] == physical for f in findings)
+    assert not any(f["code"] == "yaml-sidecar" for f in findings)
 
 
 @pytest.mark.parametrize(
