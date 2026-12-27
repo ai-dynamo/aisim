@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float64Type, Int64Type};
+use arrow_array::types::{Float64Type, Int32Type, Int64Type};
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::DataType;
 use parquet::arrow::arrow_reader::{
@@ -290,11 +290,7 @@ impl PerfRow {
         }
         Ok(match array.data_type() {
             DataType::Boolean => Cell::Bool(array.as_boolean().value(row)),
-            DataType::Int32 => Cell::Int(
-                array
-                    .as_primitive::<arrow::datatypes::Int32Type>()
-                    .value(row),
-            ),
+            DataType::Int32 => Cell::Int(array.as_primitive::<Int32Type>().value(row)),
             DataType::Int64 => Cell::Long(array.as_primitive::<Int64Type>().value(row)),
             DataType::Float64 => Cell::Double(array.as_primitive::<Float64Type>().value(row)),
             DataType::Utf8 => Cell::Str(array.as_string::<i32>().value(row)),
