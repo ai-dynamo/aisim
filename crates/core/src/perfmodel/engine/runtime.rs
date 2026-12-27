@@ -10007,13 +10007,24 @@ pub(crate) mod tests {
     pub(crate) fn build_fpm_engine_over(
         table: crate::perf_database::FpmForwardTable,
     ) -> Result<Engine, AicError> {
+        build_fpm_engine_with_cap(table, None)
+    }
+
+    pub(crate) fn build_fpm_engine_with_cap(
+        table: crate::perf_database::FpmForwardTable,
+        tgp_cap_w: Option<f64>,
+    ) -> Result<Engine, AicError> {
         use crate::perf_database::fpm_forward::tests::default_identity;
         let mut db = PerfDatabase::load(&systems_root(), "b200_sxm", "vllm", "0.24.0").unwrap();
         db.set_fpm_forward_for_test(table);
         let fpm_op = |phase: FpmPhase| {
             Op::FpmForward(FpmForwardOp {
-                tgp_cap_w: None,
-                interpolation: Default::default(),
+                tgp_cap_w,
+                interpolation: if tgp_cap_w.is_some() {
+                    crate::perfmodel::operators::fpm_forward::FpmInterpolation::Direct
+                } else {
+                    Default::default()
+                },
                 dcp_size: None,
                 name: format!("fpm_forward_{}", phase.as_str()),
                 phase,

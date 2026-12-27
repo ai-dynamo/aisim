@@ -10964,6 +10964,114 @@ mod tests {
     }
 
     #[test]
+    fn capped_replay_prices_mixed_work_and_reports_interpolated_endpoints() {
+        use crate::perf_database::fpm_forward::{
+            FPM_TGP_MEASUREMENT_POLICY,
+            tests::{PowerCell, RowSpec, write_pair},
+        };
+        use crate::perfmodel::engine::runtime::tests::build_fpm_engine_with_cap;
+
+        pyo3::Python::initialize();
+        for missing_floor_watts in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut rows = Vec::new();
+            // At 512.5 W, each workload has equal weighting of the 475 W
+            // and 550 W samples. Prefill is 100 ms at 500 W, decode target
+            // is 4 ms at 500 W and the floor is 2 ms at 400 W.
+            for (kind, tokens, kv, latency, power) in [
+                ("prefill", 8, 0, 100.0, 500.0),
+                ("decode", 0, 4, 2.0, 400.0),
+                ("decode", 0, 12, 4.0, 500.0),
+            ] {
+                let baseline = RowSpec {
+                    workload_kind: kind,
+                    batch_size: 1,
+                    total_prefill_tokens: tokens,
+                    total_kv_read_tokens: kv,
+                    kv_seed_regime: Some("real_kv"),
+                    latency_ms: 0.9 * latency,
+                    measurement: Some((FPM_TGP_MEASUREMENT_POLICY, 1)),
+                    power_w: Some(PowerCell::Double(Some(650.0))),
+                    ..RowSpec::default()
+                };
+                rows.push(baseline.clone());
+                for (cap, offset) in [(475_000, -50.0), (550_000, 50.0)] {
+                    let available = !(missing_floor_watts && kv == 4 && cap == 475_000);
+                    rows.push(RowSpec {
+                        enforced_tgp_cap_mw: Some(cap),
+                        latency_ms: latency,
+                        power_w: Some(PowerCell::Double(available.then_some(power + offset))),
+                        ..baseline.clone()
+                    });
+                }
+            }
+            write_pair(tmp.path(), &rows);
+            let engine = build_fpm_engine_with_cap(
+                crate::perf_database::FpmForwardTable::new(
+                    tmp.path().to_path_buf(),
+                    "b200_sxm",
+                    "vllm",
+                    "0.25.1",
+                ),
+                Some(512.5),
+            )
+            .unwrap();
+            let model = Arc::new(ForwardPassPerfModel::from_engine(
+                Arc::new(engine),
+                Default::default(),
+            ));
+            let (_, mut timing) = fpm_timing_pair(&model);
+            timing.fpm_power = true;
+            let priced = timing
+                .price_iteration(
+                    timing.iteration.as_ref().unwrap(),
+                    &[[1, 8, 0, 1, 12]],
+                    true,
+                )
+                .unwrap();
+            assert_eq!(priced.total_ms, 102.0);
+            let estimate = priced.estimate.unwrap();
+            let rank = &estimate.ranks[0];
+            assert_eq!(
+                (rank.decode_ms, rank.decode_baseline_ms),
+                (Some(4.0), Some(2.0))
+            );
+            assert_eq!(rank.prefill_energy_wms, Some(50_000.0));
+            assert_eq!(
+                rank.decode_energy_wms,
+                (!missing_floor_watts).then_some(1_200.0)
+            );
+            assert_eq!(rank.queries.len(), 3);
+            for query in &rank.queries {
+                assert_eq!(query.requested_tgp_cap_w, Some(512.5));
+                assert_eq!(
+                    query.resolution,
+                    crate::FpmQueryResolution::TgpInterpolation
+                );
+                assert_eq!(
+                    query
+                        .support
+                        .iter()
+                        .map(|s| (s.enforced_tgp_cap_w, s.weight))
+                        .collect::<Vec<_>>(),
+                    vec![(Some(475.0), 0.5), (Some(550.0), 0.5)]
+                );
+            }
+            let decode = priced
+                .evidence
+                .iter()
+                .find(|(_, prefill)| !prefill)
+                .unwrap()
+                .0
+                .to_phase();
+            assert_eq!(
+                decode.covered_latency_ms,
+                if missing_floor_watts { 0.0 } else { 2.0 }
+            );
+        }
+    }
+
+    #[test]
     fn fpm_replay_counts_uncovered_components_and_rank_wait_on_cache_hits() {
         use crate::perf_database::fpm_forward::{
             FPM_FORWARD_POWER_MEASUREMENT_POLICY,

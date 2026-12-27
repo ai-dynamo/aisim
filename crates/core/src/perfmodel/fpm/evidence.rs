@@ -30,6 +30,7 @@ pub enum FpmQueryResolution {
     CrossBatchInterpolation,
     /// Prefill fallback that interpolates KV at each supported token count first.
     KvFirstInterpolation,
+    TgpInterpolation,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -148,6 +149,7 @@ mod tests {
                 "kv_first_interpolation",
                 4,
             ),
+            (FpmQueryResolution::TgpInterpolation, "tgp_interpolation", 5),
         ] {
             let json = serde_json::to_string(&resolution).unwrap();
             assert_eq!(json, format!("\"{name}\""));

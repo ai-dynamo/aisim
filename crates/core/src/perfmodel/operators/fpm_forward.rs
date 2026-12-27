@@ -782,11 +782,7 @@ impl FpmForwardOp {
                 "FPM direct interpolation produced an invalid latency ({latency}) at {coords:?}"
             )));
         }
-        let coverage_resolution = if resolution == FpmQueryResolution::ExactLookup {
-            DirectFpmResolution::Measured
-        } else {
-            DirectFpmResolution::Interpolated
-        };
+        let mut interpolated_tgp = false;
         let baseline_power = |point: &FpmMeasurementSupport| {
             if !cell.has_power_column {
                 return 0.0;
@@ -866,6 +862,7 @@ impl FpmForwardOp {
                     let endpoints = if lo_cap == hi_cap {
                         [Some((lo_cap, lo_sample, 1.0)), None]
                     } else {
+                        interpolated_tgp = true;
                         let fraction = (cap_w - watts(lo_cap)) / (watts(hi_cap) - watts(lo_cap));
                         [
                             Some((lo_cap, lo_sample, 1.0 - fraction)),
@@ -892,6 +889,16 @@ impl FpmForwardOp {
                 .map(|point| baseline_power(point) * point.weight)
                 .sum();
             (latency, power, support)
+        };
+        let resolution = if interpolated_tgp && resolution == FpmQueryResolution::ExactLookup {
+            FpmQueryResolution::TgpInterpolation
+        } else {
+            resolution
+        };
+        let coverage_resolution = if resolution == FpmQueryResolution::ExactLookup {
+            DirectFpmResolution::Measured
+        } else {
+            DirectFpmResolution::Interpolated
         };
         let mut result = powered_result(latency, power);
         result.fpm_queries = Some(Box::new(vec![DirectFpmQueryEvidence {
@@ -1564,7 +1571,9 @@ mod tests {
         let result = direct.query_totals(&db, &[1.0, 2048.0, 0.0]).unwrap();
         // The midpoint in the 475–520 W bracket averages 19 ms and 17 ms.
         assert_eq!(result.latency_ms, 18.0);
-        assert_eq!(result.fpm_queries.as_ref().unwrap()[0].support.len(), 2);
+        let evidence = &result.fpm_queries.as_ref().unwrap()[0];
+        assert_eq!(evidence.resolution, FpmQueryResolution::TgpInterpolation);
+        assert_eq!(evidence.support.len(), 2);
 
         direct.tgp_cap_w = Some(700.0);
         // The verified default takes the exact baseline even above 700 W draw.
