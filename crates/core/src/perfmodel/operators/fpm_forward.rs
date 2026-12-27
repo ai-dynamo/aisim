@@ -840,28 +840,32 @@ impl FpmForwardOp {
                         limits.default_mw, limits.min_mw, limits.max_mw,
                     ))
                     };
-                    if !draw.is_finite() || draw <= 0.0 {
-                        return Err(unsupported("baseline draw is missing"));
-                    }
-                    if cap_w >= draw {
-                        latency += point.latency_ms * point.weight;
-                        power += draw * point.weight;
-                        capped_support.push(point);
-                        continue;
-                    }
-
-                    let measured = curves
-                        .get(&key)
-                        .ok_or_else(|| unsupported("no measured cap bracket"))?;
+                    let measured = curves.get(&key);
                     let watts = |cap_mw: u32| f64::from(cap_mw) / 1000.0;
-                    let lo = measured.iter().rev().find(|&(&cap, _)| watts(cap) <= cap_w);
-                    let hi = measured.iter().find(|&(&cap, _)| watts(cap) >= cap_w);
-                    let (Some((&lo_cap, lo_sample)), Some((&hi_cap, hi_sample))) = (lo, hi) else {
-                        return Err(unsupported("no measured cap bracket"));
-                    };
-                    let endpoints = if lo_cap == hi_cap {
-                        [Some((lo_cap, lo_sample, 1.0)), None]
+                    let exact = measured
+                        .and_then(|curve| curve.get_key_value(&((cap_w * 1000.0).round() as u32)))
+                        .filter(|&(&cap, _)| watts(cap) == cap_w);
+                    let endpoints = if let Some((&cap, sample)) = exact {
+                        [Some((cap, sample, 1.0)), None]
                     } else {
+                        if !draw.is_finite() || draw <= 0.0 {
+                            return Err(unsupported("baseline draw is missing"));
+                        }
+                        if cap_w >= draw {
+                            latency += point.latency_ms * point.weight;
+                            power += draw * point.weight;
+                            capped_support.push(point);
+                            continue;
+                        }
+
+                        let measured =
+                            measured.ok_or_else(|| unsupported("no measured cap bracket"))?;
+                        let lo = measured.iter().rev().find(|&(&cap, _)| watts(cap) < cap_w);
+                        let hi = measured.iter().find(|&(&cap, _)| watts(cap) > cap_w);
+                        let (Some((&lo_cap, lo_sample)), Some((&hi_cap, hi_sample))) = (lo, hi)
+                        else {
+                            return Err(unsupported("no measured cap bracket"));
+                        };
                         interpolated_tgp = true;
                         let fraction = (cap_w - watts(lo_cap)) / (watts(hi_cap) - watts(lo_cap));
                         [
@@ -1583,6 +1587,29 @@ mod tests {
             result.fpm_queries.as_ref().unwrap()[0].support[0].enforced_tgp_cap_w,
             None
         );
+    }
+
+    #[test]
+    fn direct_tgp_prefers_exact_cap_evidence_even_when_baseline_draw_is_lower() {
+        use crate::perf_database::fpm_forward::tests::{PowerCell, cap_aware_rows};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut direct = op(FpmPhase::Prefill);
+        direct.interpolation = FpmInterpolation::Direct;
+        direct.tgp_cap_w = Some(472.0);
+        for baseline_draw in [Some(470.0), Some(472.0), None] {
+            let mut rows = cap_aware_rows();
+            rows[0].power_w = Some(PowerCell::Double(baseline_draw));
+            write_pair(tmp.path(), &rows);
+            let result = direct
+                .query_totals(&db_with_pair(tmp.path()), &[1.0, 1024.0, 0.0])
+                .unwrap();
+            // The 472 W observation is 14 ms at 467 W.
+            assert_eq!(result.latency_ms, 14.0);
+            assert_eq!(result.energy_wms, 14.0 * 467.0);
+            let evidence = &result.fpm_queries.as_ref().unwrap()[0];
+            assert_eq!(evidence.resolution, FpmQueryResolution::ExactLookup);
+            assert_eq!(evidence.support[0].enforced_tgp_cap_w, Some(472.0));
+        }
     }
 
     #[test]

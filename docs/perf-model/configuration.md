@@ -595,9 +595,11 @@ Set `tgp_cap_w` under `estimator_config.fpm_interpolation` to price a direct
 FPM iteration at a requested power setting. The lookup resolves latency and
 draw at each measured workload anchor, then blends each metric with the
 workload weights. A request at or above verified default TGP uses the
-baseline. Below default TGP, each required anchor needs baseline draw and
-either a nonbinding cap or measured support for the requested setting.
-A supported latency with missing endpoint draw has uncovered energy.
+baseline. Below default TGP, an exact measured cap sample takes precedence
+at each anchor, including when its cap is at or above baseline draw.
+Other settings need baseline draw and either a nonbinding cap or a
+measured bracket. A supported latency with missing endpoint draw has
+uncovered energy.
 
 Direct readiness requires genuine measurements for the request's `worker_type`:
 prefill requires prefill rows, decode requires decode rows, and aggregated
