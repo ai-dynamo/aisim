@@ -538,6 +538,16 @@ def test_installed_validation_workflow_is_repository_infrastructure(tmp_path, pr
     assert not report["findings"]
 
 
+VERIFICATION_GUIDES = (
+    "docs/agentx-fpm-20260911.md",
+    "docs/evaluation-state-policy.md",
+    "docs/glm53flash-gb300-fpm.md",
+    "docs/kimi-k3-self-benchmark-20260916.md",
+    "docs/measurement-protocols.md",
+    "docs/verification.md",
+)
+
+
 @pytest.mark.parametrize("profile", ["mirror", "public"])
 def test_repository_metadata_is_not_a_payload(tmp_path, profile):
     repo = INTERNAL_REPO if profile == "mirror" else PUBLIC
@@ -554,6 +564,7 @@ def test_repository_metadata_is_not_a_payload(tmp_path, profile):
         "SECURITY.md",
         "THIRD_PARTY_NOTICES.md",
         "docs/dsv41-pr304.md",
+        *VERIFICATION_GUIDES,
     ):
         path = root / name
         path.parent.mkdir(exist_ok=True)
@@ -564,7 +575,9 @@ def test_repository_metadata_is_not_a_payload(tmp_path, profile):
 
 
 @pytest.mark.parametrize("profile", ["mirror", "public"])
-@pytest.mark.parametrize("name", ["README.md", ".gitattributes", "LICENSE", "docs/dsv41-pr304.md"])
+@pytest.mark.parametrize(
+    "name", ["README.md", ".gitattributes", "LICENSE", "docs/dsv41-pr304.md", *VERIFICATION_GUIDES]
+)
 def test_repository_metadata_symlinks_are_rejected(tmp_path, profile, name):
     root, _ = _mirror(tmp_path)
     (root / name).parent.mkdir(exist_ok=True)
@@ -606,7 +619,7 @@ def test_public_dataset_card_accepts_security_links_but_still_scans_the_card(tmp
     assert any(f.code == "internal-host" and f.path == "README.md" for f in report.errors)
 
 
-@pytest.mark.parametrize("name", ["SECURITY.md", "docs/dsv41-pr304.md"])
+@pytest.mark.parametrize("name", ["SECURITY.md", "docs/dsv41-pr304.md", *VERIFICATION_GUIDES])
 def test_dataset_documentation_keeps_public_disclosure_checks(tmp_path, name):
     document = tmp_path / name
     document.parent.mkdir(exist_ok=True)
@@ -626,7 +639,7 @@ def test_root_metadata_does_not_bypass_bootstrap_or_disclosure_rules(tmp_path):
     assert any(f.code == "secret" and f.path == "README.md" for f in public.errors)
 
 
-@pytest.mark.parametrize("name", ["README.md", "LICENSE", "docs/dsv41-pr304.md"])
+@pytest.mark.parametrize("name", ["README.md", "LICENSE", "docs/dsv41-pr304.md", *VERIFICATION_GUIDES])
 def test_metadata_size_is_bounded_before_reading(tmp_path, monkeypatch, name):
     from aisim_core.data.mirror import MAX_METADATA_BYTES
 
@@ -665,6 +678,9 @@ def test_repository_workflow_symlinks_are_rejected(tmp_path, profile):
         "data/LICENSE",
         "docs/unreviewed.md",
         "docs/dsv41-pr304.md.gz",
+        "docs/verification.md.gz",
+        "docs/Verification.md",
+        "docs/measurement-protocols.json",
         "LICENSE.txt",
         "readme.md",
         ".gitmodules",

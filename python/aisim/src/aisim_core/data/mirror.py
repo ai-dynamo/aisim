@@ -19,7 +19,7 @@ forbids:
 Both profiles separate the installed ``.github/workflows/validate.yml`` from
 dataset payloads. This exact repository infrastructure path is reviewed as code,
 never loaded as data, and still must not be a symlink. The exact paths in
-``METADATA_FILES`` cover the dataset card, governance and attribution documents,
+``METADATA_FILES`` cover the dataset card, governance, verification and attribution documents,
 and ``.gitattributes``. Each must be UTF-8 text of at most 4 MiB, pass content
 checks and, in the public profile, pass disclosure scanning. Candidate hygiene
 does not permit contributors to change these repository files.
@@ -69,7 +69,7 @@ from aisim_core.data.hygiene import (
 from aisim_core.data.loaders import LoaderError
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "12"
+VALIDATOR_VERSION = "13"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -89,8 +89,16 @@ ROOT_METADATA_FILES = frozenset(
         "THIRD_PARTY_NOTICES.md",
     }
 )
-# Only the reviewed attribution document is metadata. Other files under docs/ still go through the payload rules.
-METADATA_FILES = ROOT_METADATA_FILES | {"docs/dsv41-pr304.md"}
+# Review individual guides, not a directory or suffix. Attachments still follow the payload rules.
+METADATA_FILES = ROOT_METADATA_FILES | {
+    "docs/agentx-fpm-20260911.md",
+    "docs/dsv41-pr304.md",
+    "docs/evaluation-state-policy.md",
+    "docs/glm53flash-gb300-fpm.md",
+    "docs/kimi-k3-self-benchmark-20260916.md",
+    "docs/measurement-protocols.md",
+    "docs/verification.md",
+}
 REPOSITORY_FILES = METADATA_FILES | {".github/workflows/validate.yml"}
 MAX_METADATA_BYTES = 4 * 1024 * 1024
 OP_YAML_SIDECARS = {
