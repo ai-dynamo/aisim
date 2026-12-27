@@ -263,9 +263,10 @@ enum Cell<'a> {
     Null,
     Bool(bool),
     Long(i64),
+    Int(i32),
     Double(f64),
     Str(&'a str),
-    /// A present cell of a type no accessor reads (INT32, UINT_64,
+    /// A present cell of a type no accessor reads (UINT_64,
     /// timestamps, unannotated binary, lists).
     Other(&'a DataType),
 }
@@ -289,6 +290,11 @@ impl PerfRow {
         }
         Ok(match array.data_type() {
             DataType::Boolean => Cell::Bool(array.as_boolean().value(row)),
+            DataType::Int32 => Cell::Int(
+                array
+                    .as_primitive::<arrow::datatypes::Int32Type>()
+                    .value(row),
+            ),
             DataType::Int64 => Cell::Long(array.as_primitive::<Int64Type>().value(row)),
             DataType::Float64 => Cell::Double(array.as_primitive::<Float64Type>().value(row)),
             DataType::Utf8 => Cell::Str(array.as_string::<i32>().value(row)),
@@ -358,6 +364,16 @@ impl PerfRow {
         match self.cell(idx)? {
             Cell::Long(v) => self.fit_u32(idx, v).map(Some),
             _ => Ok(None),
+        }
+    }
+
+    /// Nullable INT32 with strict typing, narrowed to a nonnegative value.
+    pub fn u32_from_i32_optional(&self, col: Option<usize>) -> Result<Option<u32>, AicError> {
+        let Some(col) = col else { return Ok(None) };
+        match self.cell(col)? {
+            Cell::Null => Ok(None),
+            Cell::Int(value) => self.fit_u32(col, i64::from(value)).map(Some),
+            cell => Err(self.mismatch(col, cell, "a nullable Int")),
         }
     }
 

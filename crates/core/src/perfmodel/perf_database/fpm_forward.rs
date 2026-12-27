@@ -1322,8 +1322,8 @@ fn load_pair(
 
         row_key.push(dcp.map(|value| value.to_string()).unwrap_or_default());
 
-        let enforced_tgp_cap_mw = row.u32_optional(cap_col)?;
-        let nominal_tier_bps = row.u32_optional(tier_col)?;
+        let enforced_tgp_cap_mw = row.u32_from_i32_optional(cap_col)?;
+        let nominal_tier_bps = row.u32_from_i32_optional(tier_col)?;
         if let Some(limits) = sidecar.tgp_limits {
             if enforced_tgp_cap_mw.is_some_and(|cap| !limits.supports(cap)) {
                 return Err(structural(format!(
