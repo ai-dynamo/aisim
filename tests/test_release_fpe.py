@@ -500,6 +500,43 @@ def test_complete_release_reports_produce_publishable_ci_artifact(tmp_path, prob
     assert all(row["SourceSHA"] == SHA for row in rows)
 
 
+def test_package_summarizes_one_shard_at_a_time_in_global_cell_order(tmp_path, probe_plan, monkeypatch):
+    source = tmp_path / "reports"
+    shards = reports(source, probe_plan["probes"])
+    destination = tmp_path / "web"
+    builder = RELEASE.load_tool("build_fpe_support_matrix")
+    raw, metadata = builder.load_artifacts([source])
+    expected = builder.build_web_rows(raw, metadata)
+    summarize = builder.build_web_rows
+    batches = []
+
+    def record(rows, metadata):
+        batches.append({(r["system"], r["backend"]) for r in rows})
+        return summarize(rows, metadata)
+
+    load = RELEASE.load_tool
+    monkeypatch.setattr(builder, "build_web_rows", record)
+    monkeypatch.setattr(
+        RELEASE, "load_tool", lambda name: builder if name == "build_fpe_support_matrix" else load(name)
+    )
+    RELEASE.package_reports(
+        source,
+        IDENTITY,
+        WHEEL,
+        shards,
+        destination,
+        probe_plan=probe_plan,
+        source_project=Path("release-source/python/aisim"),
+    )
+    assert batches == [{(s["system"], s["backend"])} for s in shards]
+    with (destination / RELEASE.DATA / "b200_sxm.csv").open(newline="") as handle:
+        actual = list(csv.DictReader(handle))
+    # The packager intentionally rewrites reproducer commands for the release checkout.
+    for row in [*actual, *expected]:
+        row.pop("Command")
+    assert actual == expected
+
+
 def test_incomplete_release_cannot_produce_a_web_artifact(tmp_path, probe_plan):
     source = tmp_path / "reports"
     shards = reports(source, probe_plan["probes"])
