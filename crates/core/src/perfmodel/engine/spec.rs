@@ -737,6 +737,7 @@ pub(crate) mod tests {
         // Recursive like Overlap/Fallback: sol_ops carries the model's
         // original granular list, so the round-trip must preserve nesting.
         crate::operators::FpmForwardOp {
+            tgp_cap_w: None,
             interpolation: Default::default(),
             dcp_size: None,
             name: "fpm_forward_prefill".into(),
@@ -1295,7 +1296,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn v33_engine_spec_matches_frozen_bytes() {
+    fn v34_engine_spec_rejects_frozen_v33_bytes() {
         use sha2::{Digest, Sha256};
 
         let spec = |schema_version: u32| -> EngineSpec {
@@ -1310,30 +1311,29 @@ pub(crate) mod tests {
             }))
             .unwrap()
         };
-        // SHA-256 of this complete EngineSpec written by the v33 reader/writer.
-        // Until v33 this test pinned the v32 encoding (written at 9d743d1af);
-        // v33 refuses that version before decoding its ops.
-        let bytes = spec(33).to_bincode().unwrap();
-        assert_eq!(
-            format!("{:x}", Sha256::digest(&bytes)),
-            "e0ead84e9aeb43a9fb4c01be2e875437e9724f620e286084444ea6554ec5f0e8"
-        );
-        assert_eq!(EngineSpec::from_bincode(&bytes).unwrap(), spec(33));
-        // This spec holds no MSA op, so its v32 stamp still encodes to the
-        // bytes main froze; only the version gate turns it away.
-        let legacy = spec(32).to_bincode().unwrap();
+        let legacy = spec(33).to_bincode().unwrap();
         assert_eq!(
             format!("{:x}", Sha256::digest(&legacy)),
-            "045cb4007cdcd10dd26bdea4e4d006b21671c878ddf937a690d16d72ac5f0b75"
+            "e0ead84e9aeb43a9fb4c01be2e875437e9724f620e286084444ea6554ec5f0e8"
         );
         assert!(matches!(
             EngineSpec::from_bincode(&legacy),
             Err(AicError::UnsupportedSchemaVersion {
-                got: 32,
-                expected: 33,
+                got: 33,
+                expected: 34,
                 ..
             })
         ));
+        let mut spec = spec(34);
+        let mut fpm = fpm_forward();
+        let mut old_json = serde_json::to_value(&fpm).unwrap();
+        old_json.as_object_mut().unwrap().remove("tgp_cap_w");
+        let restored: crate::operators::FpmForwardOp = serde_json::from_value(old_json).unwrap();
+        assert_eq!(restored.tgp_cap_w, None);
+        fpm.tgp_cap_w = Some(475.0);
+        spec.generation_ops.push(OpSpec::FpmForward(fpm));
+        let bytes = spec.to_bincode().unwrap();
+        assert_eq!(EngineSpec::from_bincode(&bytes).unwrap(), spec);
     }
 
     #[test]

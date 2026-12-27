@@ -591,6 +591,14 @@ whole-forward native operations without SOL operations, and never constructs
 an analytical graph. Profile resource estimates and memory planning do not
 require timing data or a native timing model.
 
+Set `tgp_cap_w` under `estimator_config.fpm_interpolation` to price a direct
+FPM iteration at a requested power setting. The lookup resolves latency and
+draw at each measured workload anchor, then blends each metric with the
+workload weights. A request at or above verified default TGP uses the
+baseline. Below default TGP, each required anchor needs baseline draw and
+either a nonbinding cap or measured support for the requested setting.
+A supported latency with missing endpoint draw has uncovered energy.
+
 Direct readiness requires genuine measurements for the request's `worker_type`:
 prefill requires prefill rows, decode requires decode rows, and aggregated
 requires both phases. Construction continues to later systems roots when the
@@ -646,6 +654,7 @@ sample from the most populated cell when the store exceeds its budget.
 | `estimator_config.fpm_regression.fit.linear.non_negative` | `true` | `false` permits signed slopes; the intercept is always free. |
 | `estimator_config.fpm_regression.fit.linear.update_policy` | `{kind: always}` | `error_threshold` defers coefficient publication until recent prediction errors exceed its tolerances. |
 | `estimator_config.fpm_regression.fit.linear.feature_set` | Absent | `fpm5` fits the 17 cross-rank aggregates of the learned `fpm5` preset instead of `feature_axes`, which must keep its default. Requires `sampling.max_observations >= 18` and a positive `fit.singular_ridge_scale`. Omitted from serialization when absent. |
+| `estimator_config.fpm_interpolation.tgp_cap_w` | Absent | Finite positive requested TGP in W per GPU. Requires explicit direct FPM interpolation with fallback denied. Uses a cap-aware schema-8 profile. |
 | `estimator_config.fpm_regression.fit.linear.max_kv_splits` | Absent | KV splits the decode-attention kernel gives a request that runs alone: the GPU's SM count over the kernel's CTAs per request. Positive, and required when `feature_axes` or `sampling.axes` selects `longest_split`. Omitted from serialization when absent. See [engine-constant axes](methods/online-regression.md#engine-constant-axes). |
 | `estimator_config.fpm_regression.fit.linear.max_cudagraph_capture_size` | Absent | The most scheduled tokens a rank runs in a CUDA graph, as vLLM's knob of this name. Positive, and required when `feature_axes` or `sampling.axes` selects `eager`. Omitted from serialization when absent. |
 

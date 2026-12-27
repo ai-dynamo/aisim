@@ -5169,6 +5169,7 @@ pub(crate) mod tests {
             assert!(Engine::op_requires_explicit_state_cache(&wrapped));
         }
         let mut fpm = FpmForwardOp {
+            tgp_cap_w: None,
             name: "fpm".into(),
             phase: FpmPhase::Prefill,
             model_path: "/local/renamed-checkpoint".into(),
@@ -9447,6 +9448,7 @@ pub(crate) mod tests {
         config.systems_path = Some(tmp.to_path_buf());
         let fpm_op = |phase: FpmPhase| {
             Op::FpmForward(FpmForwardOp {
+                tgp_cap_w: None,
                 interpolation: Default::default(),
                 dcp_size: None,
                 name: format!("fpm_forward_{}", phase.as_str()),
@@ -9520,6 +9522,7 @@ pub(crate) mod tests {
         use crate::perf_database::fpm_forward::tests::default_identity;
         let db = PerfDatabase::load(&systems_root(), "b200_sxm", "vllm", "0.24.0").unwrap();
         let fpm_op = Op::FpmForward(FpmForwardOp {
+            tgp_cap_w: None,
             interpolation: Default::default(),
             dcp_size: None,
             name: "fpm_forward_prefill".into(),
@@ -10009,6 +10012,7 @@ pub(crate) mod tests {
         db.set_fpm_forward_for_test(table);
         let fpm_op = |phase: FpmPhase| {
             Op::FpmForward(FpmForwardOp {
+                tgp_cap_w: None,
                 interpolation: Default::default(),
                 dcp_size: None,
                 name: format!("fpm_forward_{}", phase.as_str()),
@@ -10825,6 +10829,7 @@ pub(crate) mod tests {
         let hidden = Op::Overlap(crate::operators::OverlapOp::new(
             "hidden",
             vec![Op::FpmForward(FpmForwardOp {
+                tgp_cap_w: None,
                 interpolation: Default::default(),
                 dcp_size: None,
                 name: "fpm_forward_prefill".into(),
@@ -11146,6 +11151,7 @@ pub(crate) mod tests {
             "0.25.1",
         ));
         let mut op = FpmForwardOp {
+            tgp_cap_w: None,
             interpolation: Default::default(),
             dcp_size: None,
             name: "fpm_forward_decode".into(),
@@ -11194,6 +11200,7 @@ pub(crate) mod tests {
         ));
         let fpm_op = |phase: FpmPhase, width: u32| {
             Op::FpmForward(FpmForwardOp {
+                tgp_cap_w: None,
                 interpolation: Default::default(),
                 dcp_size: None,
                 name: format!("fpm_forward_{}", phase.as_str()),

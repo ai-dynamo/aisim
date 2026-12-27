@@ -7195,6 +7195,7 @@ mod tests {
         // test engine is synthetic; the production constructor is unchanged.
         let missing_op = |phase| {
             Op::FpmForward(FpmForwardOp {
+                tgp_cap_w: None,
                 dcp_size: None,
                 interpolation: Default::default(),
                 name: "missing".into(),

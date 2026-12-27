@@ -249,7 +249,7 @@ def test_engine_spec_schema_version_includes_kda_recurrent_dtype_and_the_msa_arc
     ``scale_factor`` and ``num_heads``."""
     from aisim_core.sdk import engine
 
-    assert engine.ENGINE_SPEC_SCHEMA_VERSION == 33
+    assert engine.ENGINE_SPEC_SCHEMA_VERSION == 34
 
 
 def test_lanes_outside_the_known_vocabulary_stay_reachable():

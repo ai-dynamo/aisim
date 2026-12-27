@@ -974,6 +974,7 @@ def _direct_fpm_spec_json(
                 "verify_width": 1,
                 "sol_ops": [],
                 "interpolation": "direct",
+                "tgp_cap_w": controls.get("tgp_cap_w"),
             }
         }
 

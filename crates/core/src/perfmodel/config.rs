@@ -156,7 +156,8 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 //   TRT-LLM Nemotron Shortcut appends Gdp (tag 54), NvsaContext (tag 55), and
 //   NvsaGeneration (tag 56) under v33; prior v33 encodings remain byte-identical
 //   and pre-tag-54 readers reject tags 54-56 on decode.
-pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 33;
+// - 34: FpmForwardOp gained nullable tgp_cap_w.
+pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 34;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

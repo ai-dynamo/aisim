@@ -17,6 +17,8 @@ pub struct FpmMeasurementSupport {
     pub latency_ms: f64,
     /// Product of the linear interpolation weights at this measured point.
     pub weight: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforced_tgp_cap_w: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -42,6 +44,8 @@ pub struct DirectFpmQueryEvidence {
     /// Raw lookup latency, before composition, correction or replay speedup.
     pub latency_ms: f64,
     pub support: Vec<FpmMeasurementSupport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_tgp_cap_w: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

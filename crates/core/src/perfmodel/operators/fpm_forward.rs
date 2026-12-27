@@ -122,6 +122,9 @@ pub struct FpmForwardOp {
     /// Recorded DCP selects the measured cell and gates unmodeled SOL transfer.
     #[serde(default)]
     pub dcp_size: Option<u32>,
+    /// Requested TGP limit in W per GPU, available for direct interpolation.
+    #[serde(default)]
+    pub tgp_cap_w: Option<f64>,
 }
 
 fn default_verify_width() -> u32 {
@@ -143,6 +146,13 @@ impl FpmForwardOp {
     }
 
     fn select_cell<'a>(&self, db: &'a PerfDatabase) -> Result<&'a FpmForwardCell, AicError> {
+        if self.tgp_cap_w.is_some_and(|cap| {
+            self.interpolation != FpmInterpolation::Direct || !cap.is_finite() || cap <= 0.0
+        }) {
+            return Err(AicError::InvalidEngineConfig(
+                "FPM tgp_cap_w requires direct interpolation and a finite positive value".into(),
+            ));
+        }
         // Exact matching remains authoritative, including the recorded FMHA label.
         // A different precision cell is a miss; the selector never rewrites it.
         let cell =
@@ -777,35 +787,116 @@ impl FpmForwardOp {
         } else {
             DirectFpmResolution::Interpolated
         };
-        let power = if cell.has_power_column {
-            support
-                .iter()
-                .map(|point| {
+        let baseline_power = |point: &FpmMeasurementSupport| {
+            if !cell.has_power_column {
+                return 0.0;
+            }
+            let coordinates = &point.coordinates;
+            let batch = coordinates.batch_size as u32;
+            let kv = coordinates.total_kv_read_tokens as u32;
+            let (table, path, len) = match coordinates.total_prefill_tokens {
+                Some(tokens) => (&cell.prefill, [batch, tokens as u32, kv], 3),
+                None => (&cell.decode, [batch, kv, 0], 2),
+            };
+            let leaf = path[..len].iter().try_fold(table, |node, key| match node {
+                crate::perf_database::perf_interp::Node::Branch(rows) => rows.get(key),
+                _ => None,
+            });
+            match leaf {
+                Some(crate::perf_database::perf_interp::Node::Leaf(value)) => value.blend_power(),
+                _ => f64::NAN,
+            }
+        };
+        let (latency, power, support) = if let Some(cap_w) = self.tgp_cap_w {
+            let limits = cell.tgp_limits.ok_or_else(|| {
+                self.direct_coverage_err(
+                    cell,
+                    coords,
+                    &format!("TGP cap {cap_w} W/GPU requires a verified cap-aware profile"),
+                )
+            })?;
+            if cap_w >= f64::from(limits.default_mw) / 1000.0 {
+                let power = support
+                    .iter()
+                    .map(|point| baseline_power(point) * point.weight)
+                    .sum();
+                (latency, power, support)
+            } else {
+                let curves = if self.phase == FpmPhase::Prefill {
+                    &cell.capped_prefill
+                } else {
+                    &cell.capped_decode
+                };
+                let mut capped_support = Vec::with_capacity(support.len());
+                let mut power = 0.0;
+                let mut latency = 0.0;
+                for point in support {
+                    let draw = baseline_power(&point);
                     let coordinates = &point.coordinates;
-                    let batch = coordinates.batch_size as u32;
-                    let kv = coordinates.total_kv_read_tokens as u32;
-                    let (table, path, len) = match coordinates.total_prefill_tokens {
-                        Some(tokens) => (&cell.prefill, [batch, tokens as u32, kv], 3),
-                        None => (&cell.decode, [batch, kv, 0], 2),
+                    let key = [
+                        coordinates.batch_size as u32,
+                        coordinates.total_prefill_tokens.unwrap_or(0.0) as u32,
+                        coordinates.total_kv_read_tokens as u32,
+                    ];
+                    let unsupported = |reason: &str| {
+                        self.direct_coverage_err(cell, coords, &format!(
+                        "TGP cap {cap_w} W/GPU, verified default {} mW/GPU, hardware range {}–{} mW/GPU: {reason} at workload anchor {coordinates:?}",
+                        limits.default_mw, limits.min_mw, limits.max_mw,
+                    ))
                     };
-                    let leaf = path[..len].iter().try_fold(table, |node, key| match node {
-                        crate::perf_database::perf_interp::Node::Branch(rows) => rows.get(key),
-                        _ => None,
-                    });
-                    match leaf {
-                        Some(crate::perf_database::perf_interp::Node::Leaf(value)) => {
-                            value.blend_power() * point.weight
-                        }
-                        _ => f64::NAN,
+                    if !draw.is_finite() || draw <= 0.0 {
+                        return Err(unsupported("baseline draw is missing"));
                     }
-                })
-                .sum()
+                    if cap_w >= draw {
+                        latency += point.latency_ms * point.weight;
+                        power += draw * point.weight;
+                        capped_support.push(point);
+                        continue;
+                    }
+
+                    let measured = curves
+                        .get(&key)
+                        .ok_or_else(|| unsupported("no measured cap bracket"))?;
+                    let watts = |cap_mw: u32| f64::from(cap_mw) / 1000.0;
+                    let lo = measured.iter().rev().find(|&(&cap, _)| watts(cap) <= cap_w);
+                    let hi = measured.iter().find(|&(&cap, _)| watts(cap) >= cap_w);
+                    let (Some((&lo_cap, lo_sample)), Some((&hi_cap, hi_sample))) = (lo, hi) else {
+                        return Err(unsupported("no measured cap bracket"));
+                    };
+                    let endpoints = if lo_cap == hi_cap {
+                        [Some((lo_cap, lo_sample, 1.0)), None]
+                    } else {
+                        let fraction = (cap_w - watts(lo_cap)) / (watts(hi_cap) - watts(lo_cap));
+                        [
+                            Some((lo_cap, lo_sample, 1.0 - fraction)),
+                            Some((hi_cap, hi_sample, fraction)),
+                        ]
+                    };
+                    for (cap, sample, fraction) in endpoints.into_iter().flatten() {
+                        let weight = point.weight * fraction;
+                        latency += sample.latency_ms * weight;
+                        power += sample.power_w.unwrap_or(f64::NAN) * weight;
+                        capped_support.push(FpmMeasurementSupport {
+                            coordinates: coordinates.clone(),
+                            latency_ms: sample.latency_ms,
+                            weight,
+                            enforced_tgp_cap_w: Some(watts(cap)),
+                        });
+                    }
+                }
+                (latency, power, capped_support)
+            }
         } else {
-            0.0
+            let power = support
+                .iter()
+                .map(|point| baseline_power(point) * point.weight)
+                .sum();
+            (latency, power, support)
         };
         let mut result = powered_result(latency, power);
         result.fpm_queries = Some(Box::new(vec![DirectFpmQueryEvidence {
             phase: self.phase.as_str().into(),
+            requested_tgp_cap_w: self.tgp_cap_w,
             model_path: cell.model_path.clone(),
             decode_baseline,
             query: fpm_coordinates(self.phase, coords),
@@ -1090,6 +1181,7 @@ fn direct_curve_support(
         .expect("covered curve");
     if coordinate == lo as f64 {
         return vec![FpmMeasurementSupport {
+            enforced_tgp_cap_w: None,
             coordinates: coordinates(lo as f64),
             latency_ms: lo_ms,
             weight: 1.0,
@@ -1102,11 +1194,13 @@ fn direct_curve_support(
     let weight = direct_weight(lo, hi, coordinate);
     vec![
         FpmMeasurementSupport {
+            enforced_tgp_cap_w: None,
             coordinates: coordinates(lo as f64),
             latency_ms: lo_ms,
             weight: 1.0 - weight,
         },
         FpmMeasurementSupport {
+            enforced_tgp_cap_w: None,
             coordinates: coordinates(hi as f64),
             latency_ms: hi_ms,
             weight,
@@ -1256,6 +1350,7 @@ mod tests {
 
     fn op(phase: FpmPhase) -> FpmForwardOp {
         FpmForwardOp {
+            tgp_cap_w: None,
             dcp_size: None,
             name: format!("fpm_forward_{}", phase.as_str()),
             phase,
@@ -1437,6 +1532,48 @@ mod tests {
             vec![(4.0, 0.5), (8.0, 0.5)]
         );
         assert!(decode.query_totals(&db, &[3.0, 30.0]).is_err());
+    }
+
+    #[test]
+    fn direct_tgp_prices_each_workload_anchor_before_blending() {
+        use crate::perf_database::fpm_forward::tests::cap_aware_rows;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut rows = cap_aware_rows();
+        rows[0].power_w = Some(crate::perf_database::fpm_forward::tests::PowerCell::Double(
+            Some(490.0),
+        ));
+        write_pair(tmp.path(), &rows);
+        let db = db_with_pair(tmp.path());
+        let mut direct = op(FpmPhase::Prefill);
+        direct.interpolation = FpmInterpolation::Direct;
+        // The midpoint uses both workload sites at equal weight. At 500 W,
+        // the colder site contributes its 10 ms baseline and the hotter site
+        // contributes its 18 ms midpoint. Only one site needs a cap bracket.
+        direct.tgp_cap_w = Some(497.5);
+        let result = direct.query_totals(&db, &[1.0, 1536.0, 0.0]).unwrap();
+        assert_eq!(result.latency_ms, 14.0);
+        direct.tgp_cap_w = Some(475.0);
+        let result = direct.query_totals(&db, &[1.0, 2048.0, 0.0]).unwrap();
+        assert_eq!(result.latency_ms, 19.0);
+        let evidence = &result.fpm_queries.as_ref().unwrap()[0];
+        assert_eq!(evidence.requested_tgp_cap_w, Some(475.0));
+        assert_eq!(evidence.support[0].enforced_tgp_cap_w, Some(475.0));
+        assert_eq!(evidence.support[0].weight, 1.0);
+
+        direct.tgp_cap_w = Some(497.5);
+        let result = direct.query_totals(&db, &[1.0, 2048.0, 0.0]).unwrap();
+        // The midpoint in the 475–520 W bracket averages 19 ms and 17 ms.
+        assert_eq!(result.latency_ms, 18.0);
+        assert_eq!(result.fpm_queries.as_ref().unwrap()[0].support.len(), 2);
+
+        direct.tgp_cap_w = Some(700.0);
+        // The verified default takes the exact baseline even above 700 W draw.
+        let result = direct.query_totals(&db, &[1.0, 4096.0, 0.0]).unwrap();
+        assert_eq!(result.latency_ms, 40.0);
+        assert_eq!(
+            result.fpm_queries.as_ref().unwrap()[0].support[0].enforced_tgp_cap_w,
+            None
+        );
     }
 
     #[test]

@@ -1007,6 +1007,7 @@ mod tests {
             identity[0] = gemm.into();
             identity[1] = moe.into();
             let op = FpmForwardOp {
+                tgp_cap_w: None,
                 name: "fpm_forward_decode".into(),
                 phase: FpmPhase::Decode,
                 model_path: "org/model-a".into(),
@@ -1230,6 +1231,7 @@ mod tests {
             sparse.kv_cache_dtype = kv;
             let fpm = |phase: FpmPhase, sparse: crate::operators::glm53flash::Glm53AttentionOp| {
                 Op::FpmForward(FpmForwardOp {
+                    tgp_cap_w: None,
                     name: format!("fpm_forward_{}", phase.as_str()),
                     phase,
                     model_path: "org/model-a".into(),
@@ -1512,6 +1514,7 @@ mod tests {
                 let db = PerfDatabase::load(root.path(), "b200_sxm", "vllm", "0.25.1").unwrap();
                 let op = |phase: FpmPhase| {
                     Op::FpmForward(FpmForwardOp {
+                        tgp_cap_w: None,
                         dcp_size: None,
                         name: format!("fpm_forward_{}", phase.as_str()),
                         phase,
