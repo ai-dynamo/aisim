@@ -916,6 +916,20 @@ def test_moved_support_selection_enforces_request_owner(tmp_path, origin):
     for selected in (physical, moved.path, name):
         assert [f.code for f in check_publishable(tmp_path, [selected])] == expected
 
+    # Disclosure can inspect the moved table, but a frozen snapshot must not gain
+    # a new route to request data via FPM path resolution.
+    observation = load_e2e(tmp_path, name).observations[0]
+    write_snapshot(
+        tmp_path,
+        "data/e2e/snapshot.json",
+        [SnapshotMember.from_observation(observation, name)],
+        source_scope={},
+        selection_policy="all",
+        completeness="complete",
+    )
+    report = validate_tree(tmp_path)
+    assert any(f.code == "snapshot-invalid" and "physical artifact paths" in f.message for f in report.errors)
+
 
 @pytest.mark.parametrize("manifest_name", ["manifest.json", "aisim-manifest.json"])
 @pytest.mark.parametrize("logical", [False, True])
@@ -1542,7 +1556,7 @@ def _fpm_catalog_layout(root, moved):
 
 @pytest.mark.parametrize("moved", [False, True])
 @pytest.mark.parametrize("logical", [False, True])
-def test_snapshot_members_use_verified_physical_manifest_paths(tmp_path, moved, logical):
+def test_snapshot_members_require_literal_manifest_paths(tmp_path, moved, logical):
     from aisim_core.data.e2e import read_snapshot, verify_snapshot_members
 
     root, manifests = _mirror(tmp_path)
@@ -1572,113 +1586,62 @@ def test_snapshot_members_use_verified_physical_manifest_paths(tmp_path, moved, 
 
     for profile in ("mirror", "public"):
         report = validate_tree(root, profile=profile)
-        assert report.ok, report.errors
-        assert set(report.manifests) == {physical}
-    assert before == (destination.read_bytes(), (root / snapshot_path).read_bytes())
-
-
-@pytest.mark.parametrize("logical", [False, True])
-@pytest.mark.parametrize("membership", ["historical", "explicit", "bind-local"])
-@pytest.mark.parametrize("change", ["unchanged", "republish", "requests-only", "request-order", "binary-extension"])
-def test_moved_snapshot_members_pin_request_versions(tmp_path, logical, membership, change):
-    from aisim_core.data.e2e import (
-        REQUESTS_SCHEMA,
-        _observation_sha256,
-        read_snapshot,
-        rows_to_table,
-        verify_snapshot_members,
-    )
-
-    root = tmp_path / "mirror"
-    configuration = _config(clean=False)
-    configuration = dataclasses.replace(
-        configuration,
-        observations=[o.model_copy(update=CLEAN) for o in configuration.observations],
-        provenance=[],
-    )
-    original = write_configuration(root, configuration, prefix="data")
-    physical = "data/fpm/old/manifest.json"
-    destination = root / physical
-    destination.parent.mkdir(parents=True)
-    (root / original).rename(destination)
-    register_manifests(root, [physical], INTERNAL_REPO)
-    _fpm_catalog_layout(root, moved=True)
-    stored = "data/old/manifest.json" if logical else physical
-    observation = load_e2e(root, stored).observations[0]
-    member = SnapshotMember.from_observation(observation, stored)
-    versioned = membership != "historical"
-    if membership != "explicit":
-        member = member.model_copy(update={"observation_sha256": None})
-    snapshot_path = "data/e2e/snapshots/s1/snapshot.json"
-    # Historical membership can omit the additive digest, even for a versioned observation.
-    with _unbound_membership(root, physical) if not versioned else contextlib.nullcontext():
-        write_snapshot(
-            root, snapshot_path, [member], source_scope={"kind": "synthetic"},
-            selection_policy="synthetic", completeness="complete",
-        )  # fmt: skip
-    _, members = read_snapshot(root, snapshot_path)
-    assert members[0].observation_sha256 == (observation.observation_sha256 if versioned else None)
-    if change == "republish":
-        previous = Manifest.model_validate_json(destination.read_bytes())
-        assert configuration.requests[0].ttft_ms == 100
-        configuration.requests[0] = configuration.requests[0].model_copy(update={"ttft_ms": 200.0})
-        assert write_configuration(root, configuration, prefix="data") == original
-        (root / original).replace(destination)
-        # The republished configuration no longer owns its earlier immutable generation.
-        for artifact in previous.artifacts:
-            (root / artifact.path).unlink()
-        register_manifests(root, [physical], INTERNAL_REPO)
-        current = load_e2e(root, stored).observations[0]
-        assert current.record_sha256 == observation.record_sha256
-        assert current.observation_sha256 != observation.observation_sha256
-    elif change in {"requests-only", "request-order", "binary-extension"}:
-        manifest = Manifest.model_validate_json(destination.read_bytes())
-        artifact = next(a for a in manifest.artifacts if a.artifact_schema == REQUESTS_SCHEMA)
-        requests = list(configuration.requests)
-        if change == "requests-only":
-            assert requests[0].ttft_ms == 100
-            requests[0] = requests[0].model_copy(update={"ttft_ms": 200.0})
-        elif change == "request-order":
-            requests.reverse()  # the digest binds persisted order, not a sorted request set
-        else:
-            requests[0] = requests[0].model_copy(update={"source_extension": b"synthetic"})
-        path = write_parquet(rows_to_table(REQUESTS_SCHEMA, requests), root / artifact.path, REQUESTS_SCHEMA)
-        updated = artifact.model_copy(
-            update={"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "bytes": path.stat().st_size}
-        )
-        manifest = manifest.model_copy(
-            update={"artifacts": [updated if a == artifact else a for a in manifest.artifacts]}
-        )
-        destination.write_text(manifest.model_dump_json(by_alias=True))
-        register_manifests(root, [physical], INTERNAL_REPO)
-        loaded = load_e2e(root, stored)
-        assert loaded.observations[0] == observation  # both persisted versions remain stale
-        if change == "binary-extension":
-            with pytest.raises(ValueError, match="dev:synthetic/model-a: unsupported digest representation"):
-                _observation_sha256(observation, loaded.requests)
-        else:
-            assert _observation_sha256(observation, loaded.requests) != members[0].observation_sha256
-    changed = change != "unchanged"
-    build_catalog(root)
-    write_snapshots(root / "catalog/schemas")
-    if changed and versioned:
-        with pytest.raises(
-            ValueError, match="unsupported digest representation" if change == "binary-extension" else "snapshot member"
-        ):
-            verify_snapshot_members(root, members)
-    else:
-        verify_snapshot_members(root, members)
-    for profile in ("mirror", "public"):
-        report = validate_tree(root, profile=profile)
-        if changed and versioned:
-            assert ("snapshot-invalid", snapshot_path) in [(f.code, f.path) for f in report.errors]
-            if change == "binary-extension":
-                assert any(
-                    f.code == "snapshot-invalid" and "unsupported digest representation" in f.message
-                    for f in report.errors
-                )
+        if moved and logical:
+            assert any(f.code == "snapshot-invalid" and f.path == snapshot_path for f in report.errors)
         else:
             assert report.ok, report.errors
+        assert set(report.manifests) == {physical}
+    assert before == (destination.read_bytes(), (root / snapshot_path).read_bytes())
+    if moved and logical:
+        directories = ["data/e2e", "data/fpm"]
+        _public(root, *directories)
+        plan = plan_promotion(root, _request(root, directories), _reviewers())
+        assert any(f.code == "source-snapshot-invalid" and f.path == snapshot_path for f in plan.findings)
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_id"),
+    [
+        ("integer", "ca59012a6f10b31856265d49bc007c96eb6af2a3a026d100006f7b8c789d1a90"),
+        ("float", "3dc72b890a7daacbe474e2e96e4934721841b8de87e536152e0f56fc8f980d30"),
+        ("null-absent", "d6e4eebf0db26c9c7cdc665328ded4e4478412538422cce93fa670837edf4dae"),
+        ("mixed", "08079e6faf0249cbac33b4a26f75148fb79556eb61de372a56b3d6cd1f99b80a"),
+    ],
+)
+def test_minor_3_snapshot_ids_survive_arrow_conversion(tmp_path, case, expected_id):
+    # IDs from the 98a88463 writer, which hashes requests before Arrow coerces their types.
+    root = tmp_path / "mirror"
+    cfg = _config(clean=False)
+    cfg = dataclasses.replace(cfg, observations=[o.model_copy(update=CLEAN) for o in cfg.observations], provenance=[])
+    first, second = cfg.requests
+    if case == "integer":
+        first.ttft_ms = 200
+    elif case == "float":
+        first.ttft_ms = 200.0
+    elif case == "null-absent":
+        first.extension = None
+    else:
+        first.extension, second.extension = 1, 2.0
+
+    manifest = write_configuration(root, cfg, prefix="data")
+    observation = load_e2e(root, manifest).observations[0]
+    snapshot = write_snapshot(
+        root,
+        "data/e2e/snapshot.json",
+        [SnapshotMember.from_observation(observation, manifest)],
+        source_scope={},
+        selection_policy="all",
+        completeness="complete",
+    )
+    assert snapshot.snapshot_id == expected_id
+    register_manifests(root, [manifest], INTERNAL_REPO)
+    build_catalog(root)
+    for profile in ("mirror", "public"):
+        report = validate_tree(root, profile=profile)
+        assert report.ok, report.errors
+    _public(root, "data/e2e")
+    plan = plan_promotion(root, _request(root, ["data/e2e"]), _reviewers())
+    assert plan.content_ok, plan.findings
 
 
 @pytest.mark.parametrize("moved", [False, True])

@@ -228,7 +228,7 @@ def _plain_file(root: Path, relative: str) -> Path:
     return path
 
 
-def _storage_path(root: Path, relative: str) -> str:
+def _file(root: Path, relative: str) -> Path:
     # Moved FPM manifests retain logical legacy keys. Resolve only storage locations; manifest bytes and
     # configuration/case/observation identities stay untouched. Canonical category paths need no catalog read.
     _relative(relative)
@@ -242,12 +242,8 @@ def _storage_path(root: Path, relative: str) -> str:
         data = bounded_json_bytes(_plain_file(root, "catalog/dataset.json"))
         json_sidecar_value(data)
         index = DatasetIndex.model_validate_json(data)
-        return storage_path(relative, {name: ref.root for name, ref in index.categories.items()})
-    return relative
-
-
-def _file(root: Path, relative: str) -> Path:
-    return _plain_file(root, _storage_path(root, relative))
+        relative = storage_path(relative, {name: ref.root for name, ref in index.categories.items()})
+    return _plain_file(root, relative)
 
 
 def _verify(root: Path, artifact: Artifact, *, data: bytes | None = None) -> Path:

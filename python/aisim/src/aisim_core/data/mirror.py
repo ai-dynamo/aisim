@@ -93,7 +93,7 @@ from aisim_core.data.loaders import LoaderError
 from aisim_core.data.names_check import _is_aisim_envelope
 from aisim_core.data.schemas import check_snapshots, render_all
 
-VALIDATOR_VERSION = "43"
+VALIDATOR_VERSION = "44"
 INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
@@ -456,8 +456,8 @@ def _check_indexes(
             try:
                 if path not in eligible:
                     raise ValueError("manifest must be a listed dataset payload file")
-                if category == "host-cost" and path != entry.manifest.path:
-                    raise ValueError("host-cost manifest must use a physical path in the category index")
+                if category in {"host-cost", "e2e"} and path != entry.manifest.path:
+                    raise ValueError(f"{category} manifest must use a physical path in the category index")
                 if path in oversized or entry.manifest.bytes > CandidatePolicy().max_json_bytes:
                     raise ValueError("manifest exceeds the structured-content size limit")
                 check_declaration(entry.manifest)
@@ -589,26 +589,29 @@ def _check_snapshots(
     root: Path, report: TreeReport, declared: set[str], manifests: dict[str, Manifest], eligible: set[str]
 ) -> None:
     candidates = (p.relative_to(root).as_posix() for p in (root / "data").rglob("*") if p.suffix.lower() == ".json")
-    for rel in sorted(snapshot_documents(root, candidates)):
+    documents = snapshot_documents(root, candidates)
+    if not documents:
+        return
+    # Minor-3 snapshots bind literal paths. An FPM alias (even with a shadow file at
+    # the old path) cannot establish that a table or a member is in the snapshot.
+    physical = {path for path in eligible if storage_path(path, report.category_roots) == path}
+    for rel in sorted(documents):
         try:
             bounded_json_bytes(checked_path(root, rel))
             # A fresh checkout only has the dataset payload: tables outside it (e.g. under .git) cannot be loaded.
-            snapshot, members = read_snapshot(root, rel, payload=eligible)
+            snapshot, members = read_snapshot(root, rel, payload=physical)
             for member in members:
-                physical = _file(root, member.manifest_path).relative_to(root).as_posix()
-                manifest = manifests.get(physical)
+                checked_path(root, member.manifest_path)
+                manifest = manifests.get(member.manifest_path)
                 if manifest is None or manifest.configuration_id != member.configuration_id:
                     raise ValueError(f"snapshot member is not a verified configuration: {member.manifest_path}")
+                if any(a.path not in physical for a in manifest.artifacts):
+                    raise ValueError(f"snapshot member requires physical artifact paths: {member.manifest_path}")
             verify_snapshot_members(root, members)
-            verified = {rel} | {
-                _file(root, a.path).relative_to(root).as_posix()
-                for a in (snapshot.members, snapshot.acquisition)
-                if a is not None
-            }
         except (ValueError, ValidationError, OSError) as exc:
             report.add("snapshot-invalid", str(exc).splitlines()[0], rel)
             continue
-        declared.update(verified)
+        declared.update({rel, snapshot.members.path} | ({snapshot.acquisition.path} if snapshot.acquisition else set()))
 
 
 def _check_schema_snapshots(root: Path, report: TreeReport, declared: set[str]) -> None:
