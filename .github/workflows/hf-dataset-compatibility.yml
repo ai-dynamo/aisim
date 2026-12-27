@@ -1,0 +1,76 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: Hub dataset compatibility
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/hf-dataset-compatibility.yml
+      - scripts/ci/check_dataset_compatibility.py
+      - scripts/ci/verify_hub_pr.py
+      - tests/test_dataset_compatibility.py
+      - tests/test_verify_hub_pr.py
+      - python/aisim/src/aisim_core/data/**
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Hugging Face dataset PR number
+        type: string
+        required: true
+      base:
+        description: Reviewed 40-character Hub main SHA
+        type: string
+        required: true
+      head:
+        description: Reviewed 40-character Hub PR head SHA
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PYTHONPATH: ${{ github.workspace }}/python/aisim/src
+      PYTHONNOUSERSITE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pydantic==2.13.5 pyarrow==25.0.1 pyyaml==6.0.3 pytest==9.1.1
+      - name: Exercise positive and negative compatibility cases
+        run: |
+          git lfs install --skip-repo
+          # Keep the validator independent of the native package's model fixtures.
+          python -m pytest --noconftest -c /dev/null -p no:cacheprovider -q \
+            tests/test_dataset_compatibility.py tests/test_verify_hub_pr.py
+      - name: Check reviewed public revisions from trusted main only
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          PR: ${{ inputs.pr }}
+          BASE: ${{ inputs.base }}
+          HEAD: ${{ inputs.head }}
+        run: |
+          test "$GITHUB_REPOSITORY" = ai-dynamo/aisim
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          marker="$(openssl rand -hex 16)"
+          echo "::stop-commands::$marker"
+          status=0
+          python -m scripts.ci.verify_hub_pr --pr "$PR" --base "$BASE" --head "$HEAD" \
+            > "$RUNNER_TEMP/compatibility.json" || status=$?
+          cat "$RUNNER_TEMP/compatibility.json"
+          echo "::$marker::"
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && github.event_name == 'workflow_dispatch'
+        with:
+          name: hub-compatibility-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/compatibility.json
+          if-no-files-found: error
