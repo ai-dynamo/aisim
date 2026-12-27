@@ -3464,7 +3464,44 @@ def test_promotion_copies_verified_support_snapshot(tmp_path, json_limit_profile
         assert any(f.code == "orphan-file" and f.path == logical for f in blocked.findings), blocked.findings
 
 
-def test_fpm_alias_does_not_admit_moved_snapshot_tables(root, json_limit_profile):
+def test_snapshot_binding_preserves_extensions_for_moved_manifest(root, json_limit_profile):
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.e2e import SnapshotMember, load_e2e, read_snapshot, write_configuration, write_snapshot
+    from aisim_core.data.mirror import validate_tree
+    from aisim_core.data.promote import plan_promotion, register_manifests
+    from tests.unit.data.test_mirror_promotion import _config, _public, _request, _reviewers
+
+    _declare_other_json(root, json_limit_profile, LARGE_JSON, content={})
+    original = write_configuration(root, _config(), prefix="data")
+    physical, logical = "data/fpm/old/manifest.json", "data/old/manifest.json"
+    (root / physical).parent.mkdir()
+    (root / original).rename(root / physical)
+    register_manifests(root, [MANIFEST, physical], REPO)
+    observation = load_e2e(root, physical).observations[0]
+    ids = []
+    for label in ("first", "second"):
+        member = SnapshotMember.from_observation(observation, logical).model_copy(update={"future_label": label})
+        path = f"data/e2e/{label}.json"
+        snapshot = write_snapshot(
+            root, path, [member], source_scope={}, selection_policy="all", completeness="complete"
+        )
+        loaded, members = read_snapshot(root, path)
+        assert members == [member]
+        assert members[0].model_extra == {"future_label": label}
+        assert loaded.snapshot_id == snapshot.snapshot_id
+        ids.append(snapshot.snapshot_id)
+    assert ids[0] != ids[1]
+    build_catalog(root)
+    for profile in ("mirror", "public"):
+        report = validate_tree(root, repo=REPO, profile=profile)
+        assert report.ok, report.errors
+    directories = ["data/fpm", "data/e2e"]
+    _public(root, *directories)
+    draft = plan_promotion(root, _request(root, directories, source_repo=REPO), _reviewers())
+    assert draft.content_ok, draft.findings
+
+
+def test_moved_snapshot_tables_use_physical_payload_membership(root, json_limit_profile):
     from aisim_core.data import Artifact
     from aisim_core.data.catalog import build_catalog
     from aisim_core.data.e2e import (
@@ -3498,18 +3535,25 @@ def test_fpm_alias_does_not_admit_moved_snapshot_tables(root, json_limit_profile
     register_manifests(root, [MANIFEST, manifest], REPO, support={"fpm": [support]})
     assert read_snapshot(root, logical) == (snapshot, [member])
     tables = {a.path.replace("data/", "data/fpm/", 1) for a in (snapshot.members, snapshot.acquisition)}
-    with pytest.raises(ValueError, match="must be a listed dataset payload file"):
-        read_snapshot(root, physical, payload=tables)
+    assert read_snapshot(root, physical, payload=tables) == (snapshot, [member])
+    for missing in tables:
+        with pytest.raises(ValueError, match="must be a listed dataset payload file"):
+            read_snapshot(root, physical, payload=tables - {missing})
     build_catalog(root)
     for profile in ("mirror", "public"):
         report = validate_tree(root, repo=REPO, profile=profile)
-        assert any(f.code == "snapshot-invalid" and f.path == physical for f in report.errors)
-    assert check_publishable(root, [physical])
+        assert report.ok, report.errors
+    assert check_publishable(root, [physical]) == []
     directories = ["data/fpm", "data/e2e"]
     _public(root, *directories)
     draft = plan_promotion(root, _request(root, directories, source_repo=REPO), _reviewers())
-    assert not draft.content_ok
-    assert any(f.code == "source-snapshot-invalid" and f.path == physical for f in draft.findings)
+    assert draft.content_ok, draft.findings
+    # Selecting the entry brings along the support document, but not its generation directory.
+    partial = plan_promotion(root, _request(root, [ENTRY, "data/e2e"], source_repo=REPO), _reviewers())
+    assert physical in partial.files and not tables.intersection(partial.files)
+    assert {f.message for f in partial.findings if f.code == "closure"} == {
+        f"artifact {a.path} is outside the selection" for a in (snapshot.members, snapshot.acquisition)
+    }
 
 
 @pytest.mark.parametrize("logical", [False, True])
