@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 import shutil
+import stat
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
 
@@ -217,14 +218,22 @@ def path_component(value: str) -> str:
     return value
 
 
+class _MissingArtifact(ValueError):
+    """The artifact is absent, not present at a rejected path."""
+
+
 def _plain_file(root: Path, relative: str) -> Path:
     path = root
     for part in PurePosixPath(_relative(relative)).parts:
         path = path / part
         if path.is_symlink():
             raise ValueError(f"symlink in dataset path: {relative}")
-    if not path.is_file():
-        raise ValueError(f"missing dataset artifact: {relative}")
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError as exc:
+        raise _MissingArtifact(f"missing dataset artifact: {relative}") from exc
+    if not stat.S_ISREG(mode):
+        raise ValueError(f"not a regular dataset artifact: {relative}")
     return path
 
 

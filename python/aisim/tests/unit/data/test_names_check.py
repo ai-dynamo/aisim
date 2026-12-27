@@ -4,6 +4,7 @@
 """``check_names``, the library behind ``aisim data validate``: non-canonical names, with the name to use."""
 
 import json
+import shutil
 
 import pytest
 
@@ -109,6 +110,24 @@ def test_e2e_artifacts_resolve_from_the_dataset_root_whatever_is_checked(tmp_pat
     findings, errors = check_names(target)
     assert errors == []
     assert {(f.finding.kind, f.finding.value) for f in findings} == {("hardware", "B300")}
+
+
+@pytest.mark.parametrize("missing_sibling", [False, True])
+def test_rejected_child_artifact_does_not_fall_back_to_matching_parent(tmp_path, missing_sibling):
+    relative = _e2e(tmp_path, prefix="data")
+    child = tmp_path / "nested"
+    shutil.copytree(tmp_path / "data", child / "data")
+    artifacts = json.loads((child / relative).read_text())["artifacts"]
+    if missing_sibling:
+        (child / artifacts[0]["path"]).unlink()
+    artifact = artifacts[-1]["path"]
+    (child / artifact).unlink()
+    (child / artifact).symlink_to(tmp_path / artifact)
+
+    findings, errors = check_names(child)
+    assert not findings
+    assert len(errors) == 1 and f"symlink in dataset path: {artifact}" in errors[0]
+    assert not validate_local(child / relative)["ok"]
 
 
 @pytest.mark.parametrize("logical", [False, True])

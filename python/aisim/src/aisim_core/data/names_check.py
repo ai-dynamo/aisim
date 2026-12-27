@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from aisim_core.data import Manifest, _file
+from aisim_core.data import Manifest, _file, _MissingArtifact
 from aisim_core.data.e2e import load_e2e, name_findings_for_dataset
 from aisim_core.data.hygiene import MANIFEST_NAMES
 from aisim_core.data.loaders import LoaderError
@@ -97,12 +97,15 @@ def _dataset_root(path: Path, manifest: Manifest) -> Path:
     still resolves its tables. Use the loader's catalog resolution for moved FPM keys too.
     """
     for candidate in (path.parent, *path.parent.parents):
-        try:
-            for artifact in manifest.artifacts:
+        missing = False
+        for artifact in manifest.artifacts:
+            try:
                 _file(candidate, artifact.path)
-        except (OSError, ValueError):
-            continue
-        return candidate
+            except _MissingArtifact:
+                # Check the rest: an absent sibling must not hide a rejected path.
+                missing = True
+        if not missing:
+            return candidate
     raise LoaderError(f"cannot find the dataset root that holds the artifacts of {path}")
 
 

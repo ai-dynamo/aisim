@@ -894,8 +894,7 @@ def test_request_rows_published_only_for_self_collected_non_infx(tmp_path):
     assert "request-rows" in _request_row_codes(tmp_path / "d", policy=strict)
 
 
-@pytest.mark.parametrize("origin", ["official", "self-collected"])
-def test_moved_support_selection_enforces_request_owner(tmp_path, origin):
+def _moved_request_support(tmp_path, origin):
     from aisim_core.data.e2e import REQUESTS_SCHEMA
 
     name = _write_requests(tmp_path, origin, "developer")
@@ -911,9 +910,47 @@ def test_moved_support_selection_enforces_request_owner(tmp_path, origin):
     _fpm_catalog_layout(tmp_path, moved=True)
     build_catalog(tmp_path)
     assert validate_tree(tmp_path).ok
+    return name, physical, moved.path
+
+
+@pytest.mark.parametrize("legacy_target", [False, True])
+def test_e2e_only_promotion_preserves_moved_request_layout(tmp_path, legacy_target):
+    root = tmp_path / "mirror"
+    name, physical, _ = _moved_request_support(root, "self-collected")
+    directory = str(Path(name).parent)
+    _public(root, directory, physical)
+    draft = plan_promotion(root, _request(root, [directory]), _reviewers())
+    plan = plan_promotion(root, _request(root, [directory], draft), _reviewers())
+    assert plan.ok, plan.findings
+    assert plan.manifests == [name]
+    assert {rel for rel in plan.files if rel.startswith("data/fpm/")} == {physical}
+
+    target = _target(tmp_path)
+    if legacy_target:
+        register_manifests(target, [], PUBLIC)
+        _fpm_catalog_layout(target, moved=False)
+        before = (target / "catalog/dataset.json").read_bytes()
+        with pytest.raises(PromotionError, match="would remap selected artifact: data/requests.parquet"):
+            apply_promotion(plan, root, target)
+        assert (target / "catalog/dataset.json").read_bytes() == before
+        assert not (target / "data").exists()
+        return
+
+    apply_promotion(plan, root, target)
+    apply_promotion(plan, root, target)  # retry with the layout already present
+    assert (target / name).read_bytes() == (root / name).read_bytes()
+    assert load_e2e(target, name).requests == load_e2e(root, name).requests
+    report = validate_tree(target, repo=PUBLIC, profile="public")
+    assert report.ok, report.errors
+    assert report.configurations == 1
+
+
+@pytest.mark.parametrize("origin", ["official", "self-collected"])
+def test_moved_support_selection_enforces_request_owner(tmp_path, origin):
+    name, physical, logical = _moved_request_support(tmp_path, origin)
 
     expected = ["request-rows"] if origin == "official" else []
-    for selected in (physical, moved.path, name):
+    for selected in (physical, logical, name):
         assert [f.code for f in check_publishable(tmp_path, [selected])] == expected
 
     # Disclosure can inspect the moved table, but a frozen snapshot must not gain
@@ -4160,7 +4197,7 @@ def test_promotion_bounds_unrelated_target_index_before_snapshot(tmp_path, monke
     monkeypatch.setattr(promote, "_snapshot", checked_snapshot)
 
     # Stop immediately after the snapshot in the boundary case; exercise rollback without writing payloads.
-    def stop_after_snapshot(*args):
+    def stop_after_snapshot(*args, **kwargs):
         raise RuntimeError("after snapshot")
 
     monkeypatch.setattr(promote, "register_manifests", stop_after_snapshot)

@@ -262,7 +262,9 @@ def _read_category_index(
         raise PromotionError(f"invalid category index {relative}: {str(exc).splitlines()[0]}") from exc
 
 
-def _category_support(source: Path, categories: Iterable[str]) -> dict[str, list[Artifact]]:
+def _category_support(
+    source: Path, categories: Iterable[str], *, references: Mapping[str, CategoryReference] | None = None
+) -> dict[str, list[Artifact]]:
     """The digest-pinned ``support`` files of the categories' source indexes.
 
     Every selection of a category needs them (op-latency: the lookup tables), so a promotion carries them
@@ -272,13 +274,14 @@ def _category_support(source: Path, categories: Iterable[str]) -> dict[str, list
     if not wanted:
         return {}
     try:
-        dataset = _read_document(source / CATALOG_DIR / "dataset.json", DatasetIndex)
+        if references is None:
+            references = _read_document(source / CATALOG_DIR / "dataset.json", DatasetIndex).categories
         out: dict[str, list[Artifact]] = {}
         for category in wanted:
-            reference = dataset.categories.get(category)
+            reference = references.get(category)
             if reference is None:
                 continue
-            relative = _category_index_path(category, dataset.categories)
+            relative = _category_index_path(category, references)
             index = _read_category_index(source, category, relative, reference)
             support: dict[str, Artifact] = {}
             for artifact in index.support:
@@ -529,6 +532,8 @@ def register_manifests(
     manifest_paths: list[str],
     dataset_id: str,
     support: Mapping[str, Iterable[Artifact]] | None = None,
+    *,
+    require_fpm_layout: bool = False,
 ) -> None:
     """Add manifests to ``catalog/dataset.json`` and their category indexes (idempotent).
 
@@ -545,6 +550,9 @@ def register_manifests(
         manifest = Manifest.model_validate_json((target / rel).read_bytes())
         by_category.setdefault(manifest.category, []).append((rel, manifest))
     categories = dict(dataset.categories)
+    if require_fpm_layout and "fpm" not in categories:
+        # A non-FPM manifest can depend on the moved layout without selecting any FPM owners.
+        by_category.setdefault("fpm", [])
     category_roots = _promotion_roots(categories, by_category)
     for category, items in sorted(by_category.items()):
         index_rel = _category_index_path(category, categories)
@@ -653,8 +661,15 @@ def _apply_promotion(
         if (target / rel).exists() and _sha(target / rel) != digest:
             raise PromotionError(f"target already has different content at {rel}; promotion never overwrites")
     _check_selected_files(source, plan.request.source_commit, plan.files)  # and the bytes of the recorded commit
-    promoted = {Manifest.model_validate_json((source / rel).read_bytes()).category for rel in plan.manifests}
-    support = _category_support(source, promoted)
+    promoted: set[str] = set()
+    paths: set[str] = set()
+    for rel in plan.manifests:
+        manifest = Manifest.model_validate_json((source / rel).read_bytes())
+        promoted.add(manifest.category)
+        paths.update(a.path for a in manifest.artifacts)
+    source_index = source / CATALOG_DIR / "dataset.json"
+    source_categories = _read_document(source_index, DatasetIndex).categories if promoted else {}
+    support = _category_support(source, promoted, references=source_categories)
     for artifacts in support.values():
         for artifact in artifacts:
             if artifact.path not in plan.files:
@@ -662,14 +677,22 @@ def _apply_promotion(
     index_path = target / CATALOG_DIR / "dataset.json"
     _check_contained(target, list(plan.files) + [f"{CATALOG_DIR}/dataset.json"])
     categories = _read_document(index_path, DatasetIndex).categories if index_path.is_file() else {}
+    # Only the selected owners contribute support. Reproduce their path resolution, not the
+    # source FPM index or its unrelated entries, when adding the layout to a new target.
+    source_roots = {name: ref.root for name, ref in source_categories.items()}
+    require_fpm_layout = any(storage_path(path, source_roots) != path for path in paths)
+    if require_fpm_layout and "fpm" not in categories:
+        promoted.add("fpm")
     category_roots = _promotion_roots(categories, promoted)
-    current_support = _category_support(target, promoted) if index_path.is_file() else {}
+    for path in sorted(paths):
+        if storage_path(path, category_roots) != storage_path(path, source_roots):
+            raise PromotionError(f"promotion would remap selected artifact: {path}")
+    current_support = _category_support(target, promoted, references=categories)
     for category in promoted:
         _merge_support([*current_support.get(category, []), *support.get(category, [])], category_roots)
     index_paths = {storage_path(ref.index.path, category_roots) for ref in categories.values()}
     generated_indexes = {f"{CATALOG_DIR}/dataset.json"}
-    for rel in plan.manifests:
-        category = Manifest.model_validate_json((source / rel).read_bytes()).category
+    for category in promoted:
         generated_indexes.add(_category_index_path(category, categories))
     if overlap := generated_indexes & set(plan.files):
         raise PromotionError(f"generated indexes overlap approved files: {sorted(overlap)}")
@@ -700,7 +723,9 @@ def _apply_promotion(
         for rel, digest in plan.files.items():
             if _sha(target / rel) != digest:
                 raise PromotionError(f"copied bytes differ from the reviewed bytes: {rel}")
-        register_manifests(target, plan.manifests, plan.request.target_repo, support)
+        register_manifests(
+            target, plan.manifests, plan.request.target_repo, support, require_fpm_layout=require_fpm_layout
+        )
         build_catalog(target)
         report = validate_tree(target, repo=plan.request.target_repo, profile="public")
         if not report.ok:
