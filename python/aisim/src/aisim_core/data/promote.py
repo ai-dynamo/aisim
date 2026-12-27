@@ -347,9 +347,9 @@ def _check_closure(
                 plan.findings.append(Finding("snapshot-invalid", str(exc).splitlines()[0], rel))
                 continue
             for artifact in (snapshot.members, snapshot.acquisition):
-                if artifact is not None and artifact.path not in chosen:
+                if artifact is not None and storage_path(artifact.path, roots) not in chosen:
                     plan.findings.append(Finding("closure", f"artifact {artifact.path} is outside the selection", rel))
-            outside = sorted({m.manifest_path for m in members} - chosen)
+            outside = sorted({storage_path(m.manifest_path, roots) for m in members} - chosen)
             if outside:
                 plan.findings.append(
                     Finding("snapshot-spans", f"snapshot has members outside the selection: {outside[:3]}", rel)

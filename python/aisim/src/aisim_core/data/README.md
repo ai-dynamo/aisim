@@ -107,9 +107,10 @@ Only an owner's source policy can establish the self-collected request-row excep
 withheld-provenance checks as manifest artifacts, including at moved physical paths.
 Under the default aggregates-only policy, every observation table needs a nonempty text source on each row.
 InferenceX observations remain restricted even when another category declares the table.
-Operation YAML sidecar declarations use resolved physical paths. Host-cost and E2E manifest entries must use
-physical catalog paths. Snapshot tables, member manifests and their artifacts must also use physical paths.
-The FPM path aliases do not extend the snapshot contract.
+Snapshot discovery, table payload membership, local member binding, verification and operation YAML sidecar declarations use the resolved physical paths,
+while preserving stored keys and identities. A separate file at a legacy key must pass its own
+checks or is rejected as an orphan.
+Host-cost manifest entries must use physical catalog paths, as required by the host-cost loader.
 
 ## Integrity and observation versions
 
@@ -117,8 +118,24 @@ E2E schema minor 3 adds an optional `observation_sha256` to observations and sna
 `raw_record_sha256` as the raw-summary audit digest, `record_sha256` as the evidence revision, and uses
 `observation_sha256` for the full observation and request records. Use
 `SnapshotMember.from_observation(observation, manifest_path)` for external membership; `write_snapshot` also binds
-members to locally available observations, rejecting mismatched versions. Historical members without the new digest
+members to locally available observations, rejecting mismatched versions and preserving member extension fields. Historical members without the new digest
 retain their snapshot IDs.
+Snapshot member verification checks every non-null observation digest against both the stored observation version
+and a digest recomputed from the loaded observation and its request rows in persisted order, including configurations
+reached through moved catalog paths. Historical members without it retain record-digest verification.
+New observation digests omit null extension fields, including fields inside nested records, and hash integral
+extension numbers such as 1 and 1.0 identically. Appending another observation can add null fields or widen
+numeric types in Arrow without changing the first observation's pin. Declared fields, list positions (including
+null elements), non-integral values and request order remain part of the digest. When a historical pin differs,
+verification also tries the older representation with all extension fields exactly as loaded, then a representation
+omitting null extension fields while preserving numeric types for raw caller pins with sparse integral floats.
+Every representation includes request rows in persisted order and requires the stored version to match the pin.
+When an append would otherwise change a verified legacy pin, schema minor 4 records extension paths for
+explicit nulls and integers exactly widened by Arrow. Repeated request rows share path sets. The writer omits
+this metadata when the stored rows verify directly, including on unchanged republication. Corrected contents
+receive a fresh digest. A staged manifest over 4 MiB fails before the writer publishes any new files.
+If none reproduces the pin, preserve the originals and consult the data owner before regenerating from trusted
+source rows and updating downstream references.
 
 AgentX bundles with different workload facts (including seed, dataset and timing boundary) cannot merge into one
 configuration. Differences already represented per observation, such as lane count, remain mergeable. Publication
