@@ -943,8 +943,11 @@ fn load_pair(
     let [cap_col, tier_col] = if sidecar.tgp_limits.is_some() {
         let columns = [reader.col(cap_columns[0])?, reader.col(cap_columns[1])?];
         for (name, col) in cap_columns.into_iter().zip(columns) {
-            if reader.physical_type(col) != parquet::basic::Type::INT32 {
-                return Err(structural(format!("FPM {name} column must be INT32")));
+            let decoded = reader.decoded_type(col);
+            if *decoded != arrow_schema::DataType::Int32 {
+                return Err(structural(format!(
+                    "FPM {name} column must be signed INT32, got {decoded}"
+                )));
             }
         }
         columns.map(Some)
@@ -4168,6 +4171,119 @@ pub(crate) mod tests {
         });
         let err = loaded_table(tmp.path()).cells().unwrap_err().to_string();
         assert!(err.contains("cap columns require"), "{err}");
+    }
+
+    #[test]
+    fn schema_eight_tgp_rejects_invalid_rows() {
+        let cases: [(&str, fn(&mut Vec<RowSpec>)); 5] = [
+            ("no matching baseline", |rows| {
+                rows.remove(1);
+            }),
+            ("requires measured KV provenance", |rows| {
+                rows.iter_mut()
+                    .find(|row| row.workload_kind == "decode")
+                    .unwrap()
+                    .kv_seed_regime = None;
+            }),
+            ("requires measured KV provenance", |rows| {
+                rows.iter_mut()
+                    .find(|row| row.workload_kind == "prefill" && row.total_kv_read_tokens > 0)
+                    .unwrap()
+                    .kv_seed_regime = Some(FPM_KV_SEED_FAKE_FALLBACK);
+            }),
+            ("invalid nominal_tier_bps", |rows| {
+                rows[0].nominal_tier_bps = Some(10_000);
+            }),
+            ("invalid nominal_tier_bps", |rows| {
+                rows.last_mut().unwrap().nominal_tier_bps = Some(10_001);
+            }),
+        ];
+        for (message, edit) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut rows = cap_aware_rows();
+            edit(&mut rows);
+            write_pair(tmp.path(), &rows);
+            let err = loaded_table(tmp.path()).cells().unwrap_err().to_string();
+            assert!(err.contains(message), "{err}");
+        }
+    }
+
+    #[test]
+    fn schema_eight_tgp_requires_matching_policy_and_limits() {
+        type Metadata = serde_json::Map<String, serde_json::Value>;
+        let cases: [(&str, fn(&mut Metadata)); 3] = [
+            ("invalid FPM tgp_limits bounds or increment", |metadata| {
+                metadata.get_mut("tgp_limits").unwrap()["increment_mw"] = 3_000.into();
+            }),
+            ("cap-aware FPM sidecar requires tgp_limits", |metadata| {
+                metadata.remove("tgp_limits");
+            }),
+            (
+                "FPM tgp_limits requires the cap-aware measurement policy",
+                |metadata| {
+                    metadata.insert(
+                        "measurement_policy".into(),
+                        FPM_FORWARD_POWER_MEASUREMENT_POLICY.into(),
+                    );
+                },
+            ),
+        ];
+        for (message, edit) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            write_pair_with(tmp.path(), &cap_aware_rows(), edit);
+            let err = loaded_table(tmp.path()).cells().unwrap_err().to_string();
+            assert!(err.contains(message), "{err}");
+        }
+    }
+
+    #[test]
+    fn schema_eight_tgp_requires_int32_columns() {
+        use arrow_schema::DataType;
+        use parquet::arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder};
+
+        let mut rows = cap_aware_rows();
+        for row in &mut rows {
+            row.nominal_tier_bps = None;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        write_pair(tmp.path(), &rows);
+        assert_eq!(loaded_table(tmp.path()).cells().unwrap().len(), 1);
+
+        for column in ["enforced_tgp_cap_mw", "nominal_tier_bps"] {
+            for data_type in [DataType::Int64, DataType::Null, DataType::Date32] {
+                let path = write_pair(tmp.path(), &rows);
+                let batch =
+                    ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&path).unwrap())
+                        .unwrap()
+                        .build()
+                        .unwrap()
+                        .next()
+                        .unwrap()
+                        .unwrap();
+                let index = batch.schema().index_of(column).unwrap();
+                let mut columns = batch.columns().to_vec();
+                columns[index] = arrow_array::new_null_array(&data_type, batch.num_rows());
+                let mut fields = batch.schema().fields().to_vec();
+                fields[index] = Arc::new(arrow_schema::Field::new(column, data_type, true));
+                let schema = Arc::new(arrow_schema::Schema::new(fields));
+                let malformed = arrow_array::RecordBatch::try_new(schema.clone(), columns).unwrap();
+                let mut writer =
+                    ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), schema, None)
+                        .unwrap();
+                writer.write(&malformed).unwrap();
+                writer.close().unwrap();
+                let metadata_path = path.with_extension("metadata.json");
+                let mut metadata: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&metadata_path).unwrap()).unwrap();
+                metadata["parquet_sha256"] = sha256_file(&path).unwrap().into();
+                std::fs::write(metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+                let err = loaded_table(tmp.path()).cells().unwrap_err().to_string();
+                assert!(
+                    err.contains(&format!("{column} column must be signed INT32")),
+                    "{err}"
+                );
+            }
+        }
     }
 
     #[test]

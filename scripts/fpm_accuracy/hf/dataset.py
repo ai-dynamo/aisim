@@ -74,8 +74,8 @@ _SNAPSHOT_STATUSES = frozenset({"current", "historical"})
 _FPM_SCHEMA_NAMES = frozenset({"aic_fpm_forward_perf", "fpm_forward_perf"})
 # Schema 8 adds per-row power_w and keeps the v7 execution identity.
 _FPM_SCHEMA_VERSIONS = frozenset({6, 7, 8})
-# Schema-8 measurement policy of each backend that publishes power, as the collector writes it
-# (collector/fpm_forward/database.py _POWER_POLICIES).
+# Ordinary schema-8 power policies supported by the Gym accuracy dataset.
+# Settled-TGP profiles use cap-aware Replay qualification instead.
 _FPM_POWER_MEASUREMENT_POLICIES = {
     "vllm": "dynamo_native_single_sample_power_window_v1",
     "trtllm": "trtllm_observer_single_sample_power_window_v1",
@@ -862,6 +862,8 @@ class HfDataset:
         ):
             raise DataError(f"FPM sidecar {artifact.metadata_path} declares an unsupported schema")
         has_power = metadata["schema_version"] == 8
+        if has_power and metadata.get("measurement_policy") == "dynamo_native_settled_tgp_window_v1":
+            raise DataError(f"FPM sidecar {artifact.metadata_path} requires cap-aware Replay qualification")
         power_policy = _FPM_POWER_MEASUREMENT_POLICIES.get(configuration.framework)
         if has_power and (
             power_policy is None

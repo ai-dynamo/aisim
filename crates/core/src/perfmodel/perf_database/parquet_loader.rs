@@ -132,6 +132,11 @@ impl PerfReader {
         self.metadata.parquet_schema().column(col).physical_type()
     }
 
+    /// Arrow type decoded from the Parquet field, including logical annotations.
+    pub(crate) fn decoded_type(&self, col: usize) -> &DataType {
+        self.metadata.schema().field(col).data_type()
+    }
+
     /// Rows that `rows` will decode: the sum of the row groups' counts in the
     /// footer, which is what the Arrow reader iterates (not the file-level
     /// count). Decodes no data. A negative count is a corrupt footer.
@@ -576,6 +581,7 @@ mod tests {
                     Field::Null => Some(Cell::Null),
                     Field::Bool(v) => Some(Cell::Bool(*v)),
                     Field::Long(v) => Some(Cell::Long(*v)),
+                    Field::Int(v) => Some(Cell::Int(*v)),
                     Field::Double(v) => Some(Cell::Double(*v)),
                     Field::Str(s) => Some(Cell::Str(s)),
                     _ => None,

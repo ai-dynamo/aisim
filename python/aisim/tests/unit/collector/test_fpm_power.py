@@ -587,7 +587,8 @@ def test_latency_gated_power_round_trips_through_the_power_window_publication(tm
     assert validate_formal_database_commit(parquet, metadata, plan)["schema_version"] == 8
 
 
-def test_cap_aware_publication_merges_separate_enforced_settings(tmp_path):
+@pytest.fixture
+def cap_aware_publication(tmp_path):
     plan, cell, cell_dir = _tp2_gated(tmp_path)
     (baseline,) = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
     baseline.update(
@@ -598,9 +599,14 @@ def test_cap_aware_publication_merges_separate_enforced_settings(tmp_path):
         power_w=704.0,
     )
     limits = dict(default_mw=700_000, min_mw=350_000, max_mw=700_000, increment_mw=1_000)
-    options = dict(systems_root=tmp_path / "systems", tgp_limits=limits)
-    top = dict(baseline, enforced_tgp_cap_mw=700_000, nominal_tier_bps=10_000, power_w=695.0)
     floor = dict(baseline, enforced_tgp_cap_mw=475_000, latency_ms=6.0, power_w=None)
+    return plan, baseline, floor, dict(systems_root=tmp_path / "systems" / "data", tgp_limits=limits)
+
+
+def test_cap_aware_publication_merges_separate_enforced_settings(cap_aware_publication):
+    plan, baseline, floor, options = cap_aware_publication
+    limits = options["tgp_limits"]
+    top = dict(baseline, enforced_tgp_cap_mw=700_000, nominal_tier_bps=10_000, power_w=695.0)
 
     parquet, metadata, _ = write_formal_database(plan, [baseline, top], **options)
     write_formal_database(plan, [floor], **options)
@@ -619,6 +625,74 @@ def test_cap_aware_publication_merges_separate_enforced_settings(tmp_path):
     with pytest.raises(ValueError, match="different TGP contracts"):
         write_formal_database(plan, [floor], **dict(options, tgp_limits=dict(limits, increment_mw=500)))
     assert (parquet.read_bytes(), metadata.read_bytes()) == committed
+
+
+def test_cap_aware_collector_pair_preserves_baseline_in_rust(cap_aware_publication, monkeypatch):
+    from aisim_core.sdk.engine import EngineHandle
+    from aisim_core.sdk.operations.fpm_forward import _CELL_MATCH_COLUMNS, _norm_identity
+    from aisim_core.sdk.perf_database import PerfDatabase
+
+    plan, baseline, floor, options = cap_aware_publication
+    parquet, _, _ = write_formal_database(plan, [baseline, floor], **options)
+    systems = options["systems_root"].parent
+    spec = Path(__file__).resolve().parents[3] / "src" / "aisim_core" / "systems" / f"{plan.system}.yaml"
+    (systems / spec.name).write_bytes(spec.read_bytes())
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
+    database = PerfDatabase(plan.system, plan.backend, parquet.parent.name, systems_root=str(systems))
+    handle = EngineHandle.for_database(database, systems_path=str(systems))
+    op = {
+        "FpmForward": {
+            "name": "fpm_forward_decode",
+            "phase": "decode",
+            "model_path": plan.model_path,
+            "match_identity": [_norm_identity(baseline[key]) for key in _CELL_MATCH_COLUMNS],
+            "sol_ops": [],
+            "interpolation": "direct",
+        }
+    }
+    batch = baseline["batch_size"]
+    (result,) = handle.evaluate_ops_json(
+        json.dumps([op]), is_context=False, batch_size=batch, s=baseline["total_kv_read_tokens"] // batch
+    )
+    # The Python writer supplied 4 ms at 704 W for the baseline and 6 ms without
+    # draw for the 475 W sample. The uncapped native query uses the baseline.
+    assert result[1:3] == (4.0, 4.0 * 704.0)
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"nominal_tier_bps": 0}, "invalid nominal_tier_bps"),
+        ({"nominal_tier_bps": 10_001}, "invalid nominal_tier_bps"),
+        ({"kv_seed_regime": None}, "measured KV provenance"),
+        ({"workload_kind": "prefill", "kv_seed_regime": "fake_fallback"}, "measured KV provenance"),
+    ],
+)
+def test_cap_aware_publication_rejects_invalid_rows(cap_aware_publication, changes, message):
+    plan, baseline, floor, options = cap_aware_publication
+    with pytest.raises(ValueError, match=message):
+        write_formal_database(plan, [baseline, dict(floor, **changes)], **options)
+
+
+@pytest.mark.parametrize(
+    ("limits", "message"),
+    [
+        ({}, "must specify"),
+        ({"default_mw": True, "min_mw": 350_000, "max_mw": 700_000, "increment_mw": 1_000}, "positive INT32"),
+        ({"default_mw": 700_000, "min_mw": 350_000, "max_mw": 699_000, "increment_mw": 1_000}, "bounds or increment"),
+        ({"default_mw": 700_000, "min_mw": 350_000, "max_mw": 700_000, "increment_mw": 3_000}, "bounds or increment"),
+    ],
+)
+def test_cap_aware_publication_rejects_invalid_limits(cap_aware_publication, limits, message):
+    plan, baseline, _, options = cap_aware_publication
+    with pytest.raises(ValueError, match=message):
+        write_formal_database(plan, [baseline], **dict(options, tgp_limits=limits))
+
+
+def test_cap_aware_publication_rejects_an_orphan_capped_row(cap_aware_publication):
+    plan, _, floor, options = cap_aware_publication
+    with pytest.raises(ValueError, match="capped FPM rows require matching baseline rows"):
+        write_formal_database(plan, [floor], **options)
 
 
 _TRTLLM_VERSION = "1.3.0rc29"
