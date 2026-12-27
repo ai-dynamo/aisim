@@ -1314,7 +1314,7 @@ def write_formal_database(
             if cap_aware:
                 for name in _TGP_COLUMNS:
                     index = table.schema.get_field_index(name)
-                    table = table.set_column(index, pa.field(name, pa.int32()), pa.array(table[name], type=pa.int32()))
+                    table = table.set_column(index, pa.field(name, pa.int32()), table[name].cast(pa.int32()))
             pq.write_table(table, temporary, compression="zstd")
             metadata = {
                 "schema_name": "aic_fpm_forward_perf",
