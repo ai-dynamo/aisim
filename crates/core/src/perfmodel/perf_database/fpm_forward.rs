@@ -4153,6 +4153,69 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn schema_eight_tgp_keeps_each_dcp_decode_curve() {
+        let tmp = tempfile::tempdir().unwrap();
+        let baseline = cap_aware_rows()
+            .into_iter()
+            .find(|row| row.workload_kind == "decode")
+            .unwrap();
+        let coordinates = [baseline.batch_size, 0, baseline.total_kv_read_tokens];
+        let samples = [
+            (1, 475_000, 6500, 8.0, Some(460.0)),
+            (2, 525_000, 7500, 6.0, None),
+        ];
+        let mut rows = Vec::new();
+        for (dcp, cap, tier, latency, power) in samples {
+            let base = RowSpec {
+                dcp: Some(dcp),
+                ..baseline.clone()
+            };
+            rows.push(RowSpec {
+                enforced_tgp_cap_mw: Some(cap),
+                nominal_tier_bps: Some(tier),
+                latency_ms: latency,
+                power_w: Some(PowerCell::Double(power)),
+                ..base.clone()
+            });
+            rows.push(base);
+        }
+        write_pair(tmp.path(), &rows);
+
+        let table = loaded_table(tmp.path());
+        assert_eq!(table.cells().unwrap().len(), 2);
+        for (dcp, cap, tier, latency, power) in samples {
+            let cell = table
+                .select_cell(&default_identity(baseline.tp), "org/model-a", Some(dcp))
+                .unwrap();
+            assert!(cell.capped_prefill.is_empty());
+            assert_eq!(cell.capped_decode.len(), 1);
+            let curve = &cell.capped_decode[&coordinates];
+            assert_eq!(curve.len(), 1);
+            let sample = &curve[&(cap as u32)];
+            assert_eq!(sample.nominal_tier_bps, Some(tier as u32));
+            assert_eq!(sample.latency_ms, latency);
+            assert_eq!(sample.power_w, power);
+        }
+    }
+
+    #[test]
+    fn schema_eight_tgp_rejects_caps_outside_the_setting_grid() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (cap, message) in [
+            (-1, "does not fit in u32"),
+            (349_000, "unsupported enforced TGP cap"),
+            (701_000, "unsupported enforced TGP cap"),
+            (475_500, "unsupported enforced TGP cap"),
+        ] {
+            let mut rows = cap_aware_rows();
+            rows.last_mut().unwrap().enforced_tgp_cap_mw = Some(cap);
+            write_pair(tmp.path(), &rows);
+            let error = loaded_table(tmp.path()).cells().unwrap_err().to_string();
+            assert!(error.contains(message), "cap {cap}: {error}");
+        }
+    }
+
+    #[test]
     fn schema_eight_tgp_rejects_duplicate_caps_and_legacy_discriminator() {
         let tmp = tempfile::tempdir().unwrap();
         let mut rows = cap_aware_rows();
