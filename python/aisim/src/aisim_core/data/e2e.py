@@ -1520,8 +1520,8 @@ def snapshot_id(members: Sequence[SnapshotMember], source_scope: Mapping[str, An
     return _sha(_canonical({"members": ordered, "source_scope": source_scope, "selection_policy": selection_policy}))
 
 
-def _snapshot_observations(root: Path, manifest_path: str) -> dict[str, ObservationRow]:
-    """Read only verified observation metadata; snapshot binding never needs request tables or logs."""
+def _snapshot_observations(root: Path, manifest_path: str, selected: set[str]) -> dict[str, ObservationRow]:
+    """Verify local versions before binding. Read the request table only for selected versioned rows."""
     data = bounded_json_bytes(_file(root, manifest_path))
     json_sidecar_value(data)
     manifest = Manifest.model_validate_json(data)
@@ -1541,7 +1541,24 @@ def _snapshot_observations(root: Path, manifest_path: str) -> dict[str, Observat
         raise ValueError("duplicate observation_id")
     if any(o.configuration_id != manifest.configuration_id for o in rows):
         raise ValueError("snapshot observation belongs to another configuration")
-    return {o.observation_id: o for o in rows}
+    observations = {o.observation_id: o for o in rows if o.observation_id in selected}
+    pinned = {key: row.observation_sha256 for key, row in observations.items() if row.observation_sha256 is not None}
+    if pinned:
+        artifacts = [a for a in manifest.artifacts if a.artifact_schema == REQUESTS_SCHEMA and a.format == "parquet"]
+        if len(artifacts) > 1:
+            raise ValueError("snapshot requires at most one request table per configuration")
+        requests: dict[str, list[RequestRow]] = {}
+        if artifacts:
+            table = read_parquet(pa.BufferReader(_verified_bytes(root, artifacts[0])), REQUESTS_SCHEMA)
+            for request in table_to_rows(REQUESTS_SCHEMA, table):
+                if request.observation_id in pinned:
+                    requests.setdefault(request.observation_id, []).append(request)
+        for key, digest in pinned.items():
+            if not _matches_observation_sha256(
+                observations[key], requests.get(key, []), digest, body.observation_version_projections.get(key)
+            ):
+                raise ValueError(f"snapshot member observation version differs: {key}")
+    return observations
 
 
 def write_snapshot(
@@ -1565,14 +1582,17 @@ def write_snapshot(
     # Bind members whose configuration manifest is present under ``root`` to the full version of that observation,
     # also for callers that supplied only ``record_sha256``. External membership can be built with
     # ``SnapshotMember.from_observation`` without copying the source artifacts here.
-    observed: dict[str, dict[str, ObservationRow]] = {}
-    bound = []
+    by_path: dict[str, list[SnapshotMember]] = {}
     for member in members:
-        physical = _storage_path(root, member.manifest_path)
-        if (root / physical).is_file():
-            if member.manifest_path not in observed:
-                observed[member.manifest_path] = _snapshot_observations(root, member.manifest_path)
-            observation = observed[member.manifest_path].get(member.observation_id)
+        by_path.setdefault(member.manifest_path, []).append(member)
+    bound = []
+    for manifest_path, group in by_path.items():
+        if not (root / _storage_path(root, manifest_path)).is_file():
+            bound.extend(group)
+            continue
+        observed = _snapshot_observations(root, manifest_path, {member.observation_id for member in group})
+        for member in group:
+            observation = observed.get(member.observation_id)
             if observation is None:
                 raise ValueError(f"snapshot observation missing: {member.observation_id}")
             actual = SnapshotMember.from_observation(observation, member.manifest_path)
@@ -1580,8 +1600,7 @@ def write_snapshot(
                 raise ValueError(f"snapshot observation differs: {member.observation_id}")
             if member.observation_sha256 is not None and member.observation_sha256 != actual.observation_sha256:
                 raise ValueError(f"snapshot observation version differs: {member.observation_id}")
-            member = member.model_copy(update={"observation_sha256": actual.observation_sha256})
-        bound.append(member)
+            bound.append(member.model_copy(update={"observation_sha256": actual.observation_sha256}))
     ordered = sorted(bound, key=lambda m: (m.configuration_id, m.observation_id))
     if len({m.observation_id for m in ordered}) != len(ordered):
         raise ValueError("duplicate observation in snapshot membership")

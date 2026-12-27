@@ -140,6 +140,8 @@ version from the stored values. Unversioned observations stay unversioned. Membe
 version retain the record digest check.
 
 `write_snapshot` binds local members to the stored observation version and preserves their additional fields.
+Before publication, it verifies each selected local version against the observation and its request rows,
+while external members require no local configuration files.
 It derives the snapshot ID from the membership table after Arrow has reconciled types and fields across rows.
 For example, a column containing `1` and `1.5` reads back as `1.0` and `1.5`.
 

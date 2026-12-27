@@ -1281,6 +1281,65 @@ def _legacy_observation_pin(observation, requests, **_kwargs):
     )
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_snapshot_replacement_verifies_only_selected_local_versions(tmp_path, monkeypatch, explicit):
+    from aisim_core.data import e2e
+
+    first = _dev_config()
+    second = aiperf_to_configuration(
+        _aiperf_summary(), _aiperf_records(), first.body, observation_id="dev:second", device_count=8
+    )
+    # The legacy writer hashed caller rows before Arrow stored both timing values as 200.0.
+    first.requests[0].ttft_ms = 200.0
+    second.requests[0].ttft_ms = 200
+    pins = {
+        cfg.observations[0].observation_id: _legacy_observation_pin(cfg.observations[0], cfg.requests)
+        for cfg in (first, second)
+    }
+    combined = replace(
+        first,
+        observations=[*first.observations, *second.observations],
+        metrics=[*first.metrics, *second.metrics],
+        requests=[row for pair in zip(first.requests, second.requests, strict=True) for row in pair],
+    )
+    with monkeypatch.context() as writer:
+        writer.setattr(
+            e2e, "_observation_sha256", lambda observation, requests, **kwargs: pins[observation.observation_id]
+        )
+        path = write_configuration(tmp_path, combined)
+    loaded = load_e2e(tmp_path, path)
+    good, stale = [SnapshotMember.from_observation(row, path) for row in loaded.observations]
+    assert stale.observation_sha256 == pins["dev:second"]
+    kwargs = {"source_scope": {}, "selection_policy": "first", "completeness": "complete"}
+    write_snapshot(tmp_path, "baseline.json", [good], **kwargs)
+    e2e.verify_snapshot_members(tmp_path, [good])
+    if not explicit:
+        stale = stale.model_copy(update={"observation_sha256": None})
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    with pytest.raises(ValueError, match="observation version differs: dev:second"):
+        write_snapshot(tmp_path, "baseline.json", [stale], **kwargs)
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+    _, members = read_snapshot(tmp_path, "baseline.json")
+    assert members == [good]
+    e2e.verify_snapshot_members(tmp_path, members)
+    external = stale.model_copy(update={"manifest_path": "elsewhere/manifest.json"})
+    write_snapshot(tmp_path, "external.json", [good, external], **kwargs)
+    assert read_snapshot(tmp_path, "external.json")[1] == [good, external]
+
+
+def test_snapshot_binding_checks_request_bytes_before_publishing(tmp_path):
+    from aisim_core.data.e2e import REQUESTS_SCHEMA
+
+    path = write_configuration(tmp_path, _dev_config())
+    loaded = load_e2e(tmp_path, path)
+    member = SnapshotMember.from_observation(loaded.observations[0], path)
+    requests = next(a for a in loaded.manifest.artifacts if a.artifact_schema == REQUESTS_SCHEMA)
+    (tmp_path / requests.path).write_bytes(b"replaced")
+    with pytest.raises(ValueError, match="artifact integrity mismatch"):
+        write_snapshot(tmp_path, "bad.json", [member], source_scope={}, selection_policy="all", completeness="complete")
+    assert not (tmp_path / "bad.json").exists()
+
+
 @pytest.mark.parametrize("table_name", ["observations", "requests"])
 @pytest.mark.parametrize("extra", [None, 1.0])
 @pytest.mark.parametrize("append", ["none", "plain", "column"])
