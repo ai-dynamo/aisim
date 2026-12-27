@@ -18,6 +18,7 @@ from collector.fpm_forward.config import FPMCollectionOptions, add_fpm_arguments
 from collector.fpm_forward.database import (
     POWER_WINDOW_MEASUREMENT_POLICY,
     SINGLE_SAMPLE_MEASUREMENT_POLICY,
+    TGP_MEASUREMENT_POLICY,
     TRTLLM_POWER_MEASUREMENT_POLICY,
     aggregate_cell,
     validate_formal_database_commit,
@@ -584,6 +585,40 @@ def test_latency_gated_power_round_trips_through_the_power_window_publication(tm
     assert published["latency_ms"] == pytest.approx(4.0)
     assert published["measurement_policy"] == POWER_WINDOW_MEASUREMENT_POLICY
     assert validate_formal_database_commit(parquet, metadata, plan)["schema_version"] == 8
+
+
+def test_cap_aware_publication_merges_separate_enforced_settings(tmp_path):
+    plan, cell, cell_dir = _tp2_gated(tmp_path)
+    (baseline,) = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+    baseline.update(
+        measurement_policy=TGP_MEASUREMENT_POLICY,
+        enforced_tgp_cap_mw=None,
+        nominal_tier_bps=None,
+        kv_seed_regime="real_kv",
+        power_w=704.0,
+    )
+    limits = dict(default_mw=700_000, min_mw=350_000, max_mw=700_000, increment_mw=1_000)
+    options = dict(systems_root=tmp_path / "systems", tgp_limits=limits)
+    top = dict(baseline, enforced_tgp_cap_mw=700_000, nominal_tier_bps=10_000, power_w=695.0)
+    floor = dict(baseline, enforced_tgp_cap_mw=475_000, latency_ms=6.0, power_w=None)
+
+    parquet, metadata, _ = write_formal_database(plan, [baseline, top], **options)
+    write_formal_database(plan, [floor], **options)
+    assert validate_formal_database_commit(parquet, metadata, plan)["tgp_limits"] == limits
+    table = pq.read_table(parquet)
+    assert str(table.schema.field("enforced_tgp_cap_mw").type) == "int32"
+    assert table["enforced_tgp_cap_mw"].to_pylist() == [None, 475_000, 700_000]
+    assert table["power_w"].to_pylist() == [704.0, None, 695.0]
+    assert table["latency_ms"].to_pylist() == [4.0, 6.0, 4.0]
+
+    committed = parquet.read_bytes(), metadata.read_bytes()
+    with pytest.raises(ValueError, match="duplicate cap-aware FPM physical row key"):
+        write_formal_database(plan, [floor, floor], **options)
+    with pytest.raises(ValueError, match="unsupported enforced TGP cap"):
+        write_formal_database(plan, [dict(floor, enforced_tgp_cap_mw=475_100)], **options)
+    with pytest.raises(ValueError, match="different TGP contracts"):
+        write_formal_database(plan, [floor], **dict(options, tgp_limits=dict(limits, increment_mw=500)))
+    assert (parquet.read_bytes(), metadata.read_bytes()) == committed
 
 
 _TRTLLM_VERSION = "1.3.0rc29"
