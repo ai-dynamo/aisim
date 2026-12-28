@@ -178,6 +178,7 @@ from aisim_core.sdk.rust_engine_step import (
 #   preserving existing v33 encodings; pre-tag-53 readers reject tag 53 on decode.
 #   TRT-LLM Nemotron Shortcut appends `Gdp` (tag 54), `NvsaContext` (tag 55), and
 #   `NvsaGeneration` (tag 56) under schema 33 with the same compatibility rule.
+# - 34 (direct FPM TGP selection): FpmForwardOp carries nullable tgp_cap_w.
 # Single owner: the Rust crate constant. Python re-exports it for
 # diagnostics/tests instead of declaring a twin to keep in sync.
 # Schema 30 adds P2P fabric selectors and independent AFD F-node width.

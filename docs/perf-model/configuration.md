@@ -431,6 +431,9 @@ fields report their nested paths. The supported namespaces are:
   evidence from actual direct-FPM lookups, as described below. It requires
   explicit `estimation_mode: fpm_interpolation`, resolved `method: direct`, and
   `fallback_policy: deny`. It is omitted from normalized serialization when false.
+- `fpm_interpolation.tgp_cap_w`: absent by default. A finite positive
+  requested power cap in W per GPU. Requires explicit direct FPM interpolation
+  with fallback denied and a cap-aware schema-8 profile.
 - `temporary_mixed_composition`: absent by default. An explicit learned-model
   policy for original self-benchmark A/A+C workloads. It pins missing mixed
   classes to the configured FPM interpolation method and optionally independent hybrid correction;
@@ -661,7 +664,6 @@ sample from the most populated cell when the store exceeds its budget.
 | `estimator_config.fpm_regression.fit.linear.non_negative` | `true` | `false` permits signed slopes; the intercept is always free. |
 | `estimator_config.fpm_regression.fit.linear.update_policy` | `{kind: always}` | `error_threshold` defers coefficient publication until recent prediction errors exceed its tolerances. |
 | `estimator_config.fpm_regression.fit.linear.feature_set` | Absent | `fpm5` fits the 17 cross-rank aggregates of the learned `fpm5` preset instead of `feature_axes`, which must keep its default. Requires `sampling.max_observations >= 18` and a positive `fit.singular_ridge_scale`. Omitted from serialization when absent. |
-| `estimator_config.fpm_interpolation.tgp_cap_w` | Absent | Finite positive requested TGP in W per GPU. Requires explicit direct FPM interpolation with fallback denied. Uses a cap-aware schema-8 profile. |
 | `estimator_config.fpm_regression.fit.linear.max_kv_splits` | Absent | KV splits the decode-attention kernel gives a request that runs alone: the GPU's SM count over the kernel's CTAs per request. Positive, and required when `feature_axes` or `sampling.axes` selects `longest_split`. Omitted from serialization when absent. See [engine-constant axes](methods/online-regression.md#engine-constant-axes). |
 | `estimator_config.fpm_regression.fit.linear.max_cudagraph_capture_size` | Absent | The most scheduled tokens a rank runs in a CUDA graph, as vLLM's knob of this name. Positive, and required when `feature_axes` or `sampling.axes` selects `eager`. Omitted from serialization when absent. |
 

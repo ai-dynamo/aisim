@@ -93,6 +93,9 @@ TRT-LLM Nemotron Shortcut `Gdp` (tag 54), `NvsaContext` (tag 55), and `NvsaGener
 (tag 56), while preserving existing v33 op encodings. Older v33 readers reject unknown
 tail tags during decoding.
 
+Schema 34 adds nullable `FpmForwardOp.tgp_cap_w` and rejects schema 33 engine
+payloads. Recompile saved engines with the destination runtime.
+
 Schema 29 adds an optional `vision` section to `EngineSpec`: the vision tower
 compiled under `ForwardPassPerfModelConfig::encoder_parallel`, priced by
 `ForwardPassPerfModel::vision_operations` and `predict_vision_ms` over
