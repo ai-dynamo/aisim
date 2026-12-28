@@ -224,9 +224,11 @@ def semantic_generator_overrides(overrides: dict[str, Any], *, archive_environme
     return normalized
 
 
+PREFILL_CONTENT_ENV = "DYN_BENCH_PREFILL_CONTENT"
+TEXT_PREFILL_CONTENT = "sharegpt_chain"
 COLLECTION_CONTROL_NAMES = {
     "DYN_BENCH_CONTENT_SEED",
-    "DYN_BENCH_PREFILL_CONTENT",
+    PREFILL_CONTENT_ENV,
     "DYN_BENCH_POOL_TAG",
     "DYN_BENCH_GIANT_KV_THRESHOLD",
     "DYN_BENCH_GIANT_KV_REPEATS",
@@ -234,13 +236,13 @@ COLLECTION_CONTROL_NAMES = {
     "FPM_RESULT_WAIT_TIMEOUT_SECONDS",
     "FPM_FINALIZATION_TIMEOUT_SECONDS",
 }
-CONTENT_MODES = ("", "random", "sharegpt", "sharegpt_chain")
+CONTENT_MODES = ("", "random", "sharegpt", TEXT_PREFILL_CONTENT)
 
 
 def validate_collection_control(name, value):
     if not isinstance(value, str) or any(ord(char) < 32 for char in value):
         raise ValueError(f"collection control {name} requires one literal string value")
-    if name == "DYN_BENCH_PREFILL_CONTENT" and value not in CONTENT_MODES:
+    if name == PREFILL_CONTENT_ENV and value not in CONTENT_MODES:
         raise ValueError(f"collection control {name} has an unsupported content mode")
     if name in {"DYN_BENCH_GIANT_KV_THRESHOLD", "DYN_BENCH_GIANT_KV_REPEATS"} and not re.fullmatch(
         r"0|[1-9][0-9]*", value
@@ -721,6 +723,8 @@ class FPMCollectionOptions:
     # None preserves legacy saved-plan identity; fresh CLI plans resolve both.
     slurm_cpus_per_task: int | None = None
     slurm_cpu_bind: str | None = None
+    # Freeze the vLLM MoE fallback in the plan identity. Omit the field for legacy plans.
+    default_prefill_content: str | None = None
 
     def resolve_model_execution(self, architecture: str | None) -> FPMCollectionOptions:
         if self.enforce_eager or not model_requires_eager(architecture, self):
@@ -737,8 +741,23 @@ class FPMCollectionOptions:
         """The point-source identity of the cells of a vLLM plan with these options."""
         return POINT_SOURCE_AISIM_VLLM if self.aisim_vllm_producer else POINT_SOURCE_DYNAMO
 
+    def resolve_prefill_content(
+        self, *, backend: str, is_moe: bool, generator_overrides: dict[str, Any]
+    ) -> FPMCollectionOptions:
+        if backend != "vllm" or not is_moe:
+            return self
+        k8s = generator_overrides.get("K8sConfig", {})
+        extra_env = k8s.get("extra_env") or []
+        pod_spec = k8s.get("worker_extra_pod_spec") or {}
+        pod_env = (pod_spec.get("mainContainer") or {}).get("env") or []
+        if any(item["name"] == PREFILL_CONTENT_ENV for item in (*extra_env, *pod_env)):
+            return self
+        return replace(self, default_prefill_content=TEXT_PREFILL_CONTENT)
+
     def __post_init__(self) -> None:
         collection_phases(self.worker_type)
+        if self.default_prefill_content not in (None, TEXT_PREFILL_CONTENT):
+            raise ValueError(f"unsupported default prefill content {self.default_prefill_content!r}")
         if self.vllm_producer not in VLLM_PRODUCERS:
             raise ValueError(f"{VLLM_PRODUCER_OPTION} must be one of {', '.join(VLLM_PRODUCERS)}")
         if self.timing_source is not None:
@@ -992,11 +1011,11 @@ class FPMCollectionOptions:
                 artifact_root=getattr(args, "fpm_artifact_root", None) or "fpm_forward_artifacts",
                 smoke=bool(getattr(args, "smoke", False)),
             )
-        # On unless it is switched off for Dynamo's vLLM worker. Off for the two launchers of AISim, the SGLang
-        # one and the vLLM one: neither has a power window, so such a plan measures no power. Asking for it is
-        # carried as True from here, so that planner.py (_require_sglang_launcher_inputs,
-        # _require_aisim_vllm_inputs) can refuse the request by name.
-        if getattr(args, "backend", None) == "sglang" or vllm_producer == VLLM_PRODUCER_AISIM:
+        # On unless it is switched off for Dynamo's vLLM worker. SGLang power is opt-in: the planner requires eager
+        # mode, an explicit points file, SGLang 0.5.23 and a dense TP2/DP1 plan. AISim's vLLM launcher has no power
+        # window: asking for it is carried as True from here, so that planner.py (_require_aisim_vllm_inputs) can
+        # refuse the request by name.
+        if backend == "sglang" or vllm_producer == VLLM_PRODUCER_AISIM:
             measure_power = measure_power is True
         else:
             measure_power = measure_power is not False
@@ -1119,6 +1138,8 @@ class FPMCollectionOptions:
             result["enforce_eager"] = True
         if self.measure_power:
             result["measure_power"] = True
+        if self.default_prefill_content is not None:
+            result["default_prefill_content"] = self.default_prefill_content
         if self.benchmark_points_json is not None:
             result["benchmark_points"] = {
                 "payload": json.loads(self.benchmark_points_json),
@@ -1158,6 +1179,12 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         help="JSON or YAML FPM model profile with exact deployment identities and rank-local resource bounds.",
     )
     group.add_argument(
+        "--fpm-system-spec",
+        default=None,
+        metavar="PATH",
+        help="Hardware YAML to freeze with --fpm-model-profile; onboard uses its saved campaign spec.",
+    )
+    group.add_argument(
         "--fpm-runtime-instrumentation",
         default=None,
         metavar="PATH",
@@ -1179,7 +1206,10 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         "--fpm-enforce-eager",
         action="store_true",
         default=None,
-        help="Disable both CUDA graphs and torch.compile via worker --enforce-eager; included in the frozen plan.",
+        help=(
+            "Freeze eager execution in the plan. vLLM uses worker --enforce-eager to disable CUDA graphs "
+            "and torch.compile. SGLang uses --disable-cuda-graph for opt-in power collection."
+        ),
     )
     group.add_argument(
         VLLM_PRODUCER_OPTION,
@@ -1212,8 +1242,9 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         help=(
             "Measure each point's GPU power over a separate window after its latency sample (Dynamo "
             f"--benchmark-power-window-s); on by default with {USE_DYNAMO_PRODUCER}, included in the frozen plan, "
-            f"never run by --smoke. Off with {VLLM_PRODUCER_OPTION} aisim and with --backend sglang, whose plans "
-            "measure no power: the option is refused there, and --no-fpm-measure-power changes nothing."
+            f"never run by --smoke. Off with {VLLM_PRODUCER_OPTION} aisim, whose launcher has no power window: the "
+            "option is refused there, and --no-fpm-measure-power changes nothing. Opt-in with SGLang 0.5.23 for "
+            "the eager TP2 pilot points."
         ),
     )
     group.add_argument(
@@ -1510,6 +1541,7 @@ def reject_fpm_arguments_without_fpm(args: argparse.Namespace) -> None:
         "fpm_kv_cache_dtypes",
         "fpm_model_config",
         "fpm_model_profile",
+        "fpm_system_spec",
         "fpm_runtime_instrumentation",
         "fpm_runtime_launch",
         "fpm_runtime_configuration",

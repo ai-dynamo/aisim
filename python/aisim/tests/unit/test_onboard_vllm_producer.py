@@ -626,7 +626,8 @@ def test_rank_cpu_records_are_optional_for_every_cell_of_the_launcher():
     assert _missing_cpu_records_are_optional(_plan("aisim", "0.35.0"))
     # Dynamo's worker stages its observers on an audited release, so their records stay required there.
     assert not _missing_cpu_records_are_optional(_plan("dynamo", "0.33.0"))
-    assert _missing_cpu_records_are_optional(_plan("dynamo", "0.35.0"))
+    assert not _missing_cpu_records_are_optional(_plan("dynamo", "0.35.0"))
+    assert _missing_cpu_records_are_optional(_plan("dynamo", "0.34.0"))
 
 
 def _matching_plan(request: SupportRequest, **options):
@@ -757,16 +758,16 @@ _NO_RELEASE = ("0.32.x", "0.32.0-custom")
 def _expected(version: str) -> tuple[str, str]:
     """The note and the baseline rule of a pending request of the launcher whose image, or label, is this release.
 
-    For the releases of these tests: the collector takes 0.35.0, 0.33.0 and 0.33.1 stand for the audited release
-    that the launcher starts on, and 0.32.0 (audited) and 0.31.0 (not audited) are older than its first release.
-    The collector takes a text of _NO_RELEASE as it takes 0.35.0, whatever numbers the text holds.
+    For the releases of these tests: the collector takes 0.34.0; 0.33.0, 0.33.1 and 0.35.0 stand for the audited
+    releases that the launcher starts on, and 0.32.0 (audited) and 0.31.0 (not audited) are older than its first
+    release. The collector takes a text of _NO_RELEASE as it takes 0.34.0, whatever numbers the text holds.
     """
     if version in _NO_RELEASE:
         return _MEMORY_NOTE, _BASELINE + _PERMITTED
     release = tuple(int(part) for part in version.split("."))
     if release < (0, 33, 0):
         return _unstarted_note(version), _unstarted_baseline(version)
-    if release < (0, 34, 0):
+    if release != (0, 34, 0):
         return _refused_note(version), _refused_baseline(version)
     return _MEMORY_NOTE, _BASELINE + _PERMITTED
 
@@ -803,7 +804,7 @@ def _planned(tmp_path, capsys, version: str, *flags: str, pending: bool = True):
 
 
 @pytest.mark.parametrize("named", [False, True], ids=["no-key", "dynamo"])
-@pytest.mark.parametrize("version", ["0.33.0", "0.35.0"])
+@pytest.mark.parametrize("version", ["0.33.0", "0.34.0"])
 def test_a_pending_profile_of_dynamos_worker_gets_no_note_and_keeps_its_plan(
     tmp_path, capsys, monkeypatch, named, version
 ):
@@ -824,7 +825,7 @@ def test_a_pending_profile_of_dynamos_worker_gets_no_note_and_keeps_its_plan(
     assert "finalize" in json.loads((root / "commands.json").read_text())
 
 
-@pytest.mark.parametrize("version", ["0.35.0", "0.33.0", "0.32.0", "0.31.0", "0.32.x"])
+@pytest.mark.parametrize("version", ["0.35.0", "0.34.0", "0.33.0", "0.32.0", "0.31.0", "0.32.x"])
 def test_a_pending_profile_of_aisims_launcher_gets_a_note_and_is_not_refused(tmp_path, capsys, version):
     request, root, stderr = _planned(tmp_path, capsys, version)
     # The label stands for the release of the image until the image is read. On a release that the memory
@@ -832,7 +833,7 @@ def test_a_pending_profile_of_aisims_launcher_gets_a_note_and_is_not_refused(tmp
     # collector's refusal instead of promising timings. A label that is no release to the collector gets the
     # promise, as the collector applies neither rule to it.
     note, baseline = _expected(version)
-    promised = version in ("0.35.0", *_NO_RELEASE)
+    promised = version in ("0.34.0", *_NO_RELEASE)
     assert (note == _MEMORY_NOTE) is promised
 
     assert request.collection.vllm_producer == "aisim"
@@ -887,14 +888,17 @@ def _observed_plan(work, capsys, label: str, runtime: str, *, pending: bool = Tr
         # The observed version of the image decides, whatever the label says.
         ("0.33.0", "0.33.0", "memory"),
         ("0.33.1", "0.33.1", "memory"),
-        ("0.35.0", "0.33.0", "memory"),
-        ("0.33.0", "0.35.0", None),
-        ("0.35.0", "0.35.0", None),
+        ("0.34.0", "0.33.0", "memory"),
+        ("0.34.0", "0.35.0", "memory"),
+        ("0.35.0", "0.35.0", "memory"),
+        ("0.33.0", "0.34.0", None),
+        ("0.35.0", "0.34.0", None),
+        ("0.34.0", "0.34.0", None),
         # A release older than the first that the launcher starts on, audited for the memory observers or not.
         ("0.32.0", "0.32.0", "floor"),
         ("0.31.0", "0.31.0", "floor"),
         ("0.35.0", "0.32.0", "floor"),
-        ("0.32.0", "0.35.0", None),
+        ("0.32.0", "0.34.0", None),
         # An observed version that is no release to the collector, whatever numbers it holds: neither rule.
         ("0.35.0", "0.32.0-custom", None),
         ("0.32.0", "0.32.x", None),
@@ -985,7 +989,7 @@ def test_a_declared_profile_of_aisims_launcher_gets_no_memory_note(tmp_path, cap
 
 # The request form that was saved before the option existed first, then the two producers by name.
 @pytest.mark.parametrize("producer", ["no-key", "dynamo", "aisim"])
-@pytest.mark.parametrize("version", ["0.35.0", "0.33.0", "0.32.0", "0.31.0"])
+@pytest.mark.parametrize("version", ["0.35.0", "0.34.0", "0.33.0", "0.32.0", "0.31.0"])
 def test_the_profile_review_says_who_observes_pending_memory(tmp_path, capsys, monkeypatch, producer, version):
     if producer == "no-key":
         monkeypatch.setattr("aisim.support.cli.FRESH_REQUEST_VLLM_PRODUCER", None)
@@ -1000,8 +1004,8 @@ def test_the_profile_review_says_who_observes_pending_memory(tmp_path, capsys, m
     # What the review says of the memory observation of Dynamo's worker on this release.
     observed = (
         f"  Memory is observed during initialized vLLM {version} collection."
-        if version in ("0.33.0", "0.32.0")
-        else "  Memory observation currently supports vLLM 0.27.0, 0.32.0, 0.33.0; "
+        if version in ("0.35.0", "0.33.0", "0.32.0")
+        else "  Memory observation currently supports vLLM 0.27.0, 0.32.0, 0.33.0, 0.35.0; "
         "this version can collect timings only."
     )
     finalize = "  Displayed byte estimates are planning evidence. Finalize the collected memory before simulation."
@@ -1049,12 +1053,14 @@ def test_the_review_of_a_request_without_a_version_says_who_observes_pending_mem
 # ---------------------------------------------------------------------------------------------------------------
 
 _VERSION = "0.35.0"
-_IMAGE = "vllm/vllm-openai:v0.35.0"
+# A release that the launcher starts on and the memory observers of Dynamo's worker are not audited for: the
+# launcher collects a profile with pending memory there. It has no GPU iteration timing.
+_UNOBSERVED_VERSION = "0.34.0"
 # What the stand-in cluster writes to stderr when a cell starts.
 _CELL_STARTS = "stand-in cluster: a cell starts"
 
 
-def _launcher_rank_file(phase: str, rank: int, dp: int, *, requested: str) -> dict:
+def _launcher_rank_file(phase: str, rank: int, dp: int, *, requested: str, version: str) -> dict:
     """A typed-in rank file of AISim's launcher with one point; no engine wrote it.
 
     The one-point file of the runner tests gets the measurement records and then the launcher's form from the
@@ -1069,13 +1075,16 @@ def _launcher_rank_file(phase: str, rank: int, dp: int, *, requested: str) -> di
     payload["results"][0]["kv_seed_regime"] = regime
     payload["results"][0]["point"]["sample_reasons"] = [stamp]
     _add_records(payload)
-    _as_vllmbench(payload, requested=requested)
+    if requested == "host":
+        _as_vllmbench(payload, requested=requested, status="unavailable", reason="disabled_by_flag")
+    else:
+        _as_vllmbench(payload, requested=requested)
     # The helpers write the vLLM of their own provenance.
-    payload["producer"]["vllm_version"] = payload["engine"]["versions"]["vllm"] = _VERSION
+    payload["producer"]["vllm_version"] = payload["engine"]["versions"]["vllm"] = version
     return payload
 
 
-def _stand_in_cluster(monkeypatch, launched: list) -> None:
+def _stand_in_cluster(monkeypatch, launched: list, version: str) -> None:
     """Replace the cluster and nothing of the collector: plan, cell render, reader and publication are real.
 
     A cell "runs" by writing the provenance and the rank files of its ranks. ``launched`` gets the phase, the
@@ -1116,7 +1125,7 @@ def _stand_in_cluster(monkeypatch, launched: list) -> None:
                 "schema_name": "aic_fpm_collector_provenance",
                 "schema_version": 1,
                 **identity,
-                "runtime": {"backend": "vllm", "backend_version": _VERSION},
+                "runtime": {"backend": "vllm", "backend_version": version},
             }
             (self.raw / "collector-provenance.json").write_text(json.dumps(provenance))
 
@@ -1127,7 +1136,9 @@ def _stand_in_cluster(monkeypatch, launched: list) -> None:
             launched.append((self.cell["workload_kind"], run, self.staged))
             dp = self.cell["topology"]["dp"]
             for rank in range(dp):
-                payload = _launcher_rank_file(self.cell["workload_kind"], rank, dp, requested=options["timing_source"])
+                payload = _launcher_rank_file(
+                    self.cell["workload_kind"], rank, dp, requested=options["timing_source"], version=version
+                )
                 (self.raw / f"benchmark-dp{rank}.json").write_text(json.dumps(payload))
 
         def collect(self, _pods, *, require_benchmark=True):
@@ -1136,7 +1147,7 @@ def _stand_in_cluster(monkeypatch, launched: list) -> None:
     monkeypatch.setattr(planner, "_git_revision", lambda: "test-source-revision")
     monkeypatch.setattr(runner, "KubernetesCellRunner", Cluster)
     # The image is asked for its vLLM version once, before the first cell.
-    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_, **__: {"backend_version": _VERSION})
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_, **__: {"backend_version": version})
 
 
 def _step(capsys, arguments: list[str]) -> SimpleNamespace:
@@ -1150,11 +1161,13 @@ def default_walk(request, tmp_path, monkeypatch, capsys):
     """Guided onboarding with the producer that a new request gets: init, plan, preview, smoke, formal, readiness.
 
     The parameter is the request: with a profile whose memory is declared (default) or pending, or without a profile.
-    ``pending-profile-no-version`` is the pending profile of a request that names no vLLM version.
+    ``pending-profile-no-version`` is the pending profile of a request that names no vLLM version. The image of a
+    pending profile runs _UNOBSERVED_VERSION, that of every other request _VERSION.
     """
     kind = getattr(request, "param", "declared-profile")
     launched: list = []
-    _stand_in_cluster(monkeypatch, launched)
+    image_version = _UNOBSERVED_VERSION if kind.startswith("pending-profile") else _VERSION
+    _stand_in_cluster(monkeypatch, launched, image_version)
     path = tmp_path / "request.yaml"
     if kind == "no-profile":
         model = tmp_path / "model-checkpoint"
@@ -1164,7 +1177,7 @@ def default_walk(request, tmp_path, monkeypatch, capsys):
         init += ["--tensor-parallel", "1", "--max-num-tokens", "128", "--max-batch-size", "16"]
         init += ["--input-tokens", "64", "--output-tokens", "16"]
     else:
-        version = None if kind == "pending-profile-no-version" else _VERSION
+        version = None if kind == "pending-profile-no-version" else image_version
         init = _profile_request(tmp_path, version, pending=kind.startswith("pending-profile"))
     assert cli.main(init) == 0
     capsys.readouterr()
@@ -1181,7 +1194,7 @@ def default_walk(request, tmp_path, monkeypatch, capsys):
             "--output-dir",
             str(root),
             "--image",
-            _IMAGE,
+            f"vllm/vllm-openai:v{image_version}",
             *flags,
         ]
 
@@ -1193,6 +1206,7 @@ def default_walk(request, tmp_path, monkeypatch, capsys):
     readiness = _step(capsys, collect(root, "--check-readiness"))
     return SimpleNamespace(
         kind=kind,
+        version=image_version,
         saved=yaml.safe_load(path.read_text())["collection"],
         planned=planned,
         root=root,
@@ -1235,14 +1249,17 @@ def test_a_new_request_runs_from_init_to_readiness_with_aisims_launcher(default_
         assert "preflight.py" not in staged and not [name for name in staged if name.startswith("fpm_memory")]
     (plan_path,) = (walk.root / "fpm-artifacts").glob("*/collection-plan.json")
     options = json.loads(plan_path.read_text())["options"]
-    assert (options["vllm_producer"], options["timing_source"]) == ("aisim", "cuda-event")
+    assert (options["vllm_producer"], options["timing_source"]) == ("aisim", "host" if pending else "cuda-event")
     assert "measure_power" not in options
 
-    # The formal run published a GPU-timed pair, and the campaign is this request's readiness evidence.
+    # The formal run published a pair on the clock of the release, and the campaign is this request's readiness
+    # evidence.
     (metadata,) = (walk.root / "systems/data").rglob("fpm_forward_perf.metadata.json")
     published = json.loads(metadata.read_text())
-    assert published["measurement_policy"] == "vllm_selfbench_ar_model_step_cuda_v1"
-    assert published["backend_version"] == _VERSION
+    assert published["measurement_policy"] == (
+        "dynamo_native_single_sample_v1" if pending else "vllm_selfbench_ar_model_step_cuda_v1"
+    )
+    assert published["backend_version"] == walk.version
     for report in (json.loads((walk.root / "fpm-readiness.json").read_text()), json.loads(walk.readiness.out)):
         assert report["status"] == "ready" and report["ready_for_full_collection"]
         assert {item["cell"]["workload_kind"] for item in report["selected_cells"]} == {"prefill", "decode"}
@@ -1257,6 +1274,27 @@ def test_a_new_request_runs_from_init_to_readiness_with_aisims_launcher(default_
     assert len(walk.launched) == 4
 
 
+def test_a_pending_profile_starts_no_cell_on_a_release_that_dynamos_worker_observes(tmp_path, monkeypatch, capsys):
+    # The first execution reads the version of the image. On vLLM 0.35.0 Dynamo's worker can observe the pending
+    # memory and the launcher cannot, so the collector refuses the launcher before a cell starts.
+    launched: list = []
+    _stand_in_cluster(monkeypatch, launched, _VERSION)
+    assert cli.main(_profile_request(tmp_path, None)) == 0
+    planned = tmp_path / "plan"
+    assert cli.main(["onboard", "plan", "--config", str(tmp_path / "request.yaml"), "--output-dir", str(planned)]) == 0
+    capsys.readouterr()
+    collect = ["onboard", "collect-fpm", "--config", str(planned / "request.yaml"), "--output-dir", str(planned)]
+
+    with pytest.raises(SystemExit) as stopped:
+        cli.main([*collect, "--image", f"vllm/vllm-openai:v{_VERSION}", "--execute", "--smoke"])
+
+    assert stopped.value.code == 2 and launched == []
+    error = capsys.readouterr().err
+    assert _refused_note(_VERSION) in error and _CELL_STARTS not in error
+    assert f"(the FPM profile has pending memory and vLLM {_VERSION} is an audited release) is not supported" in error
+    assert "Set collection.vllm_producer: dynamo" in error
+
+
 def test_finalization_takes_the_clock_that_the_collector_froze_for_a_request_that_names_none(default_walk):
     from aisim.support import finalization
 
@@ -1268,7 +1306,7 @@ def test_finalization_takes_the_clock_that_the_collector_froze_for_a_request_tha
 
     # The saved options equal the reviewed ones with the derived clock, so the verification goes on to the cells,
     # where it asks for the memory records that only a collection of Dynamo's producer holds.
-    with pytest.raises(ValueError, match="runtime memory conversion currently supports vLLM"):
+    with pytest.raises(ValueError, match="runtime memory worker rank evidence is incomplete"):
         finalization._verify_collection(request, root)
 
     # A request that names another clock than the campaign froze was not collected by this campaign.
@@ -1296,7 +1334,10 @@ def test_a_request_without_a_version_gets_the_memory_note_with_its_first_execute
     assert walk.smoke.code == 0 and walk.smoke.err.count(_MEMORY_NOTE) == 1
     assert -1 < walk.smoke.err.index(_MEMORY_NOTE) < walk.smoke.err.index(_CELL_STARTS)
     resolved = SupportRequest.from_yaml(walk.root / "request.yaml")
-    assert (resolved.identity.framework_version, resolved.identity.runtime_framework_version) == (_VERSION, _VERSION)
+    assert (resolved.identity.framework_version, resolved.identity.runtime_framework_version) == (
+        walk.version,
+        walk.version,
+    )
     assert launcher_memory_note(resolved) == _MEMORY_NOTE
     # The plan of the resolved request is the plan of a request that names its version.
     assert "finalize" not in json.loads((walk.root / "commands.json").read_text())

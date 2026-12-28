@@ -237,6 +237,15 @@ aisim predict --stack engine -c "$FPM_RUN/predict.yaml" \
 and 8 GPUs; `requests.jsonl` contains the two request records. Use a fresh
 output directory for another run.
 
+Kimi K3 keeps a KDA state for every request, and this YAML sets no
+`state_cache`. The prediction therefore reserves the
+[default estimate](../../replay/engine/kv-cache.md#default-estimate-for-kimi-k3)
+and prints a warning: 61,046,784 bytes per request per rank, which is three of
+the logical blocks. `prediction.json` reports it under `state_cache.aggregated`
+with `source: default_estimate`. The published profile records timing and the
+pool geometry below, not the state the engine allocated, so this run checks
+timing Replay. It does not validate cache capacity.
+
 The source engine reported 2,176 physical pool blocks, including one reserved
 null block. This example supplies 2,175 usable blocks and the **logical DCP
 block size 12,288**, derived from physical block size 1,536 × DCP8. The requested
@@ -1026,9 +1035,10 @@ python3 -m collector.fpm_forward "${collect_args[@]}" --plan-only
 
 **Expected:** the command prints the frozen plan as JSON, with one prefill cell
 and one decode cell at TP 1, and launches nothing. Planning refuses an option
-SGLang cells do not take, such as `--fpm-model-profile`, an explicit capture
-list or `--fpm-measure-power`, and names it. The points of each cell are
-planned in the pod, from the limits and graph sizes the engine reports.
+SGLang cells do not take, such as `--fpm-model-profile` or an explicit
+capture list, and names it. This TP1 example uses latency-only collection.
+The points of each cell are planned in the pod, from the limits and graph
+sizes the engine reports.
 
 This example was collected on Kubernetes. On Slurm, pass `--fpm-executor slurm`
 and `--fpm-slurm-container-image` in place of the Kubernetes image, inside your
@@ -1068,7 +1078,7 @@ export FPM_PARQUET="$FPM_RUN/systems/data/h200_sxm/sglang/$FPM_SGLANG_VERSION/fp
 ```
 
 Expect `backend` `sglang`, `backend_version` equal to `FPM_SGLANG_VERSION`,
-metadata schema 7 and no power: an SGLang plan measures none. The
+and metadata schema 7. This TP1 plan collects latency only. The
 `validate-collection` and `finalize` steps of B4 and B5 do not apply.
 Collection repeatability and runtime memory therefore remain unverified for an
 SGLang table; record them as open results.
@@ -1267,8 +1277,10 @@ the pair as in [B4](#b4-inspect-the-published-pair).
 
 ### F4. Predict watts from the table
 
-`onboard finalize` resolves runtime memory for vLLM 0.27.0, 0.32.0 and 0.33.0
-only. The memory of this campaign therefore stays pending, and the generated
+`onboard finalize` supports vLLM 0.27.0, 0.32.0, 0.33.0 and audited patches of
+0.32 and 0.33. It also supports exactly 0.35.0 for local full-history retention
+under the [runtime memory constraints](implementation.md#finalize-runtime-memory).
+This campaign uses 0.34.0, so its memory stays pending and the generated
 `predict/pilot.yaml` stops with `FPM memory is pending runtime profiling`. Use
 the example configuration of the published profile with the campaign's own
 table instead, from the repository root:
@@ -1319,10 +1331,10 @@ vLLM version carries a note, and `onboard finalize` cannot resolve the memory
 with this producer: on the collected campaign it stops with the same note, and
 the `commands.json` of such a plan holds no `finalize` command. The timings
 can still be collected on an image whose vLLM release the launcher starts on
-and the memory observers are not audited for, such as the 0.35.0 of this
-example. On an audited release that the launcher starts on (0.33.0 and its
-patch releases) the note names the collector's refusal instead, and no cell
-runs. On a release older than 0.33.0 no cell runs either: the note says that
+and the memory observers are not audited for, such as 0.34.0. On an audited
+release that the launcher starts on (0.33.0 and its patch releases, and the
+0.35.0 of this example) the note names the collector's refusal instead, and no
+cell runs. On a release older than 0.33.0 no cell runs either: the note says that
 the launcher does not start there, and the one way out it names is the Dynamo
 producer on a release that its memory observers are audited for, which needs
 a Dynamo vLLM runtime image whose worker has `--benchmark-mode`. A request

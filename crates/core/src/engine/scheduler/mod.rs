@@ -12,13 +12,14 @@ pub mod sglang;
 mod source_holds;
 pub mod vllm;
 
+pub(crate) use rank::RankForwardBatch;
 pub use rank::{SchedulerRank, engine_seed_offset};
 
 #[cfg(test)]
 use crate::engine::common::protocols::DirectRequest;
 pub(crate) use crate::engine::common::protocols::ForwardPassSnapshot;
 use crate::engine::common::protocols::OutputSignal;
-use crate::engine::generalized::SameTimestampRetry;
+use crate::engine::generalized::{AttentionDpBalanceRankStatus, SameTimestampRetry};
 use crate::engine::host_offload::HostTierHandle;
 use crate::engine::{
     CacheTierAttribution, DecodeAcceptance, ForwardPassMetrics, HostOffloadObserver, IterationMs,
@@ -519,6 +520,16 @@ impl EngineCore {
             Self::Sglang(core) => core.finish_group_pass(any_rank_prefilled, any_rank_ran_model),
             Self::Vllm(core) => core.finish_group_pass(any_rank_ran_model),
             Self::Custom(_) => {}
+        }
+    }
+
+    pub(crate) fn adp_balance_status(
+        &mut self,
+        now_ms: f64,
+    ) -> Option<AttentionDpBalanceRankStatus> {
+        match self {
+            Self::Vllm(core) => Some(core.adp_balance_status(now_ms)),
+            Self::Sglang(_) | Self::Custom(_) => None,
         }
     }
 

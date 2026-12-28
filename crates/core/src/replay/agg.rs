@@ -28,8 +28,9 @@ use super::telemetry::{
 use super::{
     components::{
         AdmissionEvent, AdmissionQueue, DetokenizationStage, EngineComponent, EngineEffects,
-        EnginePassMode, PassReceipt, ReplayAdmissionMetadata, ReplayEngineObservation,
-        ReplayReadyArrival, TokenizationLatency, TokenizationStage, TrafficAccumulators,
+        EnginePassMode, PassPosition, PassReceipt, ReplayAdmissionMetadata,
+        ReplayEngineObservation, ReplayReadyArrival, TokenizationLatency, TokenizationStage,
+        TrafficAccumulators,
     },
     state::AggRequestState,
 };
@@ -109,6 +110,11 @@ where
     profile_cancel_started: bool,
     profile_canceled_requests: usize,
     profile_unsettled_requests: usize,
+}
+
+/// The detokenizer server an active request was assigned when it arrived.
+fn detokenizer_of(requests: &FxHashMap<Uuid, AggRequestState>, uuid: Uuid) -> u32 {
+    requests.get(&uuid).map_or(0, |state| state.detokenizer)
 }
 
 impl<PlacementPolicyImpl, Observation, Metadata>
@@ -747,8 +753,9 @@ where
             .telemetry
             .as_ref()
             .and_then(|_| self.engine.rank_identity(rank_id));
+        let mut position = PassPosition::default();
         for signal in output_signals {
-            let received_ms = receipt.received_ms(signal.uuid);
+            let received_ms = receipt.received_ms(position.of(signal.uuid));
             self.process_output_signal(rank, signal, received_ms)?;
         }
         Ok(())
@@ -776,9 +783,11 @@ where
         // A request's consecutive signals in one pass are one output.
         let outputs = signals
             .chunk_by(|left, right| left.uuid == right.uuid)
-            .filter(|output| !output.iter().any(|signal| signal.rejected))
-            .map(|output| output[0].uuid);
-        detokenization.receive_pass(worker_id, self.now_ms, outputs)
+            .map(|output| (output[0].uuid, !output.iter().any(|signal| signal.rejected)));
+        let requests = &self.requests;
+        detokenization.receive_pass(worker_id, self.now_ms, outputs, |uuid| {
+            detokenizer_of(requests, uuid)
+        })
     }
 
     /// Record every response the client has received by now and hand its
@@ -1006,6 +1015,14 @@ where
             placement_session_id,
             registered,
         )?;
+        if let Some(server) = self
+            .detokenization
+            .as_mut()
+            .and_then(|detokenization| detokenization.assign_server(authored_request_id.as_deref()))
+            && let Some(state) = self.requests.get_mut(&uuid)
+        {
+            state.detokenizer = server;
+        }
         if synthetic_session_id {
             self.collector.mark_synthetic_session(uuid);
         }
@@ -1341,25 +1358,16 @@ where
         };
         let sample_ordinal = telemetry.next_sample_ordinal();
         let interval_start_ms = telemetry.interval_start_ms();
-        let (decode_scheduler_metrics, decode_interval_metrics, decode_rank_intervals, traffic) =
-            match kind {
-                ReplayTelemetrySampleKind::Baseline => (
-                    self.engine.telemetry_gauges_snapshot(),
-                    ReplaySchedulerIntervalMetrics::default(),
-                    Vec::new(),
-                    ReplayTrafficMetricsSnapshot::default(),
-                ),
-                ReplayTelemetrySampleKind::Periodic | ReplayTelemetrySampleKind::Final => {
-                    let (gauges, interval, rank_intervals) =
-                        self.engine.take_telemetry_snapshot()?;
-                    (
-                        gauges,
-                        interval,
-                        rank_intervals,
-                        self.traffic.drain_telemetry(self.now_ms),
-                    )
-                }
-            };
+        let (decode, traffic) = match kind {
+            ReplayTelemetrySampleKind::Baseline => (
+                self.engine.telemetry_baseline_snapshot(),
+                ReplayTrafficMetricsSnapshot::default(),
+            ),
+            ReplayTelemetrySampleKind::Periodic | ReplayTelemetrySampleKind::Final => (
+                self.engine.take_telemetry_snapshot()?,
+                self.traffic.drain_telemetry(self.now_ms),
+            ),
+        };
         let host_caches = self
             .engine
             .host_cache_snapshots(true)
@@ -1388,11 +1396,13 @@ where
             sampled_at_ms: self.now_ms,
             traffic,
             prefill_scheduler_metrics: Vec::new(),
-            decode_scheduler_metrics,
+            decode_scheduler_metrics: decode.gauges,
             prefill_interval_metrics: ReplaySchedulerIntervalMetrics::default(),
-            decode_interval_metrics,
+            decode_interval_metrics: decode.interval,
             prefill_rank_intervals: Vec::new(),
-            decode_rank_intervals,
+            decode_rank_intervals: decode.rank_intervals,
+            prefill_forward_batches: None,
+            decode_forward_batches: decode.forward_batches,
             router_pending_prefill_requests: 0,
             router_pending_decode_requests: self.placement.pending_count(),
             active_prefill_ids: Vec::new(),
@@ -3146,6 +3156,22 @@ mod agentic_warmup_tests {
                                 .is_some_and(|counts| counts.fleet_running_sessions == Some(1))
                     }));
                 }
+                let profile_passes: Vec<_> = capture
+                    .samples
+                    .iter()
+                    .filter(|row| row.phase == "profile")
+                    .filter_map(|row| row.sample.decode_forward_batches)
+                    .collect();
+                let prompt_passes: u64 = profile_passes
+                    .iter()
+                    .map(|b| b.prefill_only.pass_count)
+                    .sum();
+                let prompt_ms: f64 = profile_passes
+                    .iter()
+                    .map(|b| b.prefill_only.duration_ms)
+                    .sum();
+                assert_eq!(prompt_passes, 1);
+                assert!((prompt_ms - 10.0).abs() < 1e-8, "{backend:?}: {prompt_ms}");
                 assert!(
                     capture
                         .samples

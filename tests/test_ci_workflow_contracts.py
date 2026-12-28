@@ -18,6 +18,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tomllib
 import zipfile
 from pathlib import Path
@@ -32,7 +33,15 @@ from scripts.ci import check_python_licenses as python_licenses
 from scripts.ci import generate_license_evidence as license_evidence
 from scripts.ci import select_full_ci as full_ci_selector
 from scripts.ci.check_application_test_inventory import Inventory, assignment
-from scripts.ci.require_fast_ci import REQUIRED_JOBS, GateError, latest_run, require_fast_ci, verify_jobs
+from scripts.ci.require_fast_ci import (
+    REQUIRED_JOBS,
+    GateError,
+    TransientApiError,
+    github_api,
+    latest_run,
+    require_fast_ci,
+    verify_jobs,
+)
 from scripts.ci.select_full_ci import COMPONENTS, select_components
 from scripts.performance import select_forward_perf as forward_perf
 from scripts.release import build_manylinux_wheel as manylinux_builder
@@ -744,6 +753,129 @@ def test_fast_prerequisite_api_failure_never_becomes_success():
         _require_fast(api)
 
 
+@pytest.mark.parametrize("failed_read", [1, 2, 3], ids=["list-runs", "read-jobs", "recheck-run"])
+def test_fast_prerequisite_restarts_verification_after_a_transient_read(failed_read):
+    calls = []
+    sleeps = []
+
+    def api(endpoint):
+        kind = "jobs" if "/jobs?" in endpoint else "runs"
+        calls.append(kind)
+        if len(calls) == failed_read:
+            raise TransientApiError("HTTP 503")
+        return [{"jobs": _fast_jobs()}] if kind == "jobs" else [{"workflow_runs": [_fast_run()]}]
+
+    assert _require_fast(api, timeout=20, interval=5, clock=lambda: sum(sleeps), sleep=sleeps.append) == _fast_run()
+    probe = ["runs", "jobs", "runs"]
+    assert calls == probe[:failed_read] + probe
+    assert sleeps == [5]
+
+
+def test_fast_prerequisite_reports_the_last_transient_error_at_the_deadline():
+    sleeps = []
+
+    def api(_):
+        raise TransientApiError("HTTP 503")
+
+    with pytest.raises(GateError, match="HTTP 503") as error:
+        _require_fast(api, timeout=20, interval=15, clock=lambda: sum(sleeps), sleep=sleeps.append)
+    assert "20s" in str(error.value)
+    assert sum(sleeps) == 20
+
+
+def test_fast_prerequisite_rejects_failed_rerun_after_transient_final_recheck():
+    responses = iter(
+        [
+            [{"workflow_runs": [_fast_run()]}],
+            [{"jobs": _fast_jobs()}],
+            TransientApiError("HTTP 503"),
+            [{"workflow_runs": [_fast_run(run_attempt=2, conclusion="failure")]}],
+        ]
+    )
+
+    def api(_):
+        response = next(responses)
+        if isinstance(response, TransientApiError):
+            raise response
+        return response
+
+    with pytest.raises(GateError, match="Latest Fast CI run 10 finished with failure"):
+        _require_fast(api, sleep=lambda _: None)
+
+
+@pytest.mark.parametrize(
+    ("response", "transient"),
+    [
+        ("gh: Service Unavailable (HTTP 503)", True),
+        ("gh: Too Many Requests (HTTP 429)", True),
+        ("gh: API rate limit exceeded (HTTP 403)", True),
+        ("gh: unexpected EOF", True),
+        ("gh: read tcp: connection reset by peer", True),
+        (subprocess.TimeoutExpired("gh", 5), True),
+        ("gh: Resource not accessible by integration (HTTP 403)", False),
+        ("gh: Bad credentials (HTTP 401)", False),
+        ("gh: Not Found (HTTP 404)", False),
+        (
+            subprocess.CompletedProcess(
+                ["gh"], 0, stdout='HTTP/2.0 200 OK\nContent-Type: application/json\n\n{"jobs":'
+            ),
+            False,
+        ),
+        (FileNotFoundError("gh"), False),
+    ],
+)
+def test_fast_prerequisite_classifies_github_api_errors(response, transient):
+    def run(command, **kwargs):
+        assert kwargs["timeout"] == 5
+        if isinstance(response, str):
+            raise subprocess.CalledProcessError(1, command, stderr=response)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    with patch.object(subprocess, "run", run), pytest.raises(GateError) as error:
+        github_api("repos/ai-dynamo/aisim/actions/runs", timeout=5)
+    assert isinstance(error.value, TransientApiError) is transient
+
+
+def test_fast_prerequisite_reads_response_headers_and_json_for_each_page():
+    pages = [{"jobs": _fast_jobs()[:2]}, {"jobs": _fast_jobs()[2:]}]
+    output = "\n".join("HTTP/2.0 200 OK\nContent-Type: application/json\n\n" + json.dumps(page) for page in pages)
+    with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["gh"], 0, stdout=output)) as run:
+        endpoint = "repos/ai-dynamo/aisim/actions/runs/10/jobs"
+        assert github_api(endpoint) == pages
+    assert run.call_args.args[0] == ["gh", "api", "--paginate", "--include", endpoint]
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "stderr"),
+    [
+        ("429 Too Many Requests", "Retry-After: 180", "gh: Too Many Requests (HTTP 429)"),
+        (
+            "403 Forbidden",
+            "X-RateLimit-Remaining: 0\nX-RateLimit-Reset: 1180",
+            "gh: API rate limit exceeded (HTTP 403)",
+        ),
+    ],
+)
+def test_fast_prerequisite_observes_final_page_rate_limit_even_when_it_outlasts_the_gate(status, headers, stderr):
+    output = (
+        'HTTP/2.0 200 OK\nX-RateLimit-Remaining: 15\nX-RateLimit-Reset: 1050\n\n{"workflow_runs": []}\n'
+        f'HTTP/2.0 {status}\n{headers}\n\n{{"message": "rate limited"}}'
+    )
+    failed = subprocess.CalledProcessError(1, ["gh"], output=output, stderr=stderr)
+    sleeps = []
+    with patch("time.time", return_value=1000), patch.object(subprocess, "run", side_effect=failed) as run:
+        with pytest.raises(TransientApiError) as error:
+            github_api("repos/ai-dynamo/aisim/actions/workflows/fast-ci.yml/runs")
+        assert error.value.minimum_wait == 180
+        run.reset_mock()
+        with pytest.raises(GateError):
+            _require_fast(None, timeout=20, interval=5, clock=lambda: sum(sleeps), sleep=sleeps.append)
+        assert run.call_count == 1
+    assert sum(sleeps) <= 20
+
+
 def _run_fast_prerequisite_cli(tmp_path, *, overrides=False, failure=None):
     run = _fast_run(head_branch="codex/manual", event="workflow_dispatch")
     jobs = _fast_jobs()
@@ -755,12 +887,13 @@ def _run_fast_prerequisite_cli(tmp_path, *, overrides=False, failure=None):
     gh.write_text(
         f"#!{sys.executable}\n"
         "import json, os, pathlib, sys\n"
-        "assert sys.argv[1:4] == ['api', '--paginate', '--slurp']\n"
+        "assert sys.argv[1:4] == ['api', '--paginate', '--include']\n"
         "if os.environ['TEST_API_FAILURE'] == 'true': sys.exit(1)\n"
         "data = json.loads(pathlib.Path(os.environ['TEST_API_FIXTURE']).read_text())\n"
         "with open(os.environ['TEST_API_CALLS'], 'a') as stream: stream.write(sys.argv[-1] + '\\n')\n"
-        "print(json.dumps([{'jobs': data['jobs']} if '/jobs?' in sys.argv[-1] "
-        "else {'workflow_runs': [data['run']]}]))\n"
+        "print('HTTP/2.0 200 OK\\nContent-Type: application/json\\n')\n"
+        "print(json.dumps({'jobs': data['jobs']} if '/jobs?' in sys.argv[-1] "
+        "else {'workflow_runs': [data['run']]}))\n"
     )
     gh.chmod(0o755)
     summary = tmp_path / "summary.md"
@@ -1176,6 +1309,24 @@ def test_public_network_jobs_run_on_github_hosted_runners(workflow_name: str, jo
         assert targets == {"amd64": "x86_64-unknown-linux-musl", "arm64": "aarch64-unknown-linux-musl"}
 
 
+def test_rust_feature_modes_downloads_the_configurations_its_tests_read() -> None:
+    # AISim distributes no model configuration and a hosted job receives no secret. The KV-cache
+    # round trip opens no connection, so without this download it has no configuration to read.
+    steps = _workflow("ci.yml")["jobs"]["rust-feature-modes"]["steps"]
+    names = [step.get("name") for step in steps]
+    fetch = names.index("Download the public model configurations the embedded tests read")
+    assert fetch < names.index("Test with Python embedding enabled")
+    command = steps[fetch]["run"].split()
+    assert command[:5] == ["aisim", "data", "fetch", "--category", "model-config"]
+    assert set(command[command.index("--model") + 1].split(",")) == {
+        "MiniMaxAI/MiniMax-M2.5",  # the engine round trips in py.rs and embedded_round_trip.rs
+        "Qwen/Qwen3-0.6B",  # the replay and op-level iteration tests in python.rs
+        "Qwen/Qwen3-32B",  # the KV-cache round trip
+        "Qwen/Qwen3.8-2.4T-A95B-FP8",  # the phase-evidence bridge in python.rs
+        "openai/gpt-oss-20b",  # the decoder that the nested-wrapper KV-cache case wraps
+    }
+
+
 def test_full_ci_owns_migrated_expensive_suites() -> None:
     jobs = _workflow("ci.yml")["jobs"]
 
@@ -1390,7 +1541,9 @@ def test_release_build_reuses_exact_wheel_but_still_builds_and_verifies_crate(tm
         if command[:2] == ("cargo", "package"):
             target = Path(command[command.index("--target-dir") + 1]) / "package"
             target.mkdir(parents=True)
-            (target / f"aisim-core-{version}.crate").write_bytes(b"crate output")
+            with tarfile.open(target / f"aisim-core-{version}.crate", "w:gz") as crate:
+                for name in release_artifacts.LEGAL_FILES:
+                    crate.add(REPOSITORY_ROOT / name, arcname=f"aisim-core-{version}/{name}")
         else:
             assert "build_manylinux_wheel.py" in command[1]
             shutil.copy2(wheel, Path(command[-1]) / wheel.name)
@@ -1403,6 +1556,26 @@ def test_release_build_reuses_exact_wheel_but_still_builds_and_verifies_crate(tm
     assert (output / f"aisim-core-{version}.crate").is_file()
     assert len(calls) == (1 if reuse else 2)
     assert calls[-1][:2] == ("cargo", "package")
+
+
+@pytest.mark.parametrize("failure", ["missing", "duplicate", "symlink", "stale"])
+@pytest.mark.parametrize("name", release_artifacts.LEGAL_FILES)
+def test_crate_requires_one_self_contained_copy_of_each_legal_file(tmp_path, failure, name):
+    path = tmp_path / "aisim-core-0.16.0-dev.20261215.crate"
+    replacement = tmp_path / name
+    if failure == "symlink":
+        replacement.symlink_to(REPOSITORY_ROOT / name)
+    else:
+        replacement.write_text("stale")
+    with tarfile.open(path, "w:gz") as crate:
+        for member in release_artifacts.LEGAL_FILES:
+            target = f"{path.stem}/{member}"
+            if member != name or failure == "duplicate":
+                crate.add(REPOSITORY_ROOT / member, arcname=target)
+            if member == name and failure != "missing":
+                crate.add(replacement, arcname=target)
+    with pytest.raises(ValueError, match=name):
+        release_artifacts._verify_crate_legal_files(path)
 
 
 def test_release_contract_reuses_the_same_source_architecture_wheel():
@@ -1568,7 +1741,9 @@ def test_platform_wheel_build_and_verifiers_cover_collector_payload() -> None:
 
     assert "COPY python/aisim/collector/ /workspace/python/aisim/collector/" in dockerfile
     assert "ln -s ../src" not in dockerfile
-    assert "test -d /workspace/python/aisim/src/aisim_core/model_configs" in dockerfile
+    assert "model_configs" not in dockerfile  # AISim distributes no model configuration
+    assert '"/model_configs/"' in installed_verifier
+    assert "model configuration files must not be packaged" in release_verifier
     assert "test -d /workspace/python/aisim/src/aisim_core/systems" in dockerfile
     assert '"cases/**/*.yaml"' in release_verifier
     assert '"fpm_forward/**/*.py"' in release_verifier
@@ -2674,6 +2849,50 @@ def test_jobs_that_read_operation_data_wait_for_the_single_download() -> None:
     assert "op-latency-data/op-latency-data.tar" in compose["run"]
     assert "op_latency_handoff.py unpack" in compose["run"] and "compose_systems_root.py" in compose["run"]
     assert "op_latency_handoff.py pack" in _run_commands(producer)
+
+
+def test_the_single_download_is_skipped_when_the_revision_is_cached() -> None:
+    """The archive of one dataset revision is the same in every run, so only the first run downloads it."""
+    steps = _workflow("ci.yml")["jobs"]["op-latency-data"]["steps"]
+    position = {
+        "restore": next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/cache/restore@")),
+        "download": next(i for i, s in enumerate(steps) if "op_latency_handoff.py pack" in s.get("run", "")),
+        "save": next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/cache/save@")),
+        "upload": next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/upload-artifact@")),
+    }
+    assert list(position.values()) == sorted(position.values())
+    assert position["restore"] > next(
+        i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/checkout@")
+    )
+    restore, download, save, upload = (steps[position[name]] for name in position)
+
+    # One file moves through all four steps.
+    archive = "${{ runner.temp }}/op-latency-data.tar"
+    assert restore["with"]["path"] == save["with"]["path"] == upload["with"]["path"] == archive
+    assert 'archive="${RUNNER_TEMP}/op-latency-data.tar"' in download["run"]
+
+    # The key changes with the pin and with the code that decides what a download holds, and with nothing else.
+    key = restore["with"]["key"]
+    (pattern,) = re.findall(r"hashFiles\(([^)]*)\)", key)
+    assert [part.strip().strip("'") for part in pattern.split(",")] == [
+        "python/aisim/src/aisim_core/data/**",
+        "scripts/ci/op_latency_handoff.py",
+    ]
+    assert (REPOSITORY_ROOT / "python/aisim/src/aisim_core/data/op_latency_pin.json").is_file()
+    assert (REPOSITORY_ROOT / "python/aisim/src/aisim_core/data/default_systems.py").is_file()
+    assert "restore-keys" not in restore["with"]  # an archive of another revision is never a substitute
+    assert save["with"]["key"] == f"${{{{ steps.{restore['id']}.outputs.cache-primary-key }}}}"
+
+    # A hit skips the download and the save; the artifact is uploaded either way, because the readers need it.
+    miss = f"steps.{restore['id']}.outputs.cache-hit != 'true'"
+    assert download["if"] == save["if"] == miss
+    assert "if" not in upload
+    # The cache is an optimization: when it is unavailable the job downloads, and a failed save loses nothing.
+    assert restore["continue-on-error"] == save["continue-on-error"] == "true"
+    assert "continue-on-error" not in download
+    for step in (restore, save):
+        assert re.search(r"@[0-9a-f]{40}$", step["uses"]), step["uses"]
+    assert restore["uses"].rsplit("@", 1)[1] == save["uses"].rsplit("@", 1)[1]
 
 
 def test_full_ci_aggregate_rejects_missing_selection_output() -> None:
@@ -3792,23 +4011,69 @@ def test_release_qualification_pins_source_and_tooling_across_all_jobs():
     assert "if" not in upload  # Never publish a partially failed qualification.
 
 
-def test_release_probes_restore_the_prepared_wheels_dataset_offline():
-    jobs = _workflow("fpe-release-qualify.yml")["jobs"]
-    prepare = jobs["prepare"]
-    discover = next(s for s in prepare["steps"] if s.get("id") == "discover")
+@pytest.mark.parametrize(
+    "workflow,producer,discovery",
+    [
+        ("fpe-release-qualify.yml", "prepare", "discover"),
+        ("fpe-support-matrix.yml", "discover-shards", "shards"),
+    ],
+)
+def test_fpe_probes_restore_the_prepared_wheels_dataset_offline(workflow, producer, discovery):
+    jobs = _workflow(workflow)["jobs"]
+    prepare = jobs[producer]
+    discover = next(s for s in prepare["steps"] if s.get("id") == discovery)
     upload = next(s for s in prepare["steps"] if s.get("id") == "upload-data")
     assert discover["run"].index("run_release_fpe.py discover") < discover["run"].index("pack --no-download")
-    assert upload["if"] == "steps.discover.outputs.has_dataset == 'true'"
+    assert upload["if"] == f"steps.{discovery}.outputs.has_dataset == 'true'"
+    assert upload["with"]["path"] == "${{ runner.temp }}/op-latency-data.tar"
+    assert "${{ github.run_attempt }}" in upload["with"]["name"]
     assert prepare["outputs"]["op-latency-artifact"] == "${{ steps.upload-data.outputs.artifact-id }}"
 
     steps = jobs["generate"]["steps"]
     restore = next(s for s in steps if "artifact-ids" in s.get("with", {}))
     probe = next(s for s in steps if "run_release_fpe.py probe" in s.get("run", ""))
-    assert restore["with"]["artifact-ids"] == "${{ needs.prepare.outputs.op-latency-artifact }}"
+    artifact = f"needs.{producer}.outputs.op-latency-artifact"
+    assert restore["if"] == f"{artifact} != ''"
+    assert restore["with"]["artifact-ids"] == "${{ " + artifact + " }}"
     assert steps.index(restore) < steps.index(probe)
     assert probe["run"].index("op_latency_handoff.py unpack") < probe["run"].index("run_release_fpe.py probe")
     assert probe["env"]["AISIM_DATA_CACHE"] == discover["env"]["AISIM_DATA_CACHE"]
     assert probe["env"]["AISIM_DATA_OFFLINE"] == "1"
+
+
+@pytest.mark.parametrize("selected_has_pin", [False, True])
+def test_main_fpe_packs_only_when_the_selected_source_has_a_pin(tmp_path, selected_has_pin):
+    steps = _workflow("fpe-support-matrix.yml")["jobs"]["discover-shards"]["steps"]
+    discover = next(step for step in steps if step.get("id") == "shards")
+    # Give the tooling and selected checkouts opposite packaging layouts.
+    selected = tmp_path / "release-source/python/aisim"
+    selected.mkdir(parents=True)
+    pin = (selected if selected_has_pin else tmp_path / "python/aisim") / "src/aisim_core/data/op_latency_pin.json"
+    pin.parent.mkdir(parents=True)
+    pin.write_text("{}")
+
+    scripts = tmp_path / "scripts"
+    (scripts / "fpe").mkdir(parents=True)
+    (scripts / "fpe/run_release_fpe.py").write_text("import sys\nassert sys.argv[1] == 'discover'\n")
+    for name in ("ci", "release"):
+        (scripts / name).symlink_to(REPOSITORY_ROOT / "scripts" / name, target_is_directory=True)
+    cache = tmp_path / "cache"
+    if selected_has_pin:
+        dataset = cache / "ai-dynamo__aisim-data" / "revision"
+        dataset.mkdir(parents=True)
+        (dataset / "table").write_bytes(b"data")
+    output = tmp_path / "output"
+    output.touch()
+    result = subprocess.run(
+        ["sh", "-e", "-c", discover["run"]],
+        cwd=tmp_path,
+        env={**os.environ, "AISIM_DATA_CACHE": str(cache), "GITHUB_OUTPUT": str(output), "RUNNER_TEMP": str(tmp_path)},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "op-latency-data.tar").is_file() == selected_has_pin
+    assert output.read_text().splitlines() == (["has_dataset=true"] if selected_has_pin else [])
 
 
 def test_release_artifact_handoffs_cannot_mix_versions():
@@ -4423,11 +4688,8 @@ def test_nightly_license_baseline_accepts_identical_duplicates(tmp_path):
     assert _nightly_license_report(tmp_path, crates, prior * 2)[1] == []
 
 
-@pytest.mark.parametrize(
-    "bundled",
-    [[], [{"dependency_type": "python", "name": "example", "version": "1.0", "spdx_license": "Apache-2.0"}]],
-)
-def test_nightly_license_inventory_rejects_empty_or_wrong_type_bundled_rows(tmp_path, bundled):
+def test_nightly_license_inventory_rejects_wrong_type_bundled_rows(tmp_path):
+    bundled = [{"dependency_type": "python", "name": "example", "version": "1.0", "spdx_license": "Apache-2.0"}]
     with pytest.raises(SystemExit, match="invalid bundled configuration inventory"):
         _nightly_license_report(tmp_path, [], bundled=bundled)
     assert not (tmp_path / "deps-diff.csv").exists()
@@ -4672,9 +4934,10 @@ def test_nightly_osrb_reports_require_both_architecture_inventories(tmp_path, ar
         _nightly_license_report(tmp_path, [], bundled_arches=arches)
 
 
-def test_nightly_osrb_reports_reject_empty_bundled_inventory(tmp_path):
-    with pytest.raises(SystemExit, match="invalid bundled configuration inventory"):
-        _nightly_license_report(tmp_path, [], bundled=[])
+def test_nightly_osrb_reports_accept_a_wheel_without_bundled_configs(tmp_path):
+    # AISim distributes no model configuration: each architecture's report exists and has no row.
+    inventory, _ = _nightly_license_report(tmp_path, [], bundled=[])
+    assert not [row for row in inventory if row["dependency_type"] == "bundled_model_config"]
 
 
 @pytest.mark.parametrize("package", ["aisim", "aisimulate"])
@@ -4882,7 +5145,10 @@ def test_python_license_gate_checks_target_environment_before_export(
     tmp_path, monkeypatch, capsys, license_result, manifest_selection
 ):
     manifest = tmp_path / "pyproject.toml"
-    manifest.write_text('[project]\ndependencies = ["prettytable>=3", "wcwidth", "aisim-core==1.0"]\n')
+    manifest.write_text(
+        '[project]\ndependencies = ["prettytable>=3", "wcwidth", "aisim-core==1.0"]\n'
+        '[project.optional-dependencies]\nsearch = ["jax"]\ndev = ["aisim[search]", "pytest"]\n'
+    )
     # A historical source needs only its manifest; the policy/tool lives in
     # the workflow checkout. A missing default detects accidental fallback.
     monkeypatch.setattr(
@@ -4898,7 +5164,7 @@ def test_python_license_gate_checks_target_environment_before_export(
         assert command[0] == python
         if command[1:4] == ["-m", "pip", "install"]:
             requirements = Path(command[command.index("-r") + 1]).read_text().splitlines()
-            assert requirements == ["prettytable>=3", "wcwidth"]
+            assert requirements == ["prettytable>=3", "wcwidth", "jax"]
             assert command[-2:] == ["pip-licenses==5.5.5", "setuptools>=84"]
             assert kwargs["check"]
             return SimpleNamespace(returncode=0)

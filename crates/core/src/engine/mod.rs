@@ -50,12 +50,13 @@ pub use common::running_mean::RunningMean;
 pub use common::speculative::normalize_conditional_accept_rates;
 pub use config::{AfdAPoolConfig, AfdEngineConfig, AfdFPoolConfig};
 pub use config::{
-    Backend, EngineConfig, FrontendConfig, FrontendStage, G2Connector, G2Scope, G3OffloadConfig,
-    G3Scope, KvcrConfig, KvcrG3Config, KvcrLocalG2Config, KvcrLocalG2Policy,
-    NativeHostOffloadConfig, NextnAcceptanceSampling, PassLaunchConfig, PreemptionMode,
-    SglangConfig, SglangHiCacheConfig, SglangHiCacheWritePolicy, SglangMambaCacheConfig,
-    SglangSchedulePolicy, SlidingWindowStateConfig, StateCacheConfig, TrtllmCapacityPolicy,
-    TrtllmConfig, WorkerType,
+    AttentionDpBalanceConfig, Backend, EngineConfig, FrontendConfig, FrontendStage, G2Connector,
+    G2Scope, G3OffloadConfig, G3Scope, KvcrConfig, KvcrG3Config, KvcrLocalG2Config,
+    KvcrLocalG2Policy, NativeHostOffloadConfig, NextnAcceptanceSampling, PassLaunchConfig,
+    PreemptionMode, SglangConfig, SglangHiCacheConfig, SglangHiCacheWritePolicy,
+    SglangMambaCacheConfig, SglangSchedulePolicy, SlidingWindowStateConfig, SparseKvOffloadConfig,
+    SpecStateMode, StateCacheConfig, TrtllmCapacityPolicy, TrtllmConfig,
+    TrtllmHybridSnapshotConfig, WorkerType,
 };
 pub(crate) use config::{MAX_PIPELINE_FILL_PASSES, afd_total_gpus};
 pub use external_kv_connector::{KvConnector, KvConnectorConfig};
@@ -77,6 +78,7 @@ pub use protocol::{
     PressureState, Request, StoredBlocks, TtftMilestone,
 };
 pub use runtime::{Engine, EngineFactory};
+pub(crate) use scheduler::RankForwardBatch;
 #[cfg(all(test, feature = "python"))]
 pub(crate) use scheduler::VllmCore;
 #[cfg(feature = "python")]

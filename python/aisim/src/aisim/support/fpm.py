@@ -27,6 +27,9 @@ def fpm_cli_args(
     resume: bool = False,
     checkpoint_dir: str | Path | None = None,
     deployment: FPMDeployment | None = None,
+    bind_hardware: bool = True,
+    hardware_path: Path | None = None,
+    _finalized_source: bool = False,
 ) -> list[str]:
     """The collector command of a request.
 
@@ -66,7 +69,19 @@ def fpm_cli_args(
             "and the collection is held against that probe; set collection.vllm_producer: dynamo, which needs "
             f"{fpm_contract.FPM_DYNAMO_PRODUCER_IMAGE}"
         )
-    runtime_arguments, deployment = runtime_collection_inputs(request, deployment)
+    if hardware_path is None:
+        runtime_arguments, deployment = runtime_collection_inputs(
+            request, deployment, _finalized_source=_finalized_source
+        )
+    else:
+        from .plan import _collection_hardware_spec
+
+        runtime_arguments, deployment = runtime_collection_inputs(
+            request,
+            deployment,
+            system_spec=_collection_hardware_spec(hardware_path, request.identity.gpu),
+            _finalized_source=_finalized_source,
+        )
     scheduler = request.scheduler_limits()
     max_prefill_tokens = scheduler["max_batched_tokens"]
     max_prefill_batch = scheduler["max_sequences"]
@@ -106,6 +121,8 @@ def fpm_cli_args(
         str(root / "systems/data"),
     ]
     command.extend(runtime_arguments)
+    if bind_hardware and request.fpm_profile is not None and request.system_spec is None:
+        command.extend(("--fpm-system-spec", str(hardware_path or root / "systems" / f"{request.identity.gpu}.yaml")))
     if request.identity.framework_version is not None:
         command.extend(("--fpm-backend-version", request.identity.framework_version))
     if request.identity.runtime_framework_version is not None:
@@ -232,7 +249,7 @@ def execution_command(request: SupportRequest, command: list[str]) -> list[str]:
     return command
 
 
-def _resolve_execution(command: list[str]):
+def _resolve_execution(command: list[str], *, preview_request: SupportRequest | None = None):
     """Use the collector's public entry boundary, resolving the plan once."""
     from collector.fpm_forward.cli import _INPUT_ERRORS, _parser
     from collector.fpm_forward.entry import resolve_run_inputs
@@ -249,7 +266,22 @@ def _resolve_execution(command: list[str]):
             sm_version=args.sm,
             model_cases_path=args.model_cases,
         )
-        resolved = resolve_run_inputs(args, case_plan)
+        if preview_request is None:
+            resolved = resolve_run_inputs(args, case_plan, smoke_all_cells=True)
+        else:
+            import yaml
+            from collector.fpm_forward.entry import resolve_preview_inputs
+
+            from .config_profile import packaged_hardware_path
+
+            # Match a newly saved onboarding plan without writing its profile
+            # or hardware files. Existing plans still resolve their saved inputs.
+            resolved = resolve_preview_inputs(
+                args,
+                case_plan,
+                fpm_profile=preview_request.fpm_profile,
+                system_spec=yaml.safe_load(packaged_hardware_path(preview_request.identity.gpu).read_text()),
+            )
     except _INPUT_ERRORS as error:
         parser.error(str(error) + _guided_producer_hint(args, str(error)))
     if args.smoke and args.limit is None:
@@ -353,6 +385,11 @@ def run_fpm(
         report = assess_readiness(request, root, selected_checkpoint)
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0 if report["ready_for_full_collection"] else 1
+    hardware_path = None
+    if execute or resume or (root.exists() and any(root.iterdir())):
+        hardware_path = check_plan(
+            request, root, for_collection=True, checkpoint_dir=selected_checkpoint, smoke=smoke, cell_limit=limit
+        )
     command = execution_command(
         request,
         fpm_cli_args(
@@ -364,6 +401,7 @@ def run_fpm(
             resume=resume,
             checkpoint_dir=checkpoint_dir,
             deployment=deployment,
+            hardware_path=hardware_path,
         ),
     )
     advisory = (
@@ -384,13 +422,16 @@ def run_fpm(
     if not execute:
         if request.system_spec is not None:
             print(EXTERNAL_SYSTEM_COLLECTION, file=sys.stderr)
-        if resume or (root.exists() and any(root.iterdir())):
-            check_plan(request, root)
         if request.fpm_profile is not None and request.system_spec is None:
             # A prediction profile can be valid for historical timings while
             # its precision is incompatible with a new native campaign.
             # External systems require their own launcher, not packaged collector admission.
-            _report_dropped_points(_resolve_execution(command)[1][0])
+            resolved = (
+                _resolve_execution(command, preview_request=request)
+                if hardware_path is None
+                else _resolve_execution(command)
+            )
+            _report_dropped_points(resolved[1][0])
         preview = list(command)
         for index, argument in enumerate(preview):
             if argument.startswith("K8sConfig.extra_env="):
@@ -401,12 +442,27 @@ def run_fpm(
                 )
         print(shlex.join(preview))
         return 0
-    check_plan(request, root)
     from .runtime import runtime_probe_manifest, verify_collection_runtime, verify_runtime_acceptance
 
     verify_runtime_acceptance(request)
     with plan_lock(root):
-        check_plan(request, root)
+        hardware_path = check_plan(
+            request, root, for_collection=True, checkpoint_dir=selected_checkpoint, smoke=smoke, cell_limit=limit
+        )
+        command = execution_command(
+            request,
+            fpm_cli_args(
+                request,
+                output_dir=root,
+                plan_only=False,
+                smoke=smoke,
+                limit=limit,
+                resume=resume,
+                checkpoint_dir=checkpoint_dir,
+                deployment=deployment,
+                hardware_path=hardware_path,
+            ),
+        )
         _check_campaign_outputs(root, smoke=smoke, resume=resume, checkpoint_dir=checkpoint_dir)
         from .collection_readiness import REPORT_FILENAME, assess_readiness, resume_without_workers
 

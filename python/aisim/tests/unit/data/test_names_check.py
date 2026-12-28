@@ -3,6 +3,9 @@
 
 """``check_names``, the library behind ``aisim data validate``: non-canonical names, with the name to use."""
 
+import json
+import shutil
+
 import pytest
 
 from aisim.data_validate import validate_local
@@ -107,6 +110,96 @@ def test_e2e_artifacts_resolve_from_the_dataset_root_whatever_is_checked(tmp_pat
     findings, errors = check_names(target)
     assert errors == []
     assert {(f.finding.kind, f.finding.value) for f in findings} == {("hardware", "B300")}
+
+
+@pytest.mark.parametrize("missing_sibling", [False, True])
+def test_rejected_child_artifact_does_not_fall_back_to_matching_parent(tmp_path, missing_sibling):
+    relative = _e2e(tmp_path, prefix="data")
+    child = tmp_path / "nested"
+    shutil.copytree(tmp_path / "data", child / "data")
+    artifacts = json.loads((child / relative).read_text())["artifacts"]
+    if missing_sibling:
+        (child / artifacts[0]["path"]).unlink()
+    artifact = artifacts[-1]["path"]
+    (child / artifact).unlink()
+    (child / artifact).symlink_to(tmp_path / artifact)
+
+    findings, errors = check_names(child)
+    assert not findings
+    assert len(errors) == 1 and f"symlink in dataset path: {artifact}" in errors[0]
+    assert not validate_local(child / relative)["ok"]
+
+
+@pytest.mark.parametrize("decoder_limit", [False, True])
+def test_deep_catalog_returns_a_manifest_error(tmp_path, monkeypatch, decoder_limit):
+    from aisim_core.data import hygiene
+
+    relative = _e2e(tmp_path, prefix="data")
+    path = tmp_path / relative
+    manifest = json.loads(path.read_text())
+    manifest["artifacts"][0]["path"] = "data/requests.parquet"
+    path.write_text(json.dumps(manifest))
+    catalog = tmp_path / "catalog/dataset.json"
+    catalog.parent.mkdir()
+    catalog.write_text("[" * 2000 + "]" * 2000)
+
+    # The C decoder's nesting limit varies across Python builds.
+    if decoder_limit:
+
+        def reject_nested(data):
+            assert data == catalog.read_bytes()
+            raise RecursionError("maximum recursion depth exceeded")
+
+        monkeypatch.setattr(hygiene, "json_sidecar_value", reject_nested)
+
+    findings, errors = check_names(tmp_path)
+    assert not findings
+    assert len(errors) == 1 and errors[0].startswith(relative)
+    if decoder_limit:
+        assert "catalog/dataset.json" in errors[0]
+    assert not validate_local(path)["ok"]
+
+
+@pytest.mark.parametrize("logical", [False, True])
+@pytest.mark.parametrize("scope", ["root", "category-directory", "manifest-file"])
+def test_moved_e2e_artifacts_use_catalog_resolution(tmp_path, logical, scope):
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.e2e import load_e2e
+    from aisim_core.data.mirror import validate_tree
+    from aisim_core.data.promote import register_manifests
+    from aisim_core.data.schemas import write_snapshots
+    from tests.unit.data.test_fetch import _artifact_json
+
+    relative = _e2e(tmp_path, prefix="data")
+    path = tmp_path / relative
+    manifest = json.loads(path.read_text())
+    for artifact in manifest["artifacts"]:
+        source = tmp_path / artifact["path"]
+        physical = "data/fpm/" + source.name
+        (tmp_path / physical).parent.mkdir(parents=True, exist_ok=True)
+        source.rename(tmp_path / physical)
+        artifact["path"] = physical.replace("data/fpm/", "data/", 1) if logical else physical
+    path.write_text(json.dumps(manifest))
+    register_manifests(tmp_path, [relative], "org/dataset")
+    dataset_path = tmp_path / "catalog/dataset.json"
+    dataset = json.loads(dataset_path.read_text())
+    index = json.dumps({"schema_version": "aisim-category-index/v1", "category": "fpm", "entries": []}).encode()
+    (tmp_path / "catalog/fpm.json").write_bytes(index)
+    dataset["categories"]["fpm"] = {
+        "root": "data/fpm", "layout": "category",
+        "index": _artifact_json("index", "catalog/fpm.json", index, format="json", schema="aisim-category-index/v1"),
+    }  # fmt: skip
+    dataset_path.write_text(json.dumps(dataset))
+    build_catalog(tmp_path)
+    write_snapshots(tmp_path / "catalog/schemas")
+
+    report = validate_tree(tmp_path, repo="org/dataset", profile="public")
+    assert report.ok, report.errors
+    assert len(load_e2e(tmp_path, relative).observations) == 1
+    target = {"root": tmp_path, "category-directory": path.parent, "manifest-file": path}[scope]
+    assert check_names(target) == ([], [])
+    local = validate_local(target)
+    assert local["ok"], local
 
 
 def test_a_truncated_manifest_in_a_directory_is_an_error_like_the_file_checked_directly(tmp_path):

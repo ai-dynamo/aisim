@@ -169,10 +169,11 @@ separate model rows even when all geometry fields are identical.
 vllm_xpu's own policy). A mode an SM or one backend cannot run is an entry in
 `collector/skips.py`.
 
-Artifact-keyed vLLM MoE rows also require a checked-in
-`src/aisim_core/model_configs/<org>--<model>_config.json`. The collector
-uses that local structural config to reproduce serving routing without a Hub
-download.
+Artifact-keyed vLLM MoE rows also require the model's `config.json`: the copy
+restored to `src/aisim_core/model_configs/<org>--<model>_config.json`, or the
+one `aisim data fetch --category model-config` downloaded. The collector uses
+that local structural config to reproduce serving routing without a Hub
+download of its own.
 
 When frameworks invoke different routed-expert geometry for the same artifact
 (vLLM routes Nemotron-H experts through a latent width), declare one row per
@@ -190,8 +191,10 @@ into `compute_scale`).
 ## Skipped Cases
 
 `collector/skips.py` is the one place that keeps cases out of a collection.
-Each entry names what it skips (`backend`, `op`, `sm`, `model`, `dtype` or any
-case field), and the comment above it says why:
+Each entry names what it skips (`backend`, `op`, `sm`, `system`, `model`, `dtype`
+or any case field), and the comment above it says why. `system` names an XPU
+run's `--gpu` system (such as `b60`), since XPU has no SM; it never combines with
+`sm` or `sm_except`:
 
 ```python
 # SGLang: the collector times fp8_block GEMMs through DeepGEMM, which has no

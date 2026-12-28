@@ -10,7 +10,7 @@ schema-v8 FPM component energy. Unified prediction and recommendation display
 `power_w` and `power_coverage`. Use `predict --detail energy` for the
 breakdown. Combined EPD power remains unavailable.
 
-SDK static, aggregate, and disaggregated results use the same 90% coverage
+SDK static and aggregate results use the same 90% coverage
 threshold. For mixed FPM, measured prefill energy
 is retained and decode marginal energy subtracts the measured KV-floor
 baseline. A marginal with zero latency or missing target or floor power
@@ -45,17 +45,15 @@ waits for 10 ms. With `wait_power_w: 60`, step power is
 400 W/GPU with 100% active coverage.
 
 FPM v6/v7 have no row-power evidence. FPM watts are withheld for speculative
-schemes, models with encoder operations, and language-only EPD workers. The
-legacy disaggregated result withholds watts when either worker withholds them.
+schemes, models with encoder operations, and language-only EPD workers.
 Missing `power_w` keys, explicit `None`, and NaN all mean withheld worker power.
-This also applies to SDK E+agg and E+P+D sweeps and single-point `Task` rows:
-the encoder overlay preserves `power_w: None` when any language worker lacks
+This also applies to the analytical encoder overlay:
+it preserves `power_w: None` when any language worker lacks
 power, without changing latency or throughput. An omitted overlay power
-argument is withheld as well. Sweep rows without a coverage field also withhold
+argument is withheld as well. Rows without a coverage field also withhold
 watts when encoder coverage is below 1.0 or unavailable. Explicit zero worker
 watts remain numeric during composition; absence is never replaced with zero.
-`Task.run_single_agg()` and `Task.run_single_disagg()` include `power_coverage`.
-Raw SDK summaries expose it through `get_power_data_coverage()`. Below
+Raw SDK summaries expose coverage through `get_power_data_coverage()`. Below
 the gate, available operation energy remains accessible for diagnostics.
 Mixed-step watts are **unqualified** until the measured mixed-step campaign
 passes. The result uses the standard power fields.
@@ -252,15 +250,16 @@ This section describes where that power is published.
 ### Supported paths
 
 Numeric FPM watts come from non-speculative `fpm_interpolation` with the SOL
-or direct method over a schema-8 vLLM self-benchmark table, on these paths:
+or direct method over a schema-8 power table. Sources include the vLLM
+self-benchmark and the opt-in stock SGLang 0.5.23 eager dense TP2/DP1
+collector points under the `sglbench_single_sample_power_window_v1` policy.
+Numeric power is available on these paths:
 
 - native Replay and unified `aisim predict` and `aisim recommend`, including
   attention-DP configurations;
-- the SDK `InferenceSession.run_static` (`static`, `static_ctx`,
-  `static_gen`), `InferenceSession.run_agg` and
-  `DisaggInferenceSession.run_disagg`;
-- the aggregated and disaggregated rows of SDK `Task` sweeps, all without
-  `enable_epd` (EPD rows are [withheld](#withheld-or-unsupported)).
+- the SDK backend methods `run_static` (`static`, `static_ctx`,
+  `static_gen`) and `run_agg`, except for `language_only` (EPD) workers,
+  which are [withheld](#withheld-or-unsupported).
 
 An aggregated run combines mixed steps with pure-decode steps. Non-speculative
 mixed steps retain measured prefill energy and subtract measured KV-floor
@@ -274,15 +273,12 @@ without power contributes `E_i = 0` and is uncovered. Every step of a static
 decode trajectory counts as its own query, weighted by its repeat count, so
 coverage is the latency share of the queries that touched only powered rows.
 The [coverage](#operation-evidence-and-coverage) formulas above apply
-unchanged. A disaggregated row weights each worker's watts by its time:
-`(prefill_power_w * ttft + decode_power_w * decode_ms) / (ttft + decode_ms)`,
-with `decode_ms = tpot * (osl - 1)`.
+unchanged.
 
 The SDK applies the 0.9 [publication gate](#publication-gate) to FPM models
 itself, so every direct SDK caller sees the same result: below
 the gate, `power_w` and the context, generation and end-to-end power getters
 return `None`, while latency, energy and the true coverage stay available.
-A disaggregated row has no watts when either worker withheld its own.
 Op-level SDK outputs are not gated and keep their raw watts and coverage.
 
 Coverage depends on the context length per request. Decode points below
@@ -418,11 +414,10 @@ These report no numeric FPM watts in V1. Latency is unaffected.
 | Draft-scheme FPM (FPM target with operation-level draft, such as EAGLE-3) | Watts withheld pending qualification. |
 | Speculative Option 1 (`draft_length`) and Option 2 (measured SD-round tables) | Latency-only. |
 | A multimodal model with `fpm_interpolation.text_only` | Watts withheld whenever the model has encoder operations, including runs without images and the decode worker of a disaggregated run. |
-| EPD (`enable_epd`) with FPM language-model workers (`language_only`) | Watts withheld in E+agg (aggregate rule) and E+P+D, single point and sweep, because the row would mix op-level encoder energy with FPM energy. Single-point rows keep the true coverage. |
+| EPD with FPM language-model workers (`language_only`) | Watts withheld, because the deployment would mix op-level encoder energy with FPM energy. |
 | Schema-6 and 7 tables, including every table published before schema 8 | `power_w: null`. |
-| GLM-5.3-Flash native-median, SGLang native-FPM and native-CUDA (`model_step_cuda`) tables, including the CUDA-timed vLLM self-benchmark policy `vllm_selfbench_ar_model_step_cuda_v1` | Latency-only. V1 covers the vLLM self-benchmark's schema-8 power-window policy only. |
+| GLM-5.3-Flash native-median, SGLang native-FPM metrics client and native-CUDA (`model_step_cuda`) tables, including the CUDA-timed vLLM self-benchmark policy `vllm_selfbench_ar_model_step_cuda_v1` | Latency-only. V1 covers the vLLM self-benchmark's schema-8 power-window policy only. |
 | DeepSeek-V4.1 real-KV and GLM-5.3-Flash prefix-seed adapter cells | Collected without a power window. |
-| SGLang self-benchmark cells (`--backend sglang`) | Collected without a power window; the launcher has none. |
 | Decode points of hybrid, sliding-window and Mamba KV-warmup shadow layouts | Power unavailable per point. |
 
 ### Collection requirement
@@ -452,11 +447,8 @@ a GPU-timed table (vLLM 0.35.0 and later) is latency-only by its measurement
 policy, and a host-clock table is a schema-7 pair. See
 [vLLM producers](fpm-self-service/implementation.md#vllm-producers).
 
-An SGLang plan (`--backend sglang`) measures no power, because its launcher
-has no power window. The option is off by default for this backend,
-`--no-fpm-measure-power` changes nothing, and `--fpm-measure-power` is
-refused when the plan is made. The rows of an SGLang table carry no
-`power_w`; see the
+SGLang power collection is off by default. Use `--fpm-measure-power`
+with the SGLang 0.5.23 eager TP2 pilot points described in the
 [collector README](../../python/aisim/collector/README.md).
 
 An archived latency-only campaign has power disabled, including when its
@@ -481,11 +473,8 @@ not accuracy:
   schema-8 tables give `None` with unchanged latency; that unpowered low-KV
   decode rows remove exactly their queries' latency from coverage; that Replay,
   `predict` and `recommend` publish power from fully powered schema-8 tables;
-  that restored fitted roles remain unsupported; that a draft-scheme static
-  `cli estimate` withholds watts at full coverage; that aggregate sweeps
-  publish watts only at 0.9 coverage, retaining mixed-step energy, and
-  none under a draft scheme; and that disaggregated sweep rows weight each
-  worker's watts by its time.
+  that restored fitted roles remain unsupported; and that a draft-scheme static
+  estimate withholds watts at full coverage.
 - In [`test_fpm_forward.py`](../../python/aisim/tests/unit/sdk/test_fpm_forward.py),
   `TestFPMPowerPublication` checks each publication gate, and
   `TestFPMStaticPowerCoverage` checks per-query coverage of static decode

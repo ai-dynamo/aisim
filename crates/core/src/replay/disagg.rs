@@ -22,7 +22,7 @@ pub(super) use super::components::ReplayMode;
 use super::components::TrafficStats;
 use super::components::{
     AdmissionEvent, AdmissionQueue, DetokenizationStage, EngineComponent, EngineEffects,
-    EnginePassMode, PassReceipt, ReplayAdmissionMetadata, ReplayEngineObservation,
+    EnginePassMode, PassPosition, PassReceipt, ReplayAdmissionMetadata, ReplayEngineObservation,
     TokenizationLatency, TokenizationStage, TrafficAccumulators,
 };
 #[cfg(test)]
@@ -51,9 +51,9 @@ use super::scaling::{LatestFpmBuffer, ReplayScalingPolicy, ReplayScalingSnapshot
 use super::state::DisaggRequestSnapshot;
 use super::state::{DisaggPhase, DisaggRequestState};
 use super::telemetry::{
-    ReplaySchedulerIntervalMetrics, ReplayTelemetryCaptureSink, ReplayTelemetryHostCache,
-    ReplayTelemetryObserver, ReplayTelemetryRuntime, ReplayTelemetrySampleKind,
-    ReplayTelemetrySnapshot, ReplayTrafficMetricsSnapshot, RunningSessions,
+    ReplayTelemetryCaptureSink, ReplayTelemetryHostCache, ReplayTelemetryObserver,
+    ReplayTelemetryRuntime, ReplayTelemetrySampleKind, ReplayTelemetrySnapshot,
+    ReplayTrafficMetricsSnapshot, RunningSessions,
 };
 use crate::replay::handoff::{
     HandoffAction, HandoffActionOutcome, HandoffCompletion, HandoffFact, HandoffId, HandoffOrder,
@@ -285,7 +285,7 @@ impl DisaggActionQueues {
 }
 
 struct DisaggFlowState {
-    requests: HashMap<Uuid, DisaggRequestState>,
+    requests: FxHashMap<Uuid, DisaggRequestState>,
     requests_by_handoff: HashMap<HandoffId, Uuid>,
     next_handoff_ordinal: u128,
     handoff_order: HandoffOrder,
@@ -444,7 +444,7 @@ impl DisaggFlowState {
         capture_conformance: bool,
     ) -> Self {
         Self {
-            requests: HashMap::new(),
+            requests: FxHashMap::default(),
             requests_by_handoff: HashMap::new(),
             next_handoff_ordinal: 1,
             handoff_order,
@@ -2599,8 +2599,9 @@ where
             .telemetry
             .as_ref()
             .and_then(|_| self.decode_engine.rank_identity(rank_id));
+        let mut position = PassPosition::default();
         for signal in output_signals {
-            let received_ms = receipt.received_ms(signal.uuid);
+            let received_ms = receipt.received_ms(position.of(signal.uuid));
             self.process_decode_signal(rank, signal, received_ms)?;
         }
         self.process_lifecycle_events(lifecycle_events)?;
@@ -2629,9 +2630,11 @@ where
         // A request's consecutive signals in one pass are one output.
         let outputs = signals
             .chunk_by(|left, right| left.uuid == right.uuid)
-            .filter(|output| !output.iter().any(|signal| signal.rejected))
-            .map(|output| output[0].uuid);
-        detokenization.receive_pass(worker_id, self.now_ms, outputs)
+            .map(|output| (output[0].uuid, !output.iter().any(|signal| signal.rejected)));
+        let requests = &self.flow.requests;
+        detokenization.receive_pass(worker_id, self.now_ms, outputs, |uuid| {
+            detokenizer_of(requests, uuid)
+        })
     }
 
     /// Record every response the client has received by now and hand its
@@ -2862,6 +2865,14 @@ where
             placement_session_id,
             registered,
         )?;
+        if let Some(server) = self
+            .detokenization
+            .as_mut()
+            .and_then(|detokenization| detokenization.assign_server(authored_request_id.as_deref()))
+            && let Some(state) = self.flow.requests.get_mut(&uuid)
+        {
+            state.detokenizer = server;
+        }
         if synthetic_session_id {
             self.collector.mark_synthetic_session(uuid);
         }
@@ -3380,39 +3391,17 @@ where
         };
         let sample_ordinal = telemetry.next_sample_ordinal();
         let interval_start_ms = telemetry.interval_start_ms();
-        let (
-            prefill_scheduler_metrics,
-            prefill_interval_metrics,
-            prefill_rank_intervals,
-            decode_scheduler_metrics,
-            decode_interval_metrics,
-            decode_rank_intervals,
-            traffic,
-        ) = match kind {
+        let (prefill, decode, traffic) = match kind {
             ReplayTelemetrySampleKind::Baseline => (
-                self.prefill_engine.telemetry_gauges_snapshot(),
-                ReplaySchedulerIntervalMetrics::default(),
-                Vec::new(),
-                self.decode_engine.telemetry_gauges_snapshot(),
-                ReplaySchedulerIntervalMetrics::default(),
-                Vec::new(),
+                self.prefill_engine.telemetry_baseline_snapshot(),
+                self.decode_engine.telemetry_baseline_snapshot(),
                 ReplayTrafficMetricsSnapshot::default(),
             ),
-            ReplayTelemetrySampleKind::Periodic | ReplayTelemetrySampleKind::Final => {
-                let (prefill_gauges, prefill_interval, prefill_rank_intervals) =
-                    self.prefill_engine.take_telemetry_snapshot()?;
-                let (decode_gauges, decode_interval, decode_rank_intervals) =
-                    self.decode_engine.take_telemetry_snapshot()?;
-                (
-                    prefill_gauges,
-                    prefill_interval,
-                    prefill_rank_intervals,
-                    decode_gauges,
-                    decode_interval,
-                    decode_rank_intervals,
-                    self.traffic.drain_telemetry(self.now_ms),
-                )
-            }
+            ReplayTelemetrySampleKind::Periodic | ReplayTelemetrySampleKind::Final => (
+                self.prefill_engine.take_telemetry_snapshot()?,
+                self.decode_engine.take_telemetry_snapshot()?,
+                self.traffic.drain_telemetry(self.now_ms),
+            ),
         };
         let mut host_caches: Vec<_> = self
             .prefill_engine
@@ -3454,12 +3443,14 @@ where
             interval_start_ms,
             sampled_at_ms: self.now_ms,
             traffic,
-            prefill_scheduler_metrics,
-            decode_scheduler_metrics,
-            prefill_interval_metrics,
-            decode_interval_metrics,
-            prefill_rank_intervals,
-            decode_rank_intervals,
+            prefill_scheduler_metrics: prefill.gauges,
+            decode_scheduler_metrics: decode.gauges,
+            prefill_interval_metrics: prefill.interval,
+            decode_interval_metrics: decode.interval,
+            prefill_rank_intervals: prefill.rank_intervals,
+            decode_rank_intervals: decode.rank_intervals,
+            prefill_forward_batches: prefill.forward_batches,
+            decode_forward_batches: decode.forward_batches,
             router_pending_prefill_requests: self.prefill_placement.pending_count(),
             router_pending_decode_requests: self.decode_placement.pending_count(),
             active_prefill_ids: self.prefill_engine.active_group_ids(),
@@ -4413,6 +4404,11 @@ where
         conformance.validate()?;
         Ok(conformance)
     }
+}
+
+/// The detokenizer server an active request was assigned when it arrived.
+fn detokenizer_of(requests: &FxHashMap<Uuid, DisaggRequestState>, uuid: Uuid) -> u32 {
+    requests.get(&uuid).map_or(0, |state| state.detokenizer)
 }
 
 fn command_cleanup_outcome(result: CommandResult) -> Result<HandoffActionOutcome> {

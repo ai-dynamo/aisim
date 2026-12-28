@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import itertools
 import json
 import logging
 from collections import Counter, defaultdict
@@ -78,7 +79,12 @@ from collector.case_generator import (
     without_models,
 )
 from collector.coverage import includes_long_context, long_context_coverage, long_context_points
-from collector.helper import _AIC_MODEL_CONFIG_DIR
+from collector.helper import (
+    _AIC_MODEL_CONFIG_DIR,
+    MODEL_CONFIG_FETCH_HINT,
+    missing_model_configs,
+    model_config_path,
+)
 
 # Plan logs go to the collector log, never stdout: --plan-only prints JSON there.
 logger = logging.getLogger(__name__)
@@ -687,15 +693,36 @@ class DeepepCase(NamedTuple):
     __str__ = __repr__ = _list_form
 
 
+_MODEL_MANIFEST = Path(__file__).resolve().parents[1] / "src" / "aisim_core" / "data" / "hf_model_manifest.json"
+
+
+@functools.cache
+def _manifest_models() -> frozenset[str]:
+    """The models whose configuration ``aisim data fetch --category model-config`` downloads: the SDK's manifest.
+
+    Read from this checkout's file, not through the SDK: a framework image may hold no AISim install, or one
+    built from another commit, and a plan depends on the checkout alone.
+    """
+    return frozenset(json.loads(_MODEL_MANIFEST.read_text(encoding="utf-8"))["models"])
+
+
 def _expand_deepep() -> list[DeepepCase]:
-    """Every distinct ``(hidden_size, num_experts, topk)`` among the packaged MoE model configs, in order.
+    """Every distinct ``(hidden_size, num_experts, topk)`` among the supported MoE model configs, in order.
+
+    AISim distributes no model configuration, so each one is a copy restored into the checkout or the download
+    of a model in the manifest. A plan that lacked one of the manifest's models would lose its shape without a
+    trace, so a missing one raises.
 
     Field names differ across DeepSeek, Qwen, Llama, MiniMax and gpt-oss
     configs; VL models nest the language config under ``text_config``.
     """
+    paths = set(Path(_AIC_MODEL_CONFIG_DIR).glob("*_config.json"))
+    listed = {model: Path(model_config_path(model, directory=_AIC_MODEL_CONFIG_DIR)) for model in _manifest_models()}
+    if missing := [model for model, path in listed.items() if not path.exists()]:
+        raise missing_model_configs(missing, _AIC_MODEL_CONFIG_DIR)
     shapes = set()
-    for path in Path(_AIC_MODEL_CONFIG_DIR).glob("*_config.json"):
-        # A packaged config that does not parse is a packaging error, not a shape to skip.
+    for path in sorted(paths | set(listed.values())):
+        # A config that does not parse is an error, not a shape to skip.
         config = json.loads(path.read_text())
         text = config.get("text_config") or {}
         num_experts = (
@@ -882,6 +909,183 @@ def _expand_kda() -> list[KdaCase]:
         )
         for case in get_common_kda_test_cases()
     ]
+
+
+class GdpCase(NamedTuple):
+    phase: str
+    batch_size: int
+    seq_len: int
+    verify_width: int
+    write_intermediate_state: bool
+    d_model: int
+    d_conv: int
+    num_heads: int
+    num_groups: int
+    head_v_dim: int
+    head_k_dim: int
+    num_householder: int
+    model_name: str
+
+    __str__ = __repr__ = _list_form
+
+
+def _expand_gdp() -> list[GdpCase]:
+    sweep = get_base_common_case_values("gdp")
+    cases = []
+    for model in _model_case_values("gdp"):
+        for tp in model["tensor_parallel_sizes"]:
+            geometry = (
+                model["d_model"],
+                model["d_conv"],
+                model["num_heads"] // tp,
+                model["num_groups"] // tp,
+                model["head_v_dim"],
+                model["head_k_dim"],
+                model["num_householder"],
+                model["model_path"],
+            )
+            for batch, seq in itertools.product(sweep["context_batch_sizes"], sweep["context_sequence_lengths"]):
+                cases.append(GdpCase("context", batch, seq, 0, False, *geometry))
+            for batch in sweep["generation_batch_sizes"]:
+                cases.append(GdpCase("generation", batch, 1, 1, False, *geometry))
+            for batch, width, write in itertools.product(
+                sweep["verify_batch_sizes"], sweep["verify_widths"], sweep["write_intermediate_states"]
+            ):
+                if write is not True:
+                    raise ValueError("GDP verify requires intermediate-state writes in TensorRT-LLM")
+                cases.append(GdpCase("verify", batch, width, width, write, *geometry))
+    return cases
+
+
+def _gdp_dispatch(case: GdpCase, _sm: int | None) -> tuple[str, str]:
+    if case.phase == "context":
+        return "causal_conv1d_fwd", "gdp_recurrent"
+    return "causal_conv1d_update", "gdp_decode"
+
+
+def _append_runner(case, _sm: int | None, runner: str | None) -> list[list]:
+    return [[*case, runner]]
+
+
+class NvsaCase(NamedTuple):
+    phase: str
+    architecture: str
+    kv_cache_dtype: str
+    fmha_quant_mode: str
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    index_n_heads: int
+    index_kv_heads: int
+    index_head_dim: int
+    index_topk: int
+    verify_width: int
+    batch_size: int
+    seq_len: int
+    prefix: int
+    model_name: str
+
+    __str__ = __repr__ = _list_form
+
+
+def _expand_nvsa(phase: str) -> list[NvsaCase]:
+    sweep = get_base_common_case_values("nvsa")
+    cases = []
+    for model in _model_case_values("nvsa"):
+        for tp, kv_dtype, fmha, width in itertools.product(
+            model["tensor_parallel_sizes"],
+            model["kv_cache_dtypes"],
+            model["fmha_quant_modes"],
+            model["context_verify_widths"] if phase == "context" else model["verify_widths"],
+        ):
+            shape = (
+                phase,
+                model["architecture"],
+                kv_dtype,
+                fmha,
+                model["num_heads"] // tp,
+                model["num_kv_heads"],
+                model["head_dim"],
+                model["index_n_heads"],
+                model["index_kv_heads"],
+                model["index_head_dim"],
+                model["index_topk"],
+                width,
+            )
+            batches = sweep[f"{phase}_batch_sizes"]
+            prefixes = sweep["prefixes"] if phase == "context" else [0]
+            for batch, seq, prefix in itertools.product(batches, sweep["seq_lens"], prefixes):
+                if phase == "context" and batch * seq > sweep["max_context_tokens"]:
+                    continue
+                cases.append(NvsaCase(*shape, batch, seq, prefix, model["model_path"]))
+    return cases
+
+
+class ShortcutMoeCase(NamedTuple):
+    moe_dtype: str
+    num_tokens: int
+    hidden_size: int
+    inter_size: int
+    topk: int
+    num_experts: int
+    moe_tp_size: int
+    moe_ep_size: int
+    distribution: str
+    power_law_alpha: float
+    model_name: str
+
+    __str__ = __repr__ = _list_form
+
+
+def _expand_shortcut_moe() -> list[ShortcutMoeCase]:
+    sweep = get_base_common_case_values("moe")
+    cases = []
+    for model in _model_case_values("nemotron_shortcut_moe"):
+        for dtype, tp, ep, dist, tokens in itertools.product(
+            model["quantization_modes"],
+            sweep["tensor_parallel_sizes"],
+            sweep["expert_parallel_sizes"],
+            sweep["token_expert_distributions"],
+            sweep["token_counts"],
+        ):
+            if tp * ep not in sweep["gpu_counts"] or model["num_experts"] % ep or model["inter_size"] % tp:
+                continue
+            cases.append(
+                ShortcutMoeCase(
+                    dtype,
+                    tokens,
+                    model["hidden_size"],
+                    model["inter_size"],
+                    model["topk"],
+                    model["num_experts"],
+                    tp,
+                    ep,
+                    dist["name"],
+                    dist.get("power_law_alpha", 0.0),
+                    model["model_path"],
+                )
+            )
+    return cases
+
+
+def _shortcut_moe_dispatch(case: ShortcutMoeCase, _sm: int | None) -> str | tuple[str, str]:
+    if case.moe_dtype == "nvfp4":
+        # TODO(trtllm-tolist-fix): once TRT-LLM merges fused variable-M NVFP4 MoE, emit the single fused kernel_source
+        # (or version-gate it) instead of splitting eager/graph masked lanes.
+        return "flashinfer_masked_nvfp4_eager", "flashinfer_masked_nvfp4_graph"
+    return "torch_grouped_mm_bf16"
+
+
+def _shortcut_moe_batch_rows(runs: list[_Run], _sm: int | None) -> list[tuple[object, tuple]]:
+    groups = defaultdict(list)
+    for run in runs:
+        groups[(run.case._replace(num_tokens=0), run.dispatch)].append(run)
+    result = []
+    for (shape, dispatch), members in groups.items():
+        tokens = sorted((run.case.num_tokens for run in members), reverse=True)
+        row = [shape.moe_dtype, tokens, *shape[2:], dispatch]
+        result.append((row, tuple(members)))
+    return result
 
 
 class Mamba2Case(NamedTuple):
@@ -1198,16 +1402,17 @@ def _mla_module_plan(phase: str) -> OpPlan:
 def _packaged_config(model_path: str, kind: str = "config") -> dict:
     """A checkpoint's packaged config.json (kind "config") or hf_quant_config.json.
 
-    Every planned model ships its config.json; a missing one is a packaging
-    error and raises, since the plan would otherwise read every field as
-    absent and queue a different case set. hf_quant_config.json ships for
+    Every planned model has its config.json, packaged or, for a model AISim
+    does not distribute, restored or downloaded (:func:`model_config_path`).
+    A missing one raises, since the plan would otherwise read every field as
+    absent and queue a different case set. hf_quant_config.json exists for
     ModelOpt checkpoints only, so a missing one is {}.
     """
-    path = Path(_AIC_MODEL_CONFIG_DIR) / f"{model_path.replace('/', '--')}_{kind}.json"
+    path = Path(model_config_path(model_path, kind, directory=_AIC_MODEL_CONFIG_DIR))
     if path.exists():
         return json.loads(path.read_text())
     if kind == "config":
-        raise FileNotFoundError(f"{model_path} has no packaged config.json: expected {path}")
+        raise FileNotFoundError(f"{model_path} has no packaged config.json: expected {path}. {MODEL_CONFIG_FETCH_HINT}")
     return {}
 
 
@@ -2199,6 +2404,27 @@ class AttentionCase(NamedTuple):
         return self.num_heads // self.num_kv_heads
 
 
+class XpuAttentionCase(NamedTuple):
+    """Positional XPU worker arguments, including the sink flag used for skip matching."""
+
+    batch_size: int
+    input_len: int
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    use_fp8_kv_cache: bool
+    is_context_phase: bool
+    window_size: int
+    has_sink: bool
+
+    __str__ = __repr__ = _list_form
+
+    @property
+    def q_per_kv(self) -> int:
+        """Query heads per KV head."""
+        return self.num_heads // self.num_kv_heads
+
+
 def _attention_points(sweep: dict, phase: str, num_heads: int, num_kv_heads: int, head_dim: int) -> list:
     """The (batch, length) points of one shape under the sweep's budgets, in run order."""
     batch_sizes = [int(value) for value in sweep["batch_sizes"]]
@@ -2457,6 +2683,34 @@ def _attention_plan(phase: str) -> OpPlan:
 
 
 OP_PLANS: dict[str, OpPlan] = {
+    "gdp": OpPlan(
+        GdpCase,
+        _expand_gdp,
+        dtype_field=(),
+        group_fields=GdpCase._fields,
+        dispatch={"trtllm": _gdp_dispatch},
+        rows={"trtllm": _append_runner},
+    ),
+    "nvsa_context_module": OpPlan(
+        NvsaCase,
+        lambda: _expand_nvsa("context"),
+        dtype_field=("kv_cache_dtype", "fmha_quant_mode"),
+        group_fields=NvsaCase._fields,
+    ),
+    "nvsa_generation_module": OpPlan(
+        NvsaCase,
+        lambda: _expand_nvsa("generation"),
+        dtype_field=("kv_cache_dtype", "fmha_quant_mode"),
+        group_fields=NvsaCase._fields,
+    ),
+    "nemotron_shortcut_moe": OpPlan(
+        ShortcutMoeCase,
+        _expand_shortcut_moe,
+        dtype_field="moe_dtype",
+        group_fields=ShortcutMoeCase._fields,
+        dispatch={"trtllm": _shortcut_moe_dispatch},
+        batch_rows={"trtllm": _shortcut_moe_batch_rows},
+    ),
     "gemm": OpPlan(GemmCase, _expand_gemm, dtype_field="gemm_type", group_fields=("gemm_type", "n", "k")),
     "attention_context": _attention_plan("context"),
     "attention_generation": _attention_plan("generation"),

@@ -657,10 +657,15 @@ def test_the_node_size_of_a_plan_is_the_one_the_generator_reads(tmp_path):
     assert (sized["h200_sxm"], sized["gb200"]) == (8, 4)
     for system, per_node in sized.items():
         assert planner._gpus_per_node(system) == _get_system_config(system)["gpus_per_node"] == per_node, system
-    # A system whose file names no node size, or that has no file: the plan is left to the builder, which reads
-    # the node count of the render.
-    assert planner._gpus_per_node("no-such-system") is None
-    assert planner._require_aisim_vllm_one_node("no-such-system", _plan(tmp_path).cells) is None
+    # A plan with an FPM profile freezes its hardware, and its cells are rendered from that copy.
+    assert planner._gpus_per_node("h200_sxm", {"node": {"num_gpus_per_node": 1}}) == 1
+    with pytest.raises(ValueError, match="a cell of more than one node \\(2 GPUs on h200_sxm, whose nodes hold 1\\)"):
+        planner._require_aisim_vllm_one_node("h200_sxm", _plan(tmp_path).cells, {"node": {"num_gpus_per_node": 1}})
+    # A system without a file is rendered with the Generator's default. A file that names no node size leaves the
+    # plan to the builder, which reads the node count of the render.
+    assert planner._gpus_per_node("no-such-system") == _get_system_config("no-such-system")["gpus_per_node"]
+    assert planner._gpus_per_node("h200_sxm", {}) is None
+    assert planner._require_aisim_vllm_one_node("h200_sxm", _plan(tmp_path).cells, {}) is None
 
 
 def test_memory_observation_is_refused_and_a_release_without_observers_is_not(tmp_path, monkeypatch):
@@ -704,7 +709,7 @@ def test_memory_observation_is_refused_and_a_release_without_observers_is_not(tm
     resources.memory_source = "declared"
     assert planner._require_aisim_vllm_runtime(profile, (deployment,), "0.33.0") is None
     resources.memory_source = "pending"
-    assert planner._require_aisim_vllm_runtime(profile, (deployment,), "0.35.0") is None
+    assert planner._require_aisim_vllm_runtime(profile, (deployment,), "0.34.0") is None
 
 
 @pytest.mark.parametrize("producer", ["aisim", "dynamo"])
@@ -783,8 +788,12 @@ def test_a_cell_starts_the_launcher_with_the_vllm_flags_of_the_dynamo_cell_and_t
         _render(dynamo, _cell(dynamo, phase), dynamo_dir)
         worker = _command(dynamo_dir)
         assert worker[:3] == ["python3", "-m", "dynamo.vllm"]
-        dump = worker.index("--dump-config-to")
-        assert command == [*LAUNCHER.split(), *worker[3:dump], *worker[dump + 2 :], *RESULT.split()[-2:]]
+        # vLLM 0.35.0 is a release that the observers of Dynamo's worker are audited for, so its command also sets
+        # the observing worker and scheduler classes. No observer runs under the launcher.
+        for option in ("--worker-cls", "--scheduler-cls", "--dump-config-to"):
+            at = worker.index(option)
+            del worker[at : at + 2]
+        assert command == [*LAUNCHER.split(), *worker[3:], *RESULT.split()[-2:]]
         assert not any("dynamo" in token for token in command)
 
         # The launcher's own flag reader takes the command and leaves the rest to vLLM's parser.
@@ -1141,7 +1150,12 @@ def test_an_aisim_cell_stages_the_launcher_in_the_place_of_the_dynamo_preflight(
 
 
 def test_a_dynamo_cell_stages_what_it_staged_and_records_its_point_source(tmp_path, monkeypatch):
-    plan = _dynamo_plan(tmp_path)
+    # On a release that the observers are not audited for, which stages none of them.
+    plan = _plan(
+        tmp_path,
+        options=_options(fpm_vllm_producer="dynamo"),
+        collector_config={"runtime_backend_version": "0.34.0", "aic_database_version": "0.34.0"},
+    )
 
     seen, records = _run_cells(monkeypatch, tmp_path, plan)
 
@@ -1673,10 +1687,10 @@ def test_the_launch_reader_reads_the_command_of_the_producer_the_plan_names(tmp_
 def test_the_dense_classification_reads_the_attention_group_of_vllm_035(group, full):
     recorded = {"type": "AttentionSpec", "dtype": "bfloat16", "head_size": 128, "num_kv_heads": 8, "block_size": 64}
 
-    assert database._full_attention_group({**recorded, **group}) is full
-    # The spec class of the older releases reads as before.
-    older = {"type": "FullAttentionSpec", "sliding_window": None, "attention_chunk_size": None, "non_causal": False}
-    assert database._full_attention_group(older) is True
+    # The launcher records the group that the audited 0.35.0 check reads; a release without an audit keeps the
+    # fake_fallback classification.
+    assert database._full_attention_group_035({**recorded, **group}) is full
+    assert database._full_attention_group({**recorded, **group}) is False
 
 
 def _row(cell_id: str, **changes) -> dict:

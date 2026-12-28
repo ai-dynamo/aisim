@@ -11,7 +11,7 @@ accuracy are separate outcomes.
 
 - [Release artifacts and qualification](release.md)
 - [Accuracy validation, dashboard publication, and weekly reporting](accuracy.md)
-- [AIConfigurator synchronization and source provenance](aic-sync.md)
+- [AIConfigurator import and source provenance](aic-sync.md)
 - [Development setup](../../DEVELOPMENT.md) and [review policy](../../REVIEW.md)
 
 Run the commands below from the repository root. CI entrypoints are grouped by
@@ -258,7 +258,10 @@ for the latest Fast run on the exact branch and SHA. A push requires a Fast push
 run on that branch; manual Full CI accepts a same-branch Fast push or manual run.
 It verifies the current attempt and every job, rejects missing/failed/skipped or
 wrong-commit evidence, and rechecks for a newer run or attempt before succeeding.
-API errors fail closed. Draft PR aggregate success cannot satisfy this gate.
+Temporary connection errors, rate limits, and transient HTTP errors restart
+verification within the same ten-minute deadline. Permission errors, invalid
+responses, and missing evidence at the deadline fail the gate. Draft PR
+aggregate success cannot satisfy this gate.
 The summary links the standalone run used as evidence.
 
 Fast CI runs alongside Full CI on lifecycle and trusted-copy pushes. For a
@@ -273,7 +276,12 @@ Operation tables are not packaged; they come from the dataset revision pinned in
 Full CI job gets the runners rate limited by Hugging Face (HTTP 429) and the jobs time out,
 so one `Op-latency data` job downloads it once, with the read token in
 `HF_READ_AISIM_INFX_CACHE` and an anonymous retry, and uploads it as the `op-latency-data`
-artifact. It runs exactly when a job that reads operation tables is selected, and those jobs
+artifact. The job keeps the archive in the Actions cache, so it downloads only when the cache
+has no archive for its key. The key is a hash of the data library
+(`python/aisim/src/aisim_core/data/`, which holds the pin) and of the handoff script: a new
+pin, or a change to the code that downloads, fetches once more. A branch restores its own
+caches and those of `main`, never another branch's, and a cache failure only costs the
+download. It runs exactly when a job that reads operation tables is selected, and those jobs
 (`rust`, `rust-feature-modes`, `public-api-rust`, `application-tests`,
 `python-compatibility`, `engine-golden-regression`, `collector-data`, `readme-commands`) wait
 for it. The [prefetch action](../../.github/actions/prefetch-op-latency-data/action.yml)
