@@ -615,9 +615,8 @@ worker on this vLLM release: a plan with `--fpm-vllm-producer dynamo` and runtim
 version 0.35.0 staged no execution or memory observer, and
 `inspect_execution_evidence` on a cell without worker observation files reported
 the same two missing items. AISim has audited its observers for 0.35.0 since
-(#1346), so such a plan stages them now. On vLLM 0.33.0 the
-Dynamo plan stages `fpm_memory_worker` and `fpm_memory_scheduler` classes, and a
-plan of AISim's producer with pending memory is refused.
+(#1346), so such a plan stages them now, and a plan of AISim's producer does too:
+see [the later record](../fpm_vllmbench_memory_observation_20261228/README.md).
 
 Between the two fresh repetitions the decode GPU time differs by 0.24% at the
 median (38% at the 90th percentile) and the prefill GPU time by 18% (33%).
