@@ -592,14 +592,19 @@ an analytical graph. Profile resource estimates and memory planning do not
 require timing data or a native timing model.
 
 Set `tgp_cap_w` under `estimator_config.fpm_interpolation` to price a direct
-FPM iteration at a requested power setting. The lookup blends latency and
-energy at the measured workload and cap endpoints. Mean draw is blended
-energy divided by blended latency. A request at or above verified default TGP uses the
-baseline. Below default TGP, an exact measured cap sample takes precedence
-at each anchor, including when its cap is at or above baseline draw.
-Other settings need baseline draw and either a nonbinding cap or a
-measured bracket. A supported latency with missing endpoint draw has
-uncovered energy.
+FPM iteration at a requested power setting. The direct lookup blends
+latency and energy across measured workload and cap endpoints. Each
+endpoint contributes its weight times latency times draw to energy.
+Mean draw is blended energy divided by blended latency. A request at or
+above verified default TGP uses the baseline. Below default TGP, an exact
+measured cap sample takes precedence at each anchor, including when its
+cap is at or above baseline draw. Other settings need baseline draw and
+either a nonbinding cap or a measured bracket. A supported latency with
+missing endpoint draw has uncovered energy.
+
+Predictions can be less accurate between widely spaced workload or cap
+anchors. Lookup coverage confirms that the resolver found support.
+Accuracy is established separately with measured holdouts.
 
 Direct readiness requires genuine measurements for the request's `worker_type`:
 prefill requires prefill rows, decode requires decode rows, and aggregated
