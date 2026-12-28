@@ -194,6 +194,19 @@ def _pinned_hub_snapshot_commit(expected: object, observed: object, revisions: s
     return commit
 
 
+def _is_unpinned_hub_snapshot(expected: str, observed: object, revisions: set[Any]) -> bool:
+    """Whether ``observed`` is a Hub cache snapshot of ``expected`` that the source pins no commit for.
+
+    A plan without an FPM profile holds no revision. Its offline engine records the snapshot directory of the
+    launched Hub ID: the model that was asked for, at a commit that nothing can be held against.
+    """
+    return (
+        not revisions
+        and isinstance(observed, str)
+        and _pinned_hub_snapshot_commit(expected, observed, {PurePosixPath(observed).name}) is not None
+    )
+
+
 def _matches_pinned_hub_snapshot(
     expected: str, model: dict[str, Any], revisions: set[Any], native_model: dict[str, Any] | None = None
 ) -> bool:
@@ -430,8 +443,10 @@ def _inspect_config(payload, cell, plan, flags, missing, failures, native_worker
             if (flag == "--max-model-len" and value == -1) or (flag == "--moe-backend" and value == "auto"):
                 continue
             if valid[section][name] != value:
-                if flag == "--model" and _matches_pinned_hub_snapshot(
-                    value, config["model_config"], revisions, native_model
+                if flag == "--model" and (
+                    _matches_pinned_hub_snapshot(value, config["model_config"], revisions, native_model)
+                    # Reported below as a missing pin.
+                    or _is_unpinned_hub_snapshot(value, valid[section][name], revisions)
                 ):
                     continue
                 failures.append(f"runtime {section}.{name} differs from generated {flag}")

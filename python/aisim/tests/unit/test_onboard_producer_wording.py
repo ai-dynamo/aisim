@@ -146,7 +146,7 @@ def test_the_help_of_the_producer_option_names_the_image_of_dynamos_worker(capsy
     with pytest.raises(SystemExit):
         cli.main(["onboard", "init", "--help"])
     text = "".join(capsys.readouterr().out.split())
-    expected = f"dynamo: Dynamo's vLLM worker, needed for power, runtime probes and memory observation, the \
+    expected = f"dynamo: Dynamo's vLLM worker, needed for power, runtime probes, the \
 GLM-5.3-Flash and DeepSeek-V4.1 adapters and Kimi K3.1; it needs {fpm_contract.FPM_DYNAMO_PRODUCER_IMAGE}."
     assert "".join(expected.split()) in text
 

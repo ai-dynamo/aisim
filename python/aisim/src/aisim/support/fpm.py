@@ -415,9 +415,7 @@ def run_fpm(
         print(advisory, file=sys.stderr)
     memory_note = launcher_memory_note(request)
     if memory_note is not None:
-        # Said before the collector resolves the plan. Once the runtime version is known, the collector refuses
-        # this producer for a pending profile on a release that the memory observers are audited for, and the note
-        # of such a request says so.
+        # Said before the collector resolves the plan, which may refuse the runtime version of the request.
         print(memory_note, file=sys.stderr)
     if not execute:
         if request.system_spec is not None:

@@ -803,6 +803,31 @@ def test_scheduler_without_benchmark_config_defers_to_the_parent(monkeypatch):
     assert scheduler._last_update_time == 0.0
 
 
+def test_the_observing_schedulers_are_the_benchmark_scheduler_and_record_its_built_state(monkeypatch):
+    import fpm_memory_vllmbench_scheduler as observing
+
+    calls = []
+
+    def built(self, vllm_config, kv_cache_config, *args, **kwargs):
+        calls.append(("built", kv_cache_config, args, kwargs))
+        self._fpm_dp_rank = 1
+
+    monkeypatch.setattr(VllmBenchScheduler, "__init__", built)
+    monkeypatch.setattr(observing, "observe_cpu", lambda kind, **facts: calls.append(("cpu", kind, facts)))
+    monkeypatch.setattr(observing, "observe", lambda kind, owner, **facts: calls.append(("memory", kind, owner, facts)))
+    cache = object()
+    start = [("built", cache, ("manager",), {"block_size": 16}), ("cpu", "scheduler", {"dp_rank": 1})]
+
+    execution = observing.FpmExecutionVllmBenchScheduler(None, cache, "manager", block_size=16)
+    assert calls == start and isinstance(execution, VllmBenchScheduler)
+    calls.clear()
+    resource = observing.FpmResourceVllmBenchScheduler(None, cache, "manager", block_size=16)
+    assert calls == [*start, ("memory", "scheduler", resource, {"dp_rank": 1, "cache_config": cache})]
+    # They change nothing else of the scheduler that is measured.
+    for observer in type(execution), type(resource):
+        assert [name for name, member in vars(observer).items() if callable(member)] == ["__init__"]
+
+
 def test_scheduler_overrides_only_the_six_entry_points():
     """Requests enter through the parent's own ``add_request``, and leave through its ``finish_requests``."""
     parent_api = {

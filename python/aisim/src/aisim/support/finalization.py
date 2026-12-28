@@ -738,8 +738,8 @@ def finalize(
         check_plan(request, root)
         memory_note = launcher_memory_note(request)
         if memory_note is not None:
-            # No memory observer ran in a collection of AISim's launcher, so it holds no record that resolves the
-            # pending memory. The plan of this request said so; the same text answers here.
+            # No memory observer ran in this collection, so it holds no record that resolves the pending memory. The
+            # plan of the request said so; the same text answers here.
             raise ValueError(memory_note)
         memory_revision = None
         if memory_config is not None:

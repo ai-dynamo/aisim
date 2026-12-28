@@ -92,6 +92,8 @@ USE_DYNAMO = "--fpm-vllm-producer dynamo"
 # What every text that sends its reader to the Dynamo producer says about that producer.
 NEEDS_DYNAMO_IMAGE = f"{USE_DYNAMO} needs a Dynamo vLLM runtime image whose worker has --benchmark-mode"
 VLLMBENCH_FILES = sorted(path.name for path in RUNTIME.glob("vllmbench_*.py"))
+# The observers of a cell of the launcher, on a release that they are audited for.
+OBSERVER_FILES = ["fpm_memory_observer.py", "fpm_memory_worker.py", "fpm_memory_vllmbench_scheduler.py"]
 STAGED_FOR_EVERY_CELL = ["run.sh", "fpm_env.sh", "collector-runtime-env.sh", "fpm_exec.sh"]
 COMMAND_LINE_START = "engine_command=("
 
@@ -485,9 +487,8 @@ def test_power_is_refused_and_switching_it_off_changes_nothing(tmp_path):
 def test_runtime_observers_of_an_instrumentation_bundle_are_refused(tmp_path, inputs, flag):
     _refused(
         tmp_path,
-        f"^{flag} is not supported with --fpm-vllm-producer aisim: the runtime observers of an instrumentation "
-        "bundle take the place of vLLM's worker and scheduler classes, which the launcher sets itself, and their "
-        "scheduler class is a subclass of Dynamo's vLLM scheduler",
+        f"^{flag} is not supported with --fpm-vllm-producer aisim: the scheduler class of an instrumentation bundle "
+        "is a subclass of Dynamo's vLLM scheduler, which the launcher does not run",
         **inputs,
     )
 
@@ -668,50 +669,6 @@ def test_the_node_size_of_a_plan_is_the_one_the_generator_reads(tmp_path):
     assert planner._require_aisim_vllm_one_node("h200_sxm", _plan(tmp_path).cells, {}) is None
 
 
-def test_memory_observation_is_refused_and_a_release_without_observers_is_not(tmp_path, monkeypatch):
-    class _Profile(SimpleNamespace):
-        def select(self, **_kwargs):
-            return self.deployments[0]
-
-        def model_dump(self, **_kwargs):
-            return {"schema_version": 1}
-
-    resources = SimpleNamespace(
-        memory_source="pending",
-        max_num_tokens=8192,
-        max_batch_size=256,
-        validate_envelope=lambda **_kwargs: None,
-    )
-    deployment = SimpleNamespace(
-        system=SYSTEM,
-        backend="vllm",
-        backend_version="0.33.0",
-        execution_profile=None,
-        resources=resources,
-        match_identity=lambda: None,
-    )
-    profile = _Profile(model=MODEL, architecture="Phi3ForCausalLM", context_length=4096, deployments=[deployment])
-    monkeypatch.setattr(planner, "load_fpm_profile", lambda value: value)
-    monkeypatch.setattr(planner, "_validate_profile_identities", lambda *_args, **_kwargs: (deployment,))
-    audited = {"runtime_backend_version": "0.33.0", "aic_database_version": "0.33.0"}
-
-    _refused(
-        tmp_path,
-        "^runtime memory observation \\(the FPM profile has pending memory and vLLM 0.33.0 is an audited release\\) "
-        "is not supported with --fpm-vllm-producer aisim: the memory observers take the place of vLLM's worker and "
-        "scheduler classes, which the launcher sets itself, and their scheduler class is a subclass of Dynamo's "
-        "vLLM scheduler",
-        fpm_profile=profile,
-        collector_config=audited,
-    )
-    # A resolved profile on the same release is collected, and so is a pending one on a release that no
-    # producer has observers for.
-    resources.memory_source = "declared"
-    assert planner._require_aisim_vllm_runtime(profile, (deployment,), "0.33.0") is None
-    resources.memory_source = "pending"
-    assert planner._require_aisim_vllm_runtime(profile, (deployment,), "0.34.0") is None
-
-
 @pytest.mark.parametrize("producer", ["aisim", "dynamo"])
 def test_a_speculative_profile_is_refused_for_either_producer_with_the_same_words(tmp_path, monkeypatch, producer):
     """No producer collects an autoregressive workload for a speculative profile, so the refusal names none."""
@@ -742,16 +699,27 @@ def test_a_speculative_profile_is_refused_for_either_producer_with_the_same_word
     assert "--fpm-vllm-producer" not in message
 
 
-def test_the_observers_stay_off_for_an_aisim_plan_on_an_audited_release(tmp_path):
-    audited = {"runtime_backend_version": "0.33.0", "aic_database_version": "0.33.0"}
-    aisim = _plan(tmp_path, collector_config=audited)
-    dynamo = _plan(tmp_path, collector_config=audited, options=_options(fpm_vllm_producer="dynamo"))
+def _with_pending_memory(monkeypatch, plan):
+    """The plan as one of an FPM profile whose memory is pending."""
+    deployment = SimpleNamespace(resources=SimpleNamespace(memory_source="pending"))
+    monkeypatch.setattr(type(plan), "deployment_profile", lambda self, cell: deployment)
+    monkeypatch.setattr(type(plan), "fpm_profile", property(lambda self: object()), raising=False)
+    return plan
 
-    for cell in aisim.cells:
-        assert not runner._observe_runtime_memory(aisim, cell)
-        assert not runner._observe_runtime_execution(aisim, cell)
-    # The execution observers of Dynamo's worker are staged on that release as before.
-    assert all(runner._observe_runtime_execution(dynamo, cell) for cell in dynamo.cells)
+
+@pytest.mark.parametrize("producer", ["aisim", "dynamo"])
+def test_the_observers_follow_the_release_and_not_the_producer(tmp_path, monkeypatch, producer):
+    for version, observed in (("0.33.0", True), ("0.35.0", True), ("0.34.0", False)):
+        plan = _plan(
+            tmp_path,
+            collector_config={"runtime_backend_version": version, "aic_database_version": version},
+            options=_options(fpm_vllm_producer=producer),
+        )
+        for cell in plan.cells:
+            assert runner._observe_runtime_execution(plan, cell) is observed
+            assert not runner._observe_runtime_memory(plan, cell)
+            with monkeypatch.context() as patch:
+                assert runner._observe_runtime_memory(_with_pending_memory(patch, plan), cell) is observed
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -765,6 +733,11 @@ ENGINE = (
     "1800 --no-enable-log-requests"
 )
 BENCHMARK = "--benchmark-timeout 10800 --benchmark-mode {phase} --benchmark-warmup-iterations 5 --max-model-len -1"
+# vLLM 0.35.0 is a release that the observers are audited for.
+OBSERVERS = (
+    "--worker-cls fpm_memory_worker.FpmExecutionWorker "
+    "--scheduler-cls fpm_memory_vllmbench_scheduler.FpmExecutionVllmBenchScheduler"
+)
 RESULT = "--benchmark-output-path /results/benchmark.json --benchmark-timing-source cuda-event"
 
 
@@ -772,27 +745,30 @@ def test_a_cell_starts_the_launcher_with_the_vllm_flags_of_the_dynamo_cell_and_t
     plan = _plan(tmp_path, options=_options(fpm_prefill_cudagraph_policy="runtime"))
     dynamo = _dynamo_plan(tmp_path, fpm_prefill_cudagraph_policy="runtime", fpm_measure_power=False)
     for phase, own in (
-        ("prefill", "--no-async-scheduling {b} --prefill-max-kv-read-token-samples 29 --max-num-batched-tokens 8192"),
-        ("decode", "--no-enable-prefix-caching {b}"),
+        (
+            "prefill",
+            "--no-async-scheduling {o} {b} --prefill-max-kv-read-token-samples 29 --max-num-batched-tokens 8192",
+        ),
+        ("decode", "--no-enable-prefix-caching {o} {b}"),
     ):
         cell_dir = tmp_path / f"aisim-{phase}"
         _render(plan, _cell(plan, phase), cell_dir)
         command = _command(cell_dir)
 
-        expected = f"{LAUNCHER} {ENGINE} {own.format(b=BENCHMARK.format(phase=phase))} {RESULT}"
+        expected = f"{LAUNCHER} {ENGINE} {own.format(o=OBSERVERS, b=BENCHMARK.format(phase=phase))} {RESULT}"
         assert command == expected.split()
 
         # The command is the one of the Dynamo cell of the same configuration, without the worker's start, without
-        # its config dump, and with the clock.
+        # its config dump, with the clock, and with the scheduler observer that subclasses the launcher's scheduler.
         dynamo_dir = tmp_path / f"dynamo-{phase}"
         _render(dynamo, _cell(dynamo, phase), dynamo_dir)
         worker = _command(dynamo_dir)
         assert worker[:3] == ["python3", "-m", "dynamo.vllm"]
-        # vLLM 0.35.0 is a release that the observers of Dynamo's worker are audited for, so its command also sets
-        # the observing worker and scheduler classes. No observer runs under the launcher.
-        for option in ("--worker-cls", "--scheduler-cls", "--dump-config-to"):
-            at = worker.index(option)
-            del worker[at : at + 2]
+        at = worker.index("--dump-config-to")
+        del worker[at : at + 2]
+        at = worker.index("--scheduler-cls") + 1
+        assert worker[at] == "fpm_memory_scheduler.FpmExecutionInstrumentedScheduler"
+        worker[at] = "fpm_memory_vllmbench_scheduler.FpmExecutionVllmBenchScheduler"
         assert command == [*LAUNCHER.split(), *worker[3:], *RESULT.split()[-2:]]
         assert not any("dynamo" in token for token in command)
 
@@ -850,7 +826,7 @@ def test_a_packaged_model_with_engine_defaults_renders_the_flags_of_the_dynamo_c
             options=_options(
                 fpm_max_gpus=gpus, fpm_gpu_counts=[gpus], fpm_vllm_producer=producer, fpm_measure_power=False
             ),
-            # No observers on 0.34.0, whose classes Dynamo's command would name.
+            # No observers on 0.34.0, whose scheduler classes differ between the two commands.
             collector_config={"runtime_backend_version": "0.34.0", "aic_database_version": "0.34.0"},
         )
         cell_dir = tmp_path / f"{producer}-{phase}"
@@ -960,8 +936,8 @@ def _dynamo_command(*flags: str) -> list[str]:
             "the engine command holds --endpoint, which this builder does not know",
         ),
         (_dynamo_command("--benchmark-power-window-s", "2.0"), "--benchmark-power-window-s: the launcher has no power"),
-        (_dynamo_command("--scheduler-cls", "fpm_memory_scheduler.X"), "--scheduler-cls: the launcher sets vLLM's"),
-        (_dynamo_command("--worker-cls", "fpm_memory_worker.X"), "--worker-cls: the launcher sets vLLM's worker"),
+        (_dynamo_command("--scheduler-cls", "own.X"), "--scheduler-cls own.X: the launcher takes the memory and"),
+        (_dynamo_command("--worker-cls=own.X"), "--worker-cls own.X: the launcher takes the memory and execution"),
         (_dynamo_command("--benchmark-timing-source", "host"), "the clock of a cell comes from the plan"),
         (_dynamo_command("--enable-logging-iteration-details"), "switches vLLM's iteration details on and off"),
         (_dynamo_command("--max-num-seqs", "4", "--max-num-seqs=8"), "--max-num-seqs is given twice"),
@@ -988,15 +964,28 @@ def test_every_flag_refusal_that_names_dynamos_producer_says_what_it_needs():
         assert text.endswith(f". {NEEDS_DYNAMO_IMAGE}") is (USE_DYNAMO in row.refusal), flag
         if USE_DYNAMO in row.refusal:
             sent_to_dynamo.append(flag)
-    assert sent_to_dynamo == ["--benchmark-power-window-s", "--worker-cls", "--scheduler-cls"]
+    assert sent_to_dynamo == ["--benchmark-power-window-s"]
     assert config.DYNAMO_PRODUCER_NEEDS == NEEDS_DYNAMO_IMAGE
-    # Only a scheduler observer is a subclass of a Dynamo class (runtime/fpm_memory_scheduler.py); a worker
-    # observer subclasses vLLM's own worker (runtime/fpm_memory_worker.py).
-    assert "Dynamo" not in vllm_fpm_builder._FLAGS["--worker-cls"].refusal
-    assert "a subclass of Dynamo's scheduler" in vllm_fpm_builder._FLAGS["--scheduler-cls"].refusal
-    worker_source = (RUNTIME / "fpm_memory_worker.py").read_text()
-    assert "class FpmExecutionWorker(Worker):" in worker_source and "dynamo" not in worker_source.lower()
-    assert "(InstrumentedScheduler):" in (RUNTIME / "fpm_memory_scheduler.py").read_text()
+
+
+@pytest.mark.parametrize("kind", ["Execution", "Resource"])
+def test_the_launcher_gets_the_observers_of_its_own_scheduler(kind):
+    worker = f"fpm_memory_worker.Fpm{kind}Worker"
+    command = vllm_fpm_builder._launcher_command(
+        _dynamo_command("--worker-cls", worker, f"--scheduler-cls=fpm_memory_scheduler.Fpm{kind}InstrumentedScheduler"),
+        "host",
+    )
+
+    own = f"fpm_memory_vllmbench_scheduler.Fpm{kind}VllmBenchScheduler"
+    observers = command[command.index("--worker-cls") :][:4]
+    assert observers == ["--worker-cls", worker, "--scheduler-cls", own]
+    # The launcher keeps a scheduler class that names its own. The classes exist, and the files of a launcher cell
+    # import nothing of Dynamo.
+    assert launcher.SCHEDULER_CLS_NAME in own
+    for name in own, worker:
+        module, name = name.split(".")
+        source = (RUNTIME / f"{module}.py").read_text()
+        assert f"class {name}(" in source and "import dynamo" not in source and "from dynamo" not in source
 
 
 def test_the_help_of_the_producer_option_says_what_dynamos_producer_needs():
@@ -1209,7 +1198,7 @@ def test_the_pattern_finds_every_module_of_the_launcher():
 
 
 @pytest.mark.parametrize("executor", ["kubernetes", "slurm"])
-@pytest.mark.parametrize("version", ["0.35.0", "0.33.0"])
+@pytest.mark.parametrize("version", ["0.35.0", "0.34.0", "0.33.0"])
 def test_an_aisim_cell_stages_the_launcher_in_the_place_of_the_dynamo_preflight(
     tmp_path, monkeypatch, executor, version
 ):
@@ -1222,11 +1211,14 @@ def test_an_aisim_cell_stages_the_launcher_in_the_place_of_the_dynamo_preflight(
 
     seen, records = _run_cells(monkeypatch, tmp_path, plan)
 
-    # The gate runs a CPU observation on every Slurm cell and loads this one file for it. No other observer file
-    # is staged, also on a release that Dynamo's worker has execution observers for.
-    slurm_observer = ["fpm_memory_observer.py"] if executor == "slurm" else []
+    # The gate runs a CPU observation on every Slurm cell and loads this one file for it. A release that the
+    # observers are audited for gets the worker observers and those of the launcher's scheduler too.
+    if version != "0.34.0":
+        observers = OBSERVER_FILES
+    else:
+        observers = ["fpm_memory_observer.py"] if executor == "slurm" else []
     assert seen.staged == {
-        cell.cell_id: [*STAGED_FOR_EVERY_CELL, *slurm_observer, *VLLMBENCH_FILES] for cell in plan.cells
+        cell.cell_id: [*STAGED_FOR_EVERY_CELL, *observers, *VLLMBENCH_FILES] for cell in plan.cells
     }
     assert not any("preflight.py" in names for names in seen.staged.values())
     for cell in plan.cells:
@@ -1434,7 +1426,7 @@ def test_a_campaign_of_the_default_producer_renders_with_the_real_builder_publis
         assert command[:2] == LAUNCHER.split()
         assert command[-2:] == ["--benchmark-timing-source", "cuda-event"]
         assert command[command.index("--benchmark-mode") + 1] == pod.cell.workload_kind
-        assert pod.staged == [*STAGED_FOR_EVERY_CELL, *VLLMBENCH_FILES]
+        assert pod.staged == [*STAGED_FOR_EVERY_CELL, *OBSERVER_FILES, *VLLMBENCH_FILES]
         assert f"image: {FAKE_IMAGE}\n" in (cell_dir / "k8s_deploy.yaml").read_text()
         assert "export AISIMULATE_VLLMBENCH_GATE=1\n" in (cell_dir / "collector-runtime-env.sh").read_text()
     # The files of both pods were read as files of AISim's producer and published on the GPU clock.

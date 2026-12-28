@@ -191,6 +191,12 @@ REMOTE_EXIT_MARKER = "__FPM_REMOTE_EXIT_CODE__="
 REMOTE_FILES_MARKER = "__FPM_REMOTE_FILES__="
 REMOTE_WORKDIR = "/tmp/fpm-bench"
 _MEMORY_OBSERVER_FILES = ("fpm_memory_observer.py", "fpm_memory_worker.py", "fpm_memory_scheduler.py")
+# The same for a cell of AISim's vLLM producer: its scheduler observers subclass the scheduler of the launcher.
+_VLLMBENCH_MEMORY_OBSERVER_FILES = (
+    "fpm_memory_observer.py",
+    "fpm_memory_worker.py",
+    "fpm_memory_vllmbench_scheduler.py",
+)
 # The source-pinned runtime adapters under runtime/, by model architecture.
 _ADAPTER_DIRS = {"DeepseekV41ForCausalLM": "dsv41", GLM_ARCHITECTURE: "glm53flash"}
 # The name of each adapter in messages.
@@ -209,12 +215,6 @@ def _observe_runtime_memory(plan: FPMCollectionPlan, cell: FPMCell) -> bool:
     # Instrumentation exists for vLLM plans only: the planner refuses it for another backend.
     if getattr(plan, "runtime_instrumentation", None) is not None:
         return True
-    # The observers take the place of vLLM's worker and scheduler classes, which the launcher of AISim's vLLM
-    # producer sets itself, and the scheduler observers subclass Dynamo's vLLM scheduler (the worker observers
-    # subclass vLLM's own worker). The planner refuses instrumentation and memory observation for that producer
-    # by name.
-    if aisim_vllm_plan(plan):
-        return False
     # The observers are vLLM worker and scheduler classes. Without this guard only the version string keeps another
     # backend out: an SGLang release numbered like an audited vLLM release would switch them on.
     if getattr(plan, "backend", "vllm") != "vllm":
@@ -230,23 +230,9 @@ def _observe_runtime_memory(plan: FPMCollectionPlan, cell: FPMCell) -> bool:
 
 
 def _observe_runtime_execution(plan: FPMCollectionPlan, cell: FPMCell) -> bool:
-    # Deviation note (no execution observation under AISim's vLLM producer).
-    # What differs: on an audited vLLM release a Dynamo-producer cell stages the execution observers, which
-    # record the initialized attention backends and the resolved configuration of every worker. They take the
-    # place of vLLM's worker and scheduler classes, which the launcher sets itself, and the scheduler observer
-    # subclasses Dynamo's scheduler (the worker observer subclasses vLLM's own worker), so a cell of AISim's
-    # vLLM producer stages none, on every system. Nobody asks for this observation, so it is left out and not
-    # refused: the plan stays collectable.
-    # Direction of the error: none in a table. The execution evidence of such a cell stays incomplete
-    # (execution_evidence.py: the worker observations are missing), as it is for every producer on a release
-    # that is not audited.
-    # How to retire it: a scheduler observer that subclasses the launcher's scheduler, and a launcher that
-    # takes the worker observer, which already subclasses vLLM's own worker.
     if getattr(plan, "runtime_instrumentation", None) is not None:
         return False
     if getattr(plan, "backend", "vllm") != "vllm":
-        return False
-    if aisim_vllm_plan(plan):
         return False
     return (
         audited_release(getattr(plan, "runtime_backend_version", None), EXECUTION_SUPPORTED_VERSIONS) is not None
@@ -1630,6 +1616,10 @@ def _cell_generator_overrides(
             # Use the prefill collection requirement for both phases when
             # deriving one serving memory profile. Existing declared profiles
             # retain their established phase-specific scheduling policies.
+            # Deviation note: vLLM serves with async scheduling by default, so the decode rows of such a
+            # collection read long, on every system and for either vLLM producer: by about 0.6 ms a step on the
+            # GPU clock of an RTX 6000 Ada (benchmarks/evidence/fpm_vllmbench_memory_observation_20261228).
+            # To retire it, finalization has to accept an async decode cell (runtime_memory.py, _validate_config).
             model_args.append("--no-async-scheduling")
         model_args.extend(
             [
@@ -3525,7 +3515,7 @@ def _run_collection_impl(
                     *([] if sglang_plan or vllmbench_plan else [runtime_preflight]),
                     *[
                         runtime_exec.parent / filename
-                        for filename in _MEMORY_OBSERVER_FILES
+                        for filename in (_VLLMBENCH_MEMORY_OBSERVER_FILES if vllmbench_plan else _MEMORY_OBSERVER_FILES)
                         if (
                             instrumentation is None
                             and (_observe_runtime_memory(plan, cell) or _observe_runtime_execution(plan, cell))

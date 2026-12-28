@@ -1183,6 +1183,11 @@ _OBSERVED_PENDING_MEMORY_DETAILS = {
         "initialization for supported vLLM 0.33.0 layouts. No activation or non-KV byte declaration is required. "
         "Run onboard finalize after successful collection, then review the resolved profile."
     ),
+    "0.35.0": (
+        "Identity, precision, topology and cache geometry are declared. Runtime memory is collected during worker "
+        "initialization for supported vLLM 0.35.0 layouts. No activation or non-KV byte declaration is required. "
+        "Run onboard finalize after successful collection, then review the resolved profile."
+    ),
 }
 
 

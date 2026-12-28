@@ -10,8 +10,9 @@ of that render, as ``sglang_fpm_builder.py`` does for an SGLang cell:
 - ``run.sh``: the one ``engine_command=(...)`` line becomes the command of ``runtime/vllmbench_launcher.py``.
   The launcher hands every flag that is not its own to vLLM's engine argument parser, which is the parser the
   Dynamo worker hands them to, so the flags of vLLM and the benchmark flags stay as they are. The one flag that
-  only Dynamo's worker has (``--dump-config-to``) is dropped, and ``--benchmark-timing-source`` with the clock of
-  the plan is added. Every other line stays.
+  only Dynamo's worker has (``--dump-config-to``) is dropped, ``--benchmark-timing-source`` with the clock of the
+  plan is added, and an observer of Dynamo's scheduler (``--scheduler-cls``) becomes its counterpart for the
+  launcher's scheduler. Every other line stays.
 - ``k8s_deploy.yaml``: the container's ``workingDir`` is removed. It names the examples folder of the Dynamo
   vLLM image, which a stock vLLM image does not have. On the Slurm executor the container's ``image`` becomes
   the image of the transport (``--fpm-slurm-container-image``), which is the image the cell runs in: the
@@ -26,8 +27,8 @@ Why a rewrite and not a second render of the Generator's FPM target
     The Generator's FPM target lowers the worker of its Dynamo deployment (``build_dgd``) and knows nothing of
     the collector's staged files. A launcher render there would need the staged path of a collector runtime
     file, a new deployment input and a second command template, for a command that differs from the Dynamo one
-    in its first tokens, one dropped flag and one added flag. The SGLang cell is already derived from the vLLM
-    render in this way, and it keeps deriving from the Dynamo render, unchanged.
+    in its first tokens, one dropped flag, one added flag and the name of an observer class. The SGLang cell is
+    already derived from the vLLM render in this way, and it keeps deriving from the Dynamo render, unchanged.
 
 Whatever cannot be rewritten refuses the cell with a ``ValueError`` that names what was found; nothing is passed
 on unseen. A cell that is refused after the render keeps the Dynamo files in its directory; the runner fails the
@@ -46,7 +47,7 @@ import dataclasses
 import json
 import re
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -101,6 +102,8 @@ class _Flag:
     keep: bool = True
     # Set: the flag refuses the cell with this reason.
     refusal: str | None = None
+    # Set: the only values the flag may have, each with its value in the launcher's command.
+    values: Mapping[str, str] | None = None
 
 
 _VALUE = _Flag()
@@ -161,15 +164,21 @@ _FLAGS: dict[str, _Flag] = {
     FPM_POWER_WINDOW_FLAG: _Flag(
         refusal=f"the launcher has no power window and refuses the flag; collect power with {USE_DYNAMO_PRODUCER}"
     ),
-    # A worker observer subclasses vLLM's own worker (runtime/fpm_memory_worker.py), a scheduler observer Dynamo's
-    # scheduler (runtime/fpm_memory_scheduler.py). The launcher sets both classes of vLLM itself.
+    # The memory and execution observers of the runner (runner.py ``_observe_runtime_memory`` and
+    # ``_observe_runtime_execution``). The worker observers subclass vLLM's own worker and serve both producers. Each
+    # scheduler observer of Dynamo's scheduler has a counterpart that subclasses the launcher's.
     "--worker-cls": _Flag(
-        refusal="the launcher sets vLLM's worker class for the benchmark itself, so a runtime observer class "
-        f"cannot take its place; collect with {USE_DYNAMO_PRODUCER}"
+        values={name: name for name in ("fpm_memory_worker.FpmExecutionWorker", "fpm_memory_worker.FpmResourceWorker")}
     ),
     "--scheduler-cls": _Flag(
-        refusal="the launcher sets vLLM's scheduler class for the benchmark itself, and a runtime observer class "
-        f"is a subclass of Dynamo's scheduler; collect with {USE_DYNAMO_PRODUCER}"
+        values={
+            "fpm_memory_scheduler.FpmExecutionInstrumentedScheduler": (
+                "fpm_memory_vllmbench_scheduler.FpmExecutionVllmBenchScheduler"
+            ),
+            "fpm_memory_scheduler.FpmResourceInstrumentedScheduler": (
+                "fpm_memory_vllmbench_scheduler.FpmResourceVllmBenchScheduler"
+            ),
+        }
     ),
     # The clock of a cell is the plan's, and the launcher decides what it asks vLLM for.
     TIMING_SOURCE_FLAG: _Flag(refusal=f"the clock of a cell comes from the plan ({TIMING_SOURCE_OPTION})"),
@@ -207,7 +216,7 @@ def _launcher_command(tokens: list[str], timing_source: str) -> list[str]:
     position = len(_DYNAMO_COMMAND)
     while position < len(tokens):
         token = tokens[position]
-        flag, joined, _value = token.partition("=")
+        flag, joined, value = token.partition("=")
         position += 1
         row = _FLAGS.get(flag)
         if row is None:
@@ -229,8 +238,16 @@ def _launcher_command(tokens: list[str], timing_source: str) -> list[str]:
         elif not joined:
             if position == len(tokens) or tokens[position].startswith("--"):
                 raise _refused(f"{flag} has no value")
-            written.append(tokens[position])
+            value = tokens[position]
+            written.append(value)
             position += 1
+        if row.values is not None:
+            if value not in row.values:
+                raise _refused(
+                    f"{flag} {value}: the launcher takes the memory and execution observers of the collector alone "
+                    f"({', '.join(row.values)}); collect with {USE_DYNAMO_PRODUCER}"
+                )
+            written = [flag, row.values[value]]
         if row.keep:
             written_flags.append((flag, written))
     if "--benchmark-mode" not in given:

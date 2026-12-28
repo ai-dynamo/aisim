@@ -620,14 +620,12 @@ def _plan(producer: str, version: str):
     )
 
 
-def test_rank_cpu_records_are_optional_for_every_cell_of_the_launcher():
-    # No observer of Dynamo's worker runs under the launcher, on an audited release either.
-    assert _missing_cpu_records_are_optional(_plan("aisim", "0.33.0"))
-    assert _missing_cpu_records_are_optional(_plan("aisim", "0.35.0"))
-    # Dynamo's worker stages its observers on an audited release, so their records stay required there.
-    assert not _missing_cpu_records_are_optional(_plan("dynamo", "0.33.0"))
-    assert not _missing_cpu_records_are_optional(_plan("dynamo", "0.35.0"))
-    assert _missing_cpu_records_are_optional(_plan("dynamo", "0.34.0"))
+@pytest.mark.parametrize("producer", ["aisim", "dynamo"])
+def test_rank_cpu_records_are_optional_only_where_no_observer_runs(producer):
+    # Either producer stages the observers on an audited release, so their records are required there.
+    assert not _missing_cpu_records_are_optional(_plan(producer, "0.33.0"))
+    assert not _missing_cpu_records_are_optional(_plan(producer, "0.35.0"))
+    assert _missing_cpu_records_are_optional(_plan(producer, "0.34.0"))
 
 
 def _matching_plan(request: SupportRequest, **options):
@@ -692,88 +690,56 @@ def test_a_request_that_names_a_clock_matches_a_campaign_on_that_clock_only():
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# A profile with pending memory: a collection of Dynamo's worker observes it, one of AISim's launcher does not
+# A profile with pending memory: either producer observes it on the releases that the observers are audited for
 # ---------------------------------------------------------------------------------------------------------------
 
-_MEMORY_NOTE = (
-    "The FPM profile has pending memory, and AISim's vLLM launcher (collection.vllm_producer: aisim) runs no memory "
-    "observer: its collection records no runtime memory, so onboard finalize cannot resolve the memory of this "
-    "request. Timings can be collected; prediction, recommendation and replay require resolved memory. Either "
-    "declare the four non-KV memory values of the profile (weights_bytes, activations_bytes, runtime_overhead_bytes "
-    "and comm_overhead_bytes) and plan again, or collect with collection.vllm_producer: dynamo on a vLLM release "
-    "that its memory observers are audited for, which needs a Dynamo vLLM runtime image whose worker has "
-    "--benchmark-mode."
-)
-_COLLECTABLE = "Timings can be collected; prediction, recommendation and replay require resolved memory."
-_BASELINE = "Selected profile deployment; memory is pending and AISim's vLLM launcher does not observe it. "
-_PERMITTED = "Collection is permitted; prediction, recommendation and replay require resolved memory."
-
-
-def _note(sentence: str) -> str:
-    """The memory note with another sentence about the collection than the one that promises timings."""
-    assert _MEMORY_NOTE.count(_COLLECTABLE) == 1
-    return _MEMORY_NOTE.replace(_COLLECTABLE, sentence)
-
-
-def _refused_note(version: str) -> str:
-    """The note of a request whose image, or whose label while the image is unread, is an audited release."""
-    return _note(
-        f"The collector refuses this producer for a profile with pending memory on an image of vLLM {version}, a "
-        "release that the memory observers are audited for, so this request collects no timings there."
-    )
-
-
-def _refused_baseline(version: str) -> str:
-    return _BASELINE + (
-        f"The collector refuses this collection on an image of vLLM {version}, a release that the memory observers "
-        "are audited for."
-    )
-
-
-_STARTS_ON = "AISim's vLLM launcher starts on vLLM 0.33.0 or later"
 _DECLARE = (
     "Either declare the four non-KV memory values of the profile (weights_bytes, activations_bytes, "
-    "runtime_overhead_bytes and comm_overhead_bytes) and plan again, or collect with"
+    "runtime_overhead_bytes and comm_overhead_bytes) and plan again, or collect on an image of vLLM 0.33.0 or 0.35.0."
 )
-
-
-def _unstarted_note(version: str) -> str:
-    """The note of a request whose image, or whose label while the image is unread, is too old for the launcher.
-
-    Declared memory is no way out there, so the note names the other one alone.
-    """
-    note = _note(f"{_STARTS_ON}, so this request collects no timings on an image of vLLM {version}.")
-    assert note.count(_DECLARE) == 1
-    return note.replace(_DECLARE, "Collect with")
-
-
-def _unstarted_baseline(version: str) -> str:
-    return _BASELINE + f"The collector refuses this collection on an image of vLLM {version}: {_STARTS_ON}."
-
-
-# Version texts that are no release to the collector: it applies neither of its two rules to one of them.
+_STARTS_ON = "AISim's vLLM launcher starts on vLLM 0.33.0 or later"
+_BASELINE = "Selected profile deployment; memory is pending and this collection does not observe it. "
+_PERMITTED = "Collection is permitted; prediction, recommendation and replay require resolved memory."
+# Version texts that are no release to the collector: it applies its first-release rule to none of them.
 _NO_RELEASE = ("0.32.x", "0.32.0-custom")
 
 
-def _expected(version: str) -> tuple[str, str]:
-    """The note and the baseline rule of a pending request of the launcher whose image, or label, is this release.
+def _unobserved_note(version: str, *, label: bool = False) -> str:
+    """The note of a request whose image, or whose ``label`` while the image is unread, has no audited observers."""
+    unread = "That version is the data label of the request; the version of the image decides once it is read. "
+    return (
+        f"The FPM profile has pending memory, and the memory observers are not audited for vLLM {version}: a "
+        "collection of AISim's vLLM launcher (collection.vllm_producer: aisim) records no runtime memory there, so "
+        f"onboard finalize cannot resolve the memory of this request. {unread if label else ''}Timings can be "
+        f"collected; prediction, recommendation and replay require resolved memory. {_DECLARE}"
+    )
 
-    For the releases of these tests: the collector takes 0.34.0; 0.33.0, 0.33.1 and 0.35.0 stand for the audited
-    releases that the launcher starts on, and 0.32.0 (audited) and 0.31.0 (not audited) are older than its first
-    release. The collector takes a text of _NO_RELEASE as it takes 0.34.0, whatever numbers the text holds.
+
+def _unstarted_note(version: str) -> str:
+    """The note of a request whose image, or whose label while the image is unread, is too old for the launcher."""
+    return (
+        f"The FPM profile has pending memory. {_STARTS_ON}, so this request collects no timings and observes no "
+        f"memory on an image of vLLM {version}. Collect with collection.vllm_producer: dynamo on a vLLM release that "
+        "the memory observers are audited for, which needs a Dynamo vLLM runtime image whose worker has "
+        "--benchmark-mode."
+    )
+
+
+def _expected(version: str, *, label: bool = False) -> tuple[str, str] | None:
+    """The note and the baseline rule of a pending request of the launcher, or None where the launcher observes.
+
+    For the releases of these tests: 0.33.0, 0.33.1 and 0.35.0 stand for the audited releases that the launcher
+    starts on, 0.34.0 for one that is not audited, and 0.32.0 (audited) and 0.31.0 (not audited) are older than its
+    first release.
     """
-    if version in _NO_RELEASE:
-        return _MEMORY_NOTE, _BASELINE + _PERMITTED
-    release = tuple(int(part) for part in version.split("."))
-    if release < (0, 33, 0):
-        return _unstarted_note(version), _unstarted_baseline(version)
-    if release != (0, 34, 0):
-        return _refused_note(version), _refused_baseline(version)
-    return _MEMORY_NOTE, _BASELINE + _PERMITTED
-
-
-# The note of a request that names no vLLM version, which its review prints: nothing about the collection.
-_VERSIONLESS_NOTE = _note("Prediction, recommendation and replay require resolved memory.")
+    if version not in _NO_RELEASE:
+        release = tuple(int(part) for part in version.split("."))
+        if release < (0, 33, 0):
+            refused = f"The collector refuses this collection on an image of vLLM {version}: {_STARTS_ON}."
+            return _unstarted_note(version), _BASELINE + refused
+        if release != (0, 34, 0):
+            return None
+    return _unobserved_note(version, label=label), _BASELINE + _PERMITTED
 
 
 def _profile_request(tmp_path, version: str | None, *flags: str, pending: bool = True) -> list[str]:
@@ -803,45 +769,51 @@ def _planned(tmp_path, capsys, version: str, *flags: str, pending: bool = True):
     return SupportRequest.from_yaml(root / "request.yaml"), root, capsys.readouterr().err
 
 
-@pytest.mark.parametrize("named", [False, True], ids=["no-key", "dynamo"])
-@pytest.mark.parametrize("version", ["0.33.0", "0.34.0"])
-def test_a_pending_profile_of_dynamos_worker_gets_no_note_and_keeps_its_plan(
-    tmp_path, capsys, monkeypatch, named, version
-):
-    if not named:
-        # The request form that was saved before the option existed.
+@pytest.mark.parametrize(
+    ("producer", "version"),
+    [
+        # The request form that was saved before the option existed first.
+        ("no-key", "0.33.0"),
+        ("no-key", "0.34.0"),
+        ("dynamo", "0.33.0"),
+        ("dynamo", "0.34.0"),
+        ("aisim", "0.33.0"),
+        ("aisim", "0.35.0"),
+    ],
+)
+def test_a_pending_profile_that_its_producer_observes_gets_no_note(tmp_path, capsys, monkeypatch, producer, version):
+    if producer == "no-key":
         monkeypatch.setattr("aisim.support.cli.FRESH_REQUEST_VLLM_PRODUCER", None)
-    request, root, stderr = _planned(tmp_path, capsys, version, *(("--vllm-producer", "dynamo") if named else ()))
+    request, root, stderr = _planned(
+        tmp_path, capsys, version, *(("--vllm-producer", "dynamo") if producer == "dynamo" else ())
+    )
 
-    assert request.collection.vllm_producer == ("dynamo" if named else None)
+    assert request.collection.vllm_producer == (None if producer == "no-key" else producer)
     assert request.profile_deployment().resources.memory_source == "pending"
     assert launcher_memory_note(request) is None and stderr == ""
     plan = json.loads((root / "support-plan.json").read_text())
-    observed = version == "0.33.0"
+    observed = version != "0.34.0"
     assert plan["fpm"]["scheduling_policy"] == (_SYNCHRONOUS_POLICY if observed else _NATIVE_TIMING_POLICY)
     assert plan["prerequisites"][0]["detail"] == (
-        _OBSERVED_PENDING_MEMORY_DETAILS["0.33.0"] if observed else _SAVED_PENDING_MEMORY_DETAIL
+        _OBSERVED_PENDING_MEMORY_DETAILS[version] if observed else _SAVED_PENDING_MEMORY_DETAIL
     )
     assert "finalize" in json.loads((root / "commands.json").read_text())
 
 
-@pytest.mark.parametrize("version", ["0.35.0", "0.34.0", "0.33.0", "0.32.0", "0.31.0", "0.32.x"])
-def test_a_pending_profile_of_aisims_launcher_gets_a_note_and_is_not_refused(tmp_path, capsys, version):
+@pytest.mark.parametrize("version", ["0.34.0", "0.32.0", "0.31.0", "0.32.x"])
+def test_a_pending_profile_that_the_launcher_cannot_observe_gets_a_note_and_is_not_refused(tmp_path, capsys, version):
     request, root, stderr = _planned(tmp_path, capsys, version)
-    # The label stands for the release of the image until the image is read. On a release that the memory
-    # observers are audited for, and on one older than the first that the launcher starts on, the note names the
-    # collector's refusal instead of promising timings. A label that is no release to the collector gets the
-    # promise, as the collector applies neither rule to it.
-    note, baseline = _expected(version)
+    # The label stands for the release of the image until the image is read. On a release older than the first that
+    # the launcher starts on, the note names the collector's refusal instead of promising timings.
+    note, baseline = _expected(version, label=True)
     promised = version in ("0.34.0", *_NO_RELEASE)
-    assert (note == _MEMORY_NOTE) is promised
 
     assert request.collection.vllm_producer == "aisim"
     assert request.profile_deployment().resources.memory_source == "pending"
     assert request.identity.runtime_framework_version is None
     assert launcher_memory_note(request) == note
     assert stderr == note + "\n"
-    # The plan says the same, and nothing that holds only for the memory observation of Dynamo's producer.
+    # The plan says the same, and nothing that holds only for a collection that observes the memory.
     text = (root / "support-plan.json").read_text()
     plan = json.loads(text)
     assert plan["prerequisites"][0] == {
@@ -849,14 +821,12 @@ def test_a_pending_profile_of_aisims_launcher_gets_a_note_and_is_not_refused(tmp
         "status": "runtime_memory_pending",
         "detail": f"Identity, precision, topology and cache geometry are declared. {note}",
     }
-    assert plan["fpm"]["scheduling_policy"] == (
-        "Native timing collection policy; AISim's vLLM launcher observes no runtime memory."
-    )
+    assert plan["fpm"]["scheduling_policy"] == _NATIVE_TIMING_POLICY
     assert plan["search"]["baseline_rule"] == baseline
     for promise in ("Timings can be collected", "Collection is permitted"):
         assert (promise in text) is promised
-    for dynamo_only in ("Runtime memory is collected during worker initialization", "Run onboard finalize"):
-        assert dynamo_only not in text
+    for observed_only in ("Runtime memory is collected during worker initialization", "Run onboard finalize"):
+        assert observed_only not in text
     commands = json.loads((root / "commands.json").read_text())
     assert "finalize" not in commands and "fpm_run_local" in commands
     check_plan(request, root)
@@ -883,74 +853,74 @@ def _observed_plan(work, capsys, label: str, runtime: str, *, pending: bool = Tr
 
 
 @pytest.mark.parametrize(
-    ("label", "runtime", "rule"),
+    ("label", "runtime"),
     [
         # The observed version of the image decides, whatever the label says.
-        ("0.33.0", "0.33.0", "memory"),
-        ("0.33.1", "0.33.1", "memory"),
-        ("0.34.0", "0.33.0", "memory"),
-        ("0.34.0", "0.35.0", "memory"),
-        ("0.35.0", "0.35.0", "memory"),
-        ("0.33.0", "0.34.0", None),
-        ("0.35.0", "0.34.0", None),
-        ("0.34.0", "0.34.0", None),
+        ("0.33.0", "0.33.0"),
+        ("0.33.1", "0.33.1"),
+        ("0.34.0", "0.33.0"),
+        ("0.34.0", "0.35.0"),
+        ("0.35.0", "0.35.0"),
+        ("0.33.0", "0.34.0"),
+        ("0.35.0", "0.34.0"),
+        ("0.34.0", "0.34.0"),
         # A release older than the first that the launcher starts on, audited for the memory observers or not.
-        ("0.32.0", "0.32.0", "floor"),
-        ("0.31.0", "0.31.0", "floor"),
-        ("0.35.0", "0.32.0", "floor"),
-        ("0.32.0", "0.34.0", None),
-        # An observed version that is no release to the collector, whatever numbers it holds: neither rule.
-        ("0.35.0", "0.32.0-custom", None),
-        ("0.32.0", "0.32.x", None),
+        ("0.32.0", "0.32.0"),
+        ("0.31.0", "0.31.0"),
+        ("0.35.0", "0.32.0"),
+        ("0.32.0", "0.34.0"),
+        # An observed version that is no release to the collector, whatever numbers it holds.
+        ("0.35.0", "0.32.0-custom"),
+        ("0.32.0", "0.32.x"),
     ],
 )
-def test_the_memory_note_promises_timings_only_on_an_image_that_the_collector_takes(
-    tmp_path, capsys, label, runtime, rule
+def test_the_memory_note_follows_the_image_and_promises_timings_only_where_the_collector_takes_it(
+    tmp_path, capsys, label, runtime
 ):
-    # Once the runtime version of the image is known, the collector refuses this producer on a release older than
-    # the first that the launcher starts on, and for a pending profile on a release that the memory observers are
-    # audited for. The note and the plan of such a request say so.
     root, stderr = _observed_plan(tmp_path, capsys, label, runtime)
-    note, baseline = _expected(runtime)
-    assert (note == _MEMORY_NOTE) is (rule is None)
-    assert stderr == note + "\n"
+    expected = _expected(runtime)
+    unstarted = expected is not None and expected[0] == _unstarted_note(runtime)
+    assert stderr == ("" if expected is None else expected[0] + "\n")
     text = (root / "support-plan.json").read_text()
     plan = json.loads(text)
-    assert plan["prerequisites"][0]["detail"].endswith(f"are declared. {note}")
-    assert plan["search"]["baseline_rule"] == baseline
-    for promise in ("Timings can be collected", "Collection is permitted"):
-        assert (promise in text) is (rule is None)
+    if expected is not None:
+        note, baseline = expected
+        assert plan["prerequisites"][0]["detail"].endswith(f"are declared. {note}")
+        assert plan["search"]["baseline_rule"] == baseline
+    else:
+        # The texts speak of the image too, whatever the label says.
+        assert plan["fpm"]["scheduling_policy"] == _SYNCHRONOUS_POLICY
+        assert f"initialization for vLLM {runtime} layouts" in plan["prerequisites"][0]["detail"].replace(
+            "supported ", ""
+        )
+    assert ("Collection is permitted" in text) is not unstarted
+    assert ("finalize" in json.loads((root / "commands.json").read_text())) is (expected is None)
     check_plan(SupportRequest.from_yaml(root / "request.yaml"), root)
 
-    # The plan promises timings exactly when the collector plans the same request.
+    # The collector plans the request, but on a release that the launcher does not start on.
+    refusal = f"vLLM {runtime} is not supported with --fpm-vllm-producer aisim: {_STARTS_ON}"
     collect = ["onboard", "collect-fpm", "--config", str(root / "request.yaml"), "--output-dir", str(root)]
-    refusals = {
-        "memory": f"(the FPM profile has pending memory and vLLM {runtime} is an audited release) is not supported",
-        "floor": f"vLLM {runtime} is not supported with --fpm-vllm-producer aisim: {_STARTS_ON}",
-    }
-    if rule is None:
-        assert cli.main(collect) == 0
-        error = capsys.readouterr().err
-        assert note in error and not [refusal for refusal in refusals.values() if refusal in error]
-    else:
+    if unstarted:
         with pytest.raises(SystemExit):
             cli.main(collect)
         error = capsys.readouterr().err
         # The note names the request fields first.
-        assert -1 < error.index(note) < error.index(refusals[rule])
-        assert refusals["floor" if rule == "memory" else "memory"] not in error
+        assert -1 < error.index(note) < error.index(refusal)
+    else:
+        assert cli.main(collect) == 0
+        error = capsys.readouterr().err
+        assert "is not supported" not in error and (expected is None or note in error)
 
     # The note names declared memory as a way out exactly when the collector plans the request with it.
     declared, stderr = _observed_plan(tmp_path / "declared", capsys, label, runtime, pending=False)
     assert stderr == ""
     collect = ["onboard", "collect-fpm", "--config", str(declared / "request.yaml"), "--output-dir", str(declared)]
-    if rule == "floor":
+    if unstarted:
         assert "declare" not in note
         with pytest.raises(SystemExit):
             cli.main(collect)
-        assert refusals["floor"] in capsys.readouterr().err
+        assert refusal in capsys.readouterr().err
     else:
-        assert _DECLARE in note
         assert cli.main(collect) == 0
         assert "is not supported" not in capsys.readouterr().err
 
@@ -982,7 +952,7 @@ def test_a_declared_profile_of_aisims_launcher_gets_no_memory_note(tmp_path, cap
     assert request.collection.vllm_producer == "aisim"
     assert request.profile_deployment().resources.memory_source == "declared"
     assert launcher_memory_note(request) is None and stderr == ""
-    assert "AISim's vLLM launcher observes no runtime memory" not in (root / "support-plan.json").read_text()
+    assert "memory is pending" not in (root / "support-plan.json").read_text()
     assert cli.main(["onboard", "collect-fpm", "--config", str(root / "request.yaml"), "--output-dir", str(root)]) == 0
     assert "pending memory" not in capsys.readouterr().err
 
@@ -1001,7 +971,7 @@ def test_the_profile_review_says_who_observes_pending_memory(tmp_path, capsys, m
 
     assert request.collection.vllm_producer == (None if producer == "no-key" else producer)
     assert "  Memory source: pending." in review
-    # What the review says of the memory observation of Dynamo's worker on this release.
+    # What the review says of the memory observation on this release.
     observed = (
         f"  Memory is observed during initialized vLLM {version} collection."
         if version in ("0.35.0", "0.33.0", "0.32.0")
@@ -1011,8 +981,9 @@ def test_the_profile_review_says_who_observes_pending_memory(tmp_path, capsys, m
     finalize = "  Displayed byte estimates are planning evidence. Finalize the collected memory before simulation."
     # The review prints the note that the plan of the request records.
     notes = [line for line in review if "AISim's vLLM launcher" in line]
-    if producer == "aisim":
-        assert notes == [f"  {_expected(version)[0]}"]
+    expected = _expected(version, label=True) if producer == "aisim" else None
+    if expected is not None:
+        assert notes == [f"  {expected[0]}"]
         assert observed not in review and finalize not in review
     else:
         assert observed in review and finalize in review
@@ -1021,7 +992,7 @@ def test_the_profile_review_says_who_observes_pending_memory(tmp_path, capsys, m
 
 # The request form that was saved before the option existed first, then the two producers by name.
 @pytest.mark.parametrize("producer", ["no-key", "dynamo", "aisim"])
-def test_the_review_of_a_request_without_a_version_says_who_observes_pending_memory(
+def test_the_review_of_a_request_without_a_version_names_the_releases_that_its_producer_observes(
     tmp_path, capsys, monkeypatch, producer
 ):
     if producer == "no-key":
@@ -1035,17 +1006,13 @@ def test_the_review_of_a_request_without_a_version_says_who_observes_pending_mem
     assert request.identity.framework_version is None
     assert request.collection.vllm_producer == (None if producer == "no-key" else producer)
     assert "  Memory source: pending." in review
-    # What holds for the memory observation of Dynamo's worker, whatever release the image turns out to run.
-    dynamo_only = (
-        "  No activation or non-KV byte estimate is required.",
-        "  Displayed byte estimates are planning evidence. Finalize the collected memory before simulation.",
+    assert "  No activation or non-KV byte estimate is required." in review
+    assert "  Displayed byte estimates are planning evidence. Finalize the collected memory before simulation." in review
+    releases = "0.33.0, 0.35.0" if producer == "aisim" else "0.27.0, 0.32.0, 0.33.0, 0.35.0"
+    assert (
+        f"  Memory is observed if the image runs vLLM {releases}; on another version the collection holds timings only."
+        in review
     )
-    if producer == "aisim":
-        assert f"  {_VERSIONLESS_NOTE}" in review
-        assert not [line for line in review if line in dynamo_only or "Timings can be collected" in line]
-    else:
-        assert all(line in review for line in dynamo_only)
-        assert not [line for line in review if "AISim's vLLM launcher" in line]
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1053,8 +1020,8 @@ def test_the_review_of_a_request_without_a_version_says_who_observes_pending_mem
 # ---------------------------------------------------------------------------------------------------------------
 
 _VERSION = "0.35.0"
-# A release that the launcher starts on and the memory observers of Dynamo's worker are not audited for: the
-# launcher collects a profile with pending memory there. It has no GPU iteration timing.
+# A release that the launcher starts on and the memory observers are not audited for. It has no GPU iteration
+# timing.
 _UNOBSERVED_VERSION = "0.34.0"
 # What the stand-in cluster writes to stderr when a cell starts.
 _CELL_STARTS = "stand-in cluster: a cell starts"
@@ -1140,6 +1107,30 @@ def _stand_in_cluster(monkeypatch, launched: list, version: str) -> None:
                     self.cell["workload_kind"], rank, dp, requested=options["timing_source"], version=version
                 )
                 (self.raw / f"benchmark-dp{rank}.json").write_text(json.dumps(payload))
+            if "FpmResourceVllmBenchScheduler" in (self.cell_dir / "run.sh").read_text():
+                self._observe_memory(options)
+
+        def _observe_memory(self, options):
+            """Write what the memory observers write in a pod of one rank."""
+            from .test_onboard_finalization import _memory
+
+            plan = json.loads((self.cell_dir.parent.parent / "collection-plan.json").read_text())
+            records = _memory(
+                json.loads((self.raw / "collector-provenance.json").read_text()),
+                self.cell["workload_kind"],
+                plan["model_path"],
+                plan["fpm_profile"]["model_revision"],
+            )
+            for record, name in zip(records, ("worker-dp0-tp0-pp0", "scheduler-dp0"), strict=True):
+                config = record["resolved_config"]
+                config["model_config"]["max_model_len"] = options["vllm_max_model_len"]
+                config["scheduler_config"].update(
+                    max_num_batched_tokens=options["max_num_batched_tokens"], max_num_seqs=options["max_num_seqs"]
+                )
+                for group in record["cache"]["groups"]:
+                    # The pool of 900 blocks holds the 32,768 tokens of context of the request.
+                    group["block_size_tokens"] = 64
+                (self.raw / f"fpm-memory-{name}.json").write_text(json.dumps(record))
 
         def collect(self, _pods, *, require_benchmark=True):
             pass
@@ -1161,8 +1152,9 @@ def default_walk(request, tmp_path, monkeypatch, capsys):
     """Guided onboarding with the producer that a new request gets: init, plan, preview, smoke, formal, readiness.
 
     The parameter is the request: with a profile whose memory is declared (default) or pending, or without a profile.
-    ``pending-profile-no-version`` is the pending profile of a request that names no vLLM version. The image of a
-    pending profile runs _UNOBSERVED_VERSION, that of every other request _VERSION.
+    ``-no-version`` marks the request that names no vLLM version. The image of an ``observed-profile``, whose memory
+    is pending too, runs _VERSION as that of every other request; the image of a ``pending-profile`` runs
+    _UNOBSERVED_VERSION.
     """
     kind = getattr(request, "param", "declared-profile")
     launched: list = []
@@ -1177,8 +1169,8 @@ def default_walk(request, tmp_path, monkeypatch, capsys):
         init += ["--tensor-parallel", "1", "--max-num-tokens", "128", "--max-batch-size", "16"]
         init += ["--input-tokens", "64", "--output-tokens", "16"]
     else:
-        version = None if kind == "pending-profile-no-version" else image_version
-        init = _profile_request(tmp_path, version, pending=kind.startswith("pending-profile"))
+        version = None if kind.endswith("-no-version") else image_version
+        init = _profile_request(tmp_path, version, pending=not kind.startswith("declared-profile"))
     assert cli.main(init) == 0
     capsys.readouterr()
     planned = tmp_path / "plan"
@@ -1220,7 +1212,9 @@ def default_walk(request, tmp_path, monkeypatch, capsys):
     )
 
 
-@pytest.mark.parametrize("default_walk", ["declared-profile", "pending-profile", "no-profile"], indirect=True)
+@pytest.mark.parametrize(
+    "default_walk", ["declared-profile", "observed-profile", "pending-profile", "no-profile"], indirect=True
+)
 def test_a_new_request_runs_from_init_to_readiness_with_aisims_launcher(default_walk, monkeypatch, capsys):
     walk = default_walk
     pending = walk.kind == "pending-profile"
@@ -1232,9 +1226,11 @@ def test_a_new_request_runs_from_init_to_readiness_with_aisims_launcher(default_
         assert step.code == 0
     command = walk.preview.out.strip().splitlines()[-1].split()
     assert _flag(command, "--fpm-vllm-producer") == "aisim" and "--no-fpm-measure-power" in command
-    # A pending profile is collected, with the note on every command that builds the collector command.
+    # A pending profile is collected on a release without audited observers, with the note on every command that
+    # builds the collector command.
     for step in (walk.preview, walk.smoke, walk.formal):
-        assert (_MEMORY_NOTE in step.err) is pending
+        # The preview has not read the image.
+        assert (_unobserved_note(walk.version, label=step is walk.preview) in step.err) is pending
 
     # Both phases ran once in the smoke run and once in the formal run, from the files of the launcher.
     assert sorted(cell[:2] for cell in walk.launched) == [
@@ -1245,8 +1241,11 @@ def test_a_new_request_runs_from_init_to_readiness_with_aisims_launcher(default_
     ]
     for _phase, _campaign_name, staged in walk.launched:
         assert "vllmbench_launcher.py" in staged and "vllmbench_scheduler.py" in staged
-        # Neither the preflight of Dynamo's runtime nor a memory observer.
-        assert "preflight.py" not in staged and not [name for name in staged if name.startswith("fpm_memory")]
+        # Not the preflight of Dynamo's runtime, and the observers of the launcher on an audited release only.
+        assert "preflight.py" not in staged
+        assert [name for name in staged if name.startswith("fpm_memory")] == (
+            [] if pending else ["fpm_memory_observer.py", "fpm_memory_vllmbench_scheduler.py", "fpm_memory_worker.py"]
+        )
     (plan_path,) = (walk.root / "fpm-artifacts").glob("*/collection-plan.json")
     options = json.loads(plan_path.read_text())["options"]
     assert (options["vllm_producer"], options["timing_source"]) == ("aisim", "host" if pending else "cuda-event")
@@ -1274,25 +1273,31 @@ def test_a_new_request_runs_from_init_to_readiness_with_aisims_launcher(default_
     assert len(walk.launched) == 4
 
 
-def test_a_pending_profile_starts_no_cell_on_a_release_that_dynamos_worker_observes(tmp_path, monkeypatch, capsys):
-    # The first execution reads the version of the image. On vLLM 0.35.0 Dynamo's worker can observe the pending
-    # memory and the launcher cannot, so the collector refuses the launcher before a cell starts.
-    launched: list = []
-    _stand_in_cluster(monkeypatch, launched, _VERSION)
-    assert cli.main(_profile_request(tmp_path, None)) == 0
-    planned = tmp_path / "plan"
-    assert cli.main(["onboard", "plan", "--config", str(tmp_path / "request.yaml"), "--output-dir", str(planned)]) == 0
+def _finalize(root, target) -> list[str]:
+    paths = ("--config", str(root / "request.yaml"), "--output-dir", str(root), "--resolved-output-dir", str(target))
+    return ["onboard", "finalize", *paths]
+
+
+@pytest.mark.parametrize("default_walk", ["observed-profile", "observed-profile-no-version"], indirect=True)
+def test_finalize_resolves_the_pending_memory_of_a_launcher_campaign(default_walk, tmp_path, capsys):
+    root, target = default_walk.root, tmp_path / "resolved"
+    assert default_walk.formal.code == 0
+    # The plan names the command, and nothing on the way says that the memory stays pending.
+    planned = json.loads((root / "commands.json").read_text())["finalize"]
+    assert planned == ["aisim", *_finalize(root, root.with_name(root.name + "-resolved"))]
+    for step in (default_walk.plan, default_walk.preview, default_walk.smoke, default_walk.formal):
+        assert "pending memory" not in step.err
+    # Finalization refuses a cell that was scheduled asynchronously.
+    scripts = list((root / "fpm-artifacts").glob("*/cells/*/run.sh"))
+    assert len(scripts) == 2 and all(" --no-async-scheduling " in script.read_text() for script in scripts)
+
+    assert cli.main(_finalize(root, target)) == 0
     capsys.readouterr()
-    collect = ["onboard", "collect-fpm", "--config", str(planned / "request.yaml"), "--output-dir", str(planned)]
 
-    with pytest.raises(SystemExit) as stopped:
-        cli.main([*collect, "--image", f"vllm/vllm-openai:v{_VERSION}", "--execute", "--smoke"])
-
-    assert stopped.value.code == 2 and launched == []
-    error = capsys.readouterr().err
-    assert _refused_note(_VERSION) in error and _CELL_STARTS not in error
-    assert f"(the FPM profile has pending memory and vLLM {_VERSION} is an audited release) is not supported" in error
-    assert "Set collection.vllm_producer: dynamo" in error
+    resources = SupportRequest.from_yaml(target / "request.yaml").profile_deployment().resources
+    assert resources.memory_source == "runtime"
+    # The smaller pool of the two phases, 900 blocks of 1,024 bytes, without its null block.
+    assert resources.runtime_memory.kv_cache_bytes == 899 * 1024
 
 
 def test_finalization_takes_the_clock_that_the_collector_froze_for_a_request_that_names_none(default_walk):
@@ -1305,7 +1310,7 @@ def test_finalization_takes_the_clock_that_the_collector_froze_for_a_request_tha
     assert json.loads(plan_path.read_text())["options"]["timing_source"] == "cuda-event"
 
     # The saved options equal the reviewed ones with the derived clock, so the verification goes on to the cells,
-    # where it asks for the memory records that only a collection of Dynamo's producer holds.
+    # where it asks for the memory records that a collection of a declared profile does not hold.
     with pytest.raises(ValueError, match="runtime memory worker rank evidence is incomplete"):
         finalization._verify_collection(request, root)
 
@@ -1319,6 +1324,7 @@ def test_finalization_takes_the_clock_that_the_collector_froze_for_a_request_tha
 @pytest.mark.parametrize("default_walk", ["pending-profile-no-version"], indirect=True)
 def test_a_request_without_a_version_gets_the_memory_note_with_its_first_execute(default_walk):
     walk = default_walk
+    note = _unobserved_note(walk.version)
     request = SupportRequest.from_yaml(walk.planned / "request.yaml")
 
     # While the request names no version, nothing says what the image runs: no note, and a plan that waits for it.
@@ -1331,20 +1337,20 @@ def test_a_request_without_a_version_gets_the_memory_note_with_its_first_execute
     assert json.loads(walk.preview.out)["status"] == "pending_runtime_version"
 
     # The first execution reads the version of the image and says the note once, before a cell starts.
-    assert walk.smoke.code == 0 and walk.smoke.err.count(_MEMORY_NOTE) == 1
-    assert -1 < walk.smoke.err.index(_MEMORY_NOTE) < walk.smoke.err.index(_CELL_STARTS)
+    assert walk.smoke.code == 0 and walk.smoke.err.count(note) == 1
+    assert -1 < walk.smoke.err.index(note) < walk.smoke.err.index(_CELL_STARTS)
     resolved = SupportRequest.from_yaml(walk.root / "request.yaml")
     assert (resolved.identity.framework_version, resolved.identity.runtime_framework_version) == (
         walk.version,
         walk.version,
     )
-    assert launcher_memory_note(resolved) == _MEMORY_NOTE
+    assert launcher_memory_note(resolved) == note
     # The plan of the resolved request is the plan of a request that names its version.
     assert "finalize" not in json.loads((walk.root / "commands.json").read_text())
     prerequisite = json.loads((walk.root / "support-plan.json").read_text())["prerequisites"][0]
-    assert prerequisite["status"] == "runtime_memory_pending" and prerequisite["detail"].endswith(_MEMORY_NOTE)
+    assert prerequisite["status"] == "runtime_memory_pending" and prerequisite["detail"].endswith(note)
     # The formal campaign of the resolved request says the note again and runs both phases.
-    assert walk.formal.code == 0 and _MEMORY_NOTE in walk.formal.err
+    assert walk.formal.code == 0 and note in walk.formal.err
     assert sorted(cell[:2] for cell in walk.launched if cell[1] == "formal") == [
         ("decode", "formal"),
         ("prefill", "formal"),
@@ -1357,18 +1363,7 @@ def test_finalize_answers_a_pending_launcher_campaign_with_the_memory_note(defau
     assert default_walk.formal.code == 0 and "finalize" not in json.loads((root / "commands.json").read_text())
 
     with pytest.raises(SystemExit) as stopped:
-        cli.main(
-            [
-                "onboard",
-                "finalize",
-                "--config",
-                str(root / "request.yaml"),
-                "--output-dir",
-                str(root),
-                "--resolved-output-dir",
-                str(target),
-            ]
-        )
+        cli.main(_finalize(root, target))
     assert stopped.value.code == 2
-    assert _MEMORY_NOTE in capsys.readouterr().err
+    assert _unobserved_note(default_walk.version) in capsys.readouterr().err
     assert not target.exists()

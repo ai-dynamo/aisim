@@ -23,6 +23,7 @@ Run it with the interpreter of a vLLM environment, one engine at a time on the G
 
 from __future__ import annotations
 
+import importlib.metadata
 import itertools
 import json
 import math
@@ -321,6 +322,39 @@ def test_decode_run_on_the_host_clock_carries_no_gpu_field(tmp_path):
     _check_points(data, "decode")
     merged = _check_result_files(output, data)
     _check_host_clock(data, merged, output, "host", "disabled_by_flag")
+    _check_process(completed, output, before)
+
+
+def test_the_execution_observers_run_beside_the_benchmark(tmp_path, monkeypatch):
+    """The observer classes of a collector cell, with the output directory that the observers take outside a cell."""
+    provenance, observed = tmp_path / "provenance.json", tmp_path / "observed"
+    provenance.write_text(json.dumps({"run_id": "gpu-test", "purpose": "matched_serving_accuracy"}))
+    monkeypatch.setenv("FPM_EXECUTION_PROVENANCE_FILE", str(provenance))
+    monkeypatch.setenv("FPM_EXECUTION_OUTPUT_DIR", str(observed))
+    before = _gpu_processes()
+    completed, output = _launch(
+        tmp_path,
+        "prefill",
+        *("--worker-cls", "fpm_memory_worker.FpmExecutionWorker"),
+        *("--scheduler-cls", "fpm_memory_vllmbench_scheduler.FpmExecutionVllmBenchScheduler"),
+    )
+
+    assert completed.returncode == 0, completed.stderr[-4000:]
+    data = json.loads(output.read_text())
+    _check_points(data, "prefill")
+    _check_result_files(output, data)
+    records = {path.name: json.loads(path.read_text()) for path in observed.glob("fpm-*.json")}
+    assert set(records) == {
+        "fpm-cpu-scheduler-dp0.json",
+        "fpm-cpu-worker-dp0-tp0-pp0.json",
+        "fpm-execution-worker-dp0-tp0-pp0.json",
+    }
+    # On a release that the observers are not audited for, such as 0.34.0, the record says so.
+    sys.path.append(str(RUNTIME))
+    from fpm_memory_observer import EXECUTION_SUPPORTED_VERSIONS, audited_release
+
+    audited = audited_release(importlib.metadata.version("vllm"), EXECUTION_SUPPORTED_VERSIONS)
+    assert records["fpm-execution-worker-dp0-tp0-pp0.json"]["status"] == ("observed" if audited else "unresolved")
     _check_process(completed, output, before)
 
 

@@ -101,11 +101,11 @@ prerequisites against the user's environment, and record each item:
   which names the releases the launcher was run on and what it does on any other. A cell that
   needs what only Dynamo's vLLM worker provides takes the Dynamo producer instead
   (`aisim onboard init --vllm-producer dynamo`), which needs a Dynamo vLLM runtime image whose
-  worker has `--benchmark-mode`. The main case is a profile whose memory is still pending,
-  because
+  worker has `--benchmark-mode`. For a profile whose memory is still pending, take an image at a
+  release that
   [finalize runtime memory](../../../docs/perf-model/fpm-self-service/implementation.md#finalize-runtime-memory)
-  reads the observations of Dynamo's worker; the image is then at a release that finalization
-  accepts (the lists are in `python/aisim/collector/fpm_forward/runtime/fpm_memory_observer.py`).
+  accepts, with either producer (the lists are in
+  `python/aisim/collector/fpm_forward/runtime/fpm_memory_observer.py`).
   [vLLM producers](../../../docs/perf-model/fpm-self-service/implementation.md#vllm-producers)
   lists what each producer measures and what planning refuses for the default one;
 - the checkpoint at its pinned revision, on storage the allocation mounts. When the model is a

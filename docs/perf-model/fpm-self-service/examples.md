@@ -337,11 +337,10 @@ aisim onboard init "${init_args[@]}" --output "$FPM_RUN/draft-request.yaml"
 needs a Dynamo vLLM runtime image whose worker has `--benchmark-mode`. The
 profile's memory stays pending here, and
 [B5](#b5-finalize-memory-and-check-queries) resolves it from the memory
-observations of that worker. Without the flag, a new request collects with
-AISim's own launcher in a stock vLLM image, which times the GPU step on vLLM
-0.35.0 and later and runs no memory observer: use it for a profile whose memory
-is already resolved, pass a stock vLLM image as `--image`, and leave out the
-memory finalization of B5. See
+observations of the collection. Without the flag, a new request collects with
+AISim's own launcher, which times the GPU step on vLLM 0.35.0 and later: pass a
+stock vLLM image as `--image`. B5 stays the same on a release that the memory
+observers are audited for. See
 [vLLM producers](implementation.md#vllm-producers) and
 [Example G](#example-g-collect-a-qwen3-06b-profile-with-the-default-vllm-producer).
 
@@ -1325,23 +1324,14 @@ image.
 
 ### G1. Prepare the campaign
 
-Two things differ from Example B. The profile declares its memory, because the
-launcher runs no memory observer: with pending memory a plan that names its
-vLLM version carries a note, and `onboard finalize` cannot resolve the memory
-with this producer: on the collected campaign it stops with the same note, and
-the `commands.json` of such a plan holds no `finalize` command. The timings
-can still be collected on an image whose vLLM release the launcher starts on
-and the memory observers are not audited for, such as 0.34.0. On an audited
-release that the launcher starts on (0.33.0 and its patch releases, and the
-0.35.0 of this example) the note names the collector's refusal instead, and no
-cell runs. On a release older than 0.33.0 no cell runs either: the note says that
-the launcher does not start there, and the one way out it names is the Dynamo
-producer on a release that its memory observers are audited for, which needs
-a Dynamo vLLM runtime image whose worker has `--benchmark-mode`. A request
-that names no version, as this one, gets the note with the first `--execute`,
-once the version of the image is read and before a cell starts. And the model
-is a Hub ID that the engine loads offline from a cache, so the request pins
-the 40-character commit of the cached snapshot
+Two things differ from Example B. The profile declares its memory, so the
+campaign needs no finalization. To have the collection observe it instead,
+leave the four `*_bytes` lines out of `resource-overrides.yaml` and run
+[B5](#b5-finalize-memory-and-check-queries) after the formal run; both phases
+then use [synchronous scheduling](implementation.md#finalize-runtime-memory),
+which changes the decode timings. And the model is a Hub ID that the engine
+loads offline from a cache, so the request pins the 40-character commit of the
+cached snapshot
 ([why](implementation.md#check-timing-readiness-before-full-collection)).
 
 ```bash
@@ -1438,10 +1428,10 @@ writes the `runtime-resolved/` child plan, and that plan collects on the clock
 `cuda-event` ([the clock of a plan](implementation.md#vllm-producers)). Both
 cells pass and readiness reports `status: ready`: the prefill points are
 direct-eligible, and the decode points of this dense model carry
-`skip:dense_model_content_insensitive`. Each cell lists the missing worker and
-scheduler CPU records as `warnings`: this producer runs no observer, so these
-records cannot exist and do not block. Without the pinned revision of G1 the
-decode points read `fake_fallback` and readiness is `blocked`.
+`skip:dense_model_content_insensitive`. `execution.status` is `qualified`: the
+observers recorded the attention backend, the resolved configuration and the
+CPU affinity of the worker. Without the pinned revision of G1 the decode points
+read `fake_fallback` and readiness is `blocked`.
 
 **Expected from the formal run:** both cells publish. With these inputs the
 prefill cell holds 271 points and the decode cell 83, and the pair under
@@ -1482,10 +1472,7 @@ prefill rows carry the regime `n/a` and the decode rows
 under `dynamo_native_single_sample_v1` instead; one data root holds one of the
 two ([contract](../methods/whole-forward.md#native-cuda-measured-rows)).
 
-`onboard validate-collection` works as in B4. Expect `execution` to stay
-`incomplete` and the repeatability points to stay `unestablished`: both need the
-runtime observers that this producer does not run
-([vLLM producers](implementation.md#vllm-producers)).
+`onboard validate-collection` works as in B4.
 
 ### G5. Run Replay
 

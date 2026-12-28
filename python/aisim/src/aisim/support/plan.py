@@ -47,6 +47,12 @@ SOURCE_MANIFEST_RELEASES = ("0.32.0", "0.33.0")
 # collector holds against it. Planning must not import the collector. Tests keep the copies equal.
 LAUNCHER_MIN_VERSION = (0, 33, 0)
 _LAUNCHER_STARTS_ON = f"AISim's vLLM launcher starts on vLLM {'.'.join(map(str, LAUNCHER_MIN_VERSION))} or later"
+# The releases of MEMORY_OBSERVATION_VERSIONS that AISim's launcher starts on.
+LAUNCHER_MEMORY_VERSIONS = tuple(
+    version
+    for version in MEMORY_OBSERVATION_VERSIONS
+    if tuple(int(part) for part in version.split(".")) >= LAUNCHER_MIN_VERSION
+)
 _VERSION_RELEASE = re.compile(r"^v?(\d+(?:\.\d+)*)(.*)$")
 _VERSION_MARKER = re.compile(r"[.\-_]?(alpha|beta|preview|pre|post|rev|dev|rc|a|b|c|r)[.\-_]?\d*")
 _VERSION_LOCAL = re.compile(r"^[a-z0-9]+(?:[.\-_][a-z0-9]+)*$")
@@ -394,76 +400,69 @@ def prefix_caching_note(request: SupportRequest) -> str | None:
     return _grouped_cold_reason(request, deployment, request.scheduler_limits()["max_batched_tokens"])
 
 
-def _launcher_refused_version(request: SupportRequest) -> str | None:
-    """The vLLM version on which the collector refuses AISim's launcher for the pending memory of this request.
+def memory_text_version(request: SupportRequest) -> str | None:
+    """The vLLM version that the pending-memory texts of a request speak of.
 
-    The collector refuses that producer for a profile with pending memory once the image is seen to run a release
-    that the memory observers are audited for. The observed version of the image decides, and the data label of
-    the request stands for it until the image is read. None for every other version, and for a request without one.
-    An audited release that the launcher does not start on is refused for that first
-    (_launcher_unstarted_version).
+    The observed version of the image selects the observers. The texts of Dynamo's worker read the data label
+    alone, because check_plan compares saved plans byte for byte.
     """
-    version = request.identity.runtime_framework_version or request.identity.framework_version
-    return version if audited_memory_release(version) is not None else None
+    identity = request.identity
+    if request.collection.producer == "aisim" and identity.runtime_framework_version is not None:
+        return identity.runtime_framework_version
+    return identity.framework_version
 
 
 def _launcher_unstarted_version(request: SupportRequest) -> str | None:
     """The vLLM version of this request when it is older than the first release AISim's launcher starts on.
 
-    The collector refuses that producer once the image is seen to run such a release. It does so before it reads
-    the memory of the profile, so the request is refused with declared memory too. As in
-    _launcher_refused_version, the observed version of the image decides, and the data label of the request
-    stands for it until the image is read. None for every other version, and for a request without one.
+    The collector refuses that producer once the image is seen to run such a release, with declared memory too. The
+    observed version of the image decides, and the data label of the request stands for it until the image is
+    read. None for every other version, and for a request without one.
     """
     version = request.identity.runtime_framework_version or request.identity.framework_version
     release = _release_numbers(version)
     return version if release is not None and release < LAUNCHER_MIN_VERSION else None
 
 
-def launcher_memory_note(request: SupportRequest, *, pending_version: bool = False) -> str | None:
+def launcher_memory_note(request: SupportRequest) -> str | None:
     """Why a collection of AISim's vLLM launcher leaves the pending memory of its profile pending, and the ways out.
 
-    The memory observers take the place of vLLM's worker and scheduler classes, which the launcher sets itself, and
-    their scheduler class is a subclass of Dynamo's vLLM scheduler. None for a request of Dynamo's worker, for a
-    profile whose memory is declared or observed, and for a request whose timings an external launcher collects.
-    None also for a request that names no vLLM version, unless ``pending_version`` asks for the text that holds
-    before the image is read; that text says nothing about whether timings can be collected.
-    On a release that the launcher does not start on, declared memory is no way out, and the note names the other
-    one alone.
+    The launcher runs the memory observers on the releases that they are audited for, as Dynamo's worker does. On
+    another release its collection records no runtime memory, and on one older than its first it does not start.
+    None for a request of Dynamo's worker, for a profile whose memory is declared or observed, for a request whose
+    timings an external launcher collects, and for a request that names no vLLM version.
     The plan records the same text in its model_integration prerequisite.
     """
     if (
         request.collection.producer != "aisim"
         or request.fpm_profile is None
         or request.system_spec is not None
-        or (request.identity.framework_version is None and not pending_version)
+        or request.identity.framework_version is None
         or request.profile_deployment().resources.memory_source != "pending"
     ):
         return None
-    ways_out = (
-        "Either declare the four non-KV memory values of the profile (weights_bytes, activations_bytes, "
-        "runtime_overhead_bytes and comm_overhead_bytes) and plan again, or collect with"
-    )
-    unstarted = _launcher_unstarted_version(request)
-    refused = _launcher_refused_version(request)
-    if unstarted is not None:
-        collection = f"{_LAUNCHER_STARTS_ON}, so this request collects no timings on an image of vLLM {unstarted}. "
-        ways_out = "Collect with"
-    elif refused is not None:
-        collection = (
-            f"The collector refuses this producer for a profile with pending memory on an image of vLLM {refused}, "
-            "a release that the memory observers are audited for, so this request collects no timings there. "
+    version = memory_text_version(request)
+    if _launcher_unstarted_version(request) is not None:
+        return (
+            f"The FPM profile has pending memory. {_LAUNCHER_STARTS_ON}, so this request collects no timings and "
+            f"observes no memory on an image of vLLM {version}. Collect with collection.vllm_producer: dynamo on a "
+            f"vLLM release that the memory observers are audited for, which needs {FPM_DYNAMO_PRODUCER_IMAGE}."
         )
-    elif request.identity.framework_version is None:
-        collection = "Prediction, recommendation and replay require resolved memory. "
-    else:
-        collection = "Timings can be collected; prediction, recommendation and replay require resolved memory. "
+    if audited_memory_release(version) is not None:
+        return None
     return (
-        "The FPM profile has pending memory, and AISim's vLLM launcher (collection.vllm_producer: aisim) runs no "
-        "memory observer: its collection records no runtime memory, so onboard finalize cannot resolve the memory "
-        f"of this request. {collection}{ways_out} "
-        "collection.vllm_producer: dynamo on a vLLM release that its memory observers are audited for, which needs "
-        f"{FPM_DYNAMO_PRODUCER_IMAGE}."
+        f"The FPM profile has pending memory, and the memory observers are not audited for vLLM {version}: a "
+        "collection of AISim's vLLM launcher (collection.vllm_producer: aisim) records no runtime memory there, so "
+        "onboard finalize cannot resolve the memory of this request. "
+        + (
+            "That version is the data label of the request; the version of the image decides once it is read. "
+            if request.identity.runtime_framework_version is None
+            else ""
+        )
+        + "Timings can be collected; prediction, "
+        "recommendation and replay require resolved memory. Either declare the four non-KV memory values of the "
+        "profile (weights_bytes, activations_bytes, runtime_overhead_bytes and comm_overhead_bytes) and plan again, "
+        f"or collect on an image of vLLM {' or '.join(LAUNCHER_MEMORY_VERSIONS)}."
     )
 
 
@@ -530,7 +529,7 @@ def _commands(
                 commands["fpm_run_local"].extend(("--" + name.replace("_", "-"), encoded))
     if (
         request.fpm_profile is not None
-        # Finalization resolves pending memory from the records of observers that AISim's launcher does not run.
+        # Finalization resolves pending memory from the records of observers, which this collection does not run.
         and launcher_memory_note(request) is None
         and (not request.profile_deployment().resources.memory_ready or runtime_probe_manifest(request) is not None)
     ):
@@ -771,7 +770,7 @@ def _plan_documents(
             plan["fpm"]["scheduling_policy"] = (
                 "Synchronous scheduling in both phases; current collector prefill benchmarking requires it. "
                 "This is a collection policy, not the default for arbitrary vLLM serving."
-                if audited_memory_release(request.identity.framework_version) is not None
+                if audited_memory_release(memory_text_version(request)) is not None
                 else "Native timing collection policy; runtime memory observation is unavailable for this vLLM version."
             )
         elif deployment.resources.cache_layout == "grouped":
@@ -842,7 +841,7 @@ def _plan_documents(
             # A version's prerequisite text must not change once plans are saved with it, because check_plan
             # compares saved plans byte for byte. The text therefore names only the plan's own version, and
             # 0.27.0 and every version without memory observation keep the legacy text.
-            version = request.identity.framework_version
+            version = memory_text_version(request)
             release = audited_memory_release(version)
             layouts = (
                 f"vLLM {version} layouts if the vLLM files that the observers read match audited vLLM {release}. "
@@ -873,22 +872,16 @@ def _plan_documents(
             )
         memory_note = launcher_memory_note(request)
         if memory_note is not None:
-            # The pending-memory texts above describe the memory observation of a collection of Dynamo's worker,
-            # which finalization reads. They are not true of a collection of AISim's launcher, so its plan says
-            # what is.
+            # The pending-memory texts above say that finalization resolves the memory of this collection.
             plan["fpm"]["scheduling_policy"] = (
-                "Native timing collection policy; AISim's vLLM launcher observes no runtime memory."
+                "Native timing collection policy; runtime memory observation is unavailable for this vLLM version."
             )
             unstarted = _launcher_unstarted_version(request)
-            refused = _launcher_refused_version(request)
             plan["search"]["baseline_rule"] = (
-                "Selected profile deployment; memory is pending and AISim's vLLM launcher does not observe it. "
+                "Selected profile deployment; memory is pending and this collection does not observe it. "
                 + (
                     f"The collector refuses this collection on an image of vLLM {unstarted}: {_LAUNCHER_STARTS_ON}."
                     if unstarted is not None
-                    else f"The collector refuses this collection on an image of vLLM {refused}, a release that the "
-                    "memory observers are audited for."
-                    if refused is not None
                     else "Collection is permitted; prediction, recommendation and replay require resolved memory."
                 )
             )

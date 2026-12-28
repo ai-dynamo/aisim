@@ -1218,8 +1218,8 @@ def add_fpm_arguments(parser: argparse.ArgumentParser) -> None:
         help=(
             "Producer of a vLLM cell, included in the frozen plan. aisim (the default of a new campaign) starts "
             "AISim's own launcher in a stock vLLM image, without a Dynamo worker and without etcd; it measures no "
-            f"power and runs no runtime observer. dynamo starts Dynamo's vLLM worker, needs {DYNAMO_PRODUCER_IMAGE}, "
-            "and is the producer for power, runtime instrumentation, memory observation, the GLM-5.3-Flash and "
+            f"power and runs no instrumentation bundle. dynamo starts Dynamo's vLLM worker, needs "
+            f"{DYNAMO_PRODUCER_IMAGE}, and is the producer for power, runtime instrumentation, the GLM-5.3-Flash and "
             "DeepSeek-V4.1 adapters, Kimi K3.1 and a cell of several nodes. --resume keeps the producer of the "
             "campaign it resumes. Not an option of --backend sglang."
         ),

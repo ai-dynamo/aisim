@@ -144,8 +144,8 @@ decode points of hybrid, sliding-window and Mamba KV-warmup shadow layouts,
 carry no power. A vLLM schema-8 table is collected by Dynamo's vLLM worker
 (`--fpm-vllm-producer dynamo`, in a Dynamo vLLM runtime image whose worker has
 `--benchmark-mode`), the only vLLM producer with a power window;
-the default producer does not measure power, observe runtime memory or run
-the DeepSeek-V4.1 and GLM-5.3-Flash adapters yet. See
+the default producer does not measure power or run the DeepSeek-V4.1 and
+GLM-5.3-Flash adapters yet. See
 [whole-forward FPM power](power.md#whole-forward-fpm-power)
 for the reasons and for the collection requirement, and
 [vLLM producers](fpm-self-service/implementation.md#vllm-producers) for what

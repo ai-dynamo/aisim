@@ -17,21 +17,13 @@ REPORT_FILENAME = "fpm-readiness.json"
 
 
 def _missing_cpu_records_are_optional(plan) -> bool:
-    """Allow missing rank records only where no observer can write them.
-
-    That is unaudited vLLM without instrumentation, and every cell of AISim's vLLM producer: the rank records come
-    from the observers, which take the place of vLLM's worker and scheduler classes (the scheduler observer is a
-    subclass of Dynamo's scheduler), and the launcher sets both classes itself.
-    """
-    from collector.fpm_forward.planner import aisim_vllm_plan
+    """Allow missing rank records only for unaudited vLLM without instrumentation."""
     from collector.fpm_forward.runtime.fpm_memory_observer import (
         EXECUTION_SUPPORTED_VERSIONS,
         MEMORY_SUPPORTED_VERSIONS,
         audited_release,
     )
 
-    if aisim_vllm_plan(plan):
-        return True
     return (
         plan.backend == "vllm"
         and plan.runtime_instrumentation is None

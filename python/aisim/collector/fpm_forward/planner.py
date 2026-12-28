@@ -1466,13 +1466,10 @@ def _require_aisim_vllm_inputs(
         ("--fpm-runtime-configuration", runtime_configuration != "collection"),
     ):
         if given:
-            # The worker observers subclass vLLM's own worker (runtime/fpm_memory_worker.py); only the scheduler
-            # observers subclass Dynamo's scheduler (runtime/fpm_memory_scheduler.py).
             raise _aisim_vllm_refusal(
                 flag,
-                "the runtime observers of an instrumentation bundle take the place of vLLM's worker and scheduler "
-                "classes, which the launcher sets itself, and their scheduler class is a subclass of Dynamo's vLLM "
-                f"scheduler; collect with {USE_DYNAMO_PRODUCER}",
+                "the scheduler class of an instrumentation bundle is a subclass of Dynamo's vLLM scheduler, which "
+                f"the launcher does not run; collect with {USE_DYNAMO_PRODUCER}",
             )
 
 
@@ -1521,14 +1518,10 @@ def _require_aisim_vllm_policies(policies: tuple[BackendPolicy, ...]) -> None:
         )
 
 
-def _require_aisim_vllm_runtime(
-    profile: FpmModelProfile | None,
-    deployments: tuple[FpmDeploymentProfile, ...],
-    runtime_backend_version: str | None,
-) -> None:
-    """Refuse a runtime the launcher does not start on, and the memory observation Dynamo's worker would run.
+def _require_aisim_vllm_runtime(runtime_backend_version: str | None) -> None:
+    """Refuse a runtime the launcher does not start on.
 
-    Both rules read the observed package version of the image. The data label of a plan is no vLLM version (a
+    The rule reads the observed package version of the image. The data label of a plan is no vLLM version (a
     table may be labelled otherwise than the release that ran), so a plan that names a label alone is not
     refused here: its pods refuse an image the launcher does not start on (runtime/vllmbench_launcher.py and
     runtime/vllmbench_preflight.py).
@@ -1539,21 +1532,6 @@ def _require_aisim_vllm_runtime(
             f"vLLM {runtime_backend_version}",
             f"AISim's vLLM launcher starts on vLLM {'.'.join(map(str, AISIM_VLLM_MIN_VERSION))} or later; collect "
             f"an older release with {USE_DYNAMO_PRODUCER}",
-        )
-    if (
-        profile is not None
-        and any(deployment.resources.memory_source == "pending" for deployment in deployments)
-        and audited_release(runtime_backend_version, MEMORY_SUPPORTED_VERSIONS) is not None
-    ):
-        # A Dynamo-producer plan of this profile stages the memory observers (runner.py,
-        # _observe_runtime_memory), and finalization resolves the pending memory from their records. The worker
-        # observers subclass vLLM's own worker; only the scheduler observers subclass Dynamo's scheduler.
-        raise _aisim_vllm_refusal(
-            f"runtime memory observation (the FPM profile has pending memory and vLLM {runtime_backend_version} "
-            "is an audited release)",
-            "the memory observers take the place of vLLM's worker and scheduler classes, which the launcher sets "
-            "itself, and their scheduler class is a subclass of Dynamo's vLLM scheduler; collect with "
-            f"{USE_DYNAMO_PRODUCER}, or supply a profile whose memory is resolved",
         )
 
 
@@ -1890,7 +1868,7 @@ def build_collection_plan(
                 ),
             )
     if aisim_vllm:
-        _require_aisim_vllm_runtime(profile, deployments, runtime_backend_version)
+        _require_aisim_vllm_runtime(runtime_backend_version)
         _require_aisim_vllm_clock(options.timing_source, runtime_backend_version)
         if options.timing_source is None:
             # The clock is derived from the plan's vLLM version: the observed package version of the image when

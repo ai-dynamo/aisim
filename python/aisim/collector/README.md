@@ -494,12 +494,9 @@ out needs a Dynamo vLLM runtime image whose worker has `--benchmark-mode`
 (the Image row above):
 
 - power (`--fpm-measure-power`);
-- runtime observers: an instrumentation bundle (`--fpm-runtime-instrumentation`,
-  `--fpm-runtime-launch`, `--fpm-runtime-configuration`) and the memory
-  observation of a profile with pending memory on an audited vLLM release.
-  That refusal reads the observed runtime version
-  (`--fpm-runtime-backend-version`); a plan that names a data label only is
-  planned;
+- an instrumentation bundle (`--fpm-runtime-instrumentation`,
+  `--fpm-runtime-launch`, `--fpm-runtime-configuration`), whose scheduler class
+  is a subclass of Dynamo's vLLM scheduler;
 - the DeepSeek-V4.1 real-KV and GLM-5.3-Flash prefix-seed producer adapters,
   Kimi K3.1, and any other model with an FPM execution identity;
 - a pinned backend identity (`--fpm-moe-backend`, `--fpm-enable-eplb`), which
@@ -516,11 +513,10 @@ out needs a Dynamo vLLM runtime image whose worker has `--benchmark-mode`
   Generator would spread over several nodes. The builder refuses such a cell
   again when it is rendered.
 
-No execution observer runs in an AISim cell, so
-the effective-execution inspection of the collection-quality checks reports
-`incomplete` for it, as it does for a vLLM release without audited observers.
-Repeatability then keeps the raw samples of every point, leaves the points
-`unestablished` and cannot qualify the table.
+The execution observers, and the memory observers of a profile with pending
+memory, run in a cell of either producer when the observed vLLM version
+(`--fpm-runtime-backend-version`) is a release that they are audited for
+(`fpm_forward/runtime/fpm_memory_observer.py`).
 A speculative execution profile is refused for either producer.
 
 ### Prompt content

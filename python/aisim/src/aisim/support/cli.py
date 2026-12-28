@@ -38,10 +38,12 @@ from .config_profile import (
 )
 from .fpm import run_fpm
 from .plan import (
+    LAUNCHER_MEMORY_VERSIONS,
     MEMORY_OBSERVATION_VERSIONS,
     audited_memory_release,
     create_plan,
     launcher_memory_note,
+    memory_text_version,
     prefix_caching_note,
     request_id,
 )
@@ -236,8 +238,8 @@ def add_support_parser(subparsers: Any) -> None:
         "--vllm-producer",
         choices=("aisim", "dynamo"),
         help="Producer of the vLLM cells. aisim (new setup default): AISim's own launcher in a stock vLLM image, "
-        "no Dynamo and no etcd; it measures no power and runs no runtime observer. dynamo: Dynamo's vLLM worker, "
-        "needed for power, runtime probes and memory observation, the GLM-5.3-Flash and DeepSeek-V4.1 adapters "
+        "no Dynamo and no etcd; it measures no power and runs no runtime probe. dynamo: Dynamo's vLLM worker, "
+        "needed for power, runtime probes, the GLM-5.3-Flash and DeepSeek-V4.1 adapters "
         f"and Kimi K3.1; it needs {FPM_DYNAMO_PRODUCER_IMAGE}. A profile that holds an accepted runtime probe "
         "keeps dynamo.",
     )
@@ -753,17 +755,23 @@ def _review_config_profile(
         print("  max_num_tokens/max_batch_size are per-rank scheduler limits. Estimates require runtime verification.")
         memory = request.profile_deployment().resources
         print(f"  Memory source: {memory.memory_source}.")
-        # A request that names no vLLM version gets the note here too: the lines of the next branch describe the
-        # memory observation of a collection of Dynamo's worker, whatever release the image runs.
-        memory_note = launcher_memory_note(request, pending_version=True)
+        memory_note = launcher_memory_note(request)
         if memory_note is not None:
             print(f"  {memory_note}")
         elif not memory.memory_ready:
             print("  No activation or non-KV byte estimate is required.")
             print("  Displayed byte estimates are planning evidence. Finalize the collected memory before simulation.")
-            version = request.identity.framework_version
+            version = memory_text_version(request)
             release = audited_memory_release(version)
-            if release is not None:
+            supported = ", ".join(
+                LAUNCHER_MEMORY_VERSIONS if request.collection.producer == "aisim" else MEMORY_OBSERVATION_VERSIONS
+            )
+            if version is None:
+                print(
+                    f"  Memory is observed if the image runs vLLM {supported}; on another version the collection "
+                    "holds timings only."
+                )
+            elif release is not None:
                 if release == version:
                     print(f"  Memory is observed during initialized vLLM {version} collection.")
                 else:
@@ -777,8 +785,7 @@ def _review_config_profile(
                 )
             else:
                 print(
-                    f"  Memory observation currently supports vLLM {', '.join(MEMORY_OBSERVATION_VERSIONS)}; "
-                    "this version can collect timings only."
+                    f"  Memory observation currently supports vLLM {supported}; this version can collect timings only."
                 )
         for name, value in draft.resolved.items():
             print(f"  {name}: {value} (source: {draft.sources[name]})")
