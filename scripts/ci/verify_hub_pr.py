@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 
 import aisim_core.data
 from aisim_core.data.mirror import METADATA_FILES, CandidateFile, TreeReport, _check_repository_metadata
-from scripts.ci.check_dataset_compatibility import check_coverage, comparison_report, inspect_tree
+from scripts.ci.check_dataset_compatibility import Snapshot, check_coverage, comparison_report, inspect_tree
 
 REMOTE = "https://huggingface.co/datasets/ai-dynamo/aisim-data"
 
@@ -85,7 +85,7 @@ def verify(root: Path, pr: int, base: str, head: str) -> dict:
     _git(repo, "fetch", "--quiet", "--no-tags", "--depth=64", "origin", *refs)
     guides = _check_tree(repo, base, head)
 
-    def snapshot(name: str, sha: str):
+    def snapshot(name: str, sha: str, baseline: Snapshot | None = None) -> Snapshot:
         directory = root / name
         _git(repo, "worktree", "add", "--quiet", "--detach", str(directory), sha)
         _git(directory, "lfs", "pull", "origin")
@@ -94,11 +94,12 @@ def verify(root: Path, pr: int, base: str, head: str) -> dict:
             raise ValueError(f"{name} checkout differs from {sha}")
         if sha == head:
             _check_guides(directory, guides)
-        result = inspect_tree(directory)
+        result = inspect_tree(directory, baseline=baseline)
         check_coverage(directory, result)
         return result
 
-    result = comparison_report(snapshot("base", base), snapshot("candidate", head))
+    published = snapshot("base", base)
+    result = comparison_report(published, snapshot("candidate", head, published))
     _check_refs(root, refs)
     return result
 

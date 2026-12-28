@@ -19,7 +19,7 @@ STAMPS = {b"aisim.schema": b"aisim-op-latency/v1"}
 FIELDS = [pa.field("size", pa.int64()), pa.field("latency_us", pa.float64())]
 
 
-def build(root, *hardware, fields=None, stamps=None, value=1, defect=None):
+def build(root, *hardware, fields=None, stamps=None, value=1, defect=None, damage_page=False):
     """Pin every reference after the mutation, including incorrect declarations."""
     (root / "catalog/schemas").mkdir(parents=True)
     (root / SCHEMA).write_text('{"version": 1}')
@@ -29,6 +29,11 @@ def build(root, *hardware, fields=None, stamps=None, value=1, defect=None):
         file.parent.mkdir(parents=True, exist_ok=True)
         if isinstance(doc, pa.Table):
             pq.write_table(doc, file)
+            if damage_page:
+                # Damage the first page header before pinning every digest. Keep the footer intact.
+                with file.open("r+b") as stream:
+                    stream.seek(4)
+                    stream.write(bytes(8))
             fmt, rows = "parquet", doc.num_rows
         else:
             file.write_text(json.dumps(doc))
@@ -95,11 +100,65 @@ def build(root, *hardware, fields=None, stamps=None, value=1, defect=None):
 
 def test_same_layout_new_gpu_and_updated_values(tmp_path):
     base = gate.inspect_tree(build(tmp_path / "base"))
-    candidate = gate.inspect_tree(build(tmp_path / "candidate", "h200_sxm", "b200_sxm", value=3))
+    candidate = gate.inspect_tree(build(tmp_path / "candidate", "h200_sxm", "b200_sxm", value=3), baseline=base)
     assert not gate.compare(base, candidate)
     errors = gate.compare(candidate, base)
     for expected in ("removed configuration", "removed reference", "removed file"):
         assert any(expected in e for e in errors)
+
+
+def test_reject_repinned_damaged_pages_with_valid_footer(tmp_path):
+    base = gate.inspect_tree(build(tmp_path / "base"))
+    root = build(tmp_path / "candidate", damage_page=True)
+    assert not gate.compare(base, gate.inspect_tree(root))  # Metadata and pins alone match.
+    with pytest.raises(ValueError, match="invalid changed payload: .*ops.parquet"):
+        gate.inspect_tree(root, baseline=base)
+
+
+def test_unsupported_decoder_returns_structured_failure(tmp_path, monkeypatch, capsys):
+    base = build(tmp_path / "base")
+    candidate = build(tmp_path / "candidate", value=3)
+    read = pq.ParquetFile
+
+    def unsupported(*args, **kwargs):
+        if kwargs.get("page_checksum_verification"):
+            raise pa.ArrowNotImplementedError("unsupported decoder")
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(pq, "ParquetFile", unsupported)
+    monkeypatch.setattr(sys, "argv", ["compare", str(base), str(candidate)])
+    assert gate.main() == 1
+    assert "unsupported decoder" in json.loads(capsys.readouterr().out)["errors"][0]
+
+
+@pytest.mark.parametrize(
+    "name,content",
+    [
+        ("bad.json", b'{"n":1,"n":2}'),
+        ("bad.json", b'{"latency":NaN}'),
+        ("bad.json", b'{"latency":1e500}'),
+        ("bad.json", b'"\xff"'),
+        ("bad.yaml", b"a: 1\na: 2"),
+        ("bad.yaml", b"n: .inf"),
+        ("bad.yaml", b"a: &cycle [*cycle]"),
+    ],
+)
+def test_strict_changed_sidecars(tmp_path, name, content):
+    path = tmp_path / name
+    path.write_bytes(content)
+    with pytest.raises(ValueError, match=f"invalid changed payload: .*{name}"):
+        gate._check_changed_payload(path)
+
+
+def test_inherited_oversize_is_not_an_exemption_for_new_content(tmp_path):
+    root = build(tmp_path)
+    path = root / "data/legacy.json"
+    path.write_bytes(b"[]" + b" " * (4 * 1024 * 1024))
+    base = gate.inspect_tree(root)
+    assert not gate.compare(base, gate.inspect_tree(root, baseline=base))
+    path.write_bytes(b"{}" + b" " * (4 * 1024 * 1024))
+    with pytest.raises(ValueError, match="legacy.json: .*limit"):
+        gate.inspect_tree(root, baseline=base)
 
 
 @pytest.mark.parametrize(

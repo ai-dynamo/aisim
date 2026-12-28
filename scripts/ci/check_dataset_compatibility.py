@@ -17,6 +17,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from aisim_core.data import (
@@ -30,6 +31,7 @@ from aisim_core.data import (
     configuration_id,
 )
 from aisim_core.data.fpm_layout import storage_path
+from aisim_core.data.hygiene import bounded_json_bytes, json_sidecar_value, yaml_sidecar_value
 from aisim_core.data.names_check import _identity_findings
 
 DATASET = "catalog/dataset.json"
@@ -101,8 +103,31 @@ def check_coverage(root: Path, snapshot: Snapshot) -> None:
             snapshot.coverage_drift[path] = (snapshot.files.get(path), digest)
 
 
-def inspect_tree(root: Path) -> Snapshot:
+def _check_changed_payload(path: Path) -> None:
+    """Verify readability independently of the producer's declared size, digest and footer."""
+    try:
+        if path.suffix == ".json":
+            json_sidecar_value(bounded_json_bytes(path))
+        elif path.suffix == ".yaml":
+            yaml_sidecar_value(bounded_json_bytes(path))
+        elif path.suffix == ".parquet":
+            with pq.ParquetFile(path, page_checksum_verification=True) as table:
+                rows = 0
+                for batch in table.iter_batches(batch_size=4096, use_threads=False):
+                    batch.validate(full=True)
+                    rows += batch.num_rows
+                if rows != table.metadata.num_rows:
+                    raise ValueError("decoded row count differs from footer")
+    except (OSError, ValueError, RecursionError, OverflowError, pa.ArrowException) as exc:
+        raise ValueError(f"invalid changed payload: {path}: {exc}") from exc
+
+
+def inspect_tree(root: Path, *, baseline: Snapshot | None = None) -> Snapshot:
     snapshot = Snapshot(files=_inventory(root))
+    if baseline is not None:
+        for path, digest in snapshot.files.items():
+            if baseline.files.get(path) != digest:
+                _check_changed_payload(root / path)
     index = DatasetIndex.model_validate_json(_plain_file(root, DATASET).read_bytes())
     if index.dataset_id != "ai-dynamo/aisim-data" or not index.categories:
         raise ValueError("expected a nonempty ai-dynamo/aisim-data catalog")
@@ -213,7 +238,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         base = inspect_tree(args.base)
-        candidate = inspect_tree(args.candidate)
+        candidate = inspect_tree(args.candidate, baseline=base)
         check_coverage(args.base, base)
         check_coverage(args.candidate, candidate)
         result = comparison_report(base, candidate)
