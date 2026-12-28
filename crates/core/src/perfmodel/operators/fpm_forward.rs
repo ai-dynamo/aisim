@@ -803,7 +803,13 @@ impl FpmForwardOp {
                 _ => f64::NAN,
             }
         };
-        let (latency, power, support) = if let Some(cap_w) = self.tgp_cap_w {
+        let baseline_energy = |points: &[FpmMeasurementSupport]| {
+            points
+                .iter()
+                .map(|point| point.weight * point.latency_ms * baseline_power(point))
+                .sum()
+        };
+        let (latency, energy, support) = if let Some(cap_w) = self.tgp_cap_w {
             let limits = cell.tgp_limits.ok_or_else(|| {
                 self.direct_coverage_err(
                     cell,
@@ -812,11 +818,7 @@ impl FpmForwardOp {
                 )
             })?;
             if cap_w >= f64::from(limits.default_mw) / 1000.0 {
-                let power = support
-                    .iter()
-                    .map(|point| baseline_power(point) * point.weight)
-                    .sum();
-                (latency, power, support)
+                (latency, baseline_energy(&support), support)
             } else {
                 let curves = if self.phase == FpmPhase::Prefill {
                     &cell.capped_prefill
@@ -824,7 +826,7 @@ impl FpmForwardOp {
                     &cell.capped_decode
                 };
                 let mut capped_support = Vec::with_capacity(support.len());
-                let mut power = 0.0;
+                let mut energy = 0.0;
                 let mut latency = 0.0;
                 for point in support {
                     let draw = baseline_power(&point);
@@ -853,7 +855,7 @@ impl FpmForwardOp {
                         }
                         if cap_w >= draw {
                             latency += point.latency_ms * point.weight;
-                            power += draw * point.weight;
+                            energy += point.weight * point.latency_ms * draw;
                             capped_support.push(point);
                             continue;
                         }
@@ -876,7 +878,7 @@ impl FpmForwardOp {
                     for (cap, sample, fraction) in endpoints.into_iter().flatten() {
                         let weight = point.weight * fraction;
                         latency += sample.latency_ms * weight;
-                        power += sample.power_w.unwrap_or(f64::NAN) * weight;
+                        energy += weight * sample.latency_ms * sample.power_w.unwrap_or(f64::NAN);
                         capped_support.push(FpmMeasurementSupport {
                             coordinates: coordinates.clone(),
                             latency_ms: sample.latency_ms,
@@ -885,14 +887,10 @@ impl FpmForwardOp {
                         });
                     }
                 }
-                (latency, power, capped_support)
+                (latency, energy, capped_support)
             }
         } else {
-            let power = support
-                .iter()
-                .map(|point| baseline_power(point) * point.weight)
-                .sum();
-            (latency, power, support)
+            (latency, baseline_energy(&support), support)
         };
         let resolution = if interpolated_tgp && resolution == FpmQueryResolution::ExactLookup {
             FpmQueryResolution::TgpInterpolation
@@ -904,7 +902,13 @@ impl FpmForwardOp {
         } else {
             DirectFpmResolution::Interpolated
         };
-        let mut result = powered_result(latency, power);
+        // A missing draw at any contributing anchor leaves energy uncovered.
+        let energy = if energy.is_finite() && energy > 0.0 {
+            energy
+        } else {
+            0.0
+        };
+        let mut result = PerformanceResult::with_energy(latency, energy, Source::Silicon);
         result.fpm_queries = Some(Box::new(vec![DirectFpmQueryEvidence {
             phase: self.phase.as_str().into(),
             requested_tgp_cap_w: self.tgp_cap_w,
@@ -1587,6 +1591,54 @@ mod tests {
             result.fpm_queries.as_ref().unwrap()[0].support[0].enforced_tgp_cap_w,
             None
         );
+    }
+
+    #[test]
+    fn direct_tgp_blends_energy_on_default_workload_and_cap_axes() {
+        use crate::perf_database::fpm_forward::tests::{PowerCell, cap_aware_rows};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut rows = cap_aware_rows();
+        rows[0].power_w = Some(PowerCell::Double(Some(200.0)));
+        rows[1].power_w = Some(PowerCell::Double(Some(600.0)));
+        rows[1].latency_ms = 40.0;
+        for row in &mut rows {
+            match row.enforced_tgp_cap_mw {
+                Some(475_000) => {
+                    row.latency_ms = 100.0;
+                    row.power_w = Some(PowerCell::Double(Some(100.0)));
+                }
+                Some(520_000) => {
+                    row.latency_ms = 10.0;
+                    row.power_w = Some(PowerCell::Double(Some(500.0)));
+                }
+                _ => {}
+            }
+        }
+        write_pair(tmp.path(), &rows);
+        let db = db_with_pair(tmp.path());
+        let mut direct = op(FpmPhase::Prefill);
+        direct.interpolation = FpmInterpolation::Direct;
+
+        for cap in [None, Some(700.0)] {
+            direct.tgp_cap_w = cap;
+            let midpoint = direct.query_totals(&db, &[1.0, 1536.0, 0.0]).unwrap();
+            // Equal weights on 10 ms at 200 W and 40 ms at 600 W.
+            assert_eq!((midpoint.latency_ms, midpoint.energy_wms), (25.0, 13_000.0));
+        }
+
+        direct.tgp_cap_w = Some(497.5);
+        let cap = direct.query_totals(&db, &[1.0, 2048.0, 0.0]).unwrap();
+        // Equal weights on 100 ms at 100 W and 10 ms at 500 W.
+        assert_eq!((cap.latency_ms, cap.energy_wms), (55.0, 7_500.0));
+        let combined = direct.query_totals(&db, &[1.0, 1536.0, 0.0]).unwrap();
+        // The colder workload neighbor contributes its 10 ms, 200 W baseline.
+        assert_eq!((combined.latency_ms, combined.energy_wms), (32.5, 4_750.0));
+
+        direct.tgp_cap_w = Some(428.0);
+        assert!(matches!(
+            direct.query_totals(&db, &[1.0, 2048.0, 0.0]),
+            Err(AicError::FpmQueryUnsupported(_))
+        ));
     }
 
     #[test]
@@ -3304,10 +3356,14 @@ mod tests {
         let mut prefill = op(FpmPhase::Prefill);
         prefill.interpolation = FpmInterpolation::Direct;
         let weight = (2048.0 - 8.0) / (4096.0 - 8.0);
-        for (op, coords, expected_watts) in [
-            (&decode, vec![8.0, 4096.0], 500.0),
-            (&decode, vec![8.0, 2048.0], 450.0 + 50.0 * weight),
-            (&prefill, vec![1.0, 2048.0, 2048.0], 350.0),
+        for (op, coords, expected_energy) in [
+            (&decode, vec![8.0, 4096.0], 7.0 * 500.0),
+            (
+                &decode,
+                vec![8.0, 2048.0],
+                (1.0 - weight) * 6.0 * 450.0 + weight * 7.0 * 500.0,
+            ),
+            (&prefill, vec![1.0, 2048.0, 2048.0], 24.0 * 350.0),
         ] {
             let expected = op.query_totals(&legacy, &coords).unwrap().latency_ms;
             let plain = op.query_totals(&powered, &coords).unwrap();
@@ -3316,7 +3372,7 @@ mod tests {
                 .query_totals_with_coverage(&powered, &coords, Some(&mut coverage))
                 .unwrap();
             for result in [plain, covered] {
-                close(result.energy_wms, expected_watts * expected);
+                close(result.energy_wms, expected_energy);
                 assert_eq!(result.latency_ms.to_bits(), expected.to_bits());
             }
         }
