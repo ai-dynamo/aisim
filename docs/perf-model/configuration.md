@@ -433,7 +433,9 @@ fields report their nested paths. The supported namespaces are:
   `fallback_policy: deny`. It is omitted from normalized serialization when false.
 - `fpm_interpolation.tgp_cap_w`: absent by default. A finite positive
   requested power cap in W per GPU. Requires explicit direct FPM interpolation
-  with fallback denied and a cap-aware schema-8 profile.
+  with fallback denied and a cap-aware schema-8 profile. The canonical
+  model configuration validates the cap at admission. An ad hoc serialized
+  `FpmForward` operation validates the cap when first evaluated.
 - `temporary_mixed_composition`: absent by default. An explicit learned-model
   policy for original self-benchmark A/A+C workloads. It pins missing mixed
   classes to the configured FPM interpolation method and optionally independent hybrid correction;

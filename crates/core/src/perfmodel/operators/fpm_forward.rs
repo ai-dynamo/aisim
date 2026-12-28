@@ -1550,6 +1550,28 @@ mod tests {
     }
 
     #[test]
+    fn select_cell_rejects_invalid_tgp_requests() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_pair(tmp.path(), &default_rows());
+        let db = db_with_pair(tmp.path());
+        let mut query = op(FpmPhase::Prefill);
+        query.tgp_cap_w = Some(512.5);
+        assert!(matches!(
+            query.select_cell(&db),
+            Err(AicError::InvalidEngineConfig(_))
+        ));
+
+        query.interpolation = FpmInterpolation::Direct;
+        for cap in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            query.tgp_cap_w = Some(cap);
+            assert!(matches!(
+                query.select_cell(&db),
+                Err(AicError::InvalidEngineConfig(_))
+            ));
+        }
+    }
+
+    #[test]
     fn direct_tgp_prices_each_workload_anchor_before_blending() {
         use crate::perf_database::fpm_forward::tests::cap_aware_rows;
         let tmp = tempfile::tempdir().unwrap();

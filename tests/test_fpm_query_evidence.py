@@ -530,6 +530,35 @@ def test_direct_engine_spec_preserves_optional_tgp_cap(profile, cap_w):
         assert spec[phase_ops][0]["FpmForward"]["tgp_cap_w"] == cap_w
 
 
+@pytest.mark.parametrize("cap_w", [0.0, -1.0])
+def test_ad_hoc_direct_operation_rejects_invalid_cap_at_lookup(profile, evidence_systems, cap_w):
+    from aisim_core.sdk.engine import EngineHandle, _direct_fpm_spec_json
+    from aisim_core.sdk.fpm_profile import FpmModelProfile
+    from aisim_core.sdk.perf_database import PerfDatabase
+
+    typed_profile = FpmModelProfile.model_validate(profile)
+    deployment = typed_profile.deployments[0]
+    spec = json.loads(
+        _direct_fpm_spec_json(
+            typed_profile,
+            deployment,
+            kv_block_size=None,
+            systems_path=evidence_systems,
+            database_mode="SILICON",
+            shared_layer=None,
+            transfer_policy=None,
+            strict_provenance=None,
+            fpm_options={"tgp_cap_w": cap_w},
+        )
+    )
+    database = PerfDatabase(
+        deployment.system, deployment.backend, deployment.backend_version, systems_root=evidence_systems
+    )
+    handle = EngineHandle.for_database(database, systems_path=evidence_systems)
+    with pytest.raises(ValueError, match="tgp_cap_w requires direct interpolation and a finite positive value"):
+        handle.evaluate_ops_json(json.dumps(spec["context_ops"]), is_context=True, batch_size=1, s=4)
+
+
 @pytest.mark.parametrize("cap_w", [None, 512.5])
 def test_powered_direct_replay_exports_energy_and_source(profile, evidence_systems, cap_w):
     import jsonschema
