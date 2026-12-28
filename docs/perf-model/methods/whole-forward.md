@@ -680,7 +680,12 @@ validation does not establish predictor support or measured serving accuracy.
 
 #### Cap-aware vLLM profiles
 
-Cap-aware Replay qualification is tracked in [AISIM-2657](https://linear.app/nvidia/issue/AISIM-2657).
+vLLM profiles with the `dynamo_native_settled_tgp_window_v1` policy provide
+default-TGP energy from the baseline rows when measured draw is available.
+The usual [Replay power coverage gate](../power.md#supported-paths) applies.
+Synthetic contract tests verify baseline latency and power readback. Replay
+lookup at a requested cap and its qualification are tracked in
+[AISIM-2657](https://linear.app/nvidia/issue/AISIM-2657).
 The Gym accuracy dataset gate rejects the settled-TGP policy.
 
 The settled-window policy is the discriminator for cap-aware pairs. Readers
