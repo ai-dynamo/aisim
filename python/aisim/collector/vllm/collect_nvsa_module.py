@@ -14,9 +14,10 @@ One TP rank runs, the busiest. Serving splits the one-head indexer over the TP r
 (attention.py:403-445, prefill.py:754-761 and 930-946), so a step waits for the rank with the most work: rank 0 in
 generation (the first cdiv(requests, TP) requests), and in context the rank whose query tiles hold the most key tiles.
 
-Deviations: the all-gathers are not timed; they return the timed rank's selections tiled to the gathered size, and
-the collective is priced with the communication ops. The indexer is BF16 for every case, without reading the
-checkpoint's quantization; a checkpoint with a quantized indexer k_proj serves another indexer format.
+Deviations: the all-gathers are not timed. Before timing, every rank runs its own share of the step once, and the
+timed rank's all-gathers then return all the ranks' selections in rank order, as serving's do; the collective is priced
+with the communication ops. The indexer is BF16 for every case, without reading the checkpoint's quantization; a
+checkpoint with a quantized indexer k_proj serves another indexer format.
 """
 
 __compat__ = "vllm==0.35.0"
@@ -61,39 +62,51 @@ def get_nvsa_generation_module_test_cases():
 
 
 class _OneRank:
-    """One rank of a TP group of ``world_size``, for the SDSA code that splits the indexer across the group."""
+    """One rank of a TP group of ``world_size``, for the SDSA code that splits the indexer across the group.
 
-    def __init__(self, world_size: int, rank: int) -> None:
+    Its all-gathers return ``gathered``: one list of buffers per all-gather of a step, shared by the group's ranks,
+    with the ranks' parts in rank order. With ``fill``, a rank first copies its own part in at its offset, as serving's
+    all-gather lays the ranks out, so once every rank has run its share of the step, the buffers hold all the ranks'
+    selections. The timed rank does not fill: no copy is timed, and a captured decode graph holds no gather.
+    """
+
+    def __init__(self, world_size: int, rank: int, gathered: list, fill: bool) -> None:
         self.world_size = world_size
         self.rank_in_group = rank
-        self._gathered = None
-        self._gathered_v = {}
+        self._gathered = gathered
+        self._fill = fill
+        self._calls = 0
 
     def all_gatherv(self, tensors, sizes):
         # Like GroupCoordinator.all_gatherv: a tensor or a list of tensors in, the same out (prefill.py:940, 945).
-        # Built by the first (untimed) call of each shape and returned as-is afterwards, so no copy is timed.
-        single = isinstance(tensors, torch.Tensor)
-        parts = [tensors] if single else tensors
-        total = int(sum(sizes))
-        key = (single, total, *((tuple(part.shape), part.dtype) for part in parts))
-        if key not in self._gathered_v:
-            gathered = [_tile(part, total) for part in parts]
-            self._gathered_v[key] = gathered[0] if single else gathered
-        return self._gathered_v[key]
+        return self._exchange(tensors, int(sum(sizes)), int(sum(sizes[: self.rank_in_group])))
 
     def sp_all_gather(self, tensor):
-        # Built by the first (eager) call and returned as-is afterwards, so a captured decode graph holds no gather.
-        rows = self.world_size * tensor.shape[0]
-        if self._gathered is None or self._gathered.shape[0] != rows:
-            self._gathered = _tile(tensor, rows)
-        return self._gathered
+        # Each rank sends the rows of cdiv(requests, TP) requests, the last rank's padded (attention.py:414-445).
+        rows = tensor.shape[0]
+        return self._exchange(tensor, self.world_size * rows, self.rank_in_group * rows)
+
+    def _exchange(self, tensors, rows, offset):
+        single = isinstance(tensors, torch.Tensor)
+        parts = [tensors] if single else list(tensors)
+        # A step's all-gathers come in the same order every time: the selections, then the union core's masks.
+        call = self._calls
+        self._calls += 1
+        if self._fill and call == len(self._gathered):
+            self._gathered.append([part.new_zeros((rows, *part.shape[1:])) for part in parts])
+        gathered = self._gathered[call % len(self._gathered)]
+        if [part.shape[0] for part in gathered] != [rows] * len(parts):
+            raise RuntimeError(f"all-gather {call} gathers {rows} rows, not {[part.shape[0] for part in gathered]}")
+        if self._fill:
+            for whole, part in zip(gathered, parts, strict=True):
+                whole[offset : offset + part.shape[0]] = part
+        return gathered[0] if single else gathered
 
 
-def _tile(tensor, rows):
-    if tensor.shape[0] == 0:
-        return tensor.new_zeros((rows, *tensor.shape[1:]))
-    repeats = cdiv(rows, tensor.shape[0])
-    return tensor.repeat(repeats, *([1] * (tensor.dim() - 1)))[:rows].contiguous()
+def _kernel_source(core, indexer_dtype):
+    """The row's label: the core vLLM selected for the step (prefill.py:SdsaConfig.prefill and decode; backend.py:
+    SdsaAttentionImpl: "token" is FlashInfer trtllm-gen, "fa4" and "union" are FlashAttention 4) and the indexer."""
+    return f"vllm_sdsa_{core}_index_{indexer_dtype}"
 
 
 def _prefill_tile_runs(query_lens, context_lens, world_size):
@@ -114,11 +127,10 @@ def _prefill_tile_runs(query_lens, context_lens, world_size):
 
 
 @contextlib.contextmanager
-def _one_tp_rank(world_size: int, rank: int):
+def _one_tp_rank(group: _OneRank):
     from vllm.models.nemotron_shortcut.nvidia.sdsa import attention as sdsa_attention
     from vllm.models.nemotron_shortcut.nvidia.sdsa import prefill as sdsa_prefill
 
-    group = _OneRank(world_size, rank)
     saved = (sdsa_attention.get_tp_group, sdsa_attention.sp_all_gather, sdsa_prefill.get_tp_group)
     sdsa_attention.get_tp_group = sdsa_prefill.get_tp_group = lambda: group
     sdsa_attention.sp_all_gather = group.sp_all_gather
@@ -236,7 +248,9 @@ def run_nvsa_module_worker(
         )
 
     with contextlib.ExitStack() as stack:
-        stack.enter_context(_one_tp_rank(tp, rank))
+        # The layer sizes its buffers by the TP group's size (attention.py:151-233).
+        gathered = []
+        stack.enter_context(_one_tp_rank(_OneRank(tp, rank, gathered, fill=False)))
         stack.enter_context(set_current_vllm_config(vllm_config))
         with torch.device(torch_device):
             sdsa_config = SdsaConfig(top_k=index_topk, indexer_dtype=indexer_dtype)
@@ -287,29 +301,42 @@ def run_nvsa_module_worker(
         core_metadata = SdsaAttentionBackend.get_builder_cls()(core_spec, [core_name], vllm_config, torch_device).build(
             0, common
         )
-        index_metadata = SdsaIndexerBackend.get_builder_cls()(
+        # Each rank builds its own indexer metadata: its query tiles (prefill) or requests (decode).
+        index_builder = SdsaIndexerBackend.get_builder_cls()(
             index_spec, [index_name], vllm_config, torch_device, block_table_width=width
-        ).build(0, common)
+        )
+
+        def forward_context(index_metadata):
+            return set_forward_context(
+                {core_name: core_metadata, index_name: index_metadata},
+                vllm_config,
+                slot_mapping={core_name: slots, index_name: slots},
+            )
+
+        inputs = (
+            torch.randn(rows, index_head_dim, device=torch_device, dtype=torch.bfloat16),  # indexer query
+            torch.randn(rows, index_head_dim, device=torch_device, dtype=torch.bfloat16),  # indexer key
+            torch.randn(rows, num_heads * head_dim, device=torch_device, dtype=torch.bfloat16),  # query
+            torch.randn(rows, head_dim, device=torch_device, dtype=torch.bfloat16),  # key
+            torch.randn(rows, head_dim, device=torch_device, dtype=torch.bfloat16),  # value
+        )
+        # Every rank's selections, untimed: each rank runs its share of the same step once and fills its part of the
+        # gathered buffers; the timed rank goes first, so vLLM's workspace is sized before a rank without query tiles.
+        for other in [rank, *(r for r in range(tp) if r != rank)]:
+            group = _OneRank(tp, other, gathered, fill=True)
+            with _one_tp_rank(group), forward_context(index_builder.build(0, common)), torch.inference_mode():
+                layer(*inputs)
+        stack.enter_context(_one_tp_rank(_OneRank(tp, rank, gathered, fill=False)))
+
+        index_metadata = index_builder.build(0, common)
         attend = index_metadata.prefill.core if index_metadata.prefill is not None else core.impl.decode_core
         if ctx != (index_metadata.prefill is not None) or (not ctx and index_metadata.num_decodes != batch_size):
             raise RuntimeError(f"vLLM split the step as {index_metadata.num_decodes} decodes, not a {phase} step")
         if ctx and not np.array_equal(index_metadata.prefill.tile_runs, tile_runs):
             raise RuntimeError(f"vLLM split the tiles as {index_metadata.prefill.tile_runs}, not {tile_runs}")
+        stack.enter_context(forward_context(index_metadata))
 
-        index_query = torch.randn(rows, index_head_dim, device=torch_device, dtype=torch.bfloat16)
-        index_key = torch.randn(rows, index_head_dim, device=torch_device, dtype=torch.bfloat16)
-        query = torch.randn(rows, num_heads * head_dim, device=torch_device, dtype=torch.bfloat16)
-        key = torch.randn(rows, head_dim, device=torch_device, dtype=torch.bfloat16)
-        value = torch.randn(rows, head_dim, device=torch_device, dtype=torch.bfloat16)
-        stack.enter_context(
-            set_forward_context(
-                {core_name: core_metadata, index_name: index_metadata},
-                vllm_config,
-                slot_mapping={core_name: slots, index_name: slots},
-            )
-        )
-
-        kernel = lambda: layer(index_query, index_key, query, key, value)
+        kernel = lambda: layer(*inputs)
 
         with torch.inference_mode():
             kernel()
@@ -343,7 +370,7 @@ def run_nvsa_module_worker(
             version=vllm_version,
             device_name=torch.cuda.get_device_name(torch_device),
             op_name=f"nvsa_{phase}_module",
-            kernel_source=f"vllm_sdsa_index_{indexer_dtype}",
+            kernel_source=_kernel_source(attend, indexer_dtype),
             perf_filename=perf_filename,
             power_stats=results["power_stats"],
         )

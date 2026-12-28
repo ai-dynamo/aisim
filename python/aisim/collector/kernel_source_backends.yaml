@@ -277,7 +277,10 @@ mappings:
   - {framework: vllm, kernel_source: gdp_recurrent, match: {op_file: gdp_perf}, backend: flashinfer, source: "vLLM@v0.35.0 nemotron_shortcut/nvidia/gdp.py:696-721: FLA l2norm_fwd, gates, state gather/scatter, flashinfer.gdp_prefill.chunk_gated_delta_product (cuDNN engine on SM100)"}
   - {framework: vllm, kernel_source: gdp_decode, match: {op_file: gdp_perf}, backend: flashinfer, source: "vLLM@v0.35.0 nemotron_shortcut/nvidia/gdp.py:631-651,727-747 flashinfer.cake_gdp.cake_gated_delta_product_mtp"}
   - {framework: vllm, kernel_source: vllm_flashinfer_cutlass_bf16, backend: flashinfer_cutlass, source: "vLLM@v0.35.0 nemotron_shortcut/nvidia/moe/flashinfer.py:NemotronShortcutFlashInferExperts (ClampedRelu2)"}
-  - {framework: vllm, kernel_source: vllm_sdsa_index_bf16, backend: flashinfer_trtllm_gen, source: "vLLM@v0.35.0 nemotron_shortcut/nvidia/sdsa/attention.py:SdsaAttention.forward: BF16 indexer (flashinfer.sdsa) and the token (trtllm-gen), fa4 or union (FA4) core per step"}
+  # NVSA: the BF16 indexer (flashinfer.sdsa), then the core vLLM selected for the step (sdsa/prefill.py:SdsaConfig).
+  - {framework: vllm, kernel_source: vllm_sdsa_token_index_bf16, backend: flashinfer_trtllm_gen, source: "vLLM@v0.35.0 nemotron_shortcut/nvidia/sdsa/backend.py:SdsaAttentionImpl: the token core, FlashInfer trtllm-gen token-sparse attention"}
+  - {framework: vllm, kernel_source: vllm_sdsa_fa4_index_bf16, backend: fa4, source: "vLLM@v0.35.0 nemotron_shortcut/nvidia/sdsa/backend.py:SdsaAttentionImpl: the fa4 core, a FlashAttention 4 batch per token"}
+  - {framework: vllm, kernel_source: vllm_sdsa_union_index_bf16, backend: fa4, source: "vLLM@v0.35.0 nemotron_shortcut/nvidia/sdsa/backend.py:SdsaAttentionImpl: the union core, a FlashAttention 4 batch per token group over its union"}
   - {framework: trtllm, kernel_source: causal_conv1d_fn, backend: causal_conv1d, source: "trtllm _torch mamba modules"}
   - {framework: trtllm, kernel_source: causal_conv1d_fn_token_major, backend: causal_conv1d, source: "collector/trtllm/collect_mamba2.py _run_prefill_conv_token_major: channel-last view + token-major out, the 1.3.0rc29 Mamba2Mixer default (mamba2_mixer.py:319,541-569; causal_conv1d_channellast_fwd_kernel)"}
   - {framework: trtllm, kernel_source: causal_conv1d_update, backend: causal_conv1d, source: "trtllm _torch mamba modules"}

@@ -2,10 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ast
+import importlib.util
 import re
+import sys
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import yaml
 from collector.case_generator import get_gemm_case_specs
@@ -213,3 +217,82 @@ def test_persisted_row_columns(module, required, backend):
     read_columns = set(re.findall(r'reader\.col(?:_optional)?\("([^"]+)"\)', rust))
     supplied = required | {"framework", "version", "device", "op_name", "kernel_source", "power", "power_limit"}
     assert read_columns <= supplied
+
+
+def _nvsa_functions(*names):
+    """The NVSA collector's own functions and classes, compiled from its source without vLLM: torch is stubbed with
+    numpy arrays."""
+    source = ROOT / "collector/vllm/collect_nvsa_module.py"
+    tree = ast.parse(source.read_text(), filename=str(source))
+    nodes = [node for node in tree.body if getattr(node, "name", None) in names]
+    namespace = {"np": np, "torch": SimpleNamespace(Tensor=np.ndarray)}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])), str(source), "exec"), namespace)
+    return [namespace[name] for name in names]
+
+
+class _Rows(np.ndarray):
+    def new_zeros(self, shape):
+        return np.zeros(shape, self.dtype).view(_Rows)
+
+
+def test_nvsa_prefill_gathers_every_rank_selections_in_rank_order():
+    # TP 2, batch 1, 512 tokens, no prefix, index_topk 2048: vLLM splits the 4 query tiles [0, 2, 4] and rank 1 holds
+    # the most key tiles. With 16 heads per rank, the union core takes groups of 8 tokens; every query selects all of
+    # its causal keys (512 < 2048), so a group's union is the keys before its last query's end.
+    prefill_tile_runs, one_rank = _nvsa_functions("_prefill_tile_runs", "_OneRank")
+    runs, work = prefill_tile_runs([512], [512], 2)
+    assert runs.tolist() == [0, 2, 4] and int(np.argmax(work)) == 1
+    group, keys, words = 8, 512, 512 // 32
+    ends = group * np.arange(1, 512 // group + 1)
+    unions = np.where(np.arange(keys) < ends[:, None], np.arange(keys), -1).astype(np.int32)
+    causal = np.arange(keys) <= np.arange(512)[:, None]  # each query's keys, at 32 per mask word
+    masks = (causal.reshape(512, words, 32).astype(np.uint64) << np.arange(32, dtype=np.uint64)).sum(-1)
+    masks = masks.astype(np.uint32).view(np.int32)
+    groups, queries = 128 // group * runs, 128 * runs  # each rank's first group and query
+    counts = ends.astype(np.int32)
+    sends = [  # each rank's own groups and queries
+        (
+            [unions[groups[r] : groups[r + 1]].view(_Rows), counts[groups[r] : groups[r + 1]].view(_Rows)],
+            masks[queries[r] : queries[r + 1]].view(_Rows),
+        )
+        for r in range(2)
+    ]
+    rank_unions, rank_queries = np.diff(groups).tolist(), np.diff(queries).tolist()
+    gathered = []
+    for rank in (1, 0):  # the timed rank fills first, as in the worker
+        filler = one_rank(2, rank, gathered, fill=True)
+        filler.all_gatherv(sends[rank][0], sizes=rank_unions)
+        filler.all_gatherv(sends[rank][1], sizes=rank_queries)
+    timed = one_rank(2, 1, gathered, fill=False)
+    for _ in range(2):  # every forward of the timed rank gets the same buffers back
+        got_unions, got_counts = timed.all_gatherv(sends[1][0], sizes=rank_unions)
+        got_masks = timed.all_gatherv(sends[1][1], sizes=rank_queries)
+        # The unsplit selections: the first group sees 8 keys (the busiest rank's own first group sees 264), and the
+        # union sizes add up to 16,640.
+        assert got_counts.tolist() == ends.tolist() and int(got_counts.sum()) == 16640
+        assert np.array_equal(got_unions, unions) and np.array_equal(got_masks, masks)
+
+
+def test_nvsa_decode_gathers_every_rank_rows_in_rank_order():
+    # 3 decode requests over TP 2: rank 0 sends requests 0 and 1, rank 1 request 2 and a padding row.
+    (one_rank,) = _nvsa_functions("_OneRank")
+    rows = np.arange(4 * 2048, dtype=np.int32).reshape(4, 2048).view(np.float32)
+    gathered = []
+    for rank in (0, 1):
+        one_rank(2, rank, gathered, fill=True).sp_all_gather(rows[2 * rank : 2 * rank + 2].view(_Rows))
+    timed = one_rank(2, 0, gathered, fill=False).sp_all_gather(rows[:2].view(_Rows))
+    assert np.array_equal(timed.view(np.int32), rows.view(np.int32))
+
+
+@pytest.mark.parametrize(("core", "backend"), [("union", "fa4"), ("token", "flashinfer_trtllm_gen")])
+def test_nvsa_rows_name_the_core_vllm_selected(core, backend, monkeypatch):
+    # vLLM's selector (sdsa/prefill.py:SdsaConfig.prefill) takes the union core for at most 32 heads per rank and a
+    # context of at most 64 keys per step row, and the token core for 33-64 heads or a longer context.
+    (kernel_source,) = _nvsa_functions("_kernel_source")
+    spec = importlib.util.spec_from_file_location("backend_facts", ROOT / "tools/perf_database/backend_facts.py")
+    facts = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, facts)
+    spec.loader.exec_module(facts)
+    mappings = yaml.safe_load((ROOT / "collector/kernel_source_backends.yaml").read_text())["mappings"]
+    label = kernel_source(core, "bf16")
+    assert facts.translate(mappings, "vllm", "nvsa_context_module_perf", {}, label) == backend
