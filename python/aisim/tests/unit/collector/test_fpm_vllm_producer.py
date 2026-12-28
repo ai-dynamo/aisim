@@ -803,6 +803,98 @@ def test_a_cell_starts_the_launcher_with_the_vllm_flags_of_the_dynamo_cell_and_t
         assert read.vllm_argv[:2] == ["--model", MODEL]
 
 
+def test_a_cell_is_rendered_for_the_hardware_that_the_campaign_froze(tmp_path):
+    # The runner hands the render one hardware definition per attempt. One GPU per node spreads the two GPUs of the
+    # cell over two nodes, which the launcher does not run on; the packaged h200_sxm has eight.
+    plan = _plan(tmp_path)
+    cell = _cell(plan, "decode")
+    frozen = {"gpu": {"mem_capacity": 150754820096}, "node": {"num_gpus_per_node": 1}}
+    (tmp_path / "frozen").mkdir()
+
+    _render(plan, cell, tmp_path / "packaged")
+    with pytest.raises(ValueError, match="exports 2 as FPM_NODE_COUNT"):
+        _render_cell(plan, cell, tmp_path / "frozen", DEPLOYMENT, system_spec=frozen)
+
+
+def test_the_launcher_command_keeps_the_engine_flags_of_a_model_default_and_the_last_compilation_config():
+    command = vllm_fpm_builder._launcher_command(
+        [
+            *("python3", "-m", "dynamo.vllm", "--model", MODEL, "--compilation-config", '{"mode": 3}'),
+            *("--block-size", "256", "--moe-backend", "deep_gemm_mega_moe", "--no-enable-flashinfer-autotune"),
+            *('--compilation-config={"cudagraph_capture_sizes": [4]}', "--benchmark-mode", "prefill"),
+        ],
+        "cuda-event",
+    )
+
+    # vLLM's parser takes the last --compilation-config whole, for Dynamo's worker as for the launcher.
+    assert command == [
+        *(*LAUNCHER.split(), "--model", MODEL, "--block-size", "256", "--moe-backend", "deep_gemm_mega_moe"),
+        *("--no-enable-flashinfer-autotune", '--compilation-config={"cudagraph_capture_sizes": [4]}'),
+        *("--benchmark-mode", "prefill", "--benchmark-timing-source", "cuda-event"),
+    ]
+
+
+@pytest.mark.parametrize("system", ["h200_sxm", "gb200"])
+@pytest.mark.parametrize(
+    "model", ["deepseek-ai/DeepSeek-V4-Flash", "deepseek-ai/DeepSeek-V4-Pro", "MiniMaxAI/MiniMax-M3"]
+)
+def test_a_packaged_model_with_engine_defaults_renders_the_flags_of_the_dynamo_cell(tmp_path, model, system):
+    def flags(producer: str, phase: str) -> dict[str, str | None]:
+        gpus = 4 if system == "gb200" else 8
+        plan = build_collection_plan(
+            backend="vllm",
+            model_path=model,
+            system=system,
+            selected_ops={"attention_context", "attention_generation"},
+            has_model_cases=False,
+            options=_options(
+                fpm_max_gpus=gpus, fpm_gpu_counts=[gpus], fpm_vllm_producer=producer, fpm_measure_power=False
+            ),
+            # No observers on 0.34.0, whose classes Dynamo's command would name.
+            collector_config={"runtime_backend_version": "0.34.0", "aic_database_version": "0.34.0"},
+        )
+        cell_dir = tmp_path / f"{producer}-{phase}"
+        _render(plan, _cell(plan, phase), cell_dir)
+        read: dict[str, str | None] = {}
+        for token in _command(cell_dir)[2 if producer == "aisim" else 3 :]:
+            if token.startswith("--"):
+                name, joined, value = token.partition("=")
+                read[name] = value if joined else None
+            else:
+                read[name] = token
+        return read
+
+    for phase in ("prefill", "decode"):
+        launcher_flags, worker_flags = flags("aisim", phase), flags("dynamo", phase)
+        assert launcher_flags["--block-size"] == ("128" if "MiniMax" in model else "256")
+        assert launcher_flags.pop("--benchmark-timing-source") == "host"
+        worker_flags.pop("--dump-config-to")
+        assert launcher_flags == worker_flags
+
+
+def test_a_moe_cell_gets_dataset_text_by_default_and_the_launcher_reads_it(tmp_path):
+    from .test_fpm_forward import _unknown_fp8_moe_config
+
+    path = tmp_path / "moe.json"
+    path.write_text(json.dumps(_unknown_fp8_moe_config()))
+    plan = _plan(
+        tmp_path,
+        model_architecture="NewMoeDsaForCausalLM",
+        model_config_path=str(path),
+        options=_options(fpm_prefill_cudagraph_policy="runtime"),
+    )
+    assert plan.capability.is_moe and plan.options.vllm_producer == "aisim"
+    assert plan.to_dict()["options"]["default_prefill_content"] == "sharegpt_chain"
+
+    _render(plan, plan.cells[0], tmp_path / "cell")
+
+    line = "export DYN_BENCH_PREFILL_CONTENT=sharegpt_chain"
+    for name in ("collector-runtime-env.sh", "run.sh"):
+        assert line in (tmp_path / "cell" / name).read_text().splitlines()
+    # A dense plan keeps the seeded token ids and holds no default.
+    assert "default_prefill_content" not in _plan(tmp_path).to_dict()["options"]
+
+
 def test_the_other_files_of_the_cell_are_those_of_the_dynamo_render_but_for_the_gate_and_the_working_folder(tmp_path):
     plan = _plan(tmp_path, options=_options(fpm_timing_source="host"))
     cell = _cell(plan, "prefill")
@@ -863,7 +955,10 @@ def _dynamo_command(*flags: str) -> list[str]:
     ("tokens", "message"),
     [
         (["python3", "-m", "vllm.entrypoints.cli", "--benchmark-mode", "decode"], "the command starts with"),
-        (_dynamo_command("--endpoint", "dyn://x"), "the worker flag --endpoint is not one this builder knows"),
+        (
+            _dynamo_command("--endpoint", "dyn://x"),
+            "the engine command holds --endpoint, which this builder does not know",
+        ),
         (_dynamo_command("--benchmark-power-window-s", "2.0"), "--benchmark-power-window-s: the launcher has no power"),
         (_dynamo_command("--scheduler-cls", "fpm_memory_scheduler.X"), "--scheduler-cls: the launcher sets vLLM's"),
         (_dynamo_command("--worker-cls", "fpm_memory_worker.X"), "--worker-cls: the launcher sets vLLM's worker"),

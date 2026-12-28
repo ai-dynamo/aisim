@@ -139,6 +139,10 @@ _FLAGS: dict[str, _Flag] = {
     "--enforce-eager": _SWITCH,
     "--trust-remote-code": _SWITCH,
     "--reasoning-parser": _VALUE,
+    # Model defaults of the Generator (src/aisim/generator/facts/models.yaml, DeepSeek-V4 and MiniMax-M3).
+    "--block-size": _VALUE,
+    "--moe-backend": _VALUE,
+    "--no-enable-flashinfer-autotune": _SWITCH,
     "--benchmark-mode": _VALUE,
     "--benchmark-warmup-iterations": _VALUE,
     "--benchmark-points-file": _VALUE,
@@ -178,11 +182,18 @@ _FLAGS: dict[str, _Flag] = {
 }
 
 
+# The Generator writes this flag for a model default (DeepSeek-V4 on gb200), and the runner adds one with the capture
+# list of the plan. vLLM's parser takes the last one whole, in Dynamo's worker as in the launcher, so the launcher's
+# command holds the last one alone.
+_LAST_ONE_COUNTS = "--compilation-config"
+
+
 def _launcher_command(tokens: list[str], timing_source: str) -> list[str]:
     """The launcher's command for the Dynamo worker command of the same cell, the kept flags in their order.
 
-    A flag may carry its value as the next token or after ``=``. A flag that is given twice is refused: vLLM's
-    parser and the launcher's each read the last one, and this module would have to guess the same.
+    A flag may carry its value as the next token or after ``=``. A flag that is given twice is refused, but for
+    ``_LAST_ONE_COUNTS``: vLLM's parser and the launcher's each read the last one, and this module would have to
+    guess the same.
     """
     if tuple(tokens[: len(_DYNAMO_COMMAND)]) != _DYNAMO_COMMAND:
         raise _refused(
@@ -191,7 +202,7 @@ def _launcher_command(tokens: list[str], timing_source: str) -> list[str]:
         )
     if timing_source not in TIMING_SOURCES:
         raise _refused(f"the plan names the clock {timing_source!r}, which is none of {', '.join(TIMING_SOURCES)}")
-    command = list(LAUNCHER_COMMAND)
+    written_flags: list[tuple[str, list[str]]] = []
     given: set[str] = set()
     position = len(_DYNAMO_COMMAND)
     while position < len(tokens):
@@ -201,13 +212,15 @@ def _launcher_command(tokens: list[str], timing_source: str) -> list[str]:
         row = _FLAGS.get(flag)
         if row is None:
             raise _refused(
-                f"the worker flag {flag} is not one this builder knows for the launcher; a flag of Dynamo's worker "
-                f"needs {USE_DYNAMO_PRODUCER}"
+                f"the engine command holds {flag}, which this builder does not know (vllm_fpm_builder.py, _FLAGS), "
+                f"so it cannot say whether vLLM's own parser takes it; collect with {USE_DYNAMO_PRODUCER}"
             )
         if row.refusal is not None:
             raise _refused(f"{flag}: {row.refusal}")
         if flag in given:
-            raise _refused(f"{flag} is given twice")
+            if flag != _LAST_ONE_COUNTS:
+                raise _refused(f"{flag} is given twice")
+            written_flags = [(name, written) for name, written in written_flags if name != flag]
         given.add(flag)
         written = [token]
         if not row.takes_value:
@@ -219,11 +232,14 @@ def _launcher_command(tokens: list[str], timing_source: str) -> list[str]:
             written.append(tokens[position])
             position += 1
         if row.keep:
-            command.extend(written)
+            written_flags.append((flag, written))
     if "--benchmark-mode" not in given:
         raise _refused("the command has no --benchmark-mode")
-    command.extend([TIMING_SOURCE_FLAG, timing_source])
-    return command
+    return [
+        *LAUNCHER_COMMAND,
+        *(token for _flag, written in written_flags for token in written),
+        *(TIMING_SOURCE_FLAG, timing_source),
+    ]
 
 
 def _check_overrides(plan: FPMCollectionPlan, cell: FPMCell, generator_overrides: dict[str, Any]) -> None:
