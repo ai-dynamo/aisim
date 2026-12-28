@@ -610,10 +610,12 @@ host ran other jobs during every campaign.
 | `repeatability` | `incomplete` before repetitions. After two executed full-grid repetitions of each cell (pending-memory campaign): all 354 points `unestablished`, `timing_metric: gpu_time`, agreement metric `abs(fresh_median / source_gpu_time - 1)`, two raw GPU-time samples kept per point and none counted as comparable. Reasons: `source worker execution is not qualified`, and `runtime_identity differs` (the engine sized its KV pool at 2,880 blocks in the source cells and at 2,912 in all four repetitions) |
 | `interpolation` | Evaluated under `vllm_selfbench_ar_model_step_cuda_v1`, 16 withheld points per phase, none unsupported. p95 relative error: pending-memory campaign 29% (prefill) and 29% (decode), declared-memory campaign 34% and 7.6%; the threshold is 20%, so the gate and the command report `failed` |
 
-The planning path gives the same answer for Dynamo's worker on this vLLM release:
-a plan with `--fpm-vllm-producer dynamo` and runtime version 0.35.0 stages no
-execution or memory observer, and `inspect_execution_evidence` on a cell without
-worker observation files reports the same two missing items. On vLLM 0.33.0 the
+On the tree of these runs the planning path gave the same answer for Dynamo's
+worker on this vLLM release: a plan with `--fpm-vllm-producer dynamo` and runtime
+version 0.35.0 staged no execution or memory observer, and
+`inspect_execution_evidence` on a cell without worker observation files reported
+the same two missing items. AISim has audited its observers for 0.35.0 since
+(#1346), so such a plan stages them now. On vLLM 0.33.0 the
 Dynamo plan stages `fpm_memory_worker` and `fpm_memory_scheduler` classes, and a
 plan of AISim's producer with pending memory is refused.
 

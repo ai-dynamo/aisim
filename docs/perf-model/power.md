@@ -416,7 +416,7 @@ These report no numeric FPM watts in V1. Latency is unaffected.
 | A multimodal model with `fpm_interpolation.text_only` | Watts withheld whenever the model has encoder operations, including runs without images and the decode worker of a disaggregated run. |
 | EPD with FPM language-model workers (`language_only`) | Watts withheld, because the deployment would mix op-level encoder energy with FPM energy. |
 | Schema-6 and 7 tables, including every table published before schema 8 | `power_w: null`. |
-| GLM-5.3-Flash native-median, SGLang native-FPM metrics client and native-CUDA (`model_step_cuda`) tables, including the CUDA-timed vLLM self-benchmark policy `vllm_selfbench_ar_model_step_cuda_v1` | Latency-only. V1 covers the vLLM self-benchmark's schema-8 power-window policy only. |
+| GLM-5.3-Flash native-median, SGLang native-FPM metrics client and native-CUDA (`model_step_cuda`) tables, including the CUDA-timed vLLM self-benchmark policy `vllm_selfbench_ar_model_step_cuda_v1` | Latency-only. |
 | DeepSeek-V4.1 real-KV and GLM-5.3-Flash prefix-seed adapter cells | Collected without a power window. |
 | Decode points of hybrid, sliding-window and Mamba KV-warmup shadow layouts | Power unavailable per point. |
 

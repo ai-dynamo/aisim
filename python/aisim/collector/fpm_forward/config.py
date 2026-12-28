@@ -699,8 +699,8 @@ class FPMCollectionOptions:
     # Request Dynamo's per-point power window (never rendered for smoke runs,
     # which share the formal plan). False preserves legacy saved-plan
     # identity; fresh CLI plans of Dynamo's vLLM worker enable it unless
-    # --no-fpm-measure-power. It is never on for SGLang or for AISim's vLLM
-    # producer, whose launchers have no power window (from_args).
+    # --no-fpm-measure-power. SGLang power is opt-in, and it is never on for
+    # AISim's vLLM producer, whose launcher has no power window (from_args).
     measure_power: bool = False
     # The producer of a vLLM cell (VLLM_PRODUCERS). The default preserves legacy saved-plan identity: a plan
     # without the key is a Dynamo-producer plan. Fresh CLI plans of the vLLM backend take the default of

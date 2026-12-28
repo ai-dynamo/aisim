@@ -478,11 +478,11 @@ def test_the_vllm_engine_settings_of_a_plan_are_refused_by_name(tmp_path, option
         ({"backend": "sglang", "fpm_measure_power": None}, False),
         ({"backend": "sglang", "fpm_measure_power": False}, False),
         ({"backend": "sglang", "fpm_measure_power": True}, True),
-        # Dynamo's vLLM worker is the one producer with a power window, and the option is on for it by default.
+        # Dynamo's vLLM worker is the one producer that measures power by default; SGLang power is opt-in.
         ({"backend": "vllm", "fpm_vllm_producer": "dynamo"}, True),
         ({"backend": "vllm", "fpm_vllm_producer": "dynamo", "fpm_measure_power": False}, False),
         ({"fpm_vllm_producer": "dynamo"}, True),
-        # AISim's vLLM launcher has none, like the SGLang launcher, and it is the producer of a new vLLM plan.
+        # AISim's vLLM launcher has no power window, and it is the producer of a new vLLM plan.
         ({"backend": "vllm"}, False),
         # Options that are built without a backend are not a vLLM plan and keep the default they had.
         ({}, True),

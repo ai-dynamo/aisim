@@ -141,7 +141,7 @@ defines coverage and the 0.9 publication gate.
 
 Within a schema-8 table, decode points with short context per request, and
 decode points of hybrid, sliding-window and Mamba KV-warmup shadow layouts,
-carry no power. A schema-8 table is collected by Dynamo's vLLM worker
+carry no power. A vLLM schema-8 table is collected by Dynamo's vLLM worker
 (`--fpm-vllm-producer dynamo`, in a Dynamo vLLM runtime image whose worker has
 `--benchmark-mode`), the only vLLM producer with a power window;
 the default producer does not measure power, observe runtime memory or run
