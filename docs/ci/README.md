@@ -859,6 +859,49 @@ independent InfX jobs retain their existing behavior. See the
 [AgentX dashboard contract](../../pages/e2e-accuracy/README.md#agentx-beta).
 
 
+## Review a Hugging Face dataset change
+
+The **Hub dataset compatibility** workflow runs fixture tests on changes to the
+checker and its data library. For a public `ai-dynamo/aisim-data` pull request,
+dispatch it from AISim `main` with the Hub PR number, reviewed Hub `main` SHA
+and reviewed PR SHA. Resolve both references again before merge. Do not use a
+report for a moved ref, an older validator, or an unreviewed branch.
+
+To run the same check locally from a clean, trusted AISim checkout with Git LFS
+installed (Python 3.12, PyArrow 25.0.1, Pydantic 2.13.5, PyYAML 6.0.3):
+
+```bash
+export PYTHONPATH="$PWD/python/aisim/src"
+git ls-remote https://huggingface.co/datasets/ai-dynamo/aisim-data refs/heads/main "refs/pr/$PR"
+python -m scripts.ci.verify_hub_pr --pr "$PR" --base "$BASE" --head "$HEAD_SHA"
+```
+
+This downloads both public revisions into temporary worktrees. The PR must
+contain the reviewed main revision within the 64-commit fetch window. Rebase
+and review again if necessary. Changes may include regular, non-executable
+`.parquet`, `.json`, `.gz` and `.yaml` files under `data/` and `catalog/`.
+Only the named guides in the [metadata allowlist](../../python/aisim/src/aisim_core/data/mirror.py)
+can change under `docs/`; they receive public disclosure checks. Hidden
+control files and root governance changes need separate review.
+
+For offline iteration on two already hydrated trees, run
+`python -m scripts.ci.check_dataset_compatibility BASE_DIR CANDIDATE_DIR`.
+This checks `data/` and `catalog/` only, without binding either to a Git ref.
+Both commands verify active identities, canonical envelope names, artifact
+digests, sizes and Parquet row counts. They reject changed schema snapshots,
+lost configurations, unindexed payload changes, and changes to existing
+Parquet fields, types, order, nullability or schema stamps. A new table must
+reuse a published layout for its role and operation family. A new column,
+even nullable, needs separate release and legal review. Never delete an old
+schema to pass the check. The checker regenerates discovery summaries outside
+the dataset. It reports inherited drift and fails on any new mismatch or any
+change to either side of an existing mismatch.
+
+This is a compatibility result, not a native Hub merge lock. It does not test
+prediction support, measurement semantics, payload disclosure or licensing.
+Keep those results separate. A published table can
+have an established format before a particular runtime can read it.
+
 ## Repository rename to AISim
 
 The repository's canonical name is `ai-dynamo/aisim`, the product name is AISim, and the project Pages URL is `https://ai-dynamo.org/aisim/`. The Python project lives under `python/aisim/`; canonical application and estimator imports are `aisim` and `aisim_core`, backed by `aisim._runtime`. The distribution and Rust crate are `aisim` and `aisim-core`, and the Rust library is `aisim_core`. New CLI examples use `aisim`. The `aisimulate` executable and Python packages remain forwarding compatibility aliases; both import paths share classes, module state, native bindings, and bundled resources. Existing plugin registrations under `aisimulate.*` are discovered alongside `aisim.*`. The `python/aisimulate` symlink preserves the former checkout path.
