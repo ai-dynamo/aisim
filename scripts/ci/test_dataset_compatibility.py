@@ -236,6 +236,35 @@ def test_reject_unindexed_changes_pointers_and_symlinks(tmp_path):
         gate.inspect_tree(root)
 
 
+def test_unowned_copy_of_generated_table_is_not_discovery(tmp_path, monkeypatch, capsys):
+    base = build(tmp_path / "base")
+    candidate = build(tmp_path / "candidate")
+    for root in (base, candidate):
+        gate.catalog.build_catalog(root)
+    copy = candidate / "catalog/unowned.parquet"
+    copy.write_bytes((candidate / "catalog/systems.parquet").read_bytes())
+    monkeypatch.setattr(sys, "argv", ["compare", str(base), str(candidate)])
+    assert gate.main() == 1
+    report = json.loads(capsys.readouterr().out)
+    assert not report["candidate_coverage_drift"]
+    assert report["errors"] == ["unindexed change: catalog/unowned.parquet"]
+
+
+def test_adopting_unindexed_data_does_not_authorize_rewriting_it(tmp_path):
+    root = build(tmp_path / "base")
+    candidate = build(tmp_path / "candidate", "h200_sxm", "b200_sxm")
+    path = "data/op-latency/b200_sxm/ops.parquet"
+    original = root / path
+    original.parent.mkdir()
+    original.write_bytes((candidate / path).read_bytes())
+    base = gate.inspect_tree(root)
+    assert path not in base.references
+    assert not gate.compare(base, gate.inspect_tree(candidate, baseline=base))
+    changed = build(tmp_path / "changed", "h200_sxm", "b200_sxm", value=2)
+    errors = gate.compare(base, gate.inspect_tree(changed, baseline=base))
+    assert errors == [f"changed previously unindexed file; review the original bytes first: {path}"]
+
+
 def test_cli_checks_real_coverage_and_digest_chain(tmp_path, monkeypatch, capsys):
     base = build(tmp_path / "base")
     candidate = build(tmp_path / "candidate")
