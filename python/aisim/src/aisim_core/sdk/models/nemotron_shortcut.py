@@ -462,13 +462,15 @@ class NemotronShortcutModel(BaseModel):
         # vLLM's indexer splits its query rows over the TP ranks, which then all-gather the selections into the int32
         # buffers the core reads (sdsa/attention.py SdsaAttention.forward, sdsa/prefill.py SdsaPrefillPlan.run): each
         # decode row's Top-K key positions; each prefill group's union of slots and its size, and, for the union core,
-        # each token's mask words, at 32 keys per word. vLLM takes the union core for at most 32 heads per rank and the
-        # token or FA4 core, one token per group, above. The rows are sized at full width, which they reach once a
-        # context holds a group's index_topk keys each; vLLM gathers narrower rows for shorter contexts.
+        # each token's mask words, at 32 keys per word. vLLM takes the union core for at most 32 heads per rank, and the
+        # token or FA4 core, one token per group, above that or for NVFP4 K/V (sdsa/backend.py, SdsaConfig.prefill).
+        # The rows are sized at full width, which they reach once a context holds a group's index_topk keys each. vLLM
+        # gathers narrower rows for shorter contexts, and takes the token core for a step whose context passes 64 keys
+        # per query row; both depend on the step's context, which this per-token size does not see.
         topk, heads = self.extra_params.index_topk, self._num_heads // self.config.tp_size
         if not context:
             words = topk
-        elif heads <= 32:
+        elif heads <= 32 and self.config.kvcache_quant_mode != common.KVCacheQuantMode.nvfp4:
             group = 1 << ((128 // heads).bit_length() - 1)  # prefill.py union_group
             words = topk + 1 / group + group * topk / 32
         else:
@@ -594,6 +596,8 @@ class NemotronShortcutModel(BaseModel):
         projection = cfg.gdp_in_proj_rows // tp
         width = 1 if context else self.verify_width
         gdp_phase = "context" if context else ("verify" if self._nextn else "generation")
+        # vLLM model.py ShortcutMoELayer: with moe_shortcut_post_norm, each shortcut-MoE layer norms its MoE output.
+        post_norms = moe if self._backend_name == "vllm" and cfg.moe_shortcut_post_norm else 0
         layers = [
             ops.Embedding(f"{phase}_embedding", 1, self._vocab_size, h),
             self._unfused_ew(
@@ -615,7 +619,7 @@ class NemotronShortcutModel(BaseModel):
                 False,
             ),
             self._serial(
-                self._unfused_ew(f"{phase}_rmsnorm", len(cfg.layer_types) + 2 * moe + 1, 2 * h, 2 * h, 4),
+                self._unfused_ew(f"{phase}_rmsnorm", len(cfg.layer_types) + 2 * moe + 1 + post_norms, 2 * h, 2 * h, 4),
                 context,
                 False,
             ),
@@ -700,18 +704,20 @@ class NemotronShortcutModel(BaseModel):
         if vllm:
             # vLLM mtp.py: the head has its own VocabParallelEmbedding, and eh_proj is a ColumnParallelLinear with
             # gather_output=True. Without moe_shortcut_disable_mtp the block is a shortcut-MoE layer, whose experts
-            # read their own norm of the block input.
+            # read their own norm of the block input and which norms its MoE output with moe_shortcut_post_norm.
             layers.insert(0, ops.Embedding(f"{prefix}_embedding", count, self._vocab_size, h))
             if tp > 1:
                 layers.insert(1, self._ar(f"{prefix}_embedding_ar", count, h, context, True))
                 layers.append(ops.NCCL(f"{prefix}_eh_ag", count, "all_gather", h, tp, self.config.comm_quant_mode))
             if not self.extra_params.moe_shortcut_disable_mtp:
                 layers.append(self._unfused_ew(f"{prefix}_shortcut_norm", count, 2 * h, 2 * h, 4))
+        post_norm = vllm and not self.extra_params.moe_shortcut_disable_mtp and self.extra_params.moe_shortcut_post_norm
         layers += [
             self._unfused_ew(f"{prefix}_attn_norm", count, 2 * h, 2 * h, 4),
             *self._attention_ops(prefix, count, context, True, width),
             self._unfused_ew(f"{prefix}_moe_norm", count, 2 * h, 2 * h, 4),
             *self._moe_ops(prefix, count, context, True),
+            *([self._unfused_ew(f"{prefix}_post_norm", count, 2 * h, 2 * h, 4)] if post_norm else []),
             self._unfused_ew(f"{prefix}_final_norm", count, 2 * h, 2 * h, 4),
             ops.GEMM(
                 f"{prefix}_logits_gemm", count, self._vocab_size // self.config.tp_size, h, self._gemm_mode("lm_head")

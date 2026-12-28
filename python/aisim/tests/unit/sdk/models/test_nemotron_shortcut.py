@@ -1511,9 +1511,13 @@ def test_vllm_indexer_gathers_its_selections_at_tp_above_one(tmp_path, tp):
     assert gathers["context_attn_idx_ag"]._num_elements_per_token == 2 * (2048 + 1 / group + group * 2048 / 32)
 
 
-def test_vllm_indexer_gather_takes_the_token_core_above_32_heads(tmp_path):
-    model = _vllm_model(_vllm_checkpoint(tmp_path, num_attention_heads=96), tp=2, ep=2)
+def test_vllm_indexer_gather_takes_the_token_core_above_32_heads_and_for_nvfp4_kv(tmp_path):
+    model = _vllm_model(_vllm_checkpoint(tmp_path / "wide", num_attention_heads=96), tp=2, ep=2)
     # 48 heads per rank: one token per group, its 2048 Top-K slots and its size, and no mask.
+    assert _op(model, "context_attn_idx_ag")._num_elements_per_token == 2 * 2049
+    # NVFP4 K/V take the token core at 16 heads per rank too.
+    nvfp4 = common.KVCacheQuantMode.nvfp4
+    model = _vllm_model(_vllm_checkpoint(tmp_path / "nvfp4"), tp=2, ep=2, kvcache_quant_mode=nvfp4)
     assert _op(model, "context_attn_idx_ag")._num_elements_per_token == 2 * 2049
 
 
@@ -1702,6 +1706,17 @@ def test_vllm_auto_moves_past_a_precision_override(tmp_path, override):
 def test_vllm_prices_fc2_norm_only_when_the_checkpoint_has_it(tmp_path, norm):
     model = _vllm_model(_vllm_checkpoint(tmp_path, moe_use_norm_before_up_proj=norm))
     assert any(op._name == "context_moe_fc2_norm" for op in model.context_ops) is norm
+
+
+@pytest.mark.parametrize(("post_norm", "disable_mtp"), [(True, False), (True, True), (False, False)])
+def test_vllm_prices_the_shortcut_post_norm_when_the_checkpoint_has_it(tmp_path, post_norm, disable_mtp):
+    # vLLM model.py ShortcutMoELayer: with moe_shortcut_post_norm each shortcut-MoE layer norms its MoE output, and
+    # so does the MTP block when it is one (without moe_shortcut_disable_mtp).
+    layout = {} if disable_mtp else {"moe_shortcut_disable_mtp": False, "mtp_use_repeated_layer": False}
+    model = _vllm_model(_vllm_checkpoint(tmp_path, moe_shortcut_post_norm=post_norm, **layout), nextn=2)
+    # One norm per layer, two more on each of the 5 shortcut-MoE layers and the final norm, at 4 kernels each.
+    assert _op(model, "context_rmsnorm")._scale_factor == 4 * (8 + 2 * 5 + 1 + (5 if post_norm else 0))
+    assert any(op._name == "draft_context_post_norm" for op in model.context_ops) is (post_norm and not disable_mtp)
 
 
 @pytest.mark.parametrize("backend", ["vllm", "trtllm"])
