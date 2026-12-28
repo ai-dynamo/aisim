@@ -897,6 +897,12 @@ schema to pass the check. The checker regenerates discovery summaries outside
 the dataset. It reports inherited drift and fails on any new mismatch or any
 change to either side of an existing mismatch.
 
+Only the systems table and discovery shards covered by that rebuild can
+stand alone. Other catalog tables need an indexed declaration, even if
+their columns match another file. To bring existing unindexed evidence
+under a manifest, reference the original bytes first. Submit any content
+correction separately so reviewers can distinguish adoption from rewriting.
+
 New or modified Parquet files must also decode in batches, including page
 checksum verification where checksums exist. A readable footer alone is not
 enough. Changed JSON and YAML must pass the shared strict parsers and 4 MiB

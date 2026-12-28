@@ -187,10 +187,11 @@ def inspect_tree(root: Path, *, baseline: Snapshot | None = None) -> Snapshot:
             for artifact in manifest.artifacts:
                 record(artifact, category, manifest.identity.operation_family)
 
-    # Derived discovery tables are not always referenced by an envelope.
-    for path in snapshot.files:
-        if path.startswith("catalog/") and path.endswith(".parquet") and path not in snapshot.contracts:
-            snapshot.contracts[path] = ("catalog", str(Path(path).parent), *_layout(root / path))
+    # Only discovery tables checked by the catalog rebuild can omit an envelope.
+    for file in catalog.catalog_files(root):
+        path = file.relative_to(root).as_posix()
+        if path not in snapshot.contracts:
+            snapshot.contracts[path] = ("catalog", str(file.parent.relative_to(root)), *_layout(file))
             snapshot.references.add(path)
     return snapshot
 
@@ -210,6 +211,8 @@ def compare(base: Snapshot, candidate: Snapshot) -> list[str]:
             errors.append(f"schema snapshot changed; requires separate release and legal review: {path}")
         elif path not in candidate.files:
             errors.append(f"removed file: {path}")
+        elif path in base.files and path not in base.references and candidate.files[path] != base.files[path]:
+            errors.append(f"changed previously unindexed file; review the original bytes first: {path}")
         elif path not in candidate.references and candidate.files[path] != base.files.get(path):
             errors.append(f"unindexed change: {path}")
         if path in base.contracts:
