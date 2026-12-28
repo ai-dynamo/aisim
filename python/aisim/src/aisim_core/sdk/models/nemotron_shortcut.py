@@ -142,6 +142,16 @@ class NemotronShortcutModel(BaseModel):
             try:
                 self._validate_graph_layout()
                 modes = self._vllm_expert_modes()
+                # The graph prices the checkpoint as vLLM loads it: BF16 linears and the routed experts' stored
+                # precision. An explicit precision that differs from it is a what-if the graph cannot price.
+                gemm, moe = self.config.gemm_quant_mode, self.config.moe_quant_mode
+                if not allow_checkpoint_split and gemm != common.GEMMQuantMode.bfloat16:
+                    raise NotImplementedError(f"this graph prices the linears as BF16, not gemm_quant_mode {gemm.name}")
+                if not allow_moe_checkpoint_split and modes - {moe}:
+                    raise NotImplementedError(
+                        f"this graph prices the routed experts at the checkpoint's precision, not moe_quant_mode "
+                        f"{moe.name}"
+                    )
             except NotImplementedError as error:
                 self._op_level_refusal = f"Nemotron shortcut vLLM op-level graph: {error}"
                 return
@@ -219,18 +229,19 @@ class NemotronShortcutModel(BaseModel):
                 validate_trtllm_nemotron_shortcut_config(cfg, nextn=self._nextn, tp_size=tp, num_heads=self._num_heads)
             except ValueError as error:
                 raise InvalidEngineConfigurationError(str(error)) from error
-        if (
-            self.config.pp_size != 1
-            or self.config.cp_size != 1
-            or tp * self.config.attention_dp_size != self.config.moe_tp_size * self.config.moe_ep_size
-        ):
+        if self.config.pp_size != 1 or self.config.cp_size != 1:
             raise InvalidEngineConfigurationError("unsupported Nemotron Shortcut parallelism")
-        if cfg.num_experts % self.config.moe_ep_size or cfg.moe_inter_size % self.config.moe_tp_size:
-            if self._backend_name == "vllm":
-                # vLLM splits experts and their rows unevenly, and the busiest rank sizes the weights; the graph
-                # prices even splits only.
-                raise NotImplementedError("this graph does not price an uneven expert split")
-            raise InvalidEngineConfigurationError("Nemotron Shortcut expert dimensions must divide MoE parallelism")
+        # Only routed experts, in the MoE layers and the MTP block, use the MoE dimensions; get_model leaves them
+        # unresolved for a layout without MoE layers.
+        if self._shortcut.count(MOE_LAYER_KINDS) or self._nextn:
+            if tp * self.config.attention_dp_size != self.config.moe_tp_size * self.config.moe_ep_size:
+                raise InvalidEngineConfigurationError("unsupported Nemotron Shortcut parallelism")
+            if cfg.num_experts % self.config.moe_ep_size or cfg.moe_inter_size % self.config.moe_tp_size:
+                if self._backend_name == "vllm":
+                    # vLLM splits experts and their rows unevenly, and the busiest rank sizes the weights; the
+                    # graph prices even splits only.
+                    raise NotImplementedError("this graph does not price an uneven expert split")
+                raise InvalidEngineConfigurationError("Nemotron Shortcut expert dimensions must divide MoE parallelism")
         if self._backend_name == "vllm" and cfg.index_topk is None:
             raise NotImplementedError("without index_topk vLLM serves dense attention, which this graph does not price")
 

@@ -1568,6 +1568,85 @@ def test_vllm_uneven_expert_split_refuses_op_level_only(tmp_path):
     assert model.get_resident_weights_bytes() > 0
 
 
+def test_vllm_layout_without_experts_takes_no_moe_dimensions(tmp_path):
+    from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+
+    # A canonical request leaves the MoE dimensions of a layout without MoE layers at their defaults.
+    config = {
+        "model": str(_vllm_checkpoint(tmp_path, layer_types=["linear_attention", "attn", "mlp"])),
+        "system": "gb200",
+        "backend": "vllm",
+        "worker_type": "aggregated",
+        "tp": 2,
+        "database_mode": "SOL",
+        "estimation_mode": "auto",
+    }
+    perf = RustForwardPassPerfModel.best_available(ForwardPassPerfModelConfig(**config))
+    try:
+        assert perf.diagnostics()["provenance"]["selected_estimation_mode"] == "op_level"
+        assert perf.static_phase_latency(batch_size=1, input_tokens=4096, output_tokens=2, prefill=True) > 0
+    finally:
+        perf.close()
+    # The MTP block routes experts, so MTP still needs MoE dimensions that match the attention width.
+    with pytest.raises(ValueError, match="unsupported Nemotron Shortcut parallelism"):
+        RustForwardPassPerfModel.best_available(ForwardPassPerfModelConfig(**config, nextn=1))
+
+
+@pytest.mark.parametrize(
+    ("quant_algo", "override", "message"),
+    [
+        (None, {"gemm_quant_mode": common.GEMMQuantMode.fp8}, "linears as BF16, not gemm_quant_mode fp8"),
+        ("MXFP8", {"gemm_quant_mode": common.GEMMQuantMode.fp8_block}, "not gemm_quant_mode fp8_block"),
+        (None, {"moe_quant_mode": common.MoEQuantMode.fp8_block}, "not moe_quant_mode fp8_block"),
+        ("MXFP8", {"moe_quant_mode": common.MoEQuantMode.bfloat16}, "not moe_quant_mode bfloat16"),
+    ],
+)
+def test_vllm_precision_override_refuses_op_level_only(tmp_path, quant_algo, override, message):
+    # The graph prices the checkpoint's own precision; an override naming another one is not priced as BF16.
+    model = _vllm_model(_vllm_checkpoint(tmp_path, quant_algo), **override)
+    with pytest.raises(NotImplementedError, match=message):
+        _ = model.context_ops
+    assert model.get_resident_weights_bytes() > 0
+
+
+def test_vllm_precision_override_that_matches_the_checkpoint_is_priced(tmp_path):
+    model = _vllm_model(
+        _vllm_checkpoint(tmp_path, "MXFP8"),
+        nextn=1,
+        gemm_quant_mode=common.GEMMQuantMode.bfloat16,
+        moe_quant_mode=common.MoEQuantMode.fp8_block,
+    )
+    assert _op(model, "context_moe_experts")._quant_mode == common.MoEQuantMode.fp8_block
+    assert all(
+        op._quant_mode == common.GEMMQuantMode.bfloat16 for op in model.context_ops if op._name.endswith("_proj")
+    )
+
+
+@pytest.mark.parametrize("override", [{"gemm_quant_mode": "fp8"}, {"moe_quant_mode": "fp8_block"}])
+def test_vllm_auto_moves_past_a_precision_override(tmp_path, override):
+    from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+
+    config = ForwardPassPerfModelConfig(
+        model=str(_vllm_checkpoint(tmp_path)),
+        system="gb200",
+        backend="vllm",
+        worker_type="aggregated",
+        tp=2,
+        moe_tp_size=1,
+        moe_ep_size=2,
+        database_mode="SOL",
+        estimation_mode="auto",
+        **override,
+    )
+    perf = RustForwardPassPerfModel.best_available(config)
+    try:
+        provenance = perf.diagnostics()["provenance"]
+        assert provenance["selected_estimation_mode"] != "op_level"
+        assert any("this graph prices" in failure for failure in provenance["selection_failures"])
+    finally:
+        perf.close()
+
+
 @pytest.mark.parametrize("norm", [True, False])
 def test_vllm_prices_fc2_norm_only_when_the_checkpoint_has_it(tmp_path, norm):
     model = _vllm_model(_vllm_checkpoint(tmp_path, moe_use_norm_before_up_proj=norm))
