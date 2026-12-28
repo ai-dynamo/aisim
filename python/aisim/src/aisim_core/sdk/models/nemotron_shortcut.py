@@ -58,10 +58,13 @@ CAPACITY_REFUSAL = (
     "state per request or, with sparse attention, the indexer keys per token; supply an fpm_profile with measured "
     "resources, or for replay kv_cache.capacity.blocks, kv_cache.bytes_per_token and kv_cache.state_cache"
 )
+# vLLM sdsa/prefill.py get_sdsa_config (RANK_AND_CAPACITY) serves these index_topk values only.
+_VLLM_INDEX_TOPK = (512, 2048)
 _LAYERS = "model.language_model.layers"
 _MTP_LAYERS = "model.language_model.mtp.layers"
 _BF16 = 2
 _FP32 = 4
+_INT32 = 4
 _GDP_LINEARS = ("mixer.in_proj", "mixer.out_proj")
 _ATTENTION_LINEARS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj")
 _INDEXER_LINEARS = ("self_attn.indexer.q_proj", "self_attn.indexer.k_proj")
@@ -224,6 +227,10 @@ class NemotronShortcutModel(BaseModel):
                 )
             if self._nextn and cfg.num_nextn_predict_layers < 1:
                 raise InvalidEngineConfigurationError("the checkpoint has no MTP layers")
+            if cfg.index_topk not in (None, *_VLLM_INDEX_TOPK):
+                raise InvalidEngineConfigurationError(
+                    f"vLLM sparse attention serves index_topk 512 or 2048, not {cfg.index_topk}"
+                )
         else:
             try:
                 validate_trtllm_nemotron_shortcut_config(cfg, nextn=self._nextn, tp_size=tp, num_heads=self._num_heads)
@@ -444,10 +451,31 @@ class NemotronShortcutModel(BaseModel):
                 sparse_kv_fetch_overlap=(self.config.sparse_kv_offload or {}).get("fetch_overlap", 0.0),
             )
         )
+        if self._backend_name == "vllm" and tp > 1:
+            layers.append(self._indexer_gather(f"{prefix}_idx_ag", count, context))
         layers.append(ops.GEMM(f"{prefix}_o_proj", count, h, q, self._gemm_mode("self_attn.o_proj", draft=draft)))
         if tp > 1:
             layers.append(self._ar(f"{prefix}_attn_ar", count, h, context, draft))
         return layers
+
+    def _indexer_gather(self, name: str, count: int, context: bool):
+        # vLLM's indexer splits its query rows over the TP ranks, which then all-gather the selections into the int32
+        # buffers the core reads (sdsa/attention.py SdsaAttention.forward, sdsa/prefill.py SdsaPrefillPlan.run): each
+        # decode row's Top-K key positions; each prefill group's union of slots and its size, and, for the union core,
+        # each token's mask words, at 32 keys per word. vLLM takes the union core for at most 32 heads per rank and the
+        # token or FA4 core, one token per group, above. The rows are sized at full width, which they reach once a
+        # context holds a group's index_topk keys each; vLLM gathers narrower rows for shorter contexts.
+        topk, heads = self.extra_params.index_topk, self._num_heads // self.config.tp_size
+        if not context:
+            words = topk
+        elif heads <= 32:
+            group = 1 << ((128 // heads).bit_length() - 1)  # prefill.py union_group
+            words = topk + 1 / group + group * topk / 32
+        else:
+            words = topk + 1
+        # int32 words, whatever comm_quant_mode says, priced as 2-byte elements.
+        half = common.CommQuantMode.half
+        return ops.NCCL(name, count, "all_gather", words * _INT32 / half.value.memory, self.config.tp_size, half)
 
     def _moe_ops(self, prefix: str, count: int, context: bool, draft: bool) -> list:
         cfg, h, tp = self.extra_params, self._hidden_size, self.config.tp_size

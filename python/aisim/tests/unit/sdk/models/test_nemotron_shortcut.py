@@ -1484,6 +1484,57 @@ def test_vllm_mtp_head_embeds_and_gathers_its_projection(tmp_path, tp):
     assert not any(op._name.endswith("_shortcut_norm") for op in model.generation_ops)
 
 
+@pytest.mark.parametrize("tp", [1, 2, 4])
+def test_vllm_indexer_gathers_its_selections_at_tp_above_one(tmp_path, tp):
+    model = _vllm_model(_vllm_checkpoint(tmp_path), tp=tp, ep=tp, nextn=2)
+    gathers = {
+        op._name: op for phase in (model.context_ops, model.generation_ops) for op in phase if "_idx_ag" in op._name
+    }
+    if tp == 1:
+        assert not gathers
+        return
+    # One per NVSA layer: the trunk's 2 and each draft pass's MTP block, in both phases.
+    counts = {name: op._scale_factor for name, op in gathers.items()}
+    assert counts == {
+        "context_attn_idx_ag": 2,
+        "generation_attn_idx_ag": 2,
+        "draft_context_idx_ag": 1,
+        "draft_generation_idx_ag": 1,
+        "draft_generation_next_idx_ag": 1,
+    }
+    assert all(op._num_gpus == tp for op in gathers.values())
+    # int32 words as 2-byte elements. Decode: each row's 2048 Top-K positions. Prefill with 32 / tp heads, the union
+    # core: groups of 8 (TP 2) or 16 (TP 4) tokens, each with a union of 2048 per token and its size, and every
+    # token's mask words at 32 keys per word.
+    group = {2: 8, 4: 16}[tp]
+    assert gathers["generation_attn_idx_ag"]._num_elements_per_token == 2 * 2048
+    assert gathers["context_attn_idx_ag"]._num_elements_per_token == 2 * (2048 + 1 / group + group * 2048 / 32)
+
+
+def test_vllm_indexer_gather_takes_the_token_core_above_32_heads(tmp_path):
+    model = _vllm_model(_vllm_checkpoint(tmp_path, num_attention_heads=96), tp=2, ep=2)
+    # 48 heads per rank: one token per group, its 2048 Top-K slots and its size, and no mask.
+    assert _op(model, "context_attn_idx_ag")._num_elements_per_token == 2 * 2049
+
+
+@pytest.mark.parametrize("index_topk", [512, 2048, 1024, None])
+def test_vllm_serves_index_topk_512_and_2048(tmp_path, index_topk):
+    from aisim_core.sdk.errors import InvalidEngineConfigurationError
+
+    checkpoint = _vllm_checkpoint(tmp_path, index_topk=index_topk)
+    if index_topk == 1024:
+        with pytest.raises(InvalidEngineConfigurationError, match="serves index_topk 512 or 2048, not 1024"):
+            _vllm_model(checkpoint)
+        return
+    model = _vllm_model(checkpoint)
+    if index_topk is None:
+        # Without index_topk vLLM runs dense attention, which this graph refuses for op_level only.
+        with pytest.raises(NotImplementedError, match="dense attention"):
+            _ = model.context_ops
+    else:
+        assert _op(model, "context_attn_nvsa")._index_topk == index_topk
+
+
 def test_vllm_mtp_shortcut_block_and_its_own_expert_precision(tmp_path):
     from aisim_core.sdk.errors import InvalidEngineConfigurationError
 
