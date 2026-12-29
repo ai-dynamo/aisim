@@ -363,6 +363,11 @@ impl SchedulerRank {
         );
         let mut args = core_args(config, Arc::clone(&timing));
         if config.backend == Backend::Sglang {
+            // Attention-DP ranks would need one group-wide overlap decision.
+            ensure!(
+                config.sglang.overlap_output_release.is_none() || identity.dp_size.get() == 1,
+                "sglang.overlap_output_release requires dp_size=1"
+            );
             normalize_sglang_attention_dp(&mut args, identity.dp_size.get())?;
         }
         let capture_kv_events = config.emit_kv_events;
@@ -637,8 +642,7 @@ impl RankEngine for SchedulerRank {
             if let Some(held) = self.held_outputs.as_mut()
                 && let Some((end_ms, outputs)) = held.latest.take()
             {
-                held.returned
-                    .push_back((end_ms.max(context.now_ms) + processing_ms, outputs));
+                held.push_returned(end_ms.max(context.now_ms) + processing_ms, outputs);
             }
         }
         // That iteration also frees the requests the result finished. A pass
@@ -2978,7 +2982,7 @@ mod tests {
     fn sglang_overlap_uniform_processing_delay_keeps_tpot() {
         // One request alone (c1): one processing time for both pass kinds
         // shifts every token alike, so TTFT grows by it and TPOT does not
-        // move. A separate decode time moves the last token only.
+        // move. A separate decode time shifts each decode result.
         let a = Uuid::from_u128(97_021);
         let run = |overlap| {
             let mut rank = overlap_rank(overlap);
@@ -2994,6 +2998,11 @@ mod tests {
         let split = run(overlap(7.0, Some(9.0), false));
         assert_eq!(split[0], 107.0);
         assert_eq!(tpot(&split), tpot(&today) + 2.0 / 5.0);
+        // The first release (100 + 60) is later than even the last decode
+        // (150 + 0), so every token leaves together, in pass order.
+        let clamped = run(overlap(60.0, Some(0.0), false));
+        assert_eq!(clamped, [160.0; 6]);
+        assert_eq!(tpot(&clamped), 0.0);
     }
 
     #[test]
@@ -3077,6 +3086,36 @@ mod tests {
         assert!(completed.outputs.is_empty());
         assert!(rank.is_drained());
         assert!(rank.take_due_emissions(200.0).unwrap().is_none());
+    }
+
+    #[test]
+    fn sglang_overlap_two_cancels_preserve_command_flush_order() {
+        // A and C decode over 100..110, finishing C. B's blocking prefill
+        // ends at 210, so the decode result is due at 210 + 300 = 510.
+        let [a, b, c] = [1, 2, 3].map(|n| Uuid::from_u128(97_120 + n));
+        let mut rank = overlap_rank(overlap(0.0, Some(300.0), false));
+        submit_at(&mut rank, a, 3, 0.0);
+        submit_at(&mut rank, c, 2, 0.0);
+        assert_eq!(overlap_pass(&mut rank, 0.0).0, 100.0);
+        assert_eq!(overlap_pass(&mut rank, 100.0).0, 110.0);
+        submit_at(&mut rank, b, 1, 110.0);
+        let (end_ms, released) = overlap_pass(&mut rank, 110.0);
+        assert_eq!(end_ms, 210.0);
+        assert!(released.is_empty());
+        assert!(rank.is_ready());
+
+        // Cancelling A leaves no next pass, flushing B behind C. Removing C
+        // must not expose B's unadjusted deadline (220) in the past.
+        assert_eq!(cancel_at(&mut rank, a, 220.0, None).retired_requests, [a]);
+        assert!(!rank.is_ready());
+        assert_eq!(rank.next_emission_ms(), Some(510.0));
+        assert_eq!(cancel_at(&mut rank, c, 300.0, None).retired_requests, [c]);
+        assert_eq!(rank.next_emission_ms(), Some(510.0));
+        let released = release_all(&mut rank);
+        assert_eq!(released.len(), 1);
+        assert_eq!(token_times(&released, b), [510.0]);
+        assert!(released[0].1.completed);
+        assert!(rank.is_drained());
     }
 
     #[test]

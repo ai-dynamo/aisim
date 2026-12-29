@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS
 from aisim_core.sdk import fpm_learned
 
 from . import fpm_reference
@@ -218,6 +219,8 @@ def test_learned_construction_needs_no_operation_data_on_a_cold_offline_host(tmp
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cold-cache"))
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", "unset")
     monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH")
+    # A dataset mounted for the rest of the suite must not satisfy this cold-cache precondition.
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)  # no set_systems_paths() override either
     clear_default_systems_cache()
     with pytest.raises(MissingDataError):  # the precondition: composing the default root would fail here
@@ -346,6 +349,23 @@ def test_reference_predict_and_evaluate() -> None:
     )
     assert report["pure_decode"]["n"] == 2
     assert report["pure_decode"]["mape_pct"] == pytest.approx(10.0)  # (0% + 20%) / 2
+
+
+@pytest.mark.parametrize(
+    ("observed_ms", "median", "p95"),
+    [
+        ([8], 25, 25),
+        ([5, 10], 50, 95),  # Errors 0%, 100%.
+        ([5, 10, 8], 25, 92.5),  # 25 + 0.9 * (100 - 25).
+        ([5, 10, 8, 6.25], 42.5, 94),  # Errors 0%, 25%, 60%, 100%. p95 = 60 + 0.85 * 40.
+    ],
+)
+def test_evaluate_interpolates_ape_percentiles(observed_ms, median, p95):
+    iterations = [[_decode_fpm(2, 100, ms / 1000)] for ms in observed_ms]
+    report = fpm_learned.evaluate(_stump_artifact(), iterations, predict=lambda ranks: 10.0)
+    for kind in ("pure_decode", "_all"):
+        assert report[kind]["median_ape_pct"] == pytest.approx(median)
+        assert report[kind]["p95_ape_pct"] == pytest.approx(p95)
 
 
 def test_validate_artifact_rejects_unsupported_and_malformed() -> None:
@@ -771,18 +791,20 @@ def test_training_nextn_requires_verify_widths_in_request_lists():
     assert fpm_learned.training_nextn([[_decode_fpm(2, 100, 0.01)]], nextn=3) == 3
 
 
-def test_trained_depth_must_be_within_the_learned_fpm_range():
-    with pytest.raises(ValueError, match=r"nextn must be an integer in \[0, 5\]"):
-        fpm_learned.training_nextn([[_decode_fpm(1, 50, 0.01)]], 6)
-    assert fpm_learned.training_nextn([[_decode_fpm(1, 50, 0.01)]], 5) == 5
-    for steps in (6, 7, 2**32):
+def test_trained_depth_must_be_one_a_configuration_accepts():
+    """Configuration validation bounds nextn and MTP depth; validate_artifact keeps the loader's u32 bound."""
+    deepest = MAX_DRAFT_TOKENS
+    with pytest.raises(ValueError, match=rf"nextn must be an integer in \[0, {deepest}\]"):
+        fpm_learned.training_nextn([[_decode_fpm(1, 50, 0.01)]], deepest + 1)
+    assert fpm_learned.training_nextn([[_decode_fpm(1, 50, 0.01)]], deepest) == deepest
+    for steps in (deepest + 1, 2**32):
         for width_only in (False, True):
             fpm = _mtp_fpm(1, 50, 0.01, steps=steps)
             if width_only:
                 del fpm["scheduled_requests"]["spec_num_steps"]
-            with pytest.raises(ValueError, match=rf"recorded MTP depth {steps} is outside \[0, 5\]"):
+            with pytest.raises(ValueError, match=rf"recorded MTP depth {steps} is outside \[0, {deepest}\]"):
                 fpm_learned.training_nextn([[fpm]])
-    assert fpm_learned.training_nextn([[_mtp_fpm(1, 50, 0.01, steps=5)]]) == 5
+    assert fpm_learned.training_nextn([[_mtp_fpm(1, 50, 0.01, steps=deepest)]]) == deepest
 
 
 def test_train_rejects_an_identity_at_another_depth(monkeypatch):

@@ -130,17 +130,9 @@ class Errors:
         self.values["_all"].append(error)
 
     def summary(self):
-        result = {}
-        for kind, values in sorted(self.values.items()):
-            ordered = sorted(values)
-            n = len(ordered)
-            result[kind] = {
-                "n": float(n),
-                "mape_pct": 100.0 * sum(ordered) / n,
-                "median_ape_pct": 100.0 * ordered[n // 2],
-                "p95_ape_pct": 100.0 * ordered[min(n - 1, int(0.95 * (n - 1)))],
-            }
-        return result
+        from aisim_core.sdk.fpm_learned import summarize_ape
+
+        return {kind: summarize_ape(values) for kind, values in sorted(self.values.items())}
 
 
 def main():

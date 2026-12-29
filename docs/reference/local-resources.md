@@ -311,8 +311,12 @@ The counters follow each format's loader:
   request must carry nonnegative integer lengths.
 
 Inspection stops at the first row whose running lower bound plus the worker
-baseline cannot fit the supplied headroom. Missing supervision reports the
-underlying estimate reason as well as the supervision requirement.
+baseline cannot fit the supplied headroom. When inspection stops early, the
+resource plan keeps the lower bound and reports `estimate.request_count` as
+`null`. The refusal message shows `requests=unknown`. A cached complete scan
+still supplies the full count even if the current budget is too small.
+Missing supervision reports the underlying estimate reason as well as the
+supervision requirement.
 
 Before a peak is observed, such a run requires the existing live supervisor and
 executes one simulation at a time; admission adds the 512 MiB worker baseline

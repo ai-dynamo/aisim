@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urlsplit
 
@@ -89,8 +90,6 @@ def transfer(url: str, token: str, destination: Path, *, upload: bool = False, c
             "--fail",
             "--silent",
             "--show-error",
-            "--retry",
-            "3",
             "--connect-timeout",
             "30",
             "--max-time",
@@ -109,12 +108,23 @@ def transfer(url: str, token: str, destination: Path, *, upload: bool = False, c
             ]
         else:
             command += ["--output", str(destination)]
-        result = subprocess.run(
-            [*command, "--write-out", "%{http_code}", url],
-            capture_output=True,
-            text=True,
-        )
+
+        def request(retries: int) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [*command, "--retry", str(retries), "--write-out", "%{http_code}", url],
+                capture_output=True,
+                text=True,
+            )
+
+        result = request(3)
         status = int(result.stdout or "0")
+        # curl's default retry policy misses receive failures. Restart an
+        # interrupted GET once, without replaying writes or retrying HTTP errors.
+        if not upload and result.returncode == 56 and (status == 0 or 200 <= status < 300):
+            destination.unlink(missing_ok=True)
+            time.sleep(1)
+            result = request(0)
+            status = int(result.stdout or "0")
         if result.returncode == 22 or (result.returncode == 0 and not 200 <= status < 300):
             raise HTTPError(status)
         if result.returncode:
@@ -130,6 +140,7 @@ def transfer(url: str, token: str, destination: Path, *, upload: bool = False, c
                 26: "could not read upload file",
                 28: "request timed out",
                 35: "TLS handshake failed",
+                56: "failure receiving data",
                 58: "local TLS certificate problem",
                 60: "TLS peer certificate verification failed",
                 77: "could not read TLS CA certificate",

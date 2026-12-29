@@ -19,7 +19,15 @@ from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
 from .capacity import resolve_model_context_length
 from .config.cli import CorePredictionConfig, CoreRecommendationConfig
 from .config.common import ENGINE_MODEL_CONTROL_FIELDS
-from .config.engine import PREFILL_INTERVAL_FIELDS, MtpDepthSearch, StateCacheConfig, is_afd_worker, resolve_block_size
+from .config.engine import (
+    PREFILL_INTERVAL_FIELDS,
+    MtpDepthSearch,
+    StateCacheConfig,
+    accepted_draft_tokens,
+    draft_depths,
+    is_afd_worker,
+    resolve_block_size,
+)
 from .config.traffic import TrafficPredictionConfig
 from .config_adapter import (
     CompiledSweepProvider,
@@ -344,8 +352,7 @@ def recommendation_to_sweeper(
             if name in engine and name in config.engine.model_fields_set
         }
     )
-    if engine.get("nextn"):
-        search_space["aic_nextn"] = engine["nextn"]
+    search_space.update(_draft_depth_search_space(config.engine))
     search_space["role_estimator_controls"] = {
         ("agg" if role == "aggregated" else role): {
             name: deepcopy(raw.get("timing", {})[name])
@@ -454,6 +461,25 @@ def recommendation_to_sweeper(
             "sweep": sweep,
         }
     )
+
+
+def _draft_depth_search_space(engine: Any) -> dict[str, Any]:
+    """Lower ``engine.nextn`` and ``engine.nextn_accepted``, fixed or as a search domain.
+
+    ``aic_nextn`` and ``nextn_accepted`` carry the deepest depth, at which the
+    Sweeper enumerates the parallel shapes that fit before a candidate is drawn.
+    A domain adds the choices and the acceptance of each.
+    """
+    depths = draft_depths(engine.nextn)
+    deepest = max(depths)
+    if not deepest:
+        return {}
+    accepted = {depth: accepted_draft_tokens(engine.nextn_accepted, depth) for depth in depths if depth}
+    lowered: dict[str, Any] = {"aic_nextn": deepest, "nextn_accepted": accepted[deepest]}
+    if len(depths) > 1:
+        lowered["aic_nextn_choices"] = depths
+        lowered["nextn_accepted_by_nextn"] = accepted
+    return lowered
 
 
 def _choices(value: Any, *, default: list[Any]) -> list[Any]:
@@ -911,6 +937,9 @@ def _recommendation_workload(raw: dict[str, Any] | None) -> dict[str, Any]:
                 integer=False,
             )
             if (lanes := load.get("agentic_lanes")) is not None:
+                if isinstance(lanes, dict) and "per_attention_rank" in lanes:
+                    lanes = lanes["per_attention_rank"]
+                    result["scale_agentic_lanes_by_attention_dp"] = True
                 _configure_load_domain(result, lanes, field="agentic_lanes", integer=True)
             if load.get("agentic_snapshot") is not None:
                 result["agentic_snapshot"] = deepcopy(load["agentic_snapshot"])
@@ -1321,6 +1350,9 @@ def _candidate_traffic(raw: dict[str, Any] | None, sample: dict[str, Any]) -> di
     ):
         value = load.get(name)
         if isinstance(value, dict):
+            if set(value) == {"range"} and value["range"]["min"] == value["range"]["max"]:
+                load[name] = value["range"]["min"]
+                continue
             internal = {
                 "concurrency": "concurrency",
                 "requests_per_second": "request_rate",
@@ -1332,4 +1364,6 @@ def _candidate_traffic(raw: dict[str, Any] | None, sample: dict[str, Any]) -> di
                 load[name] = sample[internal]
             else:
                 raise ValueError(f"candidate did not materialize traffic.load.{name}")
+    if "agentic_lanes_per_rank" in sample:
+        load["agentic_lanes_per_rank"] = sample["agentic_lanes_per_rank"]
     return traffic

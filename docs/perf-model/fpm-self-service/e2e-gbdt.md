@@ -574,9 +574,10 @@ contains the zero-based observation index, worker and rank, native counter,
 workload class, measured `wall_time` in seconds and the two pre-update
 predictions in milliseconds. The receipt binds the prediction file and the
 ordered feedback input by SHA256. It also reports the frozen and adaptive
-MAPE, median and 95th-percentile error per workload class. Use the source
-index to inspect the original measurement. A failed attempt can leave a
-`.partial` file.
+MAPE, median and 95th-percentile error per workload class and overall, using
+the same [linear interpolation as the learned model evaluator](../fpm_ml/learned-forward-pass-model.md#2-train).
+Use the source index to inspect the original measurement. A failed attempt
+can leave a `.partial` file.
 
 By default the example admits every row. Pass `--admission planner-tick` to
 approximate the labels a Dynamo planner would read from a live worker. The

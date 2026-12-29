@@ -20,6 +20,7 @@ import pytest
 import aisim.runner as runner
 from aisim.runner import InvalidRunnerError, _accept_rates_for_expected, _materialize_afd_engine_role
 from aisim.sweeper.replay import BackendDeploymentSpec, ReplaySpec
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS
 
 pytestmark = pytest.mark.unit
 
@@ -334,9 +335,9 @@ def test_mtp_without_nextn_accepted_fails_loudly():
         _materialize_afd_engine_role(spec.backend_deployment, spec, spec.backend_deployment.afd_roles[0])
 
 
-def test_mtp_depth_above_five_is_rejected():
-    spec = _spec(_deployment(_metadata(nextn=6, nextn_accepted=3.0)))
-    with pytest.raises(InvalidRunnerError, match="1..=5"):
+def test_mtp_depth_above_the_limit_is_rejected():
+    spec = _spec(_deployment(_metadata(nextn=MAX_DRAFT_TOKENS + 1, nextn_accepted=3.0)))
+    with pytest.raises(InvalidRunnerError, match=f"1..={MAX_DRAFT_TOKENS}"):
         _materialize_afd_engine_role(spec.backend_deployment, spec, spec.backend_deployment.afd_roles[0])
 
 
