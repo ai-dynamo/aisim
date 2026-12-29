@@ -310,6 +310,78 @@ def test_validate_fpm_marks_unusable_timing_tables_unavailable(tmp_path, problem
 
 
 @pytest.mark.parametrize(
+    ("name", "value", "arrow_type"),
+    [
+        ("kv_cache_dtype", None, None),
+        ("kv_cache_dtype", 8, "int64"),
+        ("tp", "2", "string"),
+        ("pp", 1, "int32"),
+        ("dp", -1, "int64"),
+        ("cp", 2**32, "int64"),
+        ("enable_wideep", "False", "string"),
+        ("enable_eplb", None, "bool"),
+        ("moe_backend", "", "string"),
+        ("attention_backend", None, "string"),
+    ],
+)
+def test_validate_fpm_rejects_invalid_profile_identity_columns(tmp_path, name, value, arrow_type):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from aisim.support.validation import _context_extent, _mark_extent
+
+    request = _request()
+    _extent_rows(tmp_path, request)("decode", 1, 0, 262144)
+    path = tmp_path / "systems/data/gb200/vllm/0.24.0/fpm_forward_perf.parquet"
+    table = pq.ParquetFile(path).read()
+    if arrow_type is None:
+        table = table.drop([name])
+    else:
+        table = table.set_column(table.schema.get_field_index(name), name, pa.array([value], type=arrow_type))
+    pq.write_table(table, path)
+
+    extent = _context_extent(request, tmp_path)
+
+    assert extent["decode"]["max_request_context_tokens"] is None
+    assert _mark_extent(request, extent) == [
+        f"the context extent is unavailable: the published FPM timing table has an invalid {name} column"
+    ]
+
+
+@pytest.mark.parametrize("name", ["kv_cache_dtype", "tp"])
+def test_validate_fpm_treats_nullable_profile_identity_values_as_unmatched(tmp_path, name):
+    from aisim.support.validation import _context_extent, _mark_extent
+
+    request = _request()
+    _extent_rows(tmp_path, request)("decode", 1, 0, 262144, **{name: None})
+
+    extent = _context_extent(request, tmp_path)
+
+    assert "unavailable" not in extent
+    assert extent["decode"]["max_request_context_tokens"] is None
+    assert "No one-request context was measured for decode." in _mark_extent(request, extent)
+
+
+def test_validate_fpm_accepts_native_json_annotated_profile_strings(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from aisim.support.validation import _context_extent
+
+    if not hasattr(pa, "json_"):
+        pytest.skip("This PyArrow version cannot write the JSON annotation fixture")
+    request = _request()
+    _extent_rows(tmp_path, request)("decode", 1, 0, 262144)
+    path = tmp_path / "systems/data/gb200/vllm/0.24.0/fpm_forward_perf.parquet"
+    table = pq.ParquetFile(path).read()
+    column = "kv_cache_dtype"
+    table = table.set_column(table.schema.get_field_index(column), column, table[column].cast(pa.json_()))
+    pq.write_table(table, path)
+
+    assert _context_extent(request, tmp_path)["decode"]["max_request_context_tokens"] == 262144
+
+
+@pytest.mark.parametrize(
     ("latency_ms", "usable"),
     [(1.0, True), (0.0, False), (-1.0, False), (float("nan"), False), (float("inf"), False)],
 )

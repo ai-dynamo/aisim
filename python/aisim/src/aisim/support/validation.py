@@ -61,7 +61,7 @@ def _selects_row(row: dict[str, Any], requested: tuple[str, ...], use_execution_
     from aisim_core.fpm_profile import FPM_PROFILE_MATCH_COLUMNS
     from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDENTITY
 
-    identity = tuple("" if row.get(name) is None else str(row[name]) for name in FPM_PROFILE_MATCH_COLUMNS)
+    identity = tuple("" if row[name] is None else str(row[name]) for name in FPM_PROFILE_MATCH_COLUMNS)
     # The native loader ignores execution columns in schema 6.
     identity += (
         tuple(row[name] or "" for name in EXECUTION_COLUMNS) if use_execution_columns else LEGACY_EXECUTION_IDENTITY
@@ -83,9 +83,11 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
     """
 
     import pyarrow as pa
+    import pyarrow.compute as pc
     import pyarrow.parquet as pq
 
     from aisim_core.data.fpm_library import LIBRARY_SCHEMA_NAME, MAX_WORKLOAD_COORDINATE
+    from aisim_core.fpm_profile import FPM_PROFILE_MATCH_COLUMNS
     from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS
 
     phases = ("prefill", "decode")
@@ -105,12 +107,22 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
     if not path.is_file():
         extent["unavailable"] = "the published FPM timing table is missing"
         return extent
-    required_numeric = {
+    topology_columns = ("tp", "pp", "dp", "moe_tp", "moe_ep", "cp")
+    backend_columns = ("moe_backend", "attention_backend")
+    required_text = ("model_path", "workload_kind", *backend_columns)
+    required_types = {
+        "enable_wideep": pa.types.is_boolean,
+        "enable_eplb": pa.types.is_boolean,
         "batch_size": pa.types.is_integer,
         "total_kv_read_tokens": pa.types.is_integer,
         "total_prefill_tokens": pa.types.is_integer,
         "latency_ms": pa.types.is_float64,
     }
+    nullable_text = tuple(
+        name
+        for name in FPM_PROFILE_MATCH_COLUMNS
+        if name not in topology_columns and name not in required_text and name not in required_types
+    )
     try:
         # This local pair uses the native replay schemas, including schema 8 for power measurements.
         metadata = json.loads(path.with_suffix(".metadata.json").read_text(encoding="utf-8"))
@@ -127,19 +139,47 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
         table = parquet.read()
         # Native replay uses the Parquet string type, even when Arrow restores a dictionary.
         text_columns = {column.path for column in parquet.schema if column.logical_type.type == "STRING"}
-        if use_execution_columns:
-            # Native replay treats null execution identity values as empty.
-            for name in EXECUTION_COLUMNS:
+        # Preserve profile strings that the native reader retypes from legacy Parquet annotations.
+        profile_text = (*nullable_text, *backend_columns)
+        for column in parquet.schema:
+            name = column.path
+            if name in profile_text and column.converted_type in ("ENUM", "JSON"):
                 index = table.schema.get_field_index(name)
-                if index < 0 or (name not in text_columns and table[index].null_count != table.num_rows):
-                    extent["unavailable"] = f"the published FPM timing table has an invalid {name} column"
-                    return extent
-        for name in ("model_path", "workload_kind"):
+                if index >= 0:
+                    table = table.set_column(index, name, table[index].cast(pa.string()))
+                    text_columns.add(name)
+        if use_execution_columns:
+            nullable_text += EXECUTION_COLUMNS
+        # Native replay requires the columns but treats null identity values as empty.
+        for name in (*nullable_text, *topology_columns):
             index = table.schema.get_field_index(name)
-            if index < 0 or name not in text_columns or table[index].null_count:
+            if index < 0:
                 extent["unavailable"] = f"the published FPM timing table has an invalid {name} column"
                 return extent
-        for name, check_type in required_numeric.items():
+            column = table[index]
+            if column.null_count == table.num_rows:
+                continue
+            if name in topology_columns:
+                valid = pa.types.is_int64(column.type)
+                if valid:
+                    bounds = pc.min_max(column).as_py()
+                    valid = bounds["min"] >= 0 and bounds["max"] <= MAX_WORKLOAD_COORDINATE
+            else:
+                valid = name in text_columns
+            if not valid:
+                extent["unavailable"] = f"the published FPM timing table has an invalid {name} column"
+                return extent
+        for name in required_text:
+            index = table.schema.get_field_index(name)
+            if (
+                index < 0
+                or name not in text_columns
+                or table[index].null_count
+                or (name in backend_columns and "" in table[index].unique().to_pylist())
+            ):
+                extent["unavailable"] = f"the published FPM timing table has an invalid {name} column"
+                return extent
+        for name, check_type in required_types.items():
             index = table.schema.get_field_index(name)
             if index < 0 or not check_type(table.schema.field(index).type) or table[index].null_count:
                 extent["unavailable"] = f"the published FPM timing table has an invalid {name} column"
