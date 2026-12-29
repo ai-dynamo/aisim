@@ -23,10 +23,11 @@ def test_every_readme_command_is_registered():
         read_blocks(readme, {**manifest, "stale": {}})
 
 
-@pytest.mark.parametrize(("explicit_systems_root", "prefetch_returncode"), [(False, 0), (False, 1), (True, 1)])
-def test_dynamo_prefetch_runs_in_installed_environment(
-    monkeypatch, tmp_path, explicit_systems_root, prefetch_returncode
-):
+@pytest.mark.parametrize(
+    ("root_names", "prefetch_returncode"),
+    [("neither", 0), ("neither", 1), ("legacy", 1), ("current", 0), ("both", 1)],
+)
+def test_dynamo_prefetch_runs_in_installed_environment(monkeypatch, tmp_path, root_names, prefetch_returncode):
     workspace = tmp_path / "workspace"
     output = tmp_path / "results"
     manifest = {
@@ -35,13 +36,19 @@ def test_dynamo_prefetch_runs_in_installed_environment(
     }
     commands = {"dynamo-install": "install", "dynamo-predict": "predict"}
     calls = []
+    root = str(tmp_path / "systems")
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
-    if explicit_systems_root:
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path / "systems"))
+    if root_names in ("current", "both"):
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", root)
+    if root_names in ("legacy", "both"):
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", root)
 
     def run(command, cwd, env, log, timeout):
         calls.append((command, log.name, timeout))
         assert cwd == workspace
+        assert env.get("AISIM_SYSTEMS_PATH") == (root if root_names in ("current", "both") else None)
+        assert env.get("AICONFIGURATOR_SYSTEMS_PATH") == (root if root_names in ("legacy", "both") else None)
         assert env["PATH"].split(os.pathsep)[0] == str(workspace / ".venv/bin")
         return (prefetch_returncode if log.name == "dynamo-prefetch.log" else 0), False
 
@@ -51,7 +58,8 @@ def test_dynamo_prefetch_runs_in_installed_environment(
 
     assert calls[0] == ("install", "dynamo-install.log", 1800)
     statuses = [row["status"] for row in report["checks"]]
-    if explicit_systems_root:
+    # A new-name-only override cannot replace prefetch for AISim 0.15.0.
+    if root_names in ("legacy", "both"):
         assert calls[1:] == [("predict", "dynamo-predict.log", 180)]
         assert statuses == ["passed", "passed"]
         return

@@ -192,6 +192,10 @@ same Dynamo revision as the wheels before using a top-level `planner` section.
 See the [Planner installation example](examples/cli/dynamo-planner/README.md).
 The root README examples use the replay adapter without Planner.
 
+If you override the systems root and any process may use AISim 0.15.0,
+set `AISIM_SYSTEMS_PATH` and `AICONFIGURATOR_SYSTEMS_PATH` to the same
+directory. AISim 0.15.0 reads only the older name.
+
 ### Upgrade from standalone AIConfigurator
 
 In an engine-only environment, remove the former distributions before upgrading:

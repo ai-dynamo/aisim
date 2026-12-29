@@ -268,6 +268,9 @@ AISim uses its root and warns once per process. The Python helper issues a `Futu
 without access to that helper write the warning to stderr. Setting both names to the same value produces no
 warning. If the values differ, the lookup fails with an error naming both variables. Unset the old one to resolve it.
 
+If any process in your workflow uses AISim 0.15.0, set both names to the same directory when
+overriding the systems root. AISim 0.15.0 reads only `AICONFIGURATOR_SYSTEMS_PATH`.
+
 When a source is pinned through `AISIM_DATASET`, `AISIM_DATA_LOCAL` or `aisim init`, compiling a prediction
 selects the pinned data with the rules above, and the compiled timing model (`timing_model.config.systems_paths`
 in the replay specification) names the selected roots. When a source saved by `aisim init` yields to roots the
