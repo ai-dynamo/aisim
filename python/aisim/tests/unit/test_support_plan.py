@@ -815,12 +815,182 @@ def test_historical_estimator_and_hardware_plan_verifies_until_overwrite(tmp_pat
     (root / mixed).write_bytes(current[mixed])
     with pytest.raises(ValueError, match="modified"):
         check_plan(request, root)
+    with pytest.raises(ValueError, match="modified"):
+        create_plan(request, root, overwrite=True)
     (root / mixed).write_bytes(earlier[mixed])
 
     # Writing the plan again with this planner states the estimator under engine.ais_perf_model.
     create_plan(request, root, overwrite=True)
     assert all((root / path).read_bytes() == data for path, data in current.items())
     check_plan(request, root)
+
+
+def _interrupt_refresh(monkeypatch, request, root, relative):
+    replace = os.replace
+
+    def interrupt(source, destination):
+        replace(source, destination)
+        if destination == root / relative:
+            raise InterruptedError("interrupted refresh")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupt)
+        with pytest.raises(InterruptedError, match="interrupted refresh"):
+            create_plan(request, root, overwrite=True)
+
+
+@pytest.mark.parametrize("relative", ["predict/pilot.yaml", "recommend/pilot.yaml"])
+def test_interrupted_legacy_refresh_retries_before_collection(tmp_path, monkeypatch, relative):
+    root = tmp_path / "plan"
+    request = _frozen_plan(root, "legacy_hardware_bound", "estimator-fields-v2.json")
+    before = _file_contents(root)
+    _interrupt_refresh(monkeypatch, request, root, relative)
+    assert (root / relative).read_bytes() != before[relative]
+    assert (root / "support-plan.json").read_bytes() == before["support-plan.json"]
+    with pytest.raises(ValueError, match="refresh"):
+        check_plan(request, root, for_collection=True)
+
+    create_plan(request, root, overwrite=True)
+    assert check_plan(request, root, for_collection=True) == root / "systems/h200_sxm.yaml"
+    after = {name: data for name, data in _file_contents(root).items() if name != ".support.lock"}
+    _assert_estimator_refresh(root, before, after)
+
+
+@pytest.mark.parametrize("relative", ["predict/pilot.yaml", "recommend/pilot.yaml"])
+def test_killed_before_pilot_replace_blocks_collection_until_retry(tmp_path, relative):
+    root = tmp_path / "plan"
+    request = _frozen_plan(root, "aggregated", "estimator-fields-v2.json")
+    script = """
+import os
+import sys
+from pathlib import Path
+from aisim.support.plan import create_plan
+from aisim.support.schema import SupportRequest
+
+root = Path(sys.argv[1])
+replace = os.replace
+def stop_before_replace(source, destination):
+    if destination == root / sys.argv[2]:
+        os._exit(73)
+    replace(source, destination)
+os.replace = stop_before_replace
+create_plan(SupportRequest.from_yaml(root / "request.yaml"), root, overwrite=True)
+"""
+    assert subprocess.run([sys.executable, "-c", script, str(root), relative], timeout=30).returncode == 73
+    assert list(root.glob(".support-stage-*"))
+    assert list((root / relative).parent.iterdir()) == [root / relative]
+    with pytest.raises(ValueError, match="refresh"):
+        check_plan(request, root, for_collection=True)
+    unrelated = root / ".support-stage-user"
+    unrelated.write_bytes(b"do not delete")
+    create_plan(request, root, overwrite=True)
+    check_plan(request, root, for_collection=True)
+    assert unrelated.read_bytes() == b"do not delete"
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_refresh_preserves_unrelated_pilots(tmp_path, monkeypatch, interrupt):
+    root = tmp_path / "plan"
+    request = _frozen_plan(root, "legacy_hardware_bound", "estimator-fields-v2.json")
+    custom = root / "predict/my.yaml"
+    custom.write_bytes(b"user config")
+    if interrupt:
+        _interrupt_refresh(monkeypatch, request, root, "predict/pilot.yaml")
+    create_plan(request, root, overwrite=True)
+    check_plan(request, root, for_collection=True)
+    assert custom.read_bytes() == b"user config"
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "predict/pilot.yaml",
+        "recommend/pilot.yaml",
+        "commands.json",
+        "predict/extra.yaml",
+        "support-plan.json",
+        ".support-refresh.json",
+    ],
+)
+def test_interrupted_legacy_refresh_rejects_edits(tmp_path, monkeypatch, relative):
+    root = tmp_path / "plan"
+    request = _frozen_plan(root, "legacy_hardware_bound", "estimator-fields-v2.json")
+    _interrupt_refresh(monkeypatch, request, root, "predict/pilot.yaml")
+    with (root / relative).open("ab") as handle:
+        handle.write(b"\n")
+    edited = _file_contents(root)
+    with pytest.raises(ValueError, match="modified|unexpected"):
+        create_plan(request, root, overwrite=True)
+    assert _file_contents(root) == edited
+
+
+@pytest.mark.parametrize("content", [b"", b"not json", b"\xff", b"null", b"[]", b"{}", b'{"prior": 1}', None])
+def test_invalid_refresh_journal_preserves_interrupted_plan(tmp_path, monkeypatch, content):
+    create_plan(_request(), tmp_path)
+    changed = _request(workload={"input_tokens": 4096})
+    _interrupt_refresh(monkeypatch, changed, tmp_path, "request.yaml")
+    journal = tmp_path / ".support-refresh.json"
+    if content is None:
+        content = json.dumps({**json.loads(journal.read_bytes()), "request": {}}).encode()
+    journal.write_bytes(content)
+    before = _file_contents(tmp_path)
+    with pytest.raises(ValueError, match="^invalid interrupted plan refresh journal"):
+        create_plan(changed, tmp_path, overwrite=True)
+    assert _file_contents(tmp_path) == before
+
+
+@pytest.mark.parametrize("relative", ["request.yaml", "predict/pilot.yaml"])
+def test_interrupted_validation_refresh_requires_same_target(tmp_path, monkeypatch, relative):
+    create_plan(_request(), tmp_path)
+    changed = _request(workload={"input_tokens": 4096})
+    _interrupt_refresh(monkeypatch, changed, tmp_path, relative)
+    interrupted = _file_contents(tmp_path)
+    with pytest.raises(ValueError, match="different request"):
+        create_plan(_request(search={"seed": 7}), tmp_path, overwrite=True)
+    assert _file_contents(tmp_path) == interrupted
+    create_plan(changed, tmp_path, overwrite=True)
+    check_plan(changed, tmp_path, for_collection=True)
+    assert SupportRequest.from_yaml(tmp_path / "request.yaml") == changed
+
+
+@pytest.mark.parametrize("edit", [None, ".support-refresh.json", "predict/pilot.yaml"])
+def test_committed_refresh_requires_verification_before_new_edit(tmp_path, monkeypatch, edit):
+    create_plan(_request(), tmp_path)
+    changed = _request(workload={"input_tokens": 4096})
+    _interrupt_refresh(monkeypatch, changed, tmp_path, "support-plan.json")
+    with pytest.raises(ValueError, match="refresh"):
+        check_plan(changed, tmp_path, for_collection=True)
+    next_request = _request(search={"seed": 7})
+    if edit:
+        path = tmp_path / edit
+        path.write_bytes(path.read_bytes() + b"\n")
+        before = _file_contents(tmp_path)
+        with pytest.raises(ValueError, match="modified"):
+            create_plan(next_request, tmp_path, overwrite=True)
+        assert _file_contents(tmp_path) == before
+    else:
+        create_plan(next_request, tmp_path, overwrite=True)
+        check_plan(next_request, tmp_path, for_collection=True)
+        assert SupportRequest.from_yaml(tmp_path / "request.yaml") == next_request
+
+
+def test_refresh_rejects_changed_generated_file_set_before_journaling(tmp_path, monkeypatch):
+    from aisim.support import plan
+
+    create_plan(_request(), tmp_path)
+    before = _file_contents(tmp_path)
+    configs = plan._configs
+
+    def additional_pilot(request, *args, **kwargs):
+        prediction, recommendations, presets, reason = configs(request, *args, **kwargs)
+        if request.workload.input_tokens == 4096:
+            recommendations["extra"] = recommendations["pilot"]
+        return prediction, recommendations, presets, reason
+
+    monkeypatch.setattr(plan, "_configs", additional_pilot)
+    with pytest.raises(ValueError, match="generated file set"):
+        create_plan(_request(workload={"input_tokens": 4096}), tmp_path, overwrite=True)
+    assert _file_contents(tmp_path) == before
 
 
 def test_historical_refreshed_grouped_plan_verifies_and_overwrites(tmp_path, monkeypatch, capsys):
@@ -872,6 +1042,7 @@ def test_historical_refreshed_grouped_plan_verifies_and_overwrites(tmp_path, mon
     pilot.write_bytes(before[relative])
     manifest.write_bytes(before["support-plan.json"])
 
+    _interrupt_refresh(monkeypatch, request, root, relative)
     for _ in range(2):
         assert (
             cli.main(["onboard", "plan", "-c", str(root / "request.yaml"), "--output-dir", str(root), "--overwrite"])
