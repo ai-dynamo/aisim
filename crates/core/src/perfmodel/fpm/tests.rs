@@ -1127,6 +1127,42 @@ fn fallback_regression_returns_none_until_sufficient_data() {
 }
 
 #[test]
+fn mixed_regression_recovers_coverage_after_observing_smaller_passes() {
+    let mut model =
+        regression_model(ForwardPassWorkerType::Aggregated, Default::default()).unwrap();
+    // With fixed decode work, T(P) = P - 5 ms fits the prefill-token axis
+    // exactly. Extrapolating to one prefill token would give -4 ms.
+    for p in 6..=15 {
+        model
+            .tune_with_fpms(&[vec![mixed_fpm(p, 100, f64::from(p - 5) / 1000.0)]])
+            .unwrap();
+    }
+    let small = [mixed_fpm(1, 100, 0.0)];
+    assert_eq!(
+        model.diagnostics().readiness,
+        ForwardPassPerfReadiness::Ready
+    );
+    assert_eq!(model.estimate_forward_pass_time_ms(&small).unwrap(), None);
+    assert_eq!(
+        model
+            .estimate_forward_pass_time_ms(&[ForwardPassMetrics::default()])
+            .unwrap(),
+        Some(0.0)
+    );
+    for p in 1..=5 {
+        model
+            .tune_with_fpms(&[vec![mixed_fpm(p, 100, 0.005)]])
+            .unwrap();
+    }
+    assert!(
+        model
+            .estimate_forward_pass_time_ms(&small)
+            .unwrap()
+            .is_some_and(|ms| ms > 0.0)
+    );
+}
+
+#[test]
 fn regression_worker_type_serialization_uses_exact_public_names() {
     for (worker_type, encoded) in [
         (ForwardPassWorkerType::Prefill, r#""prefill""#),

@@ -2763,7 +2763,8 @@ impl PyForwardPassPerfModel {
 
     /// Estimate one forward-pass iteration in ms. `fpm_json` is one iteration as
     /// a single FPM object or a per-attention-DP-rank array. Returns `None` for
-    /// regression models without enough data yet and for learned models whose
+    /// unavailable regression predictions (including durations at or below
+    /// the 1 ns numerical floor) and for learned models whose
     /// artifact has no store for the iteration's workload kind. Pure-Rust
     /// compute (GIL freed).
     #[pyo3(signature = (fpm_json, *, draft_length=None))]

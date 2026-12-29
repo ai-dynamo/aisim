@@ -842,7 +842,8 @@ class RustForwardPassPerfModel:
         convenience form. Native workload inference and role-bound regression
         feature extraction use only ``scheduled_requests``; queued fields and
         ``wall_time`` are ignored for estimation. Regression models return
-        ``None`` until the selected store has a ready linear fit. A different
+        ``None`` if the selected store has no ready linear fit or the predicted
+        duration is at or below the numerical floor (1 ns). A different
         store's readiness does not supply a fallback prediction. Spline
         predictions also require an available linear prediction for the query;
         otherwise they return ``None`` even inside retained raw-feature bounds.
