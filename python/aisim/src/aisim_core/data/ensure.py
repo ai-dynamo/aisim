@@ -204,14 +204,21 @@ class EnsuredData:
 def pin_from_environment(env: Mapping[str, str] | None = None) -> DataPin | None:
     """Build a pin from ``AISIM_DATA*`` variables, else the source saved by ``aisim init``.
 
-    ``None`` when neither names a source (the shipped default applies).
+    ``None`` leaves source selection to the default systems root.
     """
     env = os.environ if env is None else env
     categories = dataset_categories(env)
-    spec = operation_dataset(env) if "op-latency" in categories else env.get("AISIM_DATASET")
-    if spec and not env.get("AISIM_DATASET") and any(category != "op-latency" for category in categories):
-        raise ValueError("AISIM_OP_LATENCY_DATASET selects only op-latency; set AISIM_DATASET for multiple categories")
     local = env.get("AISIM_DATA_LOCAL")
+    spec = env.get("AISIM_DATASET")
+    if "op-latency" in categories and env.get("AISIM_OP_LATENCY_DATASET") and not local:
+        if not spec and env.get("AISIM_OP_LATENCY_LOCAL"):
+            # The default systems root composes this directory without a remote pin.
+            return None
+        if not spec and any(c != "op-latency" for c in categories):
+            raise ValueError(
+                "AISIM_OP_LATENCY_DATASET selects only op-latency; set AISIM_DATASET for multiple categories"
+            )
+        spec = operation_dataset(env)
     from_saved = False
     if not spec and not local:
         saved = load_config(config_path(env))  # a corrupt saved config raises ConfigError

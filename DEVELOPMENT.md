@@ -196,7 +196,9 @@ reporter dialog. Keep the timeout enabled when running CI.
 
 ## Data Collection (Advanced)
 
-The pinned dataset provides measurements for supported systems, so most development requires no data collection.
+Most development requires no data collection. By default, AISim gets operation
+measurements from `ai-dynamo/aisim-data@main` online and uses the shipped revision
+from the cache offline.
 
 If you need to collect new data for a new GPU type or framework version, refer
 to the [Collector README](python/aisim/collector/README.md).

@@ -27,6 +27,7 @@ pytestmark = pytest.mark.unit
 @pytest.fixture(autouse=True)
 def isolated_dataset_environment(monkeypatch, tmp_path):
     monkeypatch.delenv("AISIM_OP_LATENCY_DATASET", raising=False)
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
     for name in list(os.environ):
         if name.startswith("AISIM_DATA"):
             monkeypatch.delenv(name)
@@ -82,6 +83,15 @@ def test_operation_only_pin_cannot_silently_select_fpm(monkeypatch):
     monkeypatch.setenv("AISIM_DATASET", f"{REPO}@{SHA}")
     pin = ensure_mod.pin_from_environment()
     assert (pin.repo, pin.revision, pin.categories) == (REPO, SHA, ("op-latency", "fpm"))
+
+
+def test_shared_local_dataset_overrides_legacy_pin_for_mixed_categories(monkeypatch, tmp_path):
+    monkeypatch.setenv("AISIM_DATA_CATEGORIES", "op-latency,fpm")
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(tmp_path))
+    monkeypatch.setenv("AISIM_OP_LATENCY_DATASET", f"{REPO}@{SHA}")
+    pin = ensure_mod.pin_from_environment()
+    assert pin.local_root == tmp_path and pin.categories == ("op-latency", "fpm")
+    assert pin.repo is None and pin.revision is None
 
 
 def test_reentrancy_guard_skips(monkeypatch, tmp_path):
