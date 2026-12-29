@@ -31,6 +31,7 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from aisim.config.engine import SpeculationConfig as ReplaySpeculationConfig
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS
 from aisim_core.sdk import RustForwardPassPerfModel, common, models
 from aisim_core.sdk import config as sdk_config
 from aisim_core.sdk.speculation import SpeculationConfig
@@ -603,13 +604,20 @@ def test_canonical_cost_preserves_all_schemes_without_replay_expansion(cost):
         model.close()
 
 
+@pytest.mark.parametrize(("cost", "depth"), [(REPLAY_SCHEMES[4], 15), (REPLAY_SCHEMES[5], 7)], ids=["dflash", "dspark"])
+def test_replay_takes_a_default_block_as_a_chain_within_the_depth_limit(cost, depth):
+    # block_size counts the anchor, so a block of N is a chain of N - 1 drafts.
+    assert SpeculationConfig(**cost).replay_depth() == depth
+    public = REPLAY_CONFIG.validate_python({**deepcopy(cost), "expected_accepted_tokens": 1.5})
+    assert public.num_speculative_tokens == depth
+
+
 @pytest.mark.parametrize(
     "cost",
     [
         REPLAY_SCHEMES[3],
-        REPLAY_SCHEMES[4],
-        REPLAY_SCHEMES[5],
-        {"kind": "mtp", "params": {"depth": 6}},
+        {**REPLAY_SCHEMES[4], "draft_config": {**DFLASH_CONFIG, "block_size": MAX_DRAFT_TOKENS + 2}},
+        {"kind": "mtp", "params": {"depth": MAX_DRAFT_TOKENS + 1}},
         {"kind": "eagle3", "params": {"tree_shape": [1, 2], "verify_token_budget": 3}, "draft_config": EAGLE3_CONFIG},
         {"kind": "eagle3", "params": {"tree_shape": [1, 1], "verify_token_budget": 4}, "draft_config": EAGLE3_CONFIG},
     ],

@@ -259,8 +259,10 @@ pub mod moe_a2a;
 pub mod moe_expert_compute;
 mod moe_index;
 pub mod msa;
+pub mod nvsa;
 pub mod parquet_loader;
 pub mod perf_interp;
+pub mod qwen38;
 pub mod source_resolution;
 pub mod state_space;
 pub mod table_view;
@@ -283,6 +285,8 @@ pub use moe::MoeTable;
 pub use moe_a2a::MoeA2aTable;
 pub use moe_expert_compute::MoeExpertComputeTable;
 pub use msa::MsaTable;
+pub use nvsa::NvsaTable;
+pub use qwen38::Qwen38ModuleTable;
 #[allow(unused_imports)]
 pub use source_resolution::{ResolveCtx, SourceResolver, resolve_one};
 pub use state_space::StateSpaceTable;
@@ -308,10 +312,13 @@ pub struct PerfTables {
     pub communication: CommunicationTable,
     pub dsa: DsaTable,
     pub msa: MsaTable,
+    pub nvsa: NvsaTable,
     pub dsv4: Dsv4Table,
     pub dsv41: Dsv41Table,
     /// GLM-5.3-Flash sparse-MLA attention module (exact runtime only).
     pub glm53_attention: Glm53AttentionTable,
+    /// Qwen3.8-Flash-Next QSA and PLE modules (exact runtime only).
+    pub qwen38: Qwen38ModuleTable,
     pub dsv4_megamoe: Dsv4MegaMoeTable,
     pub mhc: MhcTable,
     pub trtllm_alltoall: TrtllmAlltoallTable,
@@ -606,6 +613,8 @@ impl PerfDatabase {
             // Exact backend/version only, like V41: GLM attention is never
             // borrowed from sibling runtimes.
             glm53_attention: Glm53AttentionTable::with_sources(&data_root, &resolver)?,
+            // Exact backend/version only, like GLM attention.
+            qwen38: Qwen38ModuleTable::with_sources(&data_root, &resolver)?,
             // Single-primary by design: the MegaMoE loader reads one unified
             // path and never the shared-layer source list (see
             // `dsv4_megamoe.rs`) — but that one path IS family-first
@@ -619,6 +628,7 @@ impl PerfDatabase {
                     .unwrap_or_else(|| data_root.join("dsv4_megamoe_module_perf.parquet")),
             ),
             msa: MsaTable::with_sources(data_root.clone(), &resolver)?,
+            nvsa: NvsaTable::with_sources(data_root.clone(), &resolver)?,
             mhc: MhcTable::with_sources(data_root.clone(), &resolver)?,
             trtllm_alltoall: TrtllmAlltoallTable::with_sources(data_root.clone(), &resolver)?,
             wideep_mla: WideEpMlaTable::with_sources(data_root.clone(), spec.clone(), &resolver)?,
@@ -627,6 +637,7 @@ impl PerfDatabase {
                 backend,
                 version,
                 spec.gpu.sm_version,
+                spec.gpu.mem_capacity,
                 &resolver,
             )?,
             // Deliberately NOT shared-layer aware: FPM whole-model data is

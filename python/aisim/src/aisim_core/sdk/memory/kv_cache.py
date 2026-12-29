@@ -82,19 +82,21 @@ from aisim_core.sdk.common import (
     MULTIMODAL_TEXT_CONFIG_KEY,
     CommQuantMode,
     DeepSeekV4Config,
-    DefaultHFModels,
     FMHAQuantMode,
     Gemma4MixConfig,
     GEMMQuantMode,
     KVCacheQuantMode,
     MoEQuantMode,
+    Qwen4ExpConfig,
     indexer_cache_entry_bytes,
     parse_support_matrix_version,
 )
-from aisim_core.sdk.config import validate_parallel_size
+from aisim_core.sdk.config import normalize_linear_attention_replayssm_spec, validate_parallel_size
 from aisim_core.sdk.config_builders import apply_nextn, build_model_config, validate_moe_controls, validate_nextn
+from aisim_core.sdk.errors import ModelBuildRefusal
 from aisim_core.sdk.fpm_model_metadata import attach_quantization_sidecar, inherit_decoder_precision
 from aisim_core.sdk.fpm_profile import FpmModelProfile, _load_fpm_timing_profile
+from aisim_core.sdk.hf_model_files import HuggingFaceDownloadError, ModelFiles
 from aisim_core.sdk.memory.vllm_registry import (
     default_causal_lm,
     has_remote_model,
@@ -103,7 +105,7 @@ from aisim_core.sdk.memory.vllm_registry import (
     select_wrapper_architecture,
     wrapper_runtime,
 )
-from aisim_core.sdk.models import HybridMoEModel, MOEModel, get_model
+from aisim_core.sdk.models import HybridMoEModel, MOEModel, get_model, qwen4_exp_sglang
 from aisim_core.sdk.models.base import _MODEL_REGISTRY, BaseModel
 from aisim_core.sdk.models.deepseek_v32 import _dsa_full_layer_fraction
 from aisim_core.sdk.models.gemma4 import UnverifiedGemmaRuntimeError, check_gemma4_adapter_runtime
@@ -115,10 +117,13 @@ from aisim_core.sdk.models.helpers import (
 )
 from aisim_core.sdk.utils import (
     GEMMA4_DEFAULT_INTERMEDIATE_SIZE,
+    _attach_hf_quant_config,
     _attach_inferred_quant_fields,
     _attach_llama4_processor_config,
+    _check_quant_sidecar,
     _download_hf_config,
     _download_hf_json,
+    _has_pre_downloaded_hf_config,
     _load_local_config,
     _load_local_quant_config,
     _load_model_config_from_model_path,
@@ -766,8 +771,12 @@ def _config_only_backend_version(
         return None
 
 
-def _config_only_system_spec(system: str | None, systems_path: str | list[str] | None) -> dict:
+def _config_only_system_spec(
+    system: str | None, systems_path: str | list[str] | None, system_spec: dict | None = None
+) -> dict:
     """Load the named platform offline, including non-CUDA targets without an SM version."""
+    if system_spec is not None:
+        return system_spec
     try:
         return (
             perf_database.load_system_spec(system, perf_database.resolve_deployment_systems_paths(systems_path))
@@ -1393,6 +1402,13 @@ class KVCacheEstimator:
         comm_quant_mode: str | None = None,
         moe_backend: str | None = None,
         moe_kernel_source: str | None = None,
+        sparse_kv_offload: dict[str, float] | None = None,
+        spec_state_mode: str | None = None,
+        linear_attention_prefill_backend: str | None = None,
+        linear_attention_decode_backend: str | None = None,
+        linear_attention_verify_backend: str | None = None,
+        linear_attention_replayssm_spec: bool = False,
+        cuda_graph_backend_prefill: str | None = None,
         attention_backend: str | None = None,
         enable_eplb: bool = False,
         wideep_num_slots: int | None = None,
@@ -1456,6 +1472,11 @@ class KVCacheEstimator:
             comm_quant_mode=comm_quant_mode,
             moe_backend=moe_backend,
             moe_kernel_source=moe_kernel_source,
+            linear_attention_prefill_backend=linear_attention_prefill_backend,
+            linear_attention_decode_backend=linear_attention_decode_backend,
+            linear_attention_verify_backend=linear_attention_verify_backend,
+            linear_attention_replayssm_spec=linear_attention_replayssm_spec,
+            cuda_graph_backend_prefill=cuda_graph_backend_prefill,
             attention_backend=attention_backend,
             enable_eplb=enable_eplb,
             wideep_num_slots=wideep_num_slots,
@@ -1463,6 +1484,8 @@ class KVCacheEstimator:
             dcp_size=dcp_size,
             **encoder_layout,
         )
+        model_config.sparse_kv_offload = sparse_kv_offload
+        model_config.spec_state_mode = spec_state_mode
         # Apply nextn/MTP onto the config BEFORE get_model so the built model is
         # spec-decode aware (e.g. for any draft-module weights). This does NOT scale
         # the capacity activation by (nextn+1); that multiplier is suppressed below
@@ -1523,9 +1546,10 @@ class KVCacheEstimator:
             resident_weights = weight_memory()
             if resident_weights is not None:
                 weights_bytes = float(resident_weights)
-        if colocated_encoder:
+        if colocated_encoder and not getattr(model, "encoder_weights_resident", False):
             # The language worker loads the vision tower; its weights never enter
-            # the context-op inventory above.
+            # the context-op inventory above (unless the model's own resident
+            # inventory already holds them, as for Qwen3.8-Flash-Next).
             weights_bytes += float(sum(op.get_weights() for op in getattr(model, "encoder_ops", ())))
         activations_bytes = float(memory["activations"]) * _ONE_GIB
         runtime_overhead_bytes = float(memory["others"]) * _ONE_GIB
@@ -1760,7 +1784,7 @@ class NaiveKVCacheEstimator:
         self._transformers_wrapper = False
         self._vllm_check_model_dtype = False
         self._vllm_model_dtype: str | None = None
-        self._vllm_dtype_target: tuple[str | None, str | list[str] | None] = (None, None)
+        self._vllm_dtype_target: tuple[str | None, str | list[str] | None, dict | None] = (None, None, None)
         self._checkpoint_dir: Path | None = None
         self._vllm_sparse_auto_precision: tuple[float, bool] | None = None
         self._vllm_packed_sparse = False
@@ -1779,6 +1803,7 @@ class NaiveKVCacheEstimator:
         backend_version: str | None = None,
         system: str | None = None,
         systems_paths: str | list[str] | None = None,
+        system_spec: dict | None = None,
     ) -> NaiveKVCacheEstimator:
         """Build from an HF ``config.json`` (local dir / pre-cached / optional download).
 
@@ -1786,9 +1811,10 @@ class NaiveKVCacheEstimator:
         also unwraps registered wrappers; a config that the parse refuses is refused
         here with its message. A config of an unsupported architecture, the target of
         this fallback, is read from its raw keys, through its text decoder when it
-        nests one. Raises ``ValueError`` when no config can be obtained offline.
+        nests one. ``system_spec`` freezes dtype selection independently of ambient
+        hardware roots. Raises ``ValueError`` when no config can be obtained offline.
         """
-        hf_config = cls._load_config(model_path, allow_hf_config_download)
+        hf_config, files = cls._load_config(model_path, allow_hf_config_download)
         if hf_config is None:
             raise ValueError(
                 f"insufficient model metadata: no HF config for {model_path!r} (not a local "
@@ -1799,7 +1825,7 @@ class NaiveKVCacheEstimator:
         names = hf_config.get("architectures")
         architecture = names[0] if isinstance(names, list) and names and isinstance(names[0], str) else None
         if architecture == "Llama4ForConditionalGeneration":
-            hf_config = _attach_llama4_processor_config(hf_config, model_path)
+            hf_config = _attach_llama4_processor_config(hf_config, model_path, files=files)
         gemma4 = isinstance(decoder, dict) and (
             architecture == "Gemma4ForConditionalGeneration" or decoder.get("model_type") == "gemma4_text"
         )
@@ -1815,12 +1841,12 @@ class NaiveKVCacheEstimator:
         sidecar = None
         if fallback:
             if backend != "vllm" or hf_config.get("quantization_config") is None:
-                if os.path.isdir(model_path):
+                if files is not None:
+                    sidecar = _download_hf_json(model_path, "hf_quant_config.json", raise_on_404=False, files=files)
+                elif os.path.isdir(model_path):
                     sidecar = _load_local_quant_config(model_path)
-                elif model_path in DefaultHFModels:
+                else:
                     sidecar = _load_pre_downloaded_hf_quant_config(model_path)
-                elif allow_hf_config_download:
-                    sidecar = _download_hf_json(model_path, "hf_quant_config.json", raise_on_404=False)
             if backend == "vllm" and sidecar is not None:
                 hf_config = {**hf_config, "quantization_config": sidecar}
         estimator = cls._from_resolved_hf_config(
@@ -1832,7 +1858,11 @@ class NaiveKVCacheEstimator:
             backend=backend,
             backend_version=backend_version,
             checkpoint_dir=Path(model_path) if os.path.isdir(model_path) else None,
-            dtype_target=(system, systems_paths),
+            dtype_target=(
+                system,
+                systems_paths,
+                json.loads(json.dumps(system_spec)) if system_spec is not None else None,
+            ),
         )
 
         if backend == "vllm" and gemma4 and estimator.architecture not in _VLLM_DENSE_DECODERS:
@@ -1847,9 +1877,16 @@ class NaiveKVCacheEstimator:
                     estimator._selected_decoder, backend, backend_version, hf_config
                 )
         elif "deepseek_v4" in estimator.geometry:
-            estimator._set_checkpoint_cache_precision(
-                _load_model_config_from_model_path(model_path), backend, backend_version
-            )
+            # Keep precision on the config's commit and honor the caller's download permission.
+            if files is not None:
+                sidecar = _download_hf_json(model_path, "hf_quant_config.json", raise_on_404=False, files=files)
+            elif os.path.isdir(model_path):
+                sidecar = _load_local_quant_config(model_path)
+            else:
+                sidecar = _load_pre_downloaded_hf_quant_config(model_path)
+            _check_quant_sidecar(sidecar)
+            normalized = _attach_inferred_quant_fields(_attach_hf_quant_config(dict(hf_config), sidecar))
+            estimator._set_checkpoint_cache_precision(normalized, backend, backend_version)
         return estimator
 
     @classmethod
@@ -1865,6 +1902,7 @@ class NaiveKVCacheEstimator:
         backend_version: str | None = None,
         system: str | None = None,
         systems_paths: str | list[str] | None = None,
+        system_spec: dict | None = None,
         checkpoint_dir: Path | None = None,
         include_vision: bool = True,
     ) -> NaiveKVCacheEstimator:
@@ -1873,7 +1911,8 @@ class NaiveKVCacheEstimator:
         Callers can include ``hf_quant_config`` and a local ``checkpoint_dir``
         to retain sidecar/path-based evidence without loading vision metadata.
         ``include_vision=False`` is for token-only geometry; whole-rank memory
-        sizing keeps the full processor validation enabled.
+        sizing keeps the full processor validation enabled. ``system_spec`` freezes
+        dtype selection independently of ambient hardware roots.
         """
         # Match from_model_path: registered, release-independent geometry does
         # not need a timing catalog merely because a deployment names a GPU.
@@ -1896,7 +1935,11 @@ class NaiveKVCacheEstimator:
             moe_tp_size=moe_tp_size,
             backend=backend,
             backend_version=backend_version,
-            dtype_target=(system, systems_paths),
+            dtype_target=(
+                system,
+                systems_paths,
+                json.loads(json.dumps(system_spec)) if system_spec is not None else None,
+            ),
             checkpoint_dir=checkpoint_dir,
             include_vision=include_vision,
         )
@@ -1919,7 +1962,7 @@ class NaiveKVCacheEstimator:
         backend_version: str | None,
         resolve_bare: bool = True,
         checkpoint_dir: Path | None = None,
-        dtype_target: tuple[str | None, str | list[str] | None] = (None, None),
+        dtype_target: tuple[str | None, str | list[str] | None, dict | None] = (None, None, None),
         include_vision: bool = True,
     ) -> NaiveKVCacheEstimator:
         architectures = hf_config.get("architectures") or ()
@@ -1951,6 +1994,11 @@ class NaiveKVCacheEstimator:
         if not isinstance(architectures, list) or not all(isinstance(name, str) for name in architectures):
             raise ValueError(f"HF config architectures must be a list of strings, got {architectures!r}")
         architecture = next(iter(architectures), None)
+        if any(ARCHITECTURE_TO_MODEL_FAMILY.get(name) == "NEMOTRONSHORTCUT" for name in architectures):
+            raise ValueError(
+                "naive KV-cache estimation does not support Nemotron shortcut GDP state and sparse-attention "
+                "indexer caches; use runtime cache reservations or qualified FPM resource geometry"
+            )
         # V4.1 shares a compressed representation with source-layer ownership and position-dependent growth.
         # The original V4 checkpoints, including sgl-project's deepseek_ref exports, have no such ownership.
         model_type = hf_config.get("model_type")
@@ -2695,21 +2743,27 @@ class NaiveKVCacheEstimator:
     # ----------------------------- config -> geometry ----------------------------- #
 
     @staticmethod
-    def _load_config(model_path: str, allow_hf_config_download: bool) -> dict | None:
-        """Load a raw HF ``config.json`` dict, or ``None`` when unavailable offline.
+    def _load_config(model_path: str, allow_hf_config_download: bool) -> tuple[dict | None, ModelFiles | None]:
+        """Load a raw HF ``config.json`` dict and its commit-scoped file session.
 
-        Reuses the SDK loaders: a local directory -> the pre-downloaded
-        ``model_configs`` cache -> an HF download (ONLY when
-        ``allow_hf_config_download`` is set). Returns ``None`` when no config can be
-        obtained without downloading; :meth:`from_model_path` raises in that case.
+        Reuses the SDK loaders: a local directory -> the ``model_configs``
+        directory -> an HF download (ONLY when ``allow_hf_config_download`` is
+        set) -> the copy an earlier download left in the AISim data cache.
+        Returns ``(None, None)`` when no config can be obtained without downloading;
+        :meth:`from_model_path` raises in that case.
         """
         if os.path.isdir(model_path):
-            return _load_local_config(model_path)
-        if model_path in DefaultHFModels:
-            return _load_pre_downloaded_hf_config(model_path)
-        if allow_hf_config_download:
-            return _download_hf_config(model_path)
-        return None
+            return _load_local_config(model_path), None
+        if _has_pre_downloaded_hf_config(model_path):
+            return _load_pre_downloaded_hf_config(model_path), None
+        try:
+            # Retain this session for the sidecar read so a concurrent refresh cannot mix checkpoint commits.
+            files = ModelFiles(model_path, offline=None if allow_hf_config_download else True)
+            return _download_hf_config(model_path, files=files), files
+        except HuggingFaceDownloadError:
+            if allow_hf_config_download:
+                raise
+            return None, None
 
     @staticmethod
     def _dtype_bytes(hf_config: dict, *, generic: bool = False) -> int:
@@ -2863,7 +2917,7 @@ class NaiveKVCacheEstimator:
         return window, num_swa, num_global
 
     @staticmethod
-    def _recurrent_layout(types: Any) -> dict:
+    def _recurrent_layout(types: Any, *, qsa: bool = False) -> dict:
         """Geometry of a Gated-DeltaNet-style hybrid: ``linear_attention`` layers hold per-request recurrent state.
 
         ``full_attention_layer_ids`` lists the ``full_attention`` layers, the only ones that hold token-linear
@@ -2871,9 +2925,11 @@ class NaiveKVCacheEstimator:
         fixed-size ``MambaSpec`` page). A layer list that mixes in any other layer kind leaves it unset: the
         layout is not a plain full/linear split.
         """
-        if "linear_attention" not in types:
+        recurrent = "linear_attention" in types
+        if not recurrent and not qsa:
             return {}
-        layout: dict[str, Any] = {"recurrent_cache": True}
+        # QSA needs the stage-local layer IDs even on an all-attention decoder.
+        layout: dict[str, Any] = {"recurrent_cache": True} if recurrent else {}
         if set(types) <= {"full_attention", "linear_attention"}:
             layout["full_attention_layer_ids"] = tuple(i for i, kind in enumerate(types) if kind == "full_attention")
         return layout
@@ -2955,9 +3011,22 @@ class NaiveKVCacheEstimator:
                     if swa_queries:
                         swa_dim = parsed["hidden_size"] // layout_integer(swa_queries, "sliding attention query heads")
             types = getattr(extra, "layer_types", ()) or hf_config.get("layer_types") or ()
+            qsa = isinstance(extra, Qwen4ExpConfig) and backend == "sglang"
             return {
                 **({"deepseek_v4": extra} if isinstance(extra, DeepSeekV4Config) else {}),
-                **cls._recurrent_layout(types),
+                **(
+                    {
+                        "qsa_layers": types.count("full_attention"),
+                        "mtp_layers": extra.mtp_num_hidden_layers,
+                        # The indexer cache dtype the SGLang model prices.
+                        "qsa_index_key_bytes": qwen4_exp_sglang.qsa_index_key_bytes(
+                            extra, qwen4_exp_sglang.QSA_INDEXER_DTYPE
+                        ),
+                    }
+                    if qsa
+                    else {}
+                ),
+                **cls._recurrent_layout(types, qsa=qsa),
                 "layers": parsed.get("layers"),
                 "num_attention_heads": parsed.get("n"),
                 "swa_query_heads": swa_queries,
@@ -3079,6 +3148,9 @@ class NaiveKVCacheEstimator:
             if self._v4_cache_mode not in (None, KVCacheQuantMode.fp8):
                 raise ValueError("DeepSeek V4 stores fp8_ds_mla KV; use kvcache_quant_mode fp8")
             return deepseek_v4_state_cache(geom["deepseek_v4"], indexer_cache_dtype="auto")["kv_bytes_per_token"]
+        if "qsa_layers" in geom:
+            # The QSA layers on one pipeline stage; stages that hold different counts are refused.
+            return self._qsa_layer_bytes() * self._resident_full_attention_layers()
         if not layers:
             return None
         # Recurrent (linear-attention) layers keep per-request state, not token-linear K/V.
@@ -3102,6 +3174,26 @@ class NaiveKVCacheEstimator:
         if (geom.get("swa_kv_heads") or geom.get("swa_head_dim")) and geom.get("num_swa_layers") is not None:
             return sum(self._attention_group_rates())
         return self._kv_layer_bytes(geom["num_kv_heads"], geom["head_dim"]) * int(kv_layers)
+
+    def draft_kv_bytes_per_token(self) -> float:
+        """Per-token K/V of the MTP draft layers a speculative worker also keeps, beyond
+        :meth:`kv_bytes_per_token`; 0 for a model whose draft KV this estimator does not
+        model (only Qwen3.8-Flash-Next's QSA MTP layer today)."""
+        geom = self.geometry
+        if "qsa_layers" not in geom:
+            return 0.0
+        return self._qsa_layer_bytes() * geom["mtp_layers"]
+
+    def _qsa_layer_bytes(self) -> float:
+        """Per-token bytes of one Qwen3.8-Flash-Next QSA layer on SGLang: its full K/V
+        (QSATokenToKVPool on HybridLinearKVPool, mem_cache/qsa_kv_pool.py) plus its
+        replicated compressed indexer key (one per compress-ratio tokens, :60-73). HiCache
+        keeps the indexer keys in their own host pool and P/D transfer sends them with
+        each KV page (mem_cache/hybrid_pool_assembler.py:1375-1391,
+        disaggregation/utils.py:1645-1697), so both move per token. GDN and PLE state are
+        per-request pools and are not counted here."""
+        geom = self.geometry
+        return self._kv_layer_bytes(geom["num_kv_heads"], geom["head_dim"]) + geom["qsa_index_key_bytes"]
 
     def _validate_attention_tp(self) -> None:
         geom = self.geometry
@@ -3619,6 +3711,9 @@ class NaiveKVCacheEstimator:
         if self.geometry.get("recurrent_cache"):
             # The marginal K/V rate stays available; a token capacity would also need the per-request state.
             raise ValueError("capacity for recurrent layers requires runtime state reservations")
+        if "qsa_layers" in self.geometry:
+            # Even without recurrent layers, each request needs pending QSA indexer rings.
+            raise ValueError("capacity for QSA layers requires runtime state reservations")
         if "deepseek_v4" in self.geometry:
             raise ValueError("DeepSeek V4 packed cache capacity requires runtime group allocations")
 
@@ -3834,6 +3929,13 @@ def estimate_kv_cache(
     comm_quant_mode: str | None = None,
     moe_backend: str | None = None,
     moe_kernel_source: str | None = None,
+    sparse_kv_offload: dict[str, float] | None = None,
+    spec_state_mode: str | None = None,
+    linear_attention_prefill_backend: str | None = None,
+    linear_attention_decode_backend: str | None = None,
+    linear_attention_verify_backend: str | None = None,
+    linear_attention_replayssm_spec: bool = False,
+    cuda_graph_backend_prefill: str | None = None,
     attention_backend: str | None = None,
     enable_eplb: bool = False,
     wideep_num_slots: int | None = None,
@@ -3953,11 +4055,24 @@ def estimate_kv_cache(
 
     # Validate the compute-side MTP depth before any fallback path.
     validate_nextn(nextn)
+    normalize_linear_attention_replayssm_spec(linear_attention_replayssm_spec)
     if request_occupancy_tokens is not None and fpm_profile is None:
         raise ValueError("request_occupancy_tokens requires an FPM profile")
     if fpm_profile is not None:
         if moe_kernel_source is not None:
             raise ValueError("FPM profiles do not support moe_kernel_source")
+        for field, selector in (
+            ("linear_attention_prefill_backend", linear_attention_prefill_backend),
+            ("linear_attention_decode_backend", linear_attention_decode_backend),
+            ("linear_attention_verify_backend", linear_attention_verify_backend),
+            ("cuda_graph_backend_prefill", cuda_graph_backend_prefill),
+        ):
+            if selector is not None:
+                raise ValueError(f"FPM profiles do not support {field}")
+        if linear_attention_replayssm_spec:
+            raise ValueError("FPM profiles do not support linear_attention_replayssm_spec")
+        if sparse_kv_offload is not None or spec_state_mode is not None:
+            raise ValueError("FPM profiles do not support sparse_kv_offload or spec_state_mode")
         if colocated_encoder or reserved_bytes or encoder_parallel is not None:
             # The profile records the rank's memory as measured; it cannot be reshaped by
             # a reservation or an encoder layout the recording did not carry.
@@ -4124,6 +4239,13 @@ def estimate_kv_cache(
             comm_quant_mode=comm_quant_mode,
             moe_backend=moe_backend,
             moe_kernel_source=moe_kernel_source,
+            sparse_kv_offload=sparse_kv_offload,
+            spec_state_mode=spec_state_mode,
+            linear_attention_prefill_backend=linear_attention_prefill_backend,
+            linear_attention_decode_backend=linear_attention_decode_backend,
+            linear_attention_verify_backend=linear_attention_verify_backend,
+            linear_attention_replayssm_spec=linear_attention_replayssm_spec,
+            cuda_graph_backend_prefill=cuda_graph_backend_prefill,
             attention_backend=attention_backend,
             enable_eplb=enable_eplb,
             wideep_num_slots=wideep_num_slots,
@@ -4137,6 +4259,8 @@ def estimate_kv_cache(
         # A selected catalog explicitly rejected the request. Fallback cannot qualify a different root.
         raise
     except Exception as exc:  # native model build unsupported (model/backend/perf DB)
+        if sparse_kv_offload is not None or spec_state_mode is not None:
+            raise ValueError("sparse_kv_offload and spec_state_mode require native memory estimation") from exc
         if isinstance(exc, NotImplementedError) and (int(cp_size) > 1 or int(dcp_size) > 1):
             # A context-parallel capability rejection must not degrade into the
             # naive estimator, which knows neither knob and would return an
@@ -4152,12 +4276,21 @@ def estimate_kv_cache(
             or wideep_num_slots is not None
             or moe_backend not in (None, "default")
             or moe_kernel_source is not None
+            or linear_attention_prefill_backend is not None
+            or linear_attention_decode_backend is not None
+            or linear_attention_verify_backend is not None
+            or linear_attention_replayssm_spec
+            or cuda_graph_backend_prefill is not None
             or attention_backend is not None
             or colocated_encoder
             or reserved_bytes
             or encoder_parallel is not None
         ):
-            raise ValueError(
+            # Builders use plain ValueError for validation and NotImplementedError
+            # for capability refusals. Do not give unexpected faults or specialized
+            # errors (such as invalid caller controls) the skippable refusal type.
+            error_type = ModelBuildRefusal if type(exc) in (ValueError, NotImplementedError) else ValueError
+            raise error_type(
                 f"unsupported model/backend/GPU for KV-cache estimation: "
                 f"model={model_path}, backend={backend}, gpu_sku={system}: {exc}"
             ) from exc
@@ -4397,6 +4530,11 @@ def estimate_num_gpu_blocks(
     comm_quant_mode: str | None = None,
     moe_backend: str | None = None,
     moe_kernel_source: str | None = None,
+    linear_attention_prefill_backend: str | None = None,
+    linear_attention_decode_backend: str | None = None,
+    linear_attention_verify_backend: str | None = None,
+    linear_attention_replayssm_spec: bool = False,
+    cuda_graph_backend_prefill: str | None = None,
     attention_backend: str | None = None,
     enable_eplb: bool = False,
     wideep_num_slots: int | None = None,
@@ -4470,6 +4608,11 @@ def estimate_num_gpu_blocks(
         comm_quant_mode=comm_quant_mode,
         moe_backend=moe_backend,
         moe_kernel_source=moe_kernel_source,
+        linear_attention_prefill_backend=linear_attention_prefill_backend,
+        linear_attention_decode_backend=linear_attention_decode_backend,
+        linear_attention_verify_backend=linear_attention_verify_backend,
+        linear_attention_replayssm_spec=linear_attention_replayssm_spec,
+        cuda_graph_backend_prefill=cuda_graph_backend_prefill,
         attention_backend=attention_backend,
         enable_eplb=enable_eplb,
         wideep_num_slots=wideep_num_slots,

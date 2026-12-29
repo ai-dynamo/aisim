@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github/workflows"
 NAMES = ("e2e-accuracy.yml", "e2e-accuracy-branch.yml")
 TRUSTED_PYTHON = '"${RUNNER_TEMP}/trusted-venv/bin/python" trusted/'
+TRUSTED_DATASET_FETCH = '"${RUNNER_TEMP}/trusted-venv/bin/python" -I - trusted/python/aisim/src "${revision}" <<\'PY\''
 PIN = re.compile(r"[^@]+@[0-9a-f]{40}( #.*)?$")
 ENVIRONMENT = "${{ inputs.preview && 'e2e-accuracy-preview' || 'e2e-accuracy-private' }}"
 # Jobs that also download the wheel keep the storage environment that holds its Artifactory credential.
@@ -45,6 +46,12 @@ def steps(name: str):
 # GitHub Actions reads a context property with dot or index notation: secrets.NAME, secrets['NAME'], secrets["NAME"].
 _SECRET = r"""\bsecrets\s*(?:\.\s*|\[\s*['"])"""
 _HF_SECRET = re.compile(_SECRET + "HF_", re.IGNORECASE)
+_CONFIG_SECRET = re.compile(_SECRET + "AISIM_PRIVATE_TEST_CONFIGS", re.IGNORECASE)
+# The payload is larger than one secret, so it comes in parts (scripts/ci/private_test_configs.py PAYLOAD_ENVS).
+_CONFIG_SECRETS = {
+    name: f"${{{{ secrets.{name} }}}}"
+    for name in ("AISIM_PRIVATE_TEST_CONFIGS", *(f"AISIM_PRIVATE_TEST_CONFIGS_{part}" for part in (2, 3, 4)))
+}
 _ANY_SECRET = re.compile(_SECRET, re.IGNORECASE)
 
 
@@ -112,6 +119,13 @@ def test_token_steps_run_only_main_code_in_the_trusted_environment(name):
         launches = [ln for ln in lines if re.search(r"\bpython(?!/)", ln)]
         assert launches, f"{name}:{job_id}: token step {step.get('name')!r} runs nothing"
         for line in launches:
+            if (name, job_id, step.get("name"), line) == (
+                "e2e-accuracy-branch.yml",
+                "measurements",
+                "Download the evaluated revision's op-latency data once",
+                TRUSTED_DATASET_FETCH,
+            ):
+                continue
             assert line.startswith(TRUSTED_PYTHON), f"{name}:{job_id}: {line}"
         assert "${{" not in step["run"], "expressions must go through env, never into the shell text"
         assert not step["env"].keys() - {"HF_TOKEN", "HF_HOME", "AISIM_DATA_CACHE", "GITHUB_TOKEN"}
@@ -131,13 +145,44 @@ def test_no_other_step_receives_a_secret_and_secrets_are_not_job_or_workflow_wid
     assert not references_secret(wheel)
 
 
+def test_model_configuration_steps_run_only_main_code_and_keep_the_wheel_s_own_files():
+    """The model configurations, which no wheel distributes, are further secrets behind the same boundary.
+
+    Main's script decodes them on the trusted interpreter and adds them to the evaluated wheel's directory. The
+    evaluated code reads the files afterwards, as it reads the measurement tables.
+    """
+    seen = set()
+    for job_id, _, step in steps("e2e-accuracy-branch.yml"):
+        if not any(_CONFIG_SECRET.search(text) for text in _strings(step)):
+            continue
+        seen.add(job_id)
+        assert "uses" not in step, job_id
+        assert step["env"] == _CONFIG_SECRETS, job_id
+        assert step["if"] == "hashFiles('trusted/scripts/ci/private_test_configs.py') != ''", job_id
+        assert "${{" not in step["run"], "expressions must go through env, never into the shell text"
+        lines = [ln.strip() for ln in step["run"].splitlines()]
+        # The evaluated virtualenv is first on PATH: only the trusted interpreter may start in this step.
+        assert not [ln for ln in lines if re.match(r"python[\d.]*\s", ln)], job_id
+        launches = [ln for ln in lines if "bin/python" in ln]
+        assert len(launches) == 1 and launches[0].startswith(
+            TRUSTED_PYTHON + "scripts/ci/private_test_configs.py restore"
+        ), (job_id, launches)
+        assert '--keep-existing --directory "${package}/model_configs"' in step["run"], job_id
+    assert seen == set(WHEEL_JOBS)
+    for job_id, job in load("e2e-accuracy-branch.yml")["jobs"].items():
+        if job_id not in WHEEL_JOBS:
+            assert not any(_CONFIG_SECRET.search(text) for text in _strings(job)), job_id
+
+
 def test_every_job_that_seals_or_opens_artifacts_uses_the_same_key_secret():
     """The artifact key derives from HF_TOKEN, so producers and consumers must name the same secret."""
     expected = "${{ secrets.HF_READ_AISIM_INFX_CACHE }}"
     seen = {"seal": set(), "open": set()}
     for name in NAMES:
         for job_id, _, step in steps(name):
-            for action in re.findall(r"private_artifacts\.py (seal|open)\b", step.get("run", "")):
+            for action in re.findall(r"private_artifacts\.py\s+([\w-]+)\b", step.get("run", "")):
+                # Trusted main's helper supports seal/open; a new subcommand would need to land there first.
+                assert action in seen, f"{name}:{job_id}: unsupported trusted helper action {action}"
                 assert step["env"]["HF_TOKEN"] == expected, f"{name}:{job_id}: {step.get('name')}"
                 seen[action].add(job_id)
     # Every producer has a consumer in another job (the environments differ between them).
@@ -160,7 +205,11 @@ def test_op_latency_download_uses_the_evaluated_pin_as_data(tmp_path, repo, revi
 
     trusted_python = tmp_path / "trusted-venv/bin/python"
     trusted_python.parent.mkdir(parents=True)
-    trusted_python.write_text('#!/bin/sh\nprintf "%s\\n" "$AISIM_OP_LATENCY_DATASET" "$@"\n')
+    trusted_python.write_text(
+        '#!/bin/sh\nif [ "$1" = "-I" ]; then\n'
+        '  [ "$3" = "trusted/python/aisim/src" ] || exit 1\n'
+        '  printf "%s\\n" "$4"\nelse\n  printf "%s\\n" "$@"\nfi\n'
+    )
     trusted_python.chmod(0o755)
     run = next(step["run"] for step in job_steps if "op_latency_handoff.py pack" in step.get("run", ""))
     result = subprocess.run(
@@ -176,9 +225,10 @@ def test_op_latency_download_uses_the_evaluated_pin_as_data(tmp_path, repo, revi
     elif repo == "ai-dynamo/aisim-data" and len(revision) == 40:
         assert result.returncode == 0
         assert result.stdout.splitlines() == [
-            f"{repo}@{revision}",
+            revision,
             "trusted/scripts/ci/op_latency_handoff.py",
             "pack",
+            "--no-download",
             "--output",
             str(tmp_path / "accuracy-measurements/op-latency-data.tar"),
         ]
@@ -534,6 +584,7 @@ def test_secrets_flow_only_through_the_default_branch_or_exact_preview_gate():
     assert branches["secrets"] == {
         "ARTIFACTORY_TOKEN": "${{ secrets.ARTIFACTORY_TOKEN }}",
         "HF_READ_AISIM_INFX_CACHE": "${{ secrets.HF_READ_AISIM_INFX_CACHE }}",
+        **_CONFIG_SECRETS,
     }
     assert branches["uses"] == "./.github/workflows/e2e-accuracy-branch.yml"
     assert document["permissions"] == {"contents": "read"}

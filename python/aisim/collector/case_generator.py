@@ -614,7 +614,10 @@ def _model_case_matches_path(value: dict, model_path: str) -> bool:
 
 def _model_case_values(op_name: str, *, apply_model_filter: bool = True) -> list[dict]:
     values = []
-    skipped = _SKIPPED_MODELS.get() if apply_model_filter else frozenset()
+    # A skipped model is skipped for the plan, not just for the targeted-run
+    # filter: without_models() must reach every model-row read, including the
+    # ones that pass apply_model_filter=False to bypass COLLECTOR_MODEL_PATH.
+    skipped = _SKIPPED_MODELS.get()
     for data in _load_model_cases_data():
         if data.get("architecture") in skipped:
             continue
@@ -647,7 +650,9 @@ def _model_case_values(op_name: str, *, apply_model_filter: bool = True) -> list
 
 def _framework_specific_model_case_values(op_name: str, backend: str, *, apply_model_filter: bool = True) -> list[dict]:
     values = []
-    skipped = _SKIPPED_MODELS.get() if apply_model_filter else frozenset()
+    # Skipped models stay out of every model-row read; only the targeted-run
+    # filter follows apply_model_filter (see _model_case_values).
+    skipped = _SKIPPED_MODELS.get()
     for data in _load_model_cases_data():
         if data.get("architecture") in skipped:
             continue
@@ -695,8 +700,12 @@ class MLAModuleModelSpec:
     wideep_mla: bool
     # Declared real tensor-parallel shards of this model (case_authoring's
     # model-correlated narrowing). When set, the module plans time only the
-    # per-rank heads these shards run (native_num_heads // tp) from the shared
-    # head grid.
+    # per-rank heads these shards run (native_num_heads // tp) instead of
+    # sweeping the shared inner_sweep_head_counts grid. MSA rows declare the
+    # shards they are actually served at (owner decision 2026-09-29: MSA is one
+    # fixed geometry, MiniMax-M3 64q/4kv/4idx; TP 16 is the ceiling), and a QSA
+    # row declares its serving shards because its per-rank head counts
+    # (Qwen4-Exp QSA: 24/12/6/3 at TP 1/2/4/8) are outside that grid.
     tensor_parallel_sizes: tuple[int, ...] | None = None
 
 
@@ -744,7 +753,12 @@ class MLAModulePrecisionSpec:
     attention_types: tuple[str, ...] = ("mla", "dsa")
 
 
-_MLA_MODULE_ATTENTION_TYPES = ("mla", "dsa", "msa")
+_MLA_MODULE_ATTENTION_TYPES = ("mla", "dsa", "msa", "qsa")
+# Combos that omit ``attention_types`` expand to exactly this set. It is
+# deliberately separate from the validation tuple above: adding a new
+# attention type must not retroactively attach it to every combo that was
+# written before it existed (that would silently grow existing plans).
+_MLA_MODULE_DEFAULT_ATTENTION_TYPES = ("mla", "dsa", "msa")
 
 
 def get_mla_module_model_specs(
@@ -826,7 +840,7 @@ def get_mla_module_model_specs(
             if backend == "vllm" and value.get("attention_type") == "dsa"
         }
         for spec in specs:
-            key = (spec.attention_type, spec.architecture if spec.attention_type in ("dsa", "msa") else None)
+            key = (spec.attention_type, spec.architecture if spec.attention_type in ("dsa", "msa", "qsa") else None)
             if key in canonical_specs:
                 if spec.attention_type == "dsa" and spec.model_path in preferred_dsa_paths:
                     collapsed.setdefault(key, []).append(canonical_specs[key].model_path)
@@ -912,7 +926,7 @@ def get_mla_module_precision_specs(
         elif not isinstance(phases, tuple):
             raise TypeError("mla_module.module_precision_combos phases must be a string or list")
 
-        attention_types = combo.get("attention_types", _MLA_MODULE_ATTENTION_TYPES)
+        attention_types = combo.get("attention_types", _MLA_MODULE_DEFAULT_ATTENTION_TYPES)
         if isinstance(attention_types, str):
             attention_types = (attention_types,)
         elif isinstance(attention_types, list):
@@ -1151,6 +1165,11 @@ def _moe_token_expert_distributions(moe_sweep: dict[str, object]) -> list[tuple[
         alpha = item.get("power_law_alpha")
         distributions.append((str(name), None if alpha is None else float(alpha)))
     return distributions
+
+
+def _persisted_moe_label(name: str, alpha: Optional[float]) -> str:
+    """The ``distribution`` label a case's rows persist: ``balanced`` drops its alpha, the others keep it."""
+    return name if name == "balanced" else f"{name}_{alpha}"
 
 
 def _moe_backend_values(backend: str) -> dict[str, object]:
@@ -1667,6 +1686,21 @@ def moe_model_layer(
     raise KeyError(f"no MoE model row {model_name!r} with shape {(hidden_size, inter_size, topk, num_experts)}")
 
 
+def _moe_layout_shards(model_config: dict[str, object], tp: int, ep: int) -> bool:
+    """Whether a MoE row shards over ``tp`` and ``ep``: EP divides the experts, TP the intermediate width.
+
+    A row's ``max_tp_exclusive`` caps TP below that value.
+    """
+    max_tp_exclusive = model_config.get("max_tp_exclusive")
+    return (
+        tp > 0
+        and ep > 0
+        and int(model_config["num_experts"]) % ep == 0
+        and int(model_config["inter_size"]) % tp == 0
+        and (max_tp_exclusive is None or tp < int(max_tp_exclusive))
+    )
+
+
 def get_common_moe_test_cases(
     *,
     required_expert_parallel_size: int | None = None,
@@ -1704,23 +1738,10 @@ def get_common_moe_test_cases(
         ep_list,
         token_distributions,
     ):
-        inter_s = int(model_config["inter_size"])
         num_experts = int(model_config["num_experts"])
-
         if required_expert_parallel_size is not None and num_experts % required_expert_parallel_size != 0:
             continue
-        max_tp_exclusive = model_config.get("max_tp_exclusive")
-        if max_tp_exclusive is not None and tp >= int(max_tp_exclusive):
-            continue
-
-        if tp * ep != num_gpu:
-            continue
-        if ep > num_experts:
-            continue
-        if num_experts % ep != 0:
-            continue
-        # we need to ensure inter_s can be divided by tp.
-        if inter_s % tp != 0:
+        if tp * ep != num_gpu or not _moe_layout_shards(model_config, tp, ep):
             continue
 
         test_cases.append(
@@ -1735,6 +1756,109 @@ def get_common_moe_test_cases(
             )
         )
 
+    return test_cases
+
+
+def get_model_sweep_moe_test_cases() -> list[MoeCommonTestCase]:
+    """Return the MoE cases model rows add with ``model_sweeps``, never crossed with the shared grid.
+
+    A sweep (``common_case_values.moe.model_sweeps.<name>``) gives token counts
+    and routing distributions. A row opting into it names the (TP, EP) layouts
+    its serving runs (``parallel_sizes``, ``[tp, ep]`` pairs) and, optionally,
+    the subset of its ``quantization_modes`` to time them in. Every layout runs
+    every distribution and token count of the sweep. A declaration that does
+    not resolve (an unknown sweep, a mode the row does not declare, a layout
+    that cannot shard the row) raises, and so does a sweep distribution the
+    shared grid already has: its rows would repeat the grid's rows at the same
+    layout and quant, under the same consumer key. Two sweeps of one row (or one
+    sweep naming a layout twice) that time the same layout, quant mode,
+    persisted distribution label and token count raise for the same reason.
+    """
+    moe_values = _required_base_common_case_values("moe")
+    sweeps = moe_values.get("model_sweeps") or {}
+    if not isinstance(sweeps, dict):
+        raise TypeError("common_case_values.moe.model_sweeps must be a mapping")
+    shared_distributions = {_persisted_moe_label(*item) for item in _moe_token_expert_distributions(moe_values)}
+    test_cases: list[MoeCommonTestCase] = []
+    for model_config in _model_case_values("moe"):
+        raw_entries = model_config.get("model_sweeps")
+        if raw_entries is None:
+            continue
+        name = model_config.get("model_path")
+        field = f"model_case_values.moe[{name}].model_sweeps"
+        if not isinstance(raw_entries, list):
+            raise TypeError(f"{field} must be a list")
+        row_modes = _declared_moe_modes(model_config)
+        # (tp, ep, quant mode, persisted distribution, token count) -> the entry that times it.
+        # A row without quantization_modes plans every entry in the shared modes (None).
+        timed_by: dict[tuple[int, int, Optional[str], str, int], str] = {}
+        for index, entry in enumerate(raw_entries):
+            if not isinstance(entry, dict):
+                raise TypeError(f"{field}[{index}] must be a mapping")
+            sweep_name = entry.get("sweep")
+            sweep = sweeps.get(sweep_name)
+            if not isinstance(sweep, dict):
+                raise ValueError(
+                    f"{field}[{index}] names sweep {sweep_name!r}, not in common_case_values.moe.model_sweeps"
+                )
+            token_counts = _as_int_list(
+                sweep.get("token_counts"), field_name=f"moe.model_sweeps.{sweep_name}.token_counts"
+            )
+            distributions = _moe_token_expert_distributions(sweep)
+            repeated = sorted({_persisted_moe_label(*item) for item in distributions} & shared_distributions)
+            if repeated:
+                raise ValueError(
+                    f"moe.model_sweeps.{sweep_name} repeats the shared grid's distributions {repeated}; "
+                    "the grid already times them"
+                )
+            modes = row_modes
+            if entry.get("quantization_modes") is not None:
+                modes = tuple(
+                    _as_str_list(entry["quantization_modes"], field_name=f"{field}[{index}].quantization_modes")
+                )
+                if not modes or row_modes is None or not set(modes) <= set(row_modes):
+                    raise ValueError(
+                        f"{field}[{index}].quantization_modes {list(modes)} must be a non-empty subset of the "
+                        f"row's quantization_modes {None if row_modes is None else list(row_modes)}"
+                    )
+            owner = f"{field}[{index}] (sweep {sweep_name!r})"
+            raw_layouts = entry.get("parallel_sizes")
+            if not isinstance(raw_layouts, list) or not raw_layouts:
+                raise TypeError(f"{field}[{index}].parallel_sizes must be a non-empty list of [tp, ep] pairs")
+            for layout in raw_layouts:
+                pair = _as_int_list(layout, field_name=f"{field}[{index}].parallel_sizes entry")
+                if len(pair) != 2:
+                    raise ValueError(f"{field}[{index}].parallel_sizes entry {pair} is not a [tp, ep] pair")
+                tp, ep = pair
+                if not _moe_layout_shards(model_config, tp, ep):
+                    raise ValueError(
+                        f"{field}[{index}].parallel_sizes entry {pair} cannot shard the row: EP must divide its "
+                        f"{model_config['num_experts']} experts and TP its inter_size {model_config['inter_size']}, "
+                        "below max_tp_exclusive when set"
+                    )
+                for token_distribution, power_law_alpha in distributions:
+                    label = _persisted_moe_label(token_distribution, power_law_alpha)
+                    for mode, num_tokens in itertools.product(modes or (None,), token_counts):
+                        key = (tp, ep, mode, label, num_tokens)
+                        if key in timed_by:
+                            earlier = "itself" if timed_by[key] == owner else timed_by[key]
+                            raise ValueError(
+                                f"{owner} repeats {earlier} at tp={tp}, ep={ep}, quantization_mode={mode}, "
+                                f"distribution={label}, num_tokens={num_tokens}: the plan would time that "
+                                "consumer key twice"
+                            )
+                        timed_by[key] = owner
+                    test_cases.append(
+                        _moe_common_case(
+                            model_config,
+                            modes,
+                            num_tokens_list=token_counts,
+                            tp=tp,
+                            ep=ep,
+                            token_expert_distribution=token_distribution,
+                            power_law_alpha=power_law_alpha,
+                        )
+                    )
     return test_cases
 
 
@@ -2137,22 +2261,27 @@ def get_common_mamba2_test_cases() -> list[Mamba2CommonTestCase]:
 class GdnCommonTestCase:
     """Test case configuration for GDN (Gated DeltaNet) kernel benchmarking."""
 
-    phase: str  # "context" or "generation"
+    phase: str  # "context", "generation" or "verify"
     d_model: int  # hidden_size
     d_conv: int  # Conv1d kernel size
     num_k_heads: int  # Number of GDN key heads
     head_k_dim: int  # Key head dimension
     num_v_heads: int  # Number of GDN value heads
     head_v_dim: int  # Value head dimension
-    batch_size_list: Optional[list[int]]
-    seq_len_list: Optional[list[int]]  # For context phase; None for generation
+    batch_size_list: Optional[list[int]]  # verify: requests per verify batch
+    seq_len_list: Optional[list[int]]  # context: prefill seq lens; verify: draft tokens per request; generation: None
     model_name: str
-    # SSM state dtype from the model config (`mamba_ssm_dtype`; serving
-    # default "float32" — sglang configs/mamba_utils.py). Consumers
-    # use it to model the hypothetical bfloat16 FlashInfer serving lane on
-    # capability major 10. Official repository collection remains FP32-only
-    # until a state-dtype-keyed persisted identity/schema is separately approved.
+    # SSM state dtype the serving deployment runs (`--mamba-ssm-dtype`, else the
+    # model config's `mamba_ssm_dtype`; serving default "float32" — sglang
+    # configs/mamba_utils.py): "float32" or "bfloat16". It is part of the case
+    # identity and of the persisted GDN key (the SGLang `mamba_ssm_dtype`
+    # column), so one geometry may plan both states.
     mamba_ssm_dtype: str = "float32"
+
+
+# The SSM state dtypes a GDN model row may declare (SGLang's mamba pool dtypes the
+# GDN kernels consume: srt/mem_cache/memory_pool.py MambaPool temporal state).
+GDN_SSM_STATE_DTYPES = ("float32", "bfloat16")
 
 
 # =============================================================================
@@ -2212,10 +2341,14 @@ def get_common_gdn_test_cases() -> list[GdnCommonTestCase]:
     sizes. ``d_model`` remains global because it is part of the persisted
     lookup key; K/V head counts are TP-local because that is the geometry
     executed by the runtime kernels. Batch/seq density comes from the base
-    sweep grid only, like every other base op.
+    sweep grid only, like every other base op. The SSM state dtype is part of
+    the case identity: a geometry declared with both states plans two cases.
+
+    Phases: context (prefill), generation (decode) and verify (speculative
+    target-verify: requests x draft tokens per request).
     """
     test_cases: list[GdnCommonTestCase] = []
-    seen_model_keys: set[tuple[int, int, int, int, int, int]] = set()
+    seen_model_keys: set[tuple[int, int, int, int, int, int, str]] = set()
     gdn_sweep = _required_base_common_case_values("gdn")
     context_seq_lens = _as_int_list(
         gdn_sweep.get("context_sequence_lengths"),
@@ -2229,6 +2362,14 @@ def get_common_gdn_test_cases() -> list[GdnCommonTestCase]:
         gdn_sweep.get("generation_batch_sizes"),
         field_name="gdn.generation_batch_sizes",
     )
+    verify_batch_sizes = _as_int_list(
+        gdn_sweep.get("verify_batch_sizes"),
+        field_name="gdn.verify_batch_sizes",
+    )
+    verify_draft_token_nums = _as_int_list(
+        gdn_sweep.get("verify_draft_token_nums"),
+        field_name="gdn.verify_draft_token_nums",
+    )
 
     model_config_list = _model_case_values("gdn")
 
@@ -2241,10 +2382,9 @@ def get_common_gdn_test_cases() -> list[GdnCommonTestCase]:
         head_v_dim = int(model_config["head_v_dim"])
         model_name = str(model_config["model_path"])
         mamba_ssm_dtype = str(model_config.get("mamba_ssm_dtype", "float32"))
-        if mamba_ssm_dtype != "float32":
+        if mamba_ssm_dtype not in GDN_SSM_STATE_DTYPES:
             raise ValueError(
-                "model_case_values.gdn.mamba_ssm_dtype must be float32; only float32 collection is supported "
-                "because the persisted GDN identity has no state-dtype dimension, "
+                f"model_case_values.gdn.mamba_ssm_dtype must be one of {list(GDN_SSM_STATE_DTYPES)}, "
                 f"got {mamba_ssm_dtype!r} for {model_name}"
             )
         tp_sizes = _as_int_list(
@@ -2273,6 +2413,7 @@ def get_common_gdn_test_cases() -> list[GdnCommonTestCase]:
                 local_num_v_heads,
                 head_v_dim,
                 d_conv,
+                mamba_ssm_dtype,
             )
             if model_key in seen_model_keys:
                 continue
@@ -2307,6 +2448,23 @@ def get_common_gdn_test_cases() -> list[GdnCommonTestCase]:
                     head_v_dim=head_v_dim,
                     batch_size_list=generation_batch_sizes,
                     seq_len_list=None,
+                    model_name=model_name,
+                    mamba_ssm_dtype=mamba_ssm_dtype,
+                )
+            )
+
+            # Verify (speculative target-verify) test case
+            test_cases.append(
+                GdnCommonTestCase(
+                    phase="verify",
+                    d_model=d_model,
+                    d_conv=d_conv,
+                    num_k_heads=local_num_k_heads,
+                    head_k_dim=head_k_dim,
+                    num_v_heads=local_num_v_heads,
+                    head_v_dim=head_v_dim,
+                    batch_size_list=verify_batch_sizes,
+                    seq_len_list=verify_draft_token_nums,
                     model_name=model_name,
                     mamba_ssm_dtype=mamba_ssm_dtype,
                 )

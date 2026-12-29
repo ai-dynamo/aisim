@@ -33,9 +33,10 @@ pytestmark = pytest.mark.unit
 # extension (e.g. the FPM pyclass).
 pytest.importorskip("aisim_core")
 
-from aisim.sdk import memory
-from aisim.sdk.memory import NaiveKVCacheEstimator
+from aisim_core.sdk import memory
+from aisim_core.sdk.memory import NaiveKVCacheEstimator
 from aisim_core.sdk.models.helpers import _apply_model_quant_defaults
+from tests.private_configs import available_models, require_private_configs
 
 _GIB = 1 << 30
 
@@ -895,14 +896,13 @@ def test_naive_nested_decoder_precision_matches_geometry(
     assert estimator.kv_bytes_per_token() == expected
 
 
-def test_naive_fallback_unsupported_arch_uses_raw_read(monkeypatch):
+def test_naive_fallback_unsupported_arch_uses_raw_read(tmp_path):
     # Unsupported architecture: `_parse_hf_config_json` raises, so the estimator
     # falls to the raw-key read. This drives the real parser (FooBar arch is not in
     # ARCHITECTURE_TO_MODEL_FAMILY) through the except branch into
     # `NaiveKVCacheEstimator._geometry(hf_config, None)`.
-    monkeypatch.setattr(memory.NaiveKVCacheEstimator, "_load_config", lambda *a, **k: dict(_RAW_UNSUPPORTED))
     out = _naive_estimate(
-        "foo/bar-unknown-arch",
+        _write_config(tmp_path, _RAW_UNSUPPORTED),
         tp_size=1,
         pp_size=1,
         gpu_memory_capacity_bytes_override=200 * _GIB,
@@ -914,7 +914,7 @@ def test_naive_fallback_unsupported_arch_uses_raw_read(monkeypatch):
     assert out["kv_size_per_token_bytes"] == 2 * 8 * 128 * 48 * 2  # 196608
 
 
-def test_naive_fallback_unsupported_arch_uses_hf_aliases(monkeypatch):
+def test_naive_fallback_unsupported_arch_uses_hf_aliases(tmp_path):
     raw_config = {
         "architectures": ["FooBarForCausalLM"],
         "n_embd": 768,
@@ -924,14 +924,8 @@ def test_naive_fallback_unsupported_arch_uses_hf_aliases(monkeypatch):
         "vocab_size": 50_257,
         "torch_dtype": "float16",
     }
-    monkeypatch.setattr(
-        memory.NaiveKVCacheEstimator,
-        "_load_config",
-        lambda *a, **k: dict(raw_config),
-    )
-
     out = _naive_estimate(
-        "foo/bar-aliased-unknown-arch",
+        _write_config(tmp_path, raw_config),
         tp_size=1,
         pp_size=1,
         gpu_memory_capacity_bytes_override=20 * _GIB,
@@ -964,6 +958,346 @@ _NO_LAYERS_TEXT = (
     "the config parser refuses the HF config of the supported architecture LlamaForCausalLM: ValueError: "
     "Model config must define 'num_hidden_layers' or a parseable layer pattern."
 )
+
+
+@pytest.fixture
+def cached_config_only_wrapper(monkeypatch):
+    from aisim_core.sdk import hf_model_files as hf
+
+    def refuse_network():
+        pytest.fail("offline capacity sizing must not open a Hugging Face connection")
+
+    monkeypatch.setattr(hf, "make_transport", refuse_network)
+    # The loader must stay offline even when the process permits downloads.
+    monkeypatch.delenv("AISIM_DATA_OFFLINE", raising=False)
+    model, sha = "acme/Wrapped-Llama", "a" * 40
+    cache = hf.ModelFileCache()
+    cache.pin(model, "main", sha)
+    document = {
+        "architectures": [_UNKNOWN_WRAPPER],
+        "text_config": {**_UNKNOWN_DECODER, "model_type": "llama", "architectures": ["LlamaForCausalLM"]},
+    }
+    cache.write(model, sha, "config.json", json.dumps(document).encode())
+    return model, sha, cache
+
+
+@pytest.mark.parametrize("source", ["local", "cache"])
+@pytest.mark.parametrize(
+    ("document", "expected"),
+    [
+        ({"max_position_embeddings": 8192}, 8192),
+        ({"max_position_embeddings": 8192, "text_config": {"max_position_embeddings": 4096}}, 4096),
+        ({"text_config": {"model_max_length": 4096}}, 4096),
+    ],
+)
+def test_capacity_resolves_context_length_from_config(cached_config_only_wrapper, tmp_path, source, document, expected):
+    from aisim.capacity import resolve_model_context_length
+
+    model, sha, cache = cached_config_only_wrapper
+    if source == "local":
+        model = _write_config(tmp_path, document)
+    else:
+        cache.write(model, sha, "config.json", json.dumps(document).encode())
+    resolve_model_context_length.cache_clear()
+    try:
+        assert resolve_model_context_length(model) == expected
+    finally:
+        resolve_model_context_length.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("document", "message"),
+    [
+        ({"max_position_embeddings": True}, "max_position_embeddings must be a positive integer"),
+        ({"max_position_embeddings": 8192, "text_config": None}, "text_config must be a nonempty object"),
+        ({"text_config": {"text_config": {"max_position_embeddings": 4096}}}, "ambiguous nested text_config"),
+    ],
+)
+def test_capacity_context_length_preserves_config_validation(tmp_path, document, message):
+    from aisim.capacity import resolve_model_context_length
+
+    with pytest.raises(ValueError, match=message):
+        resolve_model_context_length(_write_config(tmp_path, document))
+
+
+@pytest.mark.parametrize(("backend", "release"), [("vllm", "0.33.0"), ("sglang", "0.5.23")])
+@pytest.mark.parametrize("sidecar", [None, b"{", b"[]"], ids=["unfetched", "invalid-json", "not-an-object"])
+def test_offline_capacity_refuses_unknown_or_corrupt_quantization_sidecar(
+    cached_config_only_wrapper, backend, release, sidecar
+):
+    from aisim_core.sdk import hf_model_files as hf
+
+    model, sha, cache = cached_config_only_wrapper
+    if sidecar is not None:
+        cache.write(model, sha, "hf_quant_config.json", sidecar)
+        # Even an old absence marker cannot make a corrupt file a confirmed absence.
+        cache.mark_absent(model, sha, "hf_quant_config.json")
+    error = hf.HuggingFaceDownloadError if sidecar == b"[]" else hf.ModelFileMissingError
+    with pytest.raises(error, match=r"hf_quant_config\.json"):
+        NaiveKVCacheEstimator.from_model_path(
+            model,
+            tp_size=1,
+            pp_size=1,
+            backend=backend,
+            backend_version=release,
+            allow_hf_config_download=False,
+        )
+
+
+@pytest.mark.parametrize(("backend", "release"), [("vllm", "0.33.0"), ("sglang", "0.5.23")])
+@pytest.mark.parametrize("quantized", [False, True], ids=["confirmed-absent", "cached-fp8"])
+def test_offline_capacity_uses_confirmed_quantization_sidecar_state(
+    cached_config_only_wrapper, backend, release, quantized
+):
+    model, sha, cache = cached_config_only_wrapper
+    if quantized:
+        sidecar = {
+            "producer": {"name": "modelopt"},
+            "quantization": {"quant_algo": "FP8", "kv_cache_quant_algo": "FP8"},
+        }
+        cache.write(model, sha, "hf_quant_config.json", json.dumps(sidecar).encode())
+    else:
+        cache.mark_absent(model, sha, "hf_quant_config.json")
+    estimator = NaiveKVCacheEstimator.from_model_path(
+        model,
+        tp_size=1,
+        pp_size=1,
+        backend=backend,
+        backend_version=release,
+        allow_hf_config_download=False,
+    )
+    # Four layers * K and V * two KV heads * 32 elements * one (FP8) or two (BF16) bytes.
+    assert estimator.kv_bytes_per_token() == 4 * 2 * 2 * 32 * (1 if quantized else 2)
+
+
+@pytest.mark.parametrize(("backend", "release"), [("vllm", "0.33.0"), ("sglang", "0.5.23")])
+@pytest.mark.parametrize("allow_download", [False, True], ids=["offline", "download-permitted"])
+@pytest.mark.parametrize("quantized", [False, True], ids=["confirmed-absent", "cached-fp8"])
+def test_capacity_config_and_sidecar_stay_on_one_commit_during_refresh(
+    cached_config_only_wrapper, monkeypatch, backend, release, allow_download, quantized
+):
+    from aisim_core.sdk import hf_model_files as hf
+
+    model, sha_a, cache = cached_config_only_wrapper
+    sha_b = "b" * 40
+    sidecar = {
+        "producer": {"name": "modelopt"},
+        "quantization": {"quant_algo": "FP8", "kv_cache_quant_algo": "FP8"},
+    }
+    # The refreshed checkpoint has different geometry and opposite precision. Both commits are fully cached.
+    cache.write(
+        model,
+        sha_b,
+        "config.json",
+        json.dumps(
+            {
+                "architectures": [_UNKNOWN_WRAPPER],
+                "text_config": {**_UNKNOWN_DECODER, "num_hidden_layers": 8, "model_type": "llama"},
+            }
+        ).encode(),
+    )
+    for sha, has_sidecar in ((sha_a, quantized), (sha_b, not quantized)):
+        if has_sidecar:
+            cache.write(model, sha, "hf_quant_config.json", json.dumps(sidecar).encode())
+        else:
+            cache.mark_absent(model, sha, "hf_quant_config.json")
+    original_read = hf.ModelFileCache.read
+    reads = []
+
+    def refresh_after_config(self, repo, sha, filename):
+        result = original_read(self, repo, sha, filename)
+        reads.append((sha, filename))
+        if repo == model and filename == "config.json":
+            self.pin(model, "main", sha_b, replace=True)
+        return result
+
+    monkeypatch.setattr(hf.ModelFileCache, "read", refresh_after_config)
+    estimator = NaiveKVCacheEstimator.from_model_path(
+        model,
+        tp_size=1,
+        pp_size=1,
+        backend=backend,
+        backend_version=release,
+        allow_hf_config_download=allow_download,
+    )
+    assert cache.pinned(model, "main") == sha_b
+    # Commit A: four layers * K and V * two KV heads * 32 elements * A's checkpoint byte width.
+    assert estimator.kv_bytes_per_token() == 4 * 2 * 2 * 32 * (1 if quantized else 2)
+    assert reads == [(sha_a, "config.json"), (sha_a, "hf_quant_config.json")]
+
+
+@pytest.fixture
+def cached_deepseek_v4_config(monkeypatch, tmp_path):
+    from aisim_core.sdk import hf_model_files as hf
+    from aisim_core.sdk.utils import _load_model_config_from_model_path
+
+    def refuse_network():
+        pytest.fail("cached DeepSeek V4 capacity sizing must not open a Hugging Face connection")
+
+    monkeypatch.setattr(hf, "make_transport", refuse_network)
+    monkeypatch.delenv("AISIM_DATA_OFFLINE", raising=False)
+    monkeypatch.setenv("AICONFIGURATOR_MODEL_CONFIGS_PATH", str(tmp_path / "private-configs"))
+    model, sha = "deepseek-ai/DeepSeek-V4-Flash", "a" * 40
+    cache = hf.ModelFileCache()
+    cache.pin(model, "main", sha)
+    # Synthetic geometry exercises the registered parser, including V4's required cache dimensions.
+    document = {
+        **_UNKNOWN_DECODER,
+        "architectures": ["DeepseekV4ForCausalLM"],
+        "model_type": "deepseek_v4",
+        "max_position_embeddings": 2048,
+        "q_lora_rank": 64,
+        "o_lora_rank": 64,
+        "o_groups": 1,
+        "head_dim": 512,
+        "qk_rope_head_dim": 64,
+        "index_head_dim": 128,
+        "index_n_heads": 4,
+        "index_topk": 32,
+        "sliding_window": 128,
+        "compress_ratios": [0, 4, 128, 0],
+        "compress_rope_theta": 10000,
+        "num_hash_layers": 0,
+        "hc_mult": 4,
+        "hc_sinkhorn_iters": 2,
+        "hc_eps": 1e-6,
+        "n_shared_experts": 1,
+    }
+    cache.write(model, sha, "config.json", json.dumps(document).encode())
+    _load_model_config_from_model_path.cache_clear()
+    try:
+        yield model, sha, cache
+    finally:
+        _load_model_config_from_model_path.cache_clear()
+
+
+@pytest.mark.parametrize(("backend", "release"), [("vllm", "0.33.0"), ("sglang", "0.5.23")])
+@pytest.mark.parametrize(
+    ("sidecar", "error_type", "message"),
+    [
+        (None, "ModelFileMissingError", r"hf_quant_config\.json.*is not cached"),
+        (b"{", "ModelFileMissingError", r"hf_quant_config\.json.*is not cached"),
+        (b"[]", "HuggingFaceDownloadError", "must contain a JSON object"),
+        (b'{"quantization": []}', "ValueError", "'quantization' must be an object"),
+        (b'{"producer": []}', "ValueError", "'producer' must be an object"),
+    ],
+    ids=["unfetched", "invalid-json", "not-an-object", "invalid-quantization", "invalid-producer"],
+)
+def test_deepseek_v4_offline_capacity_refuses_unknown_or_corrupt_sidecar(
+    cached_deepseek_v4_config, backend, release, sidecar, error_type, message
+):
+    from aisim_core.sdk import hf_model_files as hf
+
+    model, sha, cache = cached_deepseek_v4_config
+    if sidecar is not None:
+        cache.write(model, sha, "hf_quant_config.json", sidecar)
+    error = ValueError if error_type == "ValueError" else getattr(hf, error_type)
+    with pytest.raises(error, match=message):
+        NaiveKVCacheEstimator.from_model_path(
+            model, tp_size=1, pp_size=1, backend=backend, backend_version=release, allow_hf_config_download=False
+        )
+
+
+@pytest.mark.parametrize(("backend", "release"), [("vllm", "0.33.0"), ("sglang", "0.5.23")])
+@pytest.mark.parametrize("source", ["local", "pre-downloaded"])
+@pytest.mark.parametrize("section", ["quantization", "producer"])
+@pytest.mark.parametrize("value", ["fp8", []], ids=["string", "array"])
+def test_deepseek_v4_capacity_rejects_malformed_sidecar_sections_from_every_source(
+    cached_deepseek_v4_config, tmp_path, monkeypatch, backend, release, source, section, value
+):
+    model, sha, cache = cached_deepseek_v4_config
+    document = cache.read(model, sha, "config.json")[1]
+    if source == "local":
+        model = _write_config(tmp_path, document)
+        sidecar_path = tmp_path / "hf_quant_config.json"
+    else:
+        monkeypatch.setenv("AICONFIGURATOR_MODEL_CONFIGS_PATH", str(tmp_path))
+        stem = model.replace("/", "--")
+        (tmp_path / f"{stem}_config.json").write_text(json.dumps(document))
+        sidecar_path = tmp_path / f"{stem}_hf_quant_config.json"
+    sidecar_path.write_text(json.dumps({section: value}))
+    with pytest.raises(ValueError, match=f"'{section}' must be an object"):
+        NaiveKVCacheEstimator.from_model_path(
+            model, tp_size=1, pp_size=1, backend=backend, backend_version=release, allow_hf_config_download=False
+        )
+
+
+@pytest.mark.parametrize(("backend", "release"), [("vllm", "0.33.0"), ("sglang", "0.5.23")])
+@pytest.mark.parametrize("source", ["local", "pre-downloaded", "cache"])
+@pytest.mark.parametrize("precision", [None, "FP8", "NVFP4"], ids=["confirmed-absent", "cached-fp8", "cached-nvfp4"])
+def test_deepseek_v4_capacity_uses_stored_sidecar(
+    cached_deepseek_v4_config, tmp_path, monkeypatch, backend, release, source, precision
+):
+    model, sha, cache = cached_deepseek_v4_config
+    sidecar = {"quantization": {"kv_cache_quant_algo": precision}} if precision else None
+    if source == "cache":
+        if sidecar is None:
+            cache.mark_absent(model, sha, "hf_quant_config.json")
+        else:
+            cache.write(model, sha, "hf_quant_config.json", json.dumps(sidecar).encode())
+    else:
+        document = cache.read(model, sha, "config.json")[1]
+        if source == "local":
+            model = _write_config(tmp_path, document)
+            sidecar_path = tmp_path / "hf_quant_config.json"
+        else:
+            monkeypatch.setenv("AICONFIGURATOR_MODEL_CONFIGS_PATH", str(tmp_path))
+            stem = model.replace("/", "--")
+            (tmp_path / f"{stem}_config.json").write_text(json.dumps(document))
+            sidecar_path = tmp_path / f"{stem}_hf_quant_config.json"
+        if sidecar is not None:
+            sidecar_path.write_text(json.dumps(sidecar))
+    estimator = NaiveKVCacheEstimator.from_model_path(
+        model, tp_size=1, pp_size=1, backend=backend, backend_version=release, allow_hf_config_download=False
+    )
+    # V4 defaults to FP8; an explicit NVFP4 sidecar must survive inference and be refused when sizing KV.
+    expected = memory.KVCacheQuantMode.nvfp4 if precision == "NVFP4" else memory.KVCacheQuantMode.fp8
+    assert estimator._v4_cache_mode is expected
+    if precision == "NVFP4":
+        with pytest.raises(ValueError, match="DeepSeek V4 stores fp8_ds_mla KV"):
+            estimator.kv_bytes_per_token()
+    else:
+        assert estimator.kv_bytes_per_token() > 0
+
+
+@pytest.mark.parametrize(("backend", "release"), [("vllm", "0.33.0"), ("sglang", "0.5.23")])
+@pytest.mark.parametrize("allow_download", [False, True], ids=["offline", "download-permitted"])
+def test_deepseek_v4_capacity_config_and_sidecar_stay_on_one_commit(
+    cached_deepseek_v4_config, monkeypatch, backend, release, allow_download
+):
+    from aisim_core.sdk import hf_model_files as hf
+
+    model, sha_a, cache = cached_deepseek_v4_config
+    sha_b = "b" * 40
+    refreshed = cache.read(model, sha_a, "config.json")[1]
+    refreshed["sliding_window"] = 256
+    cache.write(model, sha_b, "config.json", json.dumps(refreshed).encode())
+    for sha, precision in ((sha_a, "FP8"), (sha_b, "NVFP4")):
+        cache.write(
+            model,
+            sha,
+            "hf_quant_config.json",
+            json.dumps({"quantization": {"kv_cache_quant_algo": precision}}).encode(),
+        )
+    original_read = hf.ModelFileCache.read
+    reads = []
+
+    def refresh_after_config(self, repo, sha, filename):
+        result = original_read(self, repo, sha, filename)
+        reads.append((sha, filename))
+        if repo == model and filename == "config.json":
+            self.pin(model, "main", sha_b, replace=True)
+        return result
+
+    monkeypatch.setattr(hf.ModelFileCache, "read", refresh_after_config)
+    estimator = NaiveKVCacheEstimator.from_model_path(
+        model, tp_size=1, pp_size=1, backend=backend, backend_version=release, allow_hf_config_download=allow_download
+    )
+    assert cache.pinned(model, "main") == sha_b
+    assert estimator.geometry["deepseek_v4"].sliding_window == 128
+    assert estimator._v4_cache_mode is memory.KVCacheQuantMode.fp8
+    assert estimator.kv_bytes_per_token() > 0
+    assert reads == [(sha_a, "config.json"), (sha_a, "hf_quant_config.json")]
 
 
 @pytest.mark.parametrize(
@@ -1067,13 +1401,18 @@ def test_llama4_processor_download_respects_the_offline_setting(monkeypatch):
     document = utils._load_pre_downloaded_hf_config("meta-llama/Llama-4-Scout-17B-16E-Instruct")
     files = {"preprocessor_config.json": document.pop("image_processor_config"), "config.json": document}
     calls = []
+    read_the_cache = utils._download_hf_json
 
     def download(model, filename, **kwargs):
         assert model == name
+        if kwargs["files"].offline:
+            # The estimator's session carries the caller's setting: offline, it reads the data cache and asks nobody.
+            return read_the_cache(model, filename, **kwargs)
         calls.append(filename)
         return files[filename]
 
     monkeypatch.setattr(utils, "_download_hf_json", download)
+    monkeypatch.delenv("AISIM_DATA_OFFLINE", raising=False)
     options = dict(tp_size=1, pp_size=1, backend="vllm", backend_version="0.33.0")
     with pytest.raises(ValueError, match="HF download is disabled"):
         NaiveKVCacheEstimator.from_model_path(name, allow_hf_config_download=False, **options)
@@ -1081,6 +1420,103 @@ def test_llama4_processor_download_respects_the_offline_setting(monkeypatch):
     estimator = NaiveKVCacheEstimator.from_model_path(name, allow_hf_config_download=True, **options)
     assert estimator.kv_bytes_per_token() == 196_608
     assert calls == ["config.json", "preprocessor_config.json"]
+
+
+@pytest.fixture
+def cached_llama4_config(monkeypatch):
+    from aisim_core.sdk import hf_model_files as hf
+
+    def refuse_network():
+        pytest.fail("cached Llama 4 capacity sizing must not open a Hugging Face connection")
+
+    monkeypatch.setattr(hf, "make_transport", refuse_network)
+    monkeypatch.delenv("AISIM_DATA_OFFLINE", raising=False)
+    model, sha = "acme/Cached-Llama4", "a" * 40
+    cache = hf.ModelFileCache()
+    cache.pin(model, "main", sha)
+    # Synthetic geometry exercises the real parser without a private checkpoint configuration.
+    document = {
+        "architectures": ["Llama4ForConditionalGeneration"],
+        "text_config": {
+            **_UNKNOWN_DECODER,
+            "max_position_embeddings": 2048,
+            "num_local_experts": 2,
+            "num_experts_per_tok": 1,
+        },
+        "vision_config": {
+            "hidden_size": 32,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_channels": 3,
+            "intermediate_size": 128,
+            "image_size": 336,
+            "patch_size": 14,
+            "pixel_shuffle_ratio": 0.5,
+            "projector_input_dim": 64,
+            "projector_output_dim": 256,
+            "vision_output_dim": 256,
+        },
+    }
+    cache.write(model, sha, "config.json", json.dumps(document).encode())
+    return model, sha, cache
+
+
+def test_llama4_offline_capacity_rejects_an_uncached_processor(cached_llama4_config):
+    from aisim_core.sdk import hf_model_files as hf
+
+    model, _, _ = cached_llama4_config
+    with pytest.raises(hf.ModelFileMissingError, match=r"preprocessor_config\.json.*is not cached"):
+        NaiveKVCacheEstimator.from_model_path(model, tp_size=1, pp_size=1, allow_hf_config_download=False)
+
+
+@pytest.mark.parametrize("source", ["local", "cache"])
+def test_llama4_offline_capacity_reads_a_stored_processor(cached_llama4_config, tmp_path, source):
+    model, sha, cache = cached_llama4_config
+    processor = {"image_processor_type": "Llama4ImageProcessorFast", "max_patches": 2}
+    if source == "local":
+        model = _write_config(tmp_path, cache.read(model, sha, "config.json")[1])
+        (tmp_path / "preprocessor_config.json").write_text(json.dumps(processor))
+    else:
+        cache.write(model, sha, "preprocessor_config.json", json.dumps(processor).encode())
+    estimator = NaiveKVCacheEstimator.from_model_path(model, tp_size=1, pp_size=1, allow_hf_config_download=False)
+    assert estimator.kv_bytes_per_token() == _UNKNOWN_DECODER_KV_BYTES
+    assert estimator._wrapper_config["image_processor_config"] == processor
+
+
+@pytest.mark.parametrize("allow_download", [False, True], ids=["offline", "download-permitted"])
+def test_llama4_capacity_config_and_processor_stay_on_one_commit(cached_llama4_config, monkeypatch, allow_download):
+    from aisim_core.sdk import hf_model_files as hf
+
+    model, sha_a, cache = cached_llama4_config
+    sha_b = "b" * 40
+    refreshed = cache.read(model, sha_a, "config.json")[1]
+    refreshed["text_config"]["num_hidden_layers"] = 8
+    cache.write(model, sha_b, "config.json", json.dumps(refreshed).encode())
+    for sha, max_patches in ((sha_a, 2), (sha_b, 4)):
+        cache.write(
+            model,
+            sha,
+            "preprocessor_config.json",
+            json.dumps({"image_processor_type": "Llama4ImageProcessorFast", "max_patches": max_patches}).encode(),
+        )
+    original_read = hf.ModelFileCache.read
+    reads = []
+
+    def refresh_after_config(self, repo, sha, filename):
+        result = original_read(self, repo, sha, filename)
+        reads.append((sha, filename))
+        if repo == model and filename == "config.json":
+            self.pin(model, "main", sha_b, replace=True)
+        return result
+
+    monkeypatch.setattr(hf.ModelFileCache, "read", refresh_after_config)
+    estimator = NaiveKVCacheEstimator.from_model_path(
+        model, tp_size=1, pp_size=1, allow_hf_config_download=allow_download
+    )
+    assert cache.pinned(model, "main") == sha_b
+    assert estimator.kv_bytes_per_token() == _UNKNOWN_DECODER_KV_BYTES
+    assert estimator._wrapper_config["image_processor_config"]["max_patches"] == 2
+    assert reads == [(sha_a, "config.json"), (sha_a, "preprocessor_config.json")]
 
 
 @pytest.mark.parametrize(
@@ -1340,13 +1776,13 @@ def test_naive_estimate_refuses_a_malformed_text_config_of_a_registered_wrapper(
 
 
 def test_the_parser_accepts_every_packaged_model_config():
-    from importlib import resources
+    from aisim_core.sdk.utils import _get_model_config_path, _parse_hf_config_json
 
-    from aisim_core.sdk.utils import _parse_hf_config_json
-
+    # AISim distributes no model configuration: Full CI restores the reviewed copies where the loader reads them.
+    require_private_configs()
     files = sorted(
         path
-        for path in resources.files("aisim_core").joinpath("model_configs").iterdir()
+        for path in _get_model_config_path().iterdir()
         if path.name.endswith("_config.json") and not path.name.endswith("_hf_quant_config.json")
     )
     refused = {}
@@ -1428,6 +1864,29 @@ def test_memory_preflight_refuses_an_invalid_known_config_and_reads_the_decoder_
     assert (out["source"], out["kv_size_per_token_bytes"]) == ("naive_fallback", _UNKNOWN_DECODER_KV_BYTES)
 
 
+def test_naive_fallback_cannot_hide_invalid_replayssm_flags(tmp_path, monkeypatch):
+    path = _write_config(tmp_path, _UNKNOWN_WRAPPER_CONFIG)
+    options = dict(
+        max_num_tokens=8192,
+        max_batch_size=32,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        gpu_memory_capacity_bytes_override=200 * _GIB,
+        allow_naive_fallback=True,
+    )
+    result = memory.estimate_kv_cache(path, "h200_sxm", "vllm", linear_attention_replayssm_spec=False, **options)
+    assert result["source"] == "naive_fallback"
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid ReplaySSM flag reached an estimator")
+
+    monkeypatch.setattr(memory.KVCacheEstimator, "from_request", unexpected)
+    monkeypatch.setattr(memory.NaiveKVCacheEstimator, "from_model_path", unexpected)
+    for flag in (0, None, ""):
+        with pytest.raises(ValueError, match="linear_attention_replayssm_spec must be a boolean"):
+            memory.estimate_kv_cache(path, "h200_sxm", "vllm", linear_attention_replayssm_spec=flag, **options)
+
+
 def test_naive_fallback_raises_without_config():
     # HF id that is neither local nor pre-cached, with download disabled -> no
     # config -> raise rather than guess with a placeholder constant.
@@ -1442,14 +1901,13 @@ def test_naive_fallback_raises_without_config():
         )
 
 
-def test_naive_fallback_raises_on_missing_weight_metadata(monkeypatch):
+def test_naive_fallback_raises_on_missing_weight_metadata(tmp_path):
     # Config present but lacking weight-estimate fields (no vocab_size /
     # intermediate_size) -> raise rather than fabricate a placeholder weight.
     raw = {k: v for k, v in _RAW_UNSUPPORTED.items() if k not in ("vocab_size", "intermediate_size")}
-    monkeypatch.setattr(memory.NaiveKVCacheEstimator, "_load_config", lambda *a, **k: raw)
     with pytest.raises(ValueError, match="weight-estimate fields"):
         _naive_estimate(
-            "foo/bar-unknown-arch",
+            _write_config(tmp_path, raw),
             tp_size=1,
             pp_size=1,
             gpu_memory_capacity_bytes_override=200 * _GIB,
@@ -1458,12 +1916,11 @@ def test_naive_fallback_raises_on_missing_weight_metadata(monkeypatch):
         )
 
 
-def test_naive_fallback_honors_reservation_param(monkeypatch):
+def test_naive_fallback_honors_reservation_param(tmp_path):
     # The reservation fraction is caller-adjustable (default 0.80); a 0.5 reserve
     # halves the post-weight KV budget. Uses a full synthetic config so the weight
     # estimate is available (no placeholder fallback any more).
     capacity = 200 * _GIB
-    monkeypatch.setattr(memory.NaiveKVCacheEstimator, "_load_config", lambda *a, **k: dict(_RAW_UNSUPPORTED))
     weight = float(
         memory.NaiveKVCacheEstimator(
             memory.NaiveKVCacheEstimator._geometry(dict(_RAW_UNSUPPORTED), None),
@@ -1474,7 +1931,7 @@ def test_naive_fallback_honors_reservation_param(monkeypatch):
     )
     post_weight = capacity - weight
     out = _naive_estimate(
-        "foo/bar-unknown-arch",
+        _write_config(tmp_path, _RAW_UNSUPPORTED),
         tp_size=1,
         pp_size=1,
         gpu_memory_capacity_bytes_override=capacity,
@@ -1516,14 +1973,13 @@ _RAW_HYBRID = {
 }
 
 
-def test_naive_fallback_hybrid_beats_linear_capacity(monkeypatch):
+def test_naive_fallback_hybrid_beats_linear_capacity(tmp_path):
     # With a large budget the token count runs well past the window, so the
     # window-capped curve fits strictly more tokens than dividing by the full
     # per-token rate would. kv_size_per_token_bytes (the reported seq=1 rate) is
     # unchanged -- only the capacity inversion is curve-aware.
-    monkeypatch.setattr(memory.NaiveKVCacheEstimator, "_load_config", lambda *a, **k: dict(_RAW_HYBRID))
     out = _naive_estimate(
-        "foo/swa-unknown-arch",
+        _write_config(tmp_path, _RAW_HYBRID),
         tp_size=1,
         pp_size=1,
         gpu_memory_capacity_bytes_override=200 * _GIB,
@@ -2167,7 +2623,7 @@ def _linear_attention_hybrids():
     return names
 
 
-def _sglang_hybrid_pool_bytes(name, tp_size, element_bytes, pp_size=1):
+def _sglang_hybrid_pool_bytes(name, tp_size, element_bytes, pp_size=1, backend="sglang"):
     """Per-rank bytes one token adds to SGLang's hybrid linear KV pool, from the raw HF config alone.
 
     ``get_cell_size_per_token`` (sglang v0.5.10 ``model_runner_kv_cache_mixin.py``; v0.5.23
@@ -2195,7 +2651,12 @@ def _sglang_hybrid_pool_bytes(name, tp_size, element_bytes, pp_size=1):
     if "linear_attn_config" in text:
         return layers * (text["kv_lora_rank"] + text["qk_rope_head_dim"]) * element_bytes
     heads = max(1, text["num_key_value_heads"] // tp_size)  # ModelConfig.get_num_kv_heads
-    return layers * heads * (text["head_dim"] + text["head_dim"]) * element_bytes
+    index_key = 0
+    if backend == "sglang" and "indexer_compress_ratio" in text:
+        # Qwen3.8-Flash-Next QSA: SGLang's QSATokenToKVPool also keeps a replicated BF16 compressed indexer
+        # key, one per indexer_compress_ratio tokens, on each full-attention layer (mem_cache/qsa_kv_pool.py).
+        index_key = text["indexer_kv_heads"] * text["indexer_head_dim"] * 2 // text["indexer_compress_ratio"]
+    return layers * (heads * (text["head_dim"] + text["head_dim"]) * element_bytes + index_key)
 
 
 @pytest.mark.parametrize("name", ["zai-org/GLM-5.3-Flash", "nvidia/GLM-5.3-Flash-NVFP4"])
@@ -2235,7 +2696,7 @@ def test_sparse_mla_linear_attention_naive_estimator_stays_refused_and_invalid_t
 
 
 def test_every_linear_attention_hybrid_is_covered_by_the_kv_oracle():
-    assert {
+    hybrids = {
         "Qwen/Qwen3.5-27B",
         "Qwen/Qwen3.5-35B-A3B",
         "Qwen/Qwen3.5-122B-A10B",
@@ -2243,14 +2704,15 @@ def test_every_linear_attention_hybrid_is_covered_by_the_kv_oracle():
         "Qwen/Qwen3.8-2.4T-A95B",
         "Qwen/Qwen3.8-2.4T-A95B-FP8",
         "moonshotai/Kimi-K3",
-    } <= set(_linear_attention_hybrids())
+    }
+    assert available_models(hybrids) <= set(_linear_attention_hybrids())
 
 
 @pytest.fixture
 def hybrid_checkpoint(tmp_path, name):
     from aisim_core.sdk.utils import _load_pre_downloaded_hf_config, _load_pre_downloaded_hf_quant_config
 
-    # The oracle reads bundled declarations, including configs outside DefaultHFModels.
+    # The oracle reads the restored declarations, including configs outside DefaultHFModels.
     # Price that exact checkpoint locally instead of querying a mutable Hugging Face main.
     model = _write_config(tmp_path, _load_pre_downloaded_hf_config(name))
     if (sidecar := _load_pre_downloaded_hf_quant_config(name)) is not None:
@@ -2269,7 +2731,7 @@ def test_linear_attention_hybrids_price_kv_for_their_full_attention_layers_only(
 
     assert estimate_kv_bytes_per_token(
         hybrid_checkpoint, tp_size=tp_size, pp_size=1, backend=backend, kvcache_quant_mode=kv_mode
-    ) == _sglang_hybrid_pool_bytes(name, tp_size, element_bytes)
+    ) == _sglang_hybrid_pool_bytes(name, tp_size, element_bytes, backend=backend)
 
 
 @pytest.mark.parametrize("pp_size", [2, 3, 4, 8])
@@ -2308,6 +2770,9 @@ def test_pipeline_stage_pricing_has_hand_derived_anchors():
         ("Qwen/Qwen3.5-122B-A10B", 12 * 2 * 2 * 256 * 2),
         ("Qwen/Qwen3.5-397B-A17B", 15 * 2 * 2 * 256 * 2),
         ("Qwen/Qwen3.8-2.4T-A95B", 23 * 2 * 4 * 256 * 2),
+        # Qwen3.8-Flash-Next on SGLang: 12 QSA layers of 2 KV heads, plus one BF16 indexer key of 128 values per
+        # 4 tokens on each.
+        ("Qwen/Qwen3.8-Flash-Next", 12 * (2 * 2 * 256 * 2 + 128 * 2 // 4)),
         # Kimi K3: 24 MLA layers of (512 latent + 64 rope) elements; the other 69 layers are KDA state.
         ("moonshotai/Kimi-K3", 24 * (512 + 64) * 2),
     ],
@@ -2318,6 +2783,34 @@ def test_linear_attention_hybrid_rates_match_the_hand_derived_values(name, per_t
     assert estimate_kv_bytes_per_token(hybrid_checkpoint, tp_size=1, pp_size=1, backend="sglang") == per_token_bytes
 
 
+@pytest.mark.parametrize("name", ["Qwen/Qwen3.8-Flash-Next"])
+@pytest.mark.parametrize(("indexer_dtype", "index_key_bytes"), [("bfloat16", 128 * 2 // 4), ("fp8_e4m3", 128 // 4)])
+@pytest.mark.parametrize(("kv_mode", "full_bytes"), [("bfloat16", 2 * 2 * 256 * 2), ("fp8", 2 * 2 * 256)])
+def test_qsa_rate_prices_the_indexer_dtype_of_the_sglang_model(
+    monkeypatch, name, hybrid_checkpoint, indexer_dtype, index_key_bytes, kv_mode, full_bytes
+):
+    """The estimator and the SGLang model read one QSA indexer dtype (``qwen4_exp_sglang.QSA_INDEXER_DTYPE``).
+
+    Each of the 12 QSA layers keeps one compressed indexer key of 128 values per 4 tokens, two bytes each in BF16
+    (SGLang's default) and one in FP8 (``--qsa-indexer-dtype fp8_e4m3``).
+    """
+    from aisim.capacity import estimate_kv_bytes_per_token
+    from aisim_core.sdk.common import KVCacheQuantMode
+    from aisim_core.sdk.config import ModelConfig
+    from aisim_core.sdk.models import get_model, qwen4_exp_sglang
+
+    monkeypatch.setattr(qwen4_exp_sglang, "QSA_INDEXER_DTYPE", indexer_dtype)
+    expected = 12 * (full_bytes + index_key_bytes)
+    estimate = estimate_kv_bytes_per_token(
+        hybrid_checkpoint, tp_size=1, pp_size=1, backend="sglang", kvcache_quant_mode=kv_mode
+    )
+    assert estimate == expected
+    config = ModelConfig(tp_size=1, moe_tp_size=1, moe_ep_size=1, kvcache_quant_mode=KVCacheQuantMode[kv_mode])
+    model = get_model(hybrid_checkpoint, config, "sglang")
+    assert model._qsa_indexer_dtype == indexer_dtype
+    assert model._qsa_kv_bytes_per_token() == expected
+
+
 @pytest.mark.parametrize("tp_size", [1, 4])
 @pytest.mark.parametrize(
     "name",
@@ -2325,8 +2818,8 @@ def test_linear_attention_hybrid_rates_match_the_hand_derived_values(name, per_t
 )
 def test_linear_attention_hybrid_rate_matches_the_native_model_cache_accounting(name, tp_size):
     from aisim.capacity import estimate_kv_bytes_per_token
-    from aisim.sdk import common
-    from aisim.sdk import config as sdk_config
+    from aisim_core.sdk import common
+    from aisim_core.sdk import config as sdk_config
     from aisim_core.sdk import models as core_models
 
     config = sdk_config.ModelConfig(
@@ -4802,6 +5295,47 @@ def test_naive_generator_resolves_mxfp8_on_its_target(tmp_path):
         _estimate_model_weight_bytes(model, backend_version="0.32.0")
 
 
+@pytest.mark.parametrize("ambient_sm", [75, 90])
+@pytest.mark.parametrize("selected_sm", [75, 90])
+@pytest.mark.parametrize("model_source", ["local", "loaded"])
+def test_naive_generator_frozen_hardware_controls_raw_config_dtype(
+    tmp_path, monkeypatch, ambient_sm, selected_sm, model_source
+):
+    from aisim.generator import naive
+    from aisim_core.sdk import perf_database
+
+    doc = _synthetic_multimodal_w8()
+    doc.update(torch_dtype="float32", quantization_config={"quant_method": "modelopt_mxfp8"})
+    model = _write_config(tmp_path, doc)
+    hardware = tmp_path / "hardware"
+    hardware.mkdir()
+    (hardware / "h100_sxm.yaml").write_text(
+        f"gpu: {{mem_capacity: {80 << 30}, sm_version: {ambient_sm}}}\nnode: {{num_gpus_per_node: 8}}\n"
+    )
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(hardware)])
+    spec = {"gpu": {"mem_capacity": 80 << 30, "sm_version": selected_sm}, "node": {"num_gpus_per_node": 8}}
+    if model_source == "loaded":
+        model = "synthetic/already-loaded"
+        monkeypatch.setattr(naive, "_load_model_config_from_model_path", lambda _: doc)
+    if selected_sm == 75:
+        with pytest.raises(RuntimeError, match="MXFP8 requires bfloat16"):
+            naive.build_naive_generator_params(model, 8, "h100_sxm", "vllm", backend_version="0.32.0", system_spec=spec)
+    else:
+        params = naive.build_naive_generator_params(
+            model, 8, "h100_sxm", "vllm", backend_version="0.32.0", system_spec=spec
+        )
+        assert params["params"]["agg"]["tensor_parallel_size"] == 1
+        # The fixed hardware must select the same independent estimator result
+        # even when the ambient root would reject the checkpoint's dtype.
+        expected = NaiveKVCacheEstimator.from_hf_config(
+            doc, tp_size=1, pp_size=1, backend_version="0.32.0", system_spec=spec
+        )
+        assert (
+            naive._estimate_model_weight_bytes(model, backend_version="0.32.0", system="h100_sxm", system_spec=spec)
+            == expected.weight_bytes()
+        )
+
+
 def test_profiling_weight_estimate_receives_the_target_system(mocker):
     from aisim.generator import enumerate as profiling
 
@@ -7182,14 +7716,13 @@ def test_gpt_oss_layout_must_support_its_reported_retention(tmp_path, wrapped, c
 # --------------------------------------------------------------------------- #
 
 
-def test_estimate_kv_cache_falls_back_when_breakdown_raises(monkeypatch):
+def test_estimate_kv_cache_falls_back_when_breakdown_raises(monkeypatch, tmp_path):
     def _boom(*args, **kwargs):
         raise RuntimeError("perf DB not available")
 
     monkeypatch.setattr(memory.KVCacheEstimator, "from_request", classmethod(_boom))
-    monkeypatch.setattr(memory.NaiveKVCacheEstimator, "_load_config", lambda *a, **k: dict(_RAW_UNSUPPORTED))
     out = memory.estimate_kv_cache(
-        "foo/bar-unknown-arch",
+        _write_config(tmp_path, _RAW_UNSUPPORTED),
         "h200_sxm",
         "trtllm",
         max_num_tokens=8192,
@@ -7227,7 +7760,7 @@ def test_estimate_kv_cache_rejects_malformed_context_parallel_sizes_before_any_b
         )
 
 
-def test_estimate_kv_cache_never_falls_back_after_a_context_parallel_capability_rejection(monkeypatch):
+def test_estimate_kv_cache_never_falls_back_after_a_context_parallel_capability_rejection(monkeypatch, tmp_path):
     # get_model rejects dcp/cp>1 for families without the sharded path with
     # NotImplementedError; the naive estimator knows neither knob, so falling
     # back would silently return an unstriped capacity for a striped request.
@@ -7235,10 +7768,10 @@ def test_estimate_kv_cache_never_falls_back_after_a_context_parallel_capability_
         raise NotImplementedError("Decode context parallelism (dcp_size=2) is not supported")
 
     monkeypatch.setattr(memory.KVCacheEstimator, "from_request", classmethod(_unsupported))
-    monkeypatch.setattr(memory.NaiveKVCacheEstimator, "_load_config", lambda *a, **k: dict(_RAW_UNSUPPORTED))
+    model = _write_config(tmp_path, _RAW_UNSUPPORTED)
     with pytest.raises(ValueError, match="context parallelism is not supported"):
         memory.estimate_kv_cache(
-            "foo/bar-unknown-arch",
+            model,
             "h200_sxm",
             "vllm",
             max_num_tokens=8192,
@@ -7251,7 +7784,7 @@ def test_estimate_kv_cache_never_falls_back_after_a_context_parallel_capability_
         )
     # Without a CP knob the same rejection keeps the documented naive fallback.
     out = memory.estimate_kv_cache(
-        "foo/bar-unknown-arch",
+        model,
         "h200_sxm",
         "vllm",
         max_num_tokens=8192,
@@ -7470,12 +8003,12 @@ def test_cuda_graph_reservation_preserves_exact_integer_in_native_breakdown(monk
     assert out["memory_breakdown"]["cuda_graph_reserved_bytes"] == max_exact
 
 
-def test_cuda_graph_reservation_reduces_naive_fallback_without_breakdown(monkeypatch):
+def test_cuda_graph_reservation_reduces_naive_fallback_without_breakdown(monkeypatch, tmp_path):
     def _boom(*args, **kwargs):
         raise RuntimeError("perf DB not available")
 
     monkeypatch.setattr(memory.KVCacheEstimator, "from_request", classmethod(_boom))
-    monkeypatch.setattr(memory.NaiveKVCacheEstimator, "_load_config", lambda *a, **k: dict(_RAW_UNSUPPORTED))
+    model = _write_config(tmp_path, _RAW_UNSUPPORTED)
     common = {
         "max_num_tokens": 8192,
         "max_batch_size": 256,
@@ -7485,9 +8018,9 @@ def test_cuda_graph_reservation_reduces_naive_fallback_without_breakdown(monkeyp
         "allow_naive_fallback": True,
     }
 
-    baseline = memory.estimate_kv_cache("foo/bar-unknown-arch", "h200_sxm", "trtllm", **common)
+    baseline = memory.estimate_kv_cache(model, "h200_sxm", "trtllm", **common)
     reserved = memory.estimate_kv_cache(
-        "foo/bar-unknown-arch",
+        model,
         "h200_sxm",
         "trtllm",
         cuda_graph_reserved_bytes=8 * _GIB,
@@ -7534,14 +8067,13 @@ def test_tolerance_applied_to_native_estimate(monkeypatch):
     assert out["total_kv_size_bytes"] == int((141.0 * _GIB - 60.0 * _GIB) * 0.9)
 
 
-def test_tolerance_applied_to_naive_fallback(monkeypatch):
+def test_tolerance_applied_to_naive_fallback(monkeypatch, tmp_path):
     def _boom(*args, **kwargs):
         raise RuntimeError("perf DB not available")
 
     monkeypatch.setattr(memory.KVCacheEstimator, "from_request", classmethod(_boom))
-    monkeypatch.setattr(memory.NaiveKVCacheEstimator, "_load_config", lambda *a, **k: dict(_RAW_UNSUPPORTED))
     out = memory.estimate_kv_cache(
-        "foo/bar-unknown-arch",
+        _write_config(tmp_path, _RAW_UNSUPPORTED),
         "h200_sxm",
         "trtllm",
         max_num_tokens=8192,
@@ -7679,3 +8211,35 @@ def test_breakdown_charges_a_colocated_encoder_and_reserved_bytes(monkeypatch):
     assert plain_estimate["total_kv_size_bytes"] - reserved_estimate["total_kv_size_bytes"] == 100 << 20
     assert plain_estimate["memory_breakdown"]["reserved_bytes"] == 0
     assert reserved_estimate["memory_breakdown"]["reserved_bytes"] == 100 << 20
+
+
+@pytest.mark.parametrize(("backend", "graph_backend"), [("sglang", "bogus"), ("vllm", "breakable")])
+def test_prefill_graph_backend_never_takes_the_naive_fallback(tmp_path, backend, graph_backend):
+    # An invalid value, or one the backend has no flag for, is invalid configuration: it fails
+    # instead of returning a config-only estimate that drops it.
+    checkpoint = _write_config(
+        tmp_path,
+        {
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "hidden_size": 4096,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "num_hidden_layers": 32,
+            "intermediate_size": 14336,
+            "vocab_size": 128256,
+            "max_position_embeddings": 8192,
+            "torch_dtype": "bfloat16",
+        },
+    )
+    options = dict(
+        max_num_tokens=8192,
+        max_batch_size=64,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        gpu_memory_capacity_bytes_override=80 * _GIB,
+        allow_naive_fallback=True,
+    )
+    with pytest.raises(ValueError):
+        memory.estimate_kv_cache(checkpoint, "h200_sxm", backend, **options, cuda_graph_backend_prefill=graph_backend)
+    assert memory.estimate_kv_cache(checkpoint, "h200_sxm", backend, **options)["source"] == "native"

@@ -30,6 +30,12 @@ With no pin the whole step is a no-op and behavior is unchanged. Credentials are
 the standard Hugging Face ones (``HF_TOKEN`` / ``hf auth login``); this
 module accepts, stores and prints no token.
 
+An FPM-only pin does not compose or fetch the default operation dataset, even online. Staging overlays operation
+tables and lookup policies only from explicit configuration roots, SDK overrides or the environment root, with
+packaged hardware and policies last. To retain op-level selection/fallback, include an op-latency pin or explicitly
+name an operation-data root (``systems_paths: [default]`` opts into the default dataset). Without those inputs,
+``auto`` can select FPM instead of op-level; explicit FPM with fallback denied needs no operation tables.
+
 Environment (read by :func:`pin_from_environment`): ``AISIM_DATASET=<repo>@<revision>``
 (use a full commit SHA for offline reuse), ``AISIM_DATA_LOCAL``, ``AISIM_DATA_CATEGORIES``
 (default ``op-latency``), ``AISIM_DATA_CONFIGURATION``, ``AISIM_DATA_MAX_BYTES``,
@@ -57,7 +63,7 @@ import yaml
 from pydantic import ValidationError
 
 from aisim_core.data import CategoryIndex, DatasetIndex, Entry, _file, _verify
-from aisim_core.data.config import config_path, load_config, resolve_source
+from aisim_core.data.config import config_path, dataset_categories, load_config, operation_dataset, resolve_source
 from aisim_core.data.fetch import (
     DATASET_INDEX_PATH,
     BudgetExceededError,
@@ -200,10 +206,25 @@ class EnsuredData:
 def pin_from_environment(env: Mapping[str, str] | None = None) -> DataPin | None:
     """Build a pin from ``AISIM_DATA*`` variables, else the source saved by ``aisim init``.
 
-    ``None`` when neither names a source (the shipped default applies).
+    ``None`` leaves source selection to the default systems root.
     """
     env = os.environ if env is None else env
-    spec, local = env.get("AISIM_DATASET"), env.get("AISIM_DATA_LOCAL")
+    categories = dataset_categories(env)
+    local = env.get("AISIM_DATA_LOCAL")
+    spec = env.get("AISIM_DATASET")
+    if "op-latency" in categories:
+        operation = operation_dataset(env)  # Check conflicting remote selectors even for local runs.
+        operation_local = env.get("AISIM_OP_LATENCY_LOCAL")
+        if not local and not spec and (operation or operation_local):
+            if any(c != "op-latency" for c in categories):
+                raise ValueError(
+                    "Operation-only sources cannot select other categories; set AISIM_DATASET for multiple categories "
+                    "or use AISIM_DATA_LOCAL"
+                )
+            # The default systems root composes this directory without a remote pin.
+            if operation_local:
+                return None
+            spec = operation
     from_saved = False
     if not spec and not local:
         saved = load_config(config_path(env))  # a corrupt saved config raises ConfigError
@@ -218,8 +239,6 @@ def pin_from_environment(env: Mapping[str, str] | None = None) -> DataPin | None
             raise ValueError("AISIM_DATASET must be <owner>/<name>@<revision>")
         # Keep the requested name until transport setup: the successor's path mapping must survive resolution.
     kwargs: dict[str, Any] = {}
-    if env.get("AISIM_DATA_CATEGORIES"):
-        kwargs["categories"] = tuple(c.strip() for c in env["AISIM_DATA_CATEGORIES"].split(",") if c.strip())
     if env.get("AISIM_DATA_MAX_BYTES"):
         kwargs["max_bytes"] = int(env["AISIM_DATA_MAX_BYTES"])
     if env.get("AISIM_DATA_CACHE"):
@@ -228,6 +247,7 @@ def pin_from_environment(env: Mapping[str, str] | None = None) -> DataPin | None
         repo=repo,
         revision=revision,
         local_root=Path(local) if local else None,
+        categories=categories,
         configuration_id=env.get("AISIM_DATA_CONFIGURATION") or None,
         offline=env.get("AISIM_DATA_OFFLINE", "").lower() in {"1", "true", "yes"},
         saved_source=from_saved,
@@ -480,7 +500,12 @@ def _resolve_backend_version(out: EnsuredData, pin: DataPin, transport: Transpor
     if not system or not backend:
         return  # nothing to select; the category selection reports the missing field
     index, query_versions = _version_policy(pin, transport, out)
-    versions = {(e.identity.hardware, e.identity.framework, e.identity.framework_version) for e in index.entries}
+    # An isolated calibration's catalog suffix is not a queryable backend version.
+    versions = {
+        (e.identity.hardware, e.identity.framework, e.identity.framework_version)
+        for e in index.entries
+        if not e.identity.effective_settings.get("operator_profile")
+    }
     out.config["backend_version"] = _slot_version(system, backend, requested, versions, query_versions)
 
 
@@ -987,10 +1012,26 @@ def _load(
             # the same inputs, not a different user root, so it must not key this materialization or shadow it.
             # With an op-latency pin the pinned root is the only source: no active root may fill a missing family.
             config = _drop_generated_roots(_drop_generated_library_path(config))
+            sources = list(config.get("systems_paths") or ())
+            if not isolate_roots:
+                from aisim_core.sdk.perf_database import explicit_systems_paths
+
+                # FPM-only pins must work on a cold offline cache. Overlay only intentionally configured op-data
+                # sources; an earlier default-dataset lookup must not silently add operation tables or policies.
+                active = explicit_systems_paths()
+                env_root = os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
+                if active is None and env_root is not None and not env_root.strip():
+                    raise ValueError("systems_paths entries must be nonempty strings")
+                # Environment roots are literal paths, unlike the SDK's
+                # opt-in `default` token. Normalize before staging expands it.
+                sources.extend(
+                    active
+                    if active is not None
+                    else ([os.path.abspath(os.path.expanduser(env_root))] if env_root is not None else [])
+                )
+                sources.append(os.fspath(PACKAGED_SYSTEMS_DIR))
             roots = tuple(
-                str(p)
-                for p in _stageable_roots(config.get("systems_paths"), output_dir, include_active=not isolate_roots)
-                if not _is_generated_root(p)
+                str(p) for p in _stageable_roots(sources, output_dir, include_active=False) if not _is_generated_root(p)
             )
             # The key covers the ordered roots and the copies and links the build would make, so a definition edited in
             # place, or a table that now resolves to another root, gets its own directory rather than replacing the
@@ -1195,6 +1236,8 @@ def _shared_layer_sources(
         identity = entry.identity
         if entry.configuration_id in chosen or identity.hardware != system:
             continue
+        if identity.effective_settings.get("operator_profile"):
+            continue  # Profile-specific measurements cannot fill gaps in the default database.
         earlier = identity.framework == backend and _version_sort_tuple(
             identity.framework_version
         ) < _version_sort_tuple(version)

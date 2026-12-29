@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.private_configs import require_model_config
+
 pytestmark = pytest.mark.unit
 
 COMPONENTS = Path(__file__).resolve().parents[4] / "collector" / "opharness" / "components"
@@ -329,6 +331,7 @@ def test_golden_render_is_the_generators_naive_render_of_the_run(
     parameters the render started from. Both legacy model flags must override the driver's repo
     with the local config. The fpm target refuses to render without the
     --benchmark-mode override, so cli_extra_args that do not reach the generator fail here too."""
+    require_model_config("Qwen/Qwen3-32B")  # a child process loads it
     import yaml
 
     import aisim
@@ -409,7 +412,6 @@ def test_golden_render_refuses_a_cold_offline_cache(pd, monkeypatch, tmp_path):
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty-cache"))
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
-    monkeypatch.delenv("AISIM_OP_LATENCY_DATASET", raising=False)
     run = {"repo": "Qwen/Qwen3-32B", "tp": 2, "system": "l40s", "backend": "sglang", "version": "0.5.21"}
     cdir = pd.campaign_dir("offline")
     monkeypatch.setattr(pd, "_RENDERED", {})
@@ -431,6 +433,7 @@ def test_golden_render_refuses_a_cold_offline_cache(pd, monkeypatch, tmp_path):
 )
 def test_golden_render_accepts_legacy_overlay_flags(pd, monkeypatch, flags):
     """Custom overlays with legacy no-op flags must still prepare a serving probe."""
+    require_model_config("Qwen/Qwen3-32B")  # a child process loads it
     import aisim
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 

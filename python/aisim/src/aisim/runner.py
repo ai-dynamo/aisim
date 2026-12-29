@@ -24,6 +24,7 @@ from aisim_core._native import (
     validate_afd_attention_tp,
     validate_afd_routing_location,
 )
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
 
 from .capacity import materialize_aic_num_gpu_blocks, reject_pipeline_parallelism, resolve_model_context_length
@@ -85,8 +86,10 @@ _RUNTIME_TRAFFIC_FIELDS = frozenset(
         "agentic_lanes",
         "agentic_snapshot",
         "agentic_warmup",
+        "agentic_warmup_requests_per_lane",
         "agentic_warmup_policy",
         "agentic_profile",
+        "ignore_trace_delays",
     }
 )
 
@@ -109,6 +112,11 @@ _AIC_TIMING_FIELD_ALIASES = {
     "fpm_parquet_path": ("fpm_parquet_path", "aic_fpm_parquet_path"),
     "moe_backend": ("aic_moe_backend",),
     "moe_kernel_source": ("moe_kernel_source", "aic_moe_kernel_source"),
+    "linear_attention_prefill_backend": ("linear_attention_prefill_backend", "aic_linear_attention_prefill_backend"),
+    "linear_attention_decode_backend": ("linear_attention_decode_backend", "aic_linear_attention_decode_backend"),
+    "linear_attention_verify_backend": ("linear_attention_verify_backend", "aic_linear_attention_verify_backend"),
+    "linear_attention_replayssm_spec": ("linear_attention_replayssm_spec", "aic_linear_attention_replayssm_spec"),
+    "cuda_graph_backend_prefill": ("cuda_graph_backend_prefill", "aic_cuda_graph_backend_prefill"),
     "attention_backend": ("aic_attention_backend",),
     "enable_eplb": ("aic_enable_eplb",),
     "wideep_num_slots": ("aic_wideep_num_slots",),
@@ -119,6 +127,16 @@ _AIC_TIMING_FIELD_ALIASES = {
 }
 
 _AIC_FORWARD_MODELS = frozenset({"op_level", "fpm"})
+# Optional kernel selectors whose explicit null aliases mean "unset".
+_OPTIONAL_AIC_SELECTORS = frozenset(
+    {
+        "moe_kernel_source",
+        "linear_attention_prefill_backend",
+        "linear_attention_decode_backend",
+        "linear_attention_verify_backend",
+        "cuda_graph_backend_prefill",
+    }
+)
 
 
 class RunnerUnavailableError(RuntimeError):
@@ -175,12 +193,18 @@ class EngineReplayRunnerFactory:
             supports_kvcr_g3=True,
             supported_engine_model_controls=ENGINE_MODEL_CONTROL_FIELDS,
             supports_state_cache=True,
+            uses_compiler_state_cache_estimate=True,
             supports_grouped_kv_cache=True,
             supports_tokenization=True,
             supports_detokenization=True,
             supports_telemetry=True,
             supports_scheduler_launch=True,
+            supports_sglang_overlap_output_release=True,
             supports_sglang_host_loop=True,
+            # An online run is the same replay paced by the wall clock.
+            supported_execution_modes=("offline", "online"),
+            supports_kv_connector=True,
+            supports_session_affinity=True,
             supported_trace_formats=(
                 "mooncake",
                 "mooncake-delta",
@@ -192,13 +216,22 @@ class EngineReplayRunnerFactory:
             supports_agentic_lanes=True,
             supports_agentic_snapshots=True,
             supports_agentic_warmup=True,
+            supports_agentic_warmup_requests_per_lane=True,
+            supports_ignore_trace_delays=True,
             supports_agentic_live_warmup=True,
             supports_agentic_primers_only=True,
             supports_weka_client=True,
             supports_weka_chat_template=True,
             supports_agentic_profile=True,
             supported_agentic_topologies=("agg", "disagg"),
-            supported_agentic_backends=("vllm", "sglang"),
+            supported_agentic_backends=("vllm", "sglang", "trtllm"),
+            supported_agentic_backend_topologies=(
+                ("vllm", "agg"),
+                ("vllm", "disagg"),
+                ("sglang", "agg"),
+                ("sglang", "disagg"),
+                ("trtllm", "agg"),
+            ),
             supports_agentic_host_offload=True,
             supports_agentic_speculative_decoding=True,
             agentic_qualification="functional_only",
@@ -372,6 +405,10 @@ class EngineReplayRunner:
             if "spec" not in execution_spec:
                 execution_spec = {"spec": execution_spec}
             execution_spec["spec"]["encoder"] = _native_encoder_spec(encoder, spec.backend_deployment)
+        if spec.execution_mode == "online":
+            if "spec" not in execution_spec:
+                execution_spec = {"spec": execution_spec}
+            execution_spec["wall_clock"] = True
         if output_requirements.capture_performance_diagnostics:
             if "spec" not in execution_spec:
                 execution_spec = {"spec": execution_spec}
@@ -668,8 +705,8 @@ def _materialize_afd_engine_role(
     raw_nextn = _pop_matching_aliases(dict(raw), "nextn", ("aic_nextn", "nextn"), None)
     if raw_nextn is not None and metadata.get("nextn") is not None and raw_nextn != metadata["nextn"]:
         raise ValueError("AFD nextn conflicts with performance model metadata")
-    if raw_nextn is not None and (type(raw_nextn) is not int or not 0 <= raw_nextn <= 5):
-        raise ValueError("AFD aic_nextn must be an integer in 0..=5")
+    if raw_nextn is not None and (type(raw_nextn) is not int or not 0 <= raw_nextn <= MAX_DRAFT_TOKENS):
+        raise ValueError(f"AFD aic_nextn must be an integer in 0..={MAX_DRAFT_TOKENS}")
     nextn = raw_nextn if raw_nextn is not None else int(metadata.get("nextn") or 0)
     context_length = metadata.get("context_length")
     if raw.get("max_model_len") is not None:
@@ -709,15 +746,25 @@ def _materialize_afd_engine_role(
     # SGLang reserves one request position and five admission positions, then
     # rejects prompts at the input limit. Decode reserves two positions beyond
     # prompt + output. Prefill hands off after its first output token, so only
-    # aggregated/decode roles need room for the full output. This also sizes KV.
+    # aggregated/decode roles need room for the full output. An explicit window
+    # also sizes KV; Rust derives an omitted scheduler limit independently.
     # Variable-length traffic uses runtime admission instead of this fixed bound.
-    declared_window = int(context_length or 0)
+    # Public predictions retain their model ceiling even when their KV window
+    # is omitted. Native specs without that metadata keep runtime admission.
+    default_context_length = metadata.get("default_context_length")
+    if default_context_length is not None:
+        default_context_length = _positive_int(default_context_length, "default_context_length")
+    declared_window = int(context_length or default_context_length or 0)
     required_window = {"prefill": isl + 7, "decode": isl + osl + 2, "aggregated": max(isl + 7, isl + osl + 2)}[role]
     if declared_window and not variable_length_traffic and declared_window < required_window:
         requirement = {"prefill": "isl+7", "decode": "isl+osl+2", "aggregated": "max(isl+7, isl+osl+2)"}[role]
+        remedy = (
+            "Reduce the workload to fit the model's maximum context length."
+            if context_length is None
+            else f"Raise context_length to at least {required_window}, or use 'max'."
+        )
         raise InvalidRunnerError(
-            f"AFD {role} context_length={declared_window} cannot hold {requirement}={required_window}. "
-            f"Raise context_length to at least {required_window}, or use 'max'."
+            f"AFD {role} context_length={declared_window} cannot hold {requirement}={required_window}. {remedy}"
         )
     # Continuous-batching scheduler derivation (SglangCore injection):
     # - max_num_seqs mirrors the pool's in-flight capacity
@@ -725,8 +772,8 @@ def _materialize_afd_engine_role(
     # - num_gpu_blocks is intentionally NOT set: the native provider derives
     #   the rank's KV capacity from the per-pool memory gate's A-pool budget
     #   at construction, so runtime retraction reflects physical OOM;
-    # - chunked_prefill_size / max_prefill_tokens default to the prompt window
-    #   so every prompt pre-fills in a single pass; an explicit
+    # - chunked_prefill_size / max_prefill_tokens default to the declared or
+    #   public model window, independently of workload-sized KV; an explicit
     #   afd.chunked_prefill_size smaller than the prompt enables SGLang's
     #   native chunked prefill — each chunk pass is priced at its actual
     #   (chunk tokens, prefix) geometry by the provider, never a full frozen
@@ -755,7 +802,7 @@ def _materialize_afd_engine_role(
         if topology.get("chunked_prefill_size") is not None
         else None
     )
-    prompt_window = explicit_chunk or int(context_length or 0) or isl
+    prompt_window = explicit_chunk or int(context_length or default_context_length or 0) or isl
     if "max_num_batched_tokens" in raw:
         prompt_window = _positive_int(raw["max_num_batched_tokens"], "max_num_batched_tokens")
         if explicit_chunk is not None and explicit_chunk != prompt_window:
@@ -765,8 +812,8 @@ def _materialize_afd_engine_role(
         "afd": afd_config,
         "max_num_seqs": max_num_seqs,
         "block_size": block_size,
-        # Preserve the declaration. Rust derives the scheduler's isl+osl cap
-        # separately so a reload retains phase-specific memory reservations.
+        # Preserve the declaration. Rust derives the role's scheduler headroom
+        # separately so a reload retains workload-sized memory reservations.
         "max_model_len": context_length,
         "sglang": {
             "chunked_prefill_size": prompt_window,
@@ -810,8 +857,8 @@ def _materialize_afd_engine_role(
         # accepted tokens is built by the scheduling core from the RANK
         # config's aic_nextn — without it the decode passes silently emit one
         # token per pass.
-        if nextn > 5:
-            raise InvalidRunnerError(f"AFD aic_nextn must be in 1..=5, got {nextn}")
+        if nextn > MAX_DRAFT_TOKENS:
+            raise InvalidRunnerError(f"AFD aic_nextn must be in 1..={MAX_DRAFT_TOKENS}, got {nextn}")
         nextn_accepted = _pop_matching_aliases(
             dict(raw), "nextn_accepted", ("aic_nextn_accepted", "nextn_accepted"), metadata.get("nextn_accepted")
         )
@@ -1146,7 +1193,7 @@ def _configured_in_flight_cap(spec: ReplaySpec) -> int | None:
 def _pop_aic_timing_overrides(rank: dict[str, JSONValue], role: str) -> dict[str, JSONValue]:
     aic_timing_overrides: dict[str, JSONValue] = {}
     for target, aliases in _AIC_TIMING_FIELD_ALIASES.items():
-        if target == "moe_kernel_source":
+        if target in _OPTIONAL_AIC_SELECTORS:
             for alias in aliases:
                 if rank.get(alias) is None:
                     rank.pop(alias, None)
@@ -1163,7 +1210,13 @@ def _pop_aic_timing_overrides(rank: dict[str, JSONValue], role: str) -> dict[str
             from aisim_core.sdk.fpm_profile import load_fpm_profile
 
             value = load_fpm_profile(value).model_dump(mode="json")
-        elif target in {"enable_eplb", "decoder_replay", "enable_shared_layer", "strict_provenance"}:
+        elif target in {
+            "enable_eplb",
+            "decoder_replay",
+            "enable_shared_layer",
+            "strict_provenance",
+            "linear_attention_replayssm_spec",
+        }:
             if not isinstance(value, bool):
                 raise ValueError(f"engine provider {role} {target} must be a boolean")
         elif not isinstance(value, str) or not value:
@@ -1800,11 +1853,9 @@ def _materialize_engine_role(
     canonical_kind = canonical_speculation.get("kind") if isinstance(canonical_speculation, Mapping) else None
     speculation = None
     if speculation_raw is not None:
-        from pydantic import TypeAdapter
+        from .config.engine import SPECULATION_ADAPTER, NgramSpeculationConfig
 
-        from .config.engine import NgramSpeculationConfig, SpeculationConfig
-
-        speculation = TypeAdapter(SpeculationConfig).validate_python(speculation_raw)
+        speculation = SPECULATION_ADAPTER.validate_python(speculation_raw)
         if any(
             rank.get(key) is not None
             for key in (
@@ -1820,12 +1871,12 @@ def _materialize_engine_role(
         ):
             raise ValueError("speculation cannot be combined with legacy speculative decoding fields")
         rank["aic_nextn"] = speculation.num_speculative_tokens
-        if isinstance(speculation, NgramSpeculationConfig):
+        if speculation.acceptance_rates is not None:
             rank["aic_nextn_accept_rates"] = ",".join(str(rate) for rate in speculation.acceptance_rates)
         else:
             rank["aic_nextn_accepted"] = speculation.expected_accepted_tokens
-            if speculation.disable_eagle_block_drop:
-                rank["disable_eagle_block_drop"] = True
+        if not isinstance(speculation, NgramSpeculationConfig) and speculation.disable_eagle_block_drop:
+            rank["disable_eagle_block_drop"] = True
         rank["aic_mtp_seed"] = speculation.seed
 
     kind = speculation.kind if speculation is not None else canonical_kind
@@ -1886,8 +1937,8 @@ def _materialize_engine_role(
     nextn = _pop_alias(rank, "aic_nextn", ("aic_nextn", "nextn"))
     if nextn is not None:
         nextn = _positive_int(nextn, f"engine provider {role} aic_nextn")
-        if nextn > 5:
-            raise ValueError(f"engine provider {role} aic_nextn must be in 1..=5")
+        if nextn > MAX_DRAFT_TOKENS:
+            raise ValueError(f"engine provider {role} aic_nextn must be in 1..={MAX_DRAFT_TOKENS}")
         rank["aic_nextn"] = nextn
 
     accept_rates = _pop_alias(

@@ -90,3 +90,13 @@ SGLang uses `EngineConfig::prefill_decode_interval` to block prefill for N
 scheduler rounds after a group-wide EXTEND. Its default is zero and its semantics
 are separate from vLLM's cadence; see the
 [SGLang configuration and scope](../../docs/replay/engine/workers.md#sglang-prefilldecode-interval).
+`SglangConfig::scheduler_recv_interval` models SGLang's
+`--scheduler-recv-interval`: above its default of one, arrivals wait in the
+scheduler's socket until the weighted iteration count reaches the interval; see
+[SGLang receive interval](../../docs/replay/engine/workers.md#sglang-receive-interval).
+`SglangConfig::overlap_output_release` holds an aggregated SGLang rank's outputs,
+first tokens included, until its overlap loop would process the pass's result,
+after the next batch has run, and a finished request keeps its slot and KV
+until that batch is formed. The rank releases the outputs through the same
+`take_due_emissions` path as vLLM `launch`; unset keeps them at the pass end.
+See [SGLang overlap-loop output release](../../docs/replay/engine/workers.md#sglang-overlap-output-release).

@@ -46,6 +46,11 @@ def build_model_config(
     wideep_num_slots: int | None = None,
     *,
     moe_kernel_source: str | None = None,
+    linear_attention_prefill_backend: str | None = None,
+    linear_attention_decode_backend: str | None = None,
+    linear_attention_verify_backend: str | None = None,
+    linear_attention_replayssm_spec: bool = False,
+    cuda_graph_backend_prefill: str | None = None,
     cp_size: int = 1,
     dcp_size: int | None = None,
     fpm_fmha_quant_mode: str | None = None,
@@ -78,6 +83,11 @@ def build_model_config(
         enable_eplb=enable_eplb,
         wideep_num_slots=wideep_num_slots,
         moe_kernel_source=moe_kernel_source,
+        linear_attention_prefill_backend=linear_attention_prefill_backend,
+        linear_attention_decode_backend=linear_attention_decode_backend,
+        linear_attention_verify_backend=linear_attention_verify_backend,
+        linear_attention_replayssm_spec=linear_attention_replayssm_spec,
+        cuda_graph_backend_prefill=cuda_graph_backend_prefill,
         speculation=speculation,
     )
 
@@ -136,6 +146,12 @@ def resolve_nextn_auto(model_path: str) -> int:
     text sub-config when applicable); absent or 0 means the checkpoint ships no
     MTP layers and MTP stays disabled. The checkpoint is the single source of
     truth -- there is no model-family fallback.
+
+    ``mtp_num_hidden_layers`` is the second accepted spelling: Qwen3.8-Flash-Next
+    and its successors describe the draft stack that way while still shipping a
+    ``mtp`` sub-config. Both keys mean "number of native MTP draft layers", so
+    reading only the first would silently resolve ``auto`` to 0 and disable MTP.
+    When both are present they must agree.
     """
     # Local import: utils pulls in the perf-database layer, which config
     # builders must not depend on at import time.
@@ -148,7 +164,14 @@ def resolve_nextn_auto(model_path: str) -> int:
     raw = info.get("raw_config", {})
     text_key = MULTIMODAL_TEXT_CONFIG_KEY.get(info["architecture"])
     cfg = raw[text_key] if text_key and text_key in raw else raw
-    return int(cfg.get("num_nextn_predict_layers") or 0)
+    legacy = int(cfg.get("num_nextn_predict_layers") or 0)
+    nested = int(cfg.get("mtp_num_hidden_layers") or 0)
+    if legacy and nested and legacy != nested:
+        raise ValueError(
+            f"Conflicting MTP draft depth in {model_path!r}: "
+            f"num_nextn_predict_layers={legacy}, mtp_num_hidden_layers={nested}"
+        )
+    return legacy or nested
 
 
 def resolve_dspark_nextn(model_path: str) -> int | None:

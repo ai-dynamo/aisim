@@ -11,7 +11,7 @@ from typing import Any
 
 from ..capacity import estimate_kv_bytes_per_token, materialize_aic_num_gpu_blocks
 from ..config.common import ENGINE_MODEL_CONTROL_FIELDS, is_active_engine_model_control, omit_inactive_moe_controls
-from ..config.engine import NgramSpeculationConfig, resolve_block_size
+from ..config.engine import PREFILL_INTERVAL_FIELDS, SPECULATION_ADAPTER, TokenizationConfig, resolve_block_size
 from .replay import BackendDeploymentSpec, EncoderPoolSpec, ForwardPassEstimatorSpec
 from .sample import sample_systems_paths
 
@@ -59,10 +59,20 @@ def _performance_model_metadata(sample: dict[str, Any], role: str, *, backend_ve
     if sample.get(f"{role}_fpm_parquet_path") is not None:
         config["fpm_parquet_path"] = sample[f"{role}_fpm_parquet_path"]
     if sample.get("speculation") is not None:
-        config["speculation"] = NgramSpeculationConfig.model_validate(sample["speculation"]).cost_config()
+        config["speculation"] = SPECULATION_ADAPTER.validate_python(sample["speculation"]).cost_config()
     if (paths := sample_systems_paths(sample, role)) is not None:
         config["systems_paths"] = paths
     return {"provider": "aic", "config": config}
+
+
+def _draft_depth(sample: dict[str, Any]) -> int:
+    """MTP draft depth for the KV geometry: `speculation: {kind: mtp}` or the legacy `aic_nextn`, as the
+    compiler's `_mtp_depth` reads them."""
+    if sample.get("speculation") is not None:
+        speculation = SPECULATION_ADAPTER.validate_python(sample["speculation"])
+        if getattr(speculation, "kind", None) == "mtp":
+            return int(speculation.num_speculative_tokens)
+    return int(sample.get("aic_nextn") or 0)
 
 
 def _engine_args_payload(
@@ -110,6 +120,11 @@ def _engine_args_payload(
         memory_fraction_field: float(memory_fraction),
         "enable_prefix_caching": bool(sample[f"{role}_enable_prefix_caching"]),
     }
+    interval = PREFILL_INTERVAL_FIELDS.get(backend)
+    if role == "agg" and interval in sample:
+        payload[interval] = sample[interval]
+    if sample.get("session_affinity"):
+        payload["session_affinity"] = True
     if backend == "sglang" and role == "decode" and sample.get("decode_radix_cache"):
         if sample["deployment_mode"] != "disagg" or sample.get("afd_roles"):
             raise ValueError("decode_radix_cache requires native SGLang disaggregated decode")
@@ -209,6 +224,7 @@ def _engine_args_payload(
             estimate_kv_bytes_per_token(
                 forward_pass_estimator.model_path if forward_pass_estimator is not None else str(sample["model_name"]),
                 **_kv_geometry_args(sample, role, backend_version, forward_pass_estimator),
+                nextn=_draft_depth(sample),
             )
             if configured_bytes == "auto"
             else int(configured_bytes)
@@ -230,6 +246,7 @@ def _engine_args_payload(
             estimate_kv_bytes_per_token(
                 prefill_estimator.model_path if prefill_estimator is not None else str(sample["model_name"]),
                 **_kv_geometry_args(sample, "prefill", backend_version, prefill_estimator),
+                nextn=_draft_depth(sample),
             )
             if transfer_geometry == "auto"
             else int(transfer_geometry)
@@ -437,6 +454,8 @@ def build_backend_deployment(
             for role in (("agg",) if mode == "agg" else ("prefill", "decode"))
         },
     }
+    if sample.get("tokenization") is not None:
+        common["tokenization"] = TokenizationConfig.model_validate(sample["tokenization"]).replay_payload()
     for role, estimator in forward_pass_estimators.items():
         common["performance_model_metadata"]["aggregated" if role == "agg" else role] = {
             "provider": "aic",

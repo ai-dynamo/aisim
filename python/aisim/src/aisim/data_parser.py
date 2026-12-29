@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import Any
 
 SUPPORTED_CATEGORIES = ("op-latency", "fpm", "e2e", "eval")
-#: Not a dataset category: the config.json files of Hugging Face models AISim does not bundle.
+#: Not a dataset category: the config.json files of Hugging Face models. AISim distributes none of them.
 MODEL_CONFIG_CATEGORY = "model-config"
 PURPOSES = ("prediction", "validation", "results", "full-evidence")
 # Library entry purposes that hold the data a predictor reads, per category.
@@ -29,8 +29,8 @@ def _add_source_args(parser: Any) -> None:
     )
     parser.add_argument(
         "--revision",
-        help="branch, tag or commit SHA (default: $AISIM_DATASET, the saved init config, then the shipped pin; "
-        "'main' when the package ships no pin)",
+        help="branch, tag or commit SHA (default: environment, saved init config, then 'main' for online "
+        "op-latency or the shipped pin for offline op-latency and other categories)",
     )
     parser.add_argument("--cache-dir", help="cache root (default: $AISIM_DATA_CACHE or the user cache)")
 
@@ -123,7 +123,7 @@ def add_data_parser(subparsers: Any) -> None:
     validate.add_argument("--repo", help="Hugging Face dataset repository to fetch and validate (needs network)")
     validate.add_argument(
         "--revision",
-        help="branch, tag or commit SHA (default: as for fetch, the saved init source, else the shipped pin)",
+        help="branch, tag or commit SHA (default: $AISIM_DATASET, the saved init source, else the shipped pin)",
     )
     validate.add_argument("--cache-dir", help="cache root for --repo")
     add_init_parser(subparsers)
@@ -150,8 +150,8 @@ def add_init_parser(subparsers: Any) -> None:
     group.add_argument(
         "--on-demand",
         action="store_true",
-        help="download nothing now; a run fetches only from a pinned source (--repo/--revision, AISIM_DATASET), "
-        "else it uses the default data (the dataset revision pinned in the release)",
+        help="download nothing now; without an explicit source (--repo/--revision, AISIM_DATASET), "
+        "runs use main online or the shipped revision offline",
     )
     group.add_argument("--hardware", metavar="H", help="download op data for one hardware platform now")
     _add_source_args(init)

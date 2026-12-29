@@ -10,7 +10,11 @@
 
 from __future__ import annotations
 
+import itertools
 import json
+import math
+import operator
+import warnings
 from collections.abc import Mapping
 from functools import partial
 from typing import Annotated, Any, Literal
@@ -20,13 +24,16 @@ from pydantic import (
     BeforeValidator,
     Field,
     PrivateAttr,
+    SerializationInfo,
     StrictBool,
+    TypeAdapter,
     field_validator,
     model_serializer,
     model_validator,
 )
 
 from aisim.fpm_profile import FpmModelProfile
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS
 
 from .ais_perf_model import lower_engine
 from .common import (
@@ -53,6 +60,7 @@ NonNegativeFloat = Annotated[float, Field(strict=True, ge=0, allow_inf_nan=False
 Fraction = Annotated[float, Field(strict=True, gt=0, le=1, allow_inf_nan=False)]
 EngineMode = Literal["aggregated", "disaggregated"]
 Backend = Literal["vllm", "sglang", "trtllm"]
+NextnAcceptanceSampling = Literal["independent", "trtllm_forced"]
 KvBytesPerToken = PositiveInt | Literal["auto"]
 AFDExpertParallel = PositiveInt | Literal["n_f_nodes", "f_gpu_count"]
 
@@ -160,12 +168,52 @@ class PassLaunchConfig(StrictModel):
     eager_queue_fraction: Annotated[float, Field(strict=True, ge=0, lt=1, allow_inf_nan=False)]
 
 
+class AttentionDpBalanceConfig(StrictModel):
+    """TensorRT-LLM attention-DP context-prefill balancing."""
+
+    timeout_iters: PositiveInt = 50
+    batching_wait_iters: NonNegativeInt = 0
+
+
+class SglangOverlapOutputReleaseConfig(StrictModel):
+    """When SGLang's overlap loop releases each pass's outputs, measured on the deployment."""
+
+    result_processing_ms: NonNegativeFloat = Field(
+        default=0.0,
+        description=(
+            "Measured time from the moment the next batch is run (a decode's launch, a prefill's forward end) to the "
+            "release of a prefill pass's outputs, in ms. Unset is zero."
+        ),
+    )
+    decode_result_processing_ms: NonNegativeFloat | None = Field(
+        default=None,
+        description=(
+            "The same for a decode pass's outputs. Unset uses result_processing_ms, delaying every output alike."
+        ),
+    )
+    disable_consecutive_prefill_overlap: StrictBool = Field(
+        default=False,
+        description=(
+            "SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP (SGLang default false): process a prefill's result before a "
+            "following prefill runs instead of after its forward."
+        ),
+    )
+
+
 class SchedulerPredictionConfig(StrictModel):
     chunked_prefill_size: PositiveInt | None = None
     max_batched_tokens: PositiveInt = 8192
     max_sequences: PositiveInt = 256
     scheduler_select_time_ms: NonNegativeFloat = Field(
         default=0.0, description="SGLang only: measured serial batch-selection cost per pass with model work."
+    )
+    scheduler_recv_interval: PositiveInt = Field(
+        default=1,
+        description=(
+            "SGLang only (--scheduler-recv-interval, SGLang default 1): read arrivals once the weighted count of "
+            "scheduler iterations since the last read reaches N. Decode, verify and empty iterations count 1 and "
+            "a prefill 1000; a drained or idle scheduler reads at once. Not modeled on a disaggregated decode worker."
+        ),
     )
     prefill_schedule_interval: PositiveInt = Field(
         default=1, description="vLLM only: admit prefill once every N attention-DP group passes."
@@ -209,6 +257,24 @@ class SchedulerPredictionConfig(StrictModel):
             "With an offloading_v0_32 or simple_cpu_v0_32 CPU tier, a finished load is admitted only after vLLM "
             "(Model Runner V2) polls the connector. With MTP and G2, launch timing requires a recurrent state cache "
             "and disable_eagle_block_drop=true."
+        ),
+    )
+    attention_dp_balance: AttentionDpBalanceConfig | None = Field(
+        default=None,
+        description=(
+            "TensorRT-LLM attention-DP workers only: balance context prefills across attention-DP ranks. "
+            "Unset disables balancing; timeout_iters waits for context work on every rank before admitting it anyway, "
+            "and batching_wait_iters holds full context batches while generation continues."
+        ),
+    )
+    overlap_output_release: SglangOverlapOutputReleaseConfig | None = Field(
+        default=None,
+        description=(
+            "SGLang aggregated workers with MTP only: release each pass's outputs, first tokens included, when the "
+            "overlap loop processes its result, after the next batch has run (a decode's launch, a prefill's forward "
+            "end) plus the measured processing time; a finished request keeps its slot and KV until the next batch is "
+            "formed. Unset releases them at their pass end. MTP is required because a prefill's blocking run_batch was "
+            "measured only with it."
         ),
     )
 
@@ -576,7 +642,7 @@ class NgramSpeculationConfig(StrictModel):
     """Prompt-lookup cost and explicit workload acceptance assumptions."""
 
     kind: Literal["ngram"]
-    num_speculative_tokens: Annotated[int, Field(strict=True, ge=1, le=5)]
+    num_speculative_tokens: Annotated[int, Field(strict=True, ge=1, le=MAX_DRAFT_TOKENS)]
     acceptance_rates: list[Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)]]
     seed: Annotated[int, Field(strict=True, ge=0, le=0xFFFF_FFFF_FFFF_FFFF)] = 42
 
@@ -598,6 +664,7 @@ class SchemeSpeculationConfig(StrictModel):
     draft_model_path: Annotated[str, Field(strict=True, min_length=1)] | None = None
     draft_config: dict[str, Any] | None = None
     expected_accepted_tokens: NonNegativeFloat
+    acceptance_rates: list[Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)]] | None = None
     seed: Annotated[int, Field(strict=True, ge=0, le=0xFFFF_FFFF_FFFF_FFFF)] = 42
     # vLLM speculative_config.disable_eagle_block_drop: prefix-cache hits keep
     # their last matched block.
@@ -615,6 +682,13 @@ class SchemeSpeculationConfig(StrictModel):
         maximum = self.num_speculative_tokens
         if maximum == 0:
             raise ValueError("omit speculation to disable it")
+        if self.acceptance_rates is not None:
+            if self.kind != "mtp" or len(self.acceptance_rates) != maximum:
+                raise ValueError("MTP acceptance_rates requires one conditional probability per draft position")
+            if not math.isclose(
+                self.expected_accepted_tokens, sum(itertools.accumulate(self.acceptance_rates, operator.mul))
+            ):
+                raise ValueError("expected_accepted_tokens must match the MTP acceptance curve")
         if self.expected_accepted_tokens > maximum:
             raise ValueError(f"expected_accepted_tokens must be within [0, {maximum}] accepted draft tokens")
         return self
@@ -625,19 +699,54 @@ class SchemeSpeculationConfig(StrictModel):
 
     def cost_config(self) -> dict[str, Any]:
         return self.model_dump(
-            exclude={"expected_accepted_tokens", "seed", "disable_eagle_block_drop"}, exclude_none=True
+            exclude={"expected_accepted_tokens", "acceptance_rates", "seed", "disable_eagle_block_drop"},
+            exclude_none=True,
         )
 
     @model_serializer(mode="wrap")
     def _omit_default_block_drop(self, handler: Any) -> dict[str, Any]:
         # Keep the existing descriptor shape unless the switch is on.
         payload = handler(self)
+        if payload.get("acceptance_rates") is None:
+            payload.pop("acceptance_rates", None)
         if payload.get("disable_eagle_block_drop") is False:
             payload.pop("disable_eagle_block_drop")
         return payload
 
 
+class MtpDepthSearch(StrictModel):
+    """Candidate depths share a prefix of the same conditional acceptance curve."""
+
+    kind: Literal["mtp"]
+    depth: Choices[Annotated[int, Field(strict=True, ge=0, le=MAX_DRAFT_TOKENS)]]
+    acceptance_rates: list[Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)]]
+    seed: Annotated[int, Field(strict=True, ge=0, le=0xFFFF_FFFF_FFFF_FFFF)] = 42
+    disable_eagle_block_drop: StrictBool = False
+
+    @model_validator(mode="after")
+    def _validate_curve(self) -> MtpDepthSearch:
+        if len(self.acceptance_rates) != max(self.depth.choices):
+            raise ValueError("acceptance_rates must cover exactly the largest MTP depth")
+        return self
+
+    def at_depth(self, depth: int) -> SchemeSpeculationConfig | None:
+        if depth not in self.depth.choices:
+            raise ValueError(f"unconfigured MTP depth {depth}")
+        if depth == 0:
+            return None
+        rates = self.acceptance_rates[:depth]
+        return SchemeSpeculationConfig(
+            kind="mtp",
+            params={"depth": depth},
+            acceptance_rates=rates,
+            expected_accepted_tokens=sum(itertools.accumulate(rates, operator.mul)),
+            seed=self.seed,
+            disable_eagle_block_drop=self.disable_eagle_block_drop,
+        )
+
+
 SpeculationConfig = NgramSpeculationConfig | SchemeSpeculationConfig
+SPECULATION_ADAPTER = TypeAdapter(SpeculationConfig)
 
 
 class TimingConfig(StrictModel):
@@ -1077,16 +1186,43 @@ class TokenizationConfig(StrictModel):
     base_ms: NonNegativeFloat = 0.0
     per_input_token_us: NonNegativeFloat = 0.0
 
+    def replay_payload(self) -> dict[str, int | float] | None:
+        if self.base_ms == 0 and self.per_input_token_us == 0:
+            return None
+        return {
+            "workers": self.workers,
+            "base_ms": self.base_ms,
+            "per_input_token_ms": self.per_input_token_us / 1000.0,
+        }
+
 
 class ExtraCpuOverheadConfig(StrictModel):
-    """Unqueued serving-path CPU time before the engine: HTTP receive and first-chunk work."""
+    """Unqueued serving-path CPU time before the engine: HTTP receive and first-chunk work.
+
+    ``jitter_ms`` adds a uniform per-request spread in ``[0, jitter_ms)`` on top.
+    """
 
     base_ms: NonNegativeFloat = 0.0
     per_input_token_us: NonNegativeFloat = 0.0
+    jitter_ms: NonNegativeFloat = 0.0
 
     @property
     def active(self) -> bool:
-        return bool(self.base_ms or self.per_input_token_us)
+        return bool(self.base_ms or self.per_input_token_us or self.jitter_ms)
+
+    @property
+    def jitter_only(self) -> bool:
+        return self.model_fields_set == {"jitter_ms"}
+
+    @model_serializer(mode="wrap")
+    def _serialize_overhead(self, handler: Any):
+        payload = handler(self)
+        if self.jitter_only:
+            payload.pop("base_ms", None)
+            payload.pop("per_input_token_us", None)
+        elif self.jitter_ms == 0:
+            payload.pop("jitter_ms", None)
+        return payload
 
 
 class DetokenizationConfig(StrictModel):
@@ -1137,20 +1273,85 @@ class KvConnectorConfig(StrictModel):
         return self
 
 
+# SGLang launch controls a saved configuration leaves out while unset.
+SGLANG_ENGINE_LAUNCH_FIELDS = (
+    "linear_attention_prefill_backend",
+    "linear_attention_decode_backend",
+    "linear_attention_verify_backend",
+    "linear_attention_replayssm_spec",
+    "cuda_graph_backend_prefill",
+)
+
+DraftDepth = Annotated[int, Field(strict=True, ge=0, le=MAX_DRAFT_TOKENS)]
+
+
+def _integer_depth_keys(value: Any) -> Any:
+    # A JSON object has string keys; the table is keyed by integer depth.
+    if not isinstance(value, dict):
+        return value
+    keyed = {int(key) if isinstance(key, str) and key.isdecimal() else key: item for key, item in value.items()}
+    if len(keyed) != len(value):
+        raise ValueError("nextn_accepted repeats a draft depth")
+    return keyed
+
+
+AcceptedByDraftDepth = Annotated[
+    dict[Annotated[int, Field(strict=True, gt=0, le=MAX_DRAFT_TOKENS)], NonNegativeFloat],
+    BeforeValidator(_integer_depth_keys),
+]
+
+
+def draft_depths(nextn: Any) -> list[int]:
+    """Every draft depth ``engine.nextn`` can take: one when fixed, several for a recommendation domain."""
+    if isinstance(nextn, Choices):
+        return list(nextn.choices)
+    if isinstance(nextn, IntegerRange):
+        return list(range(nextn.range.min, nextn.range.max + 1, nextn.range.step))
+    return [nextn]
+
+
+def accepted_draft_tokens(nextn_accepted: Any, depth: int) -> float | None:
+    """The accepted draft tokens per step at ``depth``, from one number or a per-depth table."""
+    if isinstance(nextn_accepted, dict):
+        return nextn_accepted.get(depth)
+    return nextn_accepted
+
+
 class EstimatorPolicyConfig(StrictModel):
-    nextn: NonNegativeInt = Field(default=0, le=5)
+    nextn: NonNegativeInt = Field(default=0, le=MAX_DRAFT_TOKENS)
     nextn_accepted: NonNegativeFloat | None = None
     enable_chunked_prefill: bool | None = Field(default=None, strict=True)
     enable_eplb: bool = Field(default=False, strict=True)
     wideep_num_slots: PositiveInt | None = None
     moe_backend: str | None = None
     moe_kernel_source: str | None = None
+    # SGLang Gated DeltaNet kernel lanes; None keeps SGLang's default.
+    linear_attention_prefill_backend: str | None = None
+    linear_attention_decode_backend: str | None = None
+    # SGLang --linear-attn-verify-backend (None follows the decode lane) and
+    # --enable-linear-replayssm-spec (False is SGLang's default).
+    linear_attention_verify_backend: str | None = None
+    linear_attention_replayssm_spec: bool = Field(default=False, strict=True)
+    # SGLang --cuda-graph-backend-prefill; None is unknown (never a default).
+    cuda_graph_backend_prefill: str | None = None
     attention_backend: str | None = None
     gemm_quant_mode: str | None = None
     moe_quant_mode: str | None = None
     kvcache_quant_mode: str | None = None
     fmha_quant_mode: str | None = None
     comm_quant_mode: str | None = None
+
+    @field_validator(
+        "linear_attention_prefill_backend", "linear_attention_decode_backend", "linear_attention_verify_backend"
+    )
+    @classmethod
+    def _validate_linear_attention_backend(cls, value, info):
+        if value is None:
+            # An unset lane keeps SGLang's default; checking it needs no native runtime.
+            return None
+        from aisim_core.sdk.config import normalize_linear_attention_backend
+
+        return normalize_linear_attention_backend(value, info.field_name)
 
     @model_serializer(mode="wrap")
     def _preserve_omitted_eplb(self, handler: Any):
@@ -1159,15 +1360,47 @@ class EstimatorPolicyConfig(StrictModel):
         # False across saved configuration round trips.
         if "enable_eplb" not in self.model_fields_set:
             payload.pop("enable_eplb", None)
+        # The default keeps saved configurations byte-identical.
+        if payload.get("nextn_acceptance_sampling") == "independent":
+            payload.pop("nextn_acceptance_sampling")
+        # So do unset SGLang lanes and prefill graph backend. An authored
+        # ReplaySSM false stays, like enable_eplb, so it can conflict with a
+        # state snapshot saved with the switch on.
+        for name in SGLANG_ENGINE_LAUNCH_FIELDS:
+            value = payload.get(name)
+            if value is None or (value is False and name not in self.model_fields_set):
+                payload.pop(name, None)
         return payload
+
+    @field_validator("cuda_graph_backend_prefill")
+    @classmethod
+    def _validate_cuda_graph_backend_prefill(cls, value):
+        if value is None:
+            # Unset is unknown; checking it needs no native runtime.
+            return None
+        from aisim_core.sdk.config import normalize_cuda_graph_backend_prefill
+
+        return normalize_cuda_graph_backend_prefill(value)
 
     @model_validator(mode="after")
     def _validate_engine_controls(self):
-        if self.nextn and self.nextn_accepted is None:
+        depths = [depth for depth in draft_depths(self.nextn) if depth]
+        if depths and self.nextn_accepted is None:
             raise ValueError("nextn requires explicit nextn_accepted")
-        if self.nextn_accepted is not None and (not self.nextn or self.nextn_accepted > self.nextn):
-            raise ValueError("nextn_accepted requires nextn > 0 and must be within [0, nextn]")
-        active = self.nextn or any(
+        if self.nextn_accepted is not None:
+            if len(depths) > 1 and not isinstance(self.nextn_accepted, dict):
+                raise ValueError("a nextn domain requires nextn_accepted as a table from depth to accepted tokens")
+            missing = [depth for depth in depths if accepted_draft_tokens(self.nextn_accepted, depth) is None]
+            if missing:
+                raise ValueError(f"nextn_accepted has no entry for nextn {missing}")
+            values_by_depth = (
+                self.nextn_accepted.items()
+                if isinstance(self.nextn_accepted, dict)
+                else ((depth, self.nextn_accepted) for depth in depths)
+            )
+            if not depths or any(value > depth for depth, value in values_by_depth):
+                raise ValueError("nextn_accepted requires nextn > 0 and must be within [0, nextn]")
+        active = bool(depths) or any(
             is_active_engine_model_control(name, getattr(self, name)) for name in ENGINE_MODEL_CONTROL_FIELDS
         )
         workers = getattr(self, "workers", None)
@@ -1313,12 +1546,41 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
     strict_provenance: StrictBool | None = None
     context_length: PositiveInt | Literal["max"] = "max"
     speculation: SpeculationConfig | None = None
+    # How MTP rounds draw accepted drafts: per-rank streams, or TensorRT-LLM's
+    # forced acceptance shared by every attention-DP rank.
+    nextn_acceptance_sampling: NextnAcceptanceSampling = "independent"
     workers: WorkersPredictionConfig = Field(default_factory=WorkersPredictionConfig)
     kv_transfer: KvTransferConfig | None = None
     tokenization: TokenizationConfig | None = None
     extra_cpu_overhead: ExtraCpuOverheadConfig | None = None
     detokenization: DetokenizationConfig | None = None
     kv_connector: KvConnectorConfig | None = None
+
+    @model_serializer(mode="wrap")
+    def _preserve_omitted_context_length(self, handler: Any, info: SerializationInfo):
+        payload = super()._preserve_omitted_eplb(handler)
+        # A fixed AFD workload distinguishes omission from an explicit "max".
+        # Serializing the default must not turn it into a full-window reservation.
+        if has_afd(self.workers):
+            if "context_length" not in self.model_fields_set:
+                payload.pop("context_length", None)
+            elif (
+                info.exclude_defaults
+                and self.context_length == "max"
+                and (info.include is None or "context_length" in info.include or "__all__" in info.include)
+                and (
+                    info.exclude is None
+                    or (
+                        info.exclude.get("context_length", info.exclude.get("__all__")) not in (True, ...)
+                        if isinstance(info.exclude, Mapping)
+                        else "context_length" not in info.exclude and "__all__" not in info.exclude
+                    )
+                )
+            ):
+                # Here the schema default is an authored reservation policy.
+                # Compact dumps must not turn explicit "max" into omission.
+                payload["context_length"] = self.context_length
+        return payload
 
     @field_validator("model", "hardware")
     @classmethod
@@ -1368,6 +1630,8 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
                 "engine.tokenization, engine.extra_cpu_overhead and SGLang frontend stages all price "
                 "request-path CPU time; use one"
             )
+        if self.nextn_acceptance_sampling == "trtllm_forced" and has_afd(self.workers):
+            raise ValueError("nextn_acceptance_sampling=trtllm_forced is unsupported for AFD")
         _validate_afd_workers(self)
         _validate_worker_roles(modes={self.mode}, workers=self.workers, has_transfer=self.kv_transfer is not None)
         _validate_decode_radix_cache(
@@ -1382,8 +1646,10 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
         _validate_backend_block_sizes(backends={self.backend}, modes={self.mode}, workers=self.workers)
         _validate_prediction_scheduler_backend(self)
         _validate_prediction_launch(self)
+        _validate_prediction_overlap_output_release(self)
         _validate_prediction_host(self)
         _validate_speculation(self, modes={self.mode}, backends={self.backend})
+        _validate_nextn_acceptance_sampling(self)
         return self
 
 
@@ -1456,10 +1722,31 @@ class ParallelismRecommendationConfig(StrictModel):
         return self
 
 
-class SchedulerRecommendationConfig(StrictModel):
+PREFILL_INTERVAL_FIELDS = {"vllm": "prefill_schedule_interval", "sglang": "prefill_decode_interval"}
+
+
+class PrefillIntervalSearch(StrictModel):
+    prefill_schedule_interval: PositiveInt | Choices[PositiveInt] | None = None
+    prefill_decode_interval: NonNegativeInt | Choices[NonNegativeInt] | None = None
+
+
+def _omit_unpinned_sessions(self, handler):
+    # False is the replay default: saved configs and fingerprints keep their shape without the pin. No return
+    # annotation: the serialization JSON schema then stays the typed model schema.
+    payload = handler(self)
+    if payload.get("session_affinity") is False:
+        payload.pop("session_affinity")
+    return payload
+
+
+class SchedulerRecommendationConfig(PrefillIntervalSearch):
+    # Not searched: every candidate replays with the same session placement. Disaggregated roles must match.
+    session_affinity: StrictBool = False
     chunked_prefill_size: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
     max_batched_tokens: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
     max_sequences: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
+
+    _omit_unpinned = model_serializer(mode="wrap")(_omit_unpinned_sessions)
 
     @field_validator("chunked_prefill_size")
     @classmethod
@@ -1491,6 +1778,8 @@ class KvCapacityRecommendationConfig(StrictModel):
 
 
 class KvCacheRecommendationConfig(StrictModel):
+    state_cache: StateCachePredictionConfig | None = None
+    prefix_match_unit: PositiveU64 | None = None
     block_size: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
     prefix_caching: bool = True
     decode_radix_cache: bool = False
@@ -1500,11 +1789,9 @@ class KvCacheRecommendationConfig(StrictModel):
 
     @model_validator(mode="before")
     @classmethod
-    def _reject_state_cache_recommendation(cls, value: Any) -> Any:
+    def _reject_hicache_recommendation(cls, value: Any) -> Any:
         if isinstance(value, dict) and value.get("hicache") is not None:
             raise ValueError("hicache currently supports prediction only; recommendation is not supported")
-        if isinstance(value, dict) and value.get("state_cache") is not None:
-            raise ValueError("state_cache currently supports prediction only; recommendation is not supported")
         return value
 
 
@@ -1562,6 +1849,15 @@ class AFDWorkerRecommendationConfig(AFDWorkerPredictionConfig):
     parallelism: ParallelismRecommendationConfig | None = None
     scheduler: SchedulerRecommendationConfig | None = None
     kv_cache: KvCacheRecommendationConfig | None = None
+
+    @field_validator("scheduler")
+    @classmethod
+    def _unpinned_scheduler_is_no_scheduler(cls, value):
+        # After strict validation: a block that only states the default (session_affinity: false) serializes as no
+        # block, as before the field existed. An authored {} keeps its historical form.
+        if value is not None and value.model_fields_set == {"session_affinity"} and value.session_affinity is False:
+            return None
+        return value
 
 
 class EncoderRecommendationConfig(StrictModel):
@@ -1624,9 +1920,23 @@ class EngineRecommendationConfig(EstimatorPolicyConfig):
     backend: Backend | Choices[Backend] = Field(default_factory=lambda: Choices[Backend](choices=["vllm", "sglang"]))
     backend_version: str | dict[str, str] | None = None
     context_length: PositiveInt | Literal["max"] = "max"
-    speculation: NgramSpeculationConfig | None = None
+    # A domain makes the draft depth a search dimension. Depth 0 is a candidate without speculative decoding.
+    nextn: DraftDepth | Choices[DraftDepth] | IntegerRange = 0
+    nextn_accepted: NonNegativeFloat | AcceptedByDraftDepth | None = None
+    tokenization: TokenizationConfig | None = None
+    speculation: NgramSpeculationConfig | MtpDepthSearch | None = None
     workers: WorkersRecommendationConfig = Field(default_factory=WorkersRecommendationConfig)
     kv_transfer: KvTransferConfig | None = None
+
+    @field_validator("nextn")
+    @classmethod
+    def _validate_nextn_domain(cls, value: Any) -> Any:
+        if isinstance(value, IntegerRange):
+            if value.range.scale == "log":
+                raise ValueError("nextn range must be linear")
+            if value.range.min < 0 or value.range.max > MAX_DRAFT_TOKENS:
+                raise ValueError(f"nextn range must be within [0, {MAX_DRAFT_TOKENS}]")
+        return value
 
     @field_validator("model", "hardware")
     @classmethod
@@ -1648,12 +1958,30 @@ class EngineRecommendationConfig(EstimatorPolicyConfig):
             raise ValueError("workers.aggregated.context_length must be set as engine.context_length")
         _validate_worker_hardware(modes=modes, workers=self.workers)
         _validate_afd_workers(self)
+        _validate_session_affinity(self.workers, modes)
         _validate_worker_roles(modes=modes, workers=self.workers, has_transfer=self.kv_transfer is not None)
         backends = set(self.backend.choices) if isinstance(self.backend, Choices) else {self.backend}
         if isinstance(self.backend_version, dict):
             unknown = sorted(set(self.backend_version) - backends)
             if unknown:
                 raise ValueError(f"backend_version contains unconfigured backend(s): {unknown}")
+        for role in ("aggregated", "prefill", "decode"):
+            worker = getattr(self.workers, role)
+            if worker is None or is_afd_worker(worker):
+                continue
+            for backend, field in PREFILL_INTERVAL_FIELDS.items():
+                if getattr(worker.scheduler, field) is not None and (role != "aggregated" or backend not in backends):
+                    raise ValueError(f"{field} search requires an aggregated {backend} worker")
+            cache = worker.kv_cache
+            if cache.state_cache is not None:
+                if backends != {"vllm"} or not modes <= {"aggregated", "disaggregated"}:
+                    raise ValueError("state_cache requires backend=vllm and mode=aggregated or disaggregated")
+                if not isinstance(self.speculation, MtpDepthSearch):
+                    raise ValueError("state_cache currently supports prediction only or an MTP depth search")
+                if cache.state_cache.num_speculative_states is not None:
+                    raise ValueError("the MTP depth search supplies state_cache.num_speculative_states")
+            elif cache.prefix_match_unit is not None:
+                raise ValueError("prefix_match_unit recommendation requires state_cache")
         _validate_recommendation_host_offload(self)
         _validate_recommendation_host(self, modes=modes, backends=backends)
         for role in ("aggregated", "prefill", "decode"):
@@ -1667,8 +1995,14 @@ class EngineRecommendationConfig(EstimatorPolicyConfig):
         _validate_decode_radix_cache(
             backends=backends,
             workers=self.workers,
-            speculative=bool(self.nextn) or self.speculation is not None,
+            speculative=any(draft_depths(self.nextn)) or self.speculation is not None,
         )
+        if len(draft_depths(self.nextn)) > 1:
+            # A recorded profile and an AFD pool each price one draft depth.
+            if self.fpm_profile is not None:
+                raise ValueError("a nextn domain cannot be combined with fpm_profile, which records one draft depth")
+            if has_afd(self.workers):
+                raise ValueError("a nextn domain is unsupported for AFD")
         return self
 
 
@@ -1773,7 +2107,7 @@ def _validate_fpm_profile(engine, modes: set[str], backends: set[str]) -> None:
                 if cache.block_size != deployment.resources.mamba_cache.block_size_tokens:
                     raise ValueError("kv_cache.block_size must match measured Mamba geometry")
             if deployment.resources.cache_layout == "grouped":
-                if engine.nextn or engine.speculation is not None:
+                if any(draft_depths(engine.nextn)) or engine.speculation is not None:
                     raise ValueError("grouped FPM cache supports only vLLM without speculative decoding")
                 cache = worker.kv_cache
                 # vLLM 0.33.0 holds prefills at attention DP size 1 too, with prefix caching on or off. A prefill or
@@ -1795,7 +2129,6 @@ def _validate_fpm_profile(engine, modes: set[str], backends: set[str]) -> None:
                         max_batched_tokens=worker.scheduler.max_batched_tokens,
                         pd_rank=pd_pair and role != "aggregated",
                     )
-                    # Only a prediction states the interval. The search space and the onboarding plan run with 1.
                     if backend_version == "0.33.0" and worker.scheduler.prefill_schedule_interval != 1:
                         raise ValueError(
                             "grouped prefix caching on vLLM 0.33.0 requires prefill_schedule_interval=1; vLLM 0.33.0 "
@@ -2139,7 +2472,7 @@ def _validate_speculation(engine, *, modes: set[str], backends: set[str]) -> Non
     if engine.speculation is None:
         return
     kind = engine.speculation.kind
-    if engine.nextn or engine.nextn_accepted is not None:
+    if any(draft_depths(engine.nextn)) or engine.nextn_accepted is not None:
         raise ValueError("speculation cannot be combined with nextn or nextn_accepted")
     supported_backends = {"vllm"} if kind == "ngram" else {"vllm", "sglang"}
     if not backends <= supported_backends or has_afd(engine.workers) or engine.workers.encoder is not None:
@@ -2163,11 +2496,11 @@ def _validate_speculation(engine, *, modes: set[str], backends: set[str]) -> Non
                 # checks a recurrent one there.
                 if state.bytes_per_request is not None:
                     _require_block_drop_off(engine.speculation)
-            elif worker.scheduler.async_scheduling is True:
+            elif getattr(worker.scheduler, "async_scheduling", None) is True:
                 raise ValueError("mtp speculation with host_offload requires async_scheduling=false")
             elif backends != {"vllm"} or not cache.prefix_caching:
                 raise ValueError("mtp speculation with host_offload requires vllm and prefix_caching=true")
-            if role != "aggregated" and cache.kvcr is not None:
+            if role != "aggregated" and getattr(cache, "kvcr", None) is not None:
                 raise ValueError(f"mtp speculation does not support kv_cache.kvcr on workers.{role}")
         if kind == "ngram" and worker.timing.forward_model != "op_level":
             raise ValueError(f"{kind} speculation requires op_level timing")
@@ -2175,6 +2508,27 @@ def _validate_speculation(engine, *, modes: set[str], backends: set[str]) -> Non
             raise ValueError(f"{kind} speculation requires explicit fixed KV capacity on workers.{role}")
         if kind != "ngram" and worker.timing.type != "default":
             raise ValueError(f"{kind} speculation requires default timing to preserve draft costs")
+
+
+def _validate_nextn_acceptance_sampling(engine: EnginePredictionConfig) -> None:
+    """TensorRT-LLM forced acceptance replays TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS = nextn_accepted."""
+    if engine.nextn_acceptance_sampling == "independent":
+        return
+    if engine.backend != "trtllm":
+        raise ValueError("nextn_acceptance_sampling=trtllm_forced requires backend=trtllm")
+    if engine.speculation is not None:
+        raise ValueError("nextn_acceptance_sampling=trtllm_forced requires nextn and nextn_accepted, not speculation")
+    if not engine.nextn or engine.nextn_accepted is None:
+        raise ValueError("nextn_acceptance_sampling=trtllm_forced requires nextn > 0 and nextn_accepted")
+    if (engine.extra_cpu_overhead is None or engine.extra_cpu_overhead.jitter_ms == 0) and any(
+        worker is not None and not is_afd_worker(worker) and worker.parallelism.attention_data > 1
+        for worker in (engine.workers.aggregated, engine.workers.decode)
+    ):
+        warnings.warn(
+            "TensorRT-LLM forced acceptance with attention DP and zero request-path jitter can keep ranks "
+            "in lockstep. Set engine.extra_cpu_overhead.jitter_ms to the serving path's measured spread.",
+            stacklevel=3,
+        )
 
 
 def _validate_worker_hardware(*, modes: set[str], workers) -> None:
@@ -2213,7 +2567,10 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             ("prefill_decode_interval", "sglang", 0),
             ("chunked_prefill_size", "sglang", None),
             ("scheduler_select_time_ms", "sglang", 0.0),
+            ("scheduler_recv_interval", "sglang", 1),
             ("launch", "vllm", None),
+            ("attention_dp_balance", "trtllm", None),
+            ("overlap_output_release", "sglang", None),
         ):
             if engine.backend != backend and getattr(worker.scheduler, field) != default:
                 raise ValueError(f"workers.{role}.scheduler.{field} is supported only for backend={backend}")
@@ -2227,6 +2584,12 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             and worker.host_loop
         ):
             raise ValueError(f"workers.{role}.scheduler.scheduler_select_time_ms requires host_loop=false")
+        if worker.scheduler.scheduler_recv_interval != 1 and role == "decode":
+            raise ValueError(
+                f"workers.{role}.scheduler.scheduler_recv_interval is not modeled on a disaggregated decode worker"
+            )
+        if worker.scheduler.attention_dp_balance is not None and role != "aggregated":
+            raise ValueError(f"workers.{role}.scheduler.attention_dp_balance is supported only for aggregated workers")
         if worker.scheduler.load_balance_method == "trtllm_adp" and (
             engine.backend != "trtllm" or role != "aggregated"
         ):
@@ -2242,17 +2605,31 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
                     f"workers.{role}.scheduler.load_balance_method is supported only for aggregated workers "
                     "and the disaggregated decode role"
                 )
-    # One placement setting pins both pools, so the two roles cannot disagree.
-    # An AFD role has no such field and counts as unset.
-    pinned = {
-        not is_afd_worker(worker) and worker.scheduler.session_affinity
-        for role in ("prefill", "decode")
-        if (worker := getattr(engine.workers, role)) is not None
-    }
-    if len(pinned) > 1:
+    _validate_session_affinity(engine.workers, {engine.mode})
+
+
+def _validate_prediction_overlap_output_release(engine: EnginePredictionConfig) -> None:
+    """`scheduler.overlap_output_release` holds an aggregated SGLang rank's outputs past their pass."""
+    for role in ("prefill", "decode"):
+        worker = getattr(engine.workers, role)
+        if worker is not None and not is_afd_worker(worker) and worker.scheduler.overlap_output_release is not None:
+            raise ValueError(f"workers.{role}.scheduler.overlap_output_release is supported only on aggregated workers")
+    worker = engine.workers.aggregated
+    if worker is None or is_afd_worker(worker) or worker.scheduler.overlap_output_release is None:
+        return
+    if getattr(worker, "host_loop", False) or worker.scheduler.scheduler_select_time_ms:
         raise ValueError(
-            "workers.prefill.scheduler.session_affinity and workers.decode.scheduler.session_affinity must match: "
-            "disaggregated replay pins a session in both pools"
+            "workers.aggregated.scheduler.overlap_output_release requires host_loop=false and "
+            "scheduler_select_time_ms=0"
+        )
+    if worker.parallelism.attention_data != 1:
+        raise ValueError("workers.aggregated.scheduler.overlap_output_release requires attention_data=1")
+    # A prefill's blocking run_batch was measured only with MTP; SGLang's non-speculative overlap path launches a
+    # prefill without waiting for it.
+    if not engine.nextn and (engine.speculation is None or engine.speculation.kind != "mtp"):
+        raise ValueError(
+            "workers.aggregated.scheduler.overlap_output_release requires MTP speculative decoding "
+            "(speculation.kind=mtp or nextn > 0)"
         )
 
 
@@ -2351,6 +2728,34 @@ def _validate_prediction_host(engine: EnginePredictionConfig) -> None:
                 f"workers.{role}.host_loop and workers.{role}.vision are supported only for backend=sglang"
             )
         require_native_vl_parallelism(worker)
+
+
+def session_affinity_pinned(engine) -> bool:
+    """Whether a worker of a selected topology pins sessions (prediction or recommendation engine)."""
+    modes = set(engine.mode.choices) if isinstance(engine.mode, Choices) else {engine.mode}
+    roles = (("aggregated",) if "aggregated" in modes else ()) + (
+        ("prefill", "decode") if "disaggregated" in modes else ()
+    )
+    return any(
+        getattr(getattr(getattr(engine.workers, role), "scheduler", None), "session_affinity", False) for role in roles
+    )
+
+
+def _validate_session_affinity(workers, modes: set[str]) -> None:
+    """AFD replay places sessions without a pin, and one pin covers both pools of a disaggregated pair."""
+    pinned = {}
+    for role in ("aggregated", "prefill", "decode"):
+        worker = getattr(workers, role)
+        if worker is None:
+            continue
+        pinned[role] = worker.scheduler is not None and worker.scheduler.session_affinity
+        if pinned[role] and is_afd_worker(worker):
+            raise ValueError(f"workers.{role}.scheduler.session_affinity is not supported for AFD")
+    if "disaggregated" in modes and pinned.get("prefill", False) != pinned.get("decode", False):
+        raise ValueError(
+            "workers.prefill.scheduler.session_affinity and workers.decode.scheduler.session_affinity must match: "
+            "one setting pins both pools"
+        )
 
 
 def _validate_afd_workers(engine) -> None:

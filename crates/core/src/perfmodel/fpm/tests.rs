@@ -132,6 +132,11 @@ pub(crate) fn fixture_engine_config() -> EngineConfig {
         fpm_parquet_path: None,
         decoder_replay: false,
         moe_kernel_source: None,
+        linear_attention_prefill_backend: None,
+        linear_attention_decode_backend: None,
+        linear_attention_verify_backend: None,
+        linear_attention_replayssm_spec: false,
+        cuda_graph_backend_prefill: None,
         kv_block_size: None,
         parallel: ParallelMapping {
             tp_size: 8,
@@ -155,6 +160,9 @@ pub(crate) fn fixture_engine_config() -> EngineConfig {
         database_mode: Default::default(),
         tolerate_dirless_version: false,
         transfer_policy: None,
+        cuda_graph_batch_sizes: Vec::new(),
+        sparse_kv_offload: None,
+        spec_state_mode: None,
         extra: BTreeMap::new(),
     }
 }

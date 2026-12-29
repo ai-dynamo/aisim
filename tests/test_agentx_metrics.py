@@ -447,8 +447,17 @@ def test_operation_level_decode_is_packed_by_verification_width(tmp_path, monkey
     monkeypatch.setattr(agentx_learned, "_estimator", Estimator)
     op = {"estimation_mode": "op_level", "nextn": 3}
     agentx_learned.score_steps("m", 8, op, tmp_path)
-    # Packed counts without the logical per-request lists, which the native validator would reject.
-    assert seen[0] == ("op_level", {"num_prefill_requests": 0, "num_decode_requests": 4, "sum_decode_kv_tokens": 10336})
+    # Packed counts, with the request's lengths packed alike: its 4 rows at its past KV, one token each.
+    assert seen[0] == (
+        "op_level",
+        {
+            "num_prefill_requests": 0,
+            "num_decode_requests": 4,
+            "sum_decode_kv_tokens": 10336,
+            "past_kv_lengths": [2584] * 4,
+            "extend_lengths": [1] * 4,
+        },
+    )
     # Operation-level prefill KV is the cached prefix only.
     assert seen[1][1] == {
         "num_prefill_requests": 1,
@@ -460,6 +469,21 @@ def test_operation_level_decode_is_packed_by_verification_width(tmp_path, monkey
     agentx_learned.score_steps("m", 8, {**op, "estimation_mode": "fpm_learned"}, tmp_path)
     # The learned FPM reads captures as recorded.
     assert [x[1] for x in seen] == [step["scheduled_requests"], prefill["scheduled_requests"]]
+
+
+def test_operation_level_decode_carries_only_lists_it_can_pack():
+    def decode(past):
+        step = fpm(decode=2, wall=0.01)
+        step["scheduled_requests"].update(sum_decode_kv_tokens=300, extend_lengths=[4, 4], past_kv_lengths=past)
+        return agentx_learned.op_level_query(step, 4)["scheduled_requests"]
+
+    # Two requests at 100 and 200 tokens: 8 rows, each request's 4 at its own length.
+    packed = decode([100, 200])
+    assert packed["past_kv_lengths"] == [100] * 4 + [200] * 4 and packed["extend_lengths"] == [1] * 8
+    assert packed["num_decode_requests"] == 8 and packed["sum_decode_kv_tokens"] == 1200
+    # Lists that do not give one usable length per request are left out, as before.
+    for past in ([100], [100, None], [100, -1], [100, 2.5], [True, 200]):
+        assert "past_kv_lengths" not in decode(past) and "extend_lengths" not in decode(past)
 
 
 def test_wheels_without_learned_mtp_still_score_op_based_steps(tmp_path, monkeypatch):

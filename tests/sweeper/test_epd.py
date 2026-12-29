@@ -271,6 +271,17 @@ def test_goodput_and_implicit_sla_are_not_claimed():
         _config(goal={"target": "min_gpus", "sla": {"ttft_ms": 500.0}, "min_goodput_rps": 1})
 
 
+def test_total_token_throughput_is_not_claimed():
+    # The analytical overlay composes output tokens only.
+    for goal in (
+        {"target": "total_throughput_per_gpu"},
+        {"target": "pareto", "pareto_objectives": ["total_throughput", "throughput_per_user"]},
+    ):
+        with pytest.raises(ValueError, match="not total-token throughput"):
+            _config(goal=goal)
+    _config(goal={"target": "pareto", "pareto_objectives": ["throughput", "throughput_per_user"]})
+
+
 def test_runner_and_export_guards():
     with pytest.raises(ValueError, match="analytical EPD"):
         RunnerCapabilities(supported_backend_topologies=(("*", "*"),)).require_compatible(_spec())
@@ -672,11 +683,10 @@ def test_catalog_uses_aic_geometry_memory_and_identity(monkeypatch):
     assert all(point.power_w is None for point in catalog.values())
 
 
-def test_encoder_pool_pricing_loads_neither_the_aic_sweep_nor_the_legacy_command():
-    # Exercise analytical overlay and native pool resolution. Only a fresh interpreter
-    # shows what they import: other tests may already have loaded the AIC SDK into this one.
+def test_encoder_pool_pricing_runs_in_a_fresh_interpreter():
+    # Exercise analytical overlay and native pool resolution. A fresh interpreter shows that
+    # they import what they need themselves: other tests may already have loaded it into this one.
     probe = """
-import sys
 from aisim.sweeper import BackendDeploymentSpec, EncoderSearch, ReplayReport, ReplaySpec, Workload
 from aisim.sweeper.epd import apply_encoder_overlay, resolve_encoder_pools
 
@@ -735,12 +745,6 @@ from aisim.config.engine import FrontendMeasurementConfig
     workload=Workload.model_validate(workload),
 ).values()
 assert native_pool.native is not None and native_pool.latency_ms > 0
-legacy = sorted(
-    name
-    for name in sys.modules
-    if name.split(".")[:2] == ["aisim", "legacy_cli"] or name in ("aisim.sdk.sweep", "aisim.sdk.task_v2")
-)
-assert not legacy, legacy
 """
     result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr

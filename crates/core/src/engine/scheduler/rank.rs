@@ -23,18 +23,19 @@ use crate::engine::common::protocols::{
 };
 use crate::engine::external_kv_connector::KvConnector;
 use crate::engine::generalized::{
-    CommandContext, RankEngine, RankIdentity, RankPass, ScheduledPass,
+    AttentionDpBalanceRankStatus, CommandContext, RankEngine, RankIdentity, RankPass, ScheduledPass,
 };
 use crate::engine::host_offload::{G2Binding, HostTierHandle};
 use crate::engine::{
-    Admission, Backend, Command, CommandEffects, CommandResult, EngineConfig, ForwardPassMetrics,
-    HandoffId, HostOffloadObserver, IterationMs, KvHintSource, LifecycleEvent, Metrics, Output,
-    PassCompletionEffects, PassStartEffects, PendingPass, PreemptionMode, RankWork, Request,
-    TimingModel, TransferTimingMode, WorkerType, predict_group_iteration_ms,
+    Admission, AttentionDpBalanceConfig, Backend, Command, CommandEffects, CommandResult,
+    EngineConfig, ForwardPassMetrics, HandoffId, HostOffloadObserver, IterationMs, KvHintSource,
+    LifecycleEvent, Metrics, Output, PassCompletionEffects, PassStartEffects, PendingPass,
+    PreemptionMode, RankWork, Request, SglangOverlapOutputReleaseConfig, TimingModel,
+    TransferTimingMode, WorkerType, predict_group_iteration_ms,
 };
 
 use super::{
-    EngineCore, EnginePassResult, KvEventVisibility, MockerMetrics,
+    EngineCore, EnginePassResult, KvEventVisibility, MockerMetrics, Scheduler,
     SchedulerCommand as CoreCommand, SchedulerCommandEffects as CoreCommandEffects,
     SchedulerCommandResult as CoreCommandResult, SchedulerLifecycleEvent as CoreLifecycle,
     SglangCore, VllmCore,
@@ -46,6 +47,23 @@ pub fn engine_seed_offset(identity: RankIdentity) -> Result<u64> {
         .checked_mul(u64::from(identity.dp_size.get()))
         .and_then(|base| base.checked_add(u64::from(identity.dp_rank)))
         .ok_or_else(|| anyhow!("native mock-engine seed offset overflow"))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RankForwardBatch {
+    pub(crate) prefill: bool,
+    pub(crate) decode: bool,
+    pub(crate) duration_ms: f64,
+}
+
+impl RankForwardBatch {
+    fn for_work(prefill: bool, decode: bool) -> Option<Self> {
+        (prefill || decode).then_some(Self {
+            prefill,
+            decode,
+            duration_ms: 0.0,
+        })
+    }
 }
 
 /// One preserved vLLM/SGLang scheduler rank behind the neutral contract.
@@ -68,12 +86,28 @@ pub struct SchedulerRank {
     tracks_attention_dp_wait: bool,
     /// When the scheduled pass started, until it is resolved.
     scheduled_at_ms: Option<f64>,
-    /// vLLM `launch`: outputs the engine loop has not returned yet.
+    capture_forward_batches: bool,
+    forward_batch: Option<RankForwardBatch>,
+    /// Steps between the prefill cadence steps of an attention-DP group.
+    prefill_schedule_interval: usize,
+    /// Whether the prepared group step defers new prefills.
+    throttle_prefills: bool,
+    attention_dp_balance: Option<AttentionDpBalanceConfig>,
+    /// Outputs the engine loop has not returned yet: vLLM `launch`, or the
+    /// results SGLang's overlap loop has not processed yet.
     held_outputs: Option<HeldOutputs>,
+    /// SGLang `overlap_output_release`; `None` holds outputs for vLLM `launch`.
+    sglang_overlap: Option<SglangOverlapOutputReleaseConfig>,
+    /// Whether the last resolved pass ran a prefill forward. Until the next
+    /// pass resolves, it also describes the outputs held in `latest`.
+    pass_prefilled: bool,
+    afd_request_kv_capacity: Option<(usize, WorkerType)>,
 }
 
 /// vLLM's engine loop returns a pass's outputs only after it launches the
-/// next pass (`launch`), which may be after the pass ends.
+/// next pass (`launch`), which may be after the pass ends. SGLang's overlap
+/// loop processes a pass's result only after it has run the next batch
+/// (`overlap_output_release`).
 #[derive(Default)]
 struct HeldOutputs {
     /// The latest pass's end and outputs, until the next pass is formed.
@@ -99,18 +133,118 @@ impl HeldOutputs {
     fn is_empty(&self) -> bool {
         self.latest.is_none() && self.returned.is_empty()
     }
+
+    /// Queue outputs behind those still held. They leave in pass order, so a
+    /// release never precedes an earlier entry's: a cancel that empties the
+    /// front entry then cannot expose a deadline before the current time.
+    fn push_returned(&mut self, release_ms: f64, outputs: Vec<Output>) {
+        let release_ms = self
+            .returned
+            .back()
+            .map_or(release_ms, |(previous_ms, _)| release_ms.max(*previous_ms));
+        self.returned.push_back((release_ms, outputs));
+    }
 }
 
 impl SchedulerRank {
+    pub(crate) fn set_afd_request_kv_capacity(
+        &mut self,
+        capacity: Option<usize>,
+        worker_type: WorkerType,
+    ) {
+        self.afd_request_kv_capacity = capacity.map(|tokens| (tokens, worker_type));
+    }
+
+    pub(crate) fn enable_forward_batch_telemetry(&mut self) {
+        self.capture_forward_batches = true;
+    }
+
+    pub(crate) fn take_forward_batch(&mut self) -> Option<RankForwardBatch> {
+        self.forward_batch.take()
+    }
+
     /// vLLM `launch`: whether the engine loop launches another pass now, so
     /// that the outputs it has not returned wait for that launch.
     fn launches_next_pass(&self) -> bool {
         self.core.is_ready() && !self.core.waiting_for_external_command()
     }
 
+    /// SGLang overlap loop (`event_loop_overlap`, v0.5.23
+    /// `scheduler.py:2061-2134`): every batch's result is processed, and its
+    /// tokens sent, only after the next batch has run (`2109-2120`), so hold
+    /// a pass's outputs past its end. When the loop runs another batch, the
+    /// next pass sets the release; otherwise an iteration without a batch
+    /// processes the result at once. Admission rejections ran no forward and
+    /// leave with their pass.
+    fn hold_sglang_outputs(
+        &mut self,
+        overlap: SglangOverlapOutputReleaseConfig,
+        outputs: &mut Vec<Output>,
+        end_ms: f64,
+    ) {
+        if outputs.iter().all(|output| output.rejected) {
+            return;
+        }
+        let processing_ms = overlap.processing_ms(self.pass_prefilled);
+        let launches_next_pass = self.launches_next_pass();
+        let Some(held) = self.held_outputs.as_mut() else {
+            return;
+        };
+        debug_assert!(held.latest.is_none(), "the next pass takes held outputs");
+        // `None` waits for the next pass to show whether it runs a prefill.
+        let release_ms = if launches_next_pass {
+            None
+        } else if processing_ms == 0.0 && held.returned.is_empty() {
+            return;
+        } else {
+            Some(end_ms + processing_ms)
+        };
+        let (rejected, tokens): (Vec<_>, Vec<_>) = std::mem::take(outputs)
+            .into_iter()
+            .partition(|output| output.rejected);
+        *outputs = rejected;
+        match release_ms {
+            // Results leave in pass order behind those still held.
+            Some(release_ms) => held.push_returned(release_ms, tokens),
+            None => held.latest = Some((end_ms, tokens)),
+        }
+    }
+
+    /// SGLang overlap loop: a request this pass retracted is skipped when the
+    /// previous batch's result is processed (v0.5.23
+    /// `batch_result_processor.py:345`, `1023`), so drop the outputs held for it and
+    /// let the scheduler generate them again.
+    fn drop_retracted_results(&mut self, pressure_events: &[crate::engine::PressureEvent]) {
+        let Some((_, outputs)) = self
+            .held_outputs
+            .as_mut()
+            .and_then(|held| held.latest.as_mut())
+        else {
+            return;
+        };
+        for event in pressure_events {
+            if event.kind != crate::engine::PressureKind::SglangRetraction {
+                continue;
+            }
+            let dropped = outputs
+                .iter()
+                .filter(|output| output.request_id == event.request_id && output.token_id.is_some())
+                .count();
+            outputs.retain(|output| output.request_id != event.request_id);
+            if dropped > 0 {
+                self.core
+                    .discard_retracted_output_tokens(event.request_id, dropped);
+            }
+        }
+        if let Some(held) = self.held_outputs.as_mut() {
+            held.latest.take_if(|(_, outputs)| outputs.is_empty());
+        }
+    }
+
     pub(crate) fn set_belady_oracle(&mut self, oracle: crate::engine::belady::BeladyOracle) {
         match &mut self.core {
             EngineCore::Vllm(core) => core.set_belady_oracle(oracle),
+            EngineCore::Custom(_) => {}
             EngineCore::Sglang(core) => core.set_belady_oracle(oracle),
         }
     }
@@ -142,7 +276,7 @@ impl SchedulerRank {
     pub(crate) fn kv_connector(&self) -> Option<&Arc<KvConnector>> {
         match &self.core {
             EngineCore::Vllm(core) => core.kv_connector(),
-            EngineCore::Sglang(_) => None,
+            EngineCore::Sglang(_) | EngineCore::Custom(_) => None,
         }
     }
 
@@ -155,32 +289,52 @@ impl SchedulerRank {
     pub(crate) fn kv_connector_runs_in_process(&self) -> bool {
         match &self.core {
             EngineCore::Vllm(core) => core.kv_connector_runs_in_process(),
-            EngineCore::Sglang(_) => false,
+            EngineCore::Sglang(_) | EngineCore::Custom(_) => false,
         }
     }
 
-    pub(crate) fn decode_load(&self) -> Option<(usize, usize)> {
+    /// The tokens and requests the rank holds as a P/D decode rank, when its
+    /// scheduler reports them.
+    pub fn decode_load(&self) -> Option<(usize, usize)> {
         match &self.core {
             EngineCore::Sglang(core) => Some(core.decode_load()),
+            EngineCore::Custom(scheduler) => scheduler.decode_load(),
             EngineCore::Vllm(_) => None,
+        }
+    }
+
+    pub(crate) fn try_for_each_running_request(
+        &self,
+        visit: impl FnMut(&Uuid) -> Option<()>,
+    ) -> Option<()> {
+        match &self.core {
+            EngineCore::Vllm(core) => core.running_request_ids().iter().try_for_each(visit),
+            EngineCore::Sglang(core) => core.running_request_ids().try_for_each(visit),
+            EngineCore::Custom(_) => None,
         }
     }
 
     pub(crate) fn sampled_prompt_tokens(&self) -> u64 {
         match &self.core {
             EngineCore::Vllm(core) => core.sampled_prompt_tokens,
-            EngineCore::Sglang(_) => 0,
+            EngineCore::Sglang(_) | EngineCore::Custom(_) => 0,
         }
     }
 
     /// Per-rank G2 only. Shared G2 is observed through its deployment registry.
     pub(crate) fn per_rank_host_cache_metrics(&self) -> Option<crate::engine::HostCacheMetrics> {
         match &self.core {
-            EngineCore::Vllm(core) => core.per_rank_host_cache_metrics(),
+            EngineCore::Vllm(core) => Scheduler::per_rank_host_cache_metrics(core),
+            EngineCore::Custom(core) => core.per_rank_host_cache_metrics(),
             EngineCore::Sglang(core) => core.host_cache_metrics(),
         }
     }
 
+    /// Construct a low-level rank with an already resolved timing model.
+    ///
+    /// AFD is unsupported through this constructor or [`RankEngine::new`].
+    /// Use [`crate::engine::EngineFactory::build_rank`] for AFD so the factory
+    /// resolves the scheduler window and installs per-request KV capacity checks.
     pub fn new_with_timing_model(
         identity: RankIdentity,
         config: &EngineConfig,
@@ -209,9 +363,15 @@ impl SchedulerRank {
         );
         let mut args = core_args(config, Arc::clone(&timing));
         if config.backend == Backend::Sglang {
+            // Attention-DP ranks would need one group-wide overlap decision.
+            ensure!(
+                config.sglang.overlap_output_release.is_none() || identity.dp_size.get() == 1,
+                "sglang.overlap_output_release requires dp_size=1"
+            );
             normalize_sglang_attention_dp(&mut args, identity.dp_size.get())?;
         }
         let capture_kv_events = config.emit_kv_events;
+        let prefill_schedule_interval = args.prefill_schedule_interval;
         let mut core = match config.backend {
             Backend::Vllm | Backend::Trtllm => EngineCore::Vllm(VllmCore::new_with_worker_rank(
                 args,
@@ -253,7 +413,50 @@ impl SchedulerRank {
             phase_priced_forward_ns: 0,
             tracks_attention_dp_wait,
             scheduled_at_ms: None,
-            held_outputs: config.launch.map(|_| HeldOutputs::default()),
+            capture_forward_batches: false,
+            forward_batch: None,
+            prefill_schedule_interval,
+            throttle_prefills: false,
+            attention_dp_balance: config.attention_dp_balance,
+            held_outputs: (config.launch.is_some()
+                || config.sglang.overlap_output_release.is_some())
+            .then(HeldOutputs::default),
+            sglang_overlap: config.sglang.overlap_output_release,
+            pass_prefilled: false,
+            afd_request_kv_capacity: None,
+        })
+    }
+
+    /// A rank around `scheduler`. The scheduler owns its KV tiers, and its
+    /// outputs leave when their pass ends.
+    pub(crate) fn with_scheduler(
+        identity: RankIdentity,
+        config: &EngineConfig,
+        timing: Arc<dyn TimingModel>,
+        scheduler: Box<dyn Scheduler>,
+    ) -> Result<Self> {
+        config.validate()?;
+        let tracks_attention_dp_wait =
+            identity.dp_size.get() > 1 && timing.tracks_attention_dp_wait();
+        Ok(Self {
+            core: EngineCore::Custom(scheduler),
+            handoff_requests: HashMap::new(),
+            request_handoffs: Box::default(),
+            timing,
+            dp_rank: identity.dp_rank,
+            group_pricing: config.decode_speedup_ratio == 1.0,
+            phase_priced_forward_ns: 0,
+            tracks_attention_dp_wait,
+            scheduled_at_ms: None,
+            capture_forward_batches: false,
+            forward_batch: None,
+            prefill_schedule_interval: config.prefill_schedule_interval,
+            throttle_prefills: false,
+            attention_dp_balance: None,
+            held_outputs: None,
+            sglang_overlap: None,
+            pass_prefilled: false,
+            afd_request_kv_capacity: None,
         })
     }
 
@@ -288,8 +491,14 @@ impl SchedulerRank {
 
     fn metrics(&self) -> Metrics {
         let metrics = match &self.core {
-            EngineCore::Vllm(core) => core.mocker_metrics(),
+            EngineCore::Vllm(core) => Scheduler::make_stats(core),
             EngineCore::Sglang(core) => core.mocker_metrics(),
+            // The rank owns its identity: telemetry rejects a snapshot whose
+            // rank differs from the rank it came from.
+            EngineCore::Custom(core) => MockerMetrics {
+                dp_rank: self.dp_rank,
+                ..core.make_stats()
+            },
         };
         map_metrics(metrics)
     }
@@ -304,6 +513,7 @@ impl RankEngine for SchedulerRank {
     type PassCompletionEffects = PassCompletionEffects;
     type InternalEffects = PassStartEffects;
 
+    /// Low-level construction; AFD requires [`crate::engine::EngineFactory`].
     fn new(identity: RankIdentity, config: &Self::Config) -> Result<Self> {
         let timing = config.built_in_timing_model()?;
         let seed_offset = engine_seed_offset(identity)?;
@@ -320,6 +530,53 @@ impl RankEngine for SchedulerRank {
         | Command::SubmitHandoffPrefill { request, .. }
         | Command::ReserveDestination { request, .. } = &command
         {
+            if let Some((capacity, role)) = self.afd_request_kv_capacity {
+                // Transferred KV bypasses prefill even on an aggregated rank.
+                let role = if matches!(command, Command::ReserveDestination { .. }) {
+                    WorkerType::Decode
+                } else {
+                    role
+                };
+                let input = request.tokens.len();
+                let output = request
+                    .output_token_ids
+                    .as_ref()
+                    .map_or(request.max_output_tokens, Vec::len);
+                // Native output is a maximum: SGLang first caps it by the
+                // resolved context. Keep physical capacity out of that cap
+                // so genuine pool shortages still reject the request.
+                let output = match &self.core {
+                    EngineCore::Sglang(core) => output.min(core.context_output_limit(input)),
+                    EngineCore::Vllm(_) | EngineCore::Custom(_) => output,
+                };
+                let required = match role {
+                    // No generation headroom, but the prompt must still fit
+                    // one A replica. The backend checks its decode reserve
+                    // separately against the pooled scheduler capacity.
+                    WorkerType::Decode if output == 0 => Some(input),
+                    WorkerType::Prefill => input.checked_add(7),
+                    WorkerType::Decode => input.checked_add(output).and_then(|n| n.checked_add(2)),
+                    // max(input + 7, input + output + 2), without overflowing.
+                    WorkerType::Aggregated => input
+                        .checked_add(output.max(5))
+                        .and_then(|n| n.checked_add(2)),
+                }
+                .context("AFD request scheduler positions exceed usize range")?;
+                // A fresh prompt at or over the context limit is not charged:
+                // SGLang rejects that request alone and the replay goes on.
+                // Only a destination reservation holds transferred KV; a plain
+                // submission to a decode rank is a fresh prompt as well.
+                let over_context = !matches!(command, Command::ReserveDestination { .. })
+                    && match &self.core {
+                        EngineCore::Sglang(core) => input >= core.context_input_limit(),
+                        EngineCore::Vllm(_) | EngineCore::Custom(_) => false,
+                    };
+                // Reject before any scheduler, handoff or pending-pass mutation.
+                ensure!(
+                    over_context || capacity >= required,
+                    "AFD KV capacity {capacity} tokens cannot hold {required} required scheduler positions for {role:?}"
+                );
+            }
             ensure!(
                 matches!(self.core, EngineCore::Sglang(_))
                     || request.cache_salt.as_deref().is_none_or(str::is_empty),
@@ -371,17 +628,28 @@ impl RankEngine for SchedulerRank {
         }
         // vLLM `launch`: outputs wait for the next pass's launch. When a command
         // leaves no next pass, the engine loop returns them at once, never
-        // before their pass ended.
+        // before their pass ended. SGLang's loop then processes the result in
+        // an iteration without a batch.
         if self
             .held_outputs
             .as_ref()
             .is_some_and(|held| held.latest.is_some())
             && !self.launches_next_pass()
-            && let Some(held) = self.held_outputs.as_mut()
-            && let Some((end_ms, outputs)) = held.latest.take()
         {
-            held.returned
-                .push_back((end_ms.max(context.now_ms), outputs));
+            let processing_ms = self
+                .sglang_overlap
+                .map_or(0.0, |overlap| overlap.processing_ms(self.pass_prefilled));
+            if let Some(held) = self.held_outputs.as_mut()
+                && let Some((end_ms, outputs)) = held.latest.take()
+            {
+                held.push_returned(end_ms.max(context.now_ms) + processing_ms, outputs);
+            }
+        }
+        // That iteration also frees the requests the result finished. A pass
+        // in flight frees them at its own boundary instead.
+        if self.sglang_overlap.is_some() && !context.pass_in_flight {
+            self.core.release_idle_finishing();
+            effects.kv_events.extend(self.core.drain_kv_events());
         }
         if effects.result != CoreCommandResult::Noop || suppressed_pending_output {
             self.apply_handoff_tracking_update(handoff_update);
@@ -404,8 +672,25 @@ impl RankEngine for SchedulerRank {
         self.core.waiting_for_external_command()
     }
 
-    fn prepare_group_pass(&mut self, wave_step: u64, dp_size: std::num::NonZeroU32) {
-        self.core.prepare_group_pass(wave_step, dp_size.get());
+    fn prepare_group_pass(&mut self, wave_step: u64, dp_size: std::num::NonZeroU32, now_ms: f64) {
+        self.throttle_prefills = super::interface::throttles_prefills(
+            wave_step,
+            dp_size.get(),
+            self.prefill_schedule_interval,
+        );
+        self.core.prepare_group_pass(wave_step, now_ms);
+    }
+
+    fn attention_dp_balance_config(&self) -> Option<AttentionDpBalanceConfig> {
+        self.attention_dp_balance
+    }
+
+    fn adp_balance_status(&mut self, now_ms: f64) -> Option<AttentionDpBalanceRankStatus> {
+        self.core.adp_balance_status(now_ms)
+    }
+
+    fn set_adp_balance_defer_prefills(&mut self, defer: bool) {
+        self.throttle_prefills = defer;
     }
 
     fn prefill_in_pass(&self) -> bool {
@@ -437,8 +722,12 @@ impl RankEngine for SchedulerRank {
         &mut self,
         now_ms: f64,
     ) -> Result<ScheduledPass<Self::PassStartEffects, Self::PendingPass>> {
-        let work = self.core.schedule_pass(now_ms)?;
+        let work = self.core.schedule_pass(now_ms, self.throttle_prefills)?;
         self.scheduled_at_ms = Some(now_ms);
+        if self.capture_forward_batches {
+            self.forward_batch =
+                RankForwardBatch::for_work(work.prefill.is_some(), work.decode.is_some());
+        }
         Ok(ScheduledPass::Unpriced(work))
     }
 
@@ -478,20 +767,77 @@ impl RankEngine for SchedulerRank {
             .take()
             .ok_or_else(|| anyhow!("scheduler rank has no scheduled pass to resolve"))?;
         let pass = self.core.resolve_pass(iteration)?;
+        if self.capture_forward_batches
+            && self.forward_batch.is_none()
+            && matches!(self.core, EngineCore::Custom(_))
+            && let Some(metrics) = &pass.fpm
+        {
+            // A self-priced scheduler can report its work in the result alone.
+            self.forward_batch = RankForwardBatch::for_work(
+                metrics.num_prefill_requests != 0,
+                metrics.num_decode_requests != 0,
+            );
+        }
+        if let Some(batch) = &mut self.forward_batch {
+            batch.duration_ms = match self.core {
+                // A supplied scheduler reports its forward as the pass duration.
+                EngineCore::Custom(_) => (pass.end_ms - started_at_ms).max(0.0),
+                EngineCore::Vllm(_) | EngineCore::Sglang(_) => pass.forward_time.end_ms(0.0),
+            };
+        }
         if self.tracks_attention_dp_wait && iteration.is_none() {
-            self.phase_priced_forward_ns =
-                pass.forward_time.prefill.as_nanos() + pass.forward_time.decode.as_nanos();
+            self.phase_priced_forward_ns = match self.core {
+                // A supplied scheduler reports no phase times. Its pass has
+                // no launch, so the forward spans the pass.
+                EngineCore::Custom(_) => {
+                    let forward_ms = (pass.end_ms - started_at_ms).max(0.0);
+                    std::time::Duration::try_from_secs_f64(forward_ms / 1_000.0)
+                        .map_err(|_| {
+                            anyhow!(
+                                "custom scheduler pass end time {} is not finite",
+                                pass.end_ms
+                            )
+                        })?
+                        .as_nanos()
+                }
+                EngineCore::Vllm(_) | EngineCore::Sglang(_) => {
+                    pass.forward_time.prefill.as_nanos() + pass.forward_time.decode.as_nanos()
+                }
+            };
         }
         let end_ms = pass.end_ms;
         let end_without_selection_ms = pass.end_without_selection_ms;
         let previous_returned_ms = pass.previous_returned_ms;
+        let prefilled = self.core.prefill_in_pass();
+        if self.sglang_overlap.is_some() {
+            self.drop_retracted_results(&pass.pressure_events);
+        }
         let (same_timestamp_retry, start_effects, completion_effects) = split_pass(pass)?;
         if let Some(held) = self.held_outputs.as_mut()
             && let Some((previous_end_ms, outputs)) = held.latest.take()
         {
-            held.returned
-                .push_back((previous_returned_ms.unwrap_or(previous_end_ms), outputs));
+            let returned_ms = match self.sglang_overlap {
+                // SGLang processes the held result once this batch has run:
+                // a prefill's `run_batch` returns when its forward ends, a
+                // decode's once it is launched, and no batch at once. With
+                // the consecutive-prefill overlap off, a held prefill result
+                // is processed before this prefill runs.
+                Some(overlap) => {
+                    let held_prefill = self.pass_prefilled;
+                    let ran_ms = if prefilled
+                        && !(held_prefill && overlap.disable_consecutive_prefill_overlap)
+                    {
+                        end_ms
+                    } else {
+                        started_at_ms
+                    };
+                    ran_ms.max(previous_end_ms) + overlap.processing_ms(held_prefill)
+                }
+                None => previous_returned_ms.unwrap_or(previous_end_ms),
+            };
+            held.push_returned(returned_ms, outputs);
         }
+        self.pass_prefilled = prefilled;
         Ok(RankPass {
             end_ms,
             same_timestamp_retry,
@@ -530,22 +876,28 @@ impl RankEngine for SchedulerRank {
         let sglang_cache_hit_tokens = pending.effects.metrics.sglang_cache_hit_tokens;
         let sglang_cache_total_tokens = pending.effects.metrics.sglang_cache_total_tokens;
         pending.effects.metrics = self.metrics_after_destination_retry();
-        pending.effects.metrics.sglang_cache_hit_tokens = sglang_cache_hit_tokens;
-        pending.effects.metrics.sglang_cache_total_tokens = sglang_cache_total_tokens;
-        // SGLang passes can include preselection write-back waits or end before
-        // their forward under the host loop. FPM telemetry wants the forward itself.
-        pending.effects.forward_pass_metrics.duration_ms = self
-            .core
-            .last_forward_ms()
-            .unwrap_or((end_ms - pending.started_at_ms).max(0.0));
+        // Preserve a supplied scheduler's statistics and forward duration,
+        // which excludes any wait at the shared attention-DP boundary.
+        if !matches!(self.core, EngineCore::Custom(_)) {
+            pending.effects.metrics.sglang_cache_hit_tokens = sglang_cache_hit_tokens;
+            pending.effects.metrics.sglang_cache_total_tokens = sglang_cache_total_tokens;
+            // SGLang passes can include preselection write-back waits or end before
+            // their forward under the host loop. FPM telemetry wants the forward itself.
+            pending.effects.forward_pass_metrics.duration_ms = self
+                .core
+                .last_forward_ms()
+                .unwrap_or((end_ms - pending.started_at_ms).max(0.0));
+        }
         for output in &pending.effects.outputs {
             if output.completed {
                 self.forget_request_handoffs(output.request_id);
             }
         }
-        // vLLM `launch`: the engine loop returns this pass's outputs once it
-        // has launched the next pass, which it forms now if it has work.
-        if self.held_outputs.is_some()
+        if let Some(overlap) = self.sglang_overlap {
+            self.hold_sglang_outputs(overlap, &mut pending.effects.outputs, end_ms);
+        } else if self.held_outputs.is_some()
+            // vLLM `launch`: the engine loop returns this pass's outputs once it
+            // has launched the next pass, which it forms now if it has work.
             && !pending.effects.outputs.is_empty()
             && self.launches_next_pass()
             && let Some(held) = self.held_outputs.as_mut()
@@ -775,6 +1127,7 @@ fn core_args(config: &EngineConfig, timing: Arc<dyn TimingModel>) -> MockEngineA
         aic_nextn: config.aic_nextn,
         aic_nextn_accept_rates: config.aic_nextn_accept_rates.clone(),
         aic_mtp_seed: config.aic_mtp_seed,
+        nextn_acceptance_sampling: config.nextn_acceptance_sampling,
         disable_eagle_block_drop: config.disable_eagle_block_drop,
         kv_transfer_bytes_per_token: config.kv_transfer_bytes_per_token,
         kv_cache_bytes_per_token: config.kv_cache_bytes_per_token,
@@ -783,6 +1136,8 @@ fn core_args(config: &EngineConfig, timing: Arc<dyn TimingModel>) -> MockEngineA
         vllm_version: config.vllm_version.clone(),
         native_host_offload: config.resolved_host_offload(),
         state_cache: config.state_cache,
+        trtllm_hybrid_snapshots: config.trtllm.hybrid_snapshots.clone(),
+        trtllm_sparse_kv_offload: config.trtllm.sparse_kv_offload.clone(),
         prefix_match_unit: config.prefix_match_unit,
         kv_transfer_bandwidth: config.kv_transfer_bandwidth,
         kv_transfer_timing_mode: match config.kv_transfer_timing_mode {
@@ -809,8 +1164,10 @@ fn core_args(config: &EngineConfig, timing: Arc<dyn TimingModel>) -> MockEngineA
             clip_max_new_tokens: Some(config.sglang.clip_max_new_tokens),
             schedule_conservativeness: Some(config.sglang.schedule_conservativeness),
             scheduler_select_time_ms: config.sglang.scheduler_select_time_ms,
+            scheduler_recv_interval: Some(config.sglang.scheduler_recv_interval),
             vlm_cache_bytes: Some(config.sglang.vlm_cache_bytes),
             host_loop: config.sglang.host_loop,
+            hold_finishing_slots: config.sglang.overlap_output_release.is_some(),
             disaggregation_decode_enable_radix_cache: config
                 .sglang
                 .disaggregation_decode_enable_radix_cache,
@@ -1056,6 +1413,423 @@ mod tests {
         EncoderShape, HostOffloadObservation, HostOffloadObservationData, ImageSpec,
         NativeHostOffloadConfig, PressureKind, TimingModelConfig,
     };
+
+    #[test]
+    fn a_cancel_never_exposes_a_held_release_before_an_earlier_one() {
+        // A prefill result processed at 500 ms is ahead of a decode result
+        // whose own processing ends at 410 ms; the decode result leaves with
+        // it, in pass order. Cancelling the prefill's request at 425 ms must
+        // not move the next release back to 410 ms.
+        let output = |request_id| Output {
+            request_id,
+            token_id: Some(1),
+            completed: false,
+            rejected: false,
+            cached_tokens: None,
+        };
+        let (prefill, decode) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut held = HeldOutputs::default();
+        held.push_returned(500.0, vec![output(prefill)]);
+        held.push_returned(410.0, vec![output(decode)]);
+        assert!(held.discard(prefill));
+        assert_eq!(held.returned.front().map(|(at_ms, _)| *at_ms), Some(500.0));
+    }
+
+    #[test]
+    fn attention_dp_prefill_cadence_reaches_the_vllm_scheduler() {
+        let config = EngineConfig {
+            num_gpu_blocks: 64,
+            block_size: 4,
+            prefill_schedule_interval: 4,
+            ..EngineConfig::for_backend(Backend::Vllm)
+        };
+        let dp_size = NonZeroU32::new(2).unwrap();
+        let mut rank = SchedulerRank::new(
+            RankIdentity {
+                worker_id: 0,
+                dp_rank: 0,
+                dp_size,
+            },
+            &config,
+        )
+        .unwrap();
+        let mut now_ms = 0.0;
+        let submit = |rank: &mut SchedulerRank, id: u128, now_ms: f64| {
+            let request: Request = serde_json::from_value(serde_json::json!({
+                "request_id": Uuid::from_u128(id),
+                "tokens": vec![id as u32; 4],
+                "max_output_tokens": 8,
+            }))
+            .unwrap();
+            let context = CommandContext {
+                now_ms,
+                pass_in_flight: false,
+            };
+            rank.apply_command_effects(Command::Submit(request), context, None)
+                .unwrap();
+        };
+        // (prefills scheduled, prefills left waiting) in the pass of a step.
+        let mut prefills_at = |rank: &mut SchedulerRank, wave_step: u64| {
+            rank.prepare_group_pass(wave_step, dp_size, now_ms);
+            let pass = rank.execute_pass(now_ms).unwrap();
+            let effects = rank.complete_pass(pass.pending, pass.end_ms).unwrap();
+            now_ms = pass.end_ms;
+            let metrics = effects.forward_pass_metrics;
+            (metrics.num_prefill_requests, metrics.num_queued_prefill)
+        };
+
+        submit(&mut rank, 1, 0.0);
+        assert_eq!(prefills_at(&mut rank, 0), (1, 0));
+        submit(&mut rank, 2, 0.0);
+        // Off the cadence the waiting prefill stays deferred behind the
+        // running decode. Three passes is longer than a new arrival waits
+        // for admission without the cadence.
+        for wave_step in [5, 6, 7] {
+            assert_eq!(prefills_at(&mut rank, wave_step), (0, 1), "{wave_step}");
+        }
+        assert_eq!(prefills_at(&mut rank, 8), (1, 0));
+    }
+
+    #[test]
+    fn trtllm_sparse_offload_config_reaches_rank_admission() {
+        let mut config = EngineConfig {
+            num_gpu_blocks: 20,
+            block_size: 4,
+            max_num_seqs: 4,
+            max_num_batched_tokens: 16,
+            enable_prefix_caching: false,
+            timing_model: TimingModelConfig::Fixed {
+                prefill_ms: 1.0,
+                decode_ms: 1.0,
+            },
+            ..EngineConfig::for_backend(Backend::Trtllm)
+        };
+        config.trtllm.sparse_kv_offload = Some(crate::engine::SparseKvOffloadConfig {
+            host_history_blocks: 3,
+            arena_blocks_per_request: 1,
+        });
+        config.validate().unwrap();
+        let mut rank = SchedulerRank::new(
+            RankIdentity {
+                worker_id: 0,
+                dp_rank: 0,
+                dp_size: NonZeroU32::MIN,
+            },
+            &config,
+        )
+        .unwrap();
+        for id in [910_001u128, 910_002] {
+            let request: Request = serde_json::from_value(serde_json::json!({
+                "request_id": Uuid::from_u128(id),
+                "tokens": [1, 2, 3, 4],
+                "max_output_tokens": 4,
+            }))
+            .unwrap();
+            rank.apply_command_effects(
+                Command::Submit(request),
+                CommandContext {
+                    now_ms: 0.0,
+                    pass_in_flight: false,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let pass = rank.execute_pass(0.0).unwrap();
+        assert_eq!(
+            pass.start_effects
+                .admissions
+                .iter()
+                .map(|entry| entry.request_id)
+                .collect::<Vec<_>>(),
+            [Uuid::from_u128(910_001)]
+        );
+        rank.complete_pass(pass.pending, pass.end_ms).unwrap();
+        rank.apply_command_effects(
+            Command::CancelRequest {
+                request_id: Uuid::from_u128(910_001),
+                discard_pending_output: true,
+            },
+            CommandContext {
+                now_ms: pass.end_ms,
+                pass_in_flight: false,
+            },
+            None,
+        )
+        .unwrap();
+        let next = rank.execute_pass(pass.end_ms).unwrap();
+        assert_eq!(
+            next.start_effects
+                .admissions
+                .iter()
+                .map(|entry| entry.request_id)
+                .collect::<Vec<_>>(),
+            [Uuid::from_u128(910_002)]
+        );
+    }
+
+    #[test]
+    fn trtllm_hybrid_disagg_rank_transfers_prompt_and_state() {
+        let config = EngineConfig {
+            worker_type: WorkerType::Prefill,
+            num_gpu_blocks: 8,
+            block_size: 4,
+            max_num_seqs: 2,
+            max_num_batched_tokens: 16,
+            enable_prefix_caching: false,
+            kv_transfer_bytes_per_token: Some(1_000_000),
+            kv_transfer_bandwidth: Some(1.0),
+            state_cache: Some(crate::engine::StateCacheConfig {
+                bytes_per_request: 2_000_000,
+                max_state_slots: Some(1),
+                sliding_window: None,
+                num_speculative_states: None,
+                prefill_checkpoint: false,
+                junction_checkpoints: false,
+            }),
+            timing_model: TimingModelConfig::Fixed {
+                prefill_ms: 1.0,
+                decode_ms: 1.0,
+            },
+            ..EngineConfig::for_backend(Backend::Trtllm)
+        };
+        config.validate().unwrap();
+        let mut rank = SchedulerRank::new(
+            RankIdentity {
+                worker_id: 0,
+                dp_rank: 0,
+                dp_size: NonZeroU32::MIN,
+            },
+            &config,
+        )
+        .unwrap();
+        let request_id = Uuid::from_u128(920_001);
+        let handoff_id = HandoffId::from(Uuid::from_u128(920_002));
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "request_id": request_id,
+            "tokens": [1, 2, 3, 4, 5, 6, 7, 8],
+            "max_output_tokens": 1,
+        }))
+        .unwrap();
+        rank.apply_command_effects(
+            Command::SubmitHandoffPrefill {
+                handoff_id,
+                request,
+            },
+            CommandContext {
+                now_ms: 0.0,
+                pass_in_flight: false,
+            },
+            None,
+        )
+        .unwrap();
+        let pass = rank.execute_pass(0.0).unwrap();
+        let completion = rank.complete_pass(pass.pending, pass.end_ms).unwrap();
+        let timing = completion
+            .lifecycle_events
+            .iter()
+            .find_map(|event| match event {
+                LifecycleEvent::SourceHeld {
+                    request_id: id,
+                    transfer_timing,
+                    ..
+                } if *id == request_id => Some(transfer_timing),
+                _ => None,
+            })
+            .expect("source handoff");
+        assert_eq!(timing.full_prompt_tokens, 8);
+        assert_eq!(timing.state_bytes, 2_000_000);
+        assert_eq!(timing.full_prompt_delay_ms(), Some(10.0));
+    }
+
+    #[test]
+    fn trtllm_fixed_state_pool_config_reaches_rank_admission() {
+        let config = EngineConfig {
+            num_gpu_blocks: 20,
+            block_size: 4,
+            max_num_seqs: 4,
+            max_num_batched_tokens: 16,
+            enable_prefix_caching: false,
+            async_scheduling: Some(false),
+            state_cache: Some(crate::engine::StateCacheConfig {
+                bytes_per_request: 64,
+                max_state_slots: Some(1),
+                sliding_window: None,
+                num_speculative_states: None,
+                prefill_checkpoint: false,
+                junction_checkpoints: false,
+            }),
+            timing_model: TimingModelConfig::Fixed {
+                prefill_ms: 1.0,
+                decode_ms: 1.0,
+            },
+            ..EngineConfig::for_backend(Backend::Trtllm)
+        };
+        config.validate().unwrap();
+        let mut rank = SchedulerRank::new(
+            RankIdentity {
+                worker_id: 0,
+                dp_rank: 0,
+                dp_size: NonZeroU32::MIN,
+            },
+            &config,
+        )
+        .unwrap();
+        for id in [930_001u128, 930_002] {
+            let request: Request = serde_json::from_value(serde_json::json!({
+                "request_id": Uuid::from_u128(id),
+                "tokens": [1, 2, 3, 4],
+                "max_output_tokens": 4,
+            }))
+            .unwrap();
+            rank.apply_command_effects(
+                Command::Submit(request),
+                CommandContext {
+                    now_ms: 0.0,
+                    pass_in_flight: false,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let pass = rank.execute_pass(0.0).unwrap();
+        assert_eq!(
+            pass.start_effects
+                .admissions
+                .iter()
+                .map(|a| a.request_id)
+                .collect::<Vec<_>>(),
+            [Uuid::from_u128(930_001)]
+        );
+        rank.complete_pass(pass.pending, pass.end_ms).unwrap();
+        rank.apply_command_effects(
+            Command::CancelRequest {
+                request_id: Uuid::from_u128(930_001),
+                discard_pending_output: true,
+            },
+            CommandContext {
+                now_ms: pass.end_ms,
+                pass_in_flight: false,
+            },
+            None,
+        )
+        .unwrap();
+        let next = rank.execute_pass(pass.end_ms).unwrap();
+        assert_eq!(
+            next.start_effects
+                .admissions
+                .iter()
+                .map(|a| a.request_id)
+                .collect::<Vec<_>>(),
+            [Uuid::from_u128(930_002)]
+        );
+    }
+
+    #[test]
+    fn trtllm_hybrid_g2_config_restores_coupled_prefix_on_rank() {
+        let mut config = EngineConfig {
+            num_gpu_blocks: 4,
+            block_size: 4,
+            max_num_seqs: 4,
+            max_num_batched_tokens: 64,
+            enable_prefix_caching: true,
+            async_scheduling: Some(false),
+            kv_cache_bytes_per_token: Some(16),
+            prefix_match_unit: Some(4),
+            state_cache: Some(crate::engine::StateCacheConfig {
+                bytes_per_request: 64,
+                max_state_slots: Some(4),
+                sliding_window: None,
+                num_speculative_states: None,
+                prefill_checkpoint: false,
+                junction_checkpoints: false,
+            }),
+            native_host_offload: Some(
+                crate::engine::NativeHostOffloadConfig::new(32)
+                    .with_connector(crate::engine::G2Connector::TrtllmKvcmV2)
+                    .with_bandwidths(0.0, 0.0),
+            ),
+            timing_model: TimingModelConfig::Fixed {
+                prefill_ms: 1.0,
+                decode_ms: 1.0,
+            },
+            ..EngineConfig::for_backend(Backend::Trtllm)
+        };
+        config.trtllm.hybrid_snapshots = Some(crate::engine::TrtllmHybridSnapshotConfig {
+            periodic_snapshot_interval: Some(8),
+            ..Default::default()
+        });
+        config.validate().unwrap();
+        let mut rank = SchedulerRank::new(
+            RankIdentity {
+                worker_id: 0,
+                dp_rank: 0,
+                dp_size: NonZeroU32::MIN,
+            },
+            &config,
+        )
+        .unwrap();
+        let mut now_ms = 0.0;
+        for (id, tokens, output) in [
+            (940_001u128, (0..12).collect::<Vec<_>>(), 0),
+            (940_002u128, (100..112).collect(), 0),
+            (940_003u128, (0..12).collect(), 1),
+        ] {
+            let request_id = Uuid::from_u128(id);
+            let request: Request = serde_json::from_value(serde_json::json!({
+                "request_id": request_id,
+                "tokens": tokens,
+                "max_output_tokens": output,
+            }))
+            .unwrap();
+            rank.apply_command_effects(
+                Command::Submit(request),
+                CommandContext {
+                    now_ms,
+                    pass_in_flight: false,
+                },
+                None,
+            )
+            .unwrap();
+            let mut admission = None;
+            let mut completed = false;
+            for _ in 0..12 {
+                let pass = rank.execute_pass(now_ms).unwrap();
+                admission = pass
+                    .start_effects
+                    .admissions
+                    .iter()
+                    .find(|a| a.request_id == request_id)
+                    .copied()
+                    .or(admission);
+                now_ms = pass.end_ms;
+                let result = rank.complete_pass(pass.pending, now_ms).unwrap();
+                completed |= result
+                    .outputs
+                    .iter()
+                    .any(|output| output.request_id == request_id && output.completed);
+                if let Some(deadline) = rank.next_internal_deadline_ms() {
+                    now_ms = now_ms.max(deadline);
+                    rank.process_internal_work(now_ms, false).unwrap();
+                }
+                if completed {
+                    break;
+                }
+            }
+            assert!(completed);
+            if id == 940_003 {
+                let admission = admission.expect("G2-restored admission");
+                assert_eq!(admission.reused_input_tokens, 8);
+                assert_eq!(
+                    admission
+                        .cache_tier_attribution
+                        .unwrap()
+                        .host_reused_input_tokens,
+                    8
+                );
+            }
+        }
+    }
 
     #[rstest::rstest]
     fn cache_salt_rejects_unsupported_backends_before_mutating_request_state(
@@ -1898,6 +2672,589 @@ mod tests {
                 .any(|output| output.request_id == b && output.completed)
         );
         assert!(returned.iter().all(|output| output.request_id != c));
+    }
+
+    // SGLang `overlap_output_release`: fixed 100 ms prefill and 10 ms decode
+    // passes. Scenarios are independently authored from the overlap loop's
+    // documented behavior (v0.5.23 `scheduler.py:2061-2156`); no SGLang code
+    // or test is copied.
+    fn overlap_rank(overlap: Option<SglangOverlapOutputReleaseConfig>) -> SchedulerRank {
+        overlap_rank_with_slots(overlap, 8)
+    }
+
+    fn overlap_rank_with_slots(
+        overlap: Option<SglangOverlapOutputReleaseConfig>,
+        max_num_seqs: usize,
+    ) -> SchedulerRank {
+        overlap_rank_with(overlap, max_num_seqs, false)
+    }
+
+    fn overlap_rank_with(
+        overlap: Option<SglangOverlapOutputReleaseConfig>,
+        max_num_seqs: usize,
+        emit_kv_events: bool,
+    ) -> SchedulerRank {
+        let config = EngineConfig {
+            emit_kv_events,
+            backend: Backend::Sglang,
+            num_gpu_blocks: 64,
+            block_size: 4,
+            max_num_seqs,
+            max_num_batched_tokens: 64,
+            sglang: crate::engine::SglangConfig {
+                chunked_prefill_size: 64,
+                overlap_output_release: overlap,
+                ..Default::default()
+            },
+            timing_model: TimingModelConfig::Fixed {
+                prefill_ms: 100.0,
+                decode_ms: 10.0,
+            },
+            // MTP that never accepts a draft: one token per decode pass.
+            aic_nextn: Some(1),
+            aic_nextn_accept_rates: Some("0.0".to_string()),
+            ..EngineConfig::default()
+        };
+        SchedulerRank::new(
+            RankIdentity {
+                worker_id: 1,
+                dp_rank: 0,
+                dp_size: NonZeroU32::MIN,
+            },
+            &config,
+        )
+        .unwrap()
+    }
+
+    fn overlap(
+        result_processing_ms: f64,
+        decode_result_processing_ms: Option<f64>,
+        disable: bool,
+    ) -> Option<SglangOverlapOutputReleaseConfig> {
+        Some(SglangOverlapOutputReleaseConfig {
+            result_processing_ms,
+            decode_result_processing_ms,
+            disable_consecutive_prefill_overlap: disable,
+        })
+    }
+
+    fn submit_at(rank: &mut SchedulerRank, request_id: Uuid, output_tokens: usize, now_ms: f64) {
+        let submitted = rank
+            .apply_command_effects(
+                Command::Submit(Request {
+                    cache_salt: None,
+                    request_id,
+                    tokens: vec![1, 2, 3, 4],
+                    max_output_tokens: output_tokens,
+                    output_token_ids: Some((10..10 + output_tokens as u32).collect()),
+                    session_id: None,
+                    images: Vec::new(),
+                    kv_hint: None,
+                }),
+                CommandContext {
+                    now_ms,
+                    pass_in_flight: false,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(submitted.result, CommandResult::Submitted(request_id));
+    }
+
+    /// Run one pass from `now_ms`, releasing held outputs due before it ends,
+    /// as offline replay does. Returns its end and every output released
+    /// until then, with their release times, in release order.
+    fn overlap_pass(rank: &mut SchedulerRank, now_ms: f64) -> (f64, Vec<(f64, Output)>) {
+        let pass = rank.execute_pass(now_ms).unwrap();
+        let mut released = Vec::new();
+        while let Some(at_ms) = rank
+            .next_emission_ms()
+            .filter(|at_ms| *at_ms <= pass.end_ms)
+        {
+            let due = rank.take_due_emissions(at_ms).unwrap().unwrap();
+            released.extend(due.outputs.into_iter().map(|output| (at_ms, output)));
+        }
+        let completed = rank.complete_pass(pass.pending, pass.end_ms).unwrap();
+        released.extend(
+            completed
+                .outputs
+                .into_iter()
+                .map(|output| (pass.end_ms, output)),
+        );
+        (pass.end_ms, released)
+    }
+
+    /// Release every held output, in order, with its release time.
+    fn release_all(rank: &mut SchedulerRank) -> Vec<(f64, Output)> {
+        let mut released = Vec::new();
+        while let Some(at_ms) = rank.next_emission_ms() {
+            let due = rank.take_due_emissions(at_ms).unwrap().unwrap();
+            released.extend(due.outputs.into_iter().map(|output| (at_ms, output)));
+        }
+        released
+    }
+
+    /// Run passes back to back from `now_ms` until the rank has no work, then
+    /// release what it still holds.
+    fn run_until_drained(rank: &mut SchedulerRank, mut now_ms: f64) -> Vec<(f64, Output)> {
+        let mut released = Vec::new();
+        while rank.is_ready() {
+            let (end_ms, outputs) = overlap_pass(rank, now_ms);
+            released.extend(outputs);
+            now_ms = end_ms;
+        }
+        released.extend(release_all(rank));
+        assert!(rank.is_drained());
+        released
+    }
+
+    fn token_times(released: &[(f64, Output)], request_id: Uuid) -> Vec<f64> {
+        released
+            .iter()
+            .filter(|(_, output)| output.request_id == request_id && output.token_id.is_some())
+            .map(|(at_ms, _)| *at_ms)
+            .collect()
+    }
+
+    /// Cancel as offline replay does, also dropping output the scheduler has
+    /// already retired.
+    fn cancel_at(
+        rank: &mut SchedulerRank,
+        request_id: Uuid,
+        now_ms: f64,
+        pending: Option<&mut PendingPass>,
+    ) -> CommandEffects {
+        rank.apply_command_effects(
+            Command::CancelRequest {
+                request_id,
+                discard_pending_output: true,
+            },
+            CommandContext {
+                now_ms,
+                pass_in_flight: pending.is_some(),
+            },
+            pending,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn sglang_overlap_releases_a_last_token_before_the_prefill_its_slot_admits() {
+        // Max running 1. A prefills over 0..100 and decodes its last token over
+        // 100..110 while B waits. The loop forms the next batch before it
+        // processes A's result, so A still holds the only slot: that iteration
+        // has no batch and processes the result at once (110 + 4). B prefills
+        // from 110; releasing the slot one pass early would hold A's last token
+        // behind B's whole prefill (210 + 4).
+        let [a, b] = [1, 2].map(|n| Uuid::from_u128(97_100 + n));
+        let mut rank = overlap_rank_with_slots(overlap(4.0, None, false), 1);
+        submit_at(&mut rank, a, 2, 0.0);
+        submit_at(&mut rank, b, 2, 0.0);
+        let released = run_until_drained(&mut rank, 0.0);
+        assert_eq!(token_times(&released, a), vec![104.0, 114.0]);
+        assert_eq!(token_times(&released, b), vec![214.0, 224.0]);
+    }
+
+    #[test]
+    fn sglang_overlap_command_that_leaves_no_next_pass_frees_a_finishing_slot() {
+        // Max running 1: A decodes its last token over 130..140 while B waits,
+        // so A holds the only slot. Cancelling B at 140 leaves no batch: the
+        // loop processes A's result at once, freeing the slot and caching A's
+        // last full page, so C, arriving later, prefills in the first pass.
+        let [a, b, c] = [1, 2, 3].map(|n| Uuid::from_u128(97_110 + n));
+        let mut rank = overlap_rank_with(overlap(4.0, None, false), 1, true);
+        submit_at(&mut rank, a, 5, 0.0);
+        submit_at(&mut rank, b, 2, 0.0);
+        let (mut now_ms, mut released) = (0.0, Vec::new());
+        for _ in 0..5 {
+            let (end_ms, outputs) = overlap_pass(&mut rank, now_ms);
+            released.extend(outputs);
+            now_ms = end_ms;
+        }
+        assert_eq!(now_ms, 140.0);
+        assert!(rank.is_ready(), "B waits");
+        let cancelled = cancel_at(&mut rank, b, 140.0, None);
+        assert!(!rank.is_ready());
+        // Freeing A publishes its cached page with the command itself.
+        assert!(!cancelled.kv_events.is_empty());
+        assert!(rank.core.drain_kv_events().is_empty());
+        released.extend(release_all(&mut rank));
+        assert_eq!(
+            token_times(&released, a),
+            vec![104.0, 114.0, 124.0, 134.0, 144.0]
+        );
+        submit_at(&mut rank, c, 2, 200.0);
+        rank.execute_pass(200.0).unwrap();
+        assert!(rank.core.prefill_in_pass(), "C prefills at once");
+    }
+
+    #[test]
+    fn sglang_overlap_releases_a_result_after_the_next_prefill_forward() {
+        // A prefills over 0..100. B arrives at 100 and prefills over 100..200:
+        // the loop runs B's prefill, which blocks until its forward ends,
+        // before it processes A's result. Every later result follows the
+        // launch of the next decode, and the last one the pass's own end.
+        let [a, b] = [1, 2].map(|n| Uuid::from_u128(97_000 + n));
+        let mut rank = overlap_rank(overlap(4.0, None, false));
+        submit_at(&mut rank, a, 3, 0.0);
+        let (end_ms, released) = overlap_pass(&mut rank, 0.0);
+        assert_eq!(end_ms, 100.0);
+        assert!(
+            released.is_empty(),
+            "A's first token waits for the next batch"
+        );
+        assert_eq!(rank.next_emission_ms(), None);
+        submit_at(&mut rank, b, 3, 100.0);
+        let (end_ms, released) = overlap_pass(&mut rank, 100.0);
+        assert_eq!(end_ms, 200.0);
+        assert!(released.is_empty());
+        assert_eq!(rank.next_emission_ms(), Some(204.0));
+        let released = run_until_drained(&mut rank, 200.0);
+        assert_eq!(token_times(&released, a), vec![204.0, 214.0, 224.0]);
+        assert_eq!(token_times(&released, b), vec![204.0, 214.0, 224.0]);
+        // Results leave in the order the loop processes them.
+        let order = released
+            .iter()
+            .map(|(_, output)| output.request_id)
+            .collect::<Vec<_>>();
+        assert_eq!(order, [a, b, a, b, a, b]);
+        assert!(
+            released
+                .iter()
+                .all(|(_, output)| output.completed == (output.token_id == Some(12)))
+        );
+    }
+
+    #[test]
+    fn sglang_overlap_releases_every_result_after_the_next_decode_launch() {
+        // Each decode is launched when the pass before it ends, and that
+        // pass's result is processed 15 ms later, after the 10 ms decode
+        // ended. The last result follows its own pass end.
+        let a = Uuid::from_u128(97_011);
+        let mut rank = overlap_rank(overlap(15.0, None, false));
+        submit_at(&mut rank, a, 3, 0.0);
+        assert!(overlap_pass(&mut rank, 0.0).1.is_empty());
+        let (end_ms, released) = overlap_pass(&mut rank, 100.0);
+        assert_eq!(end_ms, 110.0);
+        assert!(released.is_empty(), "the first token follows at 115");
+        assert_eq!(rank.next_emission_ms(), Some(115.0));
+        let released = run_until_drained(&mut rank, 110.0);
+        assert_eq!(token_times(&released, a), vec![115.0, 125.0, 135.0]);
+        let tokens = released
+            .iter()
+            .filter_map(|(_, output)| output.token_id)
+            .collect::<Vec<_>>();
+        assert_eq!(tokens, vec![10, 11, 12], "stream order is kept");
+        assert!(released.last().unwrap().1.completed);
+    }
+
+    #[test]
+    fn sglang_overlap_uniform_processing_delay_keeps_tpot() {
+        // One request alone (c1): one processing time for both pass kinds
+        // shifts every token alike, so TTFT grows by it and TPOT does not
+        // move. A separate decode time shifts each decode result.
+        let a = Uuid::from_u128(97_021);
+        let run = |overlap| {
+            let mut rank = overlap_rank(overlap);
+            submit_at(&mut rank, a, 6, 0.0);
+            token_times(&run_until_drained(&mut rank, 0.0), a)
+        };
+        let tpot = |times: &[f64]| (times[times.len() - 1] - times[0]) / (times.len() - 1) as f64;
+        let today = run(None);
+        assert_eq!(today, vec![100.0, 110.0, 120.0, 130.0, 140.0, 150.0]);
+        let uniform = run(overlap(7.0, None, false));
+        assert_eq!(uniform, today.iter().map(|ms| ms + 7.0).collect::<Vec<_>>());
+        assert_eq!(tpot(&uniform), tpot(&today));
+        let split = run(overlap(7.0, Some(9.0), false));
+        assert_eq!(split[0], 107.0);
+        assert_eq!(tpot(&split), tpot(&today) + 2.0 / 5.0);
+        // The first release (100 + 60) is later than even the last decode
+        // (150 + 0), so every token leaves together, in pass order.
+        let clamped = run(overlap(60.0, Some(0.0), false));
+        assert_eq!(clamped, [160.0; 6]);
+        assert_eq!(tpot(&clamped), 0.0);
+    }
+
+    #[test]
+    fn sglang_overlap_holds_a_decode_result_behind_a_following_prefill() {
+        // A decodes over 100..110; B arrives then and prefills over 110..210.
+        // The loop processes A's decode result after B's blocking prefill,
+        // whatever the consecutive-prefill setting: only a prefill followed
+        // by a prefill can skip the overlap. B's first token, processed next,
+        // leaves no earlier.
+        for disable in [false, true] {
+            let [a, b] = [1, 2].map(|n| Uuid::from_u128(97_030 + n));
+            let mut rank = overlap_rank(overlap(4.0, Some(6.0), disable));
+            submit_at(&mut rank, a, 4, 0.0);
+            assert!(overlap_pass(&mut rank, 0.0).1.is_empty());
+            let (end_ms, released) = overlap_pass(&mut rank, 100.0);
+            assert_eq!(end_ms, 110.0);
+            assert_eq!(token_times(&released, a), vec![104.0]);
+            submit_at(&mut rank, b, 2, 110.0);
+            let released = run_until_drained(&mut rank, 110.0)
+                .into_iter()
+                .map(|(at_ms, output)| (at_ms, output.request_id))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                released,
+                [(216.0, a), (216.0, b), (226.0, a), (226.0, b), (236.0, a)],
+                "disable={disable}"
+            );
+        }
+    }
+
+    #[test]
+    fn sglang_overlap_disabled_for_consecutive_prefills_processes_before_the_next_prefill() {
+        // `SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP`: A's result is processed
+        // before B's prefill runs, so its first token leaves at 100 + 4.
+        let [a, b] = [1, 2].map(|n| Uuid::from_u128(97_040 + n));
+        let mut rank = overlap_rank(overlap(4.0, None, true));
+        submit_at(&mut rank, a, 2, 0.0);
+        assert!(overlap_pass(&mut rank, 0.0).1.is_empty());
+        assert_eq!(rank.next_emission_ms(), None);
+        submit_at(&mut rank, b, 2, 100.0);
+        let (end_ms, released) = overlap_pass(&mut rank, 100.0);
+        assert_eq!(end_ms, 200.0);
+        assert_eq!(token_times(&released, a), vec![104.0]);
+        // B's first token waits for the decode after it.
+        assert_eq!(rank.next_emission_ms(), None);
+        let released = run_until_drained(&mut rank, 200.0);
+        assert_eq!(token_times(&released, a), vec![214.0]);
+        assert_eq!(token_times(&released, b), vec![204.0, 214.0]);
+    }
+
+    #[test]
+    fn sglang_overlap_cancel_drops_held_results_exactly_once() {
+        let a = Uuid::from_u128(97_051);
+        // Held for the next pass: the cancel drops A's first token.
+        let mut rank = overlap_rank(overlap(5.0, None, false));
+        submit_at(&mut rank, a, 3, 0.0);
+        assert!(overlap_pass(&mut rank, 0.0).1.is_empty());
+        assert!(!rank.is_drained());
+        let cancelled = cancel_at(&mut rank, a, 100.0, None);
+        assert_eq!(cancelled.result, CommandResult::Applied);
+        assert!(cancelled.suppressed_pending_output);
+        assert_eq!(cancelled.retired_requests, vec![a]);
+        assert_eq!(rank.next_emission_ms(), None);
+        assert!(rank.is_drained());
+        let repeated = cancel_at(&mut rank, a, 100.0, None);
+        assert_eq!(repeated.result, CommandResult::Noop);
+        assert!(!repeated.suppressed_pending_output && repeated.retired_requests.is_empty());
+
+        // Queued for 105 while the decode over 100..110 is in flight: the
+        // cancel drops the queued first token and the pass's pending token.
+        let mut rank = overlap_rank(overlap(5.0, None, false));
+        submit_at(&mut rank, a, 3, 0.0);
+        assert!(overlap_pass(&mut rank, 0.0).1.is_empty());
+        let mut pass = rank.execute_pass(100.0).unwrap();
+        assert_eq!(rank.next_emission_ms(), Some(105.0));
+        let cancelled = cancel_at(&mut rank, a, 101.0, Some(&mut pass.pending));
+        assert!(cancelled.suppressed_pending_output);
+        assert_eq!(cancelled.retired_requests, vec![a]);
+        assert_eq!(rank.next_emission_ms(), None);
+        let completed = rank.complete_pass(pass.pending, pass.end_ms).unwrap();
+        assert!(completed.outputs.is_empty());
+        assert!(rank.is_drained());
+        assert!(rank.take_due_emissions(200.0).unwrap().is_none());
+    }
+
+    #[test]
+    fn sglang_overlap_two_cancels_preserve_command_flush_order() {
+        // A and C decode over 100..110, finishing C. B's blocking prefill
+        // ends at 210, so the decode result is due at 210 + 300 = 510.
+        let [a, b, c] = [1, 2, 3].map(|n| Uuid::from_u128(97_120 + n));
+        let mut rank = overlap_rank(overlap(0.0, Some(300.0), false));
+        submit_at(&mut rank, a, 3, 0.0);
+        submit_at(&mut rank, c, 2, 0.0);
+        assert_eq!(overlap_pass(&mut rank, 0.0).0, 100.0);
+        assert_eq!(overlap_pass(&mut rank, 100.0).0, 110.0);
+        submit_at(&mut rank, b, 1, 110.0);
+        let (end_ms, released) = overlap_pass(&mut rank, 110.0);
+        assert_eq!(end_ms, 210.0);
+        assert!(released.is_empty());
+        assert!(rank.is_ready());
+
+        // Cancelling A leaves no next pass, flushing B behind C. Removing C
+        // must not expose B's unadjusted deadline (220) in the past.
+        assert_eq!(cancel_at(&mut rank, a, 220.0, None).retired_requests, [a]);
+        assert!(!rank.is_ready());
+        assert_eq!(rank.next_emission_ms(), Some(510.0));
+        assert_eq!(cancel_at(&mut rank, c, 300.0, None).retired_requests, [c]);
+        assert_eq!(rank.next_emission_ms(), Some(510.0));
+        let released = release_all(&mut rank);
+        assert_eq!(released.len(), 1);
+        assert_eq!(token_times(&released, b), [510.0]);
+        assert!(released[0].1.completed);
+        assert!(rank.is_drained());
+    }
+
+    #[test]
+    fn sglang_overlap_request_finishing_on_a_held_decode_token_is_retired_once() {
+        // A finishes with its decode token over 100..110 and nothing runs
+        // next: an iteration without a batch processes it 6 ms later. The
+        // scheduler is done with A, but the rank owns it until that release.
+        let a = Uuid::from_u128(97_061);
+        for cancel in [false, true] {
+            let mut rank = overlap_rank(overlap(3.0, Some(6.0), false));
+            submit_at(&mut rank, a, 2, 0.0);
+            assert!(overlap_pass(&mut rank, 0.0).1.is_empty());
+            let (end_ms, released) = overlap_pass(&mut rank, 100.0);
+            assert_eq!((end_ms, token_times(&released, a)), (110.0, vec![103.0]));
+            assert!(!rank.is_ready());
+            assert!(!rank.is_drained());
+            assert_eq!(rank.next_emission_ms(), Some(116.0));
+            if cancel {
+                let cancelled = cancel_at(&mut rank, a, 112.0, None);
+                assert!(cancelled.suppressed_pending_output);
+                assert_eq!(cancelled.retired_requests, vec![a]);
+                assert!(
+                    cancel_at(&mut rank, a, 112.0, None)
+                        .retired_requests
+                        .is_empty()
+                );
+                assert!(rank.take_due_emissions(116.0).unwrap().is_none());
+            } else {
+                let released = rank.take_due_emissions(116.0).unwrap().unwrap().outputs;
+                assert_eq!(released.len(), 1);
+                assert!(released[0].request_id == a && released[0].completed);
+                assert!(rank.take_due_emissions(200.0).unwrap().is_none());
+            }
+            assert!(rank.is_drained());
+        }
+    }
+
+    #[test]
+    fn sglang_overlap_drops_the_held_token_of_a_retracted_request() {
+        // A tight pool (14 pages of 4 tokens) makes a decode retract one of
+        // two growing requests. The token the previous decode sampled for it
+        // is still held; SGLang skips the retracted request when it processes
+        // that result, so the token is dropped and generated again after
+        // readmission. Every request still streams each token once, in order.
+        let config = EngineConfig {
+            backend: Backend::Sglang,
+            num_gpu_blocks: 14,
+            block_size: 4,
+            max_num_seqs: 4,
+            max_num_batched_tokens: 32,
+            sglang: crate::engine::SglangConfig {
+                chunked_prefill_size: 32,
+                schedule_conservativeness: 0.3,
+                overlap_output_release: overlap(2.0, Some(3.0), false),
+                ..Default::default()
+            },
+            timing_model: TimingModelConfig::Fixed {
+                prefill_ms: 10.0,
+                decode_ms: 1.0,
+            },
+            aic_nextn: Some(1),
+            aic_nextn_accept_rates: Some("0.0".to_string()),
+            ..EngineConfig::default()
+        };
+        let mut rank = SchedulerRank::new(
+            RankIdentity {
+                worker_id: 1,
+                dp_rank: 0,
+                dp_size: NonZeroU32::MIN,
+            },
+            &config,
+        )
+        .unwrap();
+        let [r1, r2] = [1, 2].map(|n| Uuid::from_u128(97_090 + n));
+        submit_at(&mut rank, r1, 30, 0.0);
+        let mut released = Vec::new();
+        let (mut now_ms, outputs) = overlap_pass(&mut rank, 0.0);
+        released.extend(outputs);
+        submit_at(&mut rank, r2, 30, now_ms);
+        // The previous pass's outputs, which the next pass's result handling
+        // releases; older results were processed before it.
+        let ids = |outputs: Option<&(f64, Vec<Output>)>| {
+            outputs.map_or_else(Vec::new, |(_, outputs)| {
+                outputs.iter().map(|output| output.request_id).collect()
+            })
+        };
+        let mut dropped = 0;
+        while rank.is_ready() {
+            let before = ids(rank.held_outputs.as_ref().unwrap().latest.as_ref());
+            let pass = rank.execute_pass(now_ms).unwrap();
+            for event in &pass.start_effects.pressure_events {
+                if before.contains(&event.request_id) {
+                    let queued = ids(rank.held_outputs.as_ref().unwrap().returned.back());
+                    assert!(!queued.contains(&event.request_id));
+                    dropped += 1;
+                }
+            }
+            while let Some(at_ms) = rank
+                .next_emission_ms()
+                .filter(|at_ms| *at_ms <= pass.end_ms)
+            {
+                let due = rank.take_due_emissions(at_ms).unwrap().unwrap();
+                released.extend(due.outputs.into_iter().map(|output| (at_ms, output)));
+            }
+            let completed = rank.complete_pass(pass.pending, pass.end_ms).unwrap();
+            released.extend(
+                completed
+                    .outputs
+                    .into_iter()
+                    .map(|output| (pass.end_ms, output)),
+            );
+            now_ms = pass.end_ms;
+        }
+        released.extend(release_all(&mut rank));
+        assert!(rank.is_drained());
+        assert!(
+            dropped > 0,
+            "the pool is tight enough to retract a held request"
+        );
+        for request_id in [r1, r2] {
+            let tokens = released
+                .iter()
+                .filter(|(_, output)| output.request_id == request_id)
+                .map(|(_, output)| output.token_id.unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(tokens, (10..40).collect::<Vec<_>>(), "{request_id}");
+            let times = token_times(&released, request_id);
+            assert!(times.is_sorted(), "{request_id}");
+        }
+    }
+
+    #[test]
+    fn sglang_overlap_drains_a_final_first_token_once_after_processing() {
+        // A finishes with its first token and nothing runs next: an iteration
+        // without a batch processes the result 6 ms after the pass ends.
+        let a = Uuid::from_u128(97_071);
+        let mut rank = overlap_rank(overlap(6.0, None, false));
+        submit_at(&mut rank, a, 1, 0.0);
+        assert!(overlap_pass(&mut rank, 0.0).1.is_empty());
+        assert!(!rank.is_ready());
+        assert!(!rank.is_drained());
+        assert_eq!(rank.next_emission_ms(), Some(106.0));
+        assert!(rank.take_due_emissions(105.0).unwrap().is_none());
+        let released = rank.take_due_emissions(106.0).unwrap().unwrap().outputs;
+        assert_eq!(released.len(), 1);
+        assert!(released[0].request_id == a && released[0].completed);
+        assert!(rank.is_drained());
+        assert!(rank.take_due_emissions(200.0).unwrap().is_none());
+    }
+
+    #[test]
+    fn sglang_overlap_command_that_leaves_no_next_pass_processes_the_held_result() {
+        // A's first token waits for the pass B makes ready; cancelling B
+        // leaves no batch, so the loop processes A's result in an empty
+        // iteration at the command, 3 ms later.
+        let [a, b] = [1, 2].map(|n| Uuid::from_u128(97_080 + n));
+        let mut rank = overlap_rank(overlap(3.0, None, false));
+        submit_at(&mut rank, a, 1, 0.0);
+        submit_at(&mut rank, b, 4, 0.0);
+        assert!(overlap_pass(&mut rank, 0.0).1.is_empty());
+        assert_eq!(rank.next_emission_ms(), None);
+        let cancelled = cancel_at(&mut rank, b, 100.0, None);
+        assert!(cancelled.suppressed_pending_output);
+        assert!(!rank.is_ready());
+        assert_eq!(rank.next_emission_ms(), Some(103.0));
+        let released = release_all(&mut rank);
+        assert_eq!(released.len(), 1);
+        assert!(released[0].1.request_id == a && released[0].1.completed);
+        assert!(rank.is_drained());
     }
 
     #[test]

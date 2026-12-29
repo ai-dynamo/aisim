@@ -23,6 +23,7 @@ from aisim_core.data.host_cost import (
     write_unqueued_entry,
 )
 from aisim_core.host_cost import replay
+from aisim_core.host_cost.lookup import tokenizer_key
 
 pytestmark = pytest.mark.unit
 
@@ -31,7 +32,7 @@ QWEN = "Qwen/Qwen3.5-397B-A17B"
 GLM = "nvidia/GLM-5.3-NVFP4"
 
 
-def _tokenizer_run(tmp_path, name, *, framework, version, tokenizer, per_token_us, base_ms=0.0):
+def _tokenizer_run(tmp_path, name, *, framework, version, tokenizer, per_token_us, base_ms=0.0, cpu=CPU):
     rng = random.Random(name)
     rows = []
     for index in range(60):
@@ -59,7 +60,7 @@ def _tokenizer_run(tmp_path, name, *, framework, version, tokenizer, per_token_u
         "tokenizer_class": "Tokenizer",
         "tokenizer_is_fast": True,
         "tokenizer_workers": 1,
-        "host": {"cpu_model": CPU, "cpu_threads": 192},
+        "host": {"cpu_model": cpu, "cpu_threads": 192},
     }
     (run / "environment.json").write_text(json.dumps(environment))
     return run
@@ -214,6 +215,38 @@ def test_unmeasured_deployments_have_no_default(local, kwargs):
     assert _measured(**kwargs) is None
 
 
+QWEN38_CHECKPOINTS = (
+    "Qwen/Qwen3.8-Flash-Next-FP8",
+    "RadixArk/Qwen3.8-Flash-Next-NVFP4",
+    "nvidia/Qwen3.8-Flash-Next-NVFP4",
+)
+
+
+def test_every_qwen38_checkpoint_reads_the_grace_measurement_by_its_lscpu_name(dataset, tmp_path, monkeypatch):
+    root = _copy(dataset, tmp_path)
+    # lscpu's model name on a GB300 host, as the collector records it.
+    grace = "Neoverse-V2"
+    run = _tokenizer_run(
+        tmp_path, "qwen38", framework="sglang", version="0.5.23", tokenizer="qwen38", per_token_us=1.4, cpu=grace
+    )
+    # Measured from a repository that is none of the served checkpoints, so each one resolves through the mapping.
+    path = write_entry(root, run, system="gb300", model="example/qwen38-tokenizer", gpu_time=None)
+    register_entries(root, [path])
+    monkeypatch.setenv(replay.LOCAL_ENV, str(root))
+    expected = Manifest.model_validate_json((root / path).read_bytes()).configuration_id
+    for model in QWEN38_CHECKPOINTS:
+        assert tokenizer_key(model, []) == "qwen38"
+        measured = _measured(backend="sglang", backend_version="0.5.23", system="gb300", host_cpu=grace, model=model)
+        assert measured.provenance["tokenization"]["configuration_id"] == expected
+        assert measured.tokenization["per_input_token_us"] == pytest.approx(1.4, rel=0.01)
+    # The /proc/cpuinfo IDs lscpu derives that name from are not a host CPU name: nothing matches them.
+    fingerprint = "ARM CPU implementer 0x41 part 0xd4f"
+    model = QWEN38_CHECKPOINTS[-1]
+    assert (
+        _measured(backend="sglang", backend_version="0.5.23", system="gb300", host_cpu=fingerprint, model=model) is None
+    )
+
+
 CONFIG = {
     "system": "b300_sxm",
     "backend": "vllm",
@@ -358,7 +391,7 @@ def test_compiler_applies_the_measured_overhead_only_when_asked(local):
     online = prediction_to_replay_spec(
         _prediction(), execution_mode="online", cpu_overhead_endpoint="chat", cpu_overhead_host_cpu=CPU
     ).backend_deployment
-    assert online.tokenization is None and online.extra_cpu_overhead is None
+    assert (online.tokenization, online.extra_cpu_overhead) == (on.tokenization, on.extra_cpu_overhead)
 
 
 def test_caller_set_fields_win_over_the_measured_overhead(local):
@@ -472,6 +505,48 @@ def test_a_fixed_timing_replay_never_resolves_a_version_from_performance_data(lo
         _prediction(workers=fixed), cpu_overhead_endpoint="chat", cpu_overhead_host_cpu=CPU
     ).backend_deployment
     assert stated.extra_cpu_overhead["base_ms"] == pytest.approx(_measured().extra_cpu_overhead["base_ms"])
+
+
+@pytest.mark.parametrize("timing_type", ["fixed", "polynomial"])
+@pytest.mark.parametrize("environment_root", ["unset", "directory", "missing", "file"])
+def test_custom_prefill_and_decode_validate_roots_without_opening_the_operation_dataset(
+    monkeypatch, tmp_path, timing_type, environment_root
+):
+    import aisim.sweeper.forward_pass_estimator as estimator
+    import aisim_core.sdk.perf_database as perf_database
+    from aisim_core.data import default_systems
+
+    monkeypatch.setattr(estimator, "resolve_systems_paths", lambda *a, **kw: pytest.fail("opened operation tables"))
+    monkeypatch.setattr(default_systems, "default_systems_path", lambda: pytest.fail("expanded default root"))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    root = tmp_path / "systems"
+    if environment_root != "unset":
+        if environment_root == "directory":
+            root.mkdir()
+        elif environment_root == "file":
+            root.write_text("not a directory")
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(root))
+
+    timing = {"type": timing_type}
+    if timing_type == "fixed":
+        timing.update(prefill_ms=10, decode_ms=2)
+    worker = {
+        "timing": timing,
+        "kv_cache": {"capacity": {"type": "fixed", "blocks": 256}},
+    }
+    config = _prediction(
+        model="Qwen/Qwen3-32B-FP8",
+        hardware="h200_sxm",
+        mode="disaggregated",
+        workers={"prefill": worker, "decode": worker},
+    )
+    if environment_root in {"missing", "file"}:
+        with pytest.raises(ValueError, match=f"forward-pass systems path is not a directory: {re.escape(str(root))}"):
+            prediction_to_replay_spec(config)
+        return
+    deployment = prediction_to_replay_spec(config).backend_deployment
+    assert deployment.deployment_mode == "disagg"
 
 
 def test_two_host_cpus_of_one_sku_cannot_write_over_each_other(tmp_path):

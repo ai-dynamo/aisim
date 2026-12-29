@@ -24,6 +24,10 @@
 //! https://github.com/sgl-project/sglang/blob/20621aa14bda7726a8a968f326198eac61717fef/python/sglang/srt/managers/scheduler.py
 //! (`_should_defer_prefill`, `_arm_prefill_decode_interval`, `get_next_batch_to_run`).
 //! This countdown and group feedback integration are independently implemented.
+//!
+//! The optional receive skipper (`recv_skipper.rs`) gates the receive at the top of
+//! each pass, as SGLang v0.5.23's `request_receiver.py:92-94` does at the top of each
+//! loop iteration (`scheduler.py:2026-2058`, `2061-2134`).
 
 use rustc_hash::FxHashSet;
 use std::collections::VecDeque;
@@ -60,6 +64,7 @@ use super::frontend::FrontendRuntime;
 use super::host_loop::{ForwardOutputs, HostLoop};
 use super::policy::apply_schedule_policy;
 use super::prefill::{PrefillFpmItem, get_new_batch_prefill};
+use super::recv_skipper::{LoopBatch, RecvSkipper};
 use super::request::{SglangRequest, WaitingQueue};
 use super::vision::VisionCache;
 use crate::engine::scheduler::{
@@ -101,11 +106,24 @@ pub(crate) struct SglangCore {
     host: Option<HostLoop>,
     /// Worker pools a request crosses before it reaches the scheduler inbox.
     frontend: Option<FrontendRuntime>,
+    /// `--scheduler-recv-interval` above one: iterations read the socket only
+    /// when the skipper's weighted count reaches the interval.
+    recv_skipper: Option<RecvSkipper>,
+    /// Requests in the scheduler socket that no iteration has read yet. The
+    /// host loop keeps them in its inbox instead.
+    unreceived: VecDeque<SglangRequest>,
+    /// The last shared pass boundary. A pass that starts later follows idle
+    /// virtual time.
+    last_boundary_ms: Option<f64>,
     /// Prefill-rank requests whose extend finished under the host loop but whose
     /// result the scheduler has not observed yet (`disagg_prefill_inflight_queue`):
     /// they leave the batch at once and are handed off when the next iteration
     /// observes that forward.
     inflight_source: Vec<SglangRequest>,
+    /// `hold_finishing_slots`: requests that finished in the last pass. Its
+    /// result is processed only after the next batch is formed, so they keep
+    /// their running slot and KV through this pass's formation but do not run.
+    pub(super) finishing: Vec<SglangRequest>,
     /// Device time of the forward the last pass launched under the host loop.
     last_forward_ms: Option<f64>,
     /// When each later PP stage finishes the forward it last took; empty without later stages.
@@ -268,6 +286,7 @@ impl SglangCore {
         let config = SglangConfig::from_args(&args);
         let enable_prefix_caching = config.enable_prefix_caching;
         let host = config.host_loop.then(HostLoop::new);
+        let recv_skipper = RecvSkipper::maybe_create(config.scheduler_recv_interval);
         let frontend = config.frontend.clone().map(FrontendRuntime::new);
         let vision_cache = VisionCache::new(config.vlm_cache_bytes);
         let total_tokens = args.num_gpu_blocks * args.block_size;
@@ -335,7 +354,11 @@ impl SglangCore {
             lifecycle_events: Vec::new(),
             host,
             frontend,
+            recv_skipper,
+            unreceived: VecDeque::new(),
+            last_boundary_ms: None,
             inflight_source: Vec::new(),
+            finishing: Vec::new(),
             last_forward_ms: None,
             pipeline_stage_free_ms: Vec::new(),
             last_forward_ready_ms: None,
@@ -686,8 +709,8 @@ impl SglangCore {
         self.active_request_ids.contains(&uuid)
     }
 
-    /// Requests `active_request_ids` indexes: queued, running, inflight, delivered
-    /// to the host loop, or still inside the frontend pools.
+    /// Requests `active_request_ids` indexes: queued, running, inflight, not yet
+    /// received, delivered to the host loop, or still inside the frontend pools.
     #[cfg(test)]
     fn indexed_request_ids(&self) -> FxHashSet<Uuid> {
         self.waiting
@@ -695,6 +718,8 @@ impl SglangCore {
             .chain(&self.prebuilt_ready)
             .chain(&self.running)
             .chain(&self.inflight_source)
+            .chain(&self.finishing)
+            .chain(&self.unreceived)
             .map(|request| request.uuid)
             .chain(self.host.iter().flat_map(HostLoop::request_ids))
             .chain(self.frontend.iter().flat_map(FrontendRuntime::request_ids))
@@ -720,6 +745,8 @@ impl SglangCore {
             }
             // The scheduler thread receives it at the top of its next iteration.
             (None, Some(host)) => host.submit(request),
+            // It waits in the socket for an iteration that reads it.
+            (None, None) if self.recv_skipper.is_some() => self.unreceived.push_back(request),
             (None, None) => self.waiting.push_back(request),
         }
         Ok(uuid)
@@ -768,9 +795,23 @@ impl SglangCore {
     }
 
     pub(crate) fn complete_engine_boundary(&mut self, now_ms: f64) {
+        self.last_boundary_ms = Some(now_ms);
+        self.release_idle_finishing();
         if self.kv_manager.complete_host_boundary(now_ms) {
             self.batch_is_full = false;
             self.bump_capacity_generation();
+        }
+    }
+
+    /// `hold_finishing_slots`: with no next batch to form, the loop's iteration
+    /// without a batch processes the last result at once and frees the
+    /// requests it finished.
+    pub(crate) fn release_idle_finishing(&mut self) {
+        if !self.finishing.is_empty() && (!self.is_ready() || self.waiting_for_external_command()) {
+            for request in std::mem::take(&mut self.finishing) {
+                self.complete_source(request, 0.0);
+            }
+            self.publish_kv_events_if_idle();
         }
     }
 
@@ -782,17 +823,33 @@ impl SglangCore {
         self.kv_manager.set_host_offload_observer(observer);
     }
 
+    /// Context-only output cap, before physical KV constraints. Admission
+    /// guards must not use the pool itself to hide insufficient KV headroom.
+    pub(crate) fn context_output_limit(&self, prompt_len: usize) -> usize {
+        self.config.max_model_len.map_or(usize::MAX, |window| {
+            window
+                .saturating_sub(1)
+                .saturating_sub(prompt_len.saturating_add(1))
+        })
+    }
+
+    /// Context-only fresh-prompt limit, before physical KV constraints. A
+    /// prompt at or above it is rejected alone when the scheduler next runs.
+    pub(crate) fn context_input_limit(&self) -> usize {
+        self.config.max_model_len.map_or(usize::MAX, |window| {
+            window.saturating_sub(1).saturating_sub(5)
+        })
+    }
+
     fn build_request(&self, request: DirectRequest) -> SglangRequest {
         let prompt_len = request.tokens.len();
-        let limit = self
-            .config
-            .max_request_len()
-            .saturating_sub(prompt_len + 1)
-            .min(self.config.total_kv_tokens.saturating_sub(
-                super::config::ceil_to_block(prompt_len, self.config.block_size)
-                    + self.config.block_size
-                    + 1,
-            ));
+        let limit =
+            self.context_output_limit(prompt_len)
+                .min(self.config.total_kv_tokens.saturating_sub(
+                    super::config::ceil_to_block(prompt_len, self.config.block_size)
+                        + self.config.block_size
+                        + 1,
+                ));
         let max_output_tokens = request.effective_max_output_tokens().min(limit);
         // With an exact output plan, `max_output_tokens` on the request is the requested maximum.
         let budget_max_output_tokens = request.max_output_tokens.min(limit).max(max_output_tokens);
@@ -927,6 +984,21 @@ impl SglangCore {
             .position(|request| request.uuid == request_id)
         {
             Some(self.inflight_source.remove(index))
+        } else if let Some(index) = self
+            .finishing
+            .iter()
+            .position(|request| request.uuid == request_id)
+        {
+            // Its result is still unprocessed: it owns KV like a running row.
+            was_running = true;
+            Some(self.finishing.remove(index))
+        } else if let Some(index) = self
+            .unreceived
+            .iter()
+            .position(|request| request.uuid == request_id)
+        {
+            // Never received: it owns no KV and leaves no output.
+            self.unreceived.remove(index)
         } else if let Some(request) = self
             .host
             .as_mut()
@@ -996,11 +1068,27 @@ impl SglangCore {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
+        self.queues_are_empty()
+            && self.unreceived.is_empty()
+            && self.host.as_ref().is_none_or(HostLoop::is_idle)
+    }
+
+    /// Whether the scheduler's queues and batches are empty, ignoring requests
+    /// still in the socket: SGLang's `is_fully_idle` does not see them either.
+    fn queues_are_empty(&self) -> bool {
         self.waiting.is_empty()
             && self.prebuilt_ready.is_empty()
             && self.running.is_empty()
             && self.inflight_source.is_empty()
-            && self.host.as_ref().is_none_or(HostLoop::is_idle)
+            && self
+                .host
+                .as_ref()
+                .is_none_or(HostLoop::observed_every_forward)
+    }
+
+    /// Whether a request waits in the socket for an iteration that reads it.
+    fn has_unreceived(&self) -> bool {
+        !self.unreceived.is_empty() || self.host.as_ref().is_some_and(HostLoop::has_inbox)
     }
 
     /// Whether the scheduler owns nothing to run, observe, or hand off. Requests
@@ -1034,6 +1122,7 @@ impl SglangCore {
                 && self.source_holds.held_len() >= self.config.max_running_requests
                 && self.running.is_empty()
                 && self.inflight_source.is_empty()
+                && self.unreceived.is_empty()
                 && self.host.as_ref().is_none_or(HostLoop::is_idle)
                 && self
                     .waiting
@@ -1041,15 +1130,51 @@ impl SglangCore {
                     .all(|request| request.materialized_tokens == 0))
     }
 
-    pub(crate) fn prepare_group_pass(&mut self, wave_step: u64) {
+    pub(crate) fn prepare_group_pass(&mut self, wave_step: u64, now_ms: f64) {
         // The engine resets the wave only after every rank drains. A local
         // idle rank must retain its ratio while a peer is still busy.
         if wave_step == 0 {
             self.new_token_ratio = self.config.init_new_token_ratio;
+            // No rank had work to run: the group's loops spun to a receive.
+            if let Some(skipper) = &mut self.recv_skipper {
+                skipper.spin_idle();
+            }
         }
+        // Every rank, idle or not, so the group keeps one count.
+        self.resume_after_idle_time(now_ms);
         self.group_pass_prepared = true;
         self.prefill_in_pass = false;
         self.model_work_in_pass = false;
+    }
+
+    /// A pass that starts after its predecessor's boundary follows virtual
+    /// time in which no rank could run: SGLang's loops spun without a batch,
+    /// at no modeled cost, and one of those iterations read the socket.
+    fn resume_after_idle_time(&mut self, now_ms: f64) {
+        if self
+            .last_boundary_ms
+            .is_some_and(|boundary_ms| now_ms > boundary_ms)
+            && let Some(skipper) = &mut self.recv_skipper
+        {
+            skipper.spin_idle();
+        }
+    }
+
+    /// `overlap_output_release`: SGLang's `process_batch_result` skips a request
+    /// that `retract_decode` marked before it processed the previous batch's
+    /// result (v0.5.23 `batch_result_processor.py:345`, `1023`), so the tokens that
+    /// batch sampled for it are neither streamed nor kept. The rank held them;
+    /// the request, waiting for readmission, generates them again.
+    pub(crate) fn discard_retracted_output_tokens(&mut self, request_id: Uuid, count: usize) {
+        let index = self
+            .waiting
+            .iter()
+            .position(|request| request.uuid == request_id)
+            .expect("a retracted request waits for readmission");
+        let mut request = self.waiting.remove(index).expect("indexed request");
+        request.discard_output_tokens(count, self.config.block_size);
+        request.debug_assert_invariants(self.config.block_size);
+        self.waiting.insert(index, request);
     }
 
     /// Duration of the last resolved forward, excluding preselection waits.
@@ -1068,8 +1193,20 @@ impl SglangCore {
     /// Apply the synchronized EXTEND signal once per scheduler round, including
     /// rounds without a GPU forward. Idle siblings must receive the same signal.
     pub(crate) fn finish_group_pass(&mut self, any_rank_prefilled: bool, any_rank_ran_model: bool) {
+        if let Some(skipper) = &mut self.recv_skipper {
+            // Every rank weighs the group's synchronized forward mode.
+            skipper.finish_iteration(if any_rank_prefilled {
+                LoopBatch::Extend
+            } else if !any_rank_ran_model {
+                LoopBatch::None
+            } else if self.config.speculative_max_tokens.is_some() {
+                LoopBatch::TargetVerify
+            } else {
+                LoopBatch::Decode
+            });
+        }
         if !any_rank_ran_model
-            && self.is_empty()
+            && self.queues_are_empty()
             && self.source_holds.is_empty()
             && self.pending_destinations.is_empty()
             && self.destination_holds.is_empty()
@@ -1114,6 +1251,10 @@ impl SglangCore {
             + self.pending_destinations.len()
             + self.destination_holds.len();
         (used + pending + retracted, requests)
+    }
+
+    pub(crate) fn running_request_ids(&self) -> impl Iterator<Item = &Uuid> {
+        self.running.iter().map(|request| &request.uuid)
     }
 
     pub(crate) fn mocker_metrics(&self) -> MockerMetrics {
@@ -1424,6 +1565,9 @@ impl SglangCore {
         }
         let capacity_generation_before = self.capacity_generation;
         let grouped = std::mem::take(&mut self.group_pass_prepared);
+        if !grouped {
+            self.resume_after_idle_time(now_ms);
+        }
         let defer_prefill = self.prefill_rounds_remaining > 0;
         let remaining_after_round = self.prefill_rounds_remaining.saturating_sub(1);
         let new_token_ratio_before = self.new_token_ratio;
@@ -1437,15 +1581,24 @@ impl SglangCore {
             .map(|request| request.uuid)
             .collect::<Vec<_>>();
         self.deliver_frontend(now_ms);
-        if let Some(host) = &mut self.host {
-            for request in host.take_received() {
-                self.lifecycle_events
-                    .push(SchedulerLifecycleEvent::TtftMilestone {
-                        request_id: request.uuid,
-                        stage: TtftMilestone::Received,
-                        at_ms: now_ms,
-                    });
-                self.waiting.push_back(request);
+        // `SchedulerRecvSkipper.handle`: an iteration that skips the receive
+        // leaves every arrival in the socket, invisible to this pass.
+        let receives = self.recv_skipper.as_ref().is_none_or(RecvSkipper::receives);
+        if receives {
+            if let Some(host) = &mut self.host {
+                for request in host.take_received() {
+                    self.lifecycle_events
+                        .push(SchedulerLifecycleEvent::TtftMilestone {
+                            request_id: request.uuid,
+                            stage: TtftMilestone::Received,
+                            at_ms: now_ms,
+                        });
+                    self.waiting.push_back(request);
+                }
+            } else {
+                while let Some(request) = self.unreceived.pop_front() {
+                    self.waiting.push_back(request);
+                }
             }
         }
         // Overlength requests leave the queue now and report rejection after this pass's tokens.
@@ -1459,7 +1612,12 @@ impl SglangCore {
         {
             for _ in 0..self.waiting.len() {
                 let request = self.waiting.pop_front().expect("waiting request retained");
-                if request.prompt_len() < input_limit {
+                // Decode retractions restore an already admitted private row,
+                // without another prompt forward. Only fresh inputs (including
+                // aggregated re-prefills) must satisfy the input admission limit.
+                if (self.config.worker_type == WorkerType::Decode && request.retracted)
+                    || request.prompt_len() < input_limit
+                {
                     self.waiting.push_back(request);
                 } else {
                     rejected.push(request);
@@ -1470,7 +1628,8 @@ impl SglangCore {
         let mut admissions = self.promote_prebuilt_ready();
         let materialized_waiting = !self.prebuilt_ready.is_empty();
         apply_schedule_policy(&mut self.waiting, &self.kv_manager, &self.config);
-        if self.running.is_empty() {
+        // Finished requests still belong to SGLang's running batch here.
+        if self.running.is_empty() && self.finishing.is_empty() {
             self.batch_is_full = false;
         }
 
@@ -1494,8 +1653,9 @@ impl SglangCore {
                 self.new_token_ratio,
                 &self.running,
                 self.batch_is_full,
-                (stage == AdmissionStage::FreshKv)
-                    .then(|| self.source_holds.held_len() + self.inflight_source.len()),
+                (stage == AdmissionStage::FreshKv).then(|| {
+                    self.source_holds.held_len() + self.inflight_source.len() + self.finishing.len()
+                }),
             )
         } else {
             Default::default()
@@ -1629,7 +1789,10 @@ impl SglangCore {
         } else {
             Vec::new()
         };
-        let skip_decode = !finishing_inflight.is_empty()
+        // `hold_finishing_slots`: the last pass's finished requests left the
+        // batch but still hold KV, so the same skip applies.
+        let skip_decode = (!finishing_inflight.is_empty()
+            || (!prefill_pass && !self.finishing.is_empty()))
             && !decode_memory_fits(&self.running, &self.kv_manager, &self.config);
         if !finishing_inflight.is_empty() {
             self.batch_is_full = false;
@@ -1730,7 +1893,19 @@ impl SglangCore {
         } else {
             Vec::new()
         };
-        for request in decode.completed_requests.drain(..) {
+        // `hold_finishing_slots`: this pass is formed, so the overlap loop now
+        // processes the last pass's result and frees its finished requests;
+        // this pass's finished requests hold their slots until the next one.
+        let released_finishing = !self.finishing.is_empty();
+        let finished = if self.config.hold_finishing_slots {
+            std::mem::replace(
+                &mut self.finishing,
+                std::mem::take(&mut decode.completed_requests),
+            )
+        } else {
+            std::mem::take(&mut decode.completed_requests)
+        };
+        for request in finished {
             self.complete_source(request, 0.0);
         }
         // Under the host loop, this pass observes the forward the previous one launched.
@@ -1953,12 +2128,25 @@ impl SglangCore {
             assert_eq!(self.active_request_ids, self.indexed_request_ids());
         }
 
+        // Without a batch the loop iterates again at once. If no peer rank
+        // keeps the group busy, these zero-time iterations count toward the
+        // receive one by one, and either one of them reads the socket or one
+        // finds queued work to run first. Counted before this round's own
+        // weight is added, below or by the group.
+        let unread_rounds = self
+            .recv_skipper
+            .as_ref()
+            .filter(|_| !self.model_work_in_pass && self.has_unreceived())
+            .map(RecvSkipper::idle_iterations_before_receive);
         debug_assert_sglang_scheduler_state(&self.waiting, &self.running, self.config.block_size);
         if !grouped {
             // Standalone core callers have a one-rank synchronization domain.
             self.finish_group_pass(self.prefill_in_pass, self.model_work_in_pass);
             if self.is_drained() {
                 self.new_token_ratio = self.config.init_new_token_ratio;
+                if let Some(skipper) = &mut self.recv_skipper {
+                    skipper.spin_idle();
+                }
             }
         }
         let mut decode_shape = decode.decode.take();
@@ -1996,6 +2184,7 @@ impl SglangCore {
             && self.lifecycle_events.is_empty()
             && self.new_token_ratio == new_token_ratio_before
             && self.capacity_generation == capacity_generation_before
+            && self.unreceived.is_empty()
             && self.host.as_ref().is_none_or(HostLoop::is_idle)
             && launch
                 .as_ref()
@@ -2010,14 +2199,29 @@ impl SglangCore {
             // The forward's end is set when it is priced; `now_ms` holds its place.
             end_ms: now_ms,
             end_without_selection_ms: None,
-            same_timestamp_retry: if defer_prefill {
-                crate::engine::generalized::SameTimestampRetry::Countdown {
-                    remaining: remaining_after_round,
+            same_timestamp_retry: match (
+                defer_prefill.then_some(remaining_after_round),
+                unread_rounds,
+            ) {
+                // Both countdowns advance once per round, so their maximum
+                // strictly decreases until a round makes progress.
+                (Some(deferred), Some(unread)) => {
+                    crate::engine::generalized::SameTimestampRetry::Countdown {
+                        remaining: deferred.max(unread),
+                    }
                 }
-            } else if self.new_token_ratio != new_token_ratio_before {
-                crate::engine::generalized::SameTimestampRetry::Retry
-            } else {
-                crate::engine::generalized::SameTimestampRetry::Exhausted
+                (Some(remaining), None) | (None, Some(remaining)) => {
+                    crate::engine::generalized::SameTimestampRetry::Countdown { remaining }
+                }
+                (None, None) if self.new_token_ratio != new_token_ratio_before => {
+                    crate::engine::generalized::SameTimestampRetry::Retry
+                }
+                // An iteration without a batch processed the last result:
+                // the freed slots may admit work at once.
+                (None, None) if released_finishing && !self.model_work_in_pass => {
+                    crate::engine::generalized::SameTimestampRetry::Retry
+                }
+                (None, None) => crate::engine::generalized::SameTimestampRetry::Exhausted,
             },
             #[cfg(test)]
             completed_requests: output_signals

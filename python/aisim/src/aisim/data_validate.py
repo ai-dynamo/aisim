@@ -27,6 +27,7 @@ from aisim_core.data.fetch import (
     fetch_support,
     resolve_revision,
 )
+from aisim_core.data.fpm_layout import storage_path
 from aisim_core.data.loaders import LoaderError
 from aisim_core.data.names_check import check_names, discover_manifests
 
@@ -48,6 +49,15 @@ def _finding(check: str, path: str, message: str, **extra: Any) -> dict[str, Any
     return {"check": check, "path": path, "message": message, **extra}
 
 
+def _check_fpm(root: Path, path: str, _manifest: Manifest) -> list[dict[str, Any]]:
+    from aisim_core.data.fpm_checks import check_fpm_entry
+
+    return [_finding("fpm", f.path, f.message, code=f.code) for f in check_fpm_entry(root, path)]
+
+
+register_entry_check("fpm", _check_fpm)
+
+
 def validate_local(path: str | Path) -> dict[str, Any]:
     path = Path(path)
     if not path.exists():
@@ -60,15 +70,18 @@ def validate_local(path: str | Path) -> dict[str, Any]:
         findings.append(_finding("manifest", manifest_path, detail))
     root = _dataset_root(path, manifests)
     dataset_checked = False
-    cataloged: set[str] = set()  # manifests check_dataset already checked
+    cataloged: set[Path] = set()  # manifests check_dataset already checked
 
     if path.is_dir() and path == root and (root / "catalog" / "dataset.json").is_file():
         dataset_checked = True
         try:
             index = check_dataset(root, unchecked_categories=UNCHECKED_CATEGORIES)
+            roots = {category: ref.root for category, ref in index.categories.items()}
             for reference in index.categories.values():
                 entries = CategoryIndex.model_validate_json(_verify(root, reference.index).read_bytes())
-                cataloged.update(entry.manifest.path for entry in entries.entries)
+                cataloged.update(root / storage_path(entry.manifest.path, roots) for entry in entries.entries)
+            # Catalog paths need not use a discoverable manifest filename. Run entry checks once per physical file.
+            manifests.extend(sorted(cataloged.difference(manifests)))
         except _ERRORS as exc:
             findings.append(_finding("dataset", "catalog/dataset.json", f"{type(exc).__name__}: {exc}"))
     for manifest_file in manifests:
@@ -80,7 +93,7 @@ def validate_local(path: str | Path) -> dict[str, Any]:
             continue
         if manifest.category in UNCHECKED_CATEGORIES:
             skipped.add(manifest.category)
-        if relative not in cataloged:  # check_dataset already checked the catalog entries
+        if manifest_file not in cataloged:  # check_dataset already checked the catalog entries
             check = check_envelope if manifest.category in UNCHECKED_CATEGORIES else check_manifest
             try:
                 check(root, relative)

@@ -224,6 +224,12 @@ class TrafficPredictionLoad(StrictModel):
         result = handler(self)
         if self.agentic_warmup_policy == "repeated_prefixes":
             result.pop("agentic_warmup_policy", None)
+        if self.agentic_warmup_requests_per_lane is None:
+            result.pop("agentic_warmup_requests_per_lane", None)
+        if not self.ignore_trace_delays:
+            result.pop("ignore_trace_delays", None)
+        if self.agentic_lanes_per_rank is None:
+            result.pop("agentic_lanes_per_rank", None)
         return result
 
     type: Literal[
@@ -238,9 +244,12 @@ class TrafficPredictionLoad(StrictModel):
     seed: NonNegativeInt | None = None
     speedup: PositiveFloat | None = None
     agentic_lanes: PositiveInt | None = None
+    agentic_lanes_per_rank: PositiveInt | None = None
     agentic_snapshot: AgenticSnapshotOptions | None = None
     agentic_warmup: bool = Field(default=False, strict=True)
+    agentic_warmup_requests_per_lane: int | None = Field(default=None, strict=True, gt=0)
     agentic_profile: AgenticProfileOptions | None = None
+    ignore_trace_delays: bool = Field(default=False, strict=True)
 
     @model_validator(mode="before")
     @classmethod
@@ -253,7 +262,16 @@ class TrafficPredictionLoad(StrictModel):
     @model_validator(mode="after")
     def _validate_fields_for_type(self) -> TrafficPredictionLoad:
         _validate_load_fields(self)
+        if self.agentic_lanes_per_rank is not None and self.agentic_lanes is None:
+            raise ValueError("agentic_lanes_per_rank requires a resolved agentic_lanes count")
         return self
+
+
+LaneDomain = Choices[PositiveInt] | IntegerRange
+
+
+class AgenticLanesPerAttentionRank(StrictModel):
+    per_attention_rank: PositiveInt | LaneDomain
 
 
 class TrafficRecommendationLoad(StrictModel):
@@ -264,6 +282,10 @@ class TrafficRecommendationLoad(StrictModel):
         result = handler(self)
         if self.agentic_warmup_policy == "repeated_prefixes":
             result.pop("agentic_warmup_policy", None)
+        if self.agentic_warmup_requests_per_lane is None:
+            result.pop("agentic_warmup_requests_per_lane", None)
+        if not self.ignore_trace_delays:
+            result.pop("ignore_trace_delays", None)
         return result
 
     type: Literal[
@@ -279,10 +301,12 @@ class TrafficRecommendationLoad(StrictModel):
     seed: NonNegativeInt | None = None
     fraction: PositiveFloat | Choices[PositiveFloat] | NumericRange | None = None
     speedup: PositiveFloat | Choices[PositiveFloat] | NumericRange | None = None
-    agentic_lanes: PositiveInt | None = None
+    agentic_lanes: PositiveInt | LaneDomain | AgenticLanesPerAttentionRank | None = None
     agentic_snapshot: AgenticSnapshotOptions | None = None
     agentic_warmup: bool = Field(default=False, strict=True)
+    agentic_warmup_requests_per_lane: int | None = Field(default=None, strict=True, gt=0)
     agentic_profile: AgenticProfileOptions | None = None
+    ignore_trace_delays: bool = Field(default=False, strict=True)
 
     @model_validator(mode="before")
     @classmethod
@@ -295,6 +319,11 @@ class TrafficRecommendationLoad(StrictModel):
     @model_validator(mode="after")
     def _validate_fields_for_type(self) -> TrafficRecommendationLoad:
         _validate_load_fields(self)
+        lanes = self.agentic_lanes
+        if isinstance(lanes, AgenticLanesPerAttentionRank):
+            lanes = lanes.per_attention_rank
+        if isinstance(lanes, (Choices, IntegerRange)) and isinstance(self.speedup, (Choices, NumericRange)):
+            raise ValueError("traffic.load can search speedup or agentic_lanes, but cannot search both")
         for name in (
             "concurrency",
             "requests_per_second",
@@ -303,7 +332,7 @@ class TrafficRecommendationLoad(StrictModel):
             "speedup",
             "agentic_lanes",
         ):
-            value = getattr(self, name)
+            value = lanes if name == "agentic_lanes" else getattr(self, name)
             if isinstance(value, (IntegerRange, NumericRange)) and value.range.min <= 0:
                 raise ValueError(f"traffic.load.{name} range requires min > 0")
         return self
@@ -320,7 +349,9 @@ def _validate_load_fields(load) -> None:
             "fraction",
             "speedup",
             "agentic_lanes",
+            "agentic_lanes_per_rank",
             "agentic_snapshot",
+            "agentic_warmup_requests_per_lane",
             "agentic_profile",
         )
         if getattr(load, name, None) is not None
@@ -329,6 +360,8 @@ def _validate_load_fields(load) -> None:
         used.add("agentic_warmup")
     if load.agentic_warmup_policy != "repeated_prefixes":
         used.add("agentic_warmup_policy")
+    if load.ignore_trace_delays:
+        used.add("ignore_trace_delays")
     allowed = {
         "concurrency": {"concurrency"},
         "poisson": {"requests_per_second", "sessions_per_second", "seed"},
@@ -337,10 +370,13 @@ def _validate_load_fields(load) -> None:
         "trace_timestamps": {
             "speedup",
             "agentic_lanes",
+            "agentic_lanes_per_rank",
             "agentic_snapshot",
             "agentic_warmup",
             "agentic_warmup_policy",
+            "agentic_warmup_requests_per_lane",
             "agentic_profile",
+            "ignore_trace_delays",
         },
     }[load.type]
     unexpected = used - allowed
@@ -378,14 +414,23 @@ class _TrafficConfigBase(StrictModel):
             raise ValueError("live_trajectory_v1 requires agentic_warmup and agentic_profile")
         if load.agentic_warmup_policy == "primers_only" and not load.agentic_warmup:
             raise ValueError("primers_only requires agentic_warmup")
+        if load.agentic_warmup_requests_per_lane is not None:
+            if not load.agentic_warmup:
+                raise ValueError("agentic_warmup_requests_per_lane requires agentic_warmup")
+            if load.agentic_warmup_policy == "primers_only":
+                raise ValueError("agentic_warmup_requests_per_lane cannot be combined with primers_only")
+        if load.ignore_trace_delays:
+            if load.speedup is not None:
+                raise ValueError("ignore_trace_delays cannot be combined with speedup")
+            if not isinstance(source, TraceSource) or source.format not in {"weka", "agentic_mooncake", "dynamo"}:
+                raise ValueError("ignore_trace_delays requires weka, agentic_mooncake, or agentic dynamo input")
         if load.agentic_snapshot is not None and load.agentic_lanes is None:
             raise ValueError("agentic_snapshot requires positive agentic_lanes")
-        if (
-            load.agentic_snapshot is not None
-            and load.agentic_snapshot.initial_selections is not None
-            and len(load.agentic_snapshot.initial_selections) != load.agentic_lanes
-        ):
-            raise ValueError("initial_selections must contain exactly one selection per lane")
+        if load.agentic_snapshot is not None and load.agentic_snapshot.initial_selections is not None:
+            if not isinstance(load.agentic_lanes, int):
+                raise ValueError("initial_selections requires a fixed agentic_lanes count")
+            if len(load.agentic_snapshot.initial_selections) != load.agentic_lanes:
+                raise ValueError("initial_selections must contain exactly one selection per lane")
         if isinstance(source, TraceSource):
             if load.type not in {"trace_timestamps", "concurrency"}:
                 raise ValueError("trace traffic requires trace_timestamps or concurrency load")

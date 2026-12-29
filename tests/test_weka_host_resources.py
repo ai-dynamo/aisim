@@ -11,7 +11,7 @@ import pytest
 
 from aisim import resources
 from aisim.compiler import prediction_to_replay_spec
-from aisim.config import CorePredictionConfig
+from aisim.config import CorePredictionConfig, CoreRecommendationConfig
 from aisim.config.common import ResourceConfig
 from aisim.resources import (
     GB,
@@ -198,6 +198,34 @@ def test_weka_bounds_preserve_source_and_snapshot_configuration(tmp_path):
     assert _peak(bounds) == _peak(
         _workload(trace, agentic_lanes=12, agentic_snapshot={"seed": 42}, agentic_warmup=True)
     )
+
+
+def test_weka_bounds_use_the_largest_lane_count_of_a_search_domain(tmp_path):
+    trace = _write_trace(tmp_path, _play())
+    traffic = {
+        "source": {"type": "trace", "format": "weka", "paths": [str(trace)]},
+        "load": {"type": "trace_timestamps", "agentic_snapshot": {"seed": 42}, "agentic_warmup": True},
+    }
+
+    def bounds(lanes):
+        raw = {
+            "engine": {
+                "mode": "aggregated",
+                "model": "example/model",
+                "hardware": "h200_sxm",
+                "context_length": 1024,
+                "workers": {"aggregated": {}},
+            },
+            "traffic": {**traffic, "load": {**traffic["load"], "agentic_lanes": lanes}},
+            "optimization": {"target": "pareto"},
+        }
+        return workload_bounds(CoreRecommendationConfig.model_validate(raw))
+
+    fixed = bounds(12)
+    assert fixed["agentic_lanes"] == 12
+    assert bounds({"choices": [12, 2]}) == fixed
+    assert bounds({"range": {"min": 1, "max": 12, "scale": "log"}}) == fixed
+    assert _peak(fixed) > _peak(bounds(2))
 
 
 @pytest.mark.parametrize("allocation", ["planned_outputs", "normalized_hashes"])
@@ -509,3 +537,19 @@ def test_weka_cache_is_bounded_and_directory_changes_invalidate_it(tmp_path, mon
     after = estimate_workload(_workload(tmp_path), stack="engine")
     assert after.input_token_bytes > before.input_token_bytes
     assert len(weka_parses) == 4 + 3 + 4
+
+
+@pytest.mark.parametrize("stack", ["engine", "dynamo"])
+def test_symlinked_trace_estimates_keep_their_original_admission(tmp_path, stack):
+    source = tmp_path / "source"
+    source.mkdir()
+    trace = _write_trace(source, _play())
+    link = tmp_path / "directory-link"
+    link.symlink_to(source, target_is_directory=True)
+    assert estimate_workload(_workload(link), stack=stack) == estimate_workload(_workload(source), stack=stack)
+
+    file_link = tmp_path / "file-link.jsonl"
+    file_link.symlink_to(trace)
+    estimate = estimate_workload(_workload(file_link), stack=stack)
+    assert estimate.estimated_peak_bytes is None
+    assert "symlink" in estimate.reason

@@ -5,7 +5,7 @@
 
 //! `Engine`: the compiled-spec execution core.
 //!
-//! Mirrors `aisim.sdk.backends.base_backend`'s static orchestration
+//! Mirrors `aisim_core.sdk.backends.base_backend`'s static orchestration
 //! (`run_static` / `run_static_latency_only` / `_run_static_breakdown` /
 //! `_run_context_phase` / `_run_generation_phase`) but executes a precompiled
 //! [`EngineSpec`] — Python no longer walks the op list per call. The per-phase
@@ -36,9 +36,9 @@ use crate::perfmodel::afd::plan::AfdExecutionPlan;
 use crate::perfmodel::engine::spec::{EncoderImageShape, EngineSpec, VisionSpec};
 use crate::session::{
     ContextOpFilter, OpList, OpListPlan, OpMemo, QueryMemo, context_op_runtime,
-    generation_op_runtime, get_mix_step_ops, query_context_op, query_generation_op,
-    run_context_ops, run_context_ops_planned, run_context_ops_with, run_generation_ops_step,
-    run_generation_ops_step_beamed_with, run_generation_ops_step_planned,
+    draft_phase_global_tokens, generation_op_runtime, get_mix_step_ops, query_context_op,
+    query_generation_op, run_context_ops, run_context_ops_planned, run_context_ops_with,
+    run_generation_ops_step, run_generation_ops_step_beamed_with, run_generation_ops_step_planned,
 };
 use crate::{ForwardPassMetrics, ForwardPassWorkerType, validate_forward_pass_metrics};
 
@@ -671,14 +671,44 @@ enum RankObserver<'a> {
     Values(&'a mut Option<RankOperationValues>),
 }
 
+/// Iteration-wide cross-rank token sums for ragged multi-rank attention-DP
+/// steps. `bounded` holds `(window_size, bounded_sum)` for DSv4.1 bounded
+/// decoder-replay stages whose prefill extends are clamped to `window_size`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct RaggedGlobalTokens {
+    full: Option<u32>,
+    prefill_full: Option<u32>,
+    decode_full: Option<u32>,
+    bounded: Option<(u32, u32)>,
+    eager_decode: bool,
+}
+
+impl RaggedGlobalTokens {
+    fn for_stage(self, bounded_window: Option<u32>) -> Option<u32> {
+        match bounded_window {
+            None => self.full,
+            Some(window) => self
+                .bounded
+                .and_then(|(w, sum)| (w == window).then_some(sum)),
+        }
+    }
+}
+
 /// Every scheduled-work field a rank dispatch reads
-/// ([`Engine::rank_latency_ms`]): the five counters and the prefill-length
-/// variance bits, with the detail the entry keeps.
+/// ([`Engine::rank_latency_ms`]): the five counters, the longest decode
+/// request's KV length when the engine reads it
+/// ([`Engine::longest_decode_kv`], else 0), the prefill-length variance
+/// bits and the iteration-wide token totals, with the detail the entry keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct RankKey([u32; 5], u64, RankDetail);
+struct RankKey([u32; 6], u64, RankDetail, RaggedGlobalTokens);
 
 impl RankKey {
-    fn of(metrics: &ForwardPassMetrics, detail: RankDetail) -> Self {
+    fn of(
+        metrics: &ForwardPassMetrics,
+        longest_decode_kv: u32,
+        detail: RankDetail,
+        global_tokens: RaggedGlobalTokens,
+    ) -> Self {
         let sched = &metrics.scheduled_requests;
         Self(
             [
@@ -687,9 +717,11 @@ impl RankKey {
                 sched.sum_prefill_kv_tokens,
                 sched.num_decode_requests,
                 sched.sum_decode_kv_tokens,
+                longest_decode_kv,
             ],
             sched.var_prefill_length.to_bits(),
             detail,
+            global_tokens,
         )
     }
 }
@@ -714,10 +746,9 @@ const SHARED_NAME_LISTS: usize = 16;
 struct MixStepPlan {
     names: Arc<[String]>,
     /// Slot of each context operation, which runs in the shared or the
-    /// context-attention pass.
+    /// context-attention/draft pass.
     context_slot: Vec<usize>,
-    /// Slot of each generation-attention operation; the decode-attention
-    /// pass runs no other generation operation.
+    /// Slot of each operation selected by the decode pass.
     generation_slot: Vec<Option<usize>>,
 }
 
@@ -733,17 +764,17 @@ impl MixStepPlan {
             })
         };
         let mut context_slot = vec![0; context.len()];
-        // Pass 1 skips context attention, which pass 2 runs alone.
+        // Follow the same shared/prefill order as the two mixed-step walkers.
         for attention in [false, true] {
             for (index, op) in context.iter().enumerate() {
-                if op.is_context_attention() == attention {
+                if op.runs_in_mixed_prefill(generation) == attention {
                     context_slot[index] = slot_of(op);
                 }
             }
         }
         let generation_slot = generation
             .iter()
-            .map(|op| op.is_generation_attention().then(|| slot_of(op)))
+            .map(|op| op.runs_in_mixed_decode().then(|| slot_of(op)))
             .collect();
         Self {
             names: names.into(),
@@ -1234,6 +1265,9 @@ pub struct Engine {
     /// `(nextn + 1)` exactly as Python `_run_generation_phase:200`
     /// (`batch_size = batch_size * (model._nextn + 1)`). 0 disables scaling.
     nextn: u32,
+    /// Captured CUDA-graph decode batch sizes (strictly ascending logical
+    /// request counts). Empty disables CUDA-graph batch padding.
+    cuda_graph_batch_sizes: Vec<u32>,
     pub(crate) profile_snapshot: Option<tempfile::TempDir>,
     profile_phase: Option<ForwardPassWorkerType>,
     legacy_profile: bool,
@@ -1265,6 +1299,17 @@ pub struct Engine {
     op_memo: OnceLock<OpMemo>,
     /// Name lists of walks without name slots, shared across ranks.
     shared_names: Mutex<Vec<Arc<[String]>>>,
+    /// Shared window of bounded DeepSeek-V4.1 decoder-replay stages.
+    dsv41_bounded_window: Option<u32>,
+    /// Whether any op reads an iteration-wide token total.
+    uses_global_tokens: bool,
+    /// Whether any op has an eager decode lane distinct from CUDA-graph execution.
+    uses_eager_decode_lane: bool,
+    /// Whether a draft op reads an iteration-wide token total.
+    uses_draft_global_tokens: bool,
+    /// Whether a generation op reads the longest decode request's KV
+    /// length; decided on first use ([`Self::reads_longest_decode_kv`]).
+    reads_longest_decode_kv: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -1319,6 +1364,13 @@ impl Engine {
                         invalid_attention |= child_invalid;
                     }
                 }
+                if let Op::TokenSwitch(switch) = op {
+                    for children in [std::slice::from_ref(switch.at_most.as_ref()), &switch.above] {
+                        let (child_measured, child_invalid) = inspect(children, context, true);
+                        measured |= child_measured;
+                        invalid_attention |= child_invalid;
+                    }
+                }
             }
             (measured, invalid_attention)
         }
@@ -1350,6 +1402,7 @@ impl Engine {
     /// caller (`AicEngineBuilder` / `from_spec_bytes`) is responsible for
     /// having loaded the matching `PerfDatabase` from `spec.engine`'s identity.
     pub fn build(spec: EngineSpec, db: Arc<PerfDatabase>) -> Result<Engine, AicError> {
+        Self::validate_prefill_host_floor(&spec)?;
         let fpm_execution_profile = Self::validate_fpm_spec(&spec)?;
         Self::build_validated(spec, db, fpm_execution_profile)
     }
@@ -1367,6 +1420,25 @@ impl Engine {
             ));
         }
         crate::operators::kimi_fused_allreduce::validate_spec(&spec, &db)?;
+        crate::perfmodel::config::validate_cuda_graph_batch_sizes(
+            &spec.engine.cuda_graph_batch_sizes,
+            &spec.engine.backend,
+            spec.engine
+                .speculative
+                .as_ref()
+                .and_then(|s| s.nextn)
+                .unwrap_or(0),
+        )?;
+        crate::perfmodel::config::validate_trtllm_op_controls(
+            spec.engine.sparse_kv_offload.as_ref(),
+            spec.engine.spec_state_mode,
+            &spec.engine.backend,
+            spec.engine
+                .speculative
+                .as_ref()
+                .and_then(|s| s.nextn)
+                .unwrap_or(0),
+        )?;
         Self::validate_engine_database_mode(spec.engine.database_mode)?;
         Self::validate_engine_database_mode(db.database_mode)?;
         if spec.engine.database_mode != db.database_mode {
@@ -1381,12 +1453,79 @@ impl Engine {
             .as_ref()
             .and_then(|s| s.nextn)
             .unwrap_or(0);
+        Self::validate_trtllm_op_payloads(&spec, nextn)?;
         super::readiness::validate_glm53_kv(
             &db,
             spec.context_ops.iter().chain(&spec.generation_ops),
         )?;
         super::readiness::validate_glm53_sources(
             &db,
+            spec.context_ops.iter().chain(&spec.generation_ops),
+        )?;
+        // Saved plans can enter here without passing through the SDK or FPM config.
+        if spec.afd_plan.is_some() {
+            let config = &spec.engine;
+            for (field, active) in [
+                (
+                    "linear_attention_prefill_backend",
+                    config.linear_attention_prefill_backend.is_some(),
+                ),
+                (
+                    "linear_attention_decode_backend",
+                    config.linear_attention_decode_backend.is_some(),
+                ),
+                (
+                    "linear_attention_verify_backend",
+                    config.linear_attention_verify_backend.is_some(),
+                ),
+                (
+                    "linear_attention_replayssm_spec",
+                    config.linear_attention_replayssm_spec,
+                ),
+                (
+                    "cuda_graph_backend_prefill",
+                    config.cuda_graph_backend_prefill.is_some(),
+                ),
+            ] {
+                if active {
+                    return Err(AicError::InvalidEngineConfig(format!(
+                        "AFD does not support {field}"
+                    )));
+                }
+            }
+        }
+        for (field, value) in [
+            (
+                "linear_attention_prefill_backend",
+                &spec.engine.linear_attention_prefill_backend,
+            ),
+            (
+                "linear_attention_decode_backend",
+                &spec.engine.linear_attention_decode_backend,
+            ),
+            (
+                "linear_attention_verify_backend",
+                &spec.engine.linear_attention_verify_backend,
+            ),
+        ] {
+            crate::perf_database::state_space::validate_linear_attention_backend(
+                field,
+                value.as_deref(),
+                spec.engine.backend == crate::BackendKind::Sglang,
+            )?;
+        }
+        crate::perf_database::state_space::validate_linear_attention_replayssm_spec(
+            spec.engine.linear_attention_replayssm_spec,
+            spec.engine.backend == crate::BackendKind::Sglang,
+        )?;
+        super::readiness::validate_gdn_lanes(
+            &db,
+            spec.context_ops.iter().chain(&spec.generation_ops),
+        )?;
+        super::readiness::validate_gdn_verify_selectors(
+            &db,
+            spec.engine.linear_attention_verify_backend.as_deref(),
+            spec.engine.linear_attention_replayssm_spec,
             spec.context_ops.iter().chain(&spec.generation_ops),
         )?;
         let pool_role = spec
@@ -1416,6 +1555,39 @@ impl Engine {
                 ));
             }
         }
+        let mut dsv41_bounded_window = None;
+        for op in spec.context_ops.iter().chain(&spec.generation_ops) {
+            if let Op::Dsv41Stage(stage) = op
+                && stage.decoder_replay
+                && stage.bounded
+            {
+                match dsv41_bounded_window {
+                    None => dsv41_bounded_window = Some(stage.window_size),
+                    Some(window) if window != stage.window_size => {
+                        return Err(AicError::InvalidEngineConfig(
+                            "bounded DeepSeek-V4.1 decoder-replay stages must share one window_size"
+                                .into(),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        let uses_global_tokens = spec
+            .context_ops
+            .iter()
+            .chain(&spec.generation_ops)
+            .any(Op::uses_global_num_tokens);
+        let uses_eager_decode_lane = spec
+            .context_ops
+            .iter()
+            .chain(&spec.generation_ops)
+            .any(Op::uses_eager_decode_lane);
+        let uses_draft_global_tokens = spec
+            .context_ops
+            .iter()
+            .chain(&spec.generation_ops)
+            .any(|op| op.name().starts_with("draft_") && op.uses_global_num_tokens());
         let spec_sha256 = spec.content_sha256()?;
         Ok(Engine {
             legacy_profile: spec.engine.extra.contains_key("execution_profile_phase")
@@ -1442,6 +1614,7 @@ impl Engine {
             rank_memo: OnceLock::new(),
             op_memo: OnceLock::new(),
             shared_names: Mutex::default(),
+            reads_longest_decode_kv: OnceLock::new(),
             context_plan: OpListPlan::new(&spec.context_ops),
             generation_plan: OpListPlan::new(&spec.generation_ops),
             afd_plan: spec.afd_plan,
@@ -1458,6 +1631,7 @@ impl Engine {
             generation_ops: spec.generation_ops,
             db,
             nextn,
+            cuda_graph_batch_sizes: spec.engine.cuda_graph_batch_sizes,
             profile_snapshot: None,
             profile_phase: match spec
                 .engine
@@ -1478,34 +1652,223 @@ impl Engine {
             fpm_execution_profile,
             vision: spec.vision,
             tp_size: spec.engine.parallel.tp_size,
+            dsv41_bounded_window,
+            uses_global_tokens,
+            uses_eager_decode_lane,
+            uses_draft_global_tokens,
         })
     }
 
-    fn reject_sd_round_ops(ops: &[Op]) -> Result<(), AicError> {
-        fn contains_sd_round(ops: &[Op]) -> bool {
-            ops.iter().any(|op| match op {
-                Op::FpmForward(op) => {
-                    op.match_identity
-                        .get(16)
-                        .is_some_and(|selector| selector.starts_with("speculative_round"))
-                        || contains_sd_round(&op.sol_ops)
-                }
-                Op::TokenScale(op) => contains_sd_round(std::slice::from_ref(&op.op)),
-                Op::Dsv41Stage(op) => contains_sd_round(&op.children),
-                Op::Overlap(op) => contains_sd_round(&op.group_a) || contains_sd_round(&op.group_b),
-                Op::Fallback(op) => {
-                    contains_sd_round(std::slice::from_ref(&op.primary))
-                        || contains_sd_round(&op.fallback)
-                }
-                _ => false,
-            })
+    fn validate_trtllm_op_payloads(spec: &EngineSpec, nextn: u32) -> Result<(), AicError> {
+        let silicon_mode = matches!(
+            spec.engine.database_mode,
+            DatabaseMode::Silicon | DatabaseMode::Hybrid
+        );
+        if silicon_mode
+            && spec.engine.spec_state_mode == Some(crate::engine::SpecStateMode::StateReplay)
+        {
+            return Err(AicError::InvalidEngineConfig(
+                "spec_state_mode=state_replay is not supported in silicon/hybrid mode: \
+                 TensorRT-LLM GDP verify unconditionally writes intermediate states; \
+                 use sol mode for state_replay what-if modeling"
+                    .into(),
+            ));
         }
-        if contains_sd_round(ops) {
+        fn check_op(
+            op: &Op,
+            spec: &EngineSpec,
+            nextn: u32,
+            silicon_mode: bool,
+            has_offload_nvsa: &mut bool,
+        ) -> Result<(), AicError> {
+            match op {
+                Op::NvsaContext(nvsa) | Op::NvsaGeneration(nvsa) => {
+                    nvsa.validate_offload_controls()?;
+                    if nvsa.sparse_kv_offload {
+                        *has_offload_nvsa = true;
+                        if spec.engine.backend != crate::perfmodel::config::BackendKind::Trtllm
+                            || nextn > 0
+                        {
+                            return Err(AicError::InvalidEngineConfig(
+                                "NVSA sparse_kv_offload op payload requires backend=trtllm and nextn=0"
+                                    .into(),
+                            ));
+                        }
+                        let cfg = spec.engine.sparse_kv_offload.as_ref().ok_or_else(|| {
+                            AicError::InvalidEngineConfig(
+                                "NVSA sparse_kv_offload op payload requires engine.sparse_kv_offload"
+                                    .into(),
+                            )
+                        })?;
+                        if nvsa.sparse_kv_miss_rate != cfg.miss_rate
+                            || nvsa.sparse_kv_fetch_overlap != cfg.fetch_overlap
+                        {
+                            return Err(AicError::InvalidEngineConfig(
+                                "NVSA sparse_kv_offload op payload must match engine.sparse_kv_offload"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
+                Op::Gdp(gdp) => {
+                    if silicon_mode && gdp.phase == "verify" && !gdp.write_intermediate_state {
+                        return Err(AicError::InvalidEngineConfig(
+                            "GDP verify with write_intermediate_state=false is not supported in \
+                             silicon/hybrid mode; use sol mode"
+                                .into(),
+                        ));
+                    }
+                }
+                Op::Overlap(o) => {
+                    for child in o.group_a.iter().chain(&o.group_b) {
+                        check_op(child, spec, nextn, silicon_mode, has_offload_nvsa)?;
+                    }
+                }
+                Op::Fallback(f) => {
+                    check_op(&f.primary, spec, nextn, silicon_mode, has_offload_nvsa)?;
+                    for child in &f.fallback {
+                        check_op(child, spec, nextn, silicon_mode, has_offload_nvsa)?;
+                    }
+                }
+                Op::TokenScale(ts) => {
+                    check_op(&ts.op, spec, nextn, silicon_mode, has_offload_nvsa)?
+                }
+                Op::Dsv41Stage(stage) => {
+                    for child in &stage.children {
+                        check_op(child, spec, nextn, silicon_mode, has_offload_nvsa)?;
+                    }
+                }
+                Op::FpmForward(fpm) => {
+                    for child in &fpm.sol_ops {
+                        check_op(child, spec, nextn, silicon_mode, has_offload_nvsa)?;
+                    }
+                }
+                Op::TokenSwitch(switch) => {
+                    for child in switch.ops() {
+                        check_op(child, spec, nextn, silicon_mode, has_offload_nvsa)?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        let mut has_offload_nvsa = false;
+        for op in spec.context_ops.iter().chain(&spec.generation_ops) {
+            check_op(op, spec, nextn, silicon_mode, &mut has_offload_nvsa)?;
+        }
+        if spec.engine.sparse_kv_offload.is_some() && !has_offload_nvsa {
+            return Err(AicError::InvalidEngineConfig(
+                "engine.sparse_kv_offload requires at least one NVSA op with sparse_kv_offload enabled"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn reject_sd_round_ops(ops: &[Op]) -> Result<(), AicError> {
+        fn is_sd_round(op: &Op) -> bool {
+            matches!(op, Op::FpmForward(fpm) if fpm.match_identity.get(16)
+                .is_some_and(|selector| selector.starts_with("speculative_round")))
+        }
+        if ops.iter().any(|op| op.any_in_tree(is_sd_round)) {
             return Err(AicError::InvalidEngineConfig(
                 "full SD-round FPM requires an explicitly bound whole-round execution path".into(),
             ));
         }
         Ok(())
+    }
+
+    /// The eager-prefill host floor (`Qwen38PrefillHostOp`) is combined with
+    /// the context ops before it, so it may only be the last context op. It
+    /// prices the engine's SGLang `cuda_graph_backend_prefill`.
+    fn validate_prefill_host_floor(spec: &EngineSpec) -> Result<(), AicError> {
+        // Only a direct final context floor is consumed by the context walker.
+        let context = match spec.context_ops.split_last() {
+            Some((Op::Qwen38PrefillHost(_), rest)) => rest,
+            _ => spec.context_ops.as_slice(),
+        };
+        if context
+            .iter()
+            .chain(&spec.generation_ops)
+            .any(|op| op.any_in_tree(Op::is_prefill_host_floor))
+        {
+            return Err(AicError::InvalidEngineConfig(
+                "the prefill host floor must be the last context op, once".into(),
+            ));
+        }
+        let backend = spec.engine.cuda_graph_backend_prefill;
+        if backend.is_some() && spec.engine.backend != crate::BackendKind::Sglang {
+            return Err(AicError::InvalidEngineConfig(
+                "cuda_graph_backend_prefill requires backend=sglang".into(),
+            ));
+        }
+        if let Some(Op::Qwen38PrefillHost(floor)) = spec.context_ops.last()
+            && floor.cuda_graph_backend_prefill != backend
+        {
+            return Err(AicError::InvalidEngineConfig(format!(
+                "the prefill host floor prices cuda_graph_backend_prefill {:?}, the engine {:?}",
+                floor.cuda_graph_backend_prefill, backend
+            )));
+        }
+        Ok(())
+    }
+
+    /// Notes on prices this engine reads from data measured on another
+    /// configuration, each `"<op>: <label>"`. The Qwen3.8-Flash-Next prefill
+    /// host floor notes a prefill CUDA-graph backend priced from the breakable
+    /// table (see `Qwen38PrefillHostOp::pricing_label`); its MTP decode
+    /// iteration terms note a deployment without a measured cell and a cell
+    /// with derived parts (see `Qwen38MtpIterationOp::pricing_label`), and,
+    /// once per priced cell on its first term, the requests the cell was
+    /// measured at, outside which it is extrapolated
+    /// (`Qwen38MtpIterationOp::range_label`). Its MTP graph terms at `nextn` 2,
+    /// and at `nextn` 3 where measured by batch, note the requests their ranges
+    /// were measured at, between which they are interpolated and outside which
+    /// they are held
+    /// (`Qwen38MtpGraphOp::range_label`). Empty when every price matches
+    /// the deployment. A `worker_type` notes the ops it runs: a prefill worker
+    /// prices no generation op and a decode worker no context op.
+    pub fn pricing_notes(&self, worker_type: ForwardPassWorkerType) -> Vec<String> {
+        // One range note per priced cell: (tp, ep, nextn) of the terms noted.
+        let mut ranged = Vec::new();
+        let mut notes = Vec::new();
+        let context = self
+            .context_ops
+            .iter()
+            .filter(|_| worker_type != ForwardPassWorkerType::Decode);
+        let generation = self
+            .generation_ops
+            .iter()
+            .filter(|_| worker_type != ForwardPassWorkerType::Prefill);
+        for op in context.chain(generation) {
+            match op {
+                Op::Qwen38PrefillHost(floor) => notes.extend(
+                    floor
+                        .pricing_label(&self.db)
+                        .map(|label| format!("{}: {label}", floor.name)),
+                ),
+                Op::Qwen38MtpGraph(graph) => notes.extend(
+                    graph
+                        .range_label(&self.db)
+                        .map(|label| format!("{}: {label}", graph.name)),
+                ),
+                Op::Qwen38MtpIteration(term) => {
+                    let cell = (term.tp_size, term.moe_ep_size, term.nextn);
+                    if !ranged.contains(&cell)
+                        && let Some(range) = term.range_label(&self.db)
+                    {
+                        notes.push(format!("{}: {range}", term.name));
+                        ranged.push(cell);
+                    }
+                    notes.extend(
+                        term.pricing_label(&self.db)
+                            .map(|label| format!("{}: {label}", term.name)),
+                    );
+                }
+                _ => {}
+            }
+        }
+        notes
     }
 
     fn validate_fpm_spec(spec: &EngineSpec) -> Result<Option<FpmExecutionBinding>, AicError> {
@@ -1545,6 +1908,9 @@ impl Engine {
             ops.iter().any(|op| match op {
                 Op::FpmForward(_) => true,
                 Op::TokenScale(o) => contains_fpm(std::slice::from_ref(&o.op)),
+                Op::TokenSwitch(o) => {
+                    contains_fpm(std::slice::from_ref(&o.at_most)) || contains_fpm(&o.above)
+                }
                 Op::Dsv41Stage(o) => contains_fpm(&o.children),
                 Op::Overlap(o) => contains_fpm(&o.group_a) || contains_fpm(&o.group_b),
                 Op::Fallback(o) => {
@@ -1829,10 +2195,9 @@ impl Engine {
 
     /// The mix-step pass of every operation name a mixed operation-graph
     /// rank of [`Self::forward_pass_estimate`] reports, as
-    /// [`get_mix_step_ops`] composes it: context attention runs in the
-    /// context-attention pass, generation attention in the decode-attention
-    /// pass and every other context operation in the shared non-attention
-    /// pass. `None` when name folding merges operations of different passes,
+    /// [`get_mix_step_ops`] composes it. Attention, draft work and GDN kernels
+    /// with a distinct verify phase run in their respective passes. Other
+    /// context work is shared. `None` when name folding merges operations of different passes,
     /// as for GLM-5.3 attention named alike in both phases, or when a mixed
     /// rank is not a mix step: whole-model FPM, DSv4.1 stages, or measured
     /// scopes without a mix-step composition.
@@ -1841,7 +2206,7 @@ impl Engine {
             return None;
         }
         let context = self.context_ops.iter().map(|op| {
-            let pass = if op.is_context_attention() {
+            let pass = if op.runs_in_mixed_prefill(&self.generation_ops) {
                 MixedPass::ContextAttention
             } else {
                 MixedPass::SharedNonAttention
@@ -1851,7 +2216,7 @@ impl Engine {
         let decode = self
             .generation_ops
             .iter()
-            .filter(|op| op.is_generation_attention())
+            .filter(|op| op.runs_in_mixed_decode())
             .map(|op| (op, MixedPass::DecodeAttention));
         let mut passes = HashMap::new();
         for (op, pass) in context.chain(decode) {
@@ -1889,6 +2254,7 @@ impl Engine {
         systems_root: &std::path::Path,
     ) -> Result<Engine, AicError> {
         let spec = EngineSpec::from_bincode(bytes)?;
+        Self::validate_prefill_host_floor(&spec)?;
         let fpm_execution_profile = Self::validate_fpm_spec(&spec)?;
         Self::validate_engine_database_mode(spec.engine.database_mode)?;
         let version = spec.engine.backend_version.as_deref().ok_or_else(|| {
@@ -2195,6 +2561,8 @@ impl Engine {
             runtime.prefix,
             runtime.seq_imbalance_correction_scale,
             ContextOpFilter::All,
+            None,
+            None,
             |_, op, result| on_op(op, result.into_owned()),
         )
     }
@@ -2238,9 +2606,7 @@ impl Engine {
             ));
         }
         self.reject_full_round_surface("static generation trajectories")?;
-        let bs = runtime
-            .batch_size
-            .saturating_mul(self.nextn.saturating_add(1));
+        let bs = self.padded_decode_packed_batch(runtime.batch_size);
         let stride = stride.max(1);
         let mut total = 0.0_f64;
         if runtime.osl <= 1 {
@@ -2277,6 +2643,7 @@ impl Engine {
                 &self.db,
                 &ctx,
                 past,
+                None,
                 false,
                 |index, op, r| {
                     let r = r.into_owned();
@@ -2613,7 +2980,8 @@ impl Engine {
     /// // Pass 3 — decode attention (only when gen_tokens > 0):
     /// //   run_static(batch=gen, isl=isl+osl//2, osl=2, mode=static_gen)
     /// //   -> one step at s = isl + osl//2 + 1 with the (nextn+1) batch
-    /// //   take ONLY "generation_attention"
+    /// //   take ONLY "generation_attention", the `draft_` ops and the
+    /// //   Qwen3.8 MTP graph terms (one replay each per verify forward)
     /// ```
     ///
     /// Note the Python conventions this deliberately preserves (they differed
@@ -2693,6 +3061,80 @@ impl Engine {
         gen_seq_imbalance_correction_scale: f64,
         mut on_op: impl FnMut(MixedPass, &Op, PerformanceResult),
     ) -> Result<[f64; 4], AicError> {
+        let mut parts = self.mixed_step_passes(
+            ctx_tokens,
+            gen_tokens,
+            isl,
+            osl,
+            prefix,
+            seq_imbalance_correction_scale,
+            gen_seq_imbalance_correction_scale,
+            &mut on_op,
+        )?;
+        // A composed step with prefill work pays the eager-prefill host floor of
+        // that prefill (`Qwen38PrefillHostOp`): SGLang MTP runs the eager prefill
+        // and the graphed decode as separate forwards, so the share is computed on
+        // the prefill-only GPU time and decode work never removes it. Pass 1
+        // folded 0 for the floor; the share adds to the same name.
+        let floor = self
+            .context_ops
+            .iter()
+            .find(|op| op.is_prefill_host_floor());
+        if let (Some(floor), true) = (floor, ctx_tokens > 0) {
+            let tokens = ctx_tokens.min(isl.saturating_sub(prefix)).max(1);
+            let host = query_context_op(
+                floor,
+                &self.db,
+                1,
+                tokens,
+                0,
+                seq_imbalance_correction_scale,
+                None,
+            )?;
+            let (host, source) = (host.latency_ms, host.source);
+            // Without a floor (SOL, another backend or version, no measured
+            // cell) the share is 0 whatever the GPU time: no second pass.
+            let prefill = if gen_tokens == 0 || host == 0.0 {
+                parts
+            } else {
+                self.mixed_step_passes(
+                    ctx_tokens,
+                    0,
+                    isl,
+                    osl,
+                    prefix,
+                    seq_imbalance_correction_scale,
+                    gen_seq_imbalance_correction_scale,
+                    |_, _, _| {},
+                )?
+            };
+            let gpu = prefill[1] + prefill[2];
+            let share = crate::operators::qwen38::floored_prefill_ms(gpu, host) - gpu;
+            parts[0] += share;
+            parts[1] += share;
+            on_op(
+                MixedPass::SharedNonAttention,
+                floor,
+                PerformanceResult::new(share, source),
+            );
+        }
+        Ok(parts)
+    }
+
+    /// The three passes of [`Self::mixed_step_breakdown_with`], without the
+    /// eager-prefill host floor.
+    #[allow(clippy::too_many_arguments)]
+    fn mixed_step_passes(
+        &self,
+        ctx_tokens: u32,
+        gen_tokens: u32,
+        isl: u32,
+        osl: u32,
+        prefix: u32,
+        seq_imbalance_correction_scale: f64,
+        gen_seq_imbalance_correction_scale: f64,
+        mut on_op: impl FnMut(MixedPass, &Op, PerformanceResult),
+    ) -> Result<[f64; 4], AicError> {
         self.require_common_profile()?;
         if ctx_tokens > 0 && gen_tokens > 0 {
             self.check_mixed_ops()?;
@@ -2760,6 +3202,7 @@ impl Engine {
                 isl.saturating_add(osl / 2).saturating_add(1),
                 seq_imbalance_correction_scale,
                 gen_seq_imbalance_correction_scale,
+                RaggedGlobalTokens::default(),
                 |pass, _, op, _, result| on_op(pass, op, result.clone()),
             );
         }
@@ -2787,7 +3230,18 @@ impl Engine {
         for op in &self.context_ops {
             // Only target operations share a forward across prefill and
             // verification. The draft has its own phase-specific graph.
-            if op.is_context_attention() || op.name().starts_with("draft_") {
+            if op.runs_in_mixed_prefill(&self.generation_ops) {
+                continue;
+            }
+            if let Op::Qwen38PrefillHost(floor) = op {
+                // The eager-prefill host floor is added after the passes
+                // (`mixed_step_breakdown_with`); here it folds 0 in its slot,
+                // with the source its share will carry.
+                on_op(
+                    MixedPass::SharedNonAttention,
+                    op,
+                    PerformanceResult::new(0.0, floor.source(&self.db)),
+                );
                 continue;
             }
             let result = query_context_op(
@@ -2819,21 +3273,27 @@ impl Engine {
             let scale2 = isl.div_ceil(ctx_tokens) as f64;
             let mut attn = 0.0;
             for op in &self.context_ops {
-                if !op.is_context_attention() && !op.name().starts_with("draft_") {
+                if !op.runs_in_mixed_prefill(&self.generation_ops) {
                     continue;
                 }
-                // Draft prefill uses the same whole-prefill amortization
-                // as target attention, independently of decode work. It
-                // never sees the combined target verification token count.
+                // GDN uses the packed prefill tokens from pass 1, excluding
+                // verification. Undo the bucket's later whole-ISL division:
+                // a partial chunk already has its exact price.
+                let (batch, tokens, cached, scale) = if matches!(op, Op::Gdn(_)) {
+                    (1, ctx_tokens - prefix1, prefix1, scale2)
+                } else {
+                    (batch2, isl - prefix, prefix, 1.0)
+                };
                 let result = query_context_op(
                     op,
                     &self.db,
-                    batch2,
-                    isl - prefix,
-                    prefix,
+                    batch,
+                    tokens,
+                    cached,
                     seq_imbalance_correction_scale,
                     None,
-                )?;
+                )?
+                .scaled(scale);
                 attn += result.latency_ms;
                 // RAW results to the sink; the per-op wrapper divides the
                 // FOLDED values by scale2 with one true division per name
@@ -2853,7 +3313,7 @@ impl Engine {
             // isl_pass3 = isl + osl//2 and a single step (osl=2, i=0).
             let s = isl + osl / 2 + 1;
             for op in &self.generation_ops {
-                if !op.is_generation_attention() && !op.name().starts_with("draft_") {
+                if !op.runs_in_mixed_decode() {
                     continue;
                 }
                 // The draft's TokenScale maps this verification-width
@@ -2892,6 +3352,68 @@ impl Engine {
             .get_or_init(|| OpMemo::new(OP_MEMO_CAPACITY, &self.context_ops, &self.generation_ops))
     }
 
+    /// Whether a generation op prices with the longest decode request's KV
+    /// length ([`RuntimeContext::max_decode_kv`]): a Qwen3.8 target QSA
+    /// decode op with measured indexer rows
+    /// ([`crate::operators::qwen38::Qwen38QsaOp::reads_longest_decode_kv`]),
+    /// at the verify width those rows were measured at
+    /// ([`crate::operators::qwen38::indexer_term_measured_at`]: MTP at
+    /// `nextn` 3). Callers carry per-request decode lengths only to such an
+    /// engine.
+    pub(crate) fn reads_longest_decode_kv(&self) -> bool {
+        fn reads(op: &Op, db: &PerfDatabase) -> bool {
+            match op {
+                Op::Qwen38Qsa(qsa) => qsa.reads_longest_decode_kv(db),
+                Op::TokenScale(scale) => reads(&scale.op, db),
+                Op::TokenSwitch(switch) => switch.ops().any(|op| reads(op, db)),
+                Op::Overlap(overlap) => overlap
+                    .group_a
+                    .iter()
+                    .chain(&overlap.group_b)
+                    .any(|op| reads(op, db)),
+                Op::Fallback(fallback) => std::iter::once(fallback.primary.as_ref())
+                    .chain(&fallback.fallback)
+                    .any(|op| reads(op, db)),
+                _ => false,
+            }
+        }
+        *self.reads_longest_decode_kv.get_or_init(|| {
+            crate::operators::qwen38::indexer_term_measured_at(self.nextn.saturating_add(1))
+                && self.generation_ops.iter().any(|op| reads(op, &self.db))
+        })
+    }
+
+    /// The longest KV length among a rank's decode requests, from its
+    /// per-request lists, in their convention, when this engine reads it
+    /// ([`Self::reads_longest_decode_kv`]); 0 otherwise or when unknown. The
+    /// lists hold every scheduled request in no order: a rank without
+    /// prefill tokens holds decode requests and, with an extend length of 0
+    /// each, its zero-token prefill requests. A rank that computes prefill
+    /// gives 0, as its lists cannot tell decode requests apart.
+    fn longest_decode_kv(&self, sched: &crate::ScheduledRequestMetrics) -> u32 {
+        if sched.num_decode_requests == 0
+            || sched.sum_prefill_tokens > 0
+            || !self.reads_longest_decode_kv()
+        {
+            return 0;
+        }
+        let (Some(extend), Some(past)) = (&sched.extend_lengths, &sched.past_kv_lengths) else {
+            return 0;
+        };
+        let cached = |extend: u64| sched.num_prefill_requests > 0 && extend == 0;
+        if extend.iter().filter(|&&e| cached(e)).count() != sched.num_prefill_requests as usize {
+            return 0;
+        }
+        let longest = extend
+            .iter()
+            .zip(past)
+            .filter(|&(&e, _)| !cached(e))
+            .map(|(_, &length)| length)
+            .max()
+            .unwrap_or(0);
+        u32::try_from(longest).unwrap_or(u32::MAX)
+    }
+
     /// Query slots of the children each DSv4.1 staged walk pass runs:
     /// decode-only, prefill, decode attention after a prefill.
     fn stage_queries(&self) -> &[ChildQuerySlots; 3] {
@@ -2921,6 +3443,7 @@ impl Engine {
         decode_kv: u32,
         context_scale: f64,
         generation_scale: f64,
+        global_tokens: RaggedGlobalTokens,
         mut on_op: impl FnMut(MixedPass, usize, &Op, &RuntimeContext, &PerformanceResult),
     ) -> Result<[f64; 4], AicError> {
         let [generation, context, decode_attention] = self.stage_queries();
@@ -2941,13 +3464,21 @@ impl Engine {
                 // Generation can fuse or overlap children differently from
                 // prefill. Preserve that graph when no prefill is scheduled.
                 let mut memo = StageQueryMemo::new(generation, 1);
-                let runtime =
+                let base_runtime =
                     generation_op_runtime(decode_batch, 1, decode_kv, generation_scale, 0, None);
                 let mut index = 0;
                 for outer in &self.generation_ops {
-                    let children: &[Op] = match outer {
-                        Op::Dsv41Stage(stage) => &stage.children,
-                        _ => std::slice::from_ref(outer),
+                    let (bounded_window, children): (Option<u32>, &[Op]) = match outer {
+                        Op::Dsv41Stage(stage) => (
+                            (stage.decoder_replay && stage.bounded).then_some(stage.window_size),
+                            &stage.children,
+                        ),
+                        _ => (None, std::slice::from_ref(outer)),
+                    };
+                    let runtime = RuntimeContext {
+                        global_num_tokens: global_tokens.for_stage(bounded_window),
+                        eager_decode: global_tokens.eager_decode,
+                        ..base_runtime
                     };
                     for child in children {
                         let result =
@@ -2991,10 +3522,17 @@ impl Engine {
                 .ok_or_else(|| {
                     AicError::InvalidEngineConfig("V4.1 mixed token count overflow".into())
                 })?;
+            let bounded_window = stage
+                .filter(|s| s.is_context && s.decoder_replay && s.bounded)
+                .map(|s| s.window_size);
+            let stage_global_tokens = global_tokens.for_stage(bounded_window);
             // The stage's token-major children run at its fused token count;
             // its logits projection at one row per request. An explicit count
             // makes the op argument unused.
-            let fused = |x| context_op_runtime(outer, 1, tokens, 0, context_scale, Some(x));
+            let fused = |x| RuntimeContext {
+                global_num_tokens: stage_global_tokens,
+                ..context_op_runtime(outer, 1, tokens, 0, context_scale, Some(x))
+            };
             let shared = fused(tokens);
             let logits = fused(prefill_requests.saturating_add(decode_batch));
             for child in children {
@@ -3004,8 +3542,10 @@ impl Engine {
                         if batch == 0 || s == 0 {
                             continue;
                         }
-                        let runtime =
-                            context_op_runtime(child, batch, s, prefix, context_scale, None);
+                        let runtime = RuntimeContext {
+                            global_num_tokens: stage_global_tokens,
+                            ..context_op_runtime(child, batch, s, prefix, context_scale, None)
+                        };
                         let result =
                             memo.query(index, lane, &runtime, || child.query(&self.db, &runtime))?;
                         totals[2] += result.latency_ms;
@@ -3027,8 +3567,11 @@ impl Engine {
         }
         if decode_batch > 0 {
             let mut memo = StageQueryMemo::new(decode_attention, 1);
-            let runtime =
-                generation_op_runtime(decode_batch, 1, decode_kv, generation_scale, 0, None);
+            let runtime = RuntimeContext {
+                global_num_tokens: global_tokens.full,
+                eager_decode: global_tokens.eager_decode,
+                ..generation_op_runtime(decode_batch, 1, decode_kv, generation_scale, 0, None)
+            };
             let attention = stage_children(&self.generation_ops)
                 .zip(generation_role)
                 .filter(|(_, role)| **role == ChildRole::Attention);
@@ -3074,7 +3617,7 @@ impl Engine {
             };
             return self.run_generation_phase(&rt, DEFAULT_STATIC_STRIDE);
         }
-        let effective_batch = gen_tokens.saturating_mul(self.nextn.saturating_add(1));
+        let effective_batch = self.padded_decode_packed_batch(gen_tokens);
         let s = isl.max(1).saturating_add(osl.max(1) / 2).saturating_add(1);
         run_generation_ops_step(
             &self.generation_ops,
@@ -3323,7 +3866,7 @@ impl Engine {
                         query_generation_op(
                             op,
                             &sol_db,
-                            batch_size.saturating_mul(self.nextn.saturating_add(1)),
+                            self.padded_decode_packed_batch(batch_size),
                             1,
                             context_length.saturating_add(1),
                             1.0,
@@ -3486,6 +4029,8 @@ impl Engine {
                 runtime.prefix,
                 runtime.seq_imbalance_correction_scale,
                 ContextOpFilter::All,
+                None,
+                None,
                 |index, op, r| on_op(true, self.context_plan.name_slot(index), op, r.into_owned()),
             )?;
         }
@@ -3692,7 +4237,7 @@ impl Engine {
         if gen_tokens == 0 {
             return Ok(out.into_values());
         }
-        let effective_batch = gen_tokens.saturating_mul(self.nextn.saturating_add(1));
+        let effective_batch = self.padded_decode_packed_batch(gen_tokens);
         let s = isl.max(1).saturating_add(osl.max(1) / 2).saturating_add(1);
         run_generation_ops_step_beamed_with(
             &self.generation_ops,
@@ -3990,6 +4535,102 @@ impl Engine {
             .map(|estimate| estimate.native_latency_ms.unwrap())
     }
 
+    fn resolve_cuda_graph_logical_batch(&self, logical_batch: u32) -> Option<u32> {
+        if logical_batch == 0
+            || self.cuda_graph_batch_sizes.is_empty()
+            || self.fpm_split().is_some()
+        {
+            return None;
+        }
+        self.cuda_graph_batch_sizes
+            .iter()
+            .copied()
+            .find(|&size| size >= logical_batch)
+    }
+
+    fn padded_decode_packed_batch(&self, logical_batch: u32) -> u32 {
+        let effective_logical = self
+            .resolve_cuda_graph_logical_batch(logical_batch)
+            .unwrap_or(logical_batch);
+        effective_logical.saturating_mul(self.nextn.saturating_add(1))
+    }
+
+    /// Pad decode-only iterations to the smallest captured CUDA-graph batch
+    /// size covering the group's max logical decode batch. Under attention DP,
+    /// all ranks pad in lockstep (idle ranks receive a dummy batch at the group
+    /// mean KV). Prefill/mixed iterations and batches above the largest
+    /// captured size stay unpadded (eager).
+    fn pad_cuda_graph_iteration<'a>(
+        &self,
+        metrics_by_rank: &'a [ForwardPassMetrics],
+    ) -> Result<(Cow<'a, [ForwardPassMetrics]>, bool), AicError> {
+        if self.cuda_graph_batch_sizes.is_empty() || self.fpm_split().is_some() {
+            return Ok((Cow::Borrowed(metrics_by_rank), false));
+        }
+        if metrics_by_rank
+            .iter()
+            .any(|m| m.scheduled_requests.sum_prefill_tokens > 0)
+        {
+            return Ok((Cow::Borrowed(metrics_by_rank), false));
+        }
+        let verify_width = self.nextn.saturating_add(1).max(1);
+        let max_logical = metrics_by_rank
+            .iter()
+            .map(|m| {
+                m.scheduled_requests
+                    .num_decode_requests
+                    .div_ceil(verify_width)
+            })
+            .max()
+            .unwrap_or(0);
+        let Some(padded_logical) = self.resolve_cuda_graph_logical_batch(max_logical) else {
+            return Ok((Cow::Borrowed(metrics_by_rank), max_logical > 0));
+        };
+        let padded_packed = padded_logical.checked_mul(verify_width).ok_or_else(|| {
+            AicError::InvalidEngineConfig("CUDA-graph padded decode batch overflows u32".into())
+        })?;
+        let dp = metrics_by_rank.len() > 1;
+        if metrics_by_rank
+            .iter()
+            .all(|m| m.scheduled_requests.num_decode_requests == padded_packed)
+        {
+            return Ok((Cow::Borrowed(metrics_by_rank), false));
+        }
+        let (sum_kv, sum_req) = metrics_by_rank.iter().fold((0u64, 0u64), |(kv, req), m| {
+            (
+                kv + u64::from(m.scheduled_requests.sum_decode_kv_tokens),
+                req + u64::from(m.scheduled_requests.num_decode_requests),
+            )
+        });
+        let group_mean_kv = if sum_req > 0 { sum_kv / sum_req } else { 0 };
+        let mut padded = Vec::with_capacity(metrics_by_rank.len());
+        for m in metrics_by_rank {
+            let mut out = m.clone();
+            let reqs = out.scheduled_requests.num_decode_requests;
+            if (!dp && reqs == 0) || reqs == padded_packed {
+                padded.push(out);
+                continue;
+            }
+            let mean_kv = if reqs > 0 {
+                u64::from(out.scheduled_requests.sum_decode_kv_tokens) / u64::from(reqs)
+            } else {
+                group_mean_kv
+            };
+            let padded_kv = mean_kv
+                .checked_mul(u64::from(padded_packed))
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| {
+                    AicError::InvalidEngineConfig(
+                        "CUDA-graph padded KV token total exceeds u32::MAX".into(),
+                    )
+                })?;
+            out.scheduled_requests.num_decode_requests = padded_packed;
+            out.scheduled_requests.sum_decode_kv_tokens = padded_kv;
+            padded.push(out);
+        }
+        Ok((Cow::Owned(padded), false))
+    }
+
     pub(crate) fn forward_pass_estimate(
         &self,
         metrics_by_rank: &[ForwardPassMetrics],
@@ -3997,6 +4638,8 @@ impl Engine {
         mut coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<crate::ForwardPassEstimate, AicError> {
         self.check_iteration(metrics_by_rank)?;
+        let (metrics_by_rank, eager_decode) = self.pad_cuda_graph_iteration(metrics_by_rank)?;
+        let global_tokens = self.iteration_global_tokens(&metrics_by_rank, eager_decode);
         let mut max_latency = 0.0_f64;
         let mut max_rank = None;
         let mut ranks = Vec::new();
@@ -4009,7 +4652,12 @@ impl Engine {
                 let rank_latency = if coverage.is_none() && self.fpm_split().is_none() {
                     // An operation graph reports only its operations, which
                     // the memo keeps.
-                    let priced = self.rank_pricing(metrics, Some(RankDetail::Diagnostics), None)?;
+                    let priced = self.rank_pricing(
+                        metrics,
+                        Some(RankDetail::Diagnostics),
+                        global_tokens,
+                        None,
+                    )?;
                     let diagnostics = priced.diagnostics.as_ref();
                     let operations = diagnostics.map(RankDiagnostics::static_operations);
                     evidence.operations = operations.unwrap_or_default();
@@ -4019,6 +4667,7 @@ impl Engine {
                     let rank_latency = self.rank_latency_ms(
                         metrics,
                         RankObserver::Diagnostics(&mut evidence, &mut diagnostics),
+                        global_tokens,
                         coverage.as_deref_mut(),
                     )?;
                     if let Some(diagnostics) = diagnostics {
@@ -4030,7 +4679,7 @@ impl Engine {
                 ranks.push(evidence);
                 rank_latency
             } else {
-                self.rank_pricing(metrics, None, coverage.as_deref_mut())?
+                self.rank_pricing(metrics, None, global_tokens, coverage.as_deref_mut())?
                     .latency_ms
             };
             if rank_latency > max_latency {
@@ -4054,8 +4703,8 @@ impl Engine {
     /// that runs the same walk, or the diagnostics the detailed estimate
     /// reports. Whole-model FPM ranks report their phase terms as values;
     /// their direct-lookup evidence needs [`Self::forward_pass_estimate`].
-    /// A lone operation-graph rank is priced without the rank memo: its key
-    /// is the whole iteration's, which the caller memoizes.
+    /// A lone rank is priced without the rank memo: its key is the whole
+    /// iteration's, which the caller memoizes.
     pub(crate) fn forward_pass_ranks(
         &self,
         metrics_by_rank: &[ForwardPassMetrics],
@@ -4063,14 +4712,26 @@ impl Engine {
         mut coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<NativeIteration, AicError> {
         self.check_iteration(metrics_by_rank)?;
-        let lone = metrics_by_rank.len() == 1 && self.fpm_split().is_none();
+        let (metrics_by_rank, eager_decode) = self.pad_cuda_graph_iteration(metrics_by_rank)?;
+        let global_tokens = self.iteration_global_tokens(&metrics_by_rank, eager_decode);
+        let lone = metrics_by_rank.len() == 1;
         let mut latency_ms = 0.0_f64;
         let mut ranks = Vec::with_capacity(metrics_by_rank.len());
-        for metrics in metrics_by_rank {
+        for metrics in metrics_by_rank.iter() {
             let rank = if lone {
-                Arc::new(self.price_rank(metrics, Some(detail), coverage.as_deref_mut())?)
+                Arc::new(self.price_rank(
+                    metrics,
+                    Some(detail),
+                    global_tokens,
+                    coverage.as_deref_mut(),
+                )?)
             } else {
-                self.rank_pricing(metrics, Some(detail), coverage.as_deref_mut())?
+                self.rank_pricing(
+                    metrics,
+                    Some(detail),
+                    global_tokens,
+                    coverage.as_deref_mut(),
+                )?
             };
             if rank.latency_ms > latency_ms {
                 latency_ms = rank.latency_ms;
@@ -4078,6 +4739,68 @@ impl Engine {
             ranks.push(rank);
         }
         Ok(NativeIteration { latency_ms, ranks })
+    }
+
+    fn iteration_global_tokens(
+        &self,
+        metrics_by_rank: &[ForwardPassMetrics],
+        eager_decode: bool,
+    ) -> RaggedGlobalTokens {
+        let full = self
+            .uses_global_tokens
+            .then(|| Self::ragged_global_tokens(metrics_by_rank, eager_decode))
+            .flatten();
+        let bounded = full.and_then(|_| {
+            let window = self.dsv41_bounded_window?;
+            if metrics_by_rank.iter().any(|m| {
+                m.scheduled_requests.sum_prefill_tokens > 0
+                    && m.scheduled_requests.num_prefill_requests > 1
+            }) {
+                return None;
+            }
+            let sum = metrics_by_rank.iter().fold(0u32, |acc, m| {
+                acc.saturating_add(m.scheduled_requests.sum_prefill_tokens.min(window))
+                    .saturating_add(m.scheduled_requests.num_decode_requests)
+            });
+            Some((window, sum))
+        });
+        let (prefill_full, decode_full) = if full.is_some() && self.uses_draft_global_tokens {
+            (
+                Some(metrics_by_rank.iter().fold(0u32, |acc, m| {
+                    acc.saturating_add(m.scheduled_requests.sum_prefill_tokens)
+                })),
+                Some(metrics_by_rank.iter().fold(0u32, |acc, m| {
+                    acc.saturating_add(m.scheduled_requests.num_decode_requests)
+                })),
+            )
+        } else {
+            (None, None)
+        };
+        let eager_decode = self.uses_eager_decode_lane && eager_decode;
+        RaggedGlobalTokens {
+            full,
+            prefill_full,
+            decode_full,
+            bounded,
+            eager_decode,
+        }
+    }
+
+    fn ragged_global_tokens(
+        metrics_by_rank: &[ForwardPassMetrics],
+        eager_decode: bool,
+    ) -> Option<u32> {
+        (metrics_by_rank.len() > 1
+            && (eager_decode
+                || metrics_by_rank
+                    .iter()
+                    .any(|m| m.scheduled_requests.sum_prefill_tokens > 0)))
+        .then(|| {
+            metrics_by_rank.iter().fold(0u32, |acc, m| {
+                acc.saturating_add(m.scheduled_requests.sum_prefill_tokens)
+                    .saturating_add(m.scheduled_requests.num_decode_requests)
+            })
+        })
     }
 
     fn check_iteration(&self, metrics_by_rank: &[ForwardPassMetrics]) -> Result<(), AicError> {
@@ -4110,19 +4833,32 @@ impl Engine {
         &self,
         metrics: &ForwardPassMetrics,
         detail: Option<RankDetail>,
+        global_tokens: RaggedGlobalTokens,
         coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<Arc<RankPricing>, AicError> {
         if coverage.is_some()
             || (detail == Some(RankDetail::Diagnostics) && self.fpm_split().is_some())
         {
-            return self.price_rank(metrics, detail, coverage).map(Arc::new);
+            return self
+                .price_rank(metrics, detail, global_tokens, coverage)
+                .map(Arc::new);
         }
         let detail = detail.unwrap_or(RankDetail::Values);
         self.rank_memo
             .get_or_init(|| Memo::clock(RANK_MEMO_CAPACITY))
-            .get_or_price(&*self.db, RankKey::of(metrics, detail), || {
-                self.price_rank(metrics, Some(detail), None).map(Arc::new)
-            })
+            .get_or_price(
+                &*self.db,
+                RankKey::of(
+                    metrics,
+                    self.longest_decode_kv(&metrics.scheduled_requests),
+                    detail,
+                    global_tokens,
+                ),
+                || {
+                    self.price_rank(metrics, Some(detail), global_tokens, None)
+                        .map(Arc::new)
+                },
+            )
     }
 
     /// One rank's dispatch with its operations in `detail`.
@@ -4130,6 +4866,7 @@ impl Engine {
         &self,
         metrics: &ForwardPassMetrics,
         detail: Option<RankDetail>,
+        global_tokens: RaggedGlobalTokens,
         coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<RankPricing, AicError> {
         let whole_model = self.fpm_split().is_some();
@@ -4143,7 +4880,7 @@ impl Engine {
             Some(RankDetail::Values) if !whole_model => RankObserver::Values(&mut values),
             Some(_) => RankObserver::Diagnostics(&mut evidence, &mut diagnostics),
         };
-        let latency_ms = self.rank_latency_ms(metrics, observer, coverage)?;
+        let latency_ms = self.rank_latency_ms(metrics, observer, global_tokens, coverage)?;
         let fpm_terms = evidence.terms();
         Ok(RankPricing {
             latency_ms,
@@ -4234,6 +4971,7 @@ impl Engine {
         &self,
         metrics: &ForwardPassMetrics,
         observer: RankObserver<'_>,
+        global_tokens: RaggedGlobalTokens,
         mut coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<f64, AicError> {
         let (mut evidence, diagnostics, values) = match observer {
@@ -4360,8 +5098,13 @@ impl Engine {
             (None, Some(_)) => OperationObserver::Values(RankValueFold::default()),
             (None, None) => OperationObserver::Latency,
         };
-        let latency_ms =
-            self.operation_rank_latency_ms(sched, has_prefill, has_decode, &mut operations)?;
+        let latency_ms = self.operation_rank_latency_ms(
+            sched,
+            has_prefill,
+            has_decode,
+            global_tokens,
+            &mut operations,
+        )?;
         match (operations, diagnostics, values) {
             (OperationObserver::Diagnostics(operations), Some(diagnostics), _) => {
                 *diagnostics = Some(self.rank_diagnostics(operations)?);
@@ -4382,8 +5125,10 @@ impl Engine {
         sched: &crate::ScheduledRequestMetrics,
         has_prefill: bool,
         has_decode: bool,
+        global_tokens: RaggedGlobalTokens,
         operations: &mut OperationObserver,
     ) -> Result<f64, AicError> {
+        let global_num_tokens = global_tokens.full;
         let op_memo = self.op_memo();
         if self.has_dsv41_stages() {
             // Retain every scheduled token in balanced aggregate telemetry;
@@ -4420,6 +5165,7 @@ impl Engine {
                     sched.sum_decode_kv_tokens / sched.num_decode_requests.max(1),
                     1.0,
                     1.0,
+                    global_tokens,
                     |pass, child, op, runtime, result| {
                         // A decode-only rank runs the generation graph.
                         let phase = if has_prefill && pass != MixedPass::DecodeAttention {
@@ -4474,6 +5220,9 @@ impl Engine {
                 sched.sum_prefill_kv_tokens,
                 kv_per_req,
                 n_decode,
+                global_num_tokens,
+                global_tokens.prefill_full,
+                global_tokens.decode_full,
                 |context, index, op, runtime, result, divisor| {
                     let (phase, slot, query_slot) = if context {
                         let query_slot = self.context_plan.query_slot(index);
@@ -4496,7 +5245,7 @@ impl Engine {
             let new_tokens_per_req = sched.sum_prefill_tokens / n_prefill;
             let prefix_per_req = sched.sum_prefill_kv_tokens / n_prefill;
             total += match &mut *operations {
-                OperationObserver::Latency => run_context_ops(
+                OperationObserver::Latency if global_num_tokens.is_none() => run_context_ops(
                     &self.context_ops,
                     &self.db,
                     n_prefill,
@@ -4519,19 +5268,28 @@ impl Engine {
                         prefix_per_req,
                         1.0,
                         ContextOpFilter::All,
+                        global_num_tokens,
+                        global_tokens.prefill_full,
                         |index, op, result| {
                             let slot = Some(self.context_plan.name_slot(index));
                             let query_slot = self.context_plan.query_slot(index);
                             let query_slot = query_slot.map(|slot| (OpList::Context, slot));
                             operations.add("context", slot, query_slot, op, result, 1.0, || {
-                                context_op_runtime(
-                                    op,
-                                    n_prefill,
-                                    new_tokens_per_req,
-                                    prefix_per_req,
-                                    1.0,
-                                    None,
-                                )
+                                RuntimeContext {
+                                    global_num_tokens: draft_phase_global_tokens(
+                                        op,
+                                        global_num_tokens,
+                                        global_tokens.prefill_full,
+                                    ),
+                                    ..context_op_runtime(
+                                        op,
+                                        n_prefill,
+                                        new_tokens_per_req,
+                                        prefix_per_req,
+                                        1.0,
+                                        None,
+                                    )
+                                }
                             });
                         },
                     )?
@@ -4542,7 +5300,14 @@ impl Engine {
         if has_decode {
             let n_decode = sched.num_decode_requests.max(1);
             let kv_per_req = sched.sum_decode_kv_tokens / n_decode;
-            let runtime = generation_op_runtime(n_decode, 1, kv_per_req, 1.0, 0, None);
+            // Decode-only here: a mixed rank composed its mix step above.
+            let longest = self.longest_decode_kv(sched);
+            let runtime = RuntimeContext {
+                global_num_tokens,
+                eager_decode: global_tokens.eager_decode,
+                max_decode_kv: longest,
+                ..generation_op_runtime(n_decode, 1, kv_per_req, 1.0, 0, None)
+            };
             operations.begin(Some(self.generation_plan.slot_names()));
             total += run_generation_ops_step_planned(
                 &self.generation_ops,
@@ -4551,12 +5316,22 @@ impl Engine {
                 &self.db,
                 &runtime,
                 kv_per_req,
+                global_tokens.decode_full,
                 false,
                 |index, op, result| {
                     let slot = Some(self.generation_plan.name_slot(index));
                     let query_slot = self.generation_plan.query_slot(index);
                     let query_slot = query_slot.map(|slot| (OpList::Generation, slot));
-                    operations.add("generation", slot, query_slot, op, result, 1.0, || runtime);
+                    operations.add("generation", slot, query_slot, op, result, 1.0, || {
+                        RuntimeContext {
+                            global_num_tokens: draft_phase_global_tokens(
+                                op,
+                                global_num_tokens,
+                                global_tokens.decode_full,
+                            ),
+                            ..runtime
+                        }
+                    });
                 },
             )?;
         }
@@ -4812,6 +5587,459 @@ pub(crate) mod tests {
         ]
     }
 
+    #[test]
+    fn prefill_host_floor_must_be_the_last_context_op_once() {
+        use crate::operators::qwen38::Qwen38PrefillHostOp;
+        let floor = Op::Qwen38PrefillHost(Qwen38PrefillHostOp {
+            name: "context_host_launch".into(),
+            tp_size: 1,
+            moe_ep_size: 1,
+            cuda_graph_backend_prefill: None,
+        });
+        let check = |context: Vec<Op>, generation: Vec<Op>| {
+            Engine::validate_prefill_host_floor(&EngineSpec::new(
+                fixture_engine_config(None),
+                context,
+                generation,
+            ))
+        };
+        let mut last = context_ops();
+        last.push(floor.clone());
+        assert!(check(last.clone(), generation_ops()).is_ok());
+        assert!(check(context_ops(), generation_ops()).is_ok());
+        let mut first = vec![floor.clone()];
+        first.extend(context_ops());
+        assert!(check(first, generation_ops()).is_err());
+        let mut twice = last.clone();
+        twice.push(floor.clone());
+        assert!(check(twice, generation_ops()).is_err());
+        let mut attention = crate::operators::glm53flash::tests::attention("kda");
+        attention.measured = vec![floor.clone()];
+        assert!(check(vec![Op::Glm53Attention(attention)], generation_ops()).is_err());
+        let mut generation = generation_ops();
+        generation.push(floor);
+        assert!(check(last, generation).is_err());
+    }
+
+    #[test]
+    fn prefill_host_floor_cannot_be_nested_in_either_switch_branch() {
+        use crate::operators::op::TokenSwitchOp;
+        let floor = Op::Qwen38PrefillHost(crate::operators::qwen38::Qwen38PrefillHostOp {
+            name: "context_host_launch".into(),
+            tp_size: 1,
+            moe_ep_size: 1,
+            cuda_graph_backend_prefill: None,
+        });
+        let norm = Op::Elementwise(ElementwiseOp {
+            name: "norm".into(),
+            scale_factor: 1.0,
+            bytes_per_token: 8192.0,
+            scale_num_tokens: 1,
+            seq_split: 1,
+        });
+        for (small, large) in [(floor.clone(), norm.clone()), (norm, floor)] {
+            let switch = Op::TokenSwitch(TokenSwitchOp {
+                name: "switch".into(),
+                max_tokens: 16,
+                at_most: Box::new(small),
+                above: vec![large],
+            });
+            for (context, generation) in [
+                (vec![switch.clone()], generation_ops()),
+                (context_ops(), vec![switch]),
+            ] {
+                let spec = EngineSpec::new(fixture_engine_config(None), context, generation);
+                let bytes = spec.to_bincode().unwrap();
+                let err = Engine::from_spec_bytes(&bytes, std::path::Path::new("/nonexistent"))
+                    .err()
+                    .expect("nested floor must be rejected before loading the database");
+                assert!(err.to_string().contains("prefill host floor"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn engine_construction_rejects_a_misplaced_prefill_host_floor() {
+        let floor = Op::Qwen38PrefillHost(crate::operators::qwen38::Qwen38PrefillHostOp {
+            name: "context_host_launch".into(),
+            tp_size: 1,
+            moe_ep_size: 1,
+            cuda_graph_backend_prefill: None,
+        });
+        let mut context = vec![floor];
+        context.extend(context_ops());
+        let spec = EngineSpec::new(fixture_engine_config(None), context, generation_ops());
+        // Both construction paths validate before they touch any data.
+        let bytes = spec.to_bincode().unwrap();
+        let err = Engine::from_spec_bytes(&bytes, std::path::Path::new("/nonexistent"))
+            .err()
+            .expect("a misplaced floor is rejected");
+        assert!(err.to_string().contains("prefill host floor"));
+        let root = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            crate::test_systems::path("b200_sxm.yaml"),
+            root.path().join("b200_sxm.yaml"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.path().join("data/b200_sxm/vllm/0.24.0")).unwrap();
+        let db = PerfDatabase::load(root.path(), "b200_sxm", "vllm", "0.24.0").unwrap();
+        let err = Engine::build(spec, Arc::new(db))
+            .err()
+            .expect("a misplaced floor is rejected");
+        assert!(err.to_string().contains("prefill host floor"));
+    }
+
+    #[test]
+    fn prefill_host_floor_prices_the_engine_graph_backend_and_notes_substitutes() {
+        use crate::PrefillCudaGraphBackend::{Breakable, Disabled, Full};
+        use crate::operators::qwen38::Qwen38PrefillHostOp;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            crate::test_systems::path("b200_sxm.yaml"),
+            root.path().join("b200_sxm.yaml"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.path().join("data/b200_sxm/sglang/0.5.23")).unwrap();
+        let spec = |engine_backend, floor_backend| {
+            let mut config = fixture_engine_config(None);
+            config.backend = BackendKind::Sglang;
+            config.backend_version = Some("0.5.23".into());
+            config.cuda_graph_backend_prefill = engine_backend;
+            let floor = Op::Qwen38PrefillHost(Qwen38PrefillHostOp {
+                name: "context_host_launch".into(),
+                tp_size: 1,
+                moe_ep_size: 1,
+                cuda_graph_backend_prefill: floor_backend,
+            });
+            let context = vec![context_ops().swap_remove(0), floor];
+            EngineSpec::new(config, context, generation_ops())
+        };
+        let build = |spec| {
+            let db = PerfDatabase::load(root.path(), "b200_sxm", "sglang", "0.5.23").unwrap();
+            Engine::build(spec, Arc::new(db))
+        };
+        for (backend, notes) in [
+            (Some(Breakable), vec![]),
+            // B200 TP1 has a measured eager row: no note.
+            (Some(Disabled), vec![]),
+            (
+                Some(Full),
+                vec!["context_host_launch: full prefill graph not measured; priced as breakable"],
+            ),
+            (
+                None,
+                vec!["context_host_launch: prefill graph backend unknown; priced as breakable"],
+            ),
+        ] {
+            let engine = build(spec(backend, backend)).unwrap();
+            for worker_type in [
+                ForwardPassWorkerType::Aggregated,
+                ForwardPassWorkerType::Prefill,
+            ] {
+                assert_eq!(
+                    engine.pricing_notes(worker_type),
+                    notes,
+                    "{backend:?} {worker_type:?}"
+                );
+            }
+            // A disaggregated decode role runs no prefill, so it reads no
+            // context op and has none of their notes.
+            assert!(
+                engine
+                    .pricing_notes(ForwardPassWorkerType::Decode)
+                    .is_empty(),
+                "{backend:?}"
+            );
+        }
+        // The floor must price the engine's backend.
+        let err = build(spec(Some(Disabled), None)).err().unwrap();
+        assert!(
+            err.to_string()
+                .contains("prices cuda_graph_backend_prefill None"),
+            "{err}"
+        );
+        // The setting is SGLang's.
+        let mut vllm = spec(Some(Breakable), Some(Breakable));
+        vllm.engine.backend = BackendKind::Vllm;
+        let err = Engine::validate_prefill_host_floor(&vllm).unwrap_err();
+        assert!(err.to_string().contains("requires backend=sglang"), "{err}");
+        // An engine without a floor has no notes.
+        let mut plain = spec(None, None);
+        plain.context_ops.pop();
+        assert!(
+            build(plain)
+                .unwrap()
+                .pricing_notes(ForwardPassWorkerType::Aggregated)
+                .is_empty()
+        );
+    }
+
+    /// A B200 TP1 SGLang 0.5.23 engine at nextn 3 whose phase ops are DB-free
+    /// norms named like the Qwen3.8 MTP forwards, with the MTP decode-iteration
+    /// terms of `tp_size` appended when `iteration` is set.
+    fn mtp_iteration_engine(iteration: bool, tp_size: u32) -> (tempfile::TempDir, Engine) {
+        let (root, spec, db) = mtp_iteration_spec(iteration, tp_size);
+        (root, Engine::build(spec, Arc::new(db)).unwrap())
+    }
+
+    fn mtp_iteration_spec(
+        iteration: bool,
+        tp_size: u32,
+    ) -> (tempfile::TempDir, EngineSpec, PerfDatabase) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            crate::test_systems::path("b200_sxm.yaml"),
+            root.path().join("b200_sxm.yaml"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.path().join("data/b200_sxm/sglang/0.5.23")).unwrap();
+        let norm = |name: &str| {
+            Op::Elementwise(ElementwiseOp {
+                name: name.into(),
+                scale_factor: 1.0,
+                bytes_per_token: 8192.0,
+                scale_num_tokens: 1,
+                seq_split: 1,
+            })
+        };
+        let mut generation = vec![
+            norm("generation_norm"),
+            norm("draft_mtp_extend_norm"),
+            norm("draft_mtp_decode_norm"),
+        ];
+        if iteration {
+            generation.extend(crate::operators::qwen38::MTP_ITERATION_PARTS.map(|part| {
+                Op::Qwen38MtpIteration(crate::operators::qwen38::tests::iteration(
+                    part, tp_size, 1, 3,
+                ))
+            }));
+        }
+        let mut config = fixture_engine_config(Some(3));
+        config.backend = BackendKind::Sglang;
+        config.backend_version = Some("0.5.23".into());
+        config.parallel.tp_size = tp_size;
+        config.parallel.moe_ep_size = Some(1);
+        let spec = EngineSpec::new(
+            config,
+            vec![norm("context_norm"), norm("draft_mtp_prefill_norm")],
+            generation,
+        );
+        let db = PerfDatabase::load(root.path(), "b200_sxm", "sglang", "0.5.23").unwrap();
+        (root, spec, db)
+    }
+
+    #[test]
+    fn mix_step_passes_keep_mtp_work_in_its_own_phase() {
+        let (_root, mut spec, db) = mtp_iteration_spec(true, 1);
+        spec.generation_ops.push(Op::Qwen38MtpGraph(
+            crate::operators::qwen38::Qwen38MtpGraphOp {
+                name: "generation_verify_graph".into(),
+                graph: "verify".into(),
+                tp_size: 1,
+                nextn: 3,
+                fallback_kernels: 26,
+            },
+        ));
+        let engine = Engine::build(spec, Arc::new(db)).unwrap();
+        let passes = engine.mix_step_passes().unwrap();
+        let (shared, prefill, decode) = engine
+            .mixed_step_breakdown_per_op(64, 3, 512, 2, 0, 1.0, 1.0)
+            .unwrap();
+        // One missing name would make replay split the entire rank by token share.
+        assert_eq!(shared[0].0, "context_norm");
+        assert_eq!(prefill[0].0, "draft_mtp_prefill_norm");
+        assert_eq!(decode.len(), 7); // verify graph, two draft ops and four iteration terms
+        for (ops, pass) in [
+            (shared, MixedPass::SharedNonAttention),
+            (prefill, MixedPass::ContextAttention),
+            (decode, MixedPass::DecodeAttention),
+        ] {
+            for (name, ..) in ops {
+                assert_eq!(passes.get(&name), Some(&pass), "{name}");
+            }
+        }
+    }
+
+    /// The MTP decode-iteration terms add to a decode iteration's price under
+    /// their own `iteration_` names and leave every phase op unchanged, so a
+    /// per-forward-pass breakdown by op name (`generation_` = verify,
+    /// `draft_*_decode_` / `draft_*_extend_` = the draft forwards) keeps its
+    /// values; only the whole iteration grows.
+    #[test]
+    fn mtp_iteration_terms_add_to_the_iteration_outside_every_forward() {
+        let (_with_root, with) = mtp_iteration_engine(true, 1);
+        let (_without_root, without) = mtp_iteration_engine(false, 1);
+        let requests = 8_u32;
+        let decode = ForwardPassMetrics {
+            scheduled_requests: crate::ScheduledRequestMetrics {
+                // The operation-level convention packs requests by the verify width.
+                num_decode_requests: requests * 4,
+                sum_decode_kv_tokens: requests * 4 * 4096,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let operations = |engine: &Engine| {
+            let estimate = engine
+                .forward_pass_estimate(std::slice::from_ref(&decode), true, None)
+                .unwrap();
+            let ops = estimate.ranks[estimate.max_rank.unwrap()]
+                .operations
+                .iter()
+                .map(|o| (o.name.clone(), o.latency_ms))
+                .collect::<BTreeMap<_, _>>();
+            (estimate.latency_ms.unwrap(), ops)
+        };
+        let (total, ops) = operations(&with);
+        let (base_total, base_ops) = operations(&without);
+        // B200 TP1 at 8 requests: (278.0 + 25.90 r) + (17.3 + 34.76 r) + (53.9 + 2.16 r) + 128.4 us.
+        let r = f64::from(requests);
+        let expected = [
+            ("iteration_sampling", 278.0 + 25.90 * r),
+            ("iteration_state_commit", 17.3 + 34.76 * r),
+            ("iteration_other", 53.9 + 2.16 * r),
+            ("iteration_host_idle", 128.4),
+        ];
+        for (name, us) in expected {
+            assert!((ops[name] * 1000.0 - us).abs() < 1e-9, "{name}");
+        }
+        let iteration_ms = expected.iter().map(|(_, us)| us).sum::<f64>() / 1000.0;
+        assert!((total - base_total - iteration_ms).abs() < 1e-12);
+        // Adding a prefill does not change the already packed verification batch.
+        let mixed = rank_fpm(1, 64, 0, requests * 4, requests * 4 * 4096);
+        let mixed_ms = |engine: &Engine| {
+            engine
+                .forward_pass_time_ms(std::slice::from_ref(&mixed))
+                .unwrap()
+        };
+        assert!((mixed_ms(&with) - mixed_ms(&without) - iteration_ms).abs() < 1e-12);
+        let in_a_forward = |name: &str| {
+            name.starts_with("generation_")
+                || (name.starts_with("draft_")
+                    && (name.contains("_decode_") || name.contains("_extend_")))
+        };
+        for (name, ms) in &ops {
+            if name.starts_with("iteration_") {
+                assert!(!in_a_forward(name), "{name} would land in a forward pass");
+            } else {
+                assert!(in_a_forward(name), "{name}");
+                assert_eq!(*ms, base_ops[name], "{name} moved");
+            }
+        }
+        assert_eq!(ops.len(), base_ops.len() + 4);
+        // The static decode step prices them at the decode batch too.
+        let step = |engine: &Engine| engine.decode_step_latency(requests, 4096, 2, 1.0).unwrap();
+        assert!((step(&with) - step(&without) - iteration_ms).abs() < 1e-9);
+        // Measured cell: one note on its first term, the requests it was
+        // measured at (B200 TP1: 3-9), outside which it is extrapolated.
+        assert_eq!(
+            with.pricing_notes(ForwardPassWorkerType::Aggregated),
+            vec!["iteration_sampling: measured at 3-9 requests; extrapolated elsewhere"]
+        );
+        assert!(
+            without
+                .pricing_notes(ForwardPassWorkerType::Aggregated)
+                .is_empty()
+        );
+    }
+
+    /// A decode worker prices and notes the iteration terms as an aggregated
+    /// one does. A prefill worker runs no generation op: its prefill steps price
+    /// no iteration term and it notes none.
+    #[test]
+    fn mtp_iteration_terms_follow_the_worker_type() {
+        let (_root, engine) = mtp_iteration_engine(true, 1);
+        let range = "iteration_sampling: measured at 3-9 requests; extrapolated elsewhere";
+        assert_eq!(
+            engine.pricing_notes(ForwardPassWorkerType::Decode),
+            vec![range]
+        );
+        assert!(
+            engine
+                .pricing_notes(ForwardPassWorkerType::Prefill)
+                .is_empty()
+        );
+        let iteration_ops = |scheduled: crate::ScheduledRequestMetrics| {
+            let metrics = ForwardPassMetrics {
+                scheduled_requests: scheduled,
+                ..Default::default()
+            };
+            let estimate = engine
+                .forward_pass_estimate(&[metrics], true, None)
+                .unwrap();
+            estimate.ranks[estimate.max_rank.unwrap()]
+                .operations
+                .iter()
+                .filter(|o| o.name.starts_with("iteration_"))
+                .map(|o| o.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let decode = iteration_ops(crate::ScheduledRequestMetrics {
+            num_decode_requests: 8 * 4,
+            sum_decode_kv_tokens: 8 * 4 * 4096,
+            ..Default::default()
+        });
+        assert_eq!(decode.len(), 4);
+        let prefill = iteration_ops(crate::ScheduledRequestMetrics {
+            num_prefill_requests: 1,
+            sum_prefill_tokens: 512,
+            ..Default::default()
+        });
+        assert!(prefill.is_empty(), "{prefill:?}");
+    }
+
+    /// The agg estimator's composed step runs the iteration terms once with its
+    /// decode work and not at all without decode requests; an unmeasured
+    /// deployment prices none and says so.
+    #[test]
+    fn mtp_iteration_terms_ride_the_composed_decode_pass_and_note_unmeasured_cells() {
+        let (_root, engine) = mtp_iteration_engine(true, 1);
+        let iteration_names = |ops: &[PerOpValue]| {
+            ops.iter()
+                .filter(|(name, ..)| name.starts_with("iteration_"))
+                .map(|(name, ms, ..)| (name.clone(), *ms))
+                .collect::<Vec<_>>()
+        };
+        let (shared, context, decode) = engine
+            .mixed_step_breakdown_per_op(64, 3, 512, 2, 0, 1.0, 1.0)
+            .unwrap();
+        assert!(iteration_names(&shared).is_empty() && iteration_names(&context).is_empty());
+        let terms = iteration_names(&decode);
+        assert_eq!(terms.len(), 4);
+        let sampling = terms
+            .iter()
+            .find(|(n, _)| n == "iteration_sampling")
+            .unwrap()
+            .1;
+        assert!((sampling * 1000.0 - (278.0 + 25.90 * 3.0)).abs() < 1e-9);
+        let (_, _, prefill_only) = engine
+            .mixed_step_breakdown_per_op(64, 0, 512, 2, 0, 1.0, 1.0)
+            .unwrap();
+        assert!(
+            iteration_names(&prefill_only)
+                .iter()
+                .all(|(_, ms)| *ms == 0.0)
+        );
+
+        let (_root4, tp4) = mtp_iteration_engine(true, 4);
+        let notes = tp4.pricing_notes(ForwardPassWorkerType::Aggregated);
+        assert_eq!(
+            notes,
+            crate::operators::qwen38::MTP_ITERATION_PARTS
+                .map(|part| {
+                    format!(
+                        "iteration_{part}: not measured for this system, TP/EP size, \
+                         SGLang version or nextn; no term"
+                    )
+                })
+                .to_vec()
+        );
+        assert_eq!(tp4.decode_step_latency(8, 4096, 2, 1.0).unwrap(), {
+            let (_root_base, base) = mtp_iteration_engine(false, 4);
+            base.decode_step_latency(8, 4096, 2, 1.0).unwrap()
+        });
+    }
+
     fn fixture_engine_config(nextn: Option<u32>) -> EngineConfig {
         EngineConfig {
             schema_version: crate::ENGINE_CONFIG_SCHEMA_VERSION,
@@ -4824,6 +6052,11 @@ pub(crate) mod tests {
             fpm_parquet_path: None,
             decoder_replay: false,
             moe_kernel_source: None,
+            linear_attention_prefill_backend: None,
+            linear_attention_decode_backend: None,
+            linear_attention_verify_backend: None,
+            linear_attention_replayssm_spec: false,
+            cuda_graph_backend_prefill: None,
             kv_block_size: None,
             parallel: ParallelMapping {
                 tp_size: 8,
@@ -4847,7 +6080,230 @@ pub(crate) mod tests {
             tolerate_dirless_version: false,
             database_mode: Default::default(),
             transfer_policy: None,
+            cuda_graph_batch_sizes: Vec::new(),
+            sparse_kv_offload: None,
+            spec_state_mode: None,
             extra: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn cuda_graph_padding_pads_decode_only_and_locksteps_dp_ranks() {
+        let mut cfg = fixture_engine_config(Some(3));
+        cfg.backend = BackendKind::Trtllm;
+        cfg.database_mode = DatabaseMode::Sol;
+        cfg.cuda_graph_batch_sizes = vec![1, 2, 4, 8, 16];
+        let op = Op::Elementwise(ElementwiseOp::new("ew", 4096.0));
+        let spec = EngineSpec::new(cfg, vec![op.clone()], vec![op]);
+        let db = PerfDatabase::load_resolved(
+            &systems_root(),
+            "b200_sxm",
+            "trtllm",
+            "estimate",
+            false,
+            false,
+            true,
+        )
+        .unwrap()
+        .with_mode(
+            DatabaseMode::Sol,
+            crate::common::enums::TransferPolicy::default(),
+        );
+        let engine = Engine::build(spec, Arc::new(db)).unwrap();
+
+        let decode = |logical_batch: u32, kv_per_req: u32| ForwardPassMetrics {
+            scheduled_requests: crate::ScheduledRequestMetrics {
+                num_decode_requests: logical_batch * 4,
+                sum_decode_kv_tokens: logical_batch * 4 * kv_per_req,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Logical batch 5 pads to captured size 8 (32 packed tokens).
+        let padded = engine.forward_pass_time_ms(&[decode(5, 1024)]).unwrap();
+        let exact_8 = engine.forward_pass_time_ms(&[decode(8, 1024)]).unwrap();
+        assert!((padded - exact_8).abs() < 1e-12);
+
+        // Attention DP: rank 0 at batch 5 + rank 1 idle both pad to 8.
+        let dp = engine
+            .forward_pass_ranks(
+                &[decode(5, 1024), ForwardPassMetrics::default()],
+                RankDetail::Values,
+                None,
+            )
+            .unwrap();
+        assert_eq!(dp.ranks.len(), 2);
+        assert!((dp.ranks[0].latency_ms - exact_8).abs() < 1e-12);
+        assert!((dp.ranks[1].latency_ms - exact_8).abs() < 1e-12);
+
+        // Above max captured size (20 > 16): stays eager/unpadded (80 vs 64 tokens).
+        let eager = engine.forward_pass_time_ms(&[decode(20, 1024)]).unwrap();
+        let exact_16 = engine.forward_pass_time_ms(&[decode(16, 1024)]).unwrap();
+        assert!(eager > exact_16);
+
+        // Mixed step (prefill + decode): never padded.
+        let mut mixed = decode(5, 1024);
+        mixed.scheduled_requests.num_prefill_requests = 1;
+        mixed.scheduled_requests.sum_prefill_tokens = 12;
+        let mixed_ms = engine.forward_pass_time_ms(&[mixed]).unwrap();
+        // Combined tokens = 12 + 20 = 32 == exact_8 tokens, whereas padding 5->8 would yield 12 + 32 = 44.
+        assert!((mixed_ms - exact_8).abs() < 1e-12);
+
+        // Static and per-op decode paths share the same capture-size resolution.
+        let static_5 = engine.predict_decode_latency(5, 1024, 2).unwrap();
+        let step_5 = engine.decode_step_latency(5, 1024, 1, 1.0).unwrap();
+        let per_op_5: f64 = engine
+            .decode_step_per_op_with_metadata(5, 1024, 1, 1.0)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.1)
+            .sum();
+        assert!((static_5 - exact_8).abs() < 1e-12);
+        assert!((step_5 - exact_8).abs() < 1e-12);
+        assert!((per_op_5 - exact_8).abs() < 1e-12);
+
+        // Static decode diagnostics must price both latency and SOL at the padded batch.
+        let diag_5 = engine.static_phase_diagnostics(5, 1024, 0, false).unwrap();
+        assert_eq!(diag_5.len(), 1);
+        assert!((diag_5[0].latency_ms - exact_8).abs() < 1e-12);
+        let sol_5 = diag_5[0].details.sol.as_ref().expect("SOL diagnostics");
+        assert!((sol_5.latency_ms - exact_8).abs() < 1e-12);
+        assert!((sol_5.memory_ms - exact_8).abs() < 1e-12);
+
+        // Above-max stays eager and empty batch stays zero on static paths.
+        assert!((engine.predict_decode_latency(20, 1024, 2).unwrap() - eager).abs() < 1e-12);
+        assert_eq!(engine.decode_step_latency(0, 1024, 1, 1.0).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn cuda_graph_padding_rejects_kv_total_u32_overflow() {
+        let mut cfg = fixture_engine_config(Some(3));
+        cfg.backend = BackendKind::Trtllm;
+        cfg.database_mode = DatabaseMode::Sol;
+        cfg.cuda_graph_batch_sizes = vec![8192];
+        let spec = EngineSpec::new(cfg, generation_ops(), generation_ops());
+        let db = PerfDatabase::load_resolved(
+            &systems_root(),
+            "b200_sxm",
+            "trtllm",
+            "estimate",
+            false,
+            false,
+            true,
+        )
+        .unwrap()
+        .with_mode(
+            DatabaseMode::Sol,
+            crate::common::enums::TransferPolicy::default(),
+        );
+        let engine = Engine::build(spec, Arc::new(db)).unwrap();
+
+        // 4096 packed reqs -> logical 1024 -> padded logical 8192 -> 32768 packed.
+        // mean_kv = 2_147_483_648 / 4096 = 524_288; 524_288 * 32768 > u32::MAX.
+        let overflow = ForwardPassMetrics {
+            scheduled_requests: crate::ScheduledRequestMetrics {
+                num_decode_requests: 4096,
+                sum_decode_kv_tokens: 2_147_483_648,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(matches!(
+            engine.forward_pass_time_ms(&[overflow]),
+            Err(AicError::InvalidEngineConfig(_))
+        ));
+
+        // Representable padded KV total still succeeds.
+        let ok = ForwardPassMetrics {
+            scheduled_requests: crate::ScheduledRequestMetrics {
+                num_decode_requests: 4096,
+                sum_decode_kv_tokens: 4096 * 128,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(engine.forward_pass_time_ms(&[ok]).unwrap() > 0.0);
+    }
+
+    #[test]
+    fn prefill_logits_all_gather_prices_per_request_not_per_token() {
+        let mut cfg = fixture_engine_config(None);
+        cfg.backend = BackendKind::Trtllm;
+        cfg.database_mode = DatabaseMode::Sol;
+        let ops = vec![
+            Op::Nccl(crate::operators::NcclOp::new(
+                "context_logits_ag",
+                1.0,
+                151_936.0,
+                4,
+                "all_gather",
+            )),
+            Op::Nccl(crate::operators::NcclOp::new(
+                "draft_logits_ag",
+                1.0,
+                151_936.0,
+                4,
+                "all_gather",
+            )),
+        ];
+        let spec = EngineSpec::new(cfg, ops, Vec::new());
+        let db = PerfDatabase::load_resolved(
+            &systems_root(),
+            "b200_sxm",
+            "trtllm",
+            "estimate",
+            false,
+            false,
+            true,
+        )
+        .unwrap()
+        .with_mode(
+            DatabaseMode::Sol,
+            crate::common::enums::TransferPolicy::default(),
+        );
+        let engine = Engine::build(spec, Arc::new(db)).unwrap();
+
+        let one_tok = engine.predict_prefill_latency(2, 1, 0).unwrap();
+        let multi_tok = engine.predict_prefill_latency(2, 128, 0).unwrap();
+        assert!(one_tok > 0.0);
+        assert!((multi_tok - one_tok).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cuda_graph_batch_sizes_rejects_zero_unsorted_and_non_trtllm() {
+        let db = PerfDatabase::load_resolved(
+            &systems_root(),
+            "b200_sxm",
+            "trtllm",
+            "estimate",
+            false,
+            false,
+            true,
+        )
+        .unwrap()
+        .with_mode(
+            DatabaseMode::Sol,
+            crate::common::enums::TransferPolicy::default(),
+        );
+        let db = Arc::new(db);
+        for (backend, nextn, bad) in [
+            (BackendKind::Trtllm, None, vec![0, 4]),
+            (BackendKind::Trtllm, None, vec![4, 4]),
+            (BackendKind::Trtllm, None, vec![8, 4]),
+            (BackendKind::Trtllm, Some(3), vec![1_073_741_824]),
+            (BackendKind::Vllm, None, vec![1, 4]),
+            (BackendKind::Sglang, None, vec![1, 4]),
+        ] {
+            let mut cfg = fixture_engine_config(nextn);
+            cfg.backend = backend;
+            cfg.database_mode = DatabaseMode::Sol;
+            cfg.cuda_graph_batch_sizes = bad;
+            let spec = EngineSpec::new(cfg, Vec::new(), Vec::new());
+            assert!(matches!(
+                Engine::build(spec, Arc::clone(&db)),
+                Err(AicError::InvalidEngineConfig(_))
+            ));
         }
     }
 
@@ -6167,6 +7623,300 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn build_resolves_gdn_lanes_in_every_database_mode() {
+        use crate::operators::GdnOp;
+        let gdn = |phase: &str, kernel: &str, dtype: &str, lane: Option<&str>| {
+            Op::Gdn(GdnOp {
+                name: format!("{phase}_gdn"),
+                scale_factor: 1.0,
+                kernel_source: kernel.into(),
+                phase: phase.into(),
+                d_model: 2048,
+                d_conv: 4,
+                num_k_heads: 16,
+                head_k_dim: 128,
+                num_v_heads: 32,
+                head_v_dim: 128,
+                mamba_ssm_dtype: dtype.into(),
+                linear_attention_backend: lane.map(str::to_owned),
+                draft_tokens: 0,
+                linear_attention_verify_backend: None,
+                linear_attention_replayssm_spec: false,
+                linear_attention_prefill_backend: None,
+            })
+        };
+        let decode = "fused_sigmoid_gating_delta_rule_update";
+        for mode in [DatabaseMode::Silicon, DatabaseMode::Sol] {
+            let db = Arc::new(
+                PerfDatabase::load(&systems_root(), "b200_sxm", "sglang", "0.5.23")
+                    .unwrap()
+                    .with_mode(mode, TransferPolicy::default()),
+            );
+            let mut config = fixture_engine_config(None);
+            config.backend = BackendKind::Sglang;
+            config.backend_version = Some("0.5.23".into());
+            config.database_mode = mode;
+            // SGLang refuses an explicit FlashInfer decode with an FP32 state
+            // on SM100+; the engine fails at construction instead of pricing
+            // SOL, and in SOL mode, where no table is read.
+            let spec = EngineSpec::new(
+                config.clone(),
+                vec![],
+                vec![gdn("generation", decode, "float32", Some("flashinfer"))],
+            );
+            let error = Engine::build(spec, db.clone()).err().unwrap();
+            assert!(
+                matches!(&error, AicError::InvalidEngineConfig(message)
+                    if message.contains("requires mamba_ssm_dtype bfloat16")),
+                "{error}"
+            );
+            // Valid explicit lanes build.
+            config.linear_attention_prefill_backend = Some("flashinfer".into());
+            config.linear_attention_decode_backend = Some("flashinfer".into());
+            let spec = EngineSpec::new(
+                config,
+                vec![gdn(
+                    "context",
+                    "chunk_gated_delta_rule",
+                    "float32",
+                    Some("flashinfer"),
+                )],
+                vec![gdn("generation", decode, "bfloat16", Some("flashinfer"))],
+            );
+            Engine::build(spec, db).unwrap();
+        }
+        // The engine-wide selectors and the op lanes are SGLang-only.
+        let db =
+            Arc::new(PerfDatabase::load(&systems_root(), "b200_sxm", "vllm", "0.24.0").unwrap());
+        let mut config = fixture_engine_config(None);
+        config.linear_attention_prefill_backend = Some("triton".into());
+        let error = Engine::build(EngineSpec::new(config, vec![], vec![]), db.clone())
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "invalid engine config: linear_attention_prefill_backend requires backend=sglang"
+        );
+        let spec = EngineSpec::new(
+            fixture_engine_config(None),
+            vec![],
+            vec![gdn("generation", decode, "float32", Some("triton"))],
+        );
+        let error = Engine::build(spec, db).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "invalid engine config: linear_attention_decode_backend requires backend=sglang"
+        );
+    }
+
+    #[test]
+    fn build_checks_gdn_verify_ops_in_every_database_mode() {
+        use crate::operators::GdnOp;
+        // A Qwen3.8-Flash-Next TP1 target-verify op (nextn 3).
+        let verify = |kernel: &str, dtype: &str| GdnOp {
+            name: "generation_gdn_verify".into(),
+            scale_factor: 1.0,
+            kernel_source: kernel.into(),
+            phase: "verify".into(),
+            d_model: 2560,
+            d_conv: 4,
+            num_k_heads: 16,
+            head_k_dim: 128,
+            num_v_heads: 48,
+            head_v_dim: 128,
+            mamba_ssm_dtype: dtype.into(),
+            linear_attention_backend: None,
+            draft_tokens: 4,
+            linear_attention_verify_backend: None,
+            linear_attention_replayssm_spec: false,
+            linear_attention_prefill_backend: None,
+        };
+        let recurrence = "fused_sigmoid_gating_delta_rule_update";
+        let error_text = |result: Result<Engine, AicError>| match result {
+            Err(AicError::InvalidEngineConfig(message)) => message,
+            Err(other) => panic!("unexpected error: {other}"),
+            Ok(_) => panic!("engine built"),
+        };
+        for mode in [DatabaseMode::Silicon, DatabaseMode::Sol] {
+            let db = Arc::new(
+                PerfDatabase::load(&systems_root(), "b200_sxm", "sglang", "0.5.23")
+                    .unwrap()
+                    .with_mode(mode, TransferPolicy::default()),
+            );
+            let mut config = fixture_engine_config(None);
+            config.backend = BackendKind::Sglang;
+            config.backend_version = Some("0.5.23".into());
+            config.database_mode = mode;
+            let build = |config: &EngineConfig, op: GdnOp| {
+                Engine::build(
+                    EngineSpec::new(config.clone(), vec![], vec![Op::Gdn(op)]),
+                    db.clone(),
+                )
+            };
+            // A verify op needs its width.
+            let widthless = GdnOp {
+                draft_tokens: 0,
+                ..verify(recurrence, "bfloat16")
+            };
+            assert_eq!(
+                error_text(build(&config, widthless)),
+                "GDN verify operation \"generation_gdn_verify\" needs draft_tokens > 0"
+            );
+            // Its own verify lane obeys SGLang's SM100+ bfloat16 rule.
+            let fp32_flashinfer = GdnOp {
+                linear_attention_verify_backend: Some("flashinfer".into()),
+                ..verify(recurrence, "float32")
+            };
+            assert!(
+                error_text(build(&config, fp32_flashinfer))
+                    .contains("requires mamba_ssm_dtype bfloat16")
+            );
+            // The engine-wide verify selectors accept a model whose GDN
+            // generation layers are verify ops; SILICON readiness asks for the
+            // decode rows the ops fall back to.
+            config.linear_attention_verify_backend = Some("triton".into());
+            config.linear_attention_replayssm_spec = true;
+            for kernel in [recurrence, "causal_conv1d_update"] {
+                let op = GdnOp {
+                    linear_attention_verify_backend: Some("triton".into()),
+                    linear_attention_replayssm_spec: true,
+                    ..verify(kernel, "bfloat16")
+                };
+                build(&config, op).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn build_checks_gdn_verify_selectors_in_every_database_mode() {
+        use crate::operators::GdnOp;
+        let gdn = |phase: &str, kernel: &str, dtype: &str| {
+            Op::Gdn(GdnOp {
+                name: format!("{phase}_gdn"),
+                scale_factor: 1.0,
+                kernel_source: kernel.into(),
+                phase: phase.into(),
+                d_model: 2048,
+                d_conv: 4,
+                num_k_heads: 16,
+                head_k_dim: 128,
+                num_v_heads: 32,
+                head_v_dim: 128,
+                mamba_ssm_dtype: dtype.into(),
+                linear_attention_backend: None,
+                draft_tokens: 0,
+                linear_attention_verify_backend: None,
+                linear_attention_replayssm_spec: false,
+                linear_attention_prefill_backend: None,
+            })
+        };
+        let scan = |dtype: &str| gdn("context", "chunk_gated_delta_rule", dtype);
+        let recurrence = |dtype: &str| {
+            gdn(
+                "generation",
+                "fused_sigmoid_gating_delta_rule_update",
+                dtype,
+            )
+        };
+        let sglang = |system: &str, mode: DatabaseMode| {
+            let db = Arc::new(
+                PerfDatabase::load(&systems_root(), system, "sglang", "0.5.23")
+                    .unwrap()
+                    .with_mode(mode, TransferPolicy::default()),
+            );
+            let mut config = fixture_engine_config(None);
+            config.system_name = system.into();
+            config.backend = BackendKind::Sglang;
+            config.backend_version = Some("0.5.23".into());
+            config.database_mode = mode;
+            (db, config)
+        };
+        let error_text = |result: Result<Engine, AicError>| match result {
+            Err(AicError::InvalidEngineConfig(message)) => message,
+            Err(other) => panic!("unexpected error: {other}"),
+            Ok(_) => panic!("engine built"),
+        };
+        for mode in [DatabaseMode::Silicon, DatabaseMode::Sol] {
+            let (db, mut config) = sglang("b200_sxm", mode);
+            // SGLang refuses an explicit FlashInfer verify with an FP32 state
+            // on SM100+, as it refuses the decode lane; no table is read.
+            config.linear_attention_verify_backend = Some("flashinfer".into());
+            let spec = EngineSpec::new(
+                config.clone(),
+                vec![scan("float32")],
+                vec![recurrence("float32")],
+            );
+            assert_eq!(
+                error_text(Engine::build(spec, db.clone())),
+                "linear_attention_verify_backend=\"flashinfer\" on SM100+ requires \
+                 mamba_ssm_dtype bfloat16, got \"float32\" (SGLang refuses the same deployment)"
+            );
+            // A bfloat16 state, or a Triton verify lane, builds; so does
+            // ReplaySSM verify.
+            for (verify, dtype) in [("flashinfer", "bfloat16"), ("triton", "float32")] {
+                config.linear_attention_verify_backend = Some(verify.into());
+                config.linear_attention_replayssm_spec = true;
+                let spec =
+                    EngineSpec::new(config.clone(), vec![scan(dtype)], vec![recurrence(dtype)]);
+                Engine::build(spec, db.clone()).unwrap();
+            }
+            // Without a GDN generation op (dense, Mamba2, KDA graphs) either
+            // selector is rejected instead of discarded.
+            for (verify, replayssm, field) in [
+                (Some("triton"), false, "linear_attention_verify_backend"),
+                (None, true, "linear_attention_replayssm_spec"),
+            ] {
+                config.linear_attention_verify_backend = verify.map(str::to_owned);
+                config.linear_attention_replayssm_spec = replayssm;
+                let spec = EngineSpec::new(config.clone(), vec![scan("float32")], vec![]);
+                assert_eq!(
+                    error_text(Engine::build(spec, db.clone())),
+                    format!(
+                        "{field} is not supported: the model has no Gated DeltaNet generation \
+                         operator"
+                    )
+                );
+            }
+        }
+        // H200 (SM90) accepts an explicit FlashInfer verify with an FP32 state.
+        let (db, mut config) = sglang("h200_sxm", DatabaseMode::Sol);
+        config.linear_attention_verify_backend = Some("flashinfer".into());
+        let spec = EngineSpec::new(config, vec![scan("float32")], vec![recurrence("float32")]);
+        Engine::build(spec, db).unwrap();
+        // Both selectors are SGLang-only, and invalid lane names fail.
+        let db =
+            Arc::new(PerfDatabase::load(&systems_root(), "b200_sxm", "vllm", "0.24.0").unwrap());
+        let mut config = fixture_engine_config(None);
+        config.linear_attention_verify_backend = Some("triton".into());
+        assert_eq!(
+            error_text(Engine::build(
+                EngineSpec::new(config.clone(), vec![], vec![]),
+                db.clone()
+            )),
+            "linear_attention_verify_backend requires backend=sglang"
+        );
+        config.linear_attention_verify_backend = None;
+        config.linear_attention_replayssm_spec = true;
+        assert_eq!(
+            error_text(Engine::build(
+                EngineSpec::new(config.clone(), vec![], vec![]),
+                db.clone()
+            )),
+            "linear_attention_replayssm_spec requires backend=sglang"
+        );
+        let (db, mut config) = sglang("b200_sxm", DatabaseMode::Sol);
+        config.linear_attention_verify_backend = Some("nv_cutedsl".into());
+        assert_eq!(
+            error_text(Engine::build(
+                EngineSpec::new(config, vec![], vec![recurrence("bfloat16")]),
+                db
+            )),
+            "unsupported linear_attention_verify_backend \"nv_cutedsl\"; expected one of \
+             triton, flashinfer"
+        );
+    }
+
+    #[test]
     fn build_rejects_database_mode_mismatch() {
         let db = PerfDatabase::load(&systems_root(), "b200_sxm", "vllm", "0.24.0")
             .unwrap()
@@ -6254,6 +8004,971 @@ pub(crate) mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn ragged_attention_dp_prices_global_moe_tokens_without_memo_collisions() {
+        use crate::common::enums::MoeQuantMode;
+        use crate::operators::MoeOp;
+
+        let mut cfg = fixture_engine_config(None);
+        cfg.backend = BackendKind::Trtllm;
+        cfg.database_mode = DatabaseMode::Sol;
+        cfg.parallel.tp_size = 1;
+        cfg.parallel.attention_dp_size = Some(4);
+        cfg.parallel.moe_ep_size = Some(4);
+        cfg.cuda_graph_batch_sizes = vec![1, 4];
+        let mut moe = MoeOp::new(
+            "moe_experts",
+            64,
+            64,
+            2,
+            4,
+            1,
+            4,
+            MoeQuantMode::Bfloat16,
+            "uniform",
+        );
+        moe.attention_dp_size = 4;
+        let op = Op::Moe(moe.clone());
+        let db = PerfDatabase::load_resolved(
+            &systems_root(),
+            "b200_sxm",
+            "trtllm",
+            "estimate",
+            false,
+            false,
+            true,
+        )
+        .unwrap()
+        .with_mode(DatabaseMode::Sol, TransferPolicy::default());
+        let engine = Engine::build(
+            EngineSpec::new(cfg, vec![op.clone()], vec![op]),
+            Arc::new(db),
+        )
+        .unwrap();
+        // A one-rank MoE queried at the known gathered token count is the
+        // independent token-shape oracle; it has the same expert geometry.
+        let mut gathered = moe;
+        gathered.attention_dp_size = 1;
+        let expected = |tokens| {
+            gathered
+                .query(engine.database(), tokens)
+                .unwrap()
+                .latency_ms
+        };
+        let prefill = |tokens| rank_fpm(u32::from(tokens > 0), tokens, 0, 0, 0);
+        let decode = |tokens| rank_fpm(0, 0, 0, tokens, tokens * 1024);
+        let balanced = vec![prefill(1088); 4];
+        let ragged = vec![prefill(1088), prefill(0), prefill(0), prefill(0)];
+
+        // Same engine, same rank-0 local workload, different global shapes:
+        // neither the rank memo nor the op memo may reuse the balanced value.
+        let first = engine
+            .forward_pass_ranks(&balanced, RankDetail::Values, None)
+            .unwrap();
+        let second = engine
+            .forward_pass_ranks(&ragged, RankDetail::Values, None)
+            .unwrap();
+        assert_eq!(first.latency_ms, expected(4352));
+        assert_eq!(second.latency_ms, expected(1088));
+        assert!(second.latency_ms < first.latency_ms);
+        assert_eq!(
+            engine
+                .forward_pass_estimate(&ragged, true, None)
+                .unwrap()
+                .latency_ms,
+            Some(expected(1088))
+        );
+        assert_eq!(
+            engine
+                .forward_pass_estimate(&balanced, false, None)
+                .unwrap()
+                .latency_ms,
+            Some(expected(4352))
+        );
+
+        let decode_only = vec![decode(1), decode(0), decode(0), decode(0)];
+        assert_eq!(Engine::ragged_global_tokens(&decode_only, false), None);
+        let result = engine
+            .forward_pass_ranks(&decode_only, RankDetail::Values, None)
+            .unwrap();
+        assert_eq!(result.latency_ms, expected(4));
+        assert!(
+            result
+                .ranks
+                .iter()
+                .all(|rank| rank.latency_ms == expected(4))
+        );
+
+        let mixed = vec![prefill(8192), decode(4), decode(4), decode(4)];
+        assert_eq!(Engine::ragged_global_tokens(&mixed, false), Some(8204));
+        let result = engine
+            .forward_pass_ranks(&mixed, RankDetail::Values, None)
+            .unwrap();
+        assert!(
+            result
+                .ranks
+                .iter()
+                .all(|rank| rank.latency_ms == expected(8204))
+        );
+        let mixed_local = vec![
+            rank_fpm(1, 8188, 0, 4, 4096),
+            decode(4),
+            decode(4),
+            decode(4),
+        ];
+        let result = engine
+            .forward_pass_ranks(&mixed_local, RankDetail::Values, None)
+            .unwrap();
+        assert!(
+            result
+                .ranks
+                .iter()
+                .all(|rank| rank.latency_ms == expected(8204))
+        );
+
+        assert_eq!(Engine::ragged_global_tokens(&[prefill(1088)], false), None);
+        assert_eq!(
+            Engine::ragged_global_tokens(&[prefill(u32::MAX), prefill(1)], false),
+            Some(u32::MAX)
+        );
+        let eager_decode = vec![decode(5), decode(0), decode(0), decode(0)];
+        assert_eq!(
+            engine
+                .forward_pass_ranks(&eager_decode, RankDetail::Values, None)
+                .unwrap()
+                .latency_ms,
+            expected(5)
+        );
+        let padded_decode = vec![decode(4), decode(0), decode(0), decode(0)];
+        assert_eq!(
+            engine
+                .forward_pass_ranks(&padded_decode, RankDetail::Values, None)
+                .unwrap()
+                .latency_ms,
+            expected(16)
+        );
+
+        let wrapped = Op::TokenScale(crate::operators::op::TokenScaleOp {
+            op: Box::new(Op::Moe({
+                let mut op = gathered.clone();
+                op.attention_dp_size = 4;
+                op
+            })),
+            numerator: 1,
+            denominator: 2,
+        });
+        let memo = OpMemo::new(8, std::slice::from_ref(&wrapped), &[]);
+        for (global, expected_tokens) in [(20, 10), (40, 20), (20, 10)] {
+            let ctx = RuntimeContext {
+                batch_size: 2,
+                num_tokens: 8,
+                global_num_tokens: Some(global),
+                ..Default::default()
+            };
+            let result = memo
+                .query(engine.database(), OpList::Context, 0, &ctx, || {
+                    wrapped.query(engine.database(), &ctx)
+                })
+                .unwrap();
+            assert_eq!(result.latency_ms, expected(expected_tokens));
+        }
+    }
+
+    #[test]
+    fn nvsa_ops_classify_as_attention_in_mixed_step() {
+        use crate::common::enums::{FmhaQuantMode, KvCacheQuantMode};
+        use crate::operators::NvsaModuleOp;
+
+        let nvsa = NvsaModuleOp {
+            name: "nvsa_0".into(),
+            scale_factor: 1.0,
+            architecture: "Nemotron4ForConditionalGeneration".into(),
+            num_heads: 32,
+            num_kv_heads: 1,
+            head_dim: 256,
+            index_n_heads: 1,
+            index_kv_heads: 1,
+            index_head_dim: 128,
+            index_topk: 2048,
+            kv_cache_dtype: KvCacheQuantMode::Nvfp4,
+            fmha_quant_mode: FmhaQuantMode::Bfloat16,
+            verify_width: 1,
+            sparse_kv_offload: false,
+            sparse_kv_miss_rate: 0.0,
+            sparse_kv_fetch_overlap: 0.0,
+        };
+        let ctx_op = Op::NvsaContext(nvsa.clone());
+        let gen_op = Op::NvsaGeneration(nvsa);
+        assert!(ctx_op.is_context_attention());
+        assert!(!ctx_op.is_generation_attention());
+        assert!(gen_op.is_generation_attention());
+        assert!(!gen_op.is_context_attention());
+
+        let mut cfg = fixture_engine_config(None);
+        cfg.backend = BackendKind::Trtllm;
+        cfg.database_mode = DatabaseMode::Sol;
+        let db = PerfDatabase::load_resolved(
+            &systems_root(),
+            "b200_sxm",
+            "trtllm",
+            "estimate",
+            false,
+            false,
+            true,
+        )
+        .unwrap()
+        .with_mode(DatabaseMode::Sol, TransferPolicy::default());
+        let engine = Engine::build(
+            EngineSpec::new(cfg, vec![ctx_op.clone()], vec![gen_op.clone()]),
+            Arc::new(db),
+        )
+        .unwrap();
+        let rank = rank_fpm(1, 512, 1024, 4, 4 * 2048);
+        let detailed = engine.forward_pass_estimate(&[rank], true, None).unwrap();
+        let expected_ctx = ctx_op
+            .query(
+                engine.database(),
+                &RuntimeContext {
+                    batch_size: 1,
+                    s: 512,
+                    prefix: 1024,
+                    num_tokens: 512,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .latency_ms;
+        let expected_gen = gen_op
+            .query(
+                engine.database(),
+                &RuntimeContext {
+                    batch_size: 4,
+                    s: 2048,
+                    num_tokens: 4,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .latency_ms;
+        assert!(
+            (detailed.native_latency_ms.unwrap() - (expected_ctx + expected_gen)).abs() < 1e-12
+        );
+    }
+
+    #[test]
+    fn gdp_ops_price_context_and_generation_separately_in_mixed_step() {
+        use crate::operators::GdpOp;
+
+        let make_gdp = |name: &str, kernel: &str, phase: &str, verify_width: u32| {
+            Op::Gdp(GdpOp {
+                name: name.into(),
+                scale_factor: 28.0,
+                kernel_source: kernel.into(),
+                phase: phase.into(),
+                d_model: 4096,
+                d_conv: 4,
+                num_heads: 32,
+                num_groups: 32,
+                head_v_dim: 128,
+                head_k_dim: 128,
+                num_householder: 2,
+                verify_width,
+                write_intermediate_state: verify_width > 1,
+            })
+        };
+        let ctx_ops = vec![
+            make_gdp("context_gdp_conv", "causal_conv1d_fwd", "context", 0),
+            make_gdp("context_gdp_recurrent", "gdp_recurrent", "context", 0),
+        ];
+        let gen_ops = vec![
+            make_gdp(
+                "generation_gdp_conv",
+                "causal_conv1d_update",
+                "generation",
+                1,
+            ),
+            make_gdp("generation_gdp_recurrent", "gdp_decode", "generation", 1),
+        ];
+        let verify_op = make_gdp("generation_gdp_recurrent", "gdp_decode", "verify", 3);
+        assert!(ctx_ops.iter().all(Op::is_context_attention));
+        assert!(!ctx_ops.iter().any(Op::is_generation_attention));
+        assert!(gen_ops.iter().all(Op::is_generation_attention));
+        assert!(!gen_ops.iter().any(Op::is_context_attention));
+        assert!(verify_op.is_generation_attention());
+        assert!(!verify_op.is_context_attention());
+
+        let mut cfg = fixture_engine_config(None);
+        cfg.backend = BackendKind::Trtllm;
+        cfg.database_mode = DatabaseMode::Sol;
+        let db = PerfDatabase::load_resolved(
+            &systems_root(),
+            "b200_sxm",
+            "trtllm",
+            "estimate",
+            false,
+            false,
+            true,
+        )
+        .unwrap()
+        .with_mode(DatabaseMode::Sol, TransferPolicy::default());
+        let engine = Engine::build(
+            EngineSpec::new(cfg, ctx_ops.clone(), gen_ops.clone()),
+            Arc::new(db),
+        )
+        .unwrap();
+
+        let rank = rank_fpm(1, 512, 0, 128, 128 * 2048);
+        let detailed = engine.forward_pass_estimate(&[rank], true, None).unwrap();
+        let expected_ctx: f64 = ctx_ops
+            .iter()
+            .map(|op| {
+                op.query(
+                    engine.database(),
+                    &RuntimeContext {
+                        batch_size: 1,
+                        s: 512,
+                        num_tokens: 512,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .latency_ms
+            })
+            .sum();
+        let expected_gen: f64 = gen_ops
+            .iter()
+            .map(|op| {
+                op.query(
+                    engine.database(),
+                    &RuntimeContext {
+                        batch_size: 128,
+                        s: 2048,
+                        num_tokens: 128,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .latency_ms
+            })
+            .sum();
+        let got = detailed.native_latency_ms.unwrap();
+        assert!((got - (expected_ctx + expected_gen)).abs() < 1e-12);
+        // Concatenating 1 prefill + 128 decodes as batch=1 loses 128 recurrent states.
+        assert!(got > expected_ctx * 2.0);
+        let parts = engine
+            .mixed_step_breakdown(512, 128, 512, 2, 0, 1.0, 1.0)
+            .unwrap();
+        assert_eq!(parts[1], 0.0);
+        assert!((parts[2] - expected_ctx).abs() < 1e-12);
+        assert!((parts[3] - expected_gen).abs() < 1e-12);
+    }
+
+    #[test]
+    fn engine_build_validates_trtllm_state_replay_and_nvsa_offload_payloads() {
+        use crate::common::enums::{FmhaQuantMode, KvCacheQuantMode};
+        use crate::operators::{GdpOp, NvsaModuleOp};
+
+        let db_sol = Arc::new(
+            PerfDatabase::load_resolved(
+                &systems_root(),
+                "b200_sxm",
+                "trtllm",
+                "estimate",
+                false,
+                false,
+                true,
+            )
+            .unwrap()
+            .with_mode(DatabaseMode::Sol, TransferPolicy::default()),
+        );
+        let db_silicon = Arc::new(
+            PerfDatabase::load_resolved(
+                &systems_root(),
+                "b200_sxm",
+                "trtllm",
+                "estimate",
+                false,
+                false,
+                true,
+            )
+            .unwrap()
+            .with_mode(DatabaseMode::Silicon, TransferPolicy::default()),
+        );
+
+        let mut cfg = fixture_engine_config(None);
+        cfg.backend = BackendKind::Trtllm;
+        cfg.database_mode = DatabaseMode::Silicon;
+        cfg.spec_state_mode = Some(crate::engine::SpecStateMode::StateReplay);
+        assert!(matches!(
+            Engine::build(
+                EngineSpec::new(cfg.clone(), vec![], vec![]),
+                Arc::clone(&db_silicon),
+            ),
+            Err(AicError::InvalidEngineConfig(_))
+        ));
+
+        let gdp_replay = Op::Gdp(GdpOp {
+            name: "gdp_verify".into(),
+            scale_factor: 1.0,
+            kernel_source: "gdp_decode".into(),
+            phase: "verify".into(),
+            d_model: 5632,
+            d_conv: 4,
+            num_heads: 40,
+            num_groups: 40,
+            head_v_dim: 64,
+            head_k_dim: 128,
+            num_householder: 3,
+            verify_width: 3,
+            write_intermediate_state: false,
+        });
+        cfg.spec_state_mode = None;
+        assert!(matches!(
+            Engine::build(
+                EngineSpec::new(cfg.clone(), vec![], vec![gdp_replay.clone()]),
+                Arc::clone(&db_silicon),
+            ),
+            Err(AicError::InvalidEngineConfig(_))
+        ));
+        // A token switch is checked through its branches.
+        let switched = |op: &Op| {
+            Op::TokenSwitch(crate::operators::TokenSwitchOp {
+                name: "switch".into(),
+                max_tokens: 128,
+                at_most: Box::new(op.clone()),
+                above: vec![op.clone()],
+            })
+        };
+        assert!(matches!(
+            Engine::build(
+                EngineSpec::new(cfg.clone(), vec![], vec![switched(&gdp_replay)]),
+                Arc::clone(&db_silicon),
+            ),
+            Err(AicError::InvalidEngineConfig(_))
+        ));
+
+        let nvsa_offload = Op::NvsaGeneration(NvsaModuleOp {
+            name: "nvsa".into(),
+            scale_factor: 1.0,
+            architecture: "test".into(),
+            num_heads: 32,
+            num_kv_heads: 1,
+            head_dim: 256,
+            index_n_heads: 1,
+            index_kv_heads: 1,
+            index_head_dim: 128,
+            index_topk: 2048,
+            kv_cache_dtype: KvCacheQuantMode::Nvfp4,
+            fmha_quant_mode: FmhaQuantMode::Bfloat16,
+            verify_width: 1,
+            sparse_kv_offload: true,
+            sparse_kv_miss_rate: 0.25,
+            sparse_kv_fetch_overlap: 0.5,
+        });
+        cfg.database_mode = DatabaseMode::Sol;
+        // Missing top-level engine.sparse_kv_offload is rejected.
+        assert!(matches!(
+            Engine::build(
+                EngineSpec::new(cfg.clone(), vec![], vec![nvsa_offload.clone()]),
+                Arc::clone(&db_sol),
+            ),
+            Err(AicError::InvalidEngineConfig(_))
+        ));
+        // Mismatched top-level rates are rejected; matching rates succeed.
+        cfg.sparse_kv_offload = Some(crate::perfmodel::config::OpLevelSparseKvOffload {
+            miss_rate: 0.5,
+            fetch_overlap: 0.5,
+        });
+        assert!(matches!(
+            Engine::build(
+                EngineSpec::new(cfg.clone(), vec![], vec![nvsa_offload.clone()]),
+                Arc::clone(&db_sol),
+            ),
+            Err(AicError::InvalidEngineConfig(_))
+        ));
+        cfg.sparse_kv_offload = Some(crate::perfmodel::config::OpLevelSparseKvOffload {
+            miss_rate: 0.25,
+            fetch_overlap: 0.5,
+        });
+        // A top-level offload configuration without any offloading NVSA op is rejected.
+        let Op::NvsaGeneration(mut nvsa_dense) = nvsa_offload.clone() else {
+            unreachable!()
+        };
+        nvsa_dense.sparse_kv_offload = false;
+        assert!(matches!(
+            Engine::build(
+                EngineSpec::new(cfg.clone(), vec![], vec![Op::NvsaGeneration(nvsa_dense)]),
+                Arc::clone(&db_sol),
+            ),
+            Err(AicError::InvalidEngineConfig(_))
+        ));
+        Engine::build(
+            EngineSpec::new(cfg.clone(), vec![], vec![switched(&nvsa_offload)]),
+            Arc::clone(&db_sol),
+        )
+        .unwrap();
+        Engine::build(EngineSpec::new(cfg, vec![], vec![nvsa_offload]), db_sol).unwrap();
+    }
+
+    #[test]
+    fn bounded_dsv41_stage_scopes_global_moe_tokens_under_dp() {
+        use crate::common::enums::MoeQuantMode;
+        use crate::operators::{Dsv41StageOp, MoeOp};
+
+        let mut cfg = fixture_engine_config(None);
+        cfg.backend = BackendKind::Trtllm;
+        cfg.database_mode = DatabaseMode::Sol;
+        cfg.parallel.tp_size = 1;
+        cfg.parallel.attention_dp_size = Some(2);
+        cfg.parallel.moe_ep_size = Some(2);
+        let mut moe = MoeOp::new(
+            "moe_experts",
+            64,
+            64,
+            2,
+            4,
+            1,
+            2,
+            MoeQuantMode::Bfloat16,
+            "uniform",
+        );
+        moe.attention_dp_size = 2;
+        let bounded_ctx = Op::Dsv41Stage(Dsv41StageOp {
+            name: "late_stage".into(),
+            is_context: true,
+            decoder_replay: true,
+            bounded: true,
+            window_size: 64,
+            children: vec![Op::Moe(moe.clone())],
+        });
+        let bounded_gen = Op::Dsv41Stage(Dsv41StageOp {
+            name: "late_stage".into(),
+            is_context: false,
+            decoder_replay: true,
+            bounded: true,
+            window_size: 64,
+            children: vec![Op::Moe(moe.clone())],
+        });
+        let db = Arc::new(
+            PerfDatabase::load_resolved(
+                &systems_root(),
+                "b200_sxm",
+                "trtllm",
+                "estimate",
+                false,
+                false,
+                true,
+            )
+            .unwrap()
+            .with_mode(DatabaseMode::Sol, TransferPolicy::default()),
+        );
+        let engine = Engine::build(
+            EngineSpec::new(cfg, vec![bounded_ctx], vec![bounded_gen]),
+            Arc::clone(&db),
+        )
+        .unwrap();
+        let expected = |tokens: u32| {
+            let mut single = moe.clone();
+            single.attention_dp_size = 1;
+            single.query(&db, tokens).unwrap().latency_ms
+        };
+        // Rank 0 has 1024-token prefill (clamped to window 64); rank 1 has 2 decodes.
+        // Scoped global MoE tokens for the bounded stage is 64 + 2 = 66, not 1026.
+        let ranks = [rank_fpm(1, 1024, 0, 0, 0), rank_fpm(0, 0, 0, 2, 256)];
+        let result = engine
+            .forward_pass_ranks(&ranks, RankDetail::Values, None)
+            .unwrap();
+        assert_eq!(result.ranks[0].latency_ms, expected(66));
+        assert_eq!(result.ranks[1].latency_ms, expected(66));
+    }
+
+    #[test]
+    fn mismatched_bounded_dsv41_windows_fail_engine_build() {
+        use crate::operators::Dsv41StageOp;
+
+        let stage = |name: &str, is_context: bool, window_size| {
+            Op::Dsv41Stage(Dsv41StageOp {
+                name: name.into(),
+                is_context,
+                decoder_replay: true,
+                bounded: true,
+                window_size,
+                children: vec![],
+            })
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        crate::perf_database::energy_test_fixtures::write_energy_systems_root(tmp.path());
+        let db = Arc::new(
+            PerfDatabase::load(tmp.path(), "testsys", "vllm", "1.0")
+                .unwrap()
+                .with_mode(DatabaseMode::Sol, TransferPolicy::default()),
+        );
+        let mut cfg = fixture_engine_config(None);
+        cfg.system_name = "testsys".into();
+        cfg.backend_version = Some("1.0".into());
+        cfg.database_mode = DatabaseMode::Sol;
+        let result = Engine::build(
+            EngineSpec::new(
+                cfg,
+                vec![stage("context_stage", true, 64)],
+                vec![stage("generation_stage", false, 128)],
+            ),
+            db,
+        );
+        assert!(matches!(result, Err(AicError::InvalidEngineConfig(_))));
+    }
+
+    #[test]
+    fn dense_multi_rank_iteration_normalizes_unused_global_tokens() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::perf_database::energy_test_fixtures::write_energy_systems_root(tmp.path());
+        let db = Arc::new(
+            PerfDatabase::load(tmp.path(), "testsys", "vllm", "1.0")
+                .unwrap()
+                .with_mode(DatabaseMode::Sol, TransferPolicy::default()),
+        );
+        let mut cfg = fixture_engine_config(None);
+        cfg.system_name = "testsys".into();
+        cfg.backend_version = Some("1.0".into());
+        cfg.database_mode = DatabaseMode::Sol;
+        let engine =
+            Engine::build(EngineSpec::new(cfg, context_ops(), generation_ops()), db).unwrap();
+        let ranks = [rank_fpm(1, 128, 0, 4, 4096), rank_fpm(1, 256, 0, 4, 4096)];
+        assert_eq!(
+            engine.iteration_global_tokens(&ranks, false),
+            RaggedGlobalTokens::default()
+        );
+    }
+
+    #[test]
+    fn single_rank_eager_decode_uses_masked_moe_eager_lane_without_memo_collision() {
+        use crate::common::enums::MoeQuantMode;
+        use crate::operators::MoeOp;
+        use crate::perf_database::energy_test_fixtures::{
+            Col, write_energy_systems_root, write_parquet,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        write_energy_systems_root(tmp.path());
+        let data = tmp.path().join("data").join("trtllm").join("1.0");
+        std::fs::create_dir_all(&data).unwrap();
+        let tokens = [1_i64, 4, 5, 1, 4, 5];
+        write_parquet(
+            &data.join("moe_perf.parquet"),
+            &[
+                Col::Str("moe_dtype", vec!["nvfp4"; 6]),
+                Col::I64("num_tokens", tokens.to_vec()),
+                Col::I64("hidden_size", vec![64; 6]),
+                Col::I64("inter_size", vec![64; 6]),
+                Col::I64("topk", vec![2; 6]),
+                Col::I64("num_experts", vec![4; 6]),
+                Col::I64("moe_tp_size", vec![1; 6]),
+                Col::I64("moe_ep_size", vec![1; 6]),
+                Col::Str("distribution", vec!["uniform"; 6]),
+                Col::Str(
+                    "kernel_source",
+                    vec![
+                        "flashinfer_masked_nvfp4_graph",
+                        "flashinfer_masked_nvfp4_graph",
+                        "flashinfer_masked_nvfp4_graph",
+                        "flashinfer_masked_nvfp4_eager",
+                        "flashinfer_masked_nvfp4_eager",
+                        "flashinfer_masked_nvfp4_eager",
+                    ],
+                ),
+                Col::F64("latency", vec![10.0, 10.0, 10.0, 20.0, 20.0, 20.0]),
+            ],
+        );
+        let db = Arc::new(
+            PerfDatabase::load(tmp.path(), "testsys", "trtllm", "1.0")
+                .unwrap()
+                .with_mode(DatabaseMode::Silicon, TransferPolicy::default()),
+        );
+        let mut cfg = fixture_engine_config(None);
+        cfg.system_name = "testsys".into();
+        cfg.backend = BackendKind::Trtllm;
+        cfg.backend_version = Some("1.0".into());
+        cfg.database_mode = DatabaseMode::Silicon;
+        cfg.parallel.tp_size = 1;
+        cfg.parallel.attention_dp_size = Some(1);
+        cfg.parallel.moe_tp_size = Some(1);
+        cfg.parallel.moe_ep_size = Some(1);
+        cfg.cuda_graph_batch_sizes = vec![1, 4];
+        let mut moe = MoeOp::new(
+            "moe_experts",
+            64,
+            64,
+            2,
+            4,
+            1,
+            1,
+            MoeQuantMode::Nvfp4,
+            "uniform",
+        );
+        moe.moe_kernel_source = Some("flashinfer_masked_nvfp4_graph".into());
+        let op = Op::Moe(moe);
+        let engine = Engine::build(
+            EngineSpec::new(cfg, vec![], vec![op.clone()]),
+            Arc::clone(&db),
+        )
+        .unwrap();
+
+        // At one token count, the memo must keep the graph and eager lanes apart.
+        let memo = crate::perfmodel::session::OpMemo::new(8, &[], std::slice::from_ref(&op));
+        for eager in [false, true, false, true] {
+            let ctx = RuntimeContext {
+                batch_size: 4,
+                num_tokens: 4,
+                eager_decode: eager,
+                ..Default::default()
+            };
+            let result = memo
+                .query(&db, OpList::Generation, 0, &ctx, || op.query(&db, &ctx))
+                .unwrap();
+            assert_eq!(result.latency_ms, if eager { 20.0 } else { 10.0 });
+        }
+        assert_eq!(memo.len(), 2);
+
+        let decode = |batch| rank_fpm(0, 0, 0, batch, batch * 512);
+        for _ in 0..2 {
+            assert_eq!(engine.forward_pass_time_ms(&[decode(4)]).unwrap(), 10.0);
+            assert_eq!(engine.forward_pass_time_ms(&[decode(5)]).unwrap(), 20.0);
+        }
+    }
+
+    #[test]
+    fn mixed_rank_mtp_draft_ops_run_in_phase_passes() {
+        use crate::common::enums::MoeQuantMode;
+        use crate::operators::op::TokenScaleOp;
+        use crate::operators::{MoeOp, NvsaModuleOp};
+
+        let tmp = tempfile::tempdir().unwrap();
+        crate::perf_database::energy_test_fixtures::write_energy_systems_root(tmp.path());
+        let db = Arc::new(
+            PerfDatabase::load(tmp.path(), "testsys", "vllm", "1.0")
+                .unwrap()
+                .with_mode(DatabaseMode::Sol, TransferPolicy::default()),
+        );
+        let mut config = fixture_engine_config(Some(3));
+        config.system_name = "testsys".into();
+        config.backend_version = Some("1.0".into());
+        config.database_mode = DatabaseMode::Sol;
+        let nvsa = |name: &str| NvsaModuleOp {
+            name: name.into(),
+            scale_factor: 1.0,
+            architecture: "Nemotron4ForConditionalGeneration".into(),
+            num_heads: 32,
+            num_kv_heads: 1,
+            head_dim: 256,
+            index_n_heads: 1,
+            index_kv_heads: 1,
+            index_head_dim: 128,
+            index_topk: 2048,
+            kv_cache_dtype: KvCacheQuantMode::Nvfp4,
+            fmha_quant_mode: FmhaQuantMode::Bfloat16,
+            verify_width: 1,
+            sparse_kv_offload: false,
+            sparse_kv_miss_rate: 0.0,
+            sparse_kv_fetch_overlap: 0.0,
+        };
+        let gemm = |name: &str| Op::Gemm(GemmOp::new(name, 4096, 4096, GemmQuantMode::Bfloat16));
+        let moe = |name: &str| {
+            Op::Moe(MoeOp::new(
+                name,
+                4096,
+                1024,
+                2,
+                8,
+                1,
+                8,
+                MoeQuantMode::Bfloat16,
+                "uniform",
+            ))
+        };
+        let scale = |op| {
+            Op::TokenScale(TokenScaleOp {
+                op: Box::new(op),
+                numerator: 1,
+                denominator: 4,
+            })
+        };
+        let ctx_draft = vec![
+            gemm("draft_context_gemm"),
+            moe("draft_context_moe"),
+            Op::NvsaContext(nvsa("draft_context_nvsa")),
+        ];
+        let gen_draft = vec![
+            gemm("draft_generation_gemm"),
+            scale(gemm("draft_generation_next_gemm")),
+            scale(moe("draft_generation_next_moe")),
+            scale(Op::NvsaGeneration(nvsa("draft_generation_next_nvsa"))),
+        ];
+        let mut ctx_ops = context_ops();
+        ctx_ops.extend(ctx_draft.iter().cloned());
+        let mut gen_ops = generation_ops();
+        gen_ops.extend(gen_draft.iter().cloned());
+        let engine = Engine::build(EngineSpec::new(config, ctx_ops, gen_ops), db).unwrap();
+
+        let metrics = rank_fpm(1, 1024, 0, 8, 8 * 512);
+        let detailed = engine
+            .forward_pass_estimate(std::slice::from_ref(&metrics), true, None)
+            .unwrap();
+        let operations = &detailed.ranks[0].operations;
+        let row = |name: &str| {
+            operations
+                .iter()
+                .find(|op| op.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+                .latency_ms
+        };
+
+        let ctx_runtime = RuntimeContext {
+            batch_size: 1,
+            beam_width: 1,
+            s: 1024,
+            prefix: 0,
+            num_tokens: 1024,
+            global_num_tokens: None,
+            eager_decode: false,
+            seq_imbalance_correction_scale: 1.0,
+            gen_seq_imbalance_correction_scale: 1.0,
+            num_image_tokens: 0,
+            max_decode_kv: 0,
+        };
+        for op in &ctx_draft {
+            let expected = op
+                .query_with_decode_history(&engine.db, &ctx_runtime, 1024)
+                .unwrap()
+                .latency_ms;
+            assert!(expected > 0.0, "{}", op.name());
+            assert!((row(op.name()) - expected).abs() < 1e-10, "{}", op.name());
+        }
+        let gen_runtime = RuntimeContext {
+            batch_size: 8,
+            beam_width: 1,
+            s: 512,
+            prefix: 0,
+            num_tokens: 8,
+            global_num_tokens: None,
+            eager_decode: false,
+            seq_imbalance_correction_scale: 1.0,
+            gen_seq_imbalance_correction_scale: 1.0,
+            num_image_tokens: 0,
+            max_decode_kv: 0,
+        };
+        for op in &gen_draft {
+            let expected = op
+                .query_with_decode_history(&engine.db, &gen_runtime, 512)
+                .unwrap()
+                .latency_ms;
+            assert!(expected > 0.0, "{}", op.name());
+            assert!((row(op.name()) - expected).abs() < 1e-10, "{}", op.name());
+        }
+        assert!(detailed.ranks[0].latency_ms > 0.0);
+    }
+
+    #[test]
+    fn dp2_mixed_draft_ops_use_phase_global_token_totals() {
+        use crate::common::enums::MoeQuantMode;
+        use crate::operators::MoeOp;
+        use crate::operators::op::TokenScaleOp;
+
+        let tmp = tempfile::tempdir().unwrap();
+        crate::perf_database::energy_test_fixtures::write_energy_systems_root(tmp.path());
+        let db = Arc::new(
+            PerfDatabase::load(tmp.path(), "testsys", "vllm", "1.0")
+                .unwrap()
+                .with_mode(DatabaseMode::Sol, TransferPolicy::default()),
+        );
+        let mut config = fixture_engine_config(Some(3));
+        config.system_name = "testsys".into();
+        config.backend_version = Some("1.0".into());
+        config.database_mode = DatabaseMode::Sol;
+        config.parallel.tp_size = 1;
+        config.parallel.attention_dp_size = Some(2);
+        config.parallel.moe_tp_size = Some(1);
+        config.parallel.moe_ep_size = Some(1);
+        let moe = |name: &str| {
+            let mut op = MoeOp::new(
+                name,
+                4096,
+                1024,
+                2,
+                8,
+                1,
+                1,
+                MoeQuantMode::Bfloat16,
+                "uniform",
+            );
+            op.attention_dp_size = 2;
+            Op::Moe(op)
+        };
+        let oracle = MoeOp::new(
+            "oracle",
+            4096,
+            1024,
+            2,
+            8,
+            1,
+            1,
+            MoeQuantMode::Bfloat16,
+            "uniform",
+        );
+        let target = moe("target_moe");
+        let draft_context = moe("draft_context_moe");
+        let draft_generation = Op::TokenScale(TokenScaleOp {
+            op: Box::new(moe("draft_generation_next_moe")),
+            numerator: 1,
+            denominator: 4,
+        });
+        let engine = Engine::build(
+            EngineSpec::new(
+                config,
+                vec![target.clone(), draft_context.clone()],
+                vec![draft_generation.clone()],
+            ),
+            db,
+        )
+        .unwrap();
+        let sol = |tokens| oracle.query(engine.database(), tokens).unwrap().latency_ms;
+        assert_ne!(sol(2048), sol(2064));
+        assert_ne!(sol(4), sol(516));
+        let row =
+            |operations: &[crate::perfmodel::engine::diagnostics::StaticOperationDiagnostics],
+             name: &str| {
+                operations
+                    .iter()
+                    .find(|op| op.name == name)
+                    .unwrap_or_else(|| panic!("missing {name}"))
+                    .latency_ms
+            };
+        let close = |got: f64, want: f64| assert!((got - want).abs() < 1e-10, "{got} != {want}");
+
+        let mixed = [
+            rank_fpm(1, 1024, 0, 8, 8 * 512),
+            rank_fpm(1, 1024, 0, 8, 8 * 512),
+        ];
+        let detailed = engine.forward_pass_estimate(&mixed, true, None).unwrap();
+        let operations = &detailed.ranks[0].operations;
+        close(row(operations, "target_moe"), sol(2064));
+        close(row(operations, "draft_context_moe"), sol(2048));
+        close(row(operations, "draft_generation_next_moe"), sol(4));
+
+        let asymmetric = [rank_fpm(1, 1024, 0, 0, 0), rank_fpm(0, 0, 0, 8, 8 * 512)];
+        let detailed = engine
+            .forward_pass_estimate(&asymmetric, true, None)
+            .unwrap();
+        close(row(&detailed.ranks[0].operations, "target_moe"), sol(1032));
+        close(
+            row(&detailed.ranks[0].operations, "draft_context_moe"),
+            sol(1024),
+        );
+        close(
+            row(&detailed.ranks[1].operations, "draft_generation_next_moe"),
+            sol(2),
+        );
     }
 
     /// Every rank's operations sum to its latency, and observing them does not
@@ -6598,7 +9313,12 @@ pub(crate) mod tests {
         for (rank, metrics) in again.ranks.iter().zip(&ranks) {
             assert!(first.ranks.iter().any(|stored| Arc::ptr_eq(stored, rank)));
             let fresh = engine
-                .price_rank(metrics, Some(RankDetail::Values), None)
+                .price_rank(
+                    metrics,
+                    Some(RankDetail::Values),
+                    RaggedGlobalTokens::default(),
+                    None,
+                )
                 .unwrap();
             assert_eq!(rank.latency_ms.to_bits(), fresh.latency_ms.to_bits());
             assert_eq!(rank.operations, fresh.operations);
@@ -6620,7 +9340,12 @@ pub(crate) mod tests {
         assert_eq!(memo_len(&engine), 6);
         for (rank, metrics) in detailed.ranks.iter().zip(&ranks) {
             let fresh = engine
-                .price_rank(metrics, Some(RankDetail::Diagnostics), None)
+                .price_rank(
+                    metrics,
+                    Some(RankDetail::Diagnostics),
+                    RaggedGlobalTokens::default(),
+                    None,
+                )
                 .unwrap();
             assert_eq!(
                 rank.operations,
@@ -6697,6 +9422,11 @@ pub(crate) mod tests {
         assert_eq!(iteration.latency_ms, covered);
     }
 
+    /// The rank workloads `engine`'s memo keeps.
+    pub(crate) fn rank_memo_len(engine: &Engine) -> usize {
+        engine.rank_memo.get().map_or(0, |memo| memo.len())
+    }
+
     #[test]
     fn whole_model_rank_memo_keeps_independent_phase_terms() {
         use crate::perf_database::fpm_forward::{
@@ -6740,26 +9470,23 @@ pub(crate) mod tests {
             (7.0, [(None, None), (Some(7.0), Some(2800.0))]),
             (0.0, [(None, None), (None, None)]),
         ];
-        let mut stored = Vec::new();
-        // Price each shape alone on a miss and a hit, then together using
-        // the same entries. Compare to the oracle, never the detailed route.
+        // Price each shape alone, then together on a miss and two hits.
+        // Compare to the oracle, never the detailed route.
         for (metrics, (latency, terms)) in ranks.iter().zip(expected) {
-            let first = engine
+            let iteration = engine
                 .forward_pass_ranks(std::slice::from_ref(metrics), RankDetail::Values, None)
                 .unwrap();
-            for _ in 0..2 {
-                let iteration = engine
-                    .forward_pass_ranks(std::slice::from_ref(metrics), RankDetail::Values, None)
-                    .unwrap();
-                let rank = &iteration.ranks[0];
-                assert_eq!(iteration.latency_ms, latency);
-                assert_eq!(rank.latency_ms, latency);
-                assert_eq!(rank.fpm_terms, terms);
-                assert!(rank.operations.is_none());
-                assert!(Arc::ptr_eq(&first.ranks[0], rank));
-            }
-            stored.push(Arc::clone(&first.ranks[0]));
+            let rank = &iteration.ranks[0];
+            assert_eq!(iteration.latency_ms, latency);
+            assert_eq!(rank.latency_ms, latency);
+            assert_eq!(rank.fpm_terms, terms);
+            assert!(rank.operations.is_none());
         }
+        assert!(engine.rank_memo.get().is_none());
+        let stored = engine
+            .forward_pass_ranks(&ranks, RankDetail::Values, None)
+            .unwrap()
+            .ranks;
         for _ in 0..2 {
             let iteration = engine
                 .forward_pass_ranks(&ranks, RankDetail::Values, None)
@@ -6774,6 +9501,162 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(engine.rank_memo.get().unwrap().len(), 3);
+    }
+
+    /// A Qwen3.8 engine whose generation graph is one target QSA decode op
+    /// (12 layers of the TP2 test geometry), at MTP depth 3 on B300 SGLang
+    /// 0.5.23, over `db`.
+    pub(crate) fn qwen38_qsa_engine(db: PerfDatabase) -> Engine {
+        qwen38_qsa_engine_at(db, Some(3))
+    }
+
+    /// [`qwen38_qsa_engine`] at MTP depth `nextn` (`None`: plain decode).
+    fn qwen38_qsa_engine_at(db: PerfDatabase, nextn: Option<u32>) -> Engine {
+        let mut config = fixture_engine_config(nextn);
+        config.system_name = "b300_sxm".into();
+        config.backend = BackendKind::Sglang;
+        config.backend_version = Some("0.5.23".into());
+        config.parallel.tp_size = 2;
+        config.parallel.moe_ep_size = Some(2);
+        let op = Op::Qwen38Qsa(crate::operators::qwen38::tests::qsa(false));
+        Engine::build(EngineSpec::new(config, vec![], vec![op]), Arc::new(db)).unwrap()
+    }
+
+    /// A decode-only rank of `rows` packed query rows whose counters total
+    /// `lengths` (one entry per row), with the per-request lists when
+    /// `lists`.
+    fn decode_rank_with_lengths(lengths: &[u64], lists: bool) -> ForwardPassMetrics {
+        ForwardPassMetrics {
+            scheduled_requests: crate::ScheduledRequestMetrics {
+                num_decode_requests: lengths.len() as u32,
+                sum_decode_kv_tokens: lengths.iter().sum::<u64>() as u32,
+                extend_lengths: lists.then(|| vec![1; lengths.len()]),
+                past_kv_lengths: lists.then(|| lengths.to_vec()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn longest_decode_request_reaches_the_qwen38_qsa_op() {
+        use crate::operators::qwen38::tests::{DECODE_ROWS, INDEXER_ROWS, module_db, qsa};
+        let rows: Vec<_> = DECODE_ROWS.iter().chain(&INDEXER_ROWS).copied().collect();
+        let (_root, db) = module_db("b300_sxm", &rows);
+        let (_plain_root, plain_db) = module_db("b300_sxm", &DECODE_ROWS);
+        let engine = qwen38_qsa_engine(db);
+        let plain = qwen38_qsa_engine(plain_db);
+        assert!(engine.reads_longest_decode_kv());
+        assert!(!plain.reads_longest_decode_kv());
+        // Ten MTP verify requests packed as 40 rows of 4 per request: nine
+        // requests at 2048 and one at 65536. The counters' mean is 8396.
+        let mut lengths = vec![2048_u64; 36];
+        lengths.extend([65536; 4]);
+        let with_lists = decode_rank_with_lengths(&lengths, true);
+        let without = decode_rank_with_lengths(&lengths, false);
+        let ms = |engine: &Engine, metrics: &ForwardPassMetrics| {
+            engine
+                .forward_pass_time_ms(std::slice::from_ref(metrics))
+                .unwrap()
+        };
+        // The oracle: the op at 40 rows and the mean, with and without the
+        // longest request.
+        let op = qsa(false);
+        let op_ms = |max_decode_kv| {
+            op.query(
+                engine.database(),
+                &RuntimeContext {
+                    batch_size: 40,
+                    num_tokens: 40,
+                    s: 8396,
+                    max_decode_kv,
+                    ..RuntimeContext::default()
+                },
+            )
+            .unwrap()
+            .latency_ms
+        };
+        assert!(op_ms(65536) > op_ms(0));
+        assert_eq!(ms(&engine, &with_lists), op_ms(65536));
+        assert_eq!(ms(&engine, &without), op_ms(0));
+        // The rank memo keeps the two workloads apart, though their
+        // counters are equal.
+        assert_eq!(ms(&engine, &with_lists), op_ms(65536));
+        assert_eq!(engine.rank_memo.get().unwrap().len(), 2);
+        // Without indexer rows the lists change nothing.
+        assert_eq!(ms(&plain, &with_lists), ms(&plain, &without));
+        assert_eq!(ms(&plain, &without), ms(&engine, &without));
+        // Ten plain decode requests are 10 query rows, below the switch.
+        let mut decode = vec![2048_u64; 9];
+        decode.push(65536);
+        assert_eq!(
+            ms(&engine, &decode_rank_with_lengths(&decode, true)),
+            ms(&engine, &decode_rank_with_lengths(&decode, false))
+        );
+
+        // Only nextn 3 has measured indexer rows. At other widths, the same
+        // 40 query rows must use the mean even with per-request lengths.
+        for nextn in [Some(2), Some(1), Some(4), None] {
+            let (_root, db) = module_db("b300_sxm", &rows);
+            let engine = qwen38_qsa_engine_at(db, nextn);
+            assert!(!engine.reads_longest_decode_kv(), "nextn {nextn:?}");
+            assert_eq!(engine.longest_decode_kv(&with_lists.scheduled_requests), 0);
+            assert_eq!(ms(&engine, &with_lists), op_ms(0), "nextn {nextn:?}");
+            assert_eq!(ms(&engine, &without), op_ms(0), "nextn {nextn:?}");
+        }
+    }
+
+    #[test]
+    fn longest_decode_kv_reads_only_decode_requests() {
+        use crate::operators::qwen38::tests::{DECODE_ROWS, INDEXER_ROWS, module_db};
+        let rows: Vec<_> = DECODE_ROWS.iter().chain(&INDEXER_ROWS).copied().collect();
+        let (_root, db) = module_db("b300_sxm", &rows);
+        let engine = qwen38_qsa_engine(db);
+        let sched = |prefill: (u32, u32), extend: Vec<u64>, past: Vec<u64>| {
+            crate::ScheduledRequestMetrics {
+                num_prefill_requests: prefill.0,
+                sum_prefill_tokens: prefill.1,
+                num_decode_requests: 2,
+                sum_decode_kv_tokens: 300,
+                extend_lengths: Some(extend),
+                past_kv_lengths: Some(past),
+                ..Default::default()
+            }
+        };
+        // Unordered lists: the longest decode request.
+        assert_eq!(
+            engine.longest_decode_kv(&sched((0, 0), vec![1, 1], vec![200, 100])),
+            200
+        );
+        // A zero-token prefill request (extend 0) is not a decode request.
+        assert_eq!(
+            engine.longest_decode_kv(&sched((1, 0), vec![1, 0, 1], vec![200, 9000, 100])),
+            200
+        );
+        // A rank that computes prefill, or whose zero-token prefill count
+        // does not match, gives 0, as does one without lists.
+        assert_eq!(
+            engine.longest_decode_kv(&sched((1, 64), vec![64, 1, 1], vec![0, 200, 100])),
+            0
+        );
+        assert_eq!(
+            engine.longest_decode_kv(&sched((1, 0), vec![1, 1, 1], vec![9000, 200, 100])),
+            0
+        );
+        let mut bare = sched((0, 0), vec![], vec![]);
+        bare.extend_lengths = None;
+        bare.past_kv_lengths = None;
+        assert_eq!(engine.longest_decode_kv(&bare), 0);
+        // An engine that does not read it, here without indexer rows, gives 0.
+        let (_plain_root, plain_db) = module_db("b300_sxm", &DECODE_ROWS);
+        assert_eq!(
+            qwen38_qsa_engine(plain_db).longest_decode_kv(&sched(
+                (0, 0),
+                vec![1, 1],
+                vec![200, 100]
+            )),
+            0
+        );
     }
 
     #[test]
@@ -6814,10 +9697,20 @@ pub(crate) mod tests {
         // Reference: the tiers a dispatch fires on a fresh accumulator.
         engine.reset_provenance();
         engine
-            .price_rank(&ranks[0], Some(RankDetail::Values), None)
+            .price_rank(
+                &ranks[0],
+                Some(RankDetail::Values),
+                RaggedGlobalTokens::default(),
+                None,
+            )
             .unwrap();
         engine
-            .price_rank(&ranks[1], Some(RankDetail::Values), None)
+            .price_rank(
+                &ranks[1],
+                Some(RankDetail::Values),
+                RaggedGlobalTokens::default(),
+                None,
+            )
             .unwrap();
         let fired = engine.database().worst_provenance();
         for _ in 0..2 {
@@ -6839,7 +9732,12 @@ pub(crate) mod tests {
                 .rank_memo
                 .get()
                 .unwrap()
-                .peek(&RankKey::of(rank, RankDetail::Values))
+                .peek(&RankKey::of(
+                    rank,
+                    0,
+                    RankDetail::Values,
+                    RaggedGlobalTokens::default(),
+                ))
                 .unwrap();
             assert!(stored <= fired);
         }
@@ -6858,9 +9756,12 @@ pub(crate) mod tests {
             s: 300,
             prefix: 100,
             num_tokens: 512,
+            global_num_tokens: None,
+            eager_decode: false,
             seq_imbalance_correction_scale: 1.0,
             gen_seq_imbalance_correction_scale: 1.0,
             num_image_tokens: 0,
+            max_decode_kv: 0,
         };
         // Every field but the one an op reads differs.
         let other = |field: MemoField| match field {
@@ -6870,9 +9771,12 @@ pub(crate) mod tests {
                 s: 9000,
                 prefix: 0,
                 num_tokens: 512,
+                global_num_tokens: None,
+                eager_decode: false,
                 seq_imbalance_correction_scale: 1.25,
                 gen_seq_imbalance_correction_scale: 1.5,
                 num_image_tokens: 3,
+                max_decode_kv: 9001,
             },
             MemoField::BatchSize => RuntimeContext {
                 batch_size: 2,
@@ -6880,9 +9784,12 @@ pub(crate) mod tests {
                 s: 9000,
                 prefix: 0,
                 num_tokens: 4096,
+                global_num_tokens: None,
+                eager_decode: false,
                 seq_imbalance_correction_scale: 1.25,
                 gen_seq_imbalance_correction_scale: 1.5,
                 num_image_tokens: 3,
+                max_decode_kv: 9001,
             },
         };
         // One sample of every op variant. Its overlap and fallback hold MLA
@@ -7098,11 +10005,21 @@ pub(crate) mod tests {
             let mut entries = None;
             for metrics in [first, second] {
                 let warm = engine
-                    .price_rank(metrics, Some(RankDetail::Values), None)
+                    .price_rank(
+                        metrics,
+                        Some(RankDetail::Values),
+                        RaggedGlobalTokens::default(),
+                        None,
+                    )
                     .unwrap();
                 cold.op_memo = OnceLock::new();
                 let fresh = cold
-                    .price_rank(metrics, Some(RankDetail::Values), None)
+                    .price_rank(
+                        metrics,
+                        Some(RankDetail::Values),
+                        RaggedGlobalTokens::default(),
+                        None,
+                    )
                     .unwrap();
                 assert_eq!(warm.latency_ms.to_bits(), fresh.latency_ms.to_bits());
                 assert_eq!(warm.operations, fresh.operations);
@@ -7314,9 +10231,15 @@ pub(crate) mod tests {
         let walk = |prefills: &[(u32, u32, u32)]| {
             let mut seen = Vec::new();
             engine
-                .dsv41_mixed_workload(prefills, 3, 1024, 1.0, 1.0, |pass, index, _, runtime, _| {
-                    seen.push((pass, index, runtime.num_tokens))
-                })
+                .dsv41_mixed_workload(
+                    prefills,
+                    3,
+                    1024,
+                    1.0,
+                    1.0,
+                    RaggedGlobalTokens::default(),
+                    |pass, index, _, runtime, _| seen.push((pass, index, runtime.num_tokens)),
+                )
                 .unwrap();
             seen
         };
@@ -10212,6 +13135,9 @@ pub(crate) mod tests {
                 requests * prefix,
                 kv,
                 generation,
+                None,
+                None,
+                None,
                 |_, _, _, _, _, _| {},
             )
             .unwrap();

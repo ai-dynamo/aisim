@@ -242,8 +242,11 @@ def op_level_query(fpm, width):
       Captures record logical requests, and the operation-level query does not apply the width itself.
     - Prefill KV is the cached prefix only. SGLang hook captures total prefix plus fresh tokens in
       ``sum_prefill_kv_tokens``; their ``past_kv_lengths`` hold the per-request prefix.
-    - Per-request lists describe logical requests, so the query carries none: the native validator
-      rejects lists that disagree with packed counts.
+    - Per-request lists describe logical requests, so the query carries them only packed like its
+      counters: a pure decode with one non-negative past KV length per request gives each request's
+      ``v`` rows its own length and one token each, which the operation graph reads for the longest
+      request (the Qwen3.8 QSA indexer term). Other steps carry none: the native validator rejects
+      lists that disagree with packed counts.
     """
     source = fpm["scheduled_requests"]
     s = {key: value for key, value in source.items() if not isinstance(value, list)}
@@ -251,6 +254,14 @@ def op_level_query(fpm, width):
     if kind == "decode":
         s["num_decode_requests"] *= width
         s["sum_decode_kv_tokens"] *= width
+        past = source.get("past_kv_lengths")
+        if (
+            isinstance(past, list)
+            and len(past) == source["num_decode_requests"]
+            and all(type(length) is int and length >= 0 for length in past)
+        ):
+            s["past_kv_lengths"] = [length for length in past for _ in range(width)]
+            s["extend_lengths"] = [1] * len(s["past_kv_lengths"])
     elif kind == "prefill" and isinstance(source.get("past_kv_lengths"), list):
         s["sum_prefill_kv_tokens"] = sum(source["past_kv_lengths"])
     return {**fpm, "scheduled_requests": s}
