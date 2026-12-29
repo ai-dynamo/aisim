@@ -134,15 +134,22 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
             extent["unavailable"] = "the published FPM timing table has an unsupported schema"
             return extent
         use_execution_columns = metadata["schema_version"] >= 7
+        power_schema = metadata["schema_version"] == 8
+        policy_columns = ("measurement_policy",) if power_schema else ()
         # The timing table is one file, even under a Hive-style parent directory.
         parquet = pq.ParquetFile(path)
         table = parquet.read()
+        if power_schema:
+            index = table.schema.get_field_index("power_w")
+            if index < 0 or not pa.types.is_float64(table.schema.field(index).type):
+                extent["unavailable"] = "the published FPM timing table has an invalid power_w column"
+                return extent
         # Native replay uses the Parquet string type, even when Arrow restores a dictionary.
         text_columns = {column.path for column in parquet.schema if column.logical_type.type == "STRING"}
         if use_execution_columns:
             nullable_text += EXECUTION_COLUMNS
         # Preserve identity strings that the native reader retypes from legacy Parquet annotations.
-        identity_text = (*nullable_text, *backend_columns)
+        identity_text = (*nullable_text, *backend_columns, *policy_columns)
         for column in parquet.schema:
             name = column.path
             if name in identity_text and column.converted_type in ("ENUM", "JSON"):
@@ -169,7 +176,7 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
             if not valid:
                 extent["unavailable"] = f"the published FPM timing table has an invalid {name} column"
                 return extent
-        for name in required_text:
+        for name in (*required_text, *policy_columns):
             index = table.schema.get_field_index(name)
             if (
                 index < 0
@@ -195,6 +202,16 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
     if any(not math.isfinite(row["latency_ms"]) or row["latency_ms"] <= 0 for row in rows):
         extent["unavailable"] = "latency_ms must contain finite values greater than 0"
         return extent
+    if power_schema:
+        policy = metadata.get("measurement_policy")
+        if not isinstance(policy, str) or not policy or any(row["measurement_policy"] != policy for row in rows):
+            extent["unavailable"] = "the published FPM timing table has an invalid measurement_policy column"
+            return extent
+        for row in rows:
+            value = row["power_w"]
+            if value is not None and (not math.isfinite(value) or value <= 0):
+                extent["unavailable"] = "power_w must contain null or finite values greater than 0"
+                return extent
     # Match the coordinate domains enforced by the native timing-table loader.
     if any(
         not 1 <= row["batch_size"] <= MAX_WORKLOAD_COORDINATE

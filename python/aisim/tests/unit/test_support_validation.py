@@ -249,9 +249,19 @@ def test_onboard_validation_rejects_non_native_coordinate_type(validation_case):
 
 
 @pytest.mark.parametrize(
-    "variant", ["missing", "execution_profile", "model_path", "workload_kind", "null_digest", "power_window"]
+    ("variant", "missing_power_column"),
+    [
+        ("missing", None),
+        ("execution_profile", None),
+        ("model_path", None),
+        ("workload_kind", None),
+        ("null_digest", None),
+        ("power_window", None),
+        ("power_window", "power_w"),
+        ("power_window", "measurement_policy"),
+    ],
 )
-def test_onboard_validation_uses_timing_table_schema(validation_case, variant):
+def test_onboard_validation_uses_timing_table_schema(validation_case, variant, missing_power_column):
     import pyarrow as pa
     import pyarrow.parquet as pq
     from collector.fpm_forward.database import POWER_WINDOW_MEASUREMENT_POLICY
@@ -280,6 +290,8 @@ def test_onboard_validation_uses_timing_table_schema(validation_case, variant):
             )
             power = [250.0 if phase == "decode" else None for phase in table["workload_kind"].to_pylist()]
             table = table.append_column("power_w", pa.array(power, type=pa.float64()))
+            if missing_power_column is not None:
+                table = table.drop([missing_power_column])
         elif variant != "null_digest":
             index = table.schema.get_field_index(variant)
             table = table.set_column(index, variant, table[index].dictionary_encode())
@@ -290,11 +302,12 @@ def test_onboard_validation_uses_timing_table_schema(validation_case, variant):
     status = cli.main(args)
     validation = json.loads((output / "validation.json").read_text())
     assert "replay has not completed" not in validation["issues"]
-    if variant == "missing":
+    missing_column = "model_config_sha256" if variant == "missing" else missing_power_column
+    if missing_column is not None:
         assert status != 0
         assert validation["prediction_exit_code"] != 0
         assert validation["context_extent"]["unavailable"] == (
-            "the published FPM timing table has an invalid model_config_sha256 column"
+            f"the published FPM timing table has an invalid {missing_column} column"
         )
     else:
         assert status == 0
