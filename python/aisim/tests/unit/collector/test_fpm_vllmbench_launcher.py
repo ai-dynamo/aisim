@@ -56,6 +56,7 @@ if str(RUNTIME) not in sys.path:
 import vllmbench_artifact as artifact
 import vllmbench_launcher as launcher
 import vllmbench_timing as timing
+from vllmbench_points import get_benchmark_config
 
 pytestmark = pytest.mark.unit
 
@@ -1426,7 +1427,7 @@ def _install_fake_vllm(monkeypatch, world: _FakeWorld) -> None:
     def fake_build(vllm_config, decided):
         world.calls.append("build_engine")
         world.timing_at_build = decided
-        world.benchmark_config = vllm_config.additional_config["benchmark"]
+        world.benchmark_config = get_benchmark_config(vllm_config.additional_config)
         # vLLM's AsyncLLM starts its output handler only inside a running event loop.
         world.output_handler_started = asyncio.get_running_loop().is_running()
         if world.build_error is not None:
@@ -1522,7 +1523,8 @@ def test_a_complete_run_leaves_rank_file_merged_file_and_sidecar_and_exits_0(tmp
     assert world.output_handler_started is True
     assert world.engine.rpc_calls == [("fpm_engine_probe", artifact.ENGINE_PROBE_TIMEOUT_SECONDS)]
     assert world.engine.shutdown_calls == [15.0]
-    assert world.config.additional_config["benchmark"] is world.benchmark_config
+    # vLLM keys its compile cache by the entries, so the benchmark config is none of them.
+    assert world.config.additional_config == {}
     assert world.benchmark_config["mode"] == "decode"
     assert world.benchmark_config["timing_source"] == "auto"
     assert world.benchmark_config["output_path"] == str(output)
@@ -2356,7 +2358,8 @@ def test_a_scheduler_that_refused_to_start_is_named_in_the_engine_build_failure(
     )
 
     def build_that_fails(vllm_config, decided):
-        _, rank_paths, _ = artifact.benchmark_output_paths(vllm_config.additional_config["benchmark"], vllm_config)
+        benchmark_config = get_benchmark_config(vllm_config.additional_config)
+        _, rank_paths, _ = artifact.benchmark_output_paths(benchmark_config, vllm_config)
         rank_paths[1].write_text(json.dumps(failed_rank))
         raise launcher._Failed(vllm_text)
 
@@ -2718,6 +2721,83 @@ def test_vllm_builds_the_engine_config_with_the_executor_backend_the_launcher_re
         assert f"--distributed-executor-backend {backend} runs the model worker inside EngineCore" in warnings[0]
 
 
+def test_the_settings_of_the_benchmark_are_in_none_of_vllms_cache_keys(vllm_environment, tmp_path):
+    """Two runs that differ in the benchmark alone, and an engine without a benchmark, share the compiled model."""
+    _cached_model_or_skip()
+    import pickle
+
+    from vllm.config.utils import hash_config, replace
+
+    points = tmp_path / "points.json"
+    points.write_text(
+        json.dumps({"schema_version": 1, "prefill": [], "decode": [{"batch_size": 1, "total_kv_read_tokens": 8}]})
+    )
+    runs = [
+        _prepared(tmp_path / name, "--benchmark-timing-source", "host", *flags, mode=mode)[0].vllm_config
+        for name, mode, flags in (
+            ("one", "decode", ()),
+            ("two", "prefill", ("--benchmark-warmup-iterations", "2", "--benchmark-timeout", "77")),
+            ("three", "decode", ("--benchmark-points-file", str(points))),
+        )
+    ]
+    configs = [get_benchmark_config(config.additional_config) for config in runs]
+    assert [config["mode"] for config in configs] == ["decode", "prefill", "decode"]
+    assert len({config["output_path"] for config in configs}) == 3 and "points" in configs[2]
+
+    keys = {hash_config(config) for config in runs}
+    # vLLM builds the key of its FlashInfer autotune cache from a copy that ``replace`` made.
+    autotune = {hash_config(replace(config, cache_config=config.cache_config)) for config in runs}
+    without = pickle.loads(pickle.dumps(runs[0]))
+    assert get_benchmark_config(without.additional_config) == configs[0]
+    without.additional_config = {}
+    assert keys == autotune == {hash_config(without)}
+
+
+def test_a_run_whose_gpus_the_command_picks_keeps_a_compiled_model_of_its_own(vllm_environment, tmp_path, monkeypatch):
+    """vLLM compiles the index of the GPU into the cached model and has the GPUs of --device-ids in no key."""
+    _cached_model_or_skip()
+    from vllm.config.utils import hash_config
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    def key(name, *flags):
+        config = _prepared(tmp_path / name, "--benchmark-timing-source", "host", *flags, mode="decode")[0].vllm_config
+        assert config.parallel_config.assigned_physical_gpu_ids == ([int(flags[1])] if flags else None)
+        return hash_config(config)
+
+    assert key("one") == key("two")
+    assert len({key("one"), key("three", "--device-ids", "0"), key("four", "--device-ids", "1")}) == 3
+
+
+@pytest.mark.parametrize(
+    ("backend", "device_ids", "own"),
+    [("mp", None, False), ("uni", None, False), ("mp", [1], True), ("ray", None, True)],
+)
+def test_the_output_path_is_an_entry_only_where_the_gpu_is_not_the_default(tmp_path, world, backend, device_ids, own):
+    world.config.parallel_config.distributed_executor_backend = backend
+    world.config.parallel_config.assigned_physical_gpu_ids = device_ids
+
+    code, output = _main(tmp_path)
+
+    assert code == 0
+    assert world.config.additional_config == ({"benchmark_output_path": str(output)} if own else {})
+
+
+@pytest.mark.parametrize(("given", "switched_off"), [(None, False), ("0", False), ("1", True)])
+def test_the_kv_cache_size_of_an_earlier_launch_is_not_taken(tmp_path, world, monkeypatch, capsys, given, switched_off):
+    """vLLM's startup plan would hand one launch the KV cache size that another one measured."""
+    if given is None:
+        monkeypatch.delenv(launcher.ENV_STARTUP_PLAN, raising=False)
+    else:
+        monkeypatch.setenv(launcher.ENV_STARTUP_PLAN, given)
+
+    code, _output = _main(tmp_path)
+
+    assert code == 0
+    assert os.environ.get(launcher.ENV_STARTUP_PLAN) == ("0" if switched_off else given)
+    assert (f"{launcher.ENV_STARTUP_PLAN} is switched off" in capsys.readouterr().err) is switched_off
+
+
 @pytest.mark.parametrize(
     ("flags", "window", "said"),
     [
@@ -2803,7 +2883,7 @@ def test_vllm_builds_the_engine_config_the_benchmark_needs(vllm_environment, tmp
 
     config = run.vllm_config
     assert (decided.requested, decided.enabled, decided.reason, decided.failure) == (requested, enabled, reason, None)
-    assert config.additional_config["benchmark"] is benchmark_config
+    assert get_benchmark_config(config.additional_config) is benchmark_config
     assert benchmark_config["timing_source"] == requested
     assert config.scheduler_config.scheduler_cls == launcher.SCHEDULER_CLS
     assert config.parallel_config.worker_extension_cls == launcher.BENCHMARK_WORKER_EXTENSION

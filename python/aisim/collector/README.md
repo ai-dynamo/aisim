@@ -363,7 +363,7 @@ One of two producers measures a vLLM cell. `--fpm-vllm-producer` selects it:
 | What a row's `latency_ms` is | GPU step time on vLLM 0.35.0 and later, host-clock wall time below; see the clock below. | Host-clock wall time of the iteration. |
 | Power | Not measured. `--fpm-measure-power` is off by default and refused. | Measured by default (`--fpm-measure-power`). |
 | Nodes per cell | One. | One or several. |
-| Attention DP | The ranks of a cell step together through the launcher's own synchronizer, and a row holds the largest rank value. The ranks share one clock. Under `auto`, when one rank has no GPU timing from the start, the others give theirs up before the first step, and every rank file says `gpu_timing.status: unavailable` with a reason (the rank's own, or `rank N: gpu_timing_unavailable` on a rank that gave it up); when a rank loses its GPU timing during the run, every rank file says `invalid`. Either way every rank finishes on the host clock, the launcher merges the rank files, and the collector reads them as host-clock files. Under `cuda-event` the run fails in both cases. The ranks of one launcher, which is what a cell starts, get one configuration and decide alike; ranks of launchers started by hand can differ from the start. Real engines ran attention DP with two ranks on one node, with and without expert parallelism, also with the launcher's files as they stand ([evidence record](../../../benchmarks/evidence/fpm_vllmbench_gpu_timing_20261210/README.md#two-gpus-on-the-later-states)). Not run: more than two ranks, attention DP together with tensor parallelism above 1, ranks of several launchers or nodes, and a DP cell exactly as the collector renders it ([limits of those runs](../../../benchmarks/evidence/fpm_vllmbench_gpu_timing_20261210/README.md#limits-of-the-later-two-gpu-runs)). | Dynamo's synchronizer, on one or several nodes. |
+| Attention DP | The ranks of a cell step together through the launcher's own synchronizer, and a row holds the largest rank value. The ranks share one clock. Under `auto`, when one rank has no GPU timing from the start, the others give theirs up before the first step, and every rank file says `gpu_timing.status: unavailable` with a reason (the rank's own, or `rank N: gpu_timing_unavailable` on a rank that gave it up); when a rank loses its GPU timing during the run, every rank file says `invalid`. Either way every rank finishes on the host clock, the launcher merges the rank files, and the collector reads them as host-clock files. Under `cuda-event` the run fails in both cases. The ranks of one launcher, which is what a cell starts, get one configuration and decide alike; ranks of launchers started by hand can differ from the start. Real engines ran attention DP with two ranks on one node, with and without expert parallelism, last with the files of 11 December 2026 ([evidence record](../../../benchmarks/evidence/fpm_vllmbench_gpu_timing_20261210/README.md#two-gpus-on-the-later-states)). Not run: more than two ranks, attention DP together with tensor parallelism above 1, ranks of several launchers or nodes, and a DP cell exactly as the collector renders it ([limits of those runs](../../../benchmarks/evidence/fpm_vllmbench_gpu_timing_20261210/README.md#limits-of-the-later-two-gpu-runs)). | Dynamo's synchronizer, on one or several nodes. |
 
 The producer is part of the frozen plan. A plan of `aisim` records
 `options.vllm_producer`, `point_source: aisim_vllm_self_benchmark` and the
@@ -456,6 +456,18 @@ pipeline-parallel workers outnumber the GPUs of the node is not refused when
 the config is built but fails at the engine build (`engine_failed`, exit code
 65), and vLLM does not pick its Ray executor by itself, so a command that
 wants it names `--distributed-executor-backend ray`.
+
+**The compiled model.** vLLM keeps the model that it compiled under
+`VLLM_CACHE_ROOT` (`~/.cache/vllm` by default). The settings of the benchmark are
+in no key of that cache, so cells and runs with the same engine settings share one
+compiled model when the directory outlives the pod. A run by hand that picks its
+GPUs with `--device-ids` or runs on Ray keeps a model of its own output path,
+because vLLM compiles the index of the GPU into it. vLLM finds a few percent more
+room for the KV cache in a launch that loads the model than in the one that
+compiles it, so `limits.num_gpu_blocks` can differ between the two
+([evidence record](../../../benchmarks/evidence/fpm_vllmbench_compile_cache_20261228/README.md)).
+The launcher switches vLLM's startup plan (`VLLM_ENABLE_STARTUP_PLAN`) off, which
+would give a launch the KV cache size that another one measured.
 
 **How a launcher run ends.** The launcher exits with 0 for a complete run, 64
 for a command that it refuses before the engine is built, 65 for a failed run,

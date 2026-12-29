@@ -42,7 +42,8 @@ What ``main`` does, in this order
        records the executor backend of the config and warns when it is an in-process one
        (``_record_executor_backend``), sets the config's ``shutdown_timeout`` to 0 and keeps the command's
        value as the time the engine processes get to exit (``_abort_at_shutdown``), decides the timing source
-       again with the config's own gate, and puts the benchmark config into ``additional_config["benchmark"]``.
+       again with the config's own gate, and puts the benchmark config beside the entries of the config's
+       ``additional_config`` (``vllmbench_points.BenchmarkAdditionalConfig``).
     7. Deletes the result files an earlier run left at this launcher's own paths.
     8. Builds the engine in its own process: an in-process ``AsyncLLM`` with EngineCore in a subprocess
        (``_build_engine``). The scheduler in EngineCore runs the benchmark by itself and writes one rank file
@@ -291,6 +292,8 @@ _FALSE_WORDS = ("false", "0", "no", "off")
 ENV_OUTPUT_PATH = artifact.ENV_FPM_BENCHMARK_OUTPUT_PATH
 ENV_COLLECT_IMBALANCED_OVERRIDE = "DYN_FPM_BENCH_COLLECT_IMBALANCED"
 ENV_GC_POLICY = "DYN_FPM_GC_POLICY"
+# vLLM's own (vllm/v1/worker/startup_plan.py); off by default.
+ENV_STARTUP_PLAN = "VLLM_ENABLE_STARTUP_PLAN"
 
 POWER_FLAG = "--benchmark-power-window-s"
 _POWER_REFUSAL = (
@@ -1029,7 +1032,7 @@ def _apply_benchmark_engine_args(
 ) -> dict:
     """Set what the benchmark needs on vLLM's engine arguments and return the benchmark config.
 
-    The config travels to the scheduler as ``vllm_config.additional_config["benchmark"]``. Its keys are the
+    The config travels to the scheduler with ``vllm_config.additional_config``. Its keys are the
     ones Dynamo's worker passes, without the power window and with ``timing_source``, the requested timing
     source.
     """
@@ -1637,6 +1640,11 @@ def _prepare(run: _Run, environ: MutableMapping[str, str]) -> tuple[dict, _Timin
     # Avoid vLLM's usage-statistics requests, and start EngineCore and the workers with spawn, as Dynamo's
     # worker does.
     environ["VLLM_NO_USAGE_STATS"] = "1"
+    if environ.get(ENV_STARTUP_PLAN, "0") != "0":
+        # vLLM would give this engine the KV cache size that an earlier launch with the same key measured. The key
+        # holds neither the benchmark nor --gpu-memory-utilization, and a set size is no observed capacity.
+        _say(f"{ENV_STARTUP_PLAN} is switched off: every launch measures its own KV cache size")
+        environ[ENV_STARTUP_PLAN] = "0"
     environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
     _make_importable(environ)
 
@@ -1684,7 +1692,16 @@ def _prepare(run: _Run, environ: MutableMapping[str, str]) -> tuple[dict, _Timin
         else {"name": os.path.basename(options.points_file), "sha256": options.points_sha256}
     )
 
-    vllm_config.additional_config["benchmark"] = benchmark_config
+    entries = dict(vllm_config.additional_config)
+    parallel = vllm_config.parallel_config
+    if getattr(parallel, "assigned_physical_gpu_ids", None) or (
+        _backend_text(parallel.distributed_executor_backend) not in ("mp", "uni")
+    ):
+        # vLLM compiles the index of the GPU into the cached model (vllm/envs.py, VLLM_COMPILE_ON_ONE_RANK) and has
+        # it in no key. Where --device-ids or an executor such as Ray picks the GPUs, a run keeps a model of its own.
+        entries["benchmark_output_path"] = benchmark_config["output_path"]
+    points = importlib.import_module("vllmbench_points")
+    vllm_config.additional_config = points.BenchmarkAdditionalConfig(entries, benchmark_config)
     run.dp_ranks, run.rank_paths, run.merged_path = artifact.benchmark_output_paths(benchmark_config, vllm_config)
     run.dp_size = int(vllm_config.parallel_config.data_parallel_size)
     try:

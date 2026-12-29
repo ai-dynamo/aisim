@@ -154,6 +154,7 @@ if str(RUNTIME) not in sys.path:
 
 import vllmbench_scheduler as scheduler_module
 import vllmbench_types as types_module
+from vllmbench_points import BenchmarkAdditionalConfig, get_benchmark_config
 from vllmbench_scheduler import (
     BenchmarkConfig,
     BenchmarkPoint,
@@ -746,7 +747,7 @@ def test_dp_rank_prefers_data_parallel_index():
 
 
 def test_scheduler_without_benchmark_config_defers_to_the_parent(monkeypatch):
-    """Without ``additional_config["benchmark"]`` every override hands the call to ``AsyncScheduler``."""
+    """Without a benchmark config every override hands the call to ``AsyncScheduler``."""
     calls = []
 
     def parent(name, result):
@@ -2427,15 +2428,17 @@ def _real_scheduler(
         model_config=model_config,
         cache_config=cache_config,
         observability_config=ObservabilityConfig(enable_logging_iteration_details=iteration_details),
-        additional_config={
-            "benchmark": {
-                "mode": mode,
-                "warmup_iterations": warmup_iterations,
-                "output_path": str(output_path),
-                "timeout": 60,
-                "timing_source": timing_source,
-                "points": _GPU_POINTS if points is None else points,
-            }
+    )
+    # As the launcher hands it over.
+    vllm_config.additional_config = BenchmarkAdditionalConfig(
+        {},
+        {
+            "mode": mode,
+            "warmup_iterations": warmup_iterations,
+            "output_path": str(output_path),
+            "timeout": 60,
+            "timing_source": timing_source,
+            "points": _GPU_POINTS if points is None else points,
         },
     )
     kv_cache_config = KVCacheConfig(
@@ -4111,15 +4114,17 @@ def _dp_run(
             model_config=model_config,
             cache_config=cache_config,
             observability_config=ObservabilityConfig(enable_logging_iteration_details=iteration_details[rank]),
-            additional_config={
-                "benchmark": {
-                    "mode": "agg",
-                    "warmup_iterations": 2,
-                    "output_path": str(output_path),
-                    "timeout": 60,
-                    "timing_source": timing_source,
-                    "points": _GPU_POINTS if points is None else points,
-                }
+        )
+        # As the launcher hands it over.
+        vllm_config.additional_config = BenchmarkAdditionalConfig(
+            {},
+            {
+                "mode": "agg",
+                "warmup_iterations": 2,
+                "output_path": str(output_path),
+                "timeout": 60,
+                "timing_source": timing_source,
+                "points": _GPU_POINTS if points is None else points,
             },
         )
         # Set after construction: vLLM's validation of a data-parallel config counts the GPUs of the node.
@@ -4422,7 +4427,7 @@ def _launcher_merge(engines: list) -> dict:
     import vllmbench_artifact
 
     vllm_config = engines[0].scheduler.vllm_config
-    benchmark_config = vllm_config.additional_config["benchmark"]
+    benchmark_config = get_benchmark_config(vllm_config.additional_config)
     # What the launcher of such a run knows of the clock: it asked the engine for GPU timing.
     launcher_facts = {"timing": {"requested": benchmark_config["timing_source"], "enabled": True, "reason": None}}
     merged = asyncio.run(

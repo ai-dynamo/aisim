@@ -5,7 +5,8 @@
 # class ``InstrumentedScheduler``, renamed ``VllmBenchScheduler``. The serving FPM publisher, its heartbeat and
 # worker id, and the power window are removed. The class check at the top of
 # ``_kvwarm_circular_table_manager`` is from the same file at 3f68b98bb74964b7ba3bbb7e70ccc38532e916ff (the head of
-# ai-dynamo/dynamo pull request 20187). GPU iteration timing is added. See THIRD_PARTY_NOTICES.md.
+# ai-dynamo/dynamo pull request 20187), and the call of ``get_benchmark_config`` is from it at
+# 53aada6332a98ca895dee588ca115710dc834f0e. GPU iteration timing is added. See THIRD_PARTY_NOTICES.md.
 
 """
 VllmBenchScheduler -- vLLM AsyncScheduler subclass that runs AISim's vLLM self-benchmark at engine start-up.
@@ -14,9 +15,9 @@ This module runs inside the vLLM pod, in the EngineCore process, where AISim is 
 the sibling ``vllmbench_*`` modules by flat name, and what a stock vLLM image has.
 
 The benchmark is a start-up state machine (WARMUP -> PREFILL_SWEEP -> DECODE_SWEEP -> DONE). It is active only
-when ``vllm_config.additional_config["benchmark"]`` is set. While it is active ``has_requests()`` returns True,
-``schedule()`` drives the state machine and ``update_from_output()`` records one ForwardPassMetrics sample per
-measured step. Each attention-DP rank writes one result file. When the engine finishes every request while the
+when ``vllm_config.additional_config`` carries a benchmark config. While it is active ``has_requests()`` returns
+True, ``schedule()`` drives the state machine and ``update_from_output()`` records one ForwardPassMetrics sample
+per measured step. Each attention-DP rank writes one result file. When the engine finishes every request while the
 benchmark is active (``finish_requests(None, ...)``, an engine shutdown), the benchmark ends at once with a
 failed result file. Without a benchmark config, and once the benchmark has finished, every override defers to
 ``AsyncScheduler``.
@@ -179,6 +180,7 @@ from vllmbench_points import (
     BenchmarkPoints,
     DecodePointCandidate,
     PrefillPointCandidate,
+    get_benchmark_config,
 )
 from vllmbench_sync import _BenchmarkSynchronizer
 from vllmbench_types import (
@@ -1185,7 +1187,7 @@ class VllmBenchScheduler(AsyncScheduler):
 
     def _bench_init(self, vllm_config: VllmConfig) -> None:
         """Parse benchmark config and initialise state machine."""
-        bench_cfg = vllm_config.additional_config.get("benchmark")
+        bench_cfg = get_benchmark_config(vllm_config.additional_config)
         if not bench_cfg:
             self._bench_active = False
             return

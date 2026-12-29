@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Modified from ai-dynamo/dynamo (Apache-2.0, https://github.com/ai-dynamo/dynamo),
-# components/src/dynamo/vllm/tests/test_benchmark_points.py at 77723136624bbcb3270725443f9026dcd6f45d27.
-# See THIRD_PARTY_NOTICES.md.
+# components/src/dynamo/vllm/tests/test_benchmark_points.py at 77723136624bbcb3270725443f9026dcd6f45d27, and
+# components/src/dynamo/vllm/tests/test_benchmark_additional_config.py at
+# 53aada6332a98ca895dee588ca115710dc834f0e. See THIRD_PARTY_NOTICES.md.
 """Unit tests of ``runtime/vllmbench_points.py`` and ``runtime/vllmbench_fpm.py``.
 
 These two runtime modules import no vLLM, so the tests run wherever ``pydantic`` (and, for the FPM structs,
@@ -11,7 +12,9 @@ These two runtime modules import no vLLM, so the tests run wherever ``pydantic``
 
 from __future__ import annotations
 
+import copy
 import json
+import pickle
 import re
 import sys
 from pathlib import Path
@@ -26,7 +29,12 @@ if str(RUNTIME) not in sys.path:
     sys.path.append(str(RUNTIME))
 
 import vllmbench_points
-from vllmbench_points import BenchmarkPoints, load_benchmark_points_file
+from vllmbench_points import (
+    BenchmarkAdditionalConfig,
+    BenchmarkPoints,
+    get_benchmark_config,
+    load_benchmark_points_file,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -218,13 +226,41 @@ def test_modes_and_timing_sources():
     assert not hasattr(vllmbench_points, "FPM_POWER_MIN_WINDOW_S")
 
 
+@pytest.mark.parametrize("entries", [{}, {"groups": [1, 2]}])
+def test_the_benchmark_config_is_no_entry_of_the_additional_config(entries):
+    benchmark = {"mode": "prefill"}
+    config = BenchmarkAdditionalConfig(entries, benchmark)
+
+    assert dict(config) == entries and bool(config) == bool(entries)
+    assert get_benchmark_config(config) is benchmark
+    assert get_benchmark_config(entries) is None
+
+
+def test_the_benchmark_config_of_the_launcher_replaces_an_entry_of_that_name():
+    entry = {"benchmark": {"mode": "prefill"}}
+    config = BenchmarkAdditionalConfig(entry, {"mode": "decode"})
+
+    assert not config and get_benchmark_config(config) == {"mode": "decode"}
+    # A plain dict is read by its entry.
+    assert get_benchmark_config(entry) == {"mode": "prefill"}
+
+
+@pytest.mark.parametrize("copied", [copy.deepcopy, lambda config: pickle.loads(pickle.dumps(config))])
+def test_the_benchmark_config_reaches_another_process(copied):
+    """vLLM pickles its config into the engine processes, and copies it for every rank under Ray."""
+    config = copied(BenchmarkAdditionalConfig({"groups": [1, 2]}, {"mode": "decode"}))
+
+    assert dict(config) == {"groups": [1, 2]}
+    assert get_benchmark_config(config) == {"mode": "decode"}
+
+
 def test_points_module_imports_neither_vllm_nor_another_runtime_module():
     source = (RUNTIME / "vllmbench_points.py").read_text()
     imports = [line for line in source.splitlines() if line.startswith(("import ", "from "))]
     assert imports == [
         "from __future__ import annotations",
         "from pathlib import Path",
-        "from typing import Literal",
+        "from typing import Any, Literal",
         "from pydantic import BaseModel, ConfigDict, Field, model_validator",
     ]
 

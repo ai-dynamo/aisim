@@ -122,7 +122,9 @@ def _left_on_gpu(before: set[str] | None) -> set[str]:
     return set() if before is None or after is None else after - before
 
 
-def _launch(tmp_path: Path, mode: str, *flags: str) -> tuple[subprocess.CompletedProcess, Path]:
+def _launch(
+    tmp_path: Path, mode: str, *flags: str, cache_root: Path | None = None
+) -> tuple[subprocess.CompletedProcess, Path]:
     """Start the launcher by path from a directory that holds nothing of AISim, and wait for it."""
     output = tmp_path / "results" / "benchmark.json"
     cwd = tmp_path / "cwd"
@@ -130,9 +132,8 @@ def _launch(tmp_path: Path, mode: str, *flags: str) -> tuple[subprocess.Complete
     environment = {**os.environ, "HF_HUB_OFFLINE": "1"}
     # The pod has no AISim on its path; the launcher makes its own directory importable.
     environment.pop("PYTHONPATH", None)
-    # vLLM keys its compile cache by the engine config, which holds the output path of this run: every run
-    # would leave a new cache directory in the user's cache. Keep it with the test's own files.
-    environment["VLLM_CACHE_ROOT"] = str(tmp_path / "vllm-cache")
+    # Keep the compiled model with the test's own files and out of the user's cache.
+    environment["VLLM_CACHE_ROOT"] = str(cache_root or tmp_path / "vllm-cache")
     completed = subprocess.run(
         [
             sys.executable,
@@ -356,6 +357,19 @@ def test_the_execution_observers_run_beside_the_benchmark(tmp_path, monkeypatch)
     audited = audited_release(importlib.metadata.version("vllm"), EXECUTION_SUPPORTED_VERSIONS)
     assert records["fpm-execution-worker-dp0-tp0-pp0.json"]["status"] == ("observed" if audited else "unresolved")
     _check_process(completed, output, before)
+
+
+def test_a_run_with_another_output_path_loads_the_compiled_model(tmp_path):
+    """The settings of the benchmark are in no key of vLLM's compile cache."""
+    root = tmp_path / "vllm-cache"
+    compiled = []
+    for name, mode in (("first", "prefill"), ("second", "decode")):
+        (tmp_path / name).mkdir()
+        completed, output = _launch(tmp_path / name, mode, cache_root=root)
+        assert completed.returncode == 0, completed.stderr[-4000:]
+        _check_points(json.loads(output.read_text()), mode)
+        compiled.append({path.name for path in (root / "torch_compile_cache").iterdir()})
+    assert compiled[0] and compiled[0] == compiled[1]
 
 
 def test_required_gpu_timing_is_kept_or_refused(tmp_path):

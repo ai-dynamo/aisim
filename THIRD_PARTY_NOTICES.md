@@ -3711,6 +3711,15 @@ check and the docstring sentence that pull request 20187 of the same repository 
 https://github.com/ai-dynamo/dynamo/blob/3f68b98bb74964b7ba3bbb7e70ccc38532e916ff/components/src/dynamo/vllm/instrumented_scheduler.py.
 The lines are copied unchanged apart from line wrapping.
 
+The class `BenchmarkAdditionalConfig` and the function `get_benchmark_config` of `vllmbench_points.py`,
+and their tests in `test_fpm_vllmbench_points.py`, are modified copies of
+https://github.com/ai-dynamo/dynamo/blob/53aada6332a98ca895dee588ca115710dc834f0e/components/src/dynamo/vllm/benchmark_additional_config.py
+and
+https://github.com/ai-dynamo/dynamo/blob/53aada6332a98ca895dee588ca115710dc834f0e/components/src/dynamo/vllm/tests/test_benchmark_additional_config.py.
+Changes: the docstrings, the names and the layout of the tests, and one more case, a deep copy. The
+call of `get_benchmark_config` in `_bench_init` of `vllmbench_scheduler.py` is the line of
+`components/src/dynamo/vllm/instrumented_scheduler.py` at the same commit.
+
 Three further runtime files and three tests re-use parts of the same source at the revision below, as
 their file headers record: `vllmbench_artifact.py` (from `worker_factory.py`, `dp_topology.py` and
 `instrumented_scheduler.py` under `components/src/dynamo/vllm/`) with
