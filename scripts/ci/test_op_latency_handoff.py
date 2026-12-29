@@ -3,6 +3,7 @@
 """Tests for the op-latency dataset hand-off between CI jobs."""
 
 import io
+import json
 import sys
 import tarfile
 from pathlib import Path
@@ -83,6 +84,18 @@ def test_restore_selects_the_producers_sha_even_if_the_cache_holds_others(tmp_pa
     assert sorted(p.name for p in (target / repo).iterdir()) == [sha]
     index_path = Path(repo) / sha / "catalog" / "dataset.json"
     assert (target / index_path).read_bytes() == (cache / index_path).read_bytes()
+    receipt = tmp_path / "results" / "operation-data.json"
+    assert h.main(["receipt", str(target / repo / sha), "--output", str(receipt)]) == 0
+    assert json.loads(receipt.read_text()) == {"repo": "ai-dynamo/aisim-data", "revision": sha}
+
+
+@pytest.mark.parametrize("repo,revision", [("other__repo", "b" * 40), ("ai-dynamo__aisim-data", "main")])
+def test_receipt_requires_the_public_dataset_at_an_immutable_revision(tmp_path, repo, revision):
+    root = tmp_path / repo / revision
+    (root / "catalog").mkdir(parents=True)
+    (root / "catalog/dataset.json").write_text("{}")
+    with pytest.raises(ValueError, match="not a resolved"):
+        h.write_receipt(root, tmp_path / "receipt.json")
 
 
 @pytest.mark.parametrize(

@@ -150,8 +150,8 @@ def add_init_parser(subparsers: Any) -> None:
     group.add_argument(
         "--on-demand",
         action="store_true",
-        help="download nothing now; a run fetches only from a pinned source (--repo/--revision, AISIM_DATASET), "
-        "else it uses the default data (the dataset revision pinned in the release)",
+        help="download nothing now; without an explicit source (--repo/--revision, AISIM_DATASET), "
+        "runs use main online or the shipped revision offline",
     )
     group.add_argument("--hardware", metavar="H", help="download op data for one hardware platform now")
     _add_source_args(init)

@@ -2551,6 +2551,8 @@ def test_numerics_jobs_keep_single_run_artifact_contracts() -> None:
     )
     assert collect_snapshot["env"]["OP_LATENCY_SHA"] == "${{ needs.refs.outputs.operation-data }}"
     assert "sys.argv[1]" in collect_snapshot["run"]
+    assert 'test "${dataset_root##*/}" = "${OP_LATENCY_SHA}"' in collect_snapshot["run"]
+    assert 'receipt "${dataset_root}" --output /tmp/gate-snapshot/operation-data.json' in collect_snapshot["run"]
     golden_upload = next(
         step for step in golden["steps"] if step.get("uses", "").startswith("actions/upload-artifact@")
     )
@@ -2878,8 +2880,16 @@ def test_the_single_download_is_skipped_when_the_revision_is_cached() -> None:
     assert restore["with"]["path"] == save["with"]["path"] == upload["with"]["path"] == archive
     assert 'archive="${RUNNER_TEMP}/op-latency-data.tar"' in download["run"]
 
-    # The key changes with the pin and with the code that decides what a download holds, and with nothing else.
+    # A moving default must be resolved before lookup. The download must use the
+    # very same commit even if main advances between the lookup and a miss.
+    resolve = next(step for step in steps if step.get("id") == "operation-data")
+    assert steps.index(resolve) < position["restore"]
+    assert "https://huggingface.co/datasets/ai-dynamo/aisim-data refs/heads/main" in resolve["run"]
+    assert 'echo "sha=${sha}" >> "${GITHUB_OUTPUT}"' in resolve["run"]
+    sha = "${{ steps.operation-data.outputs.sha }}"
     key = restore["with"]["key"]
+    assert sha in key
+    assert download["env"]["AISIM_DATASET"] == f"ai-dynamo/aisim-data@{sha}"
     (pattern,) = re.findall(r"hashFiles\(([^)]*)\)", key)
     assert [part.strip().strip("'") for part in pattern.split(",")] == [
         "python/aisim/src/aisim_core/data/**",
@@ -6184,6 +6194,10 @@ def test_performance_jobs_prepare_shared_data_before_benchmarking():
     assert commands.count("compose_systems_root.py --dataset-root") == 1
     assert commands.index(".operation-data-tooling/scripts/ci/compose_systems_root.py") < commands.index(prefetch)
     assert commands.rindex(prefetch) < commands.index("forward_perf_gate/run.py")
+    for job in (forward, simulation["compare"]):
+        commands = _run_commands(job)
+        assert 'op_latency_handoff.py receipt "${AISIM_OP_LATENCY_LOCAL}"' in commands
+        assert re.search(r'--output "\$\{RESULTS_DIR\}/(?:provenance/)?operation-data.json"', commands)
 
 
 def test_simulation_perf_binds_both_sides_to_the_trusted_snapshot():

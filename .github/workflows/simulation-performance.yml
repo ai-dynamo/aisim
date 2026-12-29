@@ -461,6 +461,8 @@ jobs:
             --head-dir "${HEAD_DIST}" --head-sha "${HEAD_SHA}"
           started="$(date +%s)"
           mkdir -p "${RESULTS_DIR}/provenance"
+          python .wheel-tooling/scripts/ci/op_latency_handoff.py receipt "${AISIM_OP_LATENCY_LOCAL}" \
+            --output "${RESULTS_DIR}/provenance/operation-data.json"
           for side in base head; do
             if [[ "${side}" == "base" ]]; then
               dist="${BASE_DIST}"

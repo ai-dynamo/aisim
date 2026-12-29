@@ -43,6 +43,7 @@ from threading import Lock
 from aisim_core.data.config import (
     DEFAULT_REPO,
     FALLBACK_REVISION,
+    operation_dataset,
 )
 from aisim_core.data.ensure import DEFAULT_MAX_BYTES, DataTooLargeError, MissingDataError
 from aisim_core.data.fetch import (
@@ -80,7 +81,7 @@ _resolution_lock = Lock()
 
 
 def op_latency_pin() -> tuple[str, str]:
-    """``(repo, full commit SHA)`` selected for offline defaults and repository CI."""
+    """``(repo, full commit SHA)`` shipped for offline use."""
     pin = json.loads(PIN_FILE.read_text(encoding="utf-8"))
     repo, revision = pin["repo_id"], pin["revision"]
     if not _FULL_SHA.fullmatch(revision):
@@ -92,8 +93,7 @@ def _settings(env: Mapping[str, str]) -> tuple:
     local = env.get(LOCAL_ENV)
     offline = env.get("AISIM_DATA_OFFLINE", "").lower() in {"1", "true", "yes"}
     repo, revision = DEFAULT_REPO, FALLBACK_REVISION
-    categories = (env.get("AISIM_DATA_CATEGORIES") or "op-latency").split(",")
-    spec = env.get(DATASET_ENV) if "op-latency" in {category.strip() for category in categories} else None
+    spec = operation_dataset(env)
     if spec:
         repo, sep, revision = spec.partition("@")
         if not sep or not repo or not revision:

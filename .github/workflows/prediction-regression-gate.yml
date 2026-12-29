@@ -142,6 +142,7 @@ jobs:
         env:
           OP_LATENCY_SHA: ${{ needs.refs.outputs.operation-data }}
         run: |
+          set -euo pipefail
           if [[ -f src/aisim_core/data/default_systems.py ]]; then
             dataset_root=$(python -I - "$OP_LATENCY_SHA" <<'PY'
           import sys
@@ -154,6 +155,9 @@ jobs:
           PY
             )
             export AISIM_OP_LATENCY_LOCAL="${dataset_root}"
+            test "${dataset_root##*/}" = "${OP_LATENCY_SHA}"
+            git show "${GITHUB_SHA}:scripts/ci/op_latency_handoff.py" | \
+              python - receipt "${dataset_root}" --output /tmp/gate-snapshot/operation-data.json
           fi
           python tools/prediction_regression_gate/collect_static.py \
             --output-dir /tmp/gate-snapshot \

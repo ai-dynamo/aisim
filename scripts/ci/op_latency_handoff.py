@@ -121,18 +121,36 @@ def unpack(archive: Path, *, root: Path | None = None, dataset_root: bool = Fals
     return 0
 
 
+def write_receipt(dataset: Path, output: Path) -> None:
+    """Record the actual comparison input, not a fresh resolution of the moving branch."""
+    if (
+        dataset.parent.name != "ai-dynamo__aisim-data"
+        or not re.fullmatch(r"[0-9a-f]{40}", dataset.name)
+        or not (dataset / "catalog" / "dataset.json").is_file()
+    ):
+        raise ValueError(f"not a resolved ai-dynamo/aisim-data snapshot: {dataset}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps({"repo": "ai-dynamo/aisim-data", "revision": dataset.name}) + "\n")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
-    pack_parser = commands.add_parser("pack", help="download the pinned dataset and archive it")
+    pack_parser = commands.add_parser("pack", help="download the selected dataset and archive it")
     pack_parser.add_argument("--output", type=Path, required=True)
     pack_parser.add_argument("--no-download", action="store_true", help="archive the cache as it is")
     unpack_parser = commands.add_parser("unpack", help="restore an archive into the cache")
     unpack_parser.add_argument("--dataset-root", action="store_true", help="print the restored immutable dataset root")
     unpack_parser.add_argument("archive", type=Path)
+    receipt = commands.add_parser("receipt", help="record the comparison dataset repository and commit")
+    receipt.add_argument("dataset", type=Path)
+    receipt.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "pack":
         return pack(args.output, download=not args.no_download)
+    if args.command == "receipt":
+        write_receipt(args.dataset, args.output)
+        return 0
     return unpack(args.archive, dataset_root=args.dataset_root)
 
 

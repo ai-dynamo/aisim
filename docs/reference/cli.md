@@ -307,6 +307,7 @@ subject to the 256 MiB automatic download limit. Missing, corrupt or offline-unc
 |---|---|
 | `systems_paths`, `AICONFIGURATOR_SYSTEMS_PATH` | Use that root directly; nothing is downloaded. |
 | `AISIM_DATASET=<owner>/<name>@<revision>` | Select the dataset revision. A full commit SHA can be used offline when the selected data is cached. |
+| `AISIM_OP_LATENCY_DATASET` | Legacy operation-only pin. Use `AISIM_DATASET` to pin multiple categories together. If both select operation data they must agree. When `AISIM_DATA_CATEGORIES` excludes `op-latency`, the shared pin applies only to the selected categories and the legacy pin still selects operation data for the default systems root. |
 | `AISIM_OP_LATENCY_LOCAL=<dir>` | Compose the root from a local dataset-layout directory (no network). |
 | `AISIM_DATA_OFFLINE=1`, `AISIM_DATA_CACHE`, `AISIM_DATA_MAX_BYTES` | Use the cache without network access, move the cache, or change the automatic download limit. With no source configured, offline runs use the shipped revision. |
 

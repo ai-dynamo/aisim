@@ -123,6 +123,18 @@ def test_non_operation_dataset_does_not_replace_the_operation_default():
     assert ds._settings(env)[:2] == (ds.DEFAULT_REPO, "main")
 
 
+def test_legacy_operation_pin_is_not_silently_replaced():
+    env = {"AISIM_OP_LATENCY_DATASET": f"o/n@{SHA}"}
+    assert ds._settings(env)[:2] == ("o/n", SHA)
+    env["AISIM_DATASET"] = f"o/n@{SHA}"
+    assert ds._settings(env)[:2] == ("o/n", SHA)
+    env["AISIM_DATASET"] = "other/repo@main"
+    with pytest.raises(ValueError, match="AISIM_OP_LATENCY_DATASET.*AISIM_DATASET"):
+        ds._settings(env)
+    env["AISIM_DATA_CATEGORIES"] = "fpm"
+    assert ds._settings(env)[:2] == ("o/n", SHA)
+
+
 def test_data_clear_removes_the_composed_root(published, monkeypatch, capsys):
     """After ``aisim data clear`` nothing in the cache can serve a prediction, offline or in this process."""
     import json

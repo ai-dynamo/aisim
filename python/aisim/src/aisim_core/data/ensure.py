@@ -63,7 +63,7 @@ import yaml
 from pydantic import ValidationError
 
 from aisim_core.data import CategoryIndex, DatasetIndex, Entry, _file, _verify
-from aisim_core.data.config import config_path, load_config, resolve_source
+from aisim_core.data.config import config_path, dataset_categories, load_config, operation_dataset, resolve_source
 from aisim_core.data.fetch import (
     DATASET_INDEX_PATH,
     BudgetExceededError,
@@ -207,7 +207,11 @@ def pin_from_environment(env: Mapping[str, str] | None = None) -> DataPin | None
     ``None`` when neither names a source (the shipped default applies).
     """
     env = os.environ if env is None else env
-    spec, local = env.get("AISIM_DATASET"), env.get("AISIM_DATA_LOCAL")
+    categories = dataset_categories(env)
+    spec = operation_dataset(env) if "op-latency" in categories else env.get("AISIM_DATASET")
+    if spec and not env.get("AISIM_DATASET") and any(category != "op-latency" for category in categories):
+        raise ValueError("AISIM_OP_LATENCY_DATASET selects only op-latency; set AISIM_DATASET for multiple categories")
+    local = env.get("AISIM_DATA_LOCAL")
     from_saved = False
     if not spec and not local:
         saved = load_config(config_path(env))  # a corrupt saved config raises ConfigError
@@ -222,8 +226,6 @@ def pin_from_environment(env: Mapping[str, str] | None = None) -> DataPin | None
             raise ValueError("AISIM_DATASET must be <owner>/<name>@<revision>")
         # Keep the requested name until transport setup: the successor's path mapping must survive resolution.
     kwargs: dict[str, Any] = {}
-    if env.get("AISIM_DATA_CATEGORIES"):
-        kwargs["categories"] = tuple(c.strip() for c in env["AISIM_DATA_CATEGORIES"].split(",") if c.strip())
     if env.get("AISIM_DATA_MAX_BYTES"):
         kwargs["max_bytes"] = int(env["AISIM_DATA_MAX_BYTES"])
     if env.get("AISIM_DATA_CACHE"):
@@ -232,6 +234,7 @@ def pin_from_environment(env: Mapping[str, str] | None = None) -> DataPin | None
         repo=repo,
         revision=revision,
         local_root=Path(local) if local else None,
+        categories=categories,
         configuration_id=env.get("AISIM_DATA_CONFIGURATION") or None,
         offline=env.get("AISIM_DATA_OFFLINE", "").lower() in {"1", "true", "yes"},
         saved_source=from_saved,

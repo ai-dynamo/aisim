@@ -102,6 +102,19 @@ def save_config(config: InitConfig, path: Path | None = None) -> Path:
     return path
 
 
+def dataset_categories(env: Mapping[str, str]) -> tuple[str, ...]:
+    return tuple(c.strip() for c in (env.get("AISIM_DATA_CATEGORIES") or "op-latency").split(",") if c.strip())
+
+
+def operation_dataset(env: Mapping[str, str]) -> str | None:
+    """Honor existing operation pins without repurposing a pin for another category."""
+    spec = env.get("AISIM_DATASET") if "op-latency" in dataset_categories(env) else None
+    legacy = env.get("AISIM_OP_LATENCY_DATASET")
+    if legacy and spec and legacy != spec:
+        raise ValueError("AISIM_OP_LATENCY_DATASET conflicts with AISIM_DATASET; use AISIM_DATASET alone")
+    return spec or legacy
+
+
 def resolve_source(
     repo: str | None = None,
     revision: str | None = None,
@@ -112,11 +125,13 @@ def resolve_source(
     offline: bool = False,
 ) -> tuple[str, str]:
     """Resolve flags, environment and saved config before applying the category's default."""
+    if repo and revision:
+        return repo, revision
     env = os.environ if env is None else env
     shipped_repo, shipped_revision = shipped_pin()
     op_latency = category == "op-latency"
     env_repo = env_revision = None
-    spec = env.get("AISIM_DATASET")
+    spec = operation_dataset(env) if op_latency else env.get("AISIM_DATASET")
     if spec:
         env_repo, sep, env_revision = spec.partition("@")
         if not sep or not env_repo or not env_revision:
