@@ -690,10 +690,10 @@ The Gym accuracy dataset gate rejects the settled-TGP policy.
 
 The settled-window policy is the discriminator for cap-aware pairs. Readers
 that lack this policy reject the pair. The sidecar also requires
-`tgp_limits`, with positive integer `default_mw`, `min_mw`, `max_mw`, and
-`increment_mw` values. These describe the verified common GPU power settings in
-milliwatts. The default must be within the bounds and on the setting grid
-starting at the minimum.
+`tgp_limits` as one JSON object, with positive integer `default_mw`,
+`min_mw`, `max_mw`, and `increment_mw` fields. These describe the verified
+common GPU power settings in milliwatts. The default must be within the
+bounds and on the setting grid starting at the minimum.
 
 | Parquet column | Type | Meaning |
 | --- | --- | --- |
@@ -704,7 +704,10 @@ starting at the minimum.
 The enforced cap extends the physical row key. Each capped observation must
 share an execution identity and workload coordinate with a baseline row.
 When a pair records DCP, every row must record a positive DCP size that
-divides its TP size. Pairs may also omit the DCP column entirely.
+divides its TP size. Pairs may also omit the DCP column entirely. When DCP
+is recorded, reuse and legacy explicit checkpoints require every requested
+workload point to sit in at least one DCP group. Lookup selects one DCP
+identity, so points from different groups are not pooled.
 Only baselines populate the ordinary workload indexes. Capped observations
 are indexed by workload and enforced setting. Cached prefill and decode rows
 require real KV provenance.
