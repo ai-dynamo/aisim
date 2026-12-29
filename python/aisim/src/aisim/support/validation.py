@@ -162,10 +162,14 @@ def run_validation(args: argparse.Namespace) -> int:
         if request.fpm_profile is not None:
             request.profile_deployment().resources.require_memory()
         collection = json.loads((plan / "support-plan.json").read_text(encoding="utf-8"))
-    for relative in ("predict.yaml", "validation.json", "prediction"):
-        if (output / relative).is_symlink():
-            raise ValueError(f"refusing symlinked validation output {output / relative}")
     input_paths = (config_path, trace_path)
+    for relative in ("predict.yaml", "validation.json", "prediction"):
+        target = output / relative
+        if target.is_symlink():
+            raise ValueError(f"refusing symlinked validation output {target}")
+        # The validation files are written in place, so a distinct hard link also aliases the input.
+        if target.is_file() and any(target.samefile(source) for source in input_paths):
+            raise ValueError(f"validation output {target} would overwrite input file")
     prepare_output_directory(output, overwrite=args.overwrite, input_paths=input_paths)
     prepare_output_directory(output / "prediction", overwrite=args.overwrite, input_paths=input_paths)
     prediction_path = output / "predict.yaml"

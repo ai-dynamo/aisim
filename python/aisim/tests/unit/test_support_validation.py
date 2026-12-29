@@ -315,6 +315,26 @@ def test_validation_overwrite_preserves_input_symlinks(validation_case, flag, cl
     assert input_path.read_bytes() == before
 
 
+@pytest.mark.parametrize("flag", ["--trace", "--config"])
+@pytest.mark.parametrize("filename", ["predict.yaml", "validation.json"])
+def test_validation_overwrite_preserves_hardlinked_inputs(validation_case, flag, filename, capsys):
+    args, _request, _plan, _trace, output = validation_case
+    source = Path(args[args.index(flag) + 1])
+    before = source.read_bytes()
+    output.mkdir()
+    (output / filename).hardlink_to(source)
+    previous = output / "resource-plan.json"
+    previous.write_text("previous report")
+
+    with pytest.raises(SystemExit) as error:
+        cli.main([*args, "--overwrite"])
+
+    assert source.read_bytes() == before
+    assert previous.read_text() == "previous report"
+    assert error.value.code == 2
+    assert "would overwrite input file" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("failure", ["failed_request", "incomplete_play", "truncated_output", "zero_queries"])
 def test_validation_never_accepts_partial_replay(validation_case, monkeypatch, failure):
     args, _request, _plan, _trace, output = validation_case
