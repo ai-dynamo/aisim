@@ -13,6 +13,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+from aisim.compiler import prediction_to_replay_spec
 from aisim.config import CorePredictionConfig, CoreRecommendationConfig
 from aisim.config.common import load_config_with_text, split_config_sections
 from aisim.config.engine import (
@@ -576,6 +577,159 @@ def test_prediction_rejects_invalid_sglang_scheduler_selection_cost(value) -> No
     engine["workers"]["aggregated"] = {"scheduler": {"scheduler_select_time_ms": value}}
     with pytest.raises(ValidationError, match="scheduler_select_time_ms"):
         CorePredictionConfig.model_validate({"engine": engine})
+
+
+def _mamba_engine(**cache) -> dict:
+    engine = _engine()
+    engine["backend"] = "sglang"
+    engine["workers"]["aggregated"] = {
+        "kv_cache": {
+            "block_size": 64,
+            "capacity": {"type": "fixed", "blocks": 64},
+            "mamba_cache": {"max_states": 320},
+            **cache,
+        },
+        "timing": {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+    }
+    return engine
+
+
+def test_prediction_sglang_mamba_cache_round_trips_to_the_native_rank() -> None:
+    mamba = {
+        "max_states": 320,
+        "decode_checkpoint_interval": 262144,
+        "strategy": "extra_buffer_lazy",
+        "max_states_per_path": 2,
+        "max_host_states": 1227,
+    }
+    engine = _mamba_engine(
+        bytes_per_token=1024,
+        hicache={"num_host_blocks": 1024, "write_policy": "write_back"},
+        mamba_cache=mamba,
+    )
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    dumped = config.model_dump(mode="json")
+    assert dumped["engine"]["workers"]["aggregated"]["kv_cache"]["mamba_cache"] == {
+        "prefill_checkpoint_interval": 64,
+        **mamba,
+    }
+    assert CorePredictionConfig.model_validate(dumped) == config
+
+    args = prediction_to_replay_spec(config).backend_deployment.agg_engine_args
+    assert args["sglang"]["mamba_cache"] == {"prefill_checkpoint_interval": 64, **mamba}
+
+    # Unset options stay off the native rank, which applies SGLang's defaults.
+    plain = CorePredictionConfig.model_validate({"engine": _mamba_engine()})
+    args = prediction_to_replay_spec(plain).backend_deployment.agg_engine_args
+    assert args["sglang"]["mamba_cache"] == {
+        "max_states": 320,
+        "prefill_checkpoint_interval": 64,
+        "decode_checkpoint_interval": 256,
+        "strategy": "extra_buffer",
+    }
+    engine = _mamba_engine()
+    del engine["workers"]["aggregated"]["kv_cache"]["mamba_cache"]
+    absent = CorePredictionConfig.model_validate({"engine": engine})
+    assert "mamba_cache" not in prediction_to_replay_spec(absent).backend_deployment.agg_engine_args["sglang"]
+
+
+def test_documented_sglang_mamba_cache_example_validates_and_lowers(monkeypatch) -> None:
+    text = (Path(__file__).resolve().parents[1] / "docs/replay/engine/kv-cache.md").read_text(encoding="utf-8")
+    section = text.split("### SGLang hybrid prefix states", 1)[1]
+    example = yaml.safe_load(section.split("```yaml\n", 1)[1].split("```", 1)[0])
+    engine = {**_engine(), **example["engine"]}
+    worker = engine["workers"]["aggregated"]
+    worker["timing"] = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
+    worker["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 64}
+    prediction = CorePredictionConfig.model_validate({"engine": engine})
+    # Validate lowering without downloading the example's model metadata.
+    monkeypatch.setattr("aisim.compiler.estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 256)
+    sglang = prediction_to_replay_spec(prediction).backend_deployment.agg_engine_args["sglang"]
+    assert sglang["mamba_cache"] == {
+        "prefill_checkpoint_interval": 64,
+        "decode_checkpoint_interval": 256,
+        **example["engine"]["workers"]["aggregated"]["kv_cache"]["mamba_cache"],
+    }
+    assert sglang["hicache"]["write_policy"] == "write_back"
+
+
+@pytest.mark.parametrize(
+    "update, message",
+    [
+        ({"backend": "vllm"}, "mamba_cache requires backend=sglang"),
+        ({"prefix_caching": False}, "mamba_cache requires prefix_caching=true"),
+        ({"swa_prefix_tails": 1}, "mamba_cache does not support swa_prefix_tails"),
+        (
+            {"hicache": {"num_host_blocks": 64}, "bytes_per_token": 1024},
+            "max_host_states is required",
+        ),
+        (
+            {"mamba_cache": {"max_states": 320, "max_host_states": 64}},
+            "max_host_states is required",
+        ),
+        ({"mamba_cache": {}}, "max_states"),
+        ({"mamba_cache": {"max_states": 320, "strategy": "no_buffer"}}, "strategy"),
+        (
+            {"mamba_cache": {"max_states": 320, "max_states_per_path": 0}},
+            "max_states_per_path",
+        ),
+        ({"mamba_cache": {"max_states": 3}}, "must fit one request's 3 state slots"),
+        ({"mamba_cache": {"max_states": 2, "strategy": "extra_buffer_lazy"}}, "must fit one request's 2 state slots"),
+        (
+            {"block_size": 64, "mamba_cache": {"max_states": 320, "prefill_checkpoint_interval": 96}},
+            "prefill_checkpoint_interval must be a multiple of block_size",
+        ),
+        (
+            {"mamba_cache": {"max_states": 320, "decode_checkpoint_interval": 100}},
+            "decode_checkpoint_interval must be a multiple of prefill_checkpoint_interval",
+        ),
+    ],
+)
+def test_prediction_rejects_invalid_sglang_mamba_cache(update, message) -> None:
+    engine = _mamba_engine()
+    if "backend" in update:
+        engine["backend"] = update.pop("backend")
+    engine["workers"]["aggregated"]["kv_cache"].update(update)
+    with pytest.raises(ValidationError, match=message):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_sglang_mamba_cache_rejects_auto_swa_tails_before_replay(tmp_path) -> None:
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": ["DeepseekV4ForCausalLM"]}))
+    engine = {**_mamba_engine(), "model": str(tmp_path)}
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    with pytest.raises(ValueError, match="mamba_cache does not support swa_prefix_tails"):
+        prediction_to_replay_spec(config)
+
+    engine["workers"]["aggregated"]["kv_cache"]["swa_prefix_tails"] = None
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    args = prediction_to_replay_spec(config).backend_deployment.agg_engine_args
+    assert "mamba_cache" in args["sglang"] and "swa_prefix_tails" not in args["sglang"]
+
+
+def test_prediction_rejects_sglang_mamba_cache_on_a_disaggregated_worker() -> None:
+    engine = {**_engine(), "backend": "sglang", "mode": "disaggregated"}
+    engine["workers"] = {
+        "prefill": {"kv_cache": {"mamba_cache": {"max_states": 320}}},
+        "decode": {},
+    }
+    with pytest.raises(ValidationError, match="mamba_cache requires backend=sglang and mode=aggregated"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+@pytest.mark.parametrize("axis", ["attention_data", "prefill_context", "pipeline"])
+def test_prediction_rejects_sglang_mamba_cache_with_unsupported_parallelism(axis) -> None:
+    engine = _mamba_engine()
+    engine["workers"]["aggregated"]["parallelism"] = {axis: 2}
+    with pytest.raises(ValidationError, match=rf"mamba_cache requires .*{axis}=1"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_recommendation_rejects_sglang_mamba_cache() -> None:
+    engine = {**_engine(), "mode": "aggregated", "backend": "sglang"}
+    engine["workers"]["aggregated"]["kv_cache"] = {"mamba_cache": {"max_states": 16}}
+    with pytest.raises(ValidationError, match="mamba_cache currently supports prediction only"):
+        CoreRecommendationConfig.model_validate({"engine": engine, "optimization": {"target": "throughput"}})
 
 
 def test_prediction_sglang_scheduler_recv_interval_defaults_to_sglangs_one_and_round_trips() -> None:
@@ -2934,6 +3088,22 @@ def test_afd_prediction_rejects_sglang_overlap_output_release():
         },
     }
     with pytest.raises(ValidationError, match="overlap_output_release is unsupported for AFD"):
+        CorePredictionConfig.model_validate(raw)
+
+
+@pytest.mark.parametrize("mamba", [False, True])
+def test_afd_prediction_rejects_sglang_mamba_cache(mamba):
+    worker = {
+        "type": "afd",
+        "afd": {"n_a_nodes": 1, "n_f_nodes": 1, "tp_a": 1, "a_batch_size": 8},
+    }
+    if mamba:
+        worker["kv_cache"] = {"mamba_cache": {"max_states": 16}}
+    raw = {"engine": {**_engine(), "backend": "sglang", "workers": {"aggregated": worker}}}
+    if mamba:
+        with pytest.raises(ValidationError, match="AFD kv_cache.mamba_cache is unsupported"):
+            CorePredictionConfig.model_validate(raw)
+    else:
         CorePredictionConfig.model_validate(raw)
 
 
