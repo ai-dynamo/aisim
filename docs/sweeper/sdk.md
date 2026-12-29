@@ -365,6 +365,21 @@ its cells cannot represent. Custom timing and analytical encoder runs reject
 these model controls. AFD roles accept precision overrides, kernel selectors and
 MTP, while rejecting EPLB, redundant slots and nondefault `moe_backend`.
 
+`SearchSpace` also accepts five pinned SGLang controls. Setting a backend
+selector or enabling ReplaySSM requires `backend: [sglang]` alone and default
+timing in every language role. AFD, analytical encoders, whole-forward FPM
+interpolation and `fpm_profile` do not support these overrides.
+
+- For models with [Gated DeltaNet layers](../perf-model/configuration.md#linear-attention-kernel-lanes),
+  `linear_attention_prefill_backend`, `linear_attention_decode_backend` and
+  `linear_attention_verify_backend` each accept `triton` or `flashinfer`.
+  An omitted verify backend follows decode. `linear_attention_replayssm_spec`
+  (boolean, default `false`) enables ReplaySSM in place of the MTP verify
+  recurrence. Only Qwen3.8-Flash-Next prices these two verify controls.
+- `cuda_graph_backend_prefill` accepts `breakable`, `full` or `disabled`.
+  Leave it unset when the deployment's [prefill CUDA graph backend](../replay/engine/README.md#prefill-cuda-graph-backend)
+  is unknown. Only Qwen3.8-Flash-Next uses it to price prefill host overhead.
+
 `aic_nextn` is the compute-side MTP draft depth (0–16); zero disables MTP.
 For a positive depth, set `nextn_accepted`
 explicitly to the expected number of accepted draft tokens, between zero and
