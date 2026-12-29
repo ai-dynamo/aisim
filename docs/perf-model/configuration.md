@@ -311,9 +311,10 @@ three modes, deny permits only that estimator; allow tries the requested
 estimator first, then the remaining estimators in the same global priority
 order. Each native mode tries the ordered `systems_paths` before moving to
 another estimator.
-Omitted roots preserve configured SDK discovery (or the systems-path environment
-override when the SDK uses its default root, composed from the pinned op-latency
-dataset); an explicit `default` entry selects that default root.
+Omitted roots preserve SDK discovery and the systems-path environment override.
+An explicit `default` entry selects the default root. Unless a source is specified,
+the SDK resolves `ai-dynamo/aisim-data@main` online and uses the shipped
+op-latency revision offline.
 The resolved paths are shared by preflight, construction and capacity estimation.
 Selection occurs
 at construction; queries do not silently switch estimators on a data-domain error.
@@ -620,7 +621,7 @@ rejected; measured DCP profiles without `fpm_profile` retain their existing rout
 Profile/schema and precision conflicts fail before estimator fallback. Omitted precision fields are filled
 from the profile and preserved in the resolved canonical configuration.
 
-A published FPM library (`fpm/fpm_forward_perf.parquet`, schema `aic_fpm_forward_perf/v6` or `/v7`) may declare an
+A published FPM library (`fpm/fpm_forward_perf.parquet`, schema `aic_fpm_forward_perf/v6`, `/v7` or `/v8`) may declare an
 optional `resources` block in its `fpm_forward_perf.metadata.json` sidecar. The block uses the deployment
 `resources` schema (`runtime_memory`, `cache_layout`, `cache_groups`, `mamba_cache`, `max_num_tokens`,
 `max_batch_size`, `provenance`). When the data library loads an entry it resolves each deployment's resources as
@@ -635,7 +636,10 @@ otherwise the sidecar resources attach to no model.
 Schema 7 additionally requires the table's `model_config_sha256`, `execution_profile`, `engram_residency` and
 `input_modality` columns. Its sidecar must record the coordinate system and runtime identity; it is never
 reconstructed using the historical schema-6 recovery policy. The manifest schema and sidecar version must agree.
-Schema-8 libraries remain unsupported by this data-library route.
+Schema 8 keeps those requirements and adds a nullable DOUBLE `power_w` column. The Python data library
+supports the vLLM pair only: `measurement_policy` must be `dynamo_native_single_sample_power_window_v1`
+in the sidecar and every row. See [measured power](methods/whole-forward.md#measured-power-schema-8)
+for the power values and the broader native table contract.
 The selector and verified library identity must identify one distinct deployment. An absent or partial selector
 matching several deployments (for example, `tp: 1` matching both DEP4 and DEP8) leaves their resources pending.
 Supplying resources explicitly for one deployment does not disambiguate the sidecar evidence for the others.

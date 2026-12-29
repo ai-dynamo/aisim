@@ -5,6 +5,7 @@
 
 import hashlib
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import yaml
+from jsonschema import Draft202012Validator
 
 from aisim_core.data import check_dataset
 from aisim_core.data.loaders import OpLatencyLoader
@@ -25,12 +27,14 @@ from aisim_core.data.op_schema import (
     QUERY_VERSIONS_NAME,
     REUSE_MANIFEST_NAME,
     OpDeclaredReuseRow,
+    OpLatencyRow,
     OpQueryVersionsRow,
     OpReuseManifestRow,
     OpSourceMapRow,
     table_content_sha256,
 )
 from aisim_core.data.parquet import read_parquet, read_parquet_schema_id
+from aisim_core.data.schemas import render_snapshot
 
 pytestmark = pytest.mark.unit
 
@@ -277,3 +281,77 @@ def test_a_publication_with_count_free_reuse_groups_succeeds(tree, tmp_path):
     out = tmp_path / "published"
     _build(tree, out)
     assert (out / "data/op-latency/perf_data_reuse_manifest.parquet").is_file()
+
+
+def _op_artifact(path, table):
+    from aisim_core.data import Artifact
+
+    pq.write_table(table, path)
+    data = path.read_bytes()
+    return Artifact(
+        artifact_id="gemm",
+        path=path.name,
+        role="operation-table",
+        format="parquet",
+        schema=OP_TABLE_SCHEMA_ID,
+        sha256=hashlib.sha256(data).hexdigest(),
+        bytes=len(data),
+        rows=len(table),
+        runtime_path=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "columns,message",
+    [
+        ({}, None),
+        ({"power": [0.0, 612.5]}, None),
+        ({"power_limit": [0.0, 1000.0]}, None),
+        ({"power": [0.0, 612.5], "power_limit": [0.0, 1000.0]}, None),
+        ({"power": [100.0, None]}, "no nulls"),
+        ({"power_limit": pa.nulls(2, pa.float64())}, "no nulls"),
+        ({"power": [100.0, -1.0]}, "finite values >= 0"),
+        ({"power": [100.0, float("nan")]}, "finite values >= 0"),
+        ({"power_limit": [1000.0, float("inf")]}, "finite values >= 0"),
+        ({"power": pa.array([100, 200], type=pa.int64())}, "DOUBLE"),
+    ],
+)
+def test_op_table_power_columns_follow_the_contract(tmp_path, columns, message):
+    from aisim_core.data import _verify
+
+    path = tmp_path / "gemm_perf.parquet"
+    table = pa.table({"kernel_source": ["a", "b"], "latency": [0.1, 0.2], **columns})
+    artifact = _op_artifact(path, table)
+    if message is None:
+        assert _verify(tmp_path, artifact) == path
+    else:
+        with pytest.raises(ValueError, match=message):
+            _verify(tmp_path, artifact)
+
+
+@pytest.mark.parametrize("name", ["power", "power_limit"])
+def test_empty_op_power_column_still_requires_double(tmp_path, name):
+    from aisim_core.data import _verify
+
+    path = tmp_path / "gemm_perf.parquet"
+    table = pa.table({"kernel_source": pa.array([], pa.string()), name: pa.array([], pa.float64())})
+    assert _verify(tmp_path, _op_artifact(path, table)) == path
+    with pytest.raises(ValueError, match="DOUBLE"):
+        _verify(tmp_path, _op_artifact(path, table.set_column(1, name, pa.array([], pa.float32()))))
+
+
+@pytest.mark.parametrize("name", ["power", "power_limit"])
+def test_op_row_model_and_snapshot_allow_omission_but_not_null(name):
+    validator = Draft202012Validator(json.loads(render_snapshot(OP_TABLE_SCHEMA_ID)))
+    base = {"kernel_source": "x", "m": 3}
+    for document in (base, {**base, name: 0.0}, {**base, name: 612.5}):
+        validator.validate(document)
+        assert OpLatencyRow.model_validate(document).model_dump(exclude_unset=True) == document
+    for value in (None, -1.0, True, ""):
+        invalid = {**base, name: value}
+        assert not validator.is_valid(invalid)
+        with pytest.raises(ValueError, match=name):
+            OpLatencyRow.model_validate(invalid)
+    for value in (float("inf"), float("nan")):
+        with pytest.raises(ValueError, match=name):
+            OpLatencyRow.model_validate({**base, name: value})

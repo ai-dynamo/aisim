@@ -23,6 +23,7 @@ from aisim_core.data.fpm_checks import check_fpm_dataset, check_fpm_entry, check
 from aisim_core.data.fpm_library import (
     EVALUATION_ROLES,
     NATIVE_REQUIRED_COLUMNS,
+    POWER_WINDOW_POLICY,
     PREDICTION_ROLES,
     FpmContractError,
     FpmLibraryMetadata,
@@ -147,21 +148,28 @@ def make_entry(root: Path, profile: dict, *, resources=None, with_measurements=F
     sidecar = json.loads(source.with_suffix(".metadata.json").read_text())
     source.with_suffix(".metadata.json").unlink()
     parquet = directory / "fpm_forward_perf.parquet"
-    if version == 7:
+    if version in (7, 8):
         table = pq.read_table(parquet)
         for name, value in {
             "model_config_sha256": "",
             "execution_profile": "full",
             "engram_residency": "none",
             "input_modality": "text",
+            **({"measurement_policy": POWER_WINDOW_POLICY} if version == 8 else {}),
         }.items():
             values = pa.array([value] * len(table))
             if name in table.column_names:
                 table = table.set_column(table.column_names.index(name), name, values)
             else:
                 table = table.append_column(name, values)
+        if version == 8:
+            # The first row has no power: null is allowed, and every other row carries a measured value.
+            watts = pa.array([None] + [500.0 + i for i in range(len(table) - 1)], type=pa.float64())
+            table = table.append_column("power_w", watts)
         pq.write_table(table, parquet)
     sidecar["schema_version"] = version
+    if version == 8:
+        sidecar.update(measurement_policy=POWER_WINDOW_POLICY, coordinate_system="iteration_totals_balanced_v1")
     sidecar["parquet_sha256"] = _sha(parquet.read_bytes())
     sidecar["configuration_selector"] = {"tp": 4, "pp": 1, "dp": 1, "moe_tp": 4, "moe_ep": 1, "cp": 1}
     if resources is not None:
@@ -1230,11 +1238,190 @@ def test_library_schema_versions(tmp_path):
     )
     version7.write_text(json.dumps(document))
     assert read_library_metadata(version7)["schema_version"] == 7
-    for version in (8, 9):
-        with pytest.raises(FpmContractError, match=f"v{version} is not supported yet.*follow-up"):
+    version8 = sidecar(8)
+    document = json.loads(version8.read_text())
+    document.update(
+        coordinate_system="iteration_totals_balanced_v1",
+        measurement_policy=POWER_WINDOW_POLICY,
+        system="b200_sxm",
+        backend="vllm",
+        backend_version="0.34.0",
+    )
+    version8.write_text(json.dumps(document))
+    assert read_library_metadata(version8)["schema_version"] == 8
+    for change in (
+        {"measurement_policy": "dynamo_native_single_sample_v1"},
+        {"backend": "sglang"},
+        {"backend": "trtllm", "measurement_policy": "trtllm_observer_single_sample_power_window_v1"},
+        {"coordinate_system": None},
+    ):
+        broken = sidecar(8)
+        broken.write_text(json.dumps({**document, **change}))
+        with pytest.raises(FpmContractError, match="invalid FPM sidecar"):
+            read_library_metadata(broken)
+    for version in (9, 10):
+        with pytest.raises(FpmContractError, match=f"unsupported FPM library schema version {version}"):
             read_library_metadata(sidecar(version))
     with pytest.raises(FpmContractError, match="unsupported FPM library schema version 5"):
         read_library_metadata(sidecar(5))
+
+
+def _rewrite_v8_table(root, change):
+    parquet = root / ENTRY / "fpm/fpm_forward_perf.parquet"
+    pq.write_table(change(pq.read_table(parquet)), parquet)
+    sidecar = parquet.with_suffix(".metadata.json")
+    metadata = json.loads(sidecar.read_text())
+    metadata["parquet_sha256"] = _sha(parquet.read_bytes())
+    sidecar.write_text(json.dumps(metadata))
+    _refresh_prediction_manifest(root)
+
+
+@pytest.fixture
+def v8_entry(root):
+    """A prediction-only entry; dataset validation needs no private checkpoint configs."""
+    profile = {
+        "schema_version": 1,
+        "model": CONFIG["model"],
+        "model_revision": PROFILE_REVISION,
+        "architecture": "MiniMaxM2ForCausalLM",
+        "context_length": 4096,
+        "num_experts": 64,
+        "provenance": "Synthetic validation fixture.",
+        "deployments": [
+            {
+                "system": CONFIG["system"],
+                "backend": CONFIG["backend"],
+                "backend_version": CONFIG["backend_version"],
+                "tp": 4,
+                "dp": 1,
+                "moe_tp": 4,
+                "moe_ep": 1,
+                "gemm_quant_mode": "fp8_block",
+                "moe_quant_mode": "fp8_block",
+                "fmha_quant_mode": "bfloat16",
+                "comm_quant_mode": "half",
+                "kv_cache_dtype": "fp8",
+            }
+        ],
+    }
+    make_entry(root, profile, version=8)
+    manifest = json.loads((root / MANIFEST).read_text())
+    manifest["artifacts"] = [a for a in manifest["artifacts"] if a["role"] in PREDICTION_ROLES]
+    (root / MANIFEST).write_text(json.dumps(manifest))
+    return root
+
+
+def test_v8_power_library_validates_with_null_power(v8_entry):
+    assert check_fpm_entry(v8_entry, MANIFEST) == []
+
+
+def test_v8_power_row_model_and_snapshot(v8_entry):
+    schema_id = "aic_fpm_forward_perf/v8"
+    model = SCHEMA_MODELS[schema_id]
+    validator = Draft202012Validator(json.loads(render_snapshot(schema_id)))
+    rows = pq.read_table(v8_entry / ENTRY / "fpm/fpm_forward_perf.parquet").to_pylist()
+    for row in rows:
+        validator.validate(row)
+        assert model.model_validate(row).power_w == row["power_w"]
+    for change in ({"power_w": 0.0}, {"power_w": -1.0}, {"power_w": True}, {"backend": "trtllm"}):
+        invalid = {**rows[0], **change}
+        with pytest.raises(ValidationError):
+            validator.validate(invalid)
+        with pytest.raises(ValueError):
+            model.model_validate(invalid)
+    for value in (float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="power_w"):
+            model.model_validate({**rows[0], "power_w": value})
+
+
+@pytest.mark.parametrize("cataloged", [False, True])
+def test_data_validate_checks_v8_power_with_matching_digests(v8_entry, capsys, cataloged):
+    from aisim.main import main
+
+    root = v8_entry
+
+    def validate(watts, dtype):
+        _rewrite_v8_table(root, lambda t: _with_column(t, "power_w", pa.array([watts] * len(t), type=dtype)))
+        if cataloged:
+            _entry_catalog(root)
+        status = main(["data", "validate", str(root if cataloged else root / MANIFEST)])
+        report = json.loads(capsys.readouterr().out)
+        assert report["dataset_catalog_checked"] is cataloged
+        assert report["manifests"] == 1
+        return status, report
+
+    for watts in (500.0, None):
+        status, report = validate(watts, pa.float64())
+        assert status == 0 and report["ok"], report
+    for watts, dtype in ((0.0, pa.float64()), (500.0, pa.float32())):
+        status, report = validate(watts, dtype)
+        assert status == 1 and not report["ok"], report
+        (finding,) = report["findings"]
+        assert finding["check"] == "fpm" and finding["code"] == "library-power"
+        assert finding["path"] == MANIFEST and "power_w" in finding["message"]
+
+
+def test_data_validate_checks_v8_catalog_entry_with_nonstandard_filename(v8_entry, capsys):
+    from aisim.main import main
+
+    _rewrite_v8_table(v8_entry, lambda t: _with_column(t, "power_w", [-1.0] * len(t)))
+    path = f"{ENTRY}/profile-entry.json"
+    (v8_entry / MANIFEST).rename(v8_entry / path)
+    _entry_catalog(v8_entry, path)
+    status = main(["data", "validate", str(v8_entry)])
+    report = json.loads(capsys.readouterr().out)
+    assert status == 1 and not report["ok"] and report["manifests"] == 1, report
+    (finding,) = report["findings"]
+    assert finding["path"] == path and finding["code"] == "library-power"
+
+
+@pytest.mark.parametrize(
+    "change,code,text",
+    [
+        (lambda t: t.drop(["power_w"]), "library-columns", "power_w"),
+        (lambda t: t.drop(["measurement_policy"]), "library-columns", "measurement_policy"),
+        (lambda t: _with_column(t, "measurement_policy", [None] * len(t)), "library-power", "measurement_policy"),
+        (
+            lambda t: _with_column(t, "execution_profile", [None] * len(t)),
+            "library-execution-identity",
+            "execution_profile",
+        ),
+        (
+            lambda t: t.set_column(
+                t.column_names.index("power_w"), "power_w", pa.array([1.0] * len(t), type=pa.float32())
+            ),
+            "library-power",
+            "DOUBLE",
+        ),
+        (
+            lambda t: t.set_column(
+                t.column_names.index("power_w"), "power_w", pa.array([0.0] * len(t), type=pa.float64())
+            ),
+            "library-power",
+            "greater than 0",
+        ),
+        (
+            lambda t: t.set_column(
+                t.column_names.index("power_w"), "power_w", pa.array([float("nan")] * len(t), type=pa.float64())
+            ),
+            "library-power",
+            "finite",
+        ),
+        (
+            lambda t: t.set_column(
+                t.column_names.index("measurement_policy"),
+                "measurement_policy",
+                pa.array(["dynamo_native_single_sample_v1"] * len(t)),
+            ),
+            "library-power",
+            "measurement_policy",
+        ),
+    ],
+)
+def test_v8_library_rejects_a_broken_power_table(v8_entry, change, code, text):
+    _rewrite_v8_table(v8_entry, change)
+    findings = check_fpm_entry(v8_entry, MANIFEST)
+    assert any(f.code == code and text in f.message for f in findings), findings
 
 
 @pytest.mark.parametrize("missing", ["model_config_sha256", "execution_profile", "engram_residency", "input_modality"])
@@ -1749,7 +1936,7 @@ def test_entry_checks_report_roles_hashes_and_sidecar_agreement(root, profile):
         "missing-role"
     }
     assert check(lambda d: d["artifacts"][0].update(sha256="0" * 64)) == {"hash-mismatch"}
-    assert check(lambda d: d["artifacts"][0].update(schema="aic_fpm_forward_perf/v8")) == {
+    assert check(lambda d: d["artifacts"][0].update(schema="aic_fpm_forward_perf/v9")) == {
         "library-schema",
         "hash-mismatch",  # an unstamped table is accepted only under the supported schema id
     }
@@ -2515,8 +2702,9 @@ def test_stamp_exception_covers_only_the_supported_library_schema(tmp_path):
 
     assert _verify(tmp_path, artifact("aic_fpm_forward_perf/v6")) == path
     assert _verify(tmp_path, artifact("aic_fpm_forward_perf/v7")) == path
+    assert _verify(tmp_path, artifact("aic_fpm_forward_perf/v8")) == path
     with pytest.raises(ValueError, match="schema ID"):
-        _verify(tmp_path, artifact("aic_fpm_forward_perf/v8"))
+        _verify(tmp_path, artifact("aic_fpm_forward_perf/v9"))
 
 
 def test_topology_aliases_select_like_their_canonical_names():
@@ -5092,7 +5280,7 @@ def test_library_declaration_is_validated_before_the_format_branch(root, profile
     manifest = Manifest.model_validate_json((root / MANIFEST).read_bytes())
     library = next(a for a in manifest.artifacts if a.role == "fpm-library")
     assert _verify(root, library).is_file()
-    for update in ({"format": "json"}, {"rows": None}, {"artifact_schema": "aic_fpm_forward_perf/v8"}):
+    for update in ({"format": "json"}, {"rows": None}, {"artifact_schema": "aic_fpm_forward_perf/v9"}):
         with pytest.raises(ValueError, match="fpm-library|FPM library schema"):
             _verify(root, library.model_copy(update=update))
 
