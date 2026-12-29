@@ -112,6 +112,7 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
         "latency_ms": pa.types.is_float64,
     }
     try:
+        # This local pair uses the native replay schemas, including schema 8 for power measurements.
         metadata = json.loads(path.with_suffix(".metadata.json").read_text(encoding="utf-8"))
         if (
             not isinstance(metadata, dict)

@@ -225,16 +225,20 @@ def test_onboard_validation_reads_timing_table_under_partition_like_path(validat
     assert validation["context_extent"]["decode"]["max_request_context_tokens"] == 1024
 
 
-@pytest.mark.parametrize("variant", ["missing", "execution_profile", "model_path", "workload_kind", "null_digest"])
-def test_onboard_validation_uses_schema_7_timing_table(validation_case, variant):
+@pytest.mark.parametrize(
+    "variant", ["missing", "execution_profile", "model_path", "workload_kind", "null_digest", "power_window"]
+)
+def test_onboard_validation_uses_timing_table_schema(validation_case, variant):
     import pyarrow as pa
     import pyarrow.parquet as pq
+    from collector.fpm_forward.database import POWER_WINDOW_MEASUREMENT_POLICY
 
     args, _request, plan, _trace, output = validation_case
     path = plan / "systems/data/h200_sxm/vllm/0.25.1/fpm_forward_perf.parquet"
     metadata_path = path.with_suffix(".metadata.json")
     metadata = json.loads(metadata_path.read_text())
-    metadata["schema_version"] = 7
+    powered = variant == "power_window"
+    metadata["schema_version"] = 8 if powered else 7
     if variant != "missing":
         table = pq.ParquetFile(path).read()
         profile = pa.array(["full"] * table.num_rows)
@@ -246,7 +250,14 @@ def test_onboard_validation_uses_schema_7_timing_table(validation_case, variant)
             ("input_modality", pa.array(["text"] * table.num_rows)),
         ):
             table = table.append_column(name, column)
-        if variant != "null_digest":
+        if powered:
+            metadata["measurement_policy"] = POWER_WINDOW_MEASUREMENT_POLICY
+            table = table.append_column(
+                "measurement_policy", pa.array([POWER_WINDOW_MEASUREMENT_POLICY] * table.num_rows)
+            )
+            power = [250.0 if phase == "decode" else None for phase in table["workload_kind"].to_pylist()]
+            table = table.append_column("power_w", pa.array(power, type=pa.float64()))
+        elif variant != "null_digest":
             index = table.schema.get_field_index(variant)
             table = table.set_column(index, variant, table[index].dictionary_encode())
         pq.write_table(table, path)

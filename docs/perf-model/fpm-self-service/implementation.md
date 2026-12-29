@@ -1648,8 +1648,9 @@ evicts a chain. At a long-context prefill rate `R`, that is `(C + 2 * capacity) 
 initialized KV capacity. Estimate the formal point count from the formal sampling settings or a representative
 formal run. Allow about 2 seconds per formal point when measuring power.
 
-`validate-fpm` reports the longest
-one-request context that the published rows of the replayed cell measure (`context_extent`). That cell has the
+`validate-fpm` reads local timing tables with schema 6, 7, or 8. The native replay loader supports all three.
+Published FPM library staging supports schema 6 or 7. For the replayed cell, `context_extent` reports the longest
+context measured for one request. That cell has the
 system, backend, version and native identity of the profile deployment, including its execution suffix and DCP.
 If the profile deployment or its timing table is missing, the report records the extent as `unavailable`. The report
 also uses `unavailable` for an unreadable table, an invalid schema, or invalid latency values. The `reaches_context`
