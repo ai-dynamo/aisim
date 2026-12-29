@@ -13,6 +13,10 @@ fn default_verify_width() -> u32 {
     1
 }
 
+fn default_index_query_split() -> u32 {
+    1
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NvsaModuleOp {
     pub name: String,
@@ -35,6 +39,10 @@ pub struct NvsaModuleOp {
     pub sparse_kv_miss_rate: f64,
     #[serde(default)]
     pub sparse_kv_fetch_overlap: f64,
+    /// Ranks that split the indexer's query rows among them (vLLM's sequence-parallel indexer at
+    /// TP > 1); 1 when each rank scores every row.
+    #[serde(default = "default_index_query_split")]
+    pub index_query_split: u32,
 }
 
 impl NvsaModuleOp {
@@ -106,9 +114,20 @@ impl NvsaModuleOp {
         let attention_math = 4.0 * requests * query_key_pairs * heads;
         let mut ms = (attention_bytes / bw).max(attention_math / fmha_flops) * 1000.0;
         if total > topk {
-            let score_bytes = requests * total * idx + requests * q * idx_heads * 2.0;
+            // vLLM's ranks split the indexer's rows (sdsa/attention.py, sdsa/prefill.py): decode
+            // requests in shares of ceil(requests / split), prefill tiles in runs balanced by their
+            // keys. Each rank scores its share.
+            let split = self.index_query_split.max(1) as f64;
+            let scored = if split == 1.0 {
+                requests
+            } else if context {
+                requests / split
+            } else {
+                (requests / split).ceil()
+            };
+            let score_bytes = scored * total * idx + scored * q * idx_heads * 2.0;
             let score_math =
-                2.0 * requests * q * if context { prefix + seq * 0.5 } else { total } * idx_heads;
+                2.0 * scored * q * if context { prefix + seq * 0.5 } else { total } * idx_heads;
             let bf16_flops = quant_tc_flops(spec, GemmQuantMode::Bfloat16.mapping())?;
             ms += (score_bytes / bw).max(score_math / bf16_flops) * 1000.0;
         }
@@ -240,6 +259,7 @@ mod tests {
             sparse_kv_offload: false,
             sparse_kv_miss_rate: 0.0,
             sparse_kv_fetch_overlap: 0.0,
+            index_query_split: 1,
         }
     }
 
@@ -285,6 +305,41 @@ mod tests {
             past_topk < at_topk * 1.15,
             "at_topk={at_topk}, past_topk={past_topk}"
         );
+    }
+
+    #[test]
+    fn index_query_split_shares_only_the_indexer_scoring() {
+        let spec = energy_test_spec();
+        let sol = |split: u32, context: bool, batch: f64, seq: f64, prefix: f64| {
+            let mut op = op();
+            op.index_query_split = split;
+            op.core_sol_ms(&spec, context, batch, seq, prefix).unwrap()
+        };
+        // Within index_topk keys nothing is scored, so the split changes nothing.
+        assert_eq!(
+            sol(1, true, 1.0, 1024.0, 0.0),
+            sol(4, true, 1.0, 1024.0, 0.0)
+        );
+        assert_eq!(
+            sol(1, false, 8.0, 1024.0, 0.0),
+            sol(4, false, 8.0, 1024.0, 0.0)
+        );
+        // Prefill: A + S / split, so (A + S) - (A + S / 2) = 2 ((A + S / 2) - (A + S / 4)).
+        let (one, two, four) = (
+            sol(1, true, 1.0, 4096.0, 60000.0),
+            sol(2, true, 1.0, 4096.0, 60000.0),
+            sol(4, true, 1.0, 4096.0, 60000.0),
+        );
+        assert!(two < one);
+        assert!(((one - two) - 2.0 * (two - four)).abs() < 1e-9 * one);
+        // Decode: three requests over two ranks score two on the busier rank, over three ranks one.
+        let (one, two, three) = (
+            sol(1, false, 3.0, 65536.0, 0.0),
+            sol(2, false, 3.0, 65536.0, 0.0),
+            sol(3, false, 3.0, 65536.0, 0.0),
+        );
+        assert!(three < two && two < one);
+        assert!(((one - two) - (two - three)).abs() < 1e-9 * one);
     }
 
     #[test]

@@ -449,6 +449,8 @@ class NemotronShortcutModel(BaseModel):
                 sparse_kv_offload=self.config.sparse_kv_offload is not None,
                 sparse_kv_miss_rate=(self.config.sparse_kv_offload or {}).get("miss_rate", 0.0),
                 sparse_kv_fetch_overlap=(self.config.sparse_kv_offload or {}).get("fetch_overlap", 0.0),
+                # vLLM's indexer has one head, so its TP ranks split its rows instead (sdsa/attention.py).
+                index_query_split=tp if self._backend_name == "vllm" else 1,
             )
         )
         if self._backend_name == "vllm" and tp > 1:

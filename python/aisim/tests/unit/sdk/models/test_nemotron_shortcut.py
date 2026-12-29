@@ -1511,6 +1511,18 @@ def test_vllm_indexer_gathers_its_selections_at_tp_above_one(tmp_path, tp):
     assert gathers["context_attn_idx_ag"]._num_elements_per_token == 2 * (2048 + 1 / group + group * 2048 / 32)
 
 
+@pytest.mark.parametrize("tp", [1, 2])
+def test_vllm_nvsa_scores_its_share_of_the_indexer_rows(checkpoint, tmp_path, tp):
+    # vLLM's TP ranks split the one-head indexer's rows; TensorRT-LLM's ranks each score every row.
+    vllm = _vllm_model(_vllm_checkpoint(tmp_path / "vllm"), tp=tp, ep=tp, nextn=2)
+    trtllm = _trtllm_model(checkpoint, tp=tp, ep=tp, nextn=2)
+    for model, split in ((vllm, tp), (trtllm, 1)):
+        phases = (model.context_ops, model.generation_ops)
+        modules = [op for phase in phases for op in phase if op._name.endswith("_nvsa")]
+        assert modules
+        assert all(op._index_query_split == split for op in modules)
+
+
 def test_vllm_indexer_gather_takes_the_token_core_above_32_heads_and_for_nvfp4_kv(tmp_path):
     model = _vllm_model(_vllm_checkpoint(tmp_path / "wide", num_attention_heads=96), tp=2, ep=2)
     # 48 heads per rank: one token per group, its 2048 Top-K slots and its size, and no mask.

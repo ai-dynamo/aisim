@@ -2954,7 +2954,7 @@ macro_rules! nvsa_class {
             const _ENGINE_QUERY_SHAPE: &'static str = if $context { "context" } else { "generation" };
 
             #[new]
-            #[pyo3(signature = (name, scale_factor, architecture, num_heads, num_kv_heads, head_dim, index_n_heads, index_kv_heads, index_head_dim, index_topk, kv_cache_dtype, fmha_quant_mode, verify_width=1, sparse_kv_offload=false, sparse_kv_miss_rate=0.0, sparse_kv_fetch_overlap=0.0, seq_split=1))]
+            #[pyo3(signature = (name, scale_factor, architecture, num_heads, num_kv_heads, head_dim, index_n_heads, index_kv_heads, index_head_dim, index_topk, kv_cache_dtype, fmha_quant_mode, verify_width=1, sparse_kv_offload=false, sparse_kv_miss_rate=0.0, sparse_kv_fetch_overlap=0.0, index_query_split=1, seq_split=1))]
             #[allow(clippy::too_many_arguments)]
             fn new(
                 name: String, scale_factor: f64, architecture: String, num_heads: u32,
@@ -2962,7 +2962,7 @@ macro_rules! nvsa_class {
                 index_kv_heads: u32, index_head_dim: u32, index_topk: u32,
                 kv_cache_dtype: &Bound<'_, PyAny>, fmha_quant_mode: &Bound<'_, PyAny>,
                 verify_width: u32, sparse_kv_offload: bool, sparse_kv_miss_rate: f64,
-                sparse_kv_fetch_overlap: f64, seq_split: u32,
+                sparse_kv_fetch_overlap: f64, index_query_split: u32, seq_split: u32,
             ) -> PyResult<PyClassInitializer<Self>> {
                 cp_audit_gate($name, false, seq_split)?;
                 let inner = Op::$variant(crate::operators::NvsaModuleOp {
@@ -2970,6 +2970,7 @@ macro_rules! nvsa_class {
                     index_n_heads, index_kv_heads, index_head_dim, index_topk,
                     kv_cache_dtype: kv_quant(kv_cache_dtype)?, fmha_quant_mode: fmha_quant(fmha_quant_mode)?,
                     verify_width, sparse_kv_offload, sparse_kv_miss_rate, sparse_kv_fetch_overlap,
+                    index_query_split,
                 });
                 Ok(PyClassInitializer::from(PyOperation { inner }).add_subclass($class))
             }
@@ -2988,6 +2989,7 @@ macro_rules! nvsa_class {
                 kwargs.set_item("sparse_kv_offload", o.sparse_kv_offload)?;
                 kwargs.set_item("sparse_kv_miss_rate", o.sparse_kv_miss_rate)?;
                 kwargs.set_item("sparse_kv_fetch_overlap", o.sparse_kv_fetch_overlap)?;
+                kwargs.set_item("index_query_split", o.index_query_split)?;
                 Ok((args, kwargs))
             }
 
@@ -3015,6 +3017,8 @@ macro_rules! nvsa_class {
             fn sparse_kv_miss_rate(slf: PyRef<'_, Self>) -> PyResult<f64> { Ok(slf.as_super().nvsa()?.sparse_kv_miss_rate) }
             #[getter(_sparse_kv_fetch_overlap)]
             fn sparse_kv_fetch_overlap(slf: PyRef<'_, Self>) -> PyResult<f64> { Ok(slf.as_super().nvsa()?.sparse_kv_fetch_overlap) }
+            #[getter(_index_query_split)]
+            fn index_query_split(slf: PyRef<'_, Self>) -> PyResult<u32> { Ok(slf.as_super().nvsa()?.index_query_split) }
             #[getter(_kv_cache_dtype)]
             fn kv_cache_dtype<'py>(slf: PyRef<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
                 py_enum_member(py, "KVCacheQuantMode", slf.as_super().nvsa()?.kv_cache_dtype.name())

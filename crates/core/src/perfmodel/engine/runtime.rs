@@ -7119,6 +7119,7 @@ pub(crate) mod tests {
             sparse_kv_offload: false,
             sparse_kv_miss_rate: 0.0,
             sparse_kv_fetch_overlap: 0.0,
+            index_query_split: 1,
         };
         let ctx_op = Op::NvsaContext(nvsa.clone());
         let gen_op = Op::NvsaGeneration(nvsa);
@@ -7371,6 +7372,7 @@ pub(crate) mod tests {
             sparse_kv_offload: true,
             sparse_kv_miss_rate: 0.25,
             sparse_kv_fetch_overlap: 0.5,
+            index_query_split: 1,
         });
         cfg.database_mode = DatabaseMode::Sol;
         // Missing top-level engine.sparse_kv_offload is rejected.
@@ -7672,6 +7674,7 @@ pub(crate) mod tests {
             sparse_kv_offload: false,
             sparse_kv_miss_rate: 0.0,
             sparse_kv_fetch_overlap: 0.0,
+            index_query_split: 1,
         };
         let gemm = |name: &str| Op::Gemm(GemmOp::new(name, 4096, 4096, GemmQuantMode::Bfloat16));
         let moe = |name: &str| {
