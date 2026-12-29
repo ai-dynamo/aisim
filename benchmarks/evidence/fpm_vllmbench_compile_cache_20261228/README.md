@@ -73,7 +73,7 @@ times: `gpu_time` of the repeated launch against its source is 1.010 [0.940, 1.1
 and 101 points differ by more than the 5% that the gate allows. In an earlier pass of
 this flow, on files that differ only in the rule for `--device-ids` and Ray, the
 repeated launch read slower at every point, by 61% at the median, although it loaded the
-model too. The cause was not traced; the
+model too. The run directories of that pass were not kept and the cause was not traced; the
 [earlier record](../fpm_vllmbench_gpu_timing_20261210/README.md#the-host-during-these-runs)
 met long host-driven steps on this workstation as well. `onboard validate-collection`
 ended `failed` both times: `execution` and `point_validity` are `passed`,
