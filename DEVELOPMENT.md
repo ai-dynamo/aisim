@@ -18,7 +18,8 @@ git clone https://github.com/ai-dynamo/aisim
 cd aisim
 ```
 
-AISim loads measured operator tables from the pinned Hugging Face dataset.
+AISim loads [measured operator tables](docs/reference/cli.md#default-operation-data)
+from Hugging Face or a local dataset.
 Only the retained legacy `*.txt` performance assets and their compatibility
 tests require Git LFS. For that work, install Git LFS and run `git lfs pull`.
 

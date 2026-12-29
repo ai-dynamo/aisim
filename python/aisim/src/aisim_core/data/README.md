@@ -43,7 +43,7 @@ HF dataset ──fetch──▶ local cache ──loader──▶ predictor inpu
 | Regenerate or check schema snapshots | `python -m aisim_core.data.schemas --write` / `--check` |
 | Build the op-latency publish tree | `python python/aisim/tools/perf_database/op_latency_publish.py --help` |
 | Validate a PR candidate (CI only) | `python -m aisim_core.data.validate --help` |
-| Pin a predictor to a dataset | `AISIM_DATASET=<repo>@<full SHA>`, or `AISIM_DATA_LOCAL=<dir>`; `AISIM_DATA_CATEGORIES` (default `fpm`) |
+| Pin a predictor to a dataset | `AISIM_DATASET=<repo>@<full SHA>`, or `AISIM_DATA_LOCAL=<dir>`; `AISIM_DATA_CATEGORIES` (default `op-latency`) |
 
 Other environment variables: `AISIM_DATA_CONFIGURATION`, `AISIM_DATA_MAX_BYTES`, `AISIM_DATA_OFFLINE`, `AISIM_DATA_CACHE`.
 

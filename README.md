@@ -74,12 +74,12 @@ aisim --help
 
 ### Default operation data
 
-Since 0.15.0, AISim downloads the default operation database from [`ai-dynamo/aisim-data`](https://huggingface.co/datasets/ai-dynamo/aisim-data) on first use. It selects the revision pinned in the release, verifies file hashes and caches the results. The wheel still includes separate [DeepSeek V4.1 operator profiles](python/aisim/src/aisim_core/systems/profiles/dsv41/README.md).
+By default, AISim resolves [`ai-dynamo/aisim-data@main`](https://huggingface.co/datasets/ai-dynamo/aisim-data) to one commit per online process. It verifies file hashes and caches the results by commit. Offline runs without a configured source use the release's shipped revision from the cache. Set `AISIM_DATASET=<repo>@<full SHA>` to select a specific revision. The wheel still includes separate [DeepSeek V4.1 operator profiles](python/aisim/src/aisim_core/systems/profiles/dsv41/README.md).
 
 If your code read `aisim_core/systems/data` inside the installed package, use `--systems-paths`, `AICONFIGURATOR_SYSTEMS_PATH` or a composed root instead.
 
 The first prediction downloads about 241 MiB of operation data and needs network
-access. Later runs reuse the cache. Use a [Hugging Face token](#hugging-face-token) to avoid rate
+access. Later runs reuse the cache if the revision is unchanged. Use a [Hugging Face token](#hugging-face-token) to avoid rate
 limits. Choose when the data arrives:
 
 | Command | Effect |
@@ -92,8 +92,9 @@ limits. Choose when the data arrives:
 | `aisim data status` | Show the pin, cache path and size, saved choice and cached files. |
 | `aisim data clear` | Remove the cache and the saved choice. |
 
-For an offline or air-gapped host, prefetch once while connected, copy the cache
-directory, then run with `AISIM_DATA_OFFLINE=1 AISIM_DATA_CACHE=<copy>`. The cache holds
+For an offline or air-gapped host, prefetch once while connected and copy the cache
+directory. Set `AISIM_DATASET=ai-dynamo/aisim-data@<full SHA>` to the cached commit
+and run with `AISIM_DATA_OFFLINE=1 AISIM_DATA_CACHE=<copy>`. The cache holds
 the operation data and the Hugging Face model configs. Roots you
 supply with `--systems-paths` or `AICONFIGURATOR_SYSTEMS_PATH` never download
 anything. The [CLI reference](docs/reference/cli.md#default-operation-data) lists
@@ -531,8 +532,8 @@ After pulling native Rust changes, rebuild the editable installation with
 `uv pip install --reinstall-package aisim -e ./python/aisim`.
 Run the command in the environment that owns your `aisim` executable.
 
-Normal builds do not require Git LFS. AISim downloads operation tables
-from the pinned Hugging Face dataset on first use, including the
+Normal builds do not require Git LFS. AISim uses [the default operation data](#default-operation-data)
+from Hugging Face `main` online or the cached release revision offline, including the
 [DeepSeek-V4.1 SILICON profiles](python/aisim/src/aisim_core/systems/profiles/dsv41/README.md)
 for B300 and GB300. Select the matching profile for each prediction.
 
