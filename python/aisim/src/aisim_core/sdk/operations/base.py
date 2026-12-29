@@ -169,9 +169,9 @@ def resolve_op_data_path(system_data_root: str, backend: str, version: str, op_f
     their missing-file semantics.
 
     Raises ``RetiredPerfDataLayoutError`` when the operation table does exist
-    in the backend-first directory, or when any family directory for the
-    requested backend/version carries a retired marker file, even without
-    the requested table.
+    in the backend-first directory, when the FPM directory carries a
+    retired marker, or when any family directory for the requested
+    backend/version carries one, even without the requested table.
     """
     op_filename = str(op_filename)
     try:
@@ -193,7 +193,9 @@ def resolve_op_data_path(system_data_root: str, backend: str, version: str, op_f
             return candidate
     backend_first_dir = os.path.join(system_data_root, backend, version)
     backend_first = _resolve_perf_data_path(os.path.join(backend_first_dir, op_filename))
-    if op_filename != _FPM_FORWARD_FILENAME and os.path.isfile(backend_first):
+    if op_filename == _FPM_FORWARD_FILENAME:
+        _reject_retired_markers(backend_first_dir)
+    elif os.path.isfile(backend_first):
         raise _retired_layout_error(backend_first_dir, system_data_root, backend)
     return backend_first
 

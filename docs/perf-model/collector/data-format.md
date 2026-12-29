@@ -39,7 +39,7 @@ python/aisim/src/aisim_core/systems/data/
     reuse.yaml                  # only when reuse is declared
 ```
 
-Operation tables are read only from `<system>/<family>/<backend>/<version>/`. From a
+The SDK reads operation tables only from `<system>/<family>/<backend>/<version>/`. From a
 `<system>/<backend>/<version>/` directory only the whole-forward FPM table
 (`fpm_forward_perf.parquet`, with its metadata) is read. AISim 0.15.0 is the last release
 that reads operation tables (`<table>_perf.parquet`, `<table>_perf.txt`) and their
@@ -48,10 +48,10 @@ that reads the `INCOMPLETE.txt` and `SHARED_LAYER_REUSE.txt` marker files. A dat
 still has one of these fails with an error that names the directory; it is not read and not
 skipped, so another root or version cannot answer in its place.
 
-The Python SDK raises `RetiredPerfDataLayoutError` (a `ValueError` subclass). Rust reports
-`InvalidPerfData`, which stops estimator fallback. Python callers of the Rust bindings,
-such as `RustForwardPassPerfModel.best_available`, receive a plain `ValueError` with the
-directory and migration instructions.
+The Python SDK and the native source report raise `RetiredPerfDataLayoutError`
+(a `ValueError` subclass). Rust reports `InvalidPerfData`, which stops estimator
+fallback. `RustForwardPassPerfModel.best_available` exposes that error to Python
+as a plain `ValueError` with the directory and migration instructions.
 
 FPM publication checks all backend-first versions of the selected serving backend for
 operation data and retired markers. It checks family directories for retired markers
@@ -59,6 +59,15 @@ at the requested backend and version. This also applies to an explicit `--fpm-da
 Only the curated root requires a family with complete measurements. Publication does not
 validate the whole root: version discovery can reject markers at other versions, and the
 SDK checks communication data under `nccl` and `oneccl` separately.
+
+The prediction regression grid's directory scan and the chart tool's changed-file
+filter still recognize backend-first paths. Both skip directories with a partial
+table in `collection_meta.yaml`. Only when that file is absent does `INCOMPLETE.txt`
+cause them to skip a directory. `SHARED_LAYER_REUSE.txt` alone does not mark a
+directory partial. The grid also omits directories containing only metadata.
+Discovery is not runtime validation: `--versions all` can list a version that the
+SDK rejects. The grid's default `--versions latest` also consults the SDK and can
+fail during version selection. Migrate the root before replay.
 
 ### Migrating an old data root
 

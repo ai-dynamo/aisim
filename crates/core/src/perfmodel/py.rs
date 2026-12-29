@@ -1133,7 +1133,8 @@ fn table_view_attributes() -> Vec<(String, Vec<String>)> {
 /// caller-supplied-primary contract; `None` resolves it internally. Strict
 /// failures (malformed sidecar metadata with `strict=true`) raise
 /// `ValueError` with the resolver's message, mirroring the retired Python
-/// `_parse_reuse_yaml` / `_version_dir_state` errors.
+/// `_parse_reuse_yaml` / `_version_dir_state` errors. Retired layouts raise
+/// `RetiredPerfDataLayoutError` so compilation cannot treat them as model misses.
 #[pyfunction]
 #[pyo3(signature = (systems_root, system_data_root, backend, version, op_file_basename, primary_path=None, enable_shared_layer=true, strict=false))]
 #[allow(clippy::too_many_arguments)]
@@ -1156,15 +1157,26 @@ fn resolve_op_sources_report_json(
         enable_shared_layer,
         strict,
     };
-    let report = py
-        .detach(|| {
-            crate::perf_database::resolve_one(
-                &ctx,
-                op_file_basename,
-                primary_path.map(std::path::Path::new),
-            )
-        })
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let report = match py.detach(|| {
+        crate::perf_database::resolve_one(
+            &ctx,
+            op_file_basename,
+            primary_path.map(std::path::Path::new),
+        )
+    }) {
+        Ok(report) => report,
+        Err(AicError::InvalidPerfData(message)) => {
+            let kind = py
+                .import("aisim_core.sdk.operations.base")
+                .and_then(|module| module.getattr("RetiredPerfDataLayoutError"))
+                .and_then(|class| Ok(class.cast_into::<PyType>()?));
+            return Err(match kind {
+                Ok(kind) => PyErr::from_type(kind, message),
+                Err(_) => PyValueError::new_err(message),
+            });
+        }
+        Err(error) => return Err(PyValueError::new_err(error.to_string())),
+    };
     serde_json::to_string(&report).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
@@ -3086,6 +3098,51 @@ mod tests {
                 if message.starts_with("compile_engine: UnlistedQueryVersionError:")),
             "{other}"
         );
+    }
+
+    #[test]
+    fn compile_engine_rejects_retired_sibling_during_attention_probe() {
+        py_init();
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let model = repo.join("tests/e2e/configs/unified_cli/fixtures/tiny-model");
+        let root = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            repo.join("python/aisim/src/aisim_core/systems/h100_sxm.yaml"),
+            root.path().join("h100_sxm.yaml"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("query_versions.yaml"),
+            "defaults:\n  vllm:\n    current: 0.32.0\n",
+        )
+        .unwrap();
+        let backend = root.path().join("data/h100_sxm/gemm/vllm");
+        for version in ["0.32.0", "0.19.0"] {
+            let dir = backend.join(version);
+            std::fs::create_dir_all(&dir).unwrap();
+            // The source report runs before the probe reads any parquet rows.
+            std::fs::write(dir.join("gemm_perf.parquet"), "").unwrap();
+        }
+        std::fs::write(backend.join("0.19.0/INCOMPLETE.txt"), "").unwrap();
+
+        for lane in [None, Some("default"), Some("flashinfer")] {
+            let mut builder =
+                AicEngineBuilder::new(model.to_str().unwrap(), "h100_sxm", BackendKind::Vllm)
+                    .systems_path(root.path().to_str().unwrap())
+                    .backend_version("current")
+                    .shared_layer(true);
+            if let Some(name) = lane {
+                builder = builder.attention_backend(name);
+            }
+            let error =
+                compile_engine_from_request(builder.request, None).expect_err("retired sibling");
+            assert!(
+                matches!(&error, AicError::InvalidPerfData(message)
+                    if message.starts_with("compile_engine: RetiredPerfDataLayoutError:")
+                        && message.contains("0.19.0") && message.contains("INCOMPLETE.txt")),
+                "attention backend {lane:?}: {error}"
+            );
+        }
     }
 
     /// Hand-built context op list against the b200_sxm/vllm/0.24.0 perf tables.

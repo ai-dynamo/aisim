@@ -85,6 +85,16 @@ def test_version_dirs_excludes_marker_only_and_incomplete(data_root):
     assert versions == ["0.19.0"]
 
 
+@pytest.mark.parametrize("status, expected", [("complete", ["0.19.0"]), ("partial", [])])
+def test_grid_uses_collection_status_before_legacy_marker(data_root, status, expected):
+    version = data_root / "b200_sxm/gemm/vllm/0.19.0"
+    _touch(version, "gemm_perf.parquet")
+    _touch(version, "INCOMPLETE.txt")
+    (version / "collection_meta.yaml").write_text(f"tables:\n  gemm_perf:\n    status: {status}\n")
+
+    assert grid._version_dirs("b200_sxm", "vllm") == expected
+
+
 def test_enumerate_combos_finds_family_layout_combos(data_root, monkeypatch):
     systems_root = data_root.parent
     _make_system_yaml(systems_root, "b200_sxm")

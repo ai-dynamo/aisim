@@ -31,7 +31,7 @@ from aisim_core.sdk.attention_lanes import (
     resolve_attention_override_lanes,
     split_attention_lane_tiers,
 )
-from aisim_core.sdk.operations.base import OpShellKit
+from aisim_core.sdk.operations.base import OpShellKit, RetiredPerfDataLayoutError
 
 if TYPE_CHECKING:
     from aisim_core.sdk.perf_database import PerfDatabase
@@ -206,7 +206,8 @@ def resolved_lane_order_for_op(
 
     An explicit named *override* is user intent: unsupported pairs and
     unexpected resolver/density failures both propagate rather than silently
-    discarding it. Unset and literal ``"default"`` paths may safely degrade to
+    discarding it. A retired data layout is an error for every lane. For other
+    probe failures, unset and literal ``"default"`` paths may degrade to
     ``["default"]``, with a WARNING so the fallback remains observable.
     """
     if database is None:
@@ -237,7 +238,7 @@ def resolved_lane_order_for_op(
                 )
         primary_density = fetch_attention_lane_density(database, table_attr, shared_layer=False)
         return list(_source_tiered_lane_walk_order(density, primary_density, order, override_lanes))
-    except UnsupportedAttentionBackendError:
+    except (UnsupportedAttentionBackendError, RetiredPerfDataLayoutError):
         raise
     except Exception:
         if override not in (None, "default"):

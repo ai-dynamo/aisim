@@ -166,6 +166,27 @@ def test_fpm_backend_first_layout_is_discovered(systems_root, family_op):
     )
 
 
+@pytest.mark.parametrize(
+    ("marker", "replacement"),
+    [("INCOMPLETE.txt", "collection_meta.yaml"), ("SHARED_LAYER_REUSE.txt", "reuse.yaml")],
+)
+@pytest.mark.parametrize("with_replacement", [False, True])
+@pytest.mark.parametrize("with_fpm", [False, True])
+def test_fpm_path_rejects_a_retired_marker(systems_root, marker, replacement, with_replacement, with_fpm):
+    root = systems_root / "data/h200_sxm"
+    version = root / "vllm/0.29.0"
+    filename = "fpm_forward_perf.parquet"
+    assert resolve_op_data_path(str(root), "vllm", "0.29.0", filename) == str(version / filename)
+    if with_fpm:
+        _write(version, filename)
+    _write(version, marker, b"")
+    if with_replacement:
+        _write(version, replacement, b"{}")
+    with pytest.raises(RetiredPerfDataLayoutError) as excinfo:
+        resolve_op_data_path(str(root), "vllm", "0.29.0", filename)
+    assert f"{version}: {marker} is a retired marker file" in str(excinfo.value)
+
+
 @pytest.mark.parametrize("other_file", ["notes.txt", "summary.parquet", "fpm_forward_perf.metadata.json"])
 def test_files_the_retired_layout_never_read_are_not_operation_data(systems_root, other_file):
     """Only an operation table, a sidecar or a marker file makes a
