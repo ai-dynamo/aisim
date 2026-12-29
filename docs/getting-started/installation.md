@@ -167,8 +167,9 @@ the equivalent compiler and linker tools. The workspace uses Rust edition
 [build action](../../.github/actions/build-platform-wheel/action.yml) for CI's
 toolchain choices and [DEVELOPMENT.md](../../DEVELOPMENT.md) for validation.
 
-AISim fetches [measured operator tables](../reference/cli.md#default-operation-data)
-from the pinned Hugging Face dataset on first use. After an upgrade,
+By default, AISim resolves [measured operator tables](../reference/cli.md#default-operation-data)
+from `ai-dynamo/aisim-data@main` once per process online. Offline, it uses the
+shipped revision from the cache unless you select another source. After an upgrade,
 `aisim init --all` can reuse a previously saved dataset revision. To cache
 the current release's DeepSeek V4.1 profiles before going offline, follow the
 [profile warm-up instructions](../../python/aisim/src/aisim_core/systems/profiles/dsv41/README.md)
