@@ -263,6 +263,45 @@ fn test_trace_validate_rejects_programmatic_output_token_length_mismatch() {
 }
 
 #[test]
+fn anonymous_mooncake_rows_remain_independent_of_explicit_session_names() {
+    let row = |timestamp, session| {
+        serde_json::json!({
+            "session_id": session, "timestamp": timestamp, "output_length": 1, "hash_ids": [1]
+        })
+    };
+    let file = write_trace(&[
+        row(0, None),
+        row(100, Some("request_1")),
+        row(200, Some("request_1_")),
+        row(300, Some("request_1")),
+        row(400, Some("request_6")),
+        row(500, None),
+    ]);
+    let trace = Trace::from_mooncake(file.path(), 4).unwrap();
+    let sessions = trace
+        .sessions
+        .iter()
+        .map(|s| {
+            (
+                s.session_id.as_str(),
+                s.turns.len(),
+                s.first_arrival_timestamp_ms,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sessions,
+        vec![
+            ("request_1__", 1, Some(0.0)),
+            ("request_1", 2, Some(100.0)),
+            ("request_1_", 1, Some(200.0)),
+            ("request_6", 1, Some(400.0)),
+            ("request_6_", 1, Some(500.0)),
+        ]
+    );
+}
+
+#[test]
 fn test_from_mooncake_multi_turn_uses_session_id_and_delay() {
     let file = write_trace(&[
         serde_json::json!({
@@ -345,6 +384,55 @@ fn compatible_agentic_loader_preserves_legacy_rows_and_independent_plays() {
     assert_eq!(trace.node_count(), 3);
     assert_eq!(trace.play_count(), 2);
     assert_eq!(trace.nodes()[1].dependencies()[0].delay_ms, 16.0);
+}
+
+#[test]
+fn agentic_ignore_delays_zeroes_clock_without_erasing_dependencies() {
+    let file = write_agentic_trace(&[
+        serde_json::json!({
+            "request_id": "root", "play_id": "play", "session_id": "session",
+            "model": "m", "input_length": 4, "output_length": 1, "hash_ids": [1],
+            "not_before_ms": 100.0, "dependencies": []
+        }),
+        serde_json::json!({
+            "request_id": "child", "play_id": "play", "session_id": "session",
+            "model": "m", "input_length": 4, "output_length": 1, "hash_ids": [2],
+            "not_before_ms": 150.0,
+            "dependencies": [{"request_id": "root", "relation": "sequence", "trigger": "completion", "delay_ms": 25.0}]
+        }),
+    ]);
+    let graph = load_agentic_mooncake(file.path(), 4).unwrap();
+    let graph = graph.normalize_starts();
+    let timed_digest = graph.graph_digest.clone();
+    let graph = graph.ignore_delays().unwrap();
+    assert_ne!(graph.graph_digest, timed_digest);
+    assert!(graph.nodes().iter().all(|node| node.not_before_ms() == 0.0));
+    let child = graph
+        .nodes()
+        .iter()
+        .find(|node| node.request_id() == "child")
+        .unwrap();
+    assert_eq!(child.dependencies().len(), 1);
+    assert_eq!(child.dependencies()[0].request_id, "root");
+    assert_eq!(
+        child.dependencies()[0].trigger,
+        AgenticDependencyTrigger::Completion
+    );
+    assert_eq!(child.dependencies()[0].delay_ms, 0.0);
+
+    let mut driver = WorkloadDriver::new_agentic_trace(graph, 4).unwrap();
+    assert_eq!(driver.next_ready_time_ms(), Some(0.0));
+    let root = driver.pop_ready(0.0, usize::MAX);
+    assert_eq!(root.len(), 1);
+    assert_eq!(root[0].authored_request_id.as_deref(), Some("root"));
+    assert!(driver.next_ready_time_ms().is_none());
+    driver.on_complete(root[0].request_uuid, 0.0).unwrap();
+    assert_eq!(driver.next_ready_time_ms(), Some(0.0));
+    let child = driver.pop_ready(0.0, usize::MAX);
+    assert_eq!(child.len(), 1);
+    assert_eq!(child[0].authored_request_id.as_deref(), Some("child"));
+    driver.on_complete(child[0].request_uuid, 0.0).unwrap();
+    assert!(driver.is_drained());
 }
 
 #[test]

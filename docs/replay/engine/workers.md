@@ -56,14 +56,15 @@ engine:
 | `workers.<role>.scheduler.max_batched_tokens` | `8192` | Prefill and aggregated: `{choices: [8192, 16384, 32768]}`; decode: fixed | Positive. Token budget for one scheduler pass: per attention-DP rank on vLLM, the worker's launch value on SGLang. Also the per-rank SGLang prefill ceiling when an explicit chunk is set. See [SGLang note](#batch-limits). |
 | `workers.<role>.scheduler.chunked_prefill_size` | Unset (backend default) | Fixed, choices, or integer range | SGLang only. Positive worker-wide prefill chunk budget, divided by `attention_data` inside replay. See [Batch limits](#batch-limits). |
 | `workers.<role>.scheduler.max_sequences` | `256`; `1` for `prefill` | Prefill: `{choices: [1, 2, 4, 8, 16, 32, 64, 128, 256]}`; others: `{choices: [256, 512, 1024]}` | Positive. Maximum running requests on one attention-DP rank. |
-| `workers.<role>.scheduler.prefill_schedule_interval` | `1` | predict only | vLLM only. See [vLLM prefill schedule interval](#vllm-prefill-schedule-interval). |
-| `workers.<role>.scheduler.prefill_decode_interval` | `0` | predict only | SGLang only. See [SGLang prefill/decode interval](#sglang-prefilldecode-interval). |
+| `workers.<role>.scheduler.prefill_schedule_interval` | `1` | `{choices: [1, 8]}` for aggregated attention DP > 1 | vLLM only. See [vLLM prefill schedule interval](#vllm-prefill-schedule-interval). |
+| `workers.<role>.scheduler.prefill_decode_interval` | `0` | `{choices: [0, 8]}` for aggregated attention DP > 1 | SGLang only. See [SGLang prefill/decode interval](#sglang-prefilldecode-interval). |
 | `workers.<role>.scheduler.scheduler_select_time_ms` | `0` | predict only | A positive cost requires the built-in engine, `backend: sglang`, `host_loop: false`, and no AFD on the worker. See [SGLang batch-selection cost](#sglang-batch-selection-cost). |
 | `workers.decode.scheduler.load_balance_method` | `round_robin` | predict only | SGLang PD decode only (`--load-balance-method`). `total_tokens` places a request on the attention-DP rank with the smallest scheduler token budget; `round_robin` takes ranks in turn. |
 | `workers.aggregated.scheduler.load_balance_method` | `round_robin` | predict only | `round_robin`, `total_tokens`, or `trtllm_adp` (`backend: trtllm` only). `trtllm_adp` places a request on the attention-DP rank TensorRT-LLM's default attention-DP router picks. See [TensorRT-LLM attention-DP routing](#trtllm-adp-routing). |
-| `workers.<role>.scheduler.session_affinity` | `false` | predict only | Boolean; `--stack engine`. Every request of a session goes to the worker and attention-DP rank that served the session's first request. In disaggregated mode set the same value on `prefill` and `decode`. See [Session affinity](#session-affinity). |
+| `workers.<role>.scheduler.session_affinity` | `false` | predict and fixed in recommend | Keep each session on its first worker and attention-DP rank. See [Session affinity](#session-affinity). |
 | `workers.<role>.scheduler.async_scheduling` | vLLM: on except with ngram drafts or MTP + G2 without a recurrent state cache. TensorRT-LLM: on for aggregated and decode workers, off for prefill workers. | predict only | Boolean for [vLLM async scheduling](#vllm-async-scheduling) and [TensorRT-LLM overlap scheduling](#tensorrt-llm-overlap-scheduler). |
 | `workers.aggregated.scheduler.launch` | Unset | predict only | vLLM only, with async scheduling, on one-GPU workers (`tensor`, `pipeline`, `attention_data` and `prefill_context` of 1) and `--stack engine`. `{decode_ms, piecewise_ms, eager_ms, max_cudagraph_capture_size, eager_queue_fraction}`: CPU launch costs measured on the deployment. Outputs leave once the next pass is launched, and an arrival joins the first pass decided after it. With an `offloading_v0_32` or `simple_cpu_v0_32` CPU tier, a finished load waits for vLLM Model Runner V2 to check the connector; V1 CPU-tier timing is not covered. See [CPU-tier loads](#vllm-cpu-tier-loads) and [vLLM pass launch](#vllm-pass-launch). |
+| `workers.aggregated.scheduler.attention_dp_balance` | Unset | predict only | Aggregated TensorRT-LLM only. `{timeout_iters: 50, batching_wait_iters: 0}` by default when the block is present. Balances context prefills across attention-DP ranks. See [TensorRT-LLM attention-DP context balancing](#trtllm-adp-context-balancing). |
 | `workers.{aggregated,prefill}.host_loop` | `false` | fixed | SGLang only; `aggregated` in aggregated mode, `prefill` in disaggregated mode. Each pass is one overlap-scheduler iteration. Implied by `frontend` and `host_profile`. See [SGLang host loop, frontend and vision](#sglang-host-loop-frontend-and-vision). |
 | `workers.{aggregated,prefill}.frontend` | Unset | fixed | Ordered `stages`, each `{workers, service_ms, concurrency_scale}`, plus optional `measured_for` (model, frontend, feature transport and image shape the stages were measured on). Exclusive with `host_profile`. Unset together with `host_profile`, a worker with images encodes them on the GPU and prices no frontend stage, so its TTFT starts at the scheduler. |
 | `workers.{aggregated,prefill}.host_profile` | Unset | fixed | `{path, frontend}` with `frontend` `python` (SGLang's default HTTP server with its `TokenizerManager`) or `rust` (the embedded Rust server, `SGLANG_RUST_SERVER=1`, whose Rust extensions are built from an SGLang source tree). Frontend stages from a host cost table written by `python -m aisim.vl.collect`; a relative `path` resolves against the working directory of `collect` and `predict` alike. The table describes SGLang's CPU image-processor path (`--image-processor-backend pil`); SGLang 0.5.19's default `auto` on a GPU host runs the fast torchvision processor on the serving GPU, which is not priced, so a deployment matches its table only when launched with that flag. No table is read or measured unless this field is set. Unavailable on a monolithic prefill companion of an AFD role. |
@@ -211,6 +212,11 @@ run: there is no TTL, and a pinned session stays on its rank when that rank is
 busier than the others. Requests without a session id are placed as before,
 and plain `synthetic` traffic, where every request is its own session, ignores
 the field.
+
+`recommend` keeps the affinity setting fixed for all candidates of each
+topology. Aggregated and disaggregated candidates can use different values.
+`predict` and `recommend` reject affinity on AFD workers. The runner must
+advertise session affinity support for the selected topologies.
 
 Turn it on for multi-turn traffic served by more than one cache, such as a
 [Weka trace](../workloads.md) on several workers or ranks, where each agent
@@ -418,6 +424,10 @@ release, so waiting sources may be blocked even when no prefill is running.
 
 ### vLLM prefill schedule interval
 
+For `recommend`, set `workers.aggregated.scheduler.prefill_schedule_interval` to a
+positive integer or a list under `choices`. Only aggregated vLLM candidates with
+`attention_data > 1` use this domain. DP1 and disaggregated candidates use 1.
+
 `prefill_schedule_interval: N` admits prefill work only on every `N`-th pass of
 an attention-DP group. It mirrors vLLM's `prefill_schedule_interval`, which
 keeps decode steps balanced across DP ranks. It has an effect only when
@@ -623,8 +633,8 @@ independently of the next launch. `launch` keeps the same forward-time
 estimate for a given batch. It can change which pass admits an arrival or a
 CPU-tier restore, and a pass can wait for transfers before starting. With
 [response detokenization](README.md#detokenization), a pass's outputs start
-detokenizing when vLLM returns them. Only offline replay (`--stack engine`)
-releases the outputs a rank holds, so other runners reject `launch`. Behavior
+detokenizing when vLLM returns them. Only the `engine` stack, offline or
+online, releases the outputs a rank holds, so other runners reject `launch`. Behavior
 follows `EngineCore.step_with_batch_queue` in vLLM
 [v0.30.0](https://github.com/vllm-project/vllm/blob/ced6857afa0ea7b2e3f0846a62e1394e90f15607/vllm/v1/engine/core.py),
 its
@@ -777,6 +787,34 @@ request's blocks serve the next pass, as in TensorRT-LLM's serial
 [TensorRT-LLM 7a44720abe](https://github.com/NVIDIA/TensorRT-LLM/blob/7a44720abe0f72f78f45a9db4cf95d1d443aec77/tensorrt_llm/_torch/pyexecutor/py_executor.py)
 (Apache-2.0).
 
+<a id="trtllm-adp-context-balancing"></a>
+
+### TensorRT-LLM attention-DP context balancing
+
+`attention_dp_balance` mirrors TensorRT-LLM's `_balance_adp_requests` for an
+aggregated worker with attention DP greater than 1. While every rank is still
+generating, a rank holding new context work waits for context work to be
+present on every rank. If that does not happen within `timeout_iters` group
+passes, replay admits the context anyway; `timeout_iters` counts group passes,
+including pure-decode passes, as TensorRT-LLM does. Once every rank has context
+work, `batching_wait_iters` counts additional full-generation passes to batch
+before the contexts are admitted. A rank whose generation is not yet running
+does not hold back cold-start context work.
+
+```yaml
+engine:
+  backend: trtllm
+  workers:
+    aggregated:
+      parallelism: {attention_data: 4}
+      scheduler:
+        attention_dp_balance: {timeout_iters: 50, batching_wait_iters: 0}
+```
+
+Behavior follows
+[TensorRT-LLM a9aab960](https://github.com/NVIDIA/TensorRT-LLM/blob/a9aab9605ab233104355a72770a8cc13ce365280/tensorrt_llm/_torch/pyexecutor/py_executor.py)
+(Apache-2.0).
+
 ### SGLang batch-selection cost
 
 `scheduler_select_time_ms` adds measured CPU batch-selection time to each
@@ -800,6 +838,12 @@ by the configured timing provider, such as an observed whole-iteration cost.
 <a id="sglang-prefilldecode-interval"></a>
 
 ### SGLang prefill/decode interval
+
+For `recommend`, set `workers.aggregated.scheduler.prefill_decode_interval` to a
+nonnegative integer or a list under `choices`. Only aggregated SGLang candidates
+with `attention_data > 1` use this domain. DP1 and disaggregated candidates use 0.
+A mixed-backend search can declare both intervals under the same aggregated worker.
+The optimizer visits each eligible backend and interval in turn while searching its other settings.
 
 `prefill_decode_interval: N` blocks new prefill and prefill-chunk continuation
 for the next `N` scheduler rounds after a round that ran prefill (an EXTEND
