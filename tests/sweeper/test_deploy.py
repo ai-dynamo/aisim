@@ -865,3 +865,72 @@ def test_auto_kv_geometry_counts_the_mtp_depth_either_way():
     assert deploy_module._draft_depth({"aic_nextn": 3}) == 3
     assert deploy_module._draft_depth({"speculation": ngram}) == 0
     assert deploy_module._draft_depth({}) == 0
+
+
+@pytest.mark.parametrize(
+    ("controls", "depth"),
+    [
+        pytest.param(
+            {
+                "speculation": {
+                    "kind": "mtp",
+                    "depth": {"choices": [0, 3]},
+                    "acceptance_rates": [0.8, 0.6, 0.4],
+                }
+            },
+            3,
+            id="mtp",
+        ),
+        pytest.param({"aic_nextn": 3, "nextn_accepted": 1.472}, 3, id="legacy"),
+        pytest.param(
+            {
+                "speculation": {
+                    "kind": "ngram",
+                    "num_speculative_tokens": 2,
+                    "acceptance_rates": [0.5, 0.5],
+                }
+            },
+            0,
+            id="ngram",
+        ),
+        pytest.param({}, 0, id="disabled"),
+    ],
+)
+def test_auto_kv_and_transfer_payloads_use_effective_draft_depth(monkeypatch, controls, depth):
+    def estimate(_model, *, nextn, **kwargs):
+        assert nextn == depth
+        return 65_536 + nextn * 1024
+
+    monkeypatch.setattr(deploy_module, "estimate_kv_bytes_per_token", estimate)
+    # Ngram permits automatic transfer sizing but not host offload.
+    offload = None if controls.get("speculation", {}).get("kind") == "ngram" else {"num_host_blocks": 4096}
+    space = _space(
+        deployment_mode=["disagg"],
+        backend=["vllm"],
+        prefill_num_gpu_blocks=1000,
+        decode_num_gpu_blocks=1000,
+        prefill_native_host_offload=offload,
+        decode_native_host_offload=offload,
+        kv_transfer_bytes_per_token="auto",
+        kv_transfer_bandwidth=400.0,
+        **controls,
+    )
+    role = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), 1)
+    sample = unroll_sample(
+        search_space=space,
+        selection=_agg_selection(
+            deployment_mode="disagg",
+            backend="vllm",
+            mtp_depth=depth,
+            prefill_max_num_batched_tokens=8192,
+            prefill_max_num_seqs=4,
+            decode_max_num_batched_tokens=8192,
+            decode_max_num_seqs=256,
+        ),
+        parallel_config=DisaggParallelConfig(prefill=role, decode=role),
+    )
+    deployment = build_backend_deployment(sample, backend_version=BACKEND_VERSION)
+    for payload in (deployment.prefill_engine_args, deployment.decode_engine_args):
+        assert payload["kv_transfer_bytes_per_token"] == 65_536 + depth * 1024
+        if offload:
+            assert payload["kv_cache_bytes_per_token"] == payload["kv_transfer_bytes_per_token"]
