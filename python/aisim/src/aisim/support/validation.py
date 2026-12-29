@@ -170,7 +170,7 @@ def _mark_extent(request: SupportRequest, extent: dict[str, Any]) -> list[str]:
     deployment = request.profile_deployment()
     memory = deployment.resources.runtime_memory if deployment is not None else None
     hash_block = memory.hash_block_size_tokens if memory is not None else None
-    # Dynamo leaves one token free. Prefill rounds the cached prefix down to a whole hash block.
+    # Dynamo reserves one token in prefill and two in decode. Prefill also aligns the prefix.
     prefill_gap = hash_block if hash_block is not None and hash_block < target else 1
     notes = []
     for phase in request.collection_phases:
@@ -179,7 +179,7 @@ def _mark_extent(request: SupportRequest, extent: dict[str, Any]) -> list[str]:
             extent[phase]["reaches_context"] = None
             notes.append(f"No one-request context was measured for {phase}.")
             continue
-        gap = prefill_gap if phase == "prefill" else 1
+        gap = prefill_gap if phase == "prefill" else 2
         threshold = max(1, target - gap)
         if phase == "prefill" and hash_block is None and value < threshold:
             extent[phase]["reaches_context"] = None

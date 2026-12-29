@@ -134,7 +134,7 @@ def test_validate_fpm_reports_the_measured_context_extent(tmp_path):
     ]
 
 
-@pytest.mark.parametrize(("measured", "reaches_context"), [(128, False), (4094, False), (4095, True)])
+@pytest.mark.parametrize(("measured", "reaches_context"), [(128, False), (4093, False), (4094, True)])
 def test_validate_fpm_compares_decode_extent_to_target_context(tmp_path, measured, reaches_context):
     from aisim.support.validation import _context_extent, _mark_extent
 
@@ -304,13 +304,13 @@ def test_validate_fpm_requires_positive_finite_latency_for_context_extent(tmp_pa
     from aisim.support.validation import _context_extent, _mark_extent
 
     request = _request(context_length=4096)
-    _extent_rows(tmp_path, request)("decode", 1, 0, 4095, latency_ms=latency_ms)
+    _extent_rows(tmp_path, request)("decode", 1, 0, 4094, latency_ms=latency_ms)
 
     extent = _context_extent(request, tmp_path)
     notes = _mark_extent(request, extent)
 
     if usable:
-        assert extent["decode"]["max_request_context_tokens"] == 4095
+        assert extent["decode"]["max_request_context_tokens"] == 4094
         assert extent["decode"]["reaches_context"] is True
     else:
         assert extent["decode"]["max_request_context_tokens"] is None

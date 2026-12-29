@@ -1622,7 +1622,7 @@ KV capacity:
 | Prefill | Requests `B` | Dynamo sorts the feasible powers of two and the maximum batch size. It keeps the smallest `prefix_max_batch_size_samples` candidates (default 3), so the maximum can be omitted. |
 | Prefill | KV read `K` | Zero, `B`, every power of two from `B` blocks up, and the maximum `min(sum of (C - n_i - 1), KV capacity)`, in hash-block units. For `B = 1` and 16-token blocks at 1M: 0, 16, 32, ..., 524,288 and about 1,040,000 tokens (18 points). |
 | Decode | Requests `B` | CUDA graph capture boundaries up to the feasible batch, capped by `decode_max_batch_size_samples` (default 128). |
-| Decode | KV read `K` | `B`, every power of two from `B` up, and the maximum `min(B * (C - 1), KV capacity)` tokens: about 21 points for `B = 1` at 1M, under the default cap of 128. |
+| Decode | KV read `K` | Log-spaced token counts and the largest feasible count. The context limit bounds `K` by `B * (C - 2)`. Cache capacity and block rounding can reduce that bound. |
 
 AISim sets `prefill_max_kv_read_token_samples` to at least `bit_length(C) + 3`, 24 at 1M, so Dynamo's uniform limiter
 keeps every log-spaced KV point; the cap never falls below the earlier scheduler-derived value. The grid is
@@ -1650,8 +1650,9 @@ one-request context that the published rows of the replayed cell measure (`conte
 system, backend, version and native identity of the profile deployment, including its execution suffix and DCP.
 If the profile deployment or its timing table is missing, the report records the extent as `unavailable`. The report
 also uses `unavailable` for an unreadable table, an invalid schema, or invalid latency values. The `reaches_context`
-threshold allows one token for Dynamo's reserve. For prefill, if the profile records a hash block smaller than the
-reviewed context, the threshold allows one hash block for the reserve and alignment. If the hash block size is unknown
+threshold allows two tokens for Dynamo's decode reserve. For prefill, the threshold allows one token. If the profile
+records a hash block smaller than the reviewed context, it allows one hash block for the reserve and alignment.
+If the hash block size is unknown
 and prefill falls short of the one-token threshold, the report records `reaches_context: null`. A phase with no
 one-request measurement also gets `reaches_context: null`. A measured shortfall with a known threshold gets
 `reaches_context: false`. The replay coverage report checks the queries in the trace and remains the pass criterion.
