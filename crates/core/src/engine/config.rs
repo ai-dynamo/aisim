@@ -2585,11 +2585,20 @@ impl EngineConfig {
                     ),
                 "sglang.overlap_output_release is unsupported for AFD"
             );
-            // A prefill's blocking `run_batch` was measured only with MTP; the
-            // non-speculative overlap path has no host synchronization there.
+            // Only MTP was measured to block on prefill. Canonical schemes
+            // also lower their draft depth to aic_nextn, so check the kind.
+            let scheme = match &self.timing_model {
+                TimingModelConfig::External { provider, config }
+                    if matches!(provider.as_str(), "aic" | "ais") =>
+                {
+                    config.get("speculation").filter(|s| !s.is_null())
+                }
+                _ => None,
+            };
             ensure!(
-                self.aic_nextn.is_some(),
-                "sglang.overlap_output_release requires MTP speculative decoding (aic_nextn)"
+                self.aic_nextn.is_some()
+                    && scheme.is_none_or(|s| s.get("kind").and_then(|v| v.as_str()) == Some("mtp")),
+                "sglang.overlap_output_release requires MTP speculative decoding (legacy aic_nextn or canonical mtp)"
             );
         }
         ensure!(
@@ -5672,6 +5681,21 @@ mod tests {
             })
         );
         empty.validate().unwrap();
+        let mut canonical = empty.clone();
+        set_canonical_mtp(&mut canonical, 2);
+        canonical.aic_nextn_accept_rates = Some("1,0.5".into());
+        canonical.validate().unwrap();
+        canonical.timing_model = TimingModelConfig::External {
+            provider: "aic".into(),
+            config: serde_json::json!({"speculation": {"kind": "eagle3", "params": {"num_speculative_tokens": 2}}}),
+        };
+        assert!(
+            canonical
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("requires MTP speculative decoding")
+        );
         let set = serde_json::json!({"backend": "sglang", "aic_nextn": 1, "sglang": {"overlap_output_release": {
             "result_processing_ms": 5.2,
             "decode_result_processing_ms": 7.0,

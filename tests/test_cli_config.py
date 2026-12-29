@@ -669,7 +669,7 @@ def test_prediction_rejects_invalid_sglang_overlap_output_release(block) -> None
         ({"host_loop": True}, "requires host_loop=false and scheduler_select_time_ms=0"),
         ({"scheduler": {"scheduler_select_time_ms": 1.0}}, "requires host_loop=false and scheduler_select_time_ms=0"),
         ({"parallelism": {"attention_data": 2}}, "requires attention_data=1"),
-        ({}, r"requires MTP speculative decoding \(nextn\)"),
+        ({}, "requires MTP speculative decoding"),
     ],
 )
 def test_prediction_rejects_sglang_overlap_output_release_outside_its_scope(worker, message) -> None:
@@ -678,6 +678,24 @@ def test_prediction_rejects_sglang_overlap_output_release_outside_its_scope(work
     worker = {**worker, "scheduler": {**worker.get("scheduler", {}), "overlap_output_release": {}}}
     engine["workers"]["aggregated"] = worker
     with pytest.raises(ValidationError, match=rf"workers.aggregated.scheduler.overlap_output_release {message}"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_sglang_overlap_output_release_requires_one_mtp_configuration() -> None:
+    engine = _engine()
+    engine.update(
+        backend="sglang", speculation={"kind": "ngram", "num_speculative_tokens": 1, "acceptance_rates": [0.5]}
+    )
+    engine["workers"]["aggregated"] = {
+        "scheduler": {"overlap_output_release": {}},
+        "kv_cache": {"capacity": {"type": "fixed", "blocks": 64}},
+    }
+    with pytest.raises(ValidationError, match="overlap_output_release requires MTP speculative decoding"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+    engine["speculation"] = {"kind": "mtp", "params": {"depth": 1}, "expected_accepted_tokens": 0}
+    engine.update(nextn=1, nextn_accepted=0.0)
+    with pytest.raises(ValidationError, match="speculation cannot be combined with nextn"):
         CorePredictionConfig.model_validate({"engine": engine})
 
 

@@ -60,7 +60,7 @@ engine:
 | `workers.<role>.scheduler.prefill_decode_interval` | `0` | `{choices: [0, 8]}` for aggregated attention DP > 1 | SGLang only. See [SGLang prefill/decode interval](#sglang-prefilldecode-interval). |
 | `workers.<role>.scheduler.scheduler_select_time_ms` | `0` | predict only | A positive cost requires the built-in engine, `backend: sglang`, `host_loop: false`, and no AFD on the worker. See [SGLang batch-selection cost](#sglang-batch-selection-cost). |
 | `workers.<role>.scheduler.scheduler_recv_interval` | `1` (SGLang's default) | predict only | SGLang only (`--scheduler-recv-interval`). Positive integer; `1` reads arrivals on every scheduler iteration. Rejected on a disaggregated `decode` worker and on AFD workers. See [SGLang receive interval](#sglang-receive-interval). |
-| `workers.aggregated.scheduler.overlap_output_release` | Unset | predict only | SGLang only, on aggregated workers with MTP (`nextn` above 0), `host_loop: false`, `scheduler_select_time_ms: 0` and `attention_data: 1`, and `--stack engine`. MTP is required because a prefill's blocking `run_batch` was measured only with it. `{result_processing_ms, decode_result_processing_ms, disable_consecutive_prefill_overlap}`: each pass's outputs, first tokens included, leave when SGLang's overlap loop processes its result, after the next batch has run, and a finished request keeps its slot and KV until the next batch is formed. Unset releases them at their pass end. The processing times are measured on the deployment: `result_processing_ms` defaults to `0` and `decode_result_processing_ms` to `result_processing_ms`; `disable_consecutive_prefill_overlap` defaults to `false`, as in SGLang. See [SGLang overlap-loop output release](#sglang-overlap-output-release). |
+| `workers.aggregated.scheduler.overlap_output_release` | Unset | predict only | SGLang only, on aggregated workers with MTP (`speculation.kind: mtp` or legacy `nextn` above 0), `host_loop: false`, `scheduler_select_time_ms: 0` and `attention_data: 1`, and `--stack engine`. MTP is required because a prefill's blocking `run_batch` was measured only with it. `{result_processing_ms, decode_result_processing_ms, disable_consecutive_prefill_overlap}`: each pass's outputs, first tokens included, leave when SGLang's overlap loop processes its result, after the next batch has run, and a finished request keeps its slot and KV until the next batch is formed. Unset releases them at their pass end. The processing times are measured on the deployment: `result_processing_ms` defaults to `0` and `decode_result_processing_ms` to `result_processing_ms`; `disable_consecutive_prefill_overlap` defaults to `false`, as in SGLang. See [SGLang overlap-loop output release](#sglang-overlap-output-release). |
 | `workers.decode.scheduler.load_balance_method` | `round_robin` | predict only | SGLang PD decode only (`--load-balance-method`). `total_tokens` places a request on the attention-DP rank with the smallest scheduler token budget; `round_robin` takes ranks in turn. |
 | `workers.aggregated.scheduler.load_balance_method` | `round_robin` | predict only | `round_robin`, `total_tokens`, or `trtllm_adp` (`backend: trtllm` only). `trtllm_adp` places a request on the attention-DP rank TensorRT-LLM's default attention-DP router picks. See [TensorRT-LLM attention-DP routing](#trtllm-adp-routing). |
 | `workers.<role>.scheduler.session_affinity` | `false` | predict and fixed in recommend | Keep each session on its first worker and attention-DP rank. See [Session affinity](#session-affinity). |
@@ -1015,19 +1015,22 @@ Defaults:
   The values in the example are only an illustration.
 - `disable_consecutive_prefill_overlap` defaults to `false`, SGLang's default.
 
-The field requires MTP (`nextn` above 0): a prefill's `run_batch` was
-measured to block only on deployments with MTP, while SGLang v0.5.23 launches
-a prefill without speculative decoding without waiting for its forward.
+The field requires MTP: use `engine.speculation.kind: mtp` with fixed KV
+capacity and default timing, or legacy `engine.nextn` above 0, not both.
+A prefill's `run_batch` was measured to block only on deployments with MTP,
+while SGLang v0.5.23 launches a non-speculative prefill without waiting for
+its forward.
 
-One processing time for both pass kinds delays every token alike, so TTFT and
-end-to-end latency grow by it and TPOT, (last token - first token) / (output
-tokens - 1), does not change. Different values change TPOT by their
-difference / (output tokens - 1), as long as no result's release falls before
-the release of an earlier pass's result. Results leave in pass order, so a
-later result whose processing ends first waits for the earlier one, which
-shortens its effective delay. Decode tokens followed by a prefill wait for
-that prefill, which changes the time between tokens and, when the last token
-waits, TPOT.
+Results leave in pass order. If a later result finishes processing first,
+it waits for the earlier release. For a request with at least two output
+tokens, TPOT is `(last release - first release) / (output tokens - 1)`.
+For one request running alone with a prefill followed only by decodes,
+let `D` be the time from the prefill's end to the last decode's end. With
+prefill and decode processing times `P` and `Q`, respectively, TPOT is
+`max(0, D + Q - P) / (output tokens - 1)`. Equal processing times leave
+TPOT unchanged; if `P` is at least `D + Q`, all tokens leave together.
+With other requests, a following prefill can delay a release, so use the
+actual first and last release times.
 
 Measure both values from step records that carry, for each batch, the host
 time at which `run_batch` starts, the time at which `process_batch_result`

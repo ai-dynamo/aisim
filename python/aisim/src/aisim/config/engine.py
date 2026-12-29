@@ -2626,9 +2626,10 @@ def _validate_prediction_overlap_output_release(engine: EnginePredictionConfig) 
         raise ValueError("workers.aggregated.scheduler.overlap_output_release requires attention_data=1")
     # A prefill's blocking run_batch was measured only with MTP; SGLang's non-speculative overlap path launches a
     # prefill without waiting for it.
-    if not engine.nextn:
+    if not engine.nextn and (engine.speculation is None or engine.speculation.kind != "mtp"):
         raise ValueError(
-            "workers.aggregated.scheduler.overlap_output_release requires MTP speculative decoding (nextn)"
+            "workers.aggregated.scheduler.overlap_output_release requires MTP speculative decoding "
+            "(speculation.kind=mtp or nextn > 0)"
         )
 
 
