@@ -303,13 +303,24 @@ fn spline_component_readiness_does_not_widen_linear_coverage() {
     assert_eq!(store.diagnostics(), diagnostics);
     assert!(!store.is_ready());
 
-    // New observations restore linear readiness. Every query's availability
-    // must match the same store's linear arm, including through evictions.
+    // New observations restore linear readiness. Even through evictions a
+    // spline cannot serve a query outside the linear arm's usable coverage.
     for i in 32..80 {
         add(&mut store, [i as f64, 1.0, (i * i) as f64]);
         for x in [[15.5, 1.0], [i as f64, 1.0], [i as f64 + 1.0, 2.0]] {
-            let linear = store.linear_fit.as_ref().and_then(|fit| fit.predict(&x));
-            assert_eq!(store.predict(&x).is_some(), linear.is_some());
+            let linear = store
+                .linear_fit
+                .as_ref()
+                .and_then(|fit| fit.predict(&x))
+                .filter(|ms| *ms > 1e-6);
+            if linear.is_none() || !store.inside(&x) {
+                assert_eq!(store.predict(&x), linear);
+            } else {
+                // At i=32 the linear estimate at 15.5 is positive but the
+                // spline dips below zero, so that query must also abstain.
+                let spline = store.raw_spline_prediction(&x).unwrap();
+                assert_eq!(store.predict(&x), (spline > 1e-6).then_some(spline));
+            }
         }
     }
     assert!(store.is_ready());
@@ -411,14 +422,8 @@ fn rejection_is_atomic_and_guard_tracks_retirement_not_historical_bounds() {
     assert!(!store.inside(&[0.0, 0.0]));
     assert_eq!(store.minimum, [1.0, 0.0]);
     assert_eq!(store.maximum, [32.0, 0.0]);
-    let expected = store
-        .linear_fit
-        .as_ref()
-        .unwrap()
-        .predict(&[0.0, 0.0])
-        .unwrap()
-        .max(1e-6);
-    assert_eq!(store.predict(&[0.0, 0.0]), Some(expected));
+    // The retained line is 10 + x, so extrapolating to x=0 gives 10 ms.
+    assert!((store.predict(&[0.0, 0.0]).unwrap() - 10.0).abs() < 1e-8);
     let before = store.diagnostics();
     let mutations = store.mutations_since_rebuild();
     for (x, y) in [
@@ -455,7 +460,7 @@ fn fallback_linear_uses_the_exact_shared_retained_set() {
         .fit_lazy(opts.min_observations, || retained.clone())
         .unwrap();
     for x in [[2.0, 3.0], [4.0, 0.0]] {
-        let expected = reference.predict(&x).unwrap().max(1e-6);
+        let expected = reference.predict(&x).unwrap();
         assert!((store.predict(&x).unwrap() - expected).abs() < 1e-8);
     }
 }
@@ -476,7 +481,7 @@ fn finite_extreme_targets_fail_closed_and_large_offsets_keep_constant_axes_inact
 }
 
 #[test]
-fn negative_raw_prediction_is_monitored_before_serving_floor() {
+fn negative_spline_prediction_is_unavailable_but_still_monitored() {
     let mut store = BucketedSpline::new(
         &options(64),
         SplineFitConfig {
@@ -502,6 +507,7 @@ fn negative_raw_prediction_is_monitored_before_serving_floor() {
     });
     store.scale = [1.0; 2];
     assert_eq!(store.raw_spline_prediction(&[0.0, 0.0]), Some(-10.0));
+    assert_eq!(store.predict(&[0.0, 0.0]), None);
     // Flooring -10 to 1e-6 would falsely classify the error against .5 as good.
     add(&mut store, [0.0, 0.0, 0.5]);
     assert_eq!(store.monitor.errors.back(), Some(&true));

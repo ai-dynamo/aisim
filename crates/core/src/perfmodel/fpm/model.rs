@@ -1108,8 +1108,9 @@ impl ForwardPassPerfModel {
     /// `min_observations` total samples, empty regions, and queries outside the
     /// configured correction-grid workload ranges in
     /// `ForwardPassPerfOptions`. Dynamic calibration uses recent global feedback
-    /// for empty regions and out-of-domain queries. Regression models return `Ok(None)` until
-    /// the selected logical store has a ready linear fit. Spline predictions
+    /// for empty regions and out-of-domain queries. Regression models return
+    /// `Ok(None)` if the selected store has no ready linear fit or the predicted
+    /// duration is at or below the numerical floor (1 ns). Spline predictions
     /// also require an available linear prediction for the query; otherwise
     /// they return `Ok(None)` even inside retained bounds. Empty scheduled work
     /// returns `Ok(Some(0.0))`.
