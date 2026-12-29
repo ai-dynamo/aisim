@@ -8,6 +8,7 @@ from pydantic import ValidationError
 
 from aisim.compiler import prediction_to_replay_spec
 from aisim.config import CorePredictionConfig, CoreRecommendationConfig
+from aisim.config.ais_perf_model import written_old_keys
 from aisim.config.common import ENGINE_MODEL_CONTROL_FIELDS
 from aisim.recommend import _candidate_prediction, recommendation_to_sweeper
 from aisim.runner import _accept_rates_for_expected
@@ -241,7 +242,10 @@ def test_migration_example_parses_and_preserves_shared_prefix():
     example = (
         text.split("### Preserve pinned engine and request controls", 1)[1].split("```yaml", 1)[1].split("```", 1)[0]
     )
-    smart = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(yaml.safe_load(example)))
+    raw = yaml.safe_load(example)
+    # The page tells the reader to save the example as a file, and a file may not state an old estimator field.
+    assert written_old_keys(raw, "recommend") == []
+    smart = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
     assert smart.workload.cached_prefix_tokens == 256
     assert smart.search_space.kvcache_quant_mode == "fp8"
     assert smart.search_space.agg_gpu_memory_utilization == 0.85

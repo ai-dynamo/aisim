@@ -123,8 +123,9 @@ def _add_migrate_parser(actions: Any) -> None:
             "--output. When that file is a symbolic link to a file in another folder, or CONFIG is such a "
             "link to FILE, a relative path is written as an absolute path, because it would start at a "
             "different folder for each name of the file. "
-            "Do not convert a replay config that 'aisim onboard' wrote: onboard compares that file "
-            "with the workload it reviewed and rejects the converted file."
+            "A config that 'aisim onboard' wrote, and that is still as onboard recorded it, is not replaced: "
+            "onboard compares the file with its record and would reject the converted one. Name another "
+            "file after --output."
         ),
     )
     migrate.add_argument("config", metavar="CONFIG", help="A predict, recommend or search config file.")
@@ -596,7 +597,7 @@ def _indented(text: str) -> str:
 
 
 def _run_migrate(args: argparse.Namespace) -> int:
-    from .config.ais_perf_model import reject_repeated_keys
+    from .config.ais_perf_model import reject_repeated_keys, written_by_onboard
     from .config.ais_perf_model_migrate import CannotConvert, MigrationCheckError, migrate_mapping
 
     raw, text = _load_config(args.config)
@@ -646,6 +647,12 @@ def _run_migrate(args: argparse.Namespace) -> int:
                 ais_perf_model=converted[_SECTION_BY_KIND[kind]]["ais_perf_model"], removed=removed, notes=notes
             )
             if args.output is not None:
+                if written_by_onboard(args.output):
+                    # Onboarding compares the file with its record later and would reject the converted one.
+                    raise ValueError(
+                        f"'aisim onboard' wrote {args.output} and rejects it once it is changed, "
+                        "so it is left as it is; name another file after --output"
+                    )
                 _write_config(args.output, converted, replace=replace)
                 report["output"] = args.output
         else:
