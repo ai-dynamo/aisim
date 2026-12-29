@@ -46,9 +46,19 @@ that reads operation tables (`<table>_perf.parquet`, `<table>_perf.txt`) and the
 `collection_meta.yaml` and `reuse.yaml` from `<system>/<backend>/<version>/`, and the last
 that reads the `INCOMPLETE.txt` and `SHARED_LAYER_REUSE.txt` marker files. A data root that
 still has one of these fails with an error that names the directory; it is not read and not
-skipped, so another root or version cannot answer in its place. Record a partial collection
-in `collection_meta.yaml` and declared reuse in `reuse.yaml`. To convert an old data root,
-first move its tables with
+skipped, so another root or version cannot answer in its place.
+
+The Python SDK raises `RetiredPerfDataLayoutError` (a `ValueError` subclass). Rust reports
+`InvalidPerfData`, which stops estimator fallback. Python callers of the Rust bindings,
+such as `RustForwardPassPerfModel.best_available`, receive a plain `ValueError` with the
+directory and migration instructions.
+
+FPM publication rejects retired markers and operation data in the destination directory,
+including when `--fpm-database-root` is explicit. Curated publication also rejects retired
+markers in any family for that version, even if another family has measurements.
+
+Record a partial collection in `collection_meta.yaml` and declared reuse in `reuse.yaml`.
+To convert an old data root, first move its tables with
 [`migrate_family_layout.py`](../../../python/aisim/tools/perf_database/migrate_family_layout.py),
 then convert its marker files with
 [`migrate_markers.py`](../../../python/aisim/tools/perf_database/migrate_markers.py).

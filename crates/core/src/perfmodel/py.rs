@@ -3049,6 +3049,45 @@ mod tests {
 
     const TEST_MODEL: &str = "MiniMaxAI/MiniMax-M2.5";
 
+    #[test]
+    fn compile_engine_distinguishes_retired_layout_from_other_python_errors() {
+        py_init();
+        let root = tempfile::tempdir().unwrap();
+        let version = root.path().join("data/test/gemm/vllm/0.24.0");
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(root.path().join("test.yaml"), "data_dir: data/test\n").unwrap();
+        std::fs::write(
+            root.path().join("query_versions.yaml"),
+            "defaults:\n  vllm:\n    current: 0.24.0\n",
+        )
+        .unwrap();
+        std::fs::write(version.join("INCOMPLETE.txt"), "").unwrap();
+
+        let path = root.path().to_str().unwrap();
+        let compile = |slot: &str| {
+            let request = AicEngineBuilder::new(path, "test", BackendKind::Vllm)
+                .systems_path(path)
+                .backend_version(slot)
+                .request;
+            compile_engine_from_request(request, None).expect_err("compilation should fail")
+        };
+        let retired = compile("current");
+        assert!(
+            matches!(&retired, AicError::InvalidPerfData(message)
+                if message.starts_with("compile_engine: RetiredPerfDataLayoutError:")
+                    && message.contains("INCOMPLETE.txt")),
+            "{retired}"
+        );
+
+        // An unpopulated slot raises a different ValueError before loading the tables.
+        let other = compile("previous");
+        assert!(
+            matches!(&other, AicError::UnsupportedModel(message)
+                if message.starts_with("compile_engine: UnlistedQueryVersionError:")),
+            "{other}"
+        );
+    }
+
     /// Hand-built context op list against the b200_sxm/vllm/0.24.0 perf tables.
     /// `Elementwise` is DB-free (pure mem-bandwidth SOL); `Gemm` and
     /// `ContextAttention` hit `gemm_perf` / `context_attention_perf`, both of

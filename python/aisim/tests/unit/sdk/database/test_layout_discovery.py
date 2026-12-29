@@ -12,6 +12,7 @@ import pytest
 import yaml
 
 from aisim_core.sdk import perf_database
+from aisim_core.sdk.engine import compile_engine
 from aisim_core.sdk.operations.base import resolve_op_data_path
 from aisim_core.sdk.perf_database import (
     RetiredPerfDataLayoutError,
@@ -22,6 +23,7 @@ from aisim_core.sdk.perf_database import (
     get_version_slots,
     is_shared_layer_marker_only_version,
 )
+from aisim_core.sdk.rust_engine_step import ForwardPassPerfModelConfig, RustForwardPassPerfModel
 
 pytestmark = pytest.mark.unit
 
@@ -82,6 +84,31 @@ def test_backend_first_operation_tables_are_rejected(systems_root, family_data):
 
     # Another backend of the same system is not affected.
     assert _declared_versions(data_dir, "vllm") == set()
+
+
+def test_compile_engine_rejects_retired_marker_without_explicit_database_policy(systems_root):
+    _write(systems_root, "data/h200_sxm/gemm/vllm/0.29.0/INCOMPLETE.txt", b"")
+    with pytest.raises(RetiredPerfDataLayoutError, match=r"INCOMPLETE\.txt is a retired marker"):
+        compile_engine(str(systems_root), "h200_sxm", "vllm", backend_version="0.29.0", systems_path=str(systems_root))
+
+
+def test_native_auto_selection_stops_at_retired_layout(systems_root):
+    """The Rust bridge returns a plain ValueError, not a fallback-safe model miss."""
+    directory = systems_root / "data/h200_sxm/vllm/0.29.0"
+    _write(directory, "gemm_perf.parquet")
+    config = ForwardPassPerfModelConfig(
+        model=str(systems_root),
+        system="h200_sxm",
+        backend="vllm",
+        backend_version="0.29.0",
+        worker_type="aggregated",
+        systems_paths=(str(systems_root),),
+    )
+    with pytest.raises(ValueError) as excinfo:
+        RustForwardPassPerfModel.best_available(config)
+    assert excinfo.type is ValueError
+    assert f"compile_engine: RetiredPerfDataLayoutError: {directory}:" in str(excinfo.value)
+    assert "<family>/vllm/<version>" in str(excinfo.value)
 
 
 def test_retired_shapes_fail_the_slot_lookup(systems_root):

@@ -42,6 +42,7 @@ from collector.fpm_forward.planner import (
 from collector.fpm_forward.topology import enumerate_fpm_topologies
 from collector.fpm_forward.types import ParallelTopology
 
+from aisim_core.sdk.operations.base import RetiredPerfDataLayoutError
 from aisim_core.sdk.utils import HuggingFaceDownloadError
 
 pytestmark = pytest.mark.unit
@@ -3796,6 +3797,50 @@ def test_formal_database_requires_family_measured_version_in_curated_tree(tmp_pa
     explicit = tmp_path / "explicit"
     parquet2, _metadata2, _skipped2 = write_formal_database(plan, rows, systems_root=explicit)
     assert parquet2.is_file()
+
+
+@pytest.mark.parametrize(
+    ("marker", "replacement"),
+    [("INCOMPLETE.txt", "collection_meta.yaml"), ("SHARED_LAYER_REUSE.txt", "reuse.yaml")],
+)
+@pytest.mark.parametrize("location", ["marker-only", "sibling", "destination", "explicit-destination"])
+def test_formal_database_rejects_retired_markers(tmp_path, monkeypatch, marker, replacement, location):
+    from collector.fpm_forward import database as fpm_database
+
+    plan, cell, cell_dir = _synthetic_plan_and_cell(tmp_path)
+    rows = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+    curated = tmp_path / "curated"
+    monkeypatch.setattr(fpm_database, "_curated_systems_root", lambda: curated)
+    system = curated / plan.system
+    destination = system / plan.backend / "0.24.0"
+    if location != "marker-only":
+        measured = system / "attention" / plan.backend / "0.24.0"
+        measured.mkdir(parents=True)
+        (measured / "attention_perf.parquet").write_bytes(b"stub")
+    directory = destination if location.endswith("destination") else system / "gemm" / plan.backend / "0.24.0"
+    directory.mkdir(parents=True)
+    (directory / marker).touch()
+    if location == "sibling":
+        (directory / replacement).write_text("tables: {}\n" if marker == "INCOMPLETE.txt" else "reuse: []\n")
+
+    with pytest.raises(RetiredPerfDataLayoutError) as excinfo:
+        write_formal_database(plan, rows, systems_root=curated if location == "explicit-destination" else None)
+    assert f"{directory}: {marker}" in str(excinfo.value)
+    assert replacement in str(excinfo.value)
+    assert not (destination / "fpm_forward_perf.parquet").exists()
+
+
+def test_formal_database_rejects_operation_tables_in_fpm_destination(tmp_path):
+    plan, cell, cell_dir = _synthetic_plan_and_cell(tmp_path)
+    rows = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+    root = tmp_path / "systems"
+    destination = root / plan.system / plan.backend / "0.24.0"
+    destination.mkdir(parents=True)
+    (destination / "gemm_perf.parquet").touch()
+
+    with pytest.raises(RetiredPerfDataLayoutError, match="operation tables in a <backend>/<version>"):
+        write_formal_database(plan, rows, systems_root=root)
+    assert not (destination / "fpm_forward_perf.parquet").exists()
 
 
 def test_curated_systems_root_resolves_to_the_sdk_default_tree():
