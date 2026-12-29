@@ -213,6 +213,33 @@ expected), and no power claim is made. The
 [self-service guide](../fpm-self-service/implementation.md) owns campaign,
 transport, validation and publication steps.
 
+### Reproducing the model comparisons
+
+With the matching wheel and `ai-dynamo/aisim-data` op revision `314ce55a`,
+run these checks from the repository root:
+
+```bash
+python -m pytest -c python/aisim/pytest.ini -o addopts= -q \
+  python/aisim/tests/unit/sdk/models/test_qwen4_exp_sglang.py \
+  -k 'fused_in_proj_drops or verify_moe_prices or kv_and_state_memory'
+cargo test --locked -p aisim-core --lib -- hc_combine_roofline hc_norm_fusion
+```
+
+- The B200 TP2 HYBRID fixture (NVFP4, one request, four packed rows, 4096 KV
+  tokens per row) prices a decode step at 6.7153 ms with split projections
+  and 6.5034 ms fused. The test checks the delta against the removed GEMM
+  minus the extra cost of widening the remaining GEMM.
+- The H200 TP2/EP2 FP8-block rows at 32 tokens give 176.51 µs/layer for
+  `power_law_1.2` and 148.53 µs/layer for `zipf_1.04`. The test compares each
+  operation to its selected Parquet row. These are catalog values, not the
+  five-draw development comparison or a new serving run.
+- At TP2, enabling MTP at depth three adds 1,088 B/token and 1,120 B per
+  request in the fixture. The mHC tests check the one-row fusion boundary
+  and a four-row combine against 409,600 FLOPs and 266,240 bytes.
+
+These checks exercise the model independently of the private serving traces.
+They do not reproduce the held-out error percentages or the mHC serving offsets.
+
 ## Known limits
 
 These are gaps of the vLLM graph, measured on H200 (TP1–TP4) in SGLang's
@@ -1168,9 +1195,10 @@ are resident.
   one request shows as an overshoot. H200 TP2/EP2 at one request serves on
   the FlashInfer lane, has no measured cell and so no term; its iteration bias
   stays at -1.8 %.
-- End to end: of 26 InferenceX AgentX points (SGLang v0.5.23, MTP), the number
-  within gate (TTFT 10 %, TPOT 5 %, each plus 1 point; per point the end-to-end
-  error |sum of predicted / sum of silicon - 1| and the p5-p95 quantile error).
+- The 26 end-to-end InferenceX AgentX points (SGLang v0.5.23, MTP) informed
+  the fixes. Their pass counts measure **in-sample fit**, not held-out validation.
+  The gates are TTFT 10 % and TPOT 5 %, each plus 1 point, for both the
+  end-to-end error |sum of predicted / sum of silicon - 1| and the p5-p95 quantile error.
   With the GDN verify lane key, the served GDN lane flags declared and the
   recipe's prefill-decode interval mapped (records aisim-infx-cache
   `e066585fe47abe8da871052b2dde4f699233518e`): TTFT end to end 10, TTFT quantile

@@ -184,7 +184,9 @@ from aisim_core.sdk.rust_engine_step import (
 #   iteration term (tags 57 to 63, after main's tags 53 to 56); GdnOp's SGLang
 #   lane and verify-phase fields; EngineConfig carries the engine-wide
 #   `linear_attention_{prefill,decode,verify}_backend` selectors and
-#   `linear_attention_replayssm_spec`.
+#   `linear_attention_replayssm_spec` and `cuda_graph_backend_prefill`.
+#   The positional op fields include `Qwen38PrefillHostOp.cuda_graph_backend_prefill`
+#   and `Qwen38QsaOp.draft_nextn`.
 # Single owner: the Rust crate constant. Python re-exports it for
 # diagnostics/tests instead of declaring a twin to keep in sync.
 # Schema 30 adds P2P fabric selectors and independent AFD F-node width.
@@ -829,6 +831,19 @@ def compile_engine(
     if afd_pool_role is not None:
         from aisim_core.sdk.models.afd import _resolve_afd_execution_quantization
 
+        unsupported = [
+            name
+            for name in (
+                "linear_attention_prefill_backend",
+                "linear_attention_decode_backend",
+                "linear_attention_verify_backend",
+                "linear_attention_replayssm_spec",
+                "cuda_graph_backend_prefill",
+            )
+            if getattr(model_config, name)
+        ]
+        if unsupported:
+            raise InvalidEngineConfigurationError(f"engine model controls {unsupported} are unsupported for AFD")
         try:
             _resolve_afd_execution_quantization(
                 model_config,

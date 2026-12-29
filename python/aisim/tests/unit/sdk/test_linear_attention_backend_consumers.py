@@ -153,6 +153,21 @@ def test_compile_engine_rejects_an_invalid_lane_before_the_database():
         compile_engine(QWEN35, "missing-system", "sglang", linear_attention_decode_backend="cutedsl")
 
 
+@pytest.mark.parametrize("role", ["a", "f"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        *LANES.items(),
+        ("linear_attention_verify_backend", "triton"),
+        ("linear_attention_replayssm_spec", True),
+        ("cuda_graph_backend_prefill", "full"),
+    ],
+)
+def test_compile_engine_rejects_unsupported_afd_controls(role, field, value):
+    with pytest.raises(InvalidEngineConfigurationError, match=rf"{field}.*unsupported for AFD"):
+        compile_engine("Qwen/Qwen3-30B-A3B", "h200_sxm", "sglang", "0.5.23", afd_pool_role=role, **{field: value})
+
+
 def _canonical(**controls):
     return {
         "model": QWEN35,

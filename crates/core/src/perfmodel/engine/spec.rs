@@ -1574,7 +1574,7 @@ pub(crate) mod tests {
 
     #[test]
     fn linear_attention_lanes_round_trip_in_engine_config_and_gdn_op() {
-        // Schema 33 carries the engine-wide SGLang lane selectors on
+        // Schema 34 carries the engine-wide SGLang lane selectors on
         // EngineConfig and each GDN op's lane positionally; both wire forms
         // must keep explicit lanes and the unset default distinct.
         let mut config = sample_engine_config();
@@ -1641,7 +1641,7 @@ pub(crate) mod tests {
 
     #[test]
     fn prefill_graph_backend_round_trips_in_engine_config_and_host_floor() {
-        // Schema 33 carries the engine-wide SGLang prefill graph backend on
+        // Schema 34 carries the engine-wide SGLang prefill graph backend on
         // EngineConfig and the host floor's copy positionally; both wire forms
         // keep each value and the unknown (`None`) distinct.
         use crate::PrefillCudaGraphBackend;

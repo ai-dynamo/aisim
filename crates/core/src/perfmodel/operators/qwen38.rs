@@ -169,8 +169,8 @@ pub struct Qwen38QsaOp {
     pub projection_quant_mode: GemmQuantMode,
     /// The MTP `nextn` of an `mtp_draft` decode, whose draft graph runs `nextn - 1`
     /// decodes: it selects the measured draft QSA cell of that depth
-    /// ([`DRAFT_QSA_ATTENTION_NEXTN2_US`]). Tail-appended in the unreleased schema
-    /// 32; `None` (the target role, or an op serialized without it) reads the
+    /// ([`DRAFT_QSA_ATTENTION_NEXTN2_US`]). Tail-appended in schema 34;
+    /// `None` (the target role, or JSON without this field) reads the
     /// `nextn` 3 cells, as every depth did before.
     #[serde(default)]
     pub draft_nextn: Option<u32>,
