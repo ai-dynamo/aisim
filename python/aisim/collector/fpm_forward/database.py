@@ -23,10 +23,11 @@ from aisim_core.decoder_config import decoder_config_key
 from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDENTITY
 from aisim_core.sdk.operations.base import (
     _backend_first_dir_holds_op_data,
+    _reject_backend_first_op_data,
     _reject_retired_markers,
     _retired_layout_error,
 )
-from aisim_core.sdk.perf_database import _database_version_dir_has_perf_files
+from aisim_core.sdk.perf_database import KNOWN_BACKEND_DIRS, _database_version_dir_has_perf_files
 
 from . import sglang_native_fpm
 from .capabilities import GENERIC_RUNTIME_TEMPLATE_ID
@@ -892,26 +893,20 @@ def _family_version_dir_is_partial(version_dir: Path) -> bool:
     return any(isinstance(table, dict) and table.get("status") == "partial" for table in tables.values())
 
 
-def _version_has_curated_measurements(systems_root: Path, system: str, backend: str, version: str) -> bool:
-    """Require measured family data before publishing a discoverable FPM version.
-
-    A complete family cannot mask a retired marker in another family,
-    regardless of directory listing order.
-    """
-    system_dir = systems_root / system
+def _checked_family_dirs(system_dir: Path, backend: str, version: str) -> list[Path]:
+    """Check every family for retired markers before considering any measurements."""
+    directories = []
     if not system_dir.is_dir():
-        return False
-    measured = False
+        return directories
     for family_dir in system_dir.iterdir():
-        if family_dir.name.startswith("."):
+        if family_dir.name.startswith(".") or family_dir.name in KNOWN_BACKEND_DIRS:
             continue
         candidate = family_dir / backend / version
         if not candidate.is_dir():
             continue
         _reject_retired_markers(str(candidate))
-        if not measured and not _family_version_dir_is_partial(candidate):
-            measured = _database_version_dir_has_perf_files(str(candidate))
-    return measured
+        directories.append(candidate)
+    return directories
 
 
 @contextmanager
@@ -966,12 +961,19 @@ def write_formal_database(
     curated_root = systems_root is None
     if systems_root is None:
         systems_root = _curated_systems_root()
-    # Even an explicit FPM destination must be readable by the SDK.
-    destination = systems_root / plan.system / plan.backend / version
+    # Check the selected serving backend's layout even for an explicit FPM destination.
+    system_dir = systems_root / plan.system
+    destination = system_dir / plan.backend / version
     _reject_retired_markers(str(destination))
     if _backend_first_dir_holds_op_data(str(destination)):
-        raise _retired_layout_error(str(destination), str(systems_root / plan.system), plan.backend)
-    if curated_root and not _version_has_curated_measurements(systems_root, plan.system, plan.backend, version):
+        raise _retired_layout_error(str(destination), str(system_dir), plan.backend)
+    # Backend-first operation data in any discoverable version prevents loading this backend.
+    _reject_backend_first_op_data(str(system_dir), plan.backend)
+    families = _checked_family_dirs(system_dir, plan.backend, version)
+    if curated_root and not any(
+        not _family_version_dir_is_partial(path) and _database_version_dir_has_perf_files(str(path))
+        for path in families
+    ):
         raise ValueError(
             f"pod-reported backend_version {version!r} is not a curated AIC database version for "
             f"{plan.system}/{plan.backend}: no <family>/{plan.backend}/{version} directory with "

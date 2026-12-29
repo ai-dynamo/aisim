@@ -53,15 +53,49 @@ The Python SDK raises `RetiredPerfDataLayoutError` (a `ValueError` subclass). Ru
 such as `RustForwardPassPerfModel.best_available`, receive a plain `ValueError` with the
 directory and migration instructions.
 
-FPM publication rejects retired markers and operation data in the destination directory,
-including when `--fpm-database-root` is explicit. Curated publication also rejects retired
-markers in any family for that version, even if another family has measurements.
+FPM publication checks all backend-first versions of the selected serving backend for
+operation data and retired markers. It checks family directories for retired markers
+at the requested backend and version. This also applies to an explicit `--fpm-database-root`.
+Only the curated root requires a family with complete measurements. Publication does not
+validate the whole root: version discovery can reject markers at other versions, and the
+SDK checks communication data under `nccl` and `oneccl` separately.
 
-Record a partial collection in `collection_meta.yaml` and declared reuse in `reuse.yaml`.
-To convert an old data root, first move its tables with
-[`migrate_family_layout.py`](../../../python/aisim/tools/perf_database/migrate_family_layout.py),
-then convert its marker files with
-[`migrate_markers.py`](../../../python/aisim/tools/perf_database/migrate_markers.py).
+### Migrating an old data root
+
+Stop writers and keep an untouched backup of the entire root. Use a separate Git-tracked
+working copy (`DATA`) containing just the legacy operation tables and markers. Leave out
+`fpm_forward_perf.parquet`, `fpm_forward_perf.metadata.json` and `.fpm_forward_perf.lock`:
+the layout tool rejects all three. If they share a directory with operation tables, include
+those operation tables in `DATA`.
+
+1. Save backend-level `collection_meta.yaml` and `reuse.yaml` separately by system, backend
+   and version. For a partially migrated tree, restore the pre-migration snapshot if possible.
+   Otherwise keep existing family directories separate until step 3. The tool cannot infer
+   marker scope from the remaining tables alone: set mixed-tree markers aside and use the
+   original collection records to identify their target families. Stop if scope is uncertain.
+2. Run [`migrate_family_layout.py`](../../../python/aisim/tools/perf_database/migrate_family_layout.py)
+   with `--data-root DATA --manifest M` to review the moves and any proposed marker drops.
+   Run again with `--data-root DATA --execute`, then `--data-root DATA --verify --manifest M`
+   to compare table counts.
+3. Merge back any existing family directories without overwriting files. Place any saved
+   markers in each confirmed family version directory. Split the saved sidecars by table
+   stem using `families[].op_files` in `collector/op_backend_catalog.yaml`.
+   In each `<system>/<family>/<backend>/<version>/`,
+   restore only that family's `tables` records, preserving partial status, runtime and
+   provenance. Route each `reuse` entry by its `table` even if the table exists only in
+   the donor version. Preserve `from_version`, `reason` and `approved_by`. Keep schema
+   versions intact. Stop for review if a mapping is ambiguous or a marker conversion
+   would overwrite an existing sidecar. Commit the converted tree in the working copy,
+   including all restored directories, markers and sidecars. The marker tool uses
+   `git rm` and cannot remove untracked markers.
+4. Review the plan from [`migrate_markers.py`](../../../python/aisim/tools/perf_database/migrate_markers.py)
+   with `--data-root DATA` before adding `--execute`. Check the converted tree with
+   `--data-root DATA --verify` and compare the restored records with the originals.
+   If conversion fails, start again from a clean copy of the step 3 commit.
+5. After both verifiers pass, copy each saved `fpm_forward_perf.parquet` and its matching
+   `fpm_forward_perf.metadata.json` back to the original `<system>/<backend>/<version>/`
+   path in the converted tree. Do not copy the lock file. Compare every pair byte for byte
+   with the backup and check the SDK can load the converted data before switching roots.
 
 `collector/<backend>/registry.py` names runnable operations; `PerfFile` names
 tables; `collector/op_backend_catalog.yaml` maps tables to management families.

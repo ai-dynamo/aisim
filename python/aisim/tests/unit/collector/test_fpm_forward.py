@@ -3762,13 +3762,13 @@ def test_formal_database_requires_family_measured_version_in_curated_tree(tmp_pa
     with pytest.raises(ValueError, match="not a curated AIC database version"):
         write_formal_database(plan, rows, systems_root=None)
 
-    # Evidence under a dot-prefixed dir is invisible to SDK version discovery
-    # and must not count.
-    hidden = curated / plan.system / ".backup" / plan.backend / "0.24.0"
-    hidden.mkdir(parents=True)
-    (hidden / "attention_perf.parquet").write_bytes(b"stub")
-    with pytest.raises(ValueError, match="not a curated AIC database version"):
-        write_formal_database(plan, rows, systems_root=None)
+    # Neither hidden directories nor backend names are SDK operation families.
+    for non_family in (".backup", "sglang"):
+        ignored = curated / plan.system / non_family / plan.backend / "0.24.0"
+        ignored.mkdir(parents=True)
+        (ignored / "attention_perf.parquet").write_bytes(b"stub")
+        with pytest.raises(ValueError, match="not a curated AIC database version"):
+            write_formal_database(plan, rows, systems_root=None)
 
     # A marker-only family dir declares the version but holds no measured
     # data; publishing would flip a marker-only version into a "has data"
@@ -3803,8 +3803,9 @@ def test_formal_database_requires_family_measured_version_in_curated_tree(tmp_pa
     ("marker", "replacement"),
     [("INCOMPLETE.txt", "collection_meta.yaml"), ("SHARED_LAYER_REUSE.txt", "reuse.yaml")],
 )
-@pytest.mark.parametrize("location", ["marker-only", "sibling", "destination", "explicit-destination"])
-def test_formal_database_rejects_retired_markers(tmp_path, monkeypatch, marker, replacement, location):
+@pytest.mark.parametrize("location", ["marker-only", "sibling", "destination"])
+@pytest.mark.parametrize("explicit", [False, True], ids=["curated", "explicit"])
+def test_formal_database_rejects_retired_markers(tmp_path, monkeypatch, marker, replacement, location, explicit):
     from collector.fpm_forward import database as fpm_database
 
     plan, cell, cell_dir = _synthetic_plan_and_cell(tmp_path)
@@ -3817,29 +3818,38 @@ def test_formal_database_rejects_retired_markers(tmp_path, monkeypatch, marker, 
         measured = system / "attention" / plan.backend / "0.24.0"
         measured.mkdir(parents=True)
         (measured / "attention_perf.parquet").write_bytes(b"stub")
-    directory = destination if location.endswith("destination") else system / "gemm" / plan.backend / "0.24.0"
+    directory = destination if location == "destination" else system / "gemm" / plan.backend / "0.24.0"
     directory.mkdir(parents=True)
     (directory / marker).touch()
     if location == "sibling":
         (directory / replacement).write_text("tables: {}\n" if marker == "INCOMPLETE.txt" else "reuse: []\n")
 
     with pytest.raises(RetiredPerfDataLayoutError) as excinfo:
-        write_formal_database(plan, rows, systems_root=curated if location == "explicit-destination" else None)
+        write_formal_database(plan, rows, systems_root=curated if explicit else None)
     assert f"{directory}: {marker}" in str(excinfo.value)
     assert replacement in str(excinfo.value)
     assert not (destination / "fpm_forward_perf.parquet").exists()
+    if location != "destination":
+        assert not destination.exists()
 
 
-def test_formal_database_rejects_operation_tables_in_fpm_destination(tmp_path):
+@pytest.mark.parametrize("legacy_version", ["0.24.0", "0.23.0"])
+@pytest.mark.parametrize("explicit", [False, True], ids=["curated", "explicit"])
+def test_formal_database_rejects_backend_first_operation_tables(tmp_path, monkeypatch, legacy_version, explicit):
+    from collector.fpm_forward import database as fpm_database
+
     plan, cell, cell_dir = _synthetic_plan_and_cell(tmp_path)
     rows = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
     root = tmp_path / "systems"
+    monkeypatch.setattr(fpm_database, "_curated_systems_root", lambda: root)
     destination = root / plan.system / plan.backend / "0.24.0"
-    destination.mkdir(parents=True)
-    (destination / "gemm_perf.parquet").touch()
+    legacy = root / plan.system / plan.backend / legacy_version
+    legacy.mkdir(parents=True)
+    (legacy / "gemm_perf.parquet").touch()
 
-    with pytest.raises(RetiredPerfDataLayoutError, match="operation tables in a <backend>/<version>"):
-        write_formal_database(plan, rows, systems_root=root)
+    with pytest.raises(RetiredPerfDataLayoutError, match="operation tables in a <backend>/<version>") as excinfo:
+        write_formal_database(plan, rows, systems_root=root if explicit else None)
+    assert str(legacy) in str(excinfo.value)
     assert not (destination / "fpm_forward_perf.parquet").exists()
 
 
