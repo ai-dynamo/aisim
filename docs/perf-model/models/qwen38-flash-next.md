@@ -196,6 +196,17 @@ analytical indexer path still assumes an FP8 indexer; this checkpoint keeps it
 in BF16, so the analytical graph alone under-predicts index time and the module
 rows are the measured anchor.
 
+For CPU replay, `host_cost_pin.json` moves from
+[`e81092f6`](https://huggingface.co/datasets/ai-dynamo/aisim-data/blob/e81092f6d675cc20152707bc8da1f2c04a053707/catalog/host-cost/index.json)
+to [`e2c265ab`](https://huggingface.co/datasets/ai-dynamo/aisim-data/blob/e2c265ab8da191d9f2a95b758b8b598862bec9c8/catalog/host-cost/index.json)
+to add Qwen3.8 tokenizer and unqueued chat measurements for SGLang 0.5.23 on
+H200, B200, B300 and GB300. All 86 previous index entries are unchanged.
+For RadixArk NVFP4 chat on B200 SXM with `INTEL(R) XEON(R) PLATINUM 8568Y+`,
+`measured_overhead` previously returned `None`. The new match supplies six
+tokenizer workers at 1.320340 µs/input token and extra CPU overhead of
+19.091327 ms plus 0.109944 µs/input token. These are host-specific replay
+inputs, not measurements of the eager prefill floor or end-to-end accuracy.
+
 Serving accuracy is not established, the FP8 routed-expert precision shares
 the BF16 QSA rows by construction (no FP8 attention row exists or is
 expected), and no power claim is made. The

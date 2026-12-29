@@ -768,7 +768,7 @@ impl MixStepPlan {
         // Pass 1 skips context attention and draft work, which the later passes run.
         for attention in [false, true] {
             for (index, op) in context.iter().enumerate() {
-                if (op.is_context_attention() || op.name().starts_with("draft_")) == attention {
+                if op.runs_in_mixed_prefill() == attention {
                     context_slot[index] = slot_of(op);
                 }
             }
@@ -2164,9 +2164,9 @@ impl Engine {
 
     /// The mix-step pass of every operation name a mixed operation-graph
     /// rank of [`Self::forward_pass_estimate`] reports, as
-    /// [`get_mix_step_ops`] composes it: context attention runs in the
-    /// context-attention pass, generation attention in the decode-attention
-    /// pass and every other context operation in the shared non-attention
+    /// [`get_mix_step_ops`] composes it: context attention and draft prefill
+    /// run in the prefill pass, generation attention and MTP decode work in
+    /// the decode pass and every other context operation in the shared non-attention
     /// pass. `None` when name folding merges operations of different passes,
     /// as for GLM-5.3 attention named alike in both phases, or when a mixed
     /// rank is not a mix step: whole-model FPM, DSv4.1 stages, or measured
@@ -2176,7 +2176,7 @@ impl Engine {
             return None;
         }
         let context = self.context_ops.iter().map(|op| {
-            let pass = if op.is_context_attention() {
+            let pass = if op.runs_in_mixed_prefill() {
                 MixedPass::ContextAttention
             } else {
                 MixedPass::SharedNonAttention
@@ -2186,7 +2186,7 @@ impl Engine {
         let decode = self
             .generation_ops
             .iter()
-            .filter(|op| op.is_generation_attention())
+            .filter(|op| op.runs_in_mixed_decode())
             .map(|op| (op, MixedPass::DecodeAttention));
         let mut passes = HashMap::new();
         for (op, pass) in context.chain(decode) {
@@ -3200,7 +3200,7 @@ impl Engine {
         for op in &self.context_ops {
             // Only target operations share a forward across prefill and
             // verification. The draft has its own phase-specific graph.
-            if op.is_context_attention() || op.name().starts_with("draft_") {
+            if op.runs_in_mixed_prefill() {
                 continue;
             }
             if let Op::Qwen38PrefillHost(floor) = op {
@@ -3243,7 +3243,7 @@ impl Engine {
             let scale2 = isl.div_ceil(ctx_tokens) as f64;
             let mut attn = 0.0;
             for op in &self.context_ops {
-                if !op.is_context_attention() && !op.name().starts_with("draft_") {
+                if !op.runs_in_mixed_prefill() {
                     continue;
                 }
                 // Draft prefill uses the same whole-prefill amortization
@@ -5742,6 +5742,14 @@ pub(crate) mod tests {
     /// norms named like the Qwen3.8 MTP forwards, with the MTP decode-iteration
     /// terms of `tp_size` appended when `iteration` is set.
     fn mtp_iteration_engine(iteration: bool, tp_size: u32) -> (tempfile::TempDir, Engine) {
+        let (root, spec, db) = mtp_iteration_spec(iteration, tp_size);
+        (root, Engine::build(spec, Arc::new(db)).unwrap())
+    }
+
+    fn mtp_iteration_spec(
+        iteration: bool,
+        tp_size: u32,
+    ) -> (tempfile::TempDir, EngineSpec, PerfDatabase) {
         let root = tempfile::tempdir().unwrap();
         std::fs::copy(
             crate::test_systems::path("b200_sxm.yaml"),
@@ -5775,10 +5783,45 @@ pub(crate) mod tests {
         config.backend_version = Some("0.5.23".into());
         config.parallel.tp_size = tp_size;
         config.parallel.moe_ep_size = Some(1);
-        let spec = EngineSpec::new(config, vec![norm("context_norm")], generation);
+        let spec = EngineSpec::new(
+            config,
+            vec![norm("context_norm"), norm("draft_mtp_prefill_norm")],
+            generation,
+        );
         let db = PerfDatabase::load(root.path(), "b200_sxm", "sglang", "0.5.23").unwrap();
+        (root, spec, db)
+    }
+
+    #[test]
+    fn mix_step_passes_keep_mtp_work_in_its_own_phase() {
+        let (_root, mut spec, db) = mtp_iteration_spec(true, 1);
+        spec.generation_ops.push(Op::Qwen38MtpGraph(
+            crate::operators::qwen38::Qwen38MtpGraphOp {
+                name: "generation_verify_graph".into(),
+                graph: "verify".into(),
+                tp_size: 1,
+                nextn: 3,
+                fallback_kernels: 26,
+            },
+        ));
         let engine = Engine::build(spec, Arc::new(db)).unwrap();
-        (root, engine)
+        let passes = engine.mix_step_passes().unwrap();
+        let (shared, prefill, decode) = engine
+            .mixed_step_breakdown_per_op(64, 3, 512, 2, 0, 1.0, 1.0)
+            .unwrap();
+        // One missing name would make replay split the entire rank by token share.
+        assert_eq!(shared[0].0, "context_norm");
+        assert_eq!(prefill[0].0, "draft_mtp_prefill_norm");
+        assert_eq!(decode.len(), 7); // verify graph, two draft ops and four iteration terms
+        for (ops, pass) in [
+            (shared, MixedPass::SharedNonAttention),
+            (prefill, MixedPass::ContextAttention),
+            (decode, MixedPass::DecodeAttention),
+        ] {
+            for (name, ..) in ops {
+                assert_eq!(passes.get(&name), Some(&pass), "{name}");
+            }
+        }
     }
 
     /// The MTP decode-iteration terms add to a decode iteration's price under

@@ -843,6 +843,11 @@ impl Op {
         matches!(self, Op::Qwen38MtpIteration(_))
     }
 
+    /// Context operations priced at the prefill shape in pass 2, not shared with decode.
+    pub(crate) fn runs_in_mixed_prefill(&self) -> bool {
+        self.is_context_attention() || self.name().starts_with("draft_")
+    }
+
     /// Operations priced at the decode shape in pass 3 of a mixed step.
     /// Target verify graphs and iteration terms have no `draft_` prefix.
     pub(crate) fn runs_in_mixed_decode(&self) -> bool {
