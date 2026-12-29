@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import os
 import re
+import runpy
+import subprocess
 import sys
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -86,6 +88,29 @@ def _refuses(new: str, old: str):
 def test_the_names_are_the_documented_ones():
     assert SYSTEMS_PATH_ENV == "AISIM_SYSTEMS_PATH"
     assert DEPRECATED_SYSTEMS_PATH_ENV == "AICONFIGURATOR_SYSTEMS_PATH"
+
+
+@pytest.mark.parametrize("deprecated_root", [None, "", "/old/root"])
+def test_the_composed_root_is_exported_under_the_name_its_readers_know(tmp_path, monkeypatch, deprecated_root):
+    root = tmp_path / "composed systems"
+    if deprecated_root is not None:
+        monkeypatch.setenv(DEPRECATED_SYSTEMS_PATH_ENV, deprecated_root)
+    monkeypatch.setattr("aisim_core.data.default_systems.default_systems_path", lambda: str(root))
+    job_environment = tmp_path / "github-env"
+    monkeypatch.setenv("GITHUB_ENV", str(job_environment))
+    monkeypatch.setattr(sys, "path", list(sys.path))  # The script prepends the source tree.
+    script = Path(__file__).resolve().parents[5] / "scripts/ci/compose_systems_root.py"
+    compose = runpy.run_path(str(script))
+    assert compose["main"](["--github-env"]) == 0
+
+    expected = {SYSTEMS_PATH_ENV: str(root)}
+    if deprecated_root is not None:
+        expected[DEPRECATED_SYSTEMS_PATH_ENV] = str(root)
+    exported = dict(line.split("=", 1) for line in job_environment.read_text().splitlines())
+    assert exported == expected
+    for name, value in exported.items():
+        monkeypatch.setenv(name, value)
+    assert systems_path_from_env() == str(root)
 
 
 def test_neither_name_gives_no_root():
@@ -495,6 +520,41 @@ def test_the_extension_refuses_two_names_that_disagree(monkeypatch, tmp_path, en
     with _refuses(new, old) as error:
         EngineHandle(engine_spec)
     assert isinstance(error.value, ConflictingSystemsPathError)
+
+
+def test_native_fallback_without_python_warning_helper(engine_spec, linked_root, tmp_path):
+    """A standalone extension warns once on stderr and still refuses conflicting roots."""
+    script = """
+import os
+import sys
+from aisim import _runtime
+
+sys.modules["aisim_core.sdk.systems_env"] = None
+spec = sys.stdin.buffer.read()
+for _ in range(2):
+    _runtime.AicEngine.from_spec(spec, None)
+os.environ["AISIM_SYSTEMS_PATH"] = sys.argv[1]
+try:
+    _runtime.AicEngine.from_spec(spec, None)
+except ValueError as error:
+    print(error)
+else:
+    raise AssertionError("accepted conflicting systems roots")
+"""
+    other = str(tmp_path / "different")
+    result = subprocess.run(
+        [sys.executable, "-c", script, other],
+        env={**os.environ, DEPRECATED_SYSTEMS_PATH_ENV: linked_root},
+        input=engine_spec,
+        capture_output=True,
+        timeout=30,
+        check=True,
+    )
+    (warning,) = result.stderr.decode().splitlines()
+    conflict = result.stdout.decode()
+    for name in (SYSTEMS_PATH_ENV, DEPRECATED_SYSTEMS_PATH_ENV):
+        assert name in warning and name in conflict
+    assert linked_root in conflict and other in conflict
 
 
 def test_native_probe_only_checks_for_conflicts_without_an_explicit_root(monkeypatch, tmp_path):

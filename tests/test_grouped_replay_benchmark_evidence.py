@@ -522,6 +522,7 @@ def test_diagnostic_run_receipt_reconstructs_staged_and_unstaged_sources(tmp_pat
         return subprocess.run(["git", "-C", checkout, *args], check=True, capture_output=True, **kwargs)
 
     git("init", "-q")
+    git("config", "core.autocrlf", "false")  # The receipt must round-trip the fixture's CRLF bytes.
     (checkout / ".gitignore").write_text("__pycache__/\n")
     git("add", ".gitignore", "python/aisim/src/aisim")
     git(
@@ -559,6 +560,7 @@ def test_diagnostic_run_receipt_reconstructs_staged_and_unstaged_sources(tmp_pat
         return json.loads((out / "receipt.json").read_bytes())
 
     monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(tmp_path / "unrelated-systems"))
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path / "unrelated-deprecated"))
     clean = run("clean")
     # The replay names its root under both names: an archived checkout reads only the old one, and a current
     # one refuses two names that disagree.

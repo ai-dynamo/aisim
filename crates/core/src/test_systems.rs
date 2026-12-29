@@ -44,6 +44,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn deprecated_root_supplies_data_and_warns_once() {
+        const CHILD: &str = "AISIM_TEST_DEPRECATED_ROOT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(path(""), PathBuf::from("/old-root"));
+            assert_eq!(
+                path("data/example.parquet"),
+                PathBuf::from("/old-root/data/example.parquet")
+            );
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "test_systems::tests::deprecated_root_supplies_data_and_warns_once",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove(systems_env::SYSTEMS_PATH_ENV)
+            .env(systems_env::DEPRECATED_SYSTEMS_PATH_ENV, "/old-root")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+        assert!(stderr.contains(systems_env::DEPRECATED_SYSTEMS_PATH_ENV));
+        assert!(stderr.contains(systems_env::SYSTEMS_PATH_ENV));
+    }
+
+    #[test]
     fn packaged_specs_ignore_conflicting_environment() {
         const CHILD: &str = "AISIM_TEST_SYSTEMS_PATH_CHILD";
         if std::env::var_os(CHILD).is_some() {

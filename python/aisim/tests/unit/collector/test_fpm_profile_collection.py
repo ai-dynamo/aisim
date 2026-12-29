@@ -313,6 +313,7 @@ def no_models_or_timing_data(monkeypatch):
     monkeypatch.setattr(memory_admission.KVCacheEstimator, "from_request", forbidden)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
     monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
     monkeypatch.setattr(perf_database, "_default_systems_path", forbidden)
     for module in (capabilities, perf_database):
         monkeypatch.setattr(module, "get_database", forbidden)
