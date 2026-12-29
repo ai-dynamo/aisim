@@ -2600,6 +2600,7 @@ def collect_ops(
     sm_version: int | None = None,
     case_filters: list[str] | None = None,
     replay: ReplaySpec | None = None,
+    system: str | None = None,
 ) -> list[dict]:
     """Run collection for a list of resolved collection entries.
 
@@ -2609,6 +2610,7 @@ def collect_ops(
     per-module __compat__ is validated and incompatible ops fail explicitly.
     If limit is provided, the number of test cases is limited to the limit.
     If shuffle is True, the test cases are shuffled with the given seed.
+    ``system`` names the XPU system whose collector/skips.py entries apply (None on runs with an SM).
     """
 
     class CompatibilityError(RuntimeError):
@@ -2691,7 +2693,13 @@ def collect_ops(
                     cases = _get_test_cases_for_model(
                         get_func, model_path, include_long_context=bool(case_plan and case_plan.include_long_context)
                     )
-                cases, _skipped = skips.filter_cases(cases, backend=backend, op=op, sm_version=sm_version)
+                cases, _skipped = skips.filter_cases(
+                    cases,
+                    backend=backend,
+                    op=op,
+                    sm_version=sm_version,
+                    system=system,
+                )
                 if case_filters:
                     before_count = len(cases)
                     cases = [case for case in cases if any(fragment in str(case) for fragment in case_filters)]
@@ -2855,11 +2863,17 @@ def collect_vllm(
     from collector.version_resolver import build_collections
 
     is_xpu_backend = False
+    system = None
     if _cuda_available():
         from collector.vllm.registry import REGISTRY
     elif _xpu_available():
+        from collector.skips import xpu_system
         from collector.vllm.registry import REGISTRY_XPU as REGISTRY
 
+        # XPU has no SM: the --gpu system selects its collector/skips.py entries, and an SM would select none.
+        system = xpu_system()
+        if sm_version is not None:
+            raise RuntimeError(f"XPU has no SM: drop --sm {sm_version}; --gpu {system} selects the XPU leave-outs")
         is_xpu_backend = True
     else:
         raise RuntimeError("No supported hardware detected. Neither CUDA nor XPU is available.")
@@ -2908,6 +2922,7 @@ def collect_vllm(
         sm_version=sm_version,
         case_filters=case_filters,
         replay=replay,
+        system=system,
     )
 
     generate_collection_summary(all_errors, "vllm", version)
@@ -3139,27 +3154,11 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _git_collector_ref(repo_root: Path) -> str:
-    """The repo SHA the collector ran from (design §5), "unknown" outside a repo.
+    """The repo SHA the collector ran from (provenance.collector_ref, which standalone
+    collectors' records share)."""
+    from collector import provenance
 
-    ``AISIM_COLLECTOR_REF`` (legacy ``AIC_COLLECTOR_REF``) wins when set: the
-    framework images carry no git, so pipelines that check the collector out
-    by SHA pass it in; without it every shard run records 'unknown'.
-    """
-    forced = (os.environ.get("AISIM_COLLECTOR_REF") or os.environ.get("AIC_COLLECTOR_REF") or "").strip()
-    if forced:
-        return forced
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return result.stdout.strip()
-    except (OSError, subprocess.CalledProcessError) as error:
-        logger.warning(f"collector_ref: `git rev-parse HEAD` failed ({error}); recording 'unknown'")
-        return "unknown"
+    return provenance.collector_ref(repo_root)
 
 
 def _split_image_digest(image_ref: str) -> tuple[str, str | None]:
@@ -6448,6 +6447,16 @@ def _finalize_collector_outputs_transaction_locked(
     return converted
 
 
+def export_collector_system(gpu: str | None) -> None:
+    """Export the ``--gpu`` name as ``COLLECTOR_SYSTEM`` (XPU has no SM, so collector/skips.py ``system``
+    entries select XPU leave-outs by it); without ``--gpu``, drop an inherited one."""
+    name = (gpu or "").strip()
+    if name:
+        os.environ["COLLECTOR_SYSTEM"] = name
+    else:
+        os.environ.pop("COLLECTOR_SYSTEM", None)
+
+
 def main():
     global logger
     parser = argparse.ArgumentParser(description="Collect performance data for backends")
@@ -6540,15 +6549,17 @@ def main():
         "--gpu",
         type=str,
         default=None,
-        help="GPU type whose SM collector/skips.py applies, for example b200_sxm. "
-        "The SM version is read from src/aisim_core/systems/<gpu>.yaml unless --sm is provided.",
+        help="Target GPU type, for example b200_sxm or b60, which selects the collector/skips.py entries. "
+        "On CUDA it gives the SM, read from src/aisim_core/systems/<gpu>.yaml unless --sm is provided. "
+        "XPU collection requires it (for example --gpu b60): XPU has no SM, so the name selects its "
+        "collector/skips.py system entries.",
     )
     parser.add_argument(
         "--sm",
         type=int,
         default=None,
-        help="Explicit SM version collector/skips.py applies, for example 100. "
-        "Overrides --gpu SM resolution; defaults to the local device capability.",
+        help="CUDA only. Override the SM version selected by --gpu or the local device capability, "
+        "for example --sm 100. XPU collection rejects --sm. Use --gpu b60 to select B60 skip entries.",
     )
     parser.add_argument(
         "--case-filter",
@@ -6583,15 +6594,16 @@ def main():
     parser.add_argument(
         "--plan-only",
         action="store_true",
-        help="Print the collector v2 case plan and exit without running collectors. With --sm or --gpu, "
-        "ops with an op plan (collector/op_plans.py) also report case counts per dtype and the regions left out.",
+        help="Print the collector v2 case plan without running collectors. When an SM is known, ops with "
+        "an op plan also report case counts per dtype and exclusions. Preview accepts --sm even with "
+        "--gpu b60 and shows CUDA counts for that SM. It does not apply B60 system exclusions.",
     )
     parser.add_argument(
         "--plan-table",
         type=str,
         metavar="DIR",
         default=None,
-        help="With --plan-only and --sm/--gpu: write each op plan's cases to "
+        help="With --plan-only and an SM from --sm or a CUDA --gpu, write each op plan's cases to "
         "DIR/<backend>_sm<sm>_<op>.csv, one row per case.",
     )
     parser.add_argument(
@@ -6810,6 +6822,7 @@ def main():
         logger.info(f"Starting collection with {num_processes} GPU processes")
 
     # Set environment variables for worker processes
+    export_collector_system(args.gpu)
     if args.measure_power:
         os.environ["COLLECTOR_MEASURE_POWER"] = "true"
         os.environ["COLLECTOR_POWER_MIN_DURATION"] = str(args.power_test_duration_sec)

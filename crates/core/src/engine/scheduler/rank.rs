@@ -23,14 +23,15 @@ use crate::engine::common::protocols::{
 };
 use crate::engine::external_kv_connector::KvConnector;
 use crate::engine::generalized::{
-    CommandContext, RankEngine, RankIdentity, RankPass, ScheduledPass,
+    AttentionDpBalanceRankStatus, CommandContext, RankEngine, RankIdentity, RankPass, ScheduledPass,
 };
 use crate::engine::host_offload::{G2Binding, HostTierHandle};
 use crate::engine::{
-    Admission, Backend, Command, CommandEffects, CommandResult, EngineConfig, ForwardPassMetrics,
-    HandoffId, HostOffloadObserver, IterationMs, KvHintSource, LifecycleEvent, Metrics, Output,
-    PassCompletionEffects, PassStartEffects, PendingPass, PreemptionMode, RankWork, Request,
-    TimingModel, TransferTimingMode, WorkerType, predict_group_iteration_ms,
+    Admission, AttentionDpBalanceConfig, Backend, Command, CommandEffects, CommandResult,
+    EngineConfig, ForwardPassMetrics, HandoffId, HostOffloadObserver, IterationMs, KvHintSource,
+    LifecycleEvent, Metrics, Output, PassCompletionEffects, PassStartEffects, PendingPass,
+    PreemptionMode, RankWork, Request, TimingModel, TransferTimingMode, WorkerType,
+    predict_group_iteration_ms,
 };
 
 use super::{
@@ -91,6 +92,7 @@ pub struct SchedulerRank {
     prefill_schedule_interval: usize,
     /// Whether the prepared group step defers new prefills.
     throttle_prefills: bool,
+    attention_dp_balance: Option<AttentionDpBalanceConfig>,
     /// vLLM `launch`: outputs the engine loop has not returned yet.
     held_outputs: Option<HeldOutputs>,
     afd_request_kv_capacity: Option<(usize, WorkerType)>,
@@ -319,6 +321,7 @@ impl SchedulerRank {
             forward_batch: None,
             prefill_schedule_interval,
             throttle_prefills: false,
+            attention_dp_balance: config.attention_dp_balance,
             held_outputs: config.launch.map(|_| HeldOutputs::default()),
             afd_request_kv_capacity: None,
         })
@@ -349,6 +352,7 @@ impl SchedulerRank {
             forward_batch: None,
             prefill_schedule_interval: config.prefill_schedule_interval,
             throttle_prefills: false,
+            attention_dp_balance: None,
             held_outputs: None,
             afd_request_kv_capacity: None,
         })
@@ -555,13 +559,25 @@ impl RankEngine for SchedulerRank {
         self.core.waiting_for_external_command()
     }
 
-    fn prepare_group_pass(&mut self, wave_step: u64, dp_size: std::num::NonZeroU32) {
+    fn prepare_group_pass(&mut self, wave_step: u64, dp_size: std::num::NonZeroU32, now_ms: f64) {
         self.throttle_prefills = super::interface::throttles_prefills(
             wave_step,
             dp_size.get(),
             self.prefill_schedule_interval,
         );
-        self.core.prepare_group_pass(wave_step);
+        self.core.prepare_group_pass(wave_step, now_ms);
+    }
+
+    fn attention_dp_balance_config(&self) -> Option<AttentionDpBalanceConfig> {
+        self.attention_dp_balance
+    }
+
+    fn adp_balance_status(&mut self, now_ms: f64) -> Option<AttentionDpBalanceRankStatus> {
+        self.core.adp_balance_status(now_ms)
+    }
+
+    fn set_adp_balance_defer_prefills(&mut self, defer: bool) {
+        self.throttle_prefills = defer;
     }
 
     fn prefill_in_pass(&self) -> bool {
@@ -1010,6 +1026,7 @@ fn core_args(config: &EngineConfig, timing: Arc<dyn TimingModel>) -> MockEngineA
             clip_max_new_tokens: Some(config.sglang.clip_max_new_tokens),
             schedule_conservativeness: Some(config.sglang.schedule_conservativeness),
             scheduler_select_time_ms: config.sglang.scheduler_select_time_ms,
+            scheduler_recv_interval: Some(config.sglang.scheduler_recv_interval),
             vlm_cache_bytes: Some(config.sglang.vlm_cache_bytes),
             host_loop: config.sglang.host_loop,
             disaggregation_decode_enable_radix_cache: config
@@ -1293,7 +1310,7 @@ mod tests {
         };
         // (prefills scheduled, prefills left waiting) in the pass of a step.
         let mut prefills_at = |rank: &mut SchedulerRank, wave_step: u64| {
-            rank.prepare_group_pass(wave_step, dp_size);
+            rank.prepare_group_pass(wave_step, dp_size, now_ms);
             let pass = rank.execute_pass(now_ms).unwrap();
             let effects = rank.complete_pass(pass.pending, pass.end_ms).unwrap();
             now_ms = pass.end_ms;

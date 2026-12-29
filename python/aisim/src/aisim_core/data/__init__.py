@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 import shutil
+import stat
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
 
@@ -218,14 +219,22 @@ def path_component(value: str) -> str:
     return value
 
 
+class _MissingArtifact(ValueError):
+    """The artifact is absent, not present at a rejected path."""
+
+
 def _plain_file(root: Path, relative: str) -> Path:
     path = root
     for part in PurePosixPath(_relative(relative)).parts:
         path = path / part
         if path.is_symlink():
             raise ValueError(f"symlink in dataset path: {relative}")
-    if not path.is_file():
-        raise ValueError(f"missing dataset artifact: {relative}")
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError as exc:
+        raise _MissingArtifact(f"missing dataset artifact: {relative}") from exc
+    if not stat.S_ISREG(mode):
+        raise ValueError(f"not a regular dataset artifact: {relative}")
     return path
 
 
@@ -238,16 +247,29 @@ def _file(root: Path, relative: str) -> Path:
         and not relative.startswith((PHYSICAL_PREFIX, *OTHER_CATEGORY_PREFIXES))
         and (root / "catalog/dataset.json").exists()
     ):
-        index = DatasetIndex.model_validate_json(_plain_file(root, "catalog/dataset.json").read_bytes())
+        from aisim_core.data.hygiene import bounded_json_bytes, json_sidecar_value
+
+        data = bounded_json_bytes(_plain_file(root, "catalog/dataset.json"))
+        try:
+            json_sidecar_value(data)
+        except RecursionError as exc:
+            raise ValueError("catalog/dataset.json exceeds the JSON nesting limit") from exc
+        index = DatasetIndex.model_validate_json(data)
         relative = storage_path(relative, {name: ref.root for name, ref in index.categories.items()})
     return _plain_file(root, relative)
 
 
-def _verify(root: Path, artifact: Artifact) -> Path:
+def _verify(root: Path, artifact: Artifact, *, data: bytes | None = None) -> Path:
+    """Verify the exact bytes used by a bounded reader, or stream the file when no bytes were supplied."""
     path = _file(root, artifact.path)
-    with path.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    if path.stat().st_size != artifact.bytes or digest != artifact.sha256:
+    if data is None:
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        size = path.stat().st_size
+    else:
+        digest = hashlib.sha256(data).hexdigest()
+        size = len(data)
+    if size != artifact.bytes or digest != artifact.sha256:
         raise ValueError(f"artifact integrity mismatch: {artifact.path}")
     if artifact.role == "fpm-library":
         # Native libraries are identified by the manifest declaration alone, so validate it before any branch on
@@ -259,7 +281,8 @@ def _verify(root: Path, artifact: Artifact) -> Path:
         if artifact.artifact_schema not in LIBRARY_SCHEMA_IDS:
             raise ValueError(f"unsupported FPM library schema ID {artifact.artifact_schema!r}: {artifact.path}")
     if artifact.format == "parquet" and (
-        artifact.rows is None or pq.ParquetFile(path).metadata.num_rows != artifact.rows
+        artifact.rows is None
+        or pq.ParquetFile(path if data is None else pa.BufferReader(data)).metadata.num_rows != artifact.rows
     ):
         raise ValueError(f"Parquet row count mismatch: {artifact.path}")
     if artifact.format == "parquet" and artifact.artifact_schema == OP_TABLE_SCHEMA_ID:
@@ -294,6 +317,14 @@ def check_manifest(root: Path, path: str) -> Manifest:
 
 def _check_manifest(root: Path, manifest: Manifest) -> Manifest:
     """Validate an already parsed manifest and all its declared inputs."""
+    _check_manifest_fields(manifest)
+    for artifact in manifest.artifacts:
+        _verify(root, artifact)
+    return manifest
+
+
+def _check_manifest_fields(manifest: Manifest) -> None:
+    """Check identity, purpose and artifact uniqueness without reading any files."""
     if manifest.configuration_id != configuration_id(manifest.category, manifest.purpose, manifest.identity):
         raise ValueError("configuration identity hash mismatch")
     # fpm manifests are execution-profile bundles (the shared-envelope FPM layout);
@@ -308,9 +339,6 @@ def _check_manifest(root: Path, manifest: Manifest) -> Manifest:
         values = [getattr(a, field) for a in manifest.artifacts if getattr(a, field) is not None]
         if len(values) != len(set(values)):
             raise ValueError(f"duplicate artifact {field}")
-    for artifact in manifest.artifacts:
-        _verify(root, artifact)
-    return manifest
 
 
 def check_envelope(root: Path, path: str) -> Manifest:

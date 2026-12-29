@@ -1012,6 +1012,22 @@ def test_profile_memory_uses_declared_bounds_without_graph_or_timing_data(profil
     json.dumps(result)  # The result is replayable; it contains no callables.
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("linear_attention_prefill_backend", "flashinfer"),
+        ("linear_attention_decode_backend", "triton"),
+        ("linear_attention_verify_backend", "flashinfer"),
+        ("linear_attention_replayssm_spec", True),
+        ("cuda_graph_backend_prefill", "breakable"),
+        ("cuda_graph_backend_prefill", "bogus"),
+    ],
+)
+def test_profile_memory_rejects_unrecorded_backend_controls(profile_memory, field, value):
+    with pytest.raises(ValueError, match=field):
+        profile_memory(**{field: value})
+
+
 def test_legacy_profile_remains_a_complete_declaration(profile_dict):
     resources = load_fpm_profile(profile_dict).deployments[0].resources
     assert resources.memory_source == "declared"

@@ -442,10 +442,29 @@ pub struct SglangConfig {
     pub swa_prefix_tails: Option<usize>,
     /// Measured serial batch-selection overhead for a pass with model work.
     pub scheduler_select_time_ms: f64,
+    /// SGLang `--scheduler-recv-interval` (SGLang default: 1). Above one, an
+    /// iteration reads arrivals only when the weighted count of iterations
+    /// since the last read reaches it; see
+    /// `crates/core/src/engine/scheduler/sglang/recv_skipper.rs`.
+    #[serde(
+        default = "default_scheduler_recv_interval",
+        skip_serializing_if = "is_default_scheduler_recv_interval"
+    )]
+    pub scheduler_recv_interval: usize,
 }
 
 const fn default_reserved_decode_tokens() -> usize {
     512
+}
+
+/// SGLang v0.5.23 default of `scheduler_recv_interval`
+/// (`arg_groups/fields/schedule.py:204-207`).
+const fn default_scheduler_recv_interval() -> usize {
+    1
+}
+
+fn is_default_scheduler_recv_interval(value: &usize) -> bool {
+    *value == default_scheduler_recv_interval()
 }
 
 const fn default_vlm_cache_bytes() -> u64 {
@@ -469,6 +488,7 @@ impl Default for SglangConfig {
             disaggregation_decode_extra_slots: None,
             swa_prefix_tails: None,
             scheduler_select_time_ms: 0.0,
+            scheduler_recv_interval: default_scheduler_recv_interval(),
         }
     }
 }
@@ -478,6 +498,10 @@ impl SglangConfig {
         ensure!(
             self.scheduler_select_time_ms.is_finite() && self.scheduler_select_time_ms >= 0.0,
             "sglang.scheduler_select_time_ms must be finite and non-negative"
+        );
+        ensure!(
+            self.scheduler_recv_interval > 0,
+            "sglang.scheduler_recv_interval must be positive"
         );
         ensure!(
             self.max_prefill_tokens > 0,
@@ -1290,6 +1314,27 @@ pub struct PassLaunchConfig {
     pub eager_queue_fraction: f64,
 }
 
+/// TensorRT-LLM attention-DP context-prefill balancing.
+///
+/// Modified simulation contract from NVIDIA TensorRT-LLM commit
+/// `a9aab9605ab233104355a72770a8cc13ce365280`,
+/// `tensorrt_llm/_torch/pyexecutor/py_executor.py` (`_balance_adp_requests`),
+/// Apache-2.0. See THIRD_PARTY_NOTICES.md.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttentionDpBalanceConfig {
+    /// Group passes to wait for context work on every rank before admitting it anyway.
+    #[serde(default = "default_adp_balance_timeout_iters")]
+    pub timeout_iters: usize,
+    /// Group passes to wait once every rank has context work before admitting it.
+    #[serde(default)]
+    pub batching_wait_iters: usize,
+}
+
+const fn default_adp_balance_timeout_iters() -> usize {
+    50
+}
+
 impl PassLaunchConfig {
     fn validate(&self) -> Result<()> {
         for (field, ms) in [
@@ -1448,6 +1493,9 @@ pub struct EngineConfig {
     /// for completed loads. See [`PassLaunchConfig`] for the MTP restriction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<PassLaunchConfig>,
+    /// TensorRT-LLM attention-DP context balancing. Unset disables balancing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_dp_balance: Option<AttentionDpBalanceConfig>,
     /// Whether complete blocks remain reusable after request release.
     #[serde(default = "default_true")]
     pub enable_prefix_caching: bool,
@@ -1591,6 +1639,8 @@ struct EngineConfigWire {
     async_scheduling: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     launch: Option<PassLaunchConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attention_dp_balance: Option<AttentionDpBalanceConfig>,
     #[serde(default = "default_true")]
     enable_prefix_caching: bool,
     #[serde(default = "default_true")]
@@ -1697,6 +1747,7 @@ impl<'de> Deserialize<'de> for EngineConfig {
             prefill_decode_interval: wire.prefill_decode_interval,
             async_scheduling: wire.async_scheduling,
             launch: wire.launch,
+            attention_dp_balance: wire.attention_dp_balance,
             enable_prefix_caching: wire.enable_prefix_caching,
             enable_chunked_prefill: wire.enable_chunked_prefill,
             speedup_ratio: wire.speedup_ratio,
@@ -1752,6 +1803,7 @@ impl Default for EngineConfig {
             prefill_decode_interval: 0,
             async_scheduling: None,
             launch: None,
+            attention_dp_balance: None,
             enable_prefix_caching: true,
             enable_chunked_prefill: true,
             speedup_ratio: 1.0,
@@ -2389,6 +2441,24 @@ impl EngineConfig {
                 "launch is supported only on aggregated workers"
             );
         }
+        if let Some(balance) = &self.attention_dp_balance {
+            ensure!(
+                self.worker_type == WorkerType::Aggregated,
+                "attention_dp_balance is supported only on aggregated workers"
+            );
+            ensure!(
+                self.native_host_offload.is_none(),
+                "attention_dp_balance does not support native_host_offload"
+            );
+            ensure!(
+                balance.timeout_iters > 0,
+                "attention_dp_balance.timeout_iters must be positive"
+            );
+            ensure!(
+                self.backend == Backend::Trtllm,
+                "attention_dp_balance is supported only for backend=trtllm"
+            );
+        }
         ensure!(
             self.backend == Backend::Sglang || !self.sglang.host_loop,
             "sglang.host_loop is supported only for backend=sglang"
@@ -2408,6 +2478,26 @@ impl EngineConfig {
         ensure!(
             !self.sglang.host_loop || self.worker_type != WorkerType::Decode,
             "sglang.host_loop is not modeled on a decode rank; the decode rank runs the text P/D decode loop"
+        );
+        ensure!(
+            self.backend == Backend::Sglang
+                || self.sglang.scheduler_recv_interval == default_scheduler_recv_interval(),
+            "sglang.scheduler_recv_interval is supported only for backend=sglang"
+        );
+        ensure!(
+            self.worker_type != WorkerType::Decode
+                || self.sglang.scheduler_recv_interval == default_scheduler_recv_interval(),
+            "sglang.scheduler_recv_interval is not modeled on a decode rank; transferred requests are not received through the request socket"
+        );
+        ensure!(
+            self.sglang.scheduler_recv_interval == default_scheduler_recv_interval()
+                || (self.afd.is_none()
+                    && !matches!(
+                        &self.timing_model,
+                        TimingModelConfig::External { provider, .. }
+                            if matches!(provider.as_str(), "afd" | "aic-afd")
+                    )),
+            "sglang.scheduler_recv_interval is unsupported for AFD"
         );
         ensure!(
             self.sglang.swa_prefix_tails.is_none() || self.backend == Backend::Sglang,
@@ -5383,6 +5473,89 @@ mod tests {
     }
 
     #[test]
+    fn sglang_scheduler_recv_interval_defaults_to_one_and_validates() {
+        let legacy = serde_json::json!({"backend": "sglang", "sglang": {}});
+        let config: EngineConfig = serde_json::from_value(legacy).unwrap();
+        assert_eq!(config.sglang.scheduler_recv_interval, 1);
+        config.validate().unwrap();
+        // The default stays out of serialized configurations.
+        let encoded = serde_json::to_value(&config).unwrap();
+        assert!(encoded["sglang"].get("scheduler_recv_interval").is_none());
+
+        let mut zero = config.clone();
+        zero.sglang.scheduler_recv_interval = 0;
+        let error = zero.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("sglang.scheduler_recv_interval must be positive"),
+            "{error}"
+        );
+        let negative =
+            serde_json::json!({"backend": "sglang", "sglang": {"scheduler_recv_interval": -1}});
+        assert!(serde_json::from_value::<EngineConfig>(negative).is_err());
+
+        for host_loop in [false, true] {
+            let mut config = config.clone();
+            config.sglang.host_loop = host_loop;
+            config.sglang.scheduler_recv_interval = 10;
+            config.validate().unwrap();
+            let encoded = serde_json::to_value(&config).unwrap();
+            assert_eq!(encoded["sglang"]["scheduler_recv_interval"], 10);
+            let decoded: EngineConfig = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded.sglang.scheduler_recv_interval, 10);
+        }
+
+        for (mut unsupported, message) in [
+            (
+                EngineConfig {
+                    afd: Some(Arc::new(sample_afd_config())),
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                },
+                "sglang.scheduler_recv_interval is unsupported for AFD",
+            ),
+            (
+                EngineConfig {
+                    timing_model: TimingModelConfig::External {
+                        provider: "aic-afd".to_string(),
+                        config: serde_json::json!({}),
+                    },
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                },
+                "sglang.scheduler_recv_interval is unsupported for AFD",
+            ),
+            (
+                EngineConfig::for_backend(Backend::Vllm),
+                "sglang.scheduler_recv_interval is supported only for backend=sglang",
+            ),
+            (
+                EngineConfig::for_backend(Backend::Trtllm),
+                "sglang.scheduler_recv_interval is supported only for backend=sglang",
+            ),
+            (
+                EngineConfig {
+                    worker_type: WorkerType::Decode,
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                },
+                "sglang.scheduler_recv_interval is not modeled on a decode rank",
+            ),
+        ] {
+            unsupported.validate().unwrap();
+            unsupported.sglang.scheduler_recv_interval = 10;
+            let error = unsupported.validate().unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+        }
+        // Another external provider keeps the scheduler's receive model.
+        let mut external = EngineConfig {
+            timing_model: TimingModelConfig::External {
+                provider: "aic".to_string(),
+                config: serde_json::json!({}),
+            },
+            ..EngineConfig::for_backend(Backend::Sglang)
+        };
+        external.sglang.scheduler_recv_interval = 10;
+        external.validate().unwrap();
+    }
+
+    #[test]
     fn sglang_scheduler_selection_cost_checks_external_provider_without_afd_metadata() {
         for provider in ["afd", "aic-afd", "aic", "custom"] {
             let mut config = EngineConfig {
@@ -5869,6 +6042,88 @@ mod tests {
             ..EngineConfig::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn attention_dp_balance_validates_backend_and_timeout() {
+        let mut config: EngineConfig = serde_json::from_value(serde_json::json!({
+            "backend": "trtllm",
+            "attention_dp_balance": {}
+        }))
+        .unwrap();
+        assert_eq!(
+            config.attention_dp_balance,
+            Some(AttentionDpBalanceConfig {
+                timeout_iters: 50,
+                batching_wait_iters: 0,
+            })
+        );
+        config.validate().unwrap();
+
+        config.attention_dp_balance = Some(AttentionDpBalanceConfig {
+            timeout_iters: 0,
+            batching_wait_iters: 0,
+        });
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("attention_dp_balance.timeout_iters must be positive")
+        );
+
+        let config = EngineConfig {
+            attention_dp_balance: Some(AttentionDpBalanceConfig {
+                timeout_iters: 50,
+                batching_wait_iters: 0,
+            }),
+            ..EngineConfig::default()
+        };
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("attention_dp_balance is supported only for backend=trtllm")
+        );
+
+        let config = EngineConfig {
+            backend: Backend::Trtllm,
+            attention_dp_balance: Some(AttentionDpBalanceConfig {
+                timeout_iters: 50,
+                batching_wait_iters: 0,
+            }),
+            native_host_offload: Some(
+                NativeHostOffloadConfig::new(16).with_connector(G2Connector::TrtllmKvcmV2),
+            ),
+            ..EngineConfig::default()
+        };
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("attention_dp_balance does not support native_host_offload")
+        );
+
+        for worker_type in [WorkerType::Prefill, WorkerType::Decode] {
+            let config = EngineConfig {
+                backend: Backend::Trtllm,
+                worker_type,
+                attention_dp_balance: Some(AttentionDpBalanceConfig {
+                    timeout_iters: 50,
+                    batching_wait_iters: 0,
+                }),
+                ..EngineConfig::default()
+            };
+            assert!(
+                config
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("attention_dp_balance is supported only on aggregated workers")
+            );
+        }
     }
 
     #[test]

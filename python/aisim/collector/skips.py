@@ -7,6 +7,7 @@ An entry in ``SKIPS`` skips a case when every key matches:
 
 - ``backend``, ``op`` and ``sm``: the run;
 - ``sm_except``: any explicitly selected SM outside the listed set;
+- ``system``: the XPU system of the run (``collect.py --gpu``), since XPU has no SM;
 - ``model``: the ``architecture`` of the case file a model row comes from;
 - ``dtype``: the case's dtype or quant mode;
 - ``dispatch``: a kernel the op plan picks for the backend; the entry leaves
@@ -16,7 +17,7 @@ An entry in ``SKIPS`` skips a case when every key matches:
 A list matches any of its values; a callable is a predicate on the value. An
 entry without either SM selector applies on every SM. A ``model`` entry drops that file's
 rows before cases are merged, so a shape another model also needs is still
-collected; besides ``model`` it may name only run selectors.
+collected; besides ``model`` it may name only run selectors other than ``system``.
 
 Add an entry only when the cases would be mismeasured, would hang, would fail
 as a whole block, or come from a model the backend cannot serve. Write the
@@ -24,11 +25,13 @@ reason as a comment above the entry, and edit or delete the entry when the
 reason stops being true. Everything else runs, and its failures are recorded.
 
 SM lists name the SMs the collector targets: 80, 86, 89, 90, 100, 103, 120.
+System names are the XPU systems in ``XPU_SYSTEMS``.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 from collections import Counter
 from collections.abc import Callable, Iterable
 
@@ -226,6 +229,12 @@ SKIPS: list[dict] = [
     # is packaged for this NVFP4 alias, so its cases fail at construction on
     # every run.
     {"backend": "vllm", "op": "moe", "model_name": "RadixArk/Qwen3.8-2.4T-A95B-NVFP4"},
+    # Only SGLang's MoE collector draws Zipf routing (sglang/collect_moe.py
+    # _router_logits). TRT-LLM's and vLLM's raise "Unsupported distributed mode"
+    # inside the token sweep, after the module build and TRT-LLM's autotune
+    # (trtllm/collect_moe.py _run_moe_case, vllm/collect_moe.py run_moe_torch),
+    # so every zipf case would fail as a block after a full build.
+    {"backend": ["trtllm", "vllm"], "op": "moe", "distribution": "zipf"},
     # Large-EP MoE (moe_ep): SGLang's collector drives DeepEPMoE with FP8
     # activations on the DeepGEMM runner, so block-scaled FP8 is the one quant
     # mode it times. This keeps the coverage collected before.
@@ -461,6 +470,64 @@ SKIPS: list[dict] = [
     # SGLang: the mHC collector has no GLM-5.3-Flash route (the GLM call sites
     # were never ported to SGLang's current mHC module), so every case would fail.
     {"backend": "sglang", "op": "mhc_module", "model": "Glm5NextForConditionalGeneration"},
+    # Qwen3.8-Flash-Next's hyper-connection is SGLang's GatedResidual
+    # (layers/hyperconnection.py), whose mix/combine call sites only the SGLang
+    # mHC collector routes: the vLLM collector refuses an architecture without an
+    # audited route (vllm/collect_mhc_module.py _require_audited_runtime), so every
+    # case fails. TRT-LLM leaves the whole model out (below).
+    {"backend": "vllm", "op": "mhc_module", "model": "Qwen4ExpForConditionalGeneration"},
+    # SGLang refuses --qsa-indexer-dtype fp8_e4m3 at server start off SM90/SM100
+    # ("requires a CUDA SM90/SM100 GPU", arg_groups/model_overrides/qwen4_exp.py:
+    # 78-88; is_sm100 is capability major 10), so every FP8-indexer case of the
+    # Qwen3.8-Flash-Next module op fails at its module build there.
+    {"backend": "sglang", "op": "qwen38_module", "indexer_dtype": "fp8_e4m3", "sm": [80, 86, 89, 120]},
+    # Nothing reads the Qwen3.8-Flash-Next QSA verify rows (collect_qwen38_module, phase
+    # verify): the Rust qwen38 loader reads and skips them (perf_database/qwen38.rs), so
+    # a full collection would spend about 1 GPU-h per SM on rows no prediction uses.
+    # Their two re-smokes also failed pass rules written before each run
+    # (aisim-data-internal:evidence/diagnostics/qwen38-flash-next-sglang/qwen38-qsa-verify-smoke/README.md).
+    # Delete this entry only
+    # when both hold: a smoke, run from a branch commit without it, passes, and a
+    # consumer reads verify rows.
+    {"backend": "sglang", "op": "qwen38_module", "phase": "verify"},
+    # Below TP 4 on a GPU under 160 GiB, serving's decode CUDA graph stops short of the
+    # wide QSA decode batches (arg_groups/memory_hook.py:89-180 via
+    # runtime_limits.serving_memory_defaults; arg_groups/cuda_graph_hook.py
+    # generate_decode_cuda_graph_batch_sizes). It stops at 256 on SM90 (H100, H200)
+    # and SM120 (RTX PRO 6000), so those batches would time eagerly. The QSA decode rows
+    # below 256 are graph-timed, and the Rust qwen38 loader admits one CUDA-graph mode
+    # per component and phase (perf_database/qwen38.rs load), so one eager row would fail
+    # the system's whole table. On SM89 the graph stops at 32 on 35-60 GiB parts (L40S,
+    # L40, RTX 6000 Ada) and at 48 on the 24 GiB L4, so every QSA, PLE and PLE-gather
+    # decode batch past 32 is left out there (L4 loses its graph-timed 40 and 48).
+    {
+        "backend": "sglang",
+        "op": "qwen38_module",
+        "sm": [90, 120],
+        "component": "qsa",
+        "phase": "generation",
+        "tp_size": [1, 2],
+        "batch_size": [384, 512],
+    },
+    {
+        "backend": "sglang",
+        "op": "qwen38_module",
+        "sm": 89,
+        "component": ["qsa", "ple", "ple_gather"],
+        "phase": "generation",
+        "tp_size": [1, 2],
+        "batch_size": [40, 48, 64, 96, 128, 192, 256, 384, 512],
+    },
+    # TRT-LLM's and vLLM's GDN run functions take no SSM state dtype and run the
+    # float32 state (op_plans._gdn_rows_without_state_dtype), so a bfloat16-state
+    # case would time the float32 state again under the bfloat16 case.
+    {"backend": ["trtllm", "vllm"], "op": "gdn", "mamba_ssm_dtype": "bfloat16"},
+    # TRT-LLM's and vLLM's GDN collectors time context and generation only: their
+    # run_gdn_torch raises "Unknown phase" for a verify (speculative target-verify)
+    # case (vllm/collect_gdn.py at once; trtllm/collect_gdn.py after importing the
+    # framework's GDN modules), so every verify case fails as a block.
+    # Delete this entry when either collector times its framework's MTP verify path.
+    {"backend": ["trtllm", "vllm"], "op": "gdn", "phase": "verify"},
     # vLLM: mhc_module_perf has no architecture in its key, and DeepSeek-V4-Flash
     # shares (hc_mult, hidden_size) with GLM-5.3-Flash, whose rows vLLM
     # collects, so DeepSeek-V4 rows would merge with GLM's.
@@ -523,9 +590,39 @@ SKIPS: list[dict] = [
     # SGLang times Qwen3.8-Flash-Next's QSA as its own module table, not as an
     # MSA module row; this collector has no SGLang QSA builder.
     {"backend": "sglang", "op": _MSA_MODULE_OPS, "model": "Qwen4ExpForConditionalGeneration"},
+    # B60: XPU serves attention on FLASH_ATTN (vllm/platforms/xpu.py XPUPlatform.get_attn_backend_cls),
+    # which has no FA4 kernel there, so FlashAttentionBackend.supports_head_size (v1/attention/backends/
+    # flash_attn.py) takes head sizes up to 256 in multiples of 8 only; a larger head fails as a whole block.
+    {
+        "backend": "vllm",
+        "op": _ATTENTION_OPS,
+        "system": "b60",
+        "head_dim": lambda head_dim: head_dim > 256 or head_dim % 8 != 0,
+    },
+    # B60: vllm_xpu_kernels has no compiled kernel for these shapes and falls back to PyTorch attention
+    # (flash_attn_interface.py flash_attn_varlen_func; failing run on B60).
+    {"backend": "vllm", "op": _ATTENTION_OPS, "system": "b60", "head_dim": 192},
+    {"backend": "vllm", "op": _ATTENTION_OPS, "system": "b60", "head_dim": 256, "q_per_kv": 16},
+    # B60: the Xe2 chunk and decode policies in libattn_kernels_xe_2 have a local head-64
+    # kernel only with sinks. Without one, flash_attn_interface.py:flash_attn_varlen_func
+    # falls back to PyTorch. Head sizes 128 and 256 have native no-sink local kernels.
+    {
+        "backend": "vllm",
+        "op": _ATTENTION_OPS,
+        "system": "b60",
+        "head_dim": 64,
+        "window_size": lambda window: window > 0,
+        "has_sink": False,
+    },
+    # B60: vLLM model_executor/layers/fused_moe/config.py:FusedMoEParallelConfig.make
+    # sets tp_size=1 with EP enabled. A combined TP/EP case would label the EP layout incorrectly.
+    {"backend": "vllm", "op": "moe", "system": "b60", "parallel": "tp_ep"},
 ]
 
-_RUN_KEYS = frozenset(("backend", "op", "sm", "sm_except"))
+# The XPU systems a ``system`` entry may name: the ``collect.py --gpu`` names of XPU runs.
+XPU_SYSTEMS = ("b60",)
+
+_RUN_KEYS = frozenset(("backend", "op", "sm", "sm_except", "system"))
 _MISSING = object()
 
 # Case attribute names that carry a dtype or quant mode.
@@ -546,11 +643,19 @@ def _check(skips: list[dict]) -> None:
             extra = sorted(set(entry) - _RUN_KEYS - {"model"})
             if extra:
                 raise ValueError(f"{where}: a model entry may name only run selectors besides model, not {extra}")
+            # Model rows are dropped before cases are merged, where the run's XPU system is not known.
+            if "system" in entry:
+                raise ValueError(f"{where}: a model entry cannot name a system")
             if not all(isinstance(model, str) for model in _values(entry["model"])):
                 raise ValueError(f"{where}.model must name case-file architectures")
         for key in ("sm", "sm_except"):
             if key in entry and not all(type(sm) is int for sm in _values(entry[key])):
                 raise ValueError(f"{where}.{key} must be SM versions")
+        if "system" in entry:
+            if not set(_values(entry["system"])) <= set(XPU_SYSTEMS):
+                raise ValueError(f"{where}.system must name XPU systems in {XPU_SYSTEMS}")
+            if "sm" in entry or "sm_except" in entry:
+                raise ValueError(f"{where}: an XPU system entry has no SM selector")
 
 
 def _values(want) -> list:
@@ -563,11 +668,11 @@ def _matches(want, value) -> bool:
     return value in want if isinstance(want, (list, tuple, set, frozenset)) else value == want
 
 
-def _applies(entry: dict, backend: str | None, op: str | None, sm: int | None) -> bool:
-    """Whether an entry's run keys match this backend, op and SM."""
+def _applies(entry: dict, backend: str | None, op: str | None, sm: int | None, system: str | None = None) -> bool:
+    """Whether an entry's run keys match this backend, op, SM and XPU system."""
     if "sm_except" in entry and (sm is None or _matches(entry["sm_except"], sm)):
         return False
-    for key, value in (("backend", backend), ("op", op), ("sm", sm)):
+    for key, value in (("backend", backend), ("op", op), ("sm", sm), ("system", system)):
         if key in entry and (value is None or not _matches(entry[key], value)):
             return False
     return True
@@ -598,19 +703,21 @@ def split(
     dtypes_of: Callable[[object], Iterable[str]],
     *,
     dispatch_entries: bool | None = None,
+    system: str | None = None,
 ) -> tuple[list, list[tuple[object, dict, str]]]:
     """Split cases into the kept ones and ``(case, entry, region)`` for each skipped one.
 
     ``dtypes_of`` gives a case's dtypes for the ``dtype`` key; ``region`` names
     what the entry matched, such as ``dtype=fp8_block`` or ``op=compute_scale``.
     ``dispatch_entries`` applies only the entries that name a ``dispatch``
-    (True), only the others (False), or all of them (None).
+    (True), only the others (False), or all of them (None). ``system`` is the
+    run's XPU system, which ``system`` entries need.
     """
     entries = [
         entry
         for entry in SKIPS
         if "model" not in entry
-        and _applies(entry, backend, op, sm)
+        and _applies(entry, backend, op, sm, system)
         and (dispatch_entries is None or ("dispatch" in entry) == dispatch_entries)
     ]
     cases = list(cases)
@@ -667,18 +774,26 @@ def case_dtypes(test_case) -> list[str]:
     return dtypes
 
 
-def filter_cases(test_cases, backend: str, op: str, sm_version: int | None):
+def filter_cases(test_cases, backend: str, op: str, sm_version: int | None, system: str | None = None):
     """Drop the cases an entry skips before queueing; return ``(kept, skipped)``.
 
     Cases are matched on their typed attributes, so a positional (list) case is
     skipped only by an entry that names no case field.
     """
-    kept, skipped = split(test_cases, backend, op, sm_version, case_dtypes, dispatch_entries=False)
+    kept, skipped = split(test_cases, backend, op, sm_version, case_dtypes, dispatch_entries=False, system=system)
     if skipped:
         counts = Counter(repr(entry) for _case, entry, _region in skipped)
         summary = "; ".join(f"{count}x {entry}" for entry, count in sorted(counts.items()))
         logger.info(f"{op}: skipped {len(skipped)}/{len(kept) + len(skipped)} cases before queueing ({summary})")
     return kept, skipped
+
+
+def xpu_system() -> str:
+    """The run's XPU system: the ``collect.py --gpu`` name, which collect.py exports as ``COLLECTOR_SYSTEM``."""
+    system = os.environ.get("COLLECTOR_SYSTEM", "").strip()
+    if system not in XPU_SYSTEMS:
+        raise RuntimeError(f"XPU collection needs --gpu naming an XPU system in {XPU_SYSTEMS} (e.g. --gpu b60)")
+    return system
 
 
 def detect_sm_version() -> int | None:

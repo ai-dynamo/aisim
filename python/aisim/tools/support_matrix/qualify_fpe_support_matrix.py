@@ -11,6 +11,7 @@ import json
 import math
 import re
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from pathlib import Path
 
 PHASES = {"prefill", "decode_start", "decode_end", "mixed"}
@@ -49,7 +50,9 @@ def qualify(
     expected_sha: str,
     expected_wheel_sha256: str,
     required_probes: list[dict[str, str]],
+    on_shard: Callable[[list[dict], dict], None] | None = None,
 ) -> dict:
+    """Validate all shards. Consumers may summarize a shard but must wait for success before publishing."""
     if not re.fullmatch(r"[0-9a-f]{40}", expected_sha):
         raise ValueError("expected source SHA must be a full commit")
     if not re.fullmatch(r"[0-9a-f]{64}", expected_wheel_sha256):
@@ -123,6 +126,10 @@ def qualify(
         if metadata["plan_count"] != len(phases):
             raise ValueError(f"plan count does not match probe results: {path}")
         qualified.update(k[: len(IDENTITY)] for k, p in passed.items() if p == PHASES)
+        if on_shard is not None:
+            on_shard(rows, metadata)
+        # Free this shard before decoding the next one, including the phase maps.
+        del payload, rows, phases, passed
     if found != expected:
         raise ValueError(f"missing shards: {sorted(expected - found)}")
     if missing := required - qualified:
