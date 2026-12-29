@@ -77,7 +77,7 @@ Bayesian optimizer in `aisim recommend`, run `python3 -m pip install 'aisim[sear
 
 ### Default operation data
 
-By default, AISim resolves [`ai-dynamo/aisim-data@main`](https://huggingface.co/datasets/ai-dynamo/aisim-data) to one commit per online process. It verifies file hashes and caches the results by commit. Offline runs without a configured source use the release's shipped revision from the cache. Set `AISIM_DATASET=<repo>@<full SHA>` to select a specific revision. The wheel still includes separate [DeepSeek V4.1 operator profiles](python/aisim/src/aisim_core/systems/profiles/dsv41/README.md).
+Without a configured source, AISim resolves [`ai-dynamo/aisim-data@main`](https://huggingface.co/datasets/ai-dynamo/aisim-data) to one commit per online process. It verifies file hashes and caches the results by commit. Offline runs without a configured source use the release's shipped revision from the cache. A source saved by `aisim init` takes precedence over these defaults.
 
 If your code read `aisim_core/systems/data` inside the installed package, use `--systems-paths`, `AICONFIGURATOR_SYSTEMS_PATH` or a composed root instead.
 
@@ -95,12 +95,18 @@ limits. Choose when the data arrives:
 | `aisim data status` | Show the pin, cache path and size, saved choice and cached files. |
 | `aisim data clear` | Remove the cache and the saved choice. |
 
-For an offline or air-gapped host, prefetch once while connected and copy the cache
-directory. Set `AISIM_DATASET=ai-dynamo/aisim-data@<full SHA>` to the cached commit
-and run with `AISIM_DATA_OFFLINE=1 AISIM_DATA_CACHE=<copy>`. The cache holds
-the operation data and the Hugging Face model configs. Roots you
-supply with `--systems-paths` or `AICONFIGURATOR_SYSTEMS_PATH` never download
-anything. The [CLI reference](docs/reference/cli.md#default-operation-data) lists
+For an offline or air-gapped host, prefetch while connected and copy the cache
+directory, including the operation data and Hugging Face model configs. Set
+`AISIM_DATA_OFFLINE=1 AISIM_DATA_CACHE=<copy>`. To select a cached commit, use
+`AISIM_DATASET=ai-dynamo/aisim-data@<full SHA>` with the SHA listed under
+`revisions[].revision` by `aisim data status`.
+
+For a [DeepSeek V4.1 operator profile](python/aisim/src/aisim_core/systems/profiles/dsv41/README.md),
+call `dsv41_systems_path` with the cached commit selected. Then unset `AISIM_DATASET`
+before predicting with the returned root. An explicit dataset pin can override
+the profile's tables. Keep offline mode and the cache location set.
+
+The [CLI reference](docs/reference/cli.md#default-operation-data) lists
 every setting, and [Choose how data arrives](docs/reference/cli.md#init-status-clear)
 covers `init`, `status` and `clear`.
 
