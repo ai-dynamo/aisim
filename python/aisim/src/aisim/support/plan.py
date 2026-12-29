@@ -1081,6 +1081,9 @@ def _refresh_record(root: Path, saved: SupportRequest, prior: dict[str, Any], ta
                 for directory in (root / "predict", root / "recommend")
                 for path in directory.glob("*")
                 if path.relative_to(root) not in target
+                # A killed replacement may leave its private staging directory.
+                # Its contents are never inputs and are never reused or deleted.
+                and not (path.name.startswith(_STAGE_PREFIX) and path.is_dir() and not path.is_symlink())
             ),
         },
         sort_keys=True,
@@ -1541,15 +1544,13 @@ def create_plan(request: SupportRequest, output_dir: str | Path, *, overwrite: b
                 with destination.open("xb") as handle:
                     handle.write(content)
             else:
-                temporary = None
-                try:
-                    with tempfile.NamedTemporaryFile(dir=root, prefix=_STAGE_PREFIX, delete=False) as handle:
+                # os.replace requires the source and destination on one filesystem;
+                # a pilot directory can be a mount separate from the campaign root.
+                with tempfile.TemporaryDirectory(dir=destination.parent, prefix=_STAGE_PREFIX) as stage:
+                    with tempfile.NamedTemporaryFile(dir=stage, delete=False) as handle:
                         temporary = Path(handle.name)
                         handle.write(content)
                     os.replace(temporary, destination)
-                finally:
-                    if temporary is not None:
-                        temporary.unlink(missing_ok=True)
         if refresh is not None:
             journal.unlink()
         (root / "systems/data").mkdir(parents=True, exist_ok=True)

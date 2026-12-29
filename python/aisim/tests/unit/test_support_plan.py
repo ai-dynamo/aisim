@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import builtins
+import errno
 import fcntl
 import hashlib
 import inspect
@@ -856,6 +857,35 @@ def test_interrupted_legacy_refresh_retries_before_collection(tmp_path, monkeypa
     _assert_estimator_refresh(root, before, after)
 
 
+@pytest.mark.parametrize("directory", ["predict", "recommend"])
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_refresh_with_pilots_on_separate_filesystem(tmp_path, monkeypatch, directory, interrupt):
+    root = tmp_path / "plan"
+    request = _frozen_plan(root, "legacy_hardware_bound", "estimator-fields-v2.json")
+    before = _file_contents(root)
+    separate = root / directory
+    replace = os.replace
+    replacements = []
+
+    def replace_on_same_filesystem(source, destination):
+        # Model a mount at the pilot directory without requiring mount privileges.
+        if Path(source).is_relative_to(separate) != Path(destination).is_relative_to(separate):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        replacements.append(destination)
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", replace_on_same_filesystem)
+    if interrupt:
+        _interrupt_refresh(monkeypatch, request, root, f"{directory}/pilot.yaml")
+        with pytest.raises(ValueError, match="refresh"):
+            check_plan(request, root, for_collection=True)
+    create_plan(request, root, overwrite=True)
+    assert root / directory / "pilot.yaml" in replacements
+    check_plan(request, root, for_collection=True)
+    after = {name: data for name, data in _file_contents(root).items() if name != ".support.lock"}
+    _assert_estimator_refresh(root, before, after)
+
+
 @pytest.mark.parametrize("relative", ["predict/pilot.yaml", "recommend/pilot.yaml"])
 def test_killed_before_pilot_replace_blocks_collection_until_retry(tmp_path, relative):
     root = tmp_path / "plan"
@@ -877,8 +907,10 @@ os.replace = stop_before_replace
 create_plan(SupportRequest.from_yaml(root / "request.yaml"), root, overwrite=True)
 """
     assert subprocess.run([sys.executable, "-c", script, str(root), relative], timeout=30).returncode == 73
-    assert list(root.glob(".support-stage-*"))
-    assert list((root / relative).parent.iterdir()) == [root / relative]
+    stages = list((root / relative).parent.glob(".support-stage-*"))
+    assert len(stages) == 1
+    staged = list(stages[0].iterdir())
+    assert len(staged) == 1 and staged[0].is_file()
     with pytest.raises(ValueError, match="refresh"):
         check_plan(request, root, for_collection=True)
     unrelated = root / ".support-stage-user"
@@ -908,6 +940,7 @@ def test_refresh_preserves_unrelated_pilots(tmp_path, monkeypatch, interrupt):
         "recommend/pilot.yaml",
         "commands.json",
         "predict/extra.yaml",
+        "predict/.support-stage-user",
         "support-plan.json",
         ".support-refresh.json",
     ],
