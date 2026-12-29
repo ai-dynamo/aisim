@@ -181,12 +181,23 @@ pub(crate) struct SglangArgs {
     pub clip_max_new_tokens: Option<usize>,
     pub schedule_conservativeness: Option<f64>,
     pub scheduler_select_time_ms: f64,
+    /// SGLang `--scheduler-recv-interval`; unset reads the socket every iteration.
+    pub scheduler_recv_interval: Option<usize>,
     pub vlm_cache_bytes: Option<u64>,
     pub host_loop: bool,
+    /// `overlap_output_release`: a finished request keeps its slot and KV
+    /// until the next batch is formed.
+    pub hold_finishing_slots: bool,
     pub disaggregation_decode_enable_radix_cache: bool,
     pub num_reserved_decode_tokens: Option<usize>,
     pub disaggregation_decode_extra_slots: Option<usize>,
     pub swa_prefix_tails: Option<usize>,
+    /// SGLang `--min-free-slots-delay` as configured; the scheduler resolves it.
+    pub min_free_slots_delay: Option<usize>,
+    /// SGLang `--prefill-max-requests`.
+    pub prefill_max_requests: Option<usize>,
+    /// SGLang `--enable-prefill-delayer` and its controls.
+    pub prefill_delayer: Option<crate::engine::SglangPrefillDelayerConfig>,
     pub frontend: Option<FrontendConfig>,
 }
 

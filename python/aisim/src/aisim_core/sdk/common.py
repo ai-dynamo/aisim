@@ -439,9 +439,17 @@ class Qwen4ExpConfig:
     vision_config: VisionEncoderConfig | None = None
     image_token_id: int = 0
     video_token_id: int = 0
-    # Explicit PLE table placement ("resident" or "pinned") from config
-    # offload settings; None defers to each backend's default.
+    # PLE table placement from ``ple_offload_embedding`` / ``ple_offload_backend``:
+    # "pinned" (host), "file" (SGLang only) or "resident". None when the config
+    # is silent; each backend then applies its own default (SGLang and
+    # TensorRT-LLM pin the table, vLLM keeps it resident).
     ple_placement: str | None = field(default=None, kw_only=True)
+    # Per-layer n-gram table rows are padded to this multiple (SGLang
+    # ``Qwen4ExpPLEEmbedding._build_head_vocab_and_offsets``).
+    make_ngram_vocab_size_divisible_by: int = field(default=128, kw_only=True)
+    # Declared PLE table dtype (``ple_embedding_dtype``); the SGLang model also
+    # applies the checkpoint's quantization metadata (``_ple_table_is_fp8``).
+    ple_embedding_dtype: str = field(default="bfloat16", kw_only=True)
 
     @property
     def qsa_block_topk(self) -> int:

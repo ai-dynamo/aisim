@@ -7,9 +7,13 @@
 // See THIRD_PARTY_NOTICES.md for the complete source list and modification scope.
 // Modified behavioral adaptation of SGLang v0.5.22; see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
+// The prefill admission controls' call sites and shortest-prefill-first are modified behavioral
+// adaptations of SGLang v0.5.23; see THIRD_PARTY_NOTICES.md.
+// Source: https://github.com/sgl-project/sglang/tree/297e54fd105e974cdf401e5b4d20253a22c16f90
 
 use super::super::AdmissionEvent;
-use super::config::{SglangConfig, ceil_to_block};
+use super::admission::{PrefillDelayer, PrefillDelayerPass, min_free_slots_delays};
+use super::config::{SchedulePolicy, SglangConfig, ceil_to_block};
 use super::request::{SglangRequest, WaitingQueue};
 use crate::engine::CacheTierAttribution;
 use crate::engine::kv_manager::SglangKvManager;
@@ -35,11 +39,56 @@ pub(super) struct AdmitResult {
     pub(super) batch_is_full: bool,
 }
 
+/// Request slots a fresh-KV pass may still fill (`get_num_allocatable_reqs`):
+/// the running-request limit minus the running batch and the slots that
+/// `occupied_request_slots` holds. `None` when the stage admits no new request.
+pub(super) fn free_request_slots(
+    config: &SglangConfig,
+    running: usize,
+    occupied_request_slots: Option<usize>,
+) -> Option<usize> {
+    occupied_request_slots.map(|occupied| {
+        config
+            .max_running_requests
+            .saturating_sub(running + occupied)
+    })
+}
+
+/// Whether `--min-free-slots-delay` holds a pass's new admissions
+/// (`MinFreeSlotsDelayer`, `scheduler.py:4103-4113`): requests run, no chunk is
+/// in flight, and fewer than the minimum request slots are free.
+pub(super) fn min_free_slots_hold(
+    config: &SglangConfig,
+    running_batch_size: usize,
+    free_slots: usize,
+    chunk_in_flight: bool,
+) -> bool {
+    !chunk_in_flight
+        && config.min_free_slots.is_some_and(|min_free_slots| {
+            min_free_slots_delays(min_free_slots, running_batch_size, free_slots)
+        })
+}
+
 /// SGLang v0.5.22 `PrefillBudget` and `PrefillAdder` for a single full-KV pool.
 /// AISim allocates each selected request immediately. Add those new pages back
 /// when querying capacity so the offsets charge them exactly once; prefix locks
 /// remain excluded from the live evictable capacity.
 /// With no fresh-admission slot budget, only existing chunks may continue.
+///
+/// The v0.5.23 admission controls apply where SGLang applies them:
+/// `--min-free-slots-delay` before the adder is built (`scheduler.py:4103-4113`),
+/// `--prefill-max-requests` at each new request (`schedule_policy.py:1398-1399`),
+/// and the prefill delayer once a candidate fits (`schedule_policy.py:1158-1166`,
+/// `1445-1454`). `delayer` is the pass's delayer, if one is configured.
+///
+/// `finishing_in_batch` counts the requests that finished in the last pass and
+/// whose result the overlap loop has not processed: they hold slots (within
+/// `occupied_request_slots`) and still belong to SGLang's running batch, whose
+/// size the delays read (`len(running_batch.reqs)`, `scheduler.py:4103`;
+/// `running_batch.batch_size()`, `schedule_policy.py:1449`).
+/// `continuation_chunk_cap` is shortest-prefill-first's cap on a continuing chunk
+/// (`apply_schedule_policy`); `None` leaves the chunk the whole budget.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn get_new_batch_prefill(
     waiting: &mut WaitingQueue,
     kv_manager: &mut SglangKvManager,
@@ -48,6 +97,9 @@ pub(super) fn get_new_batch_prefill(
     running: &[SglangRequest],
     mut batch_is_full: bool,
     occupied_request_slots: Option<usize>,
+    finishing_in_batch: usize,
+    mut delayer: Option<(&PrefillDelayer, &mut PrefillDelayerPass)>,
+    continuation_chunk_cap: Option<usize>,
 ) -> AdmitResult {
     let mut total_offset: f64 = running
         .iter()
@@ -66,12 +118,27 @@ pub(super) fn get_new_batch_prefill(
     let mut can_run = Vec::new();
     let mut admissions = Vec::new();
     let mut prefill_fpm = Vec::new();
+    // A continuation in this batch that stays unfinished after it (SGLang's `chunked_req` after
+    // `add_chunked_req`).
+    let mut unfinished_chunk = false;
 
-    let available_running_slots = occupied_request_slots.map(|occupied| {
-        config
-            .max_running_requests
-            .saturating_sub(running.len() + occupied)
-    });
+    let available_running_slots = free_request_slots(config, running.len(), occupied_request_slots);
+    let running_batch_size = running.len() + finishing_in_batch;
+    // With requests running and no chunk in flight, wait until enough request
+    // slots are free to admit several requests together.
+    if available_running_slots.is_some_and(|slots| {
+        min_free_slots_hold(
+            config,
+            running_batch_size,
+            slots,
+            waiting.has_continuation(),
+        )
+    }) {
+        return AdmitResult::default();
+    }
+    // The delayer's queue length excludes the continuing chunk, which SGLang
+    // holds as `chunked_req` outside its waiting queue.
+    let delayer_waiting_len = waiting.len() - usize::from(waiting.has_continuation());
     // An in-flight chunk owns KV and must run before newly matched requests,
     // including under LPM or a full running batch.
     if waiting.has_continuation()
@@ -89,6 +156,14 @@ pub(super) fn get_new_batch_prefill(
             };
             if batch_is_full || can_run.len() >= slots {
                 batch_is_full = true;
+                waiting.push_front(req);
+                break;
+            }
+            // `--prefill-max-requests` counts a continuing chunk as well.
+            if config
+                .prefill_max_requests
+                .is_some_and(|limit| can_run.len() >= limit)
+            {
                 waiting.push_front(req);
                 break;
             }
@@ -149,16 +224,25 @@ pub(super) fn get_new_batch_prefill(
             let chunk_tokens = if !first_admission {
                 // Unlike a new chunk, a continuation uses the remaining budget
                 // without page-flooring and may proceed even with no headroom.
-                let limit = rem_chunk_tokens.min(remaining_total) as usize;
-                let limit = if limit > 0 {
-                    limit
-                } else {
-                    rem_chunk_tokens as usize
-                };
+                // Shortest-prefill-first caps that budget (`add_chunked_req`,
+                // `schedule_policy.py:1169-1171`).
+                let budget = continuation_chunk_cap
+                    .map_or(rem_chunk_tokens, |cap| rem_chunk_tokens.min(cap as f64));
+                let limit = budget.min(remaining_total) as usize;
+                let limit = if limit > 0 { limit } else { budget as usize };
                 extend_input.min(limit)
             } else if ceil_to_block(extend_input, config.block_size) as f64 <= rem_chunk_tokens {
                 extend_input
             } else {
+                // Under shortest-prefill-first SGLang tracks one unfinished chunk only, so a
+                // request that would start a second one ends the pass's admissions
+                // (`schedule_policy.py:1646-1652`).
+                if unfinished_chunk
+                    && config.schedule_policy == SchedulePolicy::ShortestPrefillFirst
+                {
+                    waiting.push_front(req);
+                    break 'requests;
+                }
                 let chunk = (rem_chunk_tokens as usize / config.block_size) * config.block_size;
                 if chunk == 0 {
                     waiting.push_front(req);
@@ -172,6 +256,16 @@ pub(super) fn get_new_batch_prefill(
             } else {
                 req.budget_max_output_tokens.min(config.clip_max_new_tokens)
             };
+
+            // The candidate fits, so the delayer decides the pass now, before a
+            // host load-back is queued. A continuing chunk runs whatever it says.
+            if let Some((state, pass)) = delayer.as_mut()
+                && !pass.allows_prefill(state, running_batch_size, delayer_waiting_len)
+                && first_admission
+            {
+                waiting.push_front(req);
+                break 'requests;
+            }
 
             if host_tokens > 0 {
                 // SGLang's load-back counts `min(max_new_tokens - len(output_ids), reserve)`:
@@ -215,6 +309,9 @@ pub(super) fn get_new_batch_prefill(
             }
             break (start, chunk_tokens, output_reserve);
         };
+        if !first_admission && chunk_tokens < req.current_sequence_len().saturating_sub(start) {
+            unfinished_chunk = true;
+        }
         let charged_input_tokens = ceil_to_block(chunk_tokens, config.block_size) as f64;
 
         let chunk_end = start + chunk_tokens;

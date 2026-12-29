@@ -1739,9 +1739,11 @@ def log_perf(
 
 
 # Measured-value columns in a perf row. Everything else is the row's identity
-# (shape/config/kernel) key. log_perf writes exactly these metrics — the timed
-# ``latency`` plus the optional ``power``/``power_limit`` from power_stats.
-PERF_METRIC_COLUMNS = ("latency", "power", "power_limit")
+# (shape/config/kernel) key. log_perf writes the timed ``latency`` plus the optional
+# ``power``/``power_limit`` from power_stats; qwen38_module_perf's QSA verify rows also
+# carry the indexer and top-k kernel times of the call (``indexer_latency``,
+# ``topk_latency``; collector/sglang/collect_qwen38_module.py), which no other table names.
+PERF_METRIC_COLUMNS = ("latency", "power", "power_limit", "indexer_latency", "topk_latency")
 
 
 @dataclass(frozen=True)
@@ -2761,6 +2763,9 @@ def _prepare_perf_file(
         else:
             old_table, merge_target = _read_attested_parquet(parquet_path, pq=pq, locked_root=locked_root)
             table, merged_existing, new_rows = _merge_perf_rows(table, old_table, parquet_path, pa=pa, pc=pc_compute)
+    if parquet_path.name == _QWEN38_PERF_PARQUET:
+        # A table without a merge too: its sub-time columns are float64 even when no row measured one.
+        table = _qwen38_sub_time_columns(table, pa=pa)
     table = _normalize_power_metrics(table, pa=pa, pc=pc_compute)
 
     temporary = perf_preparation_path(parquet_path)
@@ -3475,6 +3480,85 @@ def _identity_keys(table, identity: list[str]) -> list[tuple]:
     return list(zip(*columns, strict=True)) if columns else [()] * table.num_rows
 
 
+# SGLang gdn_perf rows record their SSM state dtype since the column was added
+# (collector/sglang/collect_gdn.py); tables collected before it hold none.
+_GDN_STATE_DTYPE_COLUMN = "mamba_ssm_dtype"
+
+
+def _backfill_gdn_state_dtype(table, *, pa):
+    """Give a gdn_perf table without ``mamba_ssm_dtype`` the column, by the consumer's absence rule.
+
+    A row without the column ran the bfloat16 state when its kernel is the FlashInfer
+    state-pool decode (``flashinfer_gated_delta_rule_decode``, the only lane serving runs
+    on a bfloat16 state for those tables) and the float32 state otherwise.
+    """
+    if _GDN_STATE_DTYPE_COLUMN in table.column_names:
+        return table
+    if "kernel_source" in table.column_names:
+        sources = table.column("kernel_source").to_pylist()
+    else:
+        sources = [None] * table.num_rows
+    dtypes = ["bfloat16" if source == "flashinfer_gated_delta_rule_decode" else "float32" for source in sources]
+    return table.append_column(_GDN_STATE_DTYPE_COLUMN, pa.array(dtypes, type=pa.string()))
+
+
+# SGLang qwen38_module_perf rows record their query tokens per request since the MTP
+# verify phase was added (collector/sglang/collect_qwen38_module.py); tables collected
+# before it hold context and generation rows without the column.
+_QWEN38_QUERY_TOKENS_COLUMN = "seq_len"
+
+
+def _backfill_qwen38_query_tokens(table, *, pa):
+    """Give a qwen38_module_perf table without ``seq_len`` the column, by its absence rule:
+    a context row extends x new tokens per request, a generation row decodes one. Verify
+    rows always carry the column, so an untyped verify row is malformed."""
+    if _QWEN38_QUERY_TOKENS_COLUMN in table.column_names:
+        return table
+    values = []
+    for phase, x in zip(table.column("phase").to_pylist(), table.column("x").to_pylist(), strict=True):
+        if phase == "context":
+            values.append(x)
+        elif phase == "generation":
+            values.append(1)
+        else:
+            raise ValueError(f"qwen38_module_perf row of phase {phase!r} carries no {_QWEN38_QUERY_TOKENS_COLUMN}")
+    return table.append_column(_QWEN38_QUERY_TOKENS_COLUMN, pa.array(values, type=table.schema.field("x").type))
+
+
+# SGLang qwen38_module_perf QSA verify rows carry the indexer and top-k kernel times of the
+# timed call since the columns were added (collector/sglang/collect_qwen38_module.py
+# _latency_columns); every other row leaves them empty, and tables written before them hold
+# none. Both are measurements (PERF_METRIC_COLUMNS).
+_QWEN38_PERF_PARQUET = "qwen38_module_perf.parquet"
+_QWEN38_SUB_TIME_COLUMNS = ("indexer_latency", "topk_latency")
+
+
+def _qwen38_sub_time_columns(table, *, pa):
+    """Give a qwen38_module_perf table both sub-time columns as float64, null where no sub-time
+    was measured: a table written before the columns gets them all null, and a staging file
+    whose rows all left them empty (which pyarrow.csv infers as the null type) gets the type a
+    measured column has. Nulls stay nulls: unlike power, a sub-time has no 0.0 sentinel.
+
+    A QSA verify row always carries both sub-times (the collector refuses one without them),
+    so a verify row with a null sub-time is malformed and fails loudly, as an untyped verify
+    row does in _backfill_qwen38_query_tokens."""
+    phases = table.column("phase").to_pylist() if "phase" in table.column_names else [None] * table.num_rows
+    for name in _QWEN38_SUB_TIME_COLUMNS:
+        if name not in table.column_names:
+            table = table.append_column(name, pa.nulls(table.num_rows, type=pa.float64()))
+        else:
+            index = table.schema.get_field_index(name)
+            table = table.set_column(index, name, table.column(index).cast(pa.float64()))
+        values = table.column(name).to_pylist()
+        missing = sum(1 for phase, value in zip(phases, values, strict=True) if phase == "verify" and value is None)
+        if missing:
+            raise ValueError(
+                f"qwen38_module_perf has {missing} verify row(s) without {name}: a QSA verify row carries "
+                "its indexer and top-k sub-times"
+            )
+    return table
+
+
 def _merge_perf_rows(new_table, old_table, parquet_path: Path, *, pa, pc):
     """Merge freshly-collected rows into an existing perf parquet, keeping the
     newest row per identity key. Returns ``(table, merged_existing,
@@ -3496,6 +3580,28 @@ def _merge_perf_rows(new_table, old_table, parquet_path: Path, *, pa, pc):
             new_table = _add_missing_moe_eligibility(new_table, pa=pa)
         elif new_has_flag and not old_has_flag:
             old_table = _add_missing_moe_eligibility(old_table, pa=pa)
+
+    # The SSM state dtype is identity on gdn_perf (a float32 and a bfloat16 state
+    # are two keys); a table from before the column gets it by the absence rule
+    # instead of failing the schema comparison below and being overwritten.
+    if parquet_path.name == "gdn_perf.parquet" and (_GDN_STATE_DTYPE_COLUMN in old_table.column_names) != (
+        _GDN_STATE_DTYPE_COLUMN in new_table.column_names
+    ):
+        old_table = _backfill_gdn_state_dtype(old_table, pa=pa)
+        new_table = _backfill_gdn_state_dtype(new_table, pa=pa)
+
+    # seq_len (query tokens per request) is identity on qwen38_module_perf; a table from
+    # before the column gets it by the absence rule instead of being overwritten.
+    if parquet_path.name == _QWEN38_PERF_PARQUET and (_QWEN38_QUERY_TOKENS_COLUMN in old_table.column_names) != (
+        _QWEN38_QUERY_TOKENS_COLUMN in new_table.column_names
+    ):
+        old_table = _backfill_qwen38_query_tokens(old_table, pa=pa)
+        new_table = _backfill_qwen38_query_tokens(new_table, pa=pa)
+    # The QSA verify sub-times are measurements; a side without them (a table written before
+    # the columns) gets them null instead of failing the schema comparison below.
+    if parquet_path.name == _QWEN38_PERF_PARQUET:
+        old_table = _qwen38_sub_time_columns(old_table, pa=pa)
+        new_table = _qwen38_sub_time_columns(new_table, pa=pa)
 
     # Compare (name, type) pairs for IDENTITY columns only: matching names
     # with drifted types would otherwise be concatenated and silently rewrite
@@ -4461,6 +4567,80 @@ def power_law_deepep_decode(num_tokens, num_experts, topk, ep, alpha):
     num_tokens_per_expert, _ = _generate_power_law_distribution(num_tokens, num_experts, topk, ep, alpha)
     experts_per_rank = num_experts // ep
     return num_tokens_per_expert.view(ep, experts_per_rank)[0]
+
+
+# Zipf routing, persisted as distribution "zipf_<exponent>". The draws of one
+# token point come from one CPU generator seeded with ZIPF_ROUTING_SEED plus the
+# token count, so the rows are reproducible; the seed lives in this source,
+# which collection_meta.yaml's collector_hash covers.
+# docs/perf-model/collector/moe-sampling.md ("Zipf routing") gives the fit.
+ZIPF_ROUTING_SEED = 104
+
+
+def zipf_routing_generator(num_tokens: int):
+    """The CPU generator that draws every zipf routing of one token point."""
+    import torch
+
+    return torch.Generator(device="cpu").manual_seed(ZIPF_ROUTING_SEED + int(num_tokens))
+
+
+def zipf_topk_ids(num_tokens: int, num_experts: int, topk: int, ep: int, exponent: float, generator):
+    """One zipf routing draw: every token's ``topk`` distinct experts, ``[num_tokens, topk]`` int64 on the CPU.
+
+    The random inputs come from ``generator`` (torch, CPU), in this order: the
+    expert order, then one uniform per (token, expert).
+    ``_zipf_topk_ids_from_draws`` turns them into the routing.
+    """
+    import torch
+
+    order = torch.randperm(num_experts, generator=generator, device="cpu")
+    uniform = torch.rand(num_tokens, num_experts, generator=generator, dtype=torch.float64, device="cpu")
+    return torch.from_numpy(_zipf_topk_ids_from_draws(order.numpy(), uniform.numpy(), topk, ep, exponent))
+
+
+def _zipf_topk_ids_from_draws(order, uniform, topk: int, ep: int, exponent: float):
+    """The zipf routing of one draw from its random inputs, ``[num_tokens, topk]`` int64 (numpy, no torch).
+
+    ``order`` is a permutation of the experts and ``uniform`` holds
+    ``[num_tokens, num_experts]`` float64 values in [0, 1). The expert at
+    ``order[i]`` takes popularity ``(i + 1)**-exponent``. Each token samples its
+    experts without replacement in proportion to popularity (Plackett-Luce, as
+    a Gumbel top-k), independently of the other tokens. EP rank ``r`` holds
+    experts ``[r*E/ep, (r+1)*E/ep)``; the busiest rank (most distinct experts,
+    then most token slots, then the lowest index) is swapped onto rank 0, as
+    the power-law draw swaps its busiest rank, so that a single-rank
+    measurement times the bottleneck rank.
+    """
+    uniform = np.asarray(uniform, dtype=np.float64)
+    num_experts = uniform.shape[1]
+    if ep <= 0 or num_experts % ep:
+        raise ValueError(f"zipf routing needs num_experts ({num_experts}) divisible by ep ({ep})")
+    if not 0 < topk <= num_experts:
+        raise ValueError(f"zipf routing needs 0 < topk <= num_experts, got topk={topk}, num_experts={num_experts}")
+    log_popularity = np.empty(num_experts, dtype=np.float64)
+    log_popularity[np.asarray(order)] = -float(exponent) * np.log(np.arange(1, num_experts + 1, dtype=np.float64))
+    gumbel = -np.log(-np.log(np.maximum(uniform, np.finfo(np.float64).tiny)))
+    topk_ids = np.argsort(-(log_popularity + gumbel), axis=-1, kind="stable")[:, :topk]
+
+    experts_per_rank = num_experts // ep
+    counts = np.bincount(topk_ids.ravel(), minlength=num_experts).reshape(ep, experts_per_rank)
+    distinct = (counts > 0).sum(axis=1).tolist()
+    slots = counts.sum(axis=1).tolist()
+    busiest = max(range(ep), key=lambda rank: (distinct[rank], slots[rank], -rank))
+    if busiest:
+        remap = np.arange(num_experts).reshape(ep, experts_per_rank)
+        remap[[0, busiest]] = remap[[busiest, 0]]
+        topk_ids = remap.ravel()[topk_ids]
+    return topk_ids.astype(np.int64)
+
+
+def zipf_logits(num_tokens: int, num_experts: int, topk: int, ep: int, exponent: float, generator):
+    """Router logits of one zipf draw, built like ``power_law_logits_v3``'s: a softmax over the top-k map."""
+    import torch.nn.functional as F
+
+    topk_ids = zipf_topk_ids(num_tokens, num_experts, topk, ep, exponent, generator)
+    expert_map = F.one_hot(topk_ids, num_classes=num_experts).sum(1)
+    return F.softmax(expert_map.bfloat16(), dim=1)
 
 
 # AIC's cached HuggingFace model configs — avoids HF downloads in CI.

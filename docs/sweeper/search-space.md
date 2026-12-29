@@ -565,7 +565,7 @@ separate runs.
 ## MTP draft depth
 
 On the offline engine stack, `engine.speculation.depth.choices` searches MTP depth alongside parallelism and scheduler limits.
-Depth zero disables speculation. Each positive depth uses the first `depth` entries in the supplied conditional acceptance curve.
+Depths range from 0 to 16. Depth zero disables speculation. Each positive depth uses the first `depth` entries in the supplied conditional acceptance curve.
 For example, rates of 0.8 and 0.5 give 0.8 + 0.8 × 0.5 = 1.2 expected accepted drafts, or 2.2 emitted tokens including the bonus.
 
 ```yaml
