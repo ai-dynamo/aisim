@@ -39,6 +39,36 @@ impl EncoderParallel {
     }
 }
 
+/// SGLang `--cuda-graph-backend-prefill`: how a prefill forward runs.
+///
+/// `Breakable` replays graph segments between eager kernels, `Full` captures
+/// the whole forward per token bucket, `Disabled` runs it eagerly. The legacy
+/// `--disable-cuda-graph` and `--disable-prefill-cuda-graph` flags also
+/// resolve to `Disabled` (SGLang v0.5.23
+/// `python/sglang/srt/arg_groups/cuda_graph_hook.py`). Configurations hold
+/// `Option<Self>`: `None` means the deployment's backend is unknown, never a
+/// resolved default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PrefillCudaGraphBackend {
+    Breakable,
+    Full,
+    Disabled,
+}
+
+impl PrefillCudaGraphBackend {
+    /// Every value, in the order the SGLang flag lists them.
+    pub const ALL: [Self; 3] = [Self::Full, Self::Breakable, Self::Disabled];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Breakable => "breakable",
+            Self::Full => "full",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
 /// Mirrors `common.BackendName`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

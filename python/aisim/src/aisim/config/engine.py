@@ -33,6 +33,7 @@ from pydantic import (
 )
 
 from aisim.fpm_profile import FpmModelProfile
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS
 
 from .ais_perf_model import lower_engine
 from .common import (
@@ -598,7 +599,7 @@ class NgramSpeculationConfig(StrictModel):
     """Prompt-lookup cost and explicit workload acceptance assumptions."""
 
     kind: Literal["ngram"]
-    num_speculative_tokens: Annotated[int, Field(strict=True, ge=1, le=5)]
+    num_speculative_tokens: Annotated[int, Field(strict=True, ge=1, le=MAX_DRAFT_TOKENS)]
     acceptance_rates: list[Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)]]
     seed: Annotated[int, Field(strict=True, ge=0, le=0xFFFF_FFFF_FFFF_FFFF)] = 42
 
@@ -674,7 +675,7 @@ class MtpDepthSearch(StrictModel):
     """Candidate depths share a prefix of the same conditional acceptance curve."""
 
     kind: Literal["mtp"]
-    depth: Choices[Annotated[int, Field(strict=True, ge=0, le=7)]]
+    depth: Choices[Annotated[int, Field(strict=True, ge=0, le=MAX_DRAFT_TOKENS)]]
     acceptance_rates: list[Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)]]
     seed: Annotated[int, Field(strict=True, ge=0, le=0xFFFF_FFFF_FFFF_FFFF)] = 42
     disable_eagle_block_drop: StrictBool = False
@@ -1229,20 +1230,85 @@ class KvConnectorConfig(StrictModel):
         return self
 
 
+# SGLang launch controls a saved configuration leaves out while unset.
+SGLANG_ENGINE_LAUNCH_FIELDS = (
+    "linear_attention_prefill_backend",
+    "linear_attention_decode_backend",
+    "linear_attention_verify_backend",
+    "linear_attention_replayssm_spec",
+    "cuda_graph_backend_prefill",
+)
+
+DraftDepth = Annotated[int, Field(strict=True, ge=0, le=MAX_DRAFT_TOKENS)]
+
+
+def _integer_depth_keys(value: Any) -> Any:
+    # A JSON object has string keys; the table is keyed by integer depth.
+    if not isinstance(value, dict):
+        return value
+    keyed = {int(key) if isinstance(key, str) and key.isdecimal() else key: item for key, item in value.items()}
+    if len(keyed) != len(value):
+        raise ValueError("nextn_accepted repeats a draft depth")
+    return keyed
+
+
+AcceptedByDraftDepth = Annotated[
+    dict[Annotated[int, Field(strict=True, gt=0, le=MAX_DRAFT_TOKENS)], NonNegativeFloat],
+    BeforeValidator(_integer_depth_keys),
+]
+
+
+def draft_depths(nextn: Any) -> list[int]:
+    """Every draft depth ``engine.nextn`` can take: one when fixed, several for a recommendation domain."""
+    if isinstance(nextn, Choices):
+        return list(nextn.choices)
+    if isinstance(nextn, IntegerRange):
+        return list(range(nextn.range.min, nextn.range.max + 1, nextn.range.step))
+    return [nextn]
+
+
+def accepted_draft_tokens(nextn_accepted: Any, depth: int) -> float | None:
+    """The accepted draft tokens per step at ``depth``, from one number or a per-depth table."""
+    if isinstance(nextn_accepted, dict):
+        return nextn_accepted.get(depth)
+    return nextn_accepted
+
+
 class EstimatorPolicyConfig(StrictModel):
-    nextn: NonNegativeInt = Field(default=0, le=5)
+    nextn: NonNegativeInt = Field(default=0, le=MAX_DRAFT_TOKENS)
     nextn_accepted: NonNegativeFloat | None = None
     enable_chunked_prefill: bool | None = Field(default=None, strict=True)
     enable_eplb: bool = Field(default=False, strict=True)
     wideep_num_slots: PositiveInt | None = None
     moe_backend: str | None = None
     moe_kernel_source: str | None = None
+    # SGLang Gated DeltaNet kernel lanes; None keeps SGLang's default.
+    linear_attention_prefill_backend: str | None = None
+    linear_attention_decode_backend: str | None = None
+    # SGLang --linear-attn-verify-backend (None follows the decode lane) and
+    # --enable-linear-replayssm-spec (False is SGLang's default).
+    linear_attention_verify_backend: str | None = None
+    linear_attention_replayssm_spec: bool = Field(default=False, strict=True)
+    # SGLang --cuda-graph-backend-prefill; None is unknown (never a default).
+    cuda_graph_backend_prefill: str | None = None
     attention_backend: str | None = None
     gemm_quant_mode: str | None = None
     moe_quant_mode: str | None = None
     kvcache_quant_mode: str | None = None
     fmha_quant_mode: str | None = None
     comm_quant_mode: str | None = None
+
+    @field_validator(
+        "linear_attention_prefill_backend", "linear_attention_decode_backend", "linear_attention_verify_backend"
+    )
+    @classmethod
+    def _validate_linear_attention_backend(cls, value, info):
+        if value is None:
+            # An unset lane keeps SGLang's default; checking it needs no native runtime.
+            return None
+        from aisim_core.sdk.config import normalize_linear_attention_backend
+
+        return normalize_linear_attention_backend(value, info.field_name)
 
     @model_serializer(mode="wrap")
     def _preserve_omitted_eplb(self, handler: Any):
@@ -1254,15 +1320,44 @@ class EstimatorPolicyConfig(StrictModel):
         # The default keeps saved configurations byte-identical.
         if payload.get("nextn_acceptance_sampling") == "independent":
             payload.pop("nextn_acceptance_sampling")
+        # So do unset SGLang lanes and prefill graph backend. An authored
+        # ReplaySSM false stays, like enable_eplb, so it can conflict with a
+        # state snapshot saved with the switch on.
+        for name in SGLANG_ENGINE_LAUNCH_FIELDS:
+            value = payload.get(name)
+            if value is None or (value is False and name not in self.model_fields_set):
+                payload.pop(name, None)
         return payload
+
+    @field_validator("cuda_graph_backend_prefill")
+    @classmethod
+    def _validate_cuda_graph_backend_prefill(cls, value):
+        if value is None:
+            # Unset is unknown; checking it needs no native runtime.
+            return None
+        from aisim_core.sdk.config import normalize_cuda_graph_backend_prefill
+
+        return normalize_cuda_graph_backend_prefill(value)
 
     @model_validator(mode="after")
     def _validate_engine_controls(self):
-        if self.nextn and self.nextn_accepted is None:
+        depths = [depth for depth in draft_depths(self.nextn) if depth]
+        if depths and self.nextn_accepted is None:
             raise ValueError("nextn requires explicit nextn_accepted")
-        if self.nextn_accepted is not None and (not self.nextn or self.nextn_accepted > self.nextn):
-            raise ValueError("nextn_accepted requires nextn > 0 and must be within [0, nextn]")
-        active = self.nextn or any(
+        if self.nextn_accepted is not None:
+            if len(depths) > 1 and not isinstance(self.nextn_accepted, dict):
+                raise ValueError("a nextn domain requires nextn_accepted as a table from depth to accepted tokens")
+            missing = [depth for depth in depths if accepted_draft_tokens(self.nextn_accepted, depth) is None]
+            if missing:
+                raise ValueError(f"nextn_accepted has no entry for nextn {missing}")
+            values_by_depth = (
+                self.nextn_accepted.items()
+                if isinstance(self.nextn_accepted, dict)
+                else ((depth, self.nextn_accepted) for depth in depths)
+            )
+            if not depths or any(value > depth for depth, value in values_by_depth):
+                raise ValueError("nextn_accepted requires nextn > 0 and must be within [0, nextn]")
+        active = bool(depths) or any(
             is_active_engine_model_control(name, getattr(self, name)) for name in ENGINE_MODEL_CONTROL_FIELDS
         )
         workers = getattr(self, "workers", None)
@@ -1783,10 +1878,23 @@ class EngineRecommendationConfig(EstimatorPolicyConfig):
     backend: Backend | Choices[Backend] = Field(default_factory=lambda: Choices[Backend](choices=["vllm", "sglang"]))
     backend_version: str | dict[str, str] | None = None
     context_length: PositiveInt | Literal["max"] = "max"
+    # A domain makes the draft depth a search dimension. Depth 0 is a candidate without speculative decoding.
+    nextn: DraftDepth | Choices[DraftDepth] | IntegerRange = 0
+    nextn_accepted: NonNegativeFloat | AcceptedByDraftDepth | None = None
     tokenization: TokenizationConfig | None = None
     speculation: NgramSpeculationConfig | MtpDepthSearch | None = None
     workers: WorkersRecommendationConfig = Field(default_factory=WorkersRecommendationConfig)
     kv_transfer: KvTransferConfig | None = None
+
+    @field_validator("nextn")
+    @classmethod
+    def _validate_nextn_domain(cls, value: Any) -> Any:
+        if isinstance(value, IntegerRange):
+            if value.range.scale == "log":
+                raise ValueError("nextn range must be linear")
+            if value.range.min < 0 or value.range.max > MAX_DRAFT_TOKENS:
+                raise ValueError(f"nextn range must be within [0, {MAX_DRAFT_TOKENS}]")
+        return value
 
     @field_validator("model", "hardware")
     @classmethod
@@ -1845,8 +1953,14 @@ class EngineRecommendationConfig(EstimatorPolicyConfig):
         _validate_decode_radix_cache(
             backends=backends,
             workers=self.workers,
-            speculative=bool(self.nextn) or self.speculation is not None,
+            speculative=any(draft_depths(self.nextn)) or self.speculation is not None,
         )
+        if len(draft_depths(self.nextn)) > 1:
+            # A recorded profile and an AFD pool each price one draft depth.
+            if self.fpm_profile is not None:
+                raise ValueError("a nextn domain cannot be combined with fpm_profile, which records one draft depth")
+            if has_afd(self.workers):
+                raise ValueError("a nextn domain is unsupported for AFD")
         return self
 
 
@@ -1951,7 +2065,7 @@ def _validate_fpm_profile(engine, modes: set[str], backends: set[str]) -> None:
                 if cache.block_size != deployment.resources.mamba_cache.block_size_tokens:
                     raise ValueError("kv_cache.block_size must match measured Mamba geometry")
             if deployment.resources.cache_layout == "grouped":
-                if engine.nextn or engine.speculation is not None:
+                if any(draft_depths(engine.nextn)) or engine.speculation is not None:
                     raise ValueError("grouped FPM cache supports only vLLM without speculative decoding")
                 cache = worker.kv_cache
                 # vLLM 0.33.0 holds prefills at attention DP size 1 too, with prefix caching on or off. A prefill or
@@ -2316,7 +2430,7 @@ def _validate_speculation(engine, *, modes: set[str], backends: set[str]) -> Non
     if engine.speculation is None:
         return
     kind = engine.speculation.kind
-    if engine.nextn or engine.nextn_accepted is not None:
+    if any(draft_depths(engine.nextn)) or engine.nextn_accepted is not None:
         raise ValueError("speculation cannot be combined with nextn or nextn_accepted")
     supported_backends = {"vllm"} if kind == "ngram" else {"vllm", "sglang"}
     if not backends <= supported_backends or has_afd(engine.workers) or engine.workers.encoder is not None:

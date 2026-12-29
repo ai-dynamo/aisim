@@ -236,7 +236,7 @@ python -m aisim_core.sdk.fpm_learned train \
   depth. A capture that mixes depths can pass the width checks at the maximum
   depth. Verify the deployment used MTP because other chain-draft schemes
   such as EAGLE share the same field values.
-  The trainer defaults to 0 and accepts depths from 0 to 5.
+  The trainer defaults to 0 and accepts depths from 0 to 16.
   Train one artifact per depth.
   Older vLLM hook captures may contain false zeros. Recollect with the updated
   hook when a known MTP deployment reports zero. An explicit `--nextn` must

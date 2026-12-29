@@ -342,3 +342,19 @@ def test_write_collection_meta_creates_out_dir(tmp_path):
     meta_path = provenance.write_collection_meta(out_dir, RUNTIME_META, TABLES)
     assert meta_path.exists()
     assert meta_path.parent == out_dir
+
+
+def test_collector_ref_prefers_the_pipelines_ref_then_git(monkeypatch, tmp_path):
+    """collect.py's records and the standalone CLIs' records name the collector the same way."""
+    monkeypatch.setenv("AISIM_COLLECTOR_REF", " abc123 ")
+    monkeypatch.setenv("AIC_COLLECTOR_REF", "legacy")
+    assert provenance.collector_ref(tmp_path) == "abc123"
+    monkeypatch.delenv("AISIM_COLLECTOR_REF")
+    assert provenance.collector_ref(tmp_path) == "legacy"
+    monkeypatch.delenv("AIC_COLLECTOR_REF")
+    monkeypatch.setattr(
+        provenance.subprocess,
+        "run",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(provenance.subprocess.CalledProcessError(128, "git")),
+    )
+    assert provenance.collector_ref(tmp_path) == "unknown"
