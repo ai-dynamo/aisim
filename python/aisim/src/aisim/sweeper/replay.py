@@ -481,6 +481,8 @@ class RunnerCapabilities:
     supports_tokenization: bool = False
     supports_detokenization: bool = False
     supports_scheduler_launch: bool = False
+    # Keyword-only so positional construction keeps the meaning of the fields after it.
+    supports_sglang_overlap_output_release: bool = field(default=False, kw_only=True)
     supports_deferred_encoder_overlay: bool = False
     supports_mtp_host_offload: bool = False
     supports_kv_connector: bool = field(default=False, kw_only=True)
@@ -755,7 +757,11 @@ class RunnerCapabilities:
                 raise ValueError("engine.detokenization is unsupported for AFD")
             if not self.supports_detokenization:
                 raise ValueError("runner does not support engine.detokenization; use --stack engine")
-        agg_rank = (deployment.agg_engine_args or {}).get("rank", deployment.agg_engine_args)
+        agg_args = deployment.agg_engine_args or {}
+        # `rank: null` falls back to the flat role fields during materialization.
+        agg_rank = agg_args.get("rank")
+        if agg_rank is None:
+            agg_rank = agg_args
         if (
             isinstance(agg_rank, Mapping)
             and agg_rank.get("launch") is not None
@@ -763,6 +769,13 @@ class RunnerCapabilities:
             and not self.supports_scheduler_launch
         ):
             raise ValueError("runner does not support scheduler.launch; use --stack engine")
+        agg_sglang = agg_rank.get("sglang") if isinstance(agg_rank, Mapping) else None
+        if isinstance(agg_sglang, Mapping) and agg_sglang.get("overlap_output_release") is not None:
+            # Only offline replay releases the outputs an SGLang rank holds past its pass.
+            if not self.supports_sglang_overlap_output_release:
+                raise ValueError("runner does not support scheduler.overlap_output_release; use --stack engine")
+            if spec.execution_mode != "offline":
+                raise ValueError("scheduler.overlap_output_release requires offline replay")
         if deployment.encoder is not None and deployment.deployment_mode not in {"agg", "disagg"}:
             raise ValueError("encoder pools support only agg/disagg language deployments; AFD is unsupported")
         if deployment.encoder is not None:
