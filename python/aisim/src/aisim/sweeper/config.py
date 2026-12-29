@@ -21,10 +21,11 @@ from __future__ import annotations
 import math
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     PrivateAttr,
@@ -34,7 +35,9 @@ from pydantic import (
     model_validator,
 )
 
+from aisim.config.engine import SGLANG_ENGINE_LAUNCH_FIELDS
 from aisim.config.traffic import AgenticProfileOptions, AgenticSnapshotOptions, WekaChatTemplate
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS
 
 from ..aiperf_metrics import AIPerfMetric, MetricConstraint
 from ..config.ais_perf_model import anchor_paths, reject_repeated_keys, warn_old_keys
@@ -50,6 +53,7 @@ from ..config.common import (
 )
 from ..config.engine import (
     PREFILL_INTERVAL_FIELDS,
+    AcceptedByDraftDepth,
     MtpDepthSearch,
     NgramSpeculationConfig,
     PositiveInt,
@@ -59,6 +63,8 @@ from ..config.engine import (
     grouped_prefix_caching_requirements,
 )
 from .ais_perf_model import lower_search_space
+
+TRAFFIC_LOAD_SEARCH_FIELDS = ("load_search_field", "load_choices", "load_range", "load_integer", "load_log_scale")
 
 
 class OptimizationTarget(str, Enum):
@@ -288,6 +294,14 @@ class EncoderSearch(BaseModel):
         return value
 
 
+def _validate_agentic_lane_value(value: Any, info: ValidationInfo) -> Any:
+    if (info.data or {}).get("load_search_field") == "agentic_lanes" and (
+        type(value) not in (int, float) or value < 1 or value % 1 != 0
+    ):
+        raise ValueError("agentic_lanes load search values must be positive integers")
+    return value
+
+
 class Workload(BaseModel):
     """Traffic every candidate is evaluated against (KV load may be searched for Pareto).
 
@@ -341,8 +355,8 @@ class Workload(BaseModel):
     load_type: str | None = None
     # Unified-CLI internal search dimension for a public traffic.load field.
     load_search_field: str | None = None
-    load_choices: list[int | float] | None = None
-    load_range: list[float] | None = None
+    load_choices: list[Annotated[int | float, BeforeValidator(_validate_agentic_lane_value)]] | None = None
+    load_range: list[Annotated[float, BeforeValidator(_validate_agentic_lane_value)]] | None = None
     load_integer: bool = False
     load_log_scale: bool = False
 
@@ -356,6 +370,7 @@ class Workload(BaseModel):
     weka_chat_template: WekaChatTemplate | None = None
     arrival_speedup_ratio: float = 1.0  # scale trace inter-arrival times
     agentic_lanes: int | None = Field(default=None, strict=True, gt=0)
+    scale_agentic_lanes_by_attention_dp: bool = Field(default=False, strict=True)
     agentic_snapshot: AgenticSnapshotOptions | None = None
     agentic_warmup: bool = Field(default=False, strict=True)
     agentic_warmup_requests_per_lane: int | None = Field(default=None, strict=True, gt=0)
@@ -428,6 +443,9 @@ class Workload(BaseModel):
             result.pop("agentic_warmup_requests_per_lane", None)
         if not self.ignore_trace_delays:
             result.pop("ignore_trace_delays", None)
+        # Keep existing search fingerprints when lane scaling is disabled.
+        if not self.scale_agentic_lanes_by_attention_dp:
+            result.pop("scale_agentic_lanes_by_attention_dp", None)
         # Saved workloads without a chat template serialize as before it existed.
         if self.weka_chat_template is None:
             result.pop("weka_chat_template", None)
@@ -483,19 +501,11 @@ class Workload(BaseModel):
             return None
         return 1000.0 / self.request_rate
 
-    @field_validator("load_choices", "load_range", mode="before")
-    @classmethod
-    def _validate_agentic_lane_domain(cls, values: Any, info: ValidationInfo) -> Any:
-        if info.data.get("load_search_field") == "agentic_lanes" and values is not None:
-            if (
-                not isinstance(values, (list, tuple))
-                or not values
-                or any(type(value) not in (int, float) or value < 1 or value % 1 != 0 for value in values)
-            ):
-                raise ValueError("agentic_lanes search requires positive integer domain values")
-            if info.field_name == "load_range" and (len(values) != 2 or values[0] >= values[1]):
-                raise ValueError("agentic_lanes load_range requires [min, max] with min < max")
-        return values
+    def _validate_load_domain(self) -> None:
+        if self.load_choices is not None and not self.load_choices:
+            raise ValueError("load_choices must be nonempty")
+        if self.load_range is not None and (len(self.load_range) != 2 or self.load_range[0] >= self.load_range[1]):
+            raise ValueError("load_range must contain [min, max] with min < max")
 
     @model_validator(mode="after")
     def _validate_workload(self) -> Workload:
@@ -548,12 +558,15 @@ class Workload(BaseModel):
                 raise ValueError("agentic_lanes load search requires positive agentic_lanes and load_integer=True")
             if (self.load_choices is None) == (self.load_range is None):
                 raise ValueError("agentic_lanes load search requires exactly one of load_choices or load_range")
+            self._validate_load_domain()
             if self.load_choices is not None and self.agentic_lanes not in self.load_choices:
                 raise ValueError("agentic_lanes must be one of load_choices")
             if self.load_range is not None and not self.load_range[0] <= self.agentic_lanes <= self.load_range[1]:
                 raise ValueError("agentic_lanes must be within load_range")
+        if self.scale_agentic_lanes_by_attention_dp and self.agentic_lanes is None:
+            raise ValueError("scale_agentic_lanes_by_attention_dp requires positive agentic_lanes")
         if self.agentic_snapshot is not None and self.agentic_snapshot.initial_selections is not None:
-            if self.load_search_field == "agentic_lanes":
+            if self.load_search_field == "agentic_lanes" or self.scale_agentic_lanes_by_attention_dp:
                 raise ValueError("initial_selections requires a fixed agentic_lanes count")
             if len(self.agentic_snapshot.initial_selections) != self.agentic_lanes:
                 raise ValueError("initial_selections must contain exactly one selection per lane")
@@ -609,10 +622,7 @@ class Workload(BaseModel):
             raise ValueError(f"concurrency must be a positive integer, got {self.concurrency!r}")
         if self.request_count is not None and (isinstance(self.request_count, bool) or self.request_count <= 0):
             raise ValueError("request_count must be a positive integer")
-        if self.load_choices is not None and not self.load_choices:
-            raise ValueError("load_choices must be nonempty")
-        if self.load_range is not None and (len(self.load_range) != 2 or self.load_range[0] >= self.load_range[1]):
-            raise ValueError("load_range must contain [min, max] with min < max")
+        self._validate_load_domain()
         if self.kv_load_ratio is not None:
             ratios = self.kv_load_ratio if isinstance(self.kv_load_ratio, list) else [self.kv_load_ratio]
             if isinstance(self.kv_load_ratio, list) and len(ratios) != 2:
@@ -707,13 +717,29 @@ class SearchSpace(BaseModel):
     min_gpu_budget: int | None = None
     context_length: int | None = None
     startup_time: float | None = None
-    aic_nextn: int | None = Field(default=None, strict=True, ge=0, le=5)
+    aic_nextn: int | None = Field(default=None, strict=True, ge=0, le=MAX_DRAFT_TOKENS)
     nextn_accepted: float | None = Field(default=None, strict=True, ge=0, allow_inf_nan=False)
+    # A draft-depth search domain: each candidate draws one depth and takes its acceptance from the table. Depth 0 is
+    # a candidate without speculative decoding. aic_nextn and nextn_accepted then hold the deepest depth, at which
+    # the parallel shapes that fit are enumerated before a candidate is drawn.
+    aic_nextn_choices: list[int] | None = None
+    nextn_accepted_by_nextn: AcceptedByDraftDepth | None = None
     enable_chunked_prefill: bool | None = Field(default=None, strict=True)
     enable_eplb: bool = Field(default=False, strict=True)
     wideep_num_slots: int | None = Field(default=None, strict=True, gt=0)
     moe_backend: str | None = None
     moe_kernel_source: str | None = None
+    # SGLang Gated DeltaNet kernel lanes, fixed for every candidate; None keeps
+    # SGLang's default lane. They require an SGLang-only search.
+    linear_attention_prefill_backend: str | None = None
+    linear_attention_decode_backend: str | None = None
+    # SGLang --linear-attn-verify-backend (None follows the decode lane) and
+    # --enable-linear-replayssm-spec, fixed for every candidate; SGLang only.
+    linear_attention_verify_backend: str | None = None
+    linear_attention_replayssm_spec: bool = Field(default=False, strict=True)
+    # SGLang --cuda-graph-backend-prefill, fixed for every candidate; None is
+    # unknown. SGLang only.
+    cuda_graph_backend_prefill: str | None = None
     attention_backend: str | None = None
     gemm_quant_mode: str | None = None
     moe_quant_mode: str | None = None
@@ -977,6 +1003,15 @@ class SearchSpace(BaseModel):
         for name in ("agg_session_affinity", "disagg_session_affinity"):
             if not result.get(name):
                 result.pop(name, None)
+        # Unset SGLang lanes and prefill graph backend keep a saved search
+        # byte-identical; an authored ReplaySSM false stays, as in the engine config.
+        for name in SGLANG_ENGINE_LAUNCH_FIELDS:
+            value = result.get(name)
+            if value is None or (value is False and name not in self.model_fields_set):
+                result.pop(name, None)
+        for name in ("aic_nextn_choices", "nextn_accepted_by_nextn"):
+            if result.get(name) is None:
+                result.pop(name, None)
         return result
 
     @model_validator(mode="after")
@@ -1066,6 +1101,28 @@ class SearchSpace(BaseModel):
         from aisim_core.sdk.config import normalize_kernel_source
 
         return normalize_kernel_source(value, "moe_kernel_source")
+
+    @field_validator(
+        "linear_attention_prefill_backend", "linear_attention_decode_backend", "linear_attention_verify_backend"
+    )
+    @classmethod
+    def _validate_linear_attention_backend(cls, value, info):
+        if value is None:
+            # An unset lane keeps SGLang's default; checking it needs no native runtime.
+            return None
+        from aisim_core.sdk.config import normalize_linear_attention_backend
+
+        return normalize_linear_attention_backend(value, info.field_name)
+
+    @field_validator("cuda_graph_backend_prefill")
+    @classmethod
+    def _validate_cuda_graph_backend_prefill(cls, value):
+        if value is None:
+            # Unset is unknown; checking it needs no native runtime.
+            return None
+        from aisim_core.sdk.config import normalize_cuda_graph_backend_prefill
+
+        return normalize_cuda_graph_backend_prefill(value)
 
     @model_validator(mode="after")
     def _validate_estimator_controls(self):
@@ -1194,6 +1251,21 @@ class SearchSpace(BaseModel):
     def _validate_engine_controls(self):
         if self.decode_radix_cache and "sglang" not in self.backend:
             raise ValueError("decode_radix_cache requires a search with backend=sglang")
+        # Every candidate builds its estimator with the lanes, and only SGLang
+        # accepts them: another searched backend would fail every candidate.
+        lanes = [
+            name
+            for name in (
+                "linear_attention_prefill_backend",
+                "linear_attention_decode_backend",
+                "linear_attention_verify_backend",
+                "linear_attention_replayssm_spec",
+                "cuda_graph_backend_prefill",
+            )
+            if is_active_engine_model_control(name, getattr(self, name))
+        ]
+        if lanes and set(self.backend) != {"sglang"}:
+            raise ValueError(f"{', '.join(lanes)} require a search with backend=sglang only, got {self.backend}")
         if self.decode_radix_cache and "disagg" in self.deployment_mode:
             if not self.decode_enable_prefix_caching:
                 raise ValueError("decode_radix_cache requires decode_enable_prefix_caching=true for SGLang decode")
@@ -1204,6 +1276,7 @@ class SearchSpace(BaseModel):
                 "enable_chunked_prefill is unsupported for AFD; "
                 "use workers.<role>.afd.chunked_prefill_size to size the chunked-prefill window"
             )
+        self._validate_draft_depth_domain()
         if self.aic_nextn and self.nextn_accepted is None:
             raise ValueError("aic_nextn requires explicit nextn_accepted")
         if self.nextn_accepted is not None and (not self.aic_nextn or self.nextn_accepted > self.aic_nextn):
@@ -1225,6 +1298,32 @@ class SearchSpace(BaseModel):
             if unsupported:
                 raise ValueError(f"engine model controls {unsupported} are unsupported for AFD")
         return self
+
+    def _validate_draft_depth_domain(self) -> None:
+        depths, accepted = self.aic_nextn_choices, self.nextn_accepted_by_nextn
+        if depths is None and accepted is None:
+            return
+        if depths is None or accepted is None:
+            raise ValueError("aic_nextn_choices and nextn_accepted_by_nextn must be set together")
+        if (
+            len(depths) < 2
+            or len(set(depths)) != len(depths)
+            or any(not 0 <= depth <= MAX_DRAFT_TOKENS for depth in depths)
+        ):
+            raise ValueError(f"aic_nextn_choices needs at least two distinct depths in 0..={MAX_DRAFT_TOKENS}")
+        if self.aic_nextn != max(depths):
+            raise ValueError("aic_nextn must be the deepest of aic_nextn_choices")
+        if set(accepted) != {depth for depth in depths if depth}:
+            raise ValueError("nextn_accepted_by_nextn needs one entry for each positive depth in aic_nextn_choices")
+        if any(not 0 <= value <= depth for depth, value in accepted.items()):
+            raise ValueError("nextn_accepted_by_nextn values must be within [0, depth]")
+        if self.nextn_accepted != accepted[self.aic_nextn]:
+            raise ValueError("nextn_accepted must be the acceptance of the deepest of aic_nextn_choices")
+        # A recorded profile and an AFD pool each price one draft depth.
+        if self.fpm_profile is not None:
+            raise ValueError("aic_nextn_choices cannot be combined with fpm_profile, which records one draft depth")
+        if self.afd_roles:
+            raise ValueError("aic_nextn_choices is unsupported for AFD")
 
     def requested_backend_version(self, backend: str) -> str | None:
         """Return the version pin for ``backend``; ``None`` means resolve latest."""
@@ -1511,6 +1610,7 @@ class SmartSearchConfig(BaseModel):
             or workload.load_search_field is not None
             or workload.load_choices is not None
             or workload.load_range is not None
+            or workload.scale_agentic_lanes_by_attention_dp
         ):
             raise ValueError("min_gpus requires a fixed absolute traffic load")
         if workload.is_trace_based:

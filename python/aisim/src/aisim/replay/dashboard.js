@@ -1369,7 +1369,8 @@ window.AISimReplay = { mount(root, report, options = {}) {
         `<div class="stat"><small>${esc(label)}</small><strong>${esc(value ?? "N/A")}</strong></div>`;
       function renderSummary() {
         const r = rows(),
-          complete = r.filter((row) => row.terminal_status === "completed");
+          complete = r.filter((row) => row.terminal_status === "completed"),
+          latencySamples = complete.filter((row) => row.output_length > 0);
         const duration =
           finite(phase().end_ms) && finite(phase().start_ms)
             ? (phase().end_ms - phase().start_ms) / 1000
@@ -1383,11 +1384,13 @@ window.AISimReplay = { mount(root, report, options = {}) {
           metric("Observed arrivals", fmt(arrivals(), 0)) +
           metric(
             "Mean TTFT",
-            fmt(average(r.map((row) => row.ttft_ms))) + " ms",
+            fmt(average(latencySamples.map((row) => row.ttft_ms))) + " ms",
           ) +
           metric(
             "Mean E2E",
-            fmt(seconds(average(r.map((row) => row.e2e_latency_ms)))) + " s",
+            fmt(
+              seconds(average(latencySamples.map((row) => row.e2e_latency_ms))),
+            ) + " s",
           ) +
           metric("Phase duration", fmt(duration) + " s") +
           metric(

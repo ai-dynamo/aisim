@@ -2097,6 +2097,38 @@ def test_sglang_prediction_lowers_overlap_output_release(block):
     )
 
 
+def test_sglang_overlap_output_release_reaches_native_replay_with_canonical_mtp():
+    worker = {"kv_cache": {"capacity": {"type": "fixed", "blocks": 4096}}}
+    engine = {
+        "backend": "sglang",
+        "model": str(Path(__file__).parent / "e2e/configs/unified_cli/fixtures/tiny-model"),
+        "hardware": "h200_sxm",
+        "context_length": 2048,
+        "speculation": {"kind": "mtp", "params": {"depth": 2}, "expected_accepted_tokens": 2},
+        "workers": {"aggregated": worker},
+    }
+    traffic = {
+        "source": {"type": "synthetic", "input_tokens": 8, "output_tokens": 4},
+        "load": {"type": "concurrency", "concurrency": 1},
+        "stop": {"requests": 1},
+    }
+
+    def run():
+        config = CorePredictionConfig.model_validate({"engine": engine, "traffic": traffic})
+        restored = CorePredictionConfig.model_validate_json(config.model_dump_json())
+        assert restored.engine.nextn == 0
+        return EngineReplayRunnerFactory().create(0).run(prediction_to_replay_spec(restored)).metrics
+
+    # One request, all drafts accepted: prefill and final decode shift equally.
+    baseline = run()
+    worker["scheduler"] = {"overlap_output_release": {"result_processing_ms": 5.0}}
+    held = run()
+    assert held["completed_requests"] == 1
+    assert held["total_output_tokens"] == 4
+    assert held["mean_ttft_ms"] == pytest.approx(baseline["mean_ttft_ms"] + 5.0)
+    assert held["mean_tpot_ms"] == pytest.approx(baseline["mean_tpot_ms"])
+
+
 @pytest.mark.parametrize(
     ("block", "ttft_delay_ms", "tpot_delay_ms"),
     [

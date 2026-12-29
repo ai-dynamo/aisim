@@ -24,6 +24,7 @@ from aisim_core._native import (
     validate_afd_attention_tp,
     validate_afd_routing_location,
 )
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
 
 from .capacity import materialize_aic_num_gpu_blocks, reject_pipeline_parallelism, resolve_model_context_length
@@ -111,6 +112,11 @@ _AIC_TIMING_FIELD_ALIASES = {
     "fpm_parquet_path": ("fpm_parquet_path", "aic_fpm_parquet_path"),
     "moe_backend": ("aic_moe_backend",),
     "moe_kernel_source": ("moe_kernel_source", "aic_moe_kernel_source"),
+    "linear_attention_prefill_backend": ("linear_attention_prefill_backend", "aic_linear_attention_prefill_backend"),
+    "linear_attention_decode_backend": ("linear_attention_decode_backend", "aic_linear_attention_decode_backend"),
+    "linear_attention_verify_backend": ("linear_attention_verify_backend", "aic_linear_attention_verify_backend"),
+    "linear_attention_replayssm_spec": ("linear_attention_replayssm_spec", "aic_linear_attention_replayssm_spec"),
+    "cuda_graph_backend_prefill": ("cuda_graph_backend_prefill", "aic_cuda_graph_backend_prefill"),
     "attention_backend": ("aic_attention_backend",),
     "enable_eplb": ("aic_enable_eplb",),
     "wideep_num_slots": ("aic_wideep_num_slots",),
@@ -121,6 +127,16 @@ _AIC_TIMING_FIELD_ALIASES = {
 }
 
 _AIC_FORWARD_MODELS = frozenset({"op_level", "fpm"})
+# Optional kernel selectors whose explicit null aliases mean "unset".
+_OPTIONAL_AIC_SELECTORS = frozenset(
+    {
+        "moe_kernel_source",
+        "linear_attention_prefill_backend",
+        "linear_attention_decode_backend",
+        "linear_attention_verify_backend",
+        "cuda_graph_backend_prefill",
+    }
+)
 
 
 class RunnerUnavailableError(RuntimeError):
@@ -689,8 +705,8 @@ def _materialize_afd_engine_role(
     raw_nextn = _pop_matching_aliases(dict(raw), "nextn", ("aic_nextn", "nextn"), None)
     if raw_nextn is not None and metadata.get("nextn") is not None and raw_nextn != metadata["nextn"]:
         raise ValueError("AFD nextn conflicts with performance model metadata")
-    if raw_nextn is not None and (type(raw_nextn) is not int or not 0 <= raw_nextn <= 5):
-        raise ValueError("AFD aic_nextn must be an integer in 0..=5")
+    if raw_nextn is not None and (type(raw_nextn) is not int or not 0 <= raw_nextn <= MAX_DRAFT_TOKENS):
+        raise ValueError(f"AFD aic_nextn must be an integer in 0..={MAX_DRAFT_TOKENS}")
     nextn = raw_nextn if raw_nextn is not None else int(metadata.get("nextn") or 0)
     context_length = metadata.get("context_length")
     if raw.get("max_model_len") is not None:
@@ -841,8 +857,8 @@ def _materialize_afd_engine_role(
         # accepted tokens is built by the scheduling core from the RANK
         # config's aic_nextn — without it the decode passes silently emit one
         # token per pass.
-        if nextn > 5:
-            raise InvalidRunnerError(f"AFD aic_nextn must be in 1..=5, got {nextn}")
+        if nextn > MAX_DRAFT_TOKENS:
+            raise InvalidRunnerError(f"AFD aic_nextn must be in 1..={MAX_DRAFT_TOKENS}, got {nextn}")
         nextn_accepted = _pop_matching_aliases(
             dict(raw), "nextn_accepted", ("aic_nextn_accepted", "nextn_accepted"), metadata.get("nextn_accepted")
         )
@@ -1177,7 +1193,7 @@ def _configured_in_flight_cap(spec: ReplaySpec) -> int | None:
 def _pop_aic_timing_overrides(rank: dict[str, JSONValue], role: str) -> dict[str, JSONValue]:
     aic_timing_overrides: dict[str, JSONValue] = {}
     for target, aliases in _AIC_TIMING_FIELD_ALIASES.items():
-        if target == "moe_kernel_source":
+        if target in _OPTIONAL_AIC_SELECTORS:
             for alias in aliases:
                 if rank.get(alias) is None:
                     rank.pop(alias, None)
@@ -1194,7 +1210,13 @@ def _pop_aic_timing_overrides(rank: dict[str, JSONValue], role: str) -> dict[str
             from aisim_core.sdk.fpm_profile import load_fpm_profile
 
             value = load_fpm_profile(value).model_dump(mode="json")
-        elif target in {"enable_eplb", "decoder_replay", "enable_shared_layer", "strict_provenance"}:
+        elif target in {
+            "enable_eplb",
+            "decoder_replay",
+            "enable_shared_layer",
+            "strict_provenance",
+            "linear_attention_replayssm_spec",
+        }:
             if not isinstance(value, bool):
                 raise ValueError(f"engine provider {role} {target} must be a boolean")
         elif not isinstance(value, str) or not value:
@@ -1915,9 +1937,8 @@ def _materialize_engine_role(
     nextn = _pop_alias(rank, "aic_nextn", ("aic_nextn", "nextn"))
     if nextn is not None:
         nextn = _positive_int(nextn, f"engine provider {role} aic_nextn")
-        limit = 7 if kind == "mtp" else 5
-        if nextn > limit:
-            raise ValueError(f"engine provider {role} aic_nextn must be in 1..={limit}")
+        if nextn > MAX_DRAFT_TOKENS:
+            raise ValueError(f"engine provider {role} aic_nextn must be in 1..={MAX_DRAFT_TOKENS}")
         rank["aic_nextn"] = nextn
 
     accept_rates = _pop_alias(

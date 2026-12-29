@@ -83,6 +83,31 @@ To search [agentic replay lanes](../replay/workloads.md#agentic-lanes), set
 replays its own lane count. For candidates that reach replay, the ledger records
 the count in `config.agentic_lanes`. Each saved prediction YAML contains the same integer.
 
+To compare the same load per attention data-parallel rank across layouts, use
+`per_attention_rank`.
+
+```yaml
+traffic:
+  load:
+    type: trace_timestamps
+    agentic_lanes: {per_attention_rank: {choices: [4, 8, 16]}}
+```
+
+The inner value can also be a positive integer or an integer range.
+AISim multiplies that value by the number of attention data-parallel ranks
+across aggregated replicas. For disaggregated deployments, AISim uses decode
+ranks to match the convention for reporting per-rank concurrency.
+For attention/FFN disaggregation, each attention replica counts as one rank.
+
+For example, 8 lanes per rank gives 16 total lanes on 2 attention ranks and
+128 total lanes on 16 attention ranks. The candidate ledger records
+`agentic_lanes_per_rank`, `agentic_lane_ranks`, and `agentic_lanes` under
+`config` in `recommendation.json` and in `config_json` in `recommendation.csv`.
+The saved prediction YAML records both lane counts under `traffic.load`.
+`predict` uses the resolved total in `agentic_lanes` as the limit on concurrent plays.
+In a finite replay without snapshots, any lanes beyond the number of plays
+stay idle. The saved count still records the configured limit.
+
 <a id="presets-and-default-ranges"></a>
 
 ## Presets and Default Ranges
@@ -540,7 +565,7 @@ separate runs.
 ## MTP draft depth
 
 On the offline engine stack, `engine.speculation.depth.choices` searches MTP depth alongside parallelism and scheduler limits.
-Depth zero disables speculation. Each positive depth uses the first `depth` entries in the supplied conditional acceptance curve.
+Depths range from 0 to 16. Depth zero disables speculation. Each positive depth uses the first `depth` entries in the supplied conditional acceptance curve.
 For example, rates of 0.8 and 0.5 give 0.8 + 0.8 × 0.5 = 1.2 expected accepted drafts, or 2.2 emitted tokens including the bonus.
 
 ```yaml

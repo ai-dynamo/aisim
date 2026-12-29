@@ -16,7 +16,7 @@ fn replay_depth_respects_native_and_python_feature_boundaries() {
     assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
 
     assert_eq!(config(json!({"kind": "none"})).replay_depth().unwrap(), 0);
-    for depth in [1, 5] {
+    for depth in [1, 5, 16] {
         assert_eq!(
             config(json!({"kind": "ngram", "params": {"num_speculative_tokens": depth}}))
                 .replay_depth()
@@ -32,7 +32,7 @@ fn replay_depth_respects_native_and_python_feature_boundaries() {
         json!({"kind": "none", "draft_config": {}}),
         json!({"kind": "ngram"}),
         json!({"kind": "ngram", "params": {"num_speculative_tokens": 0}}),
-        json!({"kind": "ngram", "params": {"num_speculative_tokens": 6}}),
+        json!({"kind": "ngram", "params": {"num_speculative_tokens": 17}}),
         json!({"kind": "ngram", "params": {"num_speculative_tokens": 1.5}}),
         json!({"kind": "ngram", "params": {"num_speculative_tokens": true}}),
         json!({"kind": "ngram", "params": {"num_speculative_tokens": 2, "unknown": 1}}),

@@ -64,6 +64,8 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS
+
 logger = logging.getLogger(__name__)
 
 SCHEMA_NAME = "aic_fpm_learned_forward_perf"
@@ -949,8 +951,9 @@ def _write_training_checkpoint(
 _MAX_NEXTN = 2**32 - 1
 
 
-# Learned FPM training supports depths 0..=5. Operation-level MTP replay also supports 6 and 7.
-_MAX_TRAINED_NEXTN = 5
+# Configuration validation accepts nextn (and MTP depth) up to this limit, so a deeper artifact could never be
+# constructed.
+_MAX_TRAINED_NEXTN = MAX_DRAFT_TOKENS
 
 
 def _is_nextn(value: Any) -> bool:
@@ -1330,6 +1333,24 @@ def validate_artifact(artifact: dict[str, Any]) -> None:
                     raise ValueError(f"store {kind!r} tree {index} node {node}: feature index out of range")
 
 
+def summarize_ape(values: Sequence[float]) -> dict[str, float]:
+    """Summarize absolute errors supplied as fractions of the observed value."""
+    import numpy as np
+
+    # Preserve the existing summation order for MAPE.
+    ordered = sorted(values)
+    n = len(ordered)
+    if not n:
+        raise ValueError("APE statistics require at least one observation")
+    median, p95 = np.percentile(ordered, [50, 95], method="linear")
+    return {
+        "n": float(n),
+        "mape_pct": 100.0 * sum(ordered) / n,
+        "median_ape_pct": 100.0 * float(median),
+        "p95_ape_pct": 100.0 * float(p95),
+    }
+
+
 def evaluate(
     artifact: dict[str, Any],
     iterations: Sequence[Sequence[dict[str, Any]]],
@@ -1372,14 +1393,7 @@ def evaluate(
         if kind in ("_unpredicted", "_refused"):
             result[kind] = {"n": float(len(values))}
             continue
-        ordered = sorted(values)
-        n = len(ordered)
-        result[kind] = {
-            "n": float(n),
-            "mape_pct": 100.0 * sum(ordered) / n,
-            "median_ape_pct": 100.0 * ordered[n // 2],
-            "p95_ape_pct": 100.0 * ordered[min(n - 1, int(0.95 * (n - 1)))],
-        }
+        result[kind] = summarize_ape(values)
     return result
 
 
@@ -1523,8 +1537,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--nextn",
         type=int,
         default=None,
-        help="MTP draft depth of the steps (0 to 5), for telemetry that does not record spec_num_steps "
-        "(default: read from the steps, else 0); recorded as metadata.nextn",
+        help=f"MTP draft depth of the steps (0 to {MAX_DRAFT_TOKENS}), for telemetry that does not record "
+        "spec_num_steps (default: read from the steps, else 0); recorded as metadata.nextn",
     )
     tr.add_argument(
         "--early-stopping",

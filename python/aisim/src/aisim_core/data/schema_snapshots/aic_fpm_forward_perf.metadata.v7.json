@@ -222,7 +222,7 @@
           "type": "integer"
         },
         "num_speculative_states": {
-          "maximum": 5,
+          "maximum": 16,
           "minimum": 0,
           "title": "Num Speculative States",
           "type": "integer"

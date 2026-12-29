@@ -112,7 +112,11 @@ counted across the entire measurement table before sharding or deduplication.
 and SHA-256 in resolved evidence, and combines runtime controls with the exact
 recipe. Cached API responses live under `--source-cache/mtp-logs/`. Ambiguous
 aggregate bundles, differing worker controls, external drafts, tree speculation,
-and missing native MTP checkpoint layers are unsupported. Linear depth is 1..5.
+and missing native MTP checkpoint layers are unsupported. Linear MTP depth is
+1–16. Depth zero disables speculation and is not an MTP measurement.
+Source resolution is independent of the replay wheel. When a historical wheel
+limited to depth 5 rejects a resolved depth of 6–16, the campaign records a
+failed prediction, not a `source_unresolved` exclusion.
 
 Acceptance is resolved before prediction:
 

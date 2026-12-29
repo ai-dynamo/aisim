@@ -19,6 +19,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serial
 
 from . import quantization
 
+# Largest speculative draft depth a configuration accepts: nextn, a scheme's replay depth, a recorded FPM round, a
+# trained artifact. Nothing in the cost model or the replay sampler depends on the value; it only keeps a mistyped
+# depth from sizing per-round work. It must equal MAX_DRAFT_TOKENS in crates/core/src/perfmodel/config.rs. It lives
+# in this module because the supervisor and the accuracy evaluator load this one without the rest of the package.
+MAX_DRAFT_TOKENS = 16
+
 _PositiveInt = Annotated[int, Field(gt=0)]
 _Bytes = Annotated[int, Field(ge=0, le=2**53)]
 _Nonempty = Annotated[str, Field(min_length=1, pattern=r"\S")]
@@ -293,7 +299,7 @@ class FpmMambaCache(_ProfileModel):
     page_size_bytes: Annotated[int, Field(gt=0, le=2**53)]
     state_groups: Annotated[int, Field(gt=0, le=2**32 - 1)]
     prefix_match_unit: Annotated[int, Field(gt=0, le=2**32 - 1)]
-    num_speculative_states: Annotated[int, Field(ge=0, le=5)]
+    num_speculative_states: Annotated[int, Field(ge=0, le=MAX_DRAFT_TOKENS)]
 
     @model_validator(mode="after")
     def _geometry(self):
@@ -473,7 +479,7 @@ class FpmSpeculativeExecutionProfile(_ProfileModel):
 
     kind: Literal["speculative_round"]
     method: Literal["eagle3", "mtp"]
-    num_draft_tokens: Annotated[int, Field(ge=1, le=5)]
+    num_draft_tokens: Annotated[int, Field(ge=1, le=MAX_DRAFT_TOKENS)]
     draft_model: _Nonempty
     draft_revision: Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")]
     timing_scope: Literal["model_step_cuda"]
