@@ -225,6 +225,46 @@ def test_onboard_validation_reads_timing_table_under_partition_like_path(validat
     assert validation["context_extent"]["decode"]["max_request_context_tokens"] == 1024
 
 
+@pytest.mark.parametrize("execution_columns", ["missing", "dictionary", "null_digest"])
+def test_onboard_validation_uses_schema_7_execution_identity(validation_case, execution_columns):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    args, _request, plan, _trace, output = validation_case
+    path = plan / "systems/data/h200_sxm/vllm/0.25.1/fpm_forward_perf.parquet"
+    metadata_path = path.with_suffix(".metadata.json")
+    metadata = json.loads(metadata_path.read_text())
+    metadata["schema_version"] = 7
+    if execution_columns != "missing":
+        table = pq.ParquetFile(path).read()
+        profile = pa.array(["full"] * table.num_rows)
+        digest = pa.nulls(table.num_rows) if execution_columns == "null_digest" else pa.array([""] * table.num_rows)
+        for name, column in (
+            ("model_config_sha256", digest),
+            ("execution_profile", profile.dictionary_encode() if execution_columns == "dictionary" else profile),
+            ("engram_residency", pa.array(["none"] * table.num_rows)),
+            ("input_modality", pa.array(["text"] * table.num_rows)),
+        ):
+            table = table.append_column(name, column)
+        pq.write_table(table, path)
+        metadata["parquet_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    metadata_path.write_text(json.dumps(metadata))
+
+    status = cli.main(args)
+    validation = json.loads((output / "validation.json").read_text())
+    assert "replay has not completed" not in validation["issues"]
+    if execution_columns == "missing":
+        assert status != 0
+        assert validation["prediction_exit_code"] != 0
+        assert validation["context_extent"]["unavailable"] == (
+            "the published FPM timing table has an invalid model_config_sha256 column"
+        )
+    else:
+        assert status == 0
+        assert validation["status"] == "covered"
+        assert validation["context_extent"]["decode"]["max_request_context_tokens"] == 1024
+
+
 @pytest.mark.parametrize("validation_case", ["tp", "dep", "tep"], indirect=True)
 def test_onboard_validation_replays_profile_without_graph_and_preserves_timing(validation_case, tmp_path):
     args, request, plan, _trace, output = validation_case

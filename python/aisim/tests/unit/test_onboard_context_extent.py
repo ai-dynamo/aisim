@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from aisim.support.schema import SupportRequest
@@ -70,7 +72,7 @@ def _request(*, with_profile: bool = True, context_length: int = 1048576) -> Sup
     )
 
 
-def _extent_rows(tmp_path, request):
+def _extent_rows(tmp_path, request, *, schema_version=7):
     """Return a writer for timing rows that match the selected deployment."""
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -101,6 +103,9 @@ def _extent_rows(tmp_path, request):
         rows = pq.read_table(path).to_pylist() if path.exists() else []
         path.parent.mkdir(parents=True, exist_ok=True)
         pq.write_table(pa.Table.from_pylist([*rows, row]), path)
+        path.with_suffix(".metadata.json").write_text(
+            json.dumps({"schema_name": "aic_fpm_forward_perf", "schema_version": schema_version})
+        )
 
     return write
 
@@ -223,17 +228,21 @@ def test_validate_fpm_context_extent_counts_only_the_replayed_cell(tmp_path):
     assert extent["prefill"]["max_total_kv_read_tokens"] == 131072
 
 
-def test_validate_fpm_context_extent_reads_legacy_rows_without_execution_columns(tmp_path):
+@pytest.mark.parametrize(("schema_version", "with_execution_columns"), [(6, False), (6, True), (6.0, False)])
+def test_validate_fpm_context_extent_uses_legacy_identity_for_schema_6(
+    tmp_path, schema_version, with_execution_columns
+):
     import pyarrow.parquet as pq
 
     from aisim.support.validation import _context_extent
 
     request = _request()
-    write = _extent_rows(tmp_path, request)
-    write("decode", 1, 0, 524288)
+    write = _extent_rows(tmp_path, request, schema_version=schema_version)
+    write("decode", 1, 0, 524288, execution_profile="ignored")
     path = tmp_path / "systems/data/gb200/vllm/0.24.0/fpm_forward_perf.parquet"
     legacy = ("model_config_sha256", "execution_profile", "engram_residency", "input_modality", "dcp", "kv_seed_regime")
-    pq.write_table(pq.read_table(path).drop(list(legacy)), path)
+    if not with_execution_columns:
+        pq.write_table(pq.read_table(path).drop(list(legacy)), path)
 
     assert _context_extent(request, tmp_path)["decode"]["max_request_context_tokens"] == 524288
 
@@ -257,6 +266,7 @@ def test_validate_fpm_context_extent_is_unavailable_without_a_profile_deployment
     [
         ("missing", "the published FPM timing table is missing"),
         ("missing_column", "the published FPM timing table has an invalid model_path column"),
+        ("invalid_execution_type", "the published FPM timing table has an invalid execution_profile column"),
         ("missing_latency", "the published FPM timing table has an invalid latency_ms column"),
         ("invalid_type", "the published FPM timing table has an invalid total_kv_read_tokens column"),
         ("null_coordinate", "the published FPM timing table has an invalid batch_size column"),
@@ -277,6 +287,9 @@ def test_validate_fpm_marks_unusable_timing_tables_unavailable(tmp_path, problem
         table = pq.read_table(path)
         if problem == "missing_column":
             table = table.drop(["model_path"])
+        elif problem == "invalid_execution_type":
+            index = table.schema.get_field_index("execution_profile")
+            table = table.set_column(index, "execution_profile", pa.array([1]))
         elif problem == "missing_latency":
             table = table.drop(["latency_ms"])
         elif problem == "invalid_type":

@@ -55,17 +55,16 @@ def _fpm_artifacts(plan: Path) -> list[dict[str, Any]]:
     ]
 
 
-def _selects_row(row: dict[str, Any], requested: tuple[str, ...]) -> bool:
+def _selects_row(row: dict[str, Any], requested: tuple[str, ...], use_execution_columns: bool) -> bool:
     """Mirror ``select_cell`` in the native ``perf_database/fpm_forward.rs`` (onboarding carries no DCP)."""
 
     from aisim_core.fpm_profile import FPM_PROFILE_MATCH_COLUMNS
     from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDENTITY
 
     identity = tuple("" if row.get(name) is None else str(row[name]) for name in FPM_PROFILE_MATCH_COLUMNS)
-    # An absent execution column takes its legacy value, as the native loader does.
-    identity += tuple(
-        LEGACY_EXECUTION_IDENTITY[index] if name not in row else ("" if row[name] is None else str(row[name]))
-        for index, name in enumerate(EXECUTION_COLUMNS)
+    # The native loader ignores execution columns in schema 6.
+    identity += (
+        tuple(row[name] or "" for name in EXECUTION_COLUMNS) if use_execution_columns else LEGACY_EXECUTION_IDENTITY
     )
     if row.get("dcp") is not None:
         identity += (str(row["dcp"]),)
@@ -86,7 +85,8 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    from aisim_core.data.fpm_library import MAX_WORKLOAD_COORDINATE
+    from aisim_core.data.fpm_library import LIBRARY_SCHEMA_NAME, MAX_WORKLOAD_COORDINATE
+    from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS
 
     phases = ("prefill", "decode")
     extent: dict[str, Any] = {"context_length": request.search.context_length}
@@ -105,17 +105,36 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
     if not path.is_file():
         extent["unavailable"] = "the published FPM timing table is missing"
         return extent
+    string_types = (pa.string(), pa.large_string())
     required = {
-        "model_path": lambda dtype: dtype in (pa.string(), pa.large_string()),
-        "workload_kind": lambda dtype: dtype in (pa.string(), pa.large_string()),
+        "model_path": lambda dtype: dtype in string_types,
+        "workload_kind": lambda dtype: dtype in string_types,
         "batch_size": pa.types.is_integer,
         "total_kv_read_tokens": pa.types.is_integer,
         "total_prefill_tokens": pa.types.is_integer,
         "latency_ms": pa.types.is_float64,
     }
     try:
+        metadata = json.loads(path.with_suffix(".metadata.json").read_text(encoding="utf-8"))
+        if (
+            not isinstance(metadata, dict)
+            or metadata.get("schema_name") != LIBRARY_SCHEMA_NAME
+            or metadata.get("schema_version") not in (6, 7, 8)
+        ):
+            extent["unavailable"] = "the published FPM timing table has an unsupported schema"
+            return extent
+        use_execution_columns = metadata["schema_version"] >= 7
         # The timing table is one file, even under a Hive-style parent directory.
-        table = pq.ParquetFile(path).read()
+        parquet = pq.ParquetFile(path)
+        table = parquet.read()
+        if use_execution_columns:
+            # Native replay uses Parquet string types and treats null identity values as empty.
+            text_columns = {column.path for column in parquet.schema if column.logical_type.type == "STRING"}
+            for name in EXECUTION_COLUMNS:
+                index = table.schema.get_field_index(name)
+                if index < 0 or (name not in text_columns and table[index].null_count != table.num_rows):
+                    extent["unavailable"] = f"the published FPM timing table has an invalid {name} column"
+                    return extent
         for name, check_type in required.items():
             index = table.schema.get_field_index(name)
             if index < 0 or not check_type(table.schema.field(index).type) or table[index].null_count:
@@ -145,7 +164,7 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
         return extent
     for row in rows:
         phase_name = row["workload_kind"]
-        if row["model_path"] != request.identity.model or not _selects_row(row, requested):
+        if row["model_path"] != request.identity.model or not _selects_row(row, requested, use_execution_columns):
             continue
         if row.get("kv_seed_regime") == "fake_fallback":
             # Direct replay omits fabricated-KV rows from both timing indexes (load_pair in fpm_forward.rs).
