@@ -76,6 +76,10 @@ def validation_case(tmp_path, monkeypatch, request):
         ],
     }
     topology = getattr(request, "param", "tp")
+    plan_root = tmp_path
+    if topology == "partitioned-tp":
+        topology = "tp"
+        plan_root = tmp_path / "tp=2"
     parallel = {"tensor_parallel": 2, "context_length": 512}
     if topology in {"dep", "tep"}:
         profile["num_experts"] = 4
@@ -102,7 +106,7 @@ def validation_case(tmp_path, monkeypatch, request):
             "fpm_profile": profile,
         }
     )
-    plan = tmp_path / "collection"
+    plan = plan_root / "collection"
     create_plan(request, plan)
     deployment = request.profile_deployment().model_dump(mode="json", exclude={"resources"})
     rows = []
@@ -209,6 +213,16 @@ def test_onboard_validation_writes_the_report_when_the_timing_table_is_truncated
     assert any("replay coverage is incomplete" in issue for issue in validation["issues"])
     assert validation["context_extent"]["unavailable"].startswith("the published FPM rows could not be read: ")
     assert "FPM context extent: the context extent is unavailable" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("validation_case", ["partitioned-tp"], indirect=True)
+def test_onboard_validation_reads_timing_table_under_partition_like_path(validation_case):
+    args, _request, _plan, _trace, output = validation_case
+
+    assert cli.main(args) == 0
+    validation = json.loads((output / "validation.json").read_text())
+    assert validation["status"] == "covered"
+    assert validation["context_extent"]["decode"]["max_request_context_tokens"] == 1024
 
 
 @pytest.mark.parametrize("validation_case", ["tp", "dep", "tep"], indirect=True)

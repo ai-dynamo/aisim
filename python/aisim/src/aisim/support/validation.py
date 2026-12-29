@@ -114,7 +114,8 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
         "latency_ms": pa.types.is_float64,
     }
     try:
-        table = pq.read_table(path)
+        # The timing table is one file, even under a Hive-style parent directory.
+        table = pq.ParquetFile(path).read()
         for name, check_type in required.items():
             index = table.schema.get_field_index(name)
             if index < 0 or not check_type(table.schema.field(index).type) or table[index].null_count:
@@ -124,7 +125,7 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
             extent["unavailable"] = "the published FPM timing table has an invalid workload_kind column"
             return extent
         rows = table.to_pylist()
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, pa.ArrowException) as error:
         # The extent is a diagnostic: a read failure must not hide the completed replay evidence.
         extent["unavailable"] = f"the published FPM rows could not be read: {error}"
         return extent
