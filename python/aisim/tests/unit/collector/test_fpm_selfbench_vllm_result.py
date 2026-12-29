@@ -3868,6 +3868,14 @@ NO_PLACE = (
         "result.results",
     ),
     (
+        # The request of such a file says that a point that fails ends the run.
+        "the points of a manifest, a skipped point and the status complete",
+        "prefill, points of a manifest",
+        with_skipped_point,
+        "validator",
+        "result.skipped_points",
+    ),
+    (
         "a GPU clock that was asked for and was not available",
         "prefill, evidence",
         _clock_asked_and_unavailable,

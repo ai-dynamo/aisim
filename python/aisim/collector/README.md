@@ -628,10 +628,10 @@ launcher does not read it, and the result files name it. The record of a
 passed cell in the checkpoint file lists such names under
 `retired_names_reported`, and the log of the collector names them once
 for the cell (`cell <cell_id>: the pod held DYN_BENCH_POOL_TAG, which no
-SGLang cell reads`). The list holds what reached the pod from the image
-or, on Slurm, from the environment of the collector: a name that `run.sh`
-of the cell assigns, or that `K8sConfig.extra_env` holds an entry for, is
-left out, and so are `DYN_BENCH_KV_WARMUP` and
+cell of the backend sglang reads`). The list holds what reached the pod
+from the image or, on Slurm, from the environment of the collector: a name
+that `run.sh` of the cell assigns, or that `K8sConfig.extra_env` holds an
+entry for, is left out, and so are `DYN_BENCH_KV_WARMUP` and
 `DYN_BENCH_PREFILL_REAL_SEED`: the campaign's `generator-overrides.json`
 holds an entry for each whether or not one was written. On Kubernetes a
 variable of the environment of the collector is no input either, unless an
@@ -754,6 +754,14 @@ A refusal names the place of the entry, its name, the reason and the way
 on: `K8sConfig.extra_env sets DYN_BENCH_POOL_TAG: it is not supported.
 Remove it.`
 
+Three names are not an operator's to set, whatever the value: the launch of
+a cell sets `FPM_DISCOVERY`, `FPM_EXITS_WHEN_DONE` and
+`FPM_RESULT_SCHEMA_VERSION` itself, and the cell would run with the value
+of the launch. An entry of `K8sConfig.extra_env` or of the pod spec under
+one of them refuses the plan when it is made (`K8sConfig.extra_env sets
+FPM_DISCOVERY: the launch of a cell sets this variable itself, and no entry
+changes its value. Remove it.`).
+
 On Slurm a cell inherits the environment of the collector, and an SGLang
 cell reads none of the 37 names. With `--fpm-executor slurm` the plan is
 therefore refused when it is made if that environment holds one of 23 of
@@ -858,9 +866,11 @@ engine ends by itself (`FPM_DISCOVERY=none` and `FPM_EXITS_WHEN_DONE=1` in
 exports no `DYN_*` variable of its own: an entry of `K8sConfig.extra_env`
 under a public control of the collector that the request does not take is
 exported there as it is given. The render writes `request.json` and
-`launch.json` beside them. The cell stages `runtime/selfbench_contract.py`,
-every `runtime/sglbench_*.py` file, which are the launcher's modules and
-`sglbench_preflight.py`, in the place of `preflight.py`, and `request.json`.
+`launch.json` beside them. The cell stages every `runtime/selfbench_*.py`
+file, which are the contract and the modules that every backend of the
+self-benchmark shares, every `runtime/sglbench_*.py` file, which are the
+launcher's own modules and `sglbench_preflight.py`, in the place of
+`preflight.py`, and `request.json`.
 
 `collector-provenance.json` records `runtime.backend` as `sglang` and the
 version of the installed `sglang` distribution as `runtime.backend_version`.
@@ -1844,8 +1854,8 @@ What a refused cell looks like. Each line says what it rests on.
   read its stderr. That stays the way for a cell collected before the
   change. The launcher command of the cell's `run.sh` needs the files the
   cell staged in its pod, which are gone with the pod:
-  `selfbench_contract.py` and the `sglbench_*.py` files of `runtime/`, and
-  the cell's `request.json`.
+  the `selfbench_*.py` and the `sglbench_*.py` files of `runtime/`, and the
+  cell's `request.json`.
 - The cell was not run again and its pod was deleted. The campaign that ran
   held one cell, so this was read and not run: the other cells of a
   campaign still run. Unless the campaign was started with

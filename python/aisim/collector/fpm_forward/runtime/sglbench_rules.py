@@ -82,7 +82,7 @@ except ModuleNotFoundError as error:
     from . import sglbench_artifact, sglbench_compat, sglbench_grid
 
 # The backend's name: ``target.backend`` of a request these rules serve and ``engine.name`` of its result.
-BACKEND = "sglang"
+BACKEND = sglbench_artifact.BACKEND
 # The name and the version of this rule set, which a result records as ``grid.rules``. A change of a rule that
 # moves a grid or the verdict of a row of checks is a new version.
 RULES_NAME = "sglbench_rules"
@@ -444,7 +444,7 @@ _POINTS_FILE_TEXT = "--fpm-benchmark-points-file is not supported with --backend
 # would pass with: it holds a point for that phase, and the points of that phase pass the uniform rule of the
 # grid module. Such a plan would otherwise be refused as well. The wording is this module's own. The driver
 # refuses a grid without a point for a phase in other words, once the grid is planned and so after the engine
-# was built (sglbench_driver.py ``BenchmarkRun._run``); a generated grid is refused there alone.
+# was built (selfbench_driver.py ``Run._run``); a generated grid is refused there alone.
 _NO_POINT_TEXT = "{phase}: the file holds no point for a phase that runs: add {phase} points to the file"
 _NO_POINT_OTHER_PHASE_TEXT = ", or plan the {other} phase alone with --fpm-worker-type {other}"
 
@@ -666,7 +666,7 @@ def points_file_refusal(manifest_text: str, phases: Any) -> str | None:
       that phase runs or not.
 
     Whether a point fits the engine is decided in the pod alone, and so is whether the generated grid of a run
-    without a points file has a point for every phase (sglbench_driver.py ``BenchmarkRun._run``).
+    without a points file has a point for every phase (selfbench_driver.py ``Run._run``).
 
     The result is the value of the rule ``FEATURE_POINTS_FILE``::
 

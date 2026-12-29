@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 import inspect
 import json
 import logging
@@ -31,7 +32,7 @@ from collector.fpm_forward.runtime import selfbench_contract as contract
 from collector.fpm_forward.runtime import sglbench_artifact as artifact
 from collector.fpm_forward.runtime import sglbench_recorder as recorder
 from collector.fpm_forward.runtime import sglbench_rules as rules
-from collector.fpm_forward.selfbench_api import REQUEST_FILENAME, PublishedMeasurement
+from collector.fpm_forward.selfbench_api import ADAPTERS_WITHOUT_POWER, REQUEST_FILENAME, PublishedMeasurement
 from collector.fpm_forward.sglang_backend import SglangBackend
 
 from aisim.fpm_contract import FPM_POWER_MIN_WINDOW_S, FPM_POWER_WINDOW_FLAG
@@ -60,6 +61,7 @@ from .test_fpm_sglbench_artifact import (
     _point,
     _rank_artifacts,
     _samples,
+    _write_points_file,
 )
 from .test_fpm_sglbench_artifact import _request as _fixture_request
 from .test_fpm_sglbench_artifact import _validate as _validate_without_a_plan
@@ -318,6 +320,78 @@ def test_a_plan_with_power_refuses_the_switch_of_an_adapter_that_measures_none(t
     assert list(folder.iterdir())
 
 
+def _request_with_entries(plan, cell, overrides):
+    """The entries of the operator in ``overrides`` for ``cell``, and the request of the cell derived with them."""
+    entries = selfbench_host.operator_entries(BACKEND, plan, cell, overrides)
+    values = selfbench_host.request_values(
+        plan, cell, entries.generator_overrides, smoke=False, entries=entries.request_values
+    )
+    return entries, selfbench_host.build_request(plan, cell, values, attempt_id=FAKE_ATTEMPT_ID)[0]
+
+
+@pytest.mark.parametrize("name", ADAPTERS_WITHOUT_POWER)
+def test_a_cell_with_the_switch_of_such_an_adapter_has_no_window_in_its_request_and_in_either_render(
+    tmp_path, monkeypatch, name
+):
+    # FAKE: a backend that takes the entry and whose render is reached. The backend of the registry refuses the
+    # entry by its name before the settings of a cell are derived, and it renders no cell without graphs that
+    # measures no power, so both are replaced here: the render says what the host tells it and renders nothing.
+    monkeypatch.setattr(SglangBackend, "check_deployment", lambda *arguments: None)
+
+    class Reached(Exception):
+        pass
+
+    def render(self, request, infrastructure):
+        raise Reached(request["measurement"]["power_window_seconds"], infrastructure.power_required)
+
+    monkeypatch.setattr(SglangBackend, "render", render)
+    # The value of the entry is private: the archive of the inputs holds its digest, and the render that binds
+    # the values reads it from the environment of the caller.
+    monkeypatch.setenv(name, "1")
+    overrides = {"K8sConfig": {"k8s_image": FAKE_IMAGE, "extra_env": [{"name": name, "value": "1"}]}}
+    plan = _power_plan(tmp_path, generator_overrides=overrides)
+    cell = plan.cells[0]
+
+    entries, request = _request_with_entries(plan, cell, overrides)
+
+    # The collector gives such a cell no window, and the request, which is derived without the value, asks
+    # for none. The render that binds the value and the render that does not both hold the request to the
+    # settings of the cell and take it, and both tell the backend that the cell measures no power.
+    assert request["measurement"]["power_window_seconds"] is None
+    for bound in (True, False):
+        with pytest.raises(Reached) as reached:
+            selfbench_host.render_cell(
+                plan, cell, tmp_path, request=request, entries=entries, resolve_environment=bound
+            )
+        assert reached.value.args == (None, False)
+
+
+def test_the_request_of_a_cell_keeps_no_other_private_value_than_the_1_of_such_a_switch(tmp_path, monkeypatch):
+    monkeypatch.setattr(SglangBackend, "check_deployment", lambda *arguments: None)
+    first, second = ADAPTERS_WITHOUT_POWER
+
+    def reference(name, value):
+        digest = hashlib.sha256(value.encode()).hexdigest()
+        return {"name": name, "value": f"/__aisimulate_environment_reference__/{name}/{digest}"}
+
+    # Where the request is derived, the switch with the value 1 keeps its value. The switch with another
+    # value and another private entry with the value 1 get the placeholder of a private entry.
+    inputs = [(first, "1"), (second, "0"), ("FAKE_PRIVATE_ENTRY", "1")]
+    overrides = {"K8sConfig": {"extra_env": [{"name": name, "value": value} for name, value in inputs]}}
+    derived = selfbench_host._placeholder_base(overrides)["K8sConfig"]["extra_env"]
+    held = [item for item in derived if item["name"] in dict(inputs)]
+    assert held == [{"name": first, "value": "1"}, reference(second, "0"), reference("FAKE_PRIVATE_ENTRY", "1")]
+
+    # A switch that is not on leaves the cell its window.
+    for value in ("0", "true", ""):
+        folder = tmp_path / f"plan-{value}"
+        folder.mkdir()
+        overrides = {"K8sConfig": {"k8s_image": FAKE_IMAGE, "extra_env": [{"name": first, "value": value}]}}
+        plan = _power_plan(folder, generator_overrides=overrides)
+        request = _request_with_entries(plan, plan.cells[0], overrides)[1]
+        assert request["measurement"]["power_window_seconds"] == 2.0
+
+
 # -----------------------------------------------------------------------------------------------------------------
 # The power of a collected cell: one rank, several ranks, a window that was not measured
 # -----------------------------------------------------------------------------------------------------------------
@@ -360,12 +434,61 @@ def test_a_cell_whose_every_window_is_unavailable_is_a_collection_with_power_and
     assert _power_w(collection) == {1: None, 2: None}
 
 
+# FAKE step times of a window of fifty steps that no reader of the power can use.
+UNUSABLE_STEP_TIMES = {
+    "no list": 0.05,
+    "none at all": None,
+    "a time that is text": [0.05] * 49 + ["0.05"],
+    "a time that is null": [0.05] * 49 + [None],
+    "a time of zero": [0.05] * 49 + [0.0],
+    "one time too few": [0.05] * 49,
+}
+
+
+def _with_step_times(times):
+    def blocks(point: dict, _rank: int) -> dict:
+        if point["benchmark_id"] in WITHOUT_POWER[point["point_type"]]:
+            return unavailable_power("unsupported_power_point")
+        return {**measured_power(point), "step_wall_times_s": times}
+
+    return blocks
+
+
+@pytest.mark.parametrize("name", UNUSABLE_STEP_TIMES)
+def test_a_decode_point_whose_step_times_cannot_be_used_keeps_its_latency_and_has_no_power(tmp_path, name, caplog):
+    plan = _with_the_plan_hash_of_the_fixture(_power_plan(tmp_path))
+    cell = _cell(plan, "decode")
+    root = tmp_path / "cell"
+    _collect_with_power(root, plan, cell, blocks=_with_step_times(UNUSABLE_STEP_TIMES[name]))
+
+    with caplog.at_level(logging.INFO, logger=selfbench_host.__name__):
+        collection = _validate(plan, cell, root)
+
+    # The cell is not refused: its window qualifies by the step times, and without them the point has no power.
+    assert [record.getMessage() for record in caplog.records] == [
+        f"FPM {cell.cell_id}: power measured for 0 of 1 points (without power: 1 latency_evidence_invalid)"
+    ]
+    assert collection.power_window is True and collection.powered is True
+    assert _power_w(collection) == {1: None}
+    assert all(measurement.rank_wall_times for measurement in collection.points)
+    assert len(database.aggregate_cell(plan, cell, root, expected_attempt_id=FAKE_ATTEMPT_ID)) == 1
+
+
+@pytest.mark.parametrize("name", UNUSABLE_STEP_TIMES)
+def test_the_step_times_of_a_prefill_point_are_not_read(tmp_path, name):
+    plan = _with_the_plan_hash_of_the_fixture(_power_plan(tmp_path))
+    cell = _cell(plan, "prefill")
+    root = tmp_path / "cell"
+    _collect_with_power(root, plan, cell, blocks=_with_step_times(UNUSABLE_STEP_TIMES[name]))
+
+    assert _power_w(_validate(plan, cell, root)) == {1: FAKE_POWER_W, 2: None}
+
+
 def test_a_cell_of_a_plan_without_power_is_a_collection_without_power(tmp_path, monkeypatch, caplog):
     folder = tmp_path / "plan"
     folder.mkdir()
-    plan = _with_the_plan_hash_of_the_fixture(
-        build_collection_plan(**_plan_inputs(folder, options=_options(fpm_max_gpus=1)))
-    )
+    options = _options(fpm_max_gpus=1, fpm_benchmark_points_file=_write_points_file(tmp_path))
+    plan = _with_the_plan_hash_of_the_fixture(build_collection_plan(**_plan_inputs(folder, options=options)))
     cell = _cell(plan, "prefill")
     root = tmp_path / "cell"
     pod = _collect(root, plan, cell)
@@ -459,7 +582,7 @@ def _two_rank_cell(root: Path, blocks, **changes) -> tuple[object, Path]:
             held = held[part]
         held[key] = value
     pod = _pod(root, cell, request=request)
-    points = [_point("prefill", 1, 4, 512, 0), _point("prefill", 2, 2, 64, 0)]
+    points = [_point("prefill", 1, 4, 512, 0, ["explicit"]), _point("prefill", 2, 2, 64, 0, ["explicit"])]
     payloads = _rank_artifacts(
         "prefill", points, dp=2, request=request, measurements=_measurements(points, blocks, dp=2)
     )
@@ -695,7 +818,11 @@ def test_rows_with_power_and_rows_without_do_not_meet_in_one_table(tmp_path, mon
     plans = {
         "power": _power_plan(folders["power"], generator_overrides=overrides),
         "latency": build_collection_plan(
-            **_plan_inputs(folders["latency"], generator_overrides=overrides, options=_options(fpm_max_gpus=1))
+            **_plan_inputs(
+                folders["latency"],
+                generator_overrides=overrides,
+                options=_options(fpm_max_gpus=1, fpm_benchmark_points_file=_write_points_file(folders["latency"])),
+            )
         ),
     }
 

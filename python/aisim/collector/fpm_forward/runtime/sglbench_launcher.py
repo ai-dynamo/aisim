@@ -28,7 +28,7 @@ What decides a run
     reads none of the retired names of the contract (``selfbench_contract.RETIRED_ENV_NAMES``): one that is
     set in the pod is recorded by name, in ``environment.retired_set`` of every result and in a
     ``diagnostics[]`` entry, and decides nothing. Of the environment it reads ``HF_HOME`` and ``TMPDIR``, for
-    the folder a fetched dataset is cached in (sglbench_content.py ``dataset_cache_folder``), and SGLang's own
+    the folder a fetched dataset is cached in (selfbench_content.py ``dataset_cache_folder``), and SGLang's own
     variables, which it records and holds against the rules (``_check_sglang_environment``). It sets the
     recorder's directory for the scheduler processes and, for a run with several attention-DP ranks, the
     variable the request declares (``_switch_on_input_blocker``).
@@ -62,17 +62,18 @@ What ``main`` does, in this order
     7. Writes the dump of the resolved arguments beside the result files (selfbench_contract.py
        ``resolved_arguments_path``).
     8. For a text run: finds the dataset file (a local file, the cached file or a download), hashes it, parses
-       it and takes its texts (sglbench_content.py ``load_dataset``). This comes before the engine build, so a
+       it and takes its texts (selfbench_content.py ``load_dataset``). This comes before the engine build, so a
        dataset that cannot be had costs seconds and no model load.
     9. Builds the engine with the recorder's scheduler entry.
     10. Takes the token range from the tokenizer. For a text run: reads how many token ids the model counts
         and turns texts into token ids with the served tokenizer until the text pool is large enough.
-    11. Runs the benchmark (``sglbench_driver.BenchmarkRun.execute``): the recorder headers are held against
+    11. Runs the benchmark (selfbench_driver.py ``Run.execute``, which asks ``sglbench_driver.BenchmarkRun``
+        for each step of the engine): the recorder headers are held against
         the request, the grid is planned, the self-test runs and then the points. Once the grid is planned,
         says when the KV pool cut its generated prefill block (``_say_pool_cut``).
     12. Always, also after a failure or a stop: ends the engine and writes the result files, in the order
-        ``_finish`` gives for how the run ended, says once more what the KV pool cut, prints the outcome, stays
-        alive for ``FINAL_WAIT_SECONDS`` and returns the exit code.
+        selfbench_driver.py ``_finish`` gives for how the run ended, says once more what the KV pool cut,
+        prints the outcome, stays alive for ``FINAL_WAIT_SECONDS`` and returns the exit code.
 
 Exit codes
     The contract's (selfbench_contract.py ``exit_code``): 0 complete; 64 a run that was refused before its
@@ -85,18 +86,18 @@ Exit codes
     Before item 4 a launch that is refused ends with 64, the reason on stderr and no file written or deleted:
     a command line of another form than the one above; a request file that cannot be read or that the reader
     refuses, for an unknown key or a ``run.output_path`` that names no file among other things; a request
-    that names another backend than SGLang, for which no result of this launcher would be valid
-    (``_backend_problem``); and a request file or a dataset file (a local one, or the place of a fetched one
-    in the cache folder) that is one of the result files of the run or a link to one, so that the file stays
-    as it was. A dataset file elsewhere in the folder of the result files is rejected with a failed result,
-    once the run turns out to be a text run.
+    that names another backend than SGLang, for which no result of this launcher would be valid; and a
+    request file or a dataset file (a local one, or the place of a fetched one in the cache folder) that is
+    one of the result files of the run or a link to one, so that the file stays as it was
+    (selfbench_driver.py ``input_problem``). A dataset file elsewhere in the folder of the result files is
+    rejected with a failed result, once the run turns out to be a text run.
     A launch whose run object cannot be made, because the driver refuses even the barest failed result of the
     request and the environment record, ends with 70, the reason on stderr and no file written or deleted.
 
     When standard error cannot be written to, as with a reader that has gone, the launcher's own lines are
     lost and the result is the same (``_say``). The exit code is the same too, unless the last flush of the
     Python process fails for another reason, which makes it 120: bytes left on a standard output that has no
-    reader either, or a null device that cannot be opened (``_give_up_stderr``).
+    reader either, or a null device that cannot be opened (selfbench_driver.py ``give_up_stderr``).
 
     A text run has no other content to fall back to. When its dataset cannot be had, has another digest than
     the request gives, gives no text, cannot be turned into token ids or is shorter than the longest prompt,
@@ -115,9 +116,9 @@ Stops
     then has the stop reason ``signal`` and the points measured so far. That holds until the write of the
     result files starts. From then on SIGTERM and SIGINT are ignored where the launcher still owns the
     handler, because the gate of AISim's collector sends SIGTERM to the process group after it has accepted
-    the files (collector/fpm_forward/runtime/fpm_exec.sh ``terminate_engine``). The comment at
-    ``_StopRequested`` says how a stop arrives before and after SGLang takes SIGTERM over, and ``_finish``
-    in which order the engine is ended and the files are written after one. Until the run object exists,
+    the files (collector/fpm_forward/runtime/fpm_exec.sh ``terminate_engine``). ``_EngineAdapter`` says how
+    a stop arrives before and after SGLang takes SIGTERM over, and selfbench_driver.py ``_finish`` in which
+    order the engine is ended and the files are written after one. Until the run object exists,
     which is the end of item 3, the launcher has no handler, and before the request file is read it has no
     output path either: a stop in that time ends the process, and the exit status is all there is.
 
@@ -273,20 +274,19 @@ file and recorded in THIRD_PARTY_NOTICES.md.
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import math
 import os
 import secrets
-import signal
 import sys
 import time
-import traceback
 import urllib.request
-import uuid
 from collections.abc import Callable, Mapping, MutableMapping
 
+import selfbench_adapter as core_adapter
+import selfbench_content as core_content
 import selfbench_contract as contract
+import selfbench_driver as core_driver
 import sglbench_artifact as artifact
 import sglbench_compat as compat
 import sglbench_content as content
@@ -314,21 +314,22 @@ EXIT_PARTIAL = contract.EXIT_TIME_BUDGET
 EXIT_INTERNAL = contract.EXIT_INTERNAL
 
 # The one form of the launcher's command line: the flag, the request file, the separator and then SGLang's
-# arguments.
-REQUEST_FLAG = "--request"
-ARGUMENT_SEPARATOR = "--"
+# arguments. The flag and the separator are those of every launch (selfbench_driver.py).
+REQUEST_FLAG = core_driver.REQUEST_FLAG
+ARGUMENT_SEPARATOR = core_driver.ARGUMENT_SEPARATOR
 USAGE = "usage: sglbench_launcher.py --request <request file> -- <SGLang arguments>"
+
+# What stands in brackets in front of every line the launcher prints, and how a line names the engine.
+LOG_NAME = "sglbench"
+TITLE = "SGLang"
 
 # Time limit of one engine call. An engine request has no limit of its own inside SGLang
 # (sglbench_compat.py, ``generate_batch``).
 ENGINE_CALL_TIMEOUT_SECONDS = 900.0
 
-# How long the launcher stays alive after its last result file is in place. The gate polls every two seconds:
-# one poll checks the files and then tests whether the launcher still lives. A launcher that ends between the
-# two is reported as "Engine exited before writing all FPM benchmark outputs" although its files are complete
-# (collector/fpm_forward/runtime/fpm_exec.sh, the wait loop). Five seconds cover one full poll with a wide
-# margin, so the poll that accepts the files starts while the launcher lives.
-FINAL_WAIT_SECONDS = 5.0
+# How long the launcher stays alive after its last result file is in place: the wait of every launch
+# (selfbench_driver.py ``FINAL_WAIT_SECONDS``, which says what the wait covers).
+FINAL_WAIT_SECONDS = core_driver.FINAL_WAIT_SECONDS
 
 # The recorder logs go to <directory of the output path>/sglbench-recorder/<run id>/. No file in that tree may
 # match benchmark*.json, resolved-config*.json or fpm-*.json: AISim's collector reads every such file under the
@@ -336,10 +337,10 @@ FINAL_WAIT_SECONDS = 5.0
 RECORDER_DIR_NAME = "sglbench-recorder"
 
 # The two variables of the pod that say where a fetched dataset is cached when the request names no folder:
-# the model cache of the launch and the folder for temporary files (sglbench_content.py
+# the model cache of the launch and the folder for temporary files (selfbench_content.py
 # ``dataset_cache_folder``). Neither is a retired name of the contract. An empty value counts as unset.
-ENV_HF_HOME = "HF_HOME"
-ENV_TEMP_ROOT = "TMPDIR"
+ENV_HF_HOME = core_driver.ENV_HF_HOME
+ENV_TEMP_ROOT = core_driver.ENV_TEMP_ROOT
 
 # How much of what SGLang's argument parser writes to standard error is kept as SGLang's text in the result
 # (``_parse_sglang_arguments``). A usage text and one message fit many times over.
@@ -401,8 +402,6 @@ DATASET_DOWNLOAD_TIMEOUT_SECONDS = 60
 # How to retire it: raise POOL_TOKEN_TARGET, or draw the conversations of the pool from the whole file.
 POOL_TOKEN_TARGET = 8_000_000
 POOL_ENCODE_BATCH = 256
-# A download is written in pieces of this size.
-_FILE_PIECE_BYTES = 1 << 20
 
 # Exceptions with which SGLang refuses a setup while it loads plugins, parses, resolves and reads the model
 # config: its hooks raise all four (srt/arg_groups, for example validation_hook.py and kv_cache_hook.py).
@@ -413,27 +412,16 @@ _SGLANG_REFUSALS = (ValueError, AssertionError, NotImplementedError, RuntimeErro
 # (``_wait_for_scheduler_ready``): the engine failed, the setup was not refused.
 _BUILD_REFUSALS = (ValueError, AssertionError, NotImplementedError)
 
-_STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
-
 
 # ---------------------------------------------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------------------------------------------
 
 
-class _Failed(Exception):
-    """A step of the launcher failed.
-
-    ``reason`` is the reason word of the result, ``detail`` what there is to say about it, and
-    ``engine_message`` SGLang's own text when SGLang refused the setup: ``error.reason``, ``error.detail`` and
-    ``error.engine_message`` of the failed result.
-    """
-
-    def __init__(self, reason: str, detail: str | None = None, engine_message: str | None = None) -> None:
-        super().__init__(reason if detail is None else f"{reason}: {detail}")
-        self.reason = reason
-        self.detail = detail
-        self.engine_message = engine_message
+# A step of the launcher failed (selfbench_adapter.py ``Failure``). ``reason`` is the reason word of the
+# result, ``detail`` what there is to say about it, and ``engine_message`` SGLang's own text when SGLang
+# refused the setup: ``error.reason``, ``error.detail`` and ``error.engine_message`` of the failed result.
+_Failed = core_adapter.Failure
 
 
 def _rejected(text: str) -> _Failed:
@@ -443,42 +431,10 @@ def _rejected(text: str) -> _Failed:
 def _say(text: str) -> None:
     """Print one line of the launcher. SGLang resets the logging setup, so this does not go through logging.
 
-    Raises no ``Exception``. Standard error can stop taking lines, as when its reader has gone
-    (``BrokenPipeError``). A line that cannot be printed must change neither the outcome of the run nor its
-    result files nor the exit code: the result files carry the outcome.
+    Raises no ``Exception`` (selfbench_driver.py ``say``): a line that cannot be printed changes neither the
+    outcome of the run nor its result files nor the exit code.
     """
-    try:
-        print(f"[sglbench] {text}", file=sys.stderr, flush=True)
-    except Exception:
-        _give_up_stderr()
-
-
-def _say_traceback() -> None:
-    """Print the traceback of the exception that is being handled. Raises no ``Exception``, as ``_say``."""
-    try:
-        traceback.print_exc(file=sys.stderr)
-    except Exception:
-        _give_up_stderr()
-
-
-def _give_up_stderr() -> None:
-    """Put a sink in the place of a standard error that a print has failed on. Raises no ``Exception``.
-
-    Catching the error is not enough for the exit code. The stream keeps the bytes of the print that failed,
-    and Python flushes ``sys.stderr`` once more when the process ends; a flush that fails there makes the exit
-    status 120, whatever ``main`` returned (the Python documentation of ``sys.exit``; seen with CPython 3.12
-    and a pipe whose reader was closed). With a sink under that name the last flush succeeds.
-
-    The sink takes every later write to ``sys.stderr`` in this process, not only the launcher's lines: the
-    message of SGLang's argument parser, Python warnings and the traceback of an unexpected error go there as
-    well. The stream is not tried again, so this also holds when the failure was a passing one, as a pipe
-    that was full for a moment; the result files still carry the outcome.
-    """
-    try:
-        # Opened without a ``with``: the sink is the standard error of the process from here to its end.
-        sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
-    except Exception:
-        pass
+    core_driver.say(LOG_NAME, text)
 
 
 def _shown(value: object) -> str:
@@ -488,295 +444,18 @@ def _shown(value: object) -> str:
     return str(value)
 
 
-def _one_line(error: BaseException) -> str:
-    """The text of an exception on one line, so that a reason stays one line of a log."""
-    return " ".join(str(error).split())
-
-
-def _described(error: BaseException) -> str:
-    return f"{type(error).__name__}: {_one_line(error)}"
-
-
 # ---------------------------------------------------------------------------------------------------------------
-# Stops
+# The request
 # ---------------------------------------------------------------------------------------------------------------
 
 
-class _StopRequested(SystemExit):
-    """Raised in the main thread by the launcher's handler of SIGTERM and SIGINT.
+def _request_problem(request: Mapping, request_path: str, hf_home: str | None) -> str | None:
+    """Why the launcher cannot run the request, or None. Such a request is answered with a failed result.
 
-    It subclasses ``SystemExit`` on purpose. A signal can arrive while the engine's event loop runs a callback
-    or a task step, and asyncio lets only ``SystemExit`` and ``KeyboardInterrupt`` leave the loop from there;
-    any other exception is handed to the loop's exception handler or stored on the task, and the run would go
-    on (CPython 3.12, asyncio/events.py ``Handle._run`` and asyncio/tasks.py ``Task.__step``). The driver and
-    ``sglbench_compat.generate_batch`` let both pass. SGLang makes uvloop the event loop policy when its engine
-    module is imported (srt/entrypoints/engine.py); uvloop's source was not read. The launch of 2026-11-16 with
-    a SIGTERM in the sweep recorded the stop, but not whether the signal arrived inside an engine call, so that
-    uvloop's loop treats the exception as asyncio's does is still not established.
+    It is asked for a request that SGLang's capability table does not refuse (selfbench_driver.py
+    ``table_problem`` with sglbench_rules.py ``capabilities``). The collector asks the same table when it
+    plans a cell, so a request it wrote passes there.
 
-    How a stop arrives:
-
-    - before the first request, and for SIGINT always: this exception, from the handler below;
-    - after the first request, for SIGTERM: SGLang puts a handler of its own on the event loop
-      (srt/managers/tokenizer_manager.py ``TokenizerManager.auto_create_handle_loop``). It only sets a flag,
-      and ``sigterm_watchdog`` acts on it only when it finds no request in flight; it runs only while the
-      engine's loop runs, which here is inside an engine call. So the launcher takes the signal back after
-      every engine call (``_SignalStops.reclaim``), and the stop arrives as this exception again. If SGLang
-      does reach its ``sys.exit(0)``, that leaves the engine call as a plain ``SystemExit``. A SIGTERM during
-      the very first engine call stays SGLang's. Run once on an engine, on 2026-11-16 with SGLang 0.5.22: a
-      SIGTERM sent in the sweep, after the first request, ended the run as ``stopped: signal SIGTERM`` with
-      exit code 65, and SGLang's own handler logged nothing. The first-call case and SGLang's ``sys.exit(0)``
-      were read and not run;
-    - a SIGTERM that SGLang's handler took during an engine call raises nothing. The driver asks after every
-      engine call whether SGLang set its flag (``_EngineAdapter.stop_requested``) and then sends nothing
-      more.
-
-    Each is recorded as the failure ``stopped``, with what stopped the run as its detail.
-    """
-
-    def __init__(self, what: str) -> None:
-        super().__init__(what)
-        self.what = what
-
-
-class _SignalStops:
-    """The launcher's handling of SIGTERM and SIGINT.
-
-    While armed, the first signal raises ``_StopRequested`` once; the handler disarms itself before it raises,
-    so the code that handles the stop is not interrupted a second time. While disarmed, a signal is only
-    noted in ``late``. ``ignore`` ends both: from the start of the final write a signal changes nothing.
-    """
-
-    def __init__(self) -> None:
-        self._armed = False
-        # The signal the handler raised a stop for, or None. It is kept because a stop can be lost on its way:
-        # Python drops what a destructor raises, and library code may catch every exception.
-        self.raised: str | None = None
-        self.late: list[str] = []
-        # One bound method object, kept so that ``signal.getsignal`` can be compared with it.
-        self._handler = self._on_signal
-
-    def install(self) -> None:
-        self._armed = True
-        for signum in _STOP_SIGNALS:
-            signal.signal(signum, self._handler)
-
-    def _on_signal(self, signum: int, _frame: object) -> None:
-        name = signal.Signals(signum).name
-        if self._armed:
-            self._armed = False
-            self.raised = name
-            raise _StopRequested(f"signal {name}")
-        self.late.append(name)
-
-    def disarm(self) -> None:
-        self._armed = False
-
-    def reclaim(self) -> None:
-        """Put the launcher's handler back on a signal that SGLang has taken over, while the handler is armed.
-
-        SGLang's own SIGTERM handling does not stop a benchmark run: ``TokenizerManager.sigterm_watchdog``
-        (srt/managers/tokenizer_manager.py) waits until no request is in flight, and it runs only while the
-        engine's event loop runs, which here is inside an engine call, after ``generate_request`` has
-        registered the requests of that call (``_init_req_state``). That was read in the source. What this
-        method does was run once on an engine; see ``_StopRequested``.
-        """
-        if not self._armed:
-            return
-        for signum in _STOP_SIGNALS:
-            if signal.getsignal(signum) is not self._handler:
-                signal.signal(signum, self._handler)
-
-    def ignore(self) -> None:
-        """Ignore SIGTERM and SIGINT from now on, where the handler is still the launcher's.
-
-        A handler that SGLang has put in the place of the launcher's is left alone: it does nothing while its
-        event loop does not run.
-        """
-        for signum in _STOP_SIGNALS:
-            if signal.getsignal(signum) is self._handler:
-                signal.signal(signum, signal.SIG_IGN)
-
-
-def _stop_text(error: BaseException) -> str:
-    """What stopped the run, for an exception that is not an ``Exception``."""
-    if isinstance(error, SystemExit):
-        return f"SystemExit({error.code!r})"
-    text = _one_line(error)
-    return f"{type(error).__name__}: {text}" if text else type(error).__name__
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# The command line and the request
-# ---------------------------------------------------------------------------------------------------------------
-
-
-# Why a launch that is refused before the request is known leaves no result file.
-_NO_FILE_WITHOUT_REQUEST = "no result file was written: only a request that was read names the output path"
-# Why a launch whose input file has the name of a result file leaves every file as it was.
-_NO_FILE_OVER_AN_INPUT = "no result file was written or deleted: one of them is an input file of the run"
-# Why a launch for a request that names another backend leaves every file as it was. The validator holds the
-# backend of a result to the one its request names (selfbench_contract.py ``validate_result``, at
-# ``producer.backend``), so not even a failed result of this launcher could be written for such a request.
-_NO_FILE_FOR_ANOTHER_BACKEND = (
-    "no result file was written or deleted: a result of this launcher is one of SGLang, "
-    "which is not the backend of the request"
-)
-
-
-class _Refused(Exception):
-    """The launch is refused before any file is written or deleted.
-
-    ``reason`` is what is refused and ``note`` why no result file says so. The launcher prints both and ends
-    with the exit code of a rejection.
-    """
-
-    def __init__(self, reason: str, note: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
-        self.note = note
-
-
-def _read_command_line(argv: list[str]) -> tuple[str, list[str]]:
-    """The path of the request file and SGLang's arguments, from a command line of the form ``USAGE`` gives.
-
-    Everything after the separator is SGLang's and is not looked at here. It may be empty: SGLang's parser
-    then says what it misses, and that is written as a failed result. In front of the separator stands the
-    request and nothing else. The launcher has no other flag, and a word it does not know is not passed on
-    to SGLang as if it had been meant for the engine.
-    """
-    if len(argv) < 3 or argv[0] != REQUEST_FLAG or not argv[1] or argv[2] != ARGUMENT_SEPARATOR:
-        raise _Refused(f"the command line is not the launcher's; {USAGE}", _NO_FILE_WITHOUT_REQUEST)
-    return argv[1], list(argv[3:])
-
-
-def _read_request(path: str) -> dict:
-    """Read the request file: ``{"document", "request", "sha256"}`` of selfbench_contract.py ``load_request``.
-
-    ``document`` is the JSON as it was read, which every result echoes; ``request`` is the document with its
-    defaults; ``sha256`` is the digest of the bytes of the file. A file that cannot be read and a document
-    the reader refuses end the launch: an unknown key, a missing field, a value of another type, and a
-    ``run.output_path`` that names no file among them. Without a request the launcher knows no output path,
-    so no file could carry the failure.
-    """
-    try:
-        return contract.load_request(path)
-    except OSError as error:
-        reason = f"the request file {path!r} cannot be read: {_described(error)}"
-        raise _Refused(reason, _NO_FILE_WITHOUT_REQUEST) from error
-    except ValueError as error:
-        reason = f"the request file {path!r} is refused: {_one_line(error)}"
-        raise _Refused(reason, _NO_FILE_WITHOUT_REQUEST) from error
-
-
-def _result_paths(output_path: str) -> tuple[str, str]:
-    """The file of attention-DP rank 0 and the merged file. Raises for a path that names none."""
-    rank_path = artifact.rank_output_path(output_path, 0)
-    return rank_path, artifact.merged_output_path(rank_path)
-
-
-def _rank_file_frame(output_path: str) -> tuple[str, str]:
-    """``(head, tail)``: the file of an attention-DP rank ``r`` above 0 is named ``<head><r><tail>``.
-
-    Both parts are read off the names sglbench_artifact.py gives ranks 1 and 2, so that the rule for the name
-    of a rank file stays in that module alone. The two names differ in the rank only: what they share in
-    front of it is the head, and what follows it is the tail.
-    """
-    first, second = (os.path.basename(artifact.rank_output_path(output_path, rank)) for rank in (1, 2))
-    head = os.path.commonprefix([first, second])
-    return head, first[len(head) + 1 :]
-
-
-def _is_rank_file_name(name: str, head: str, tail: str) -> bool:
-    """Whether ``name`` is the canonical filename of some rank above 0 (no leading zeroes)."""
-    digits = name[len(head) : len(name) - len(tail)]
-    return name.startswith(head) and name.endswith(tail) and digits.isascii() and digits.isdigit() and digits[0] != "0"
-
-
-def _is_result_file(output_path: str, path: str) -> bool:
-    """Whether ``path`` is a result file of a run with this output path: a rank file of any rank or the merged file.
-
-    An earlier run in the same directory may have had more attention-DP ranks than the request of this run
-    names, and its files are deleted too (``_old_outputs``), so every name of the form of a rank file counts,
-    whatever its rank.
-    """
-    if any(_same_file(path, own) for own in _result_paths(output_path)):
-        return True
-    # The two directories are compared as the places they are, not as they are spelt: under a link to the
-    # results directory the name of a rank file is that rank file. The name is the writer's, so the file of
-    # a rank need not exist yet.
-    beside = _same_file(os.path.dirname(path) or os.curdir, os.path.dirname(output_path) or os.curdir)
-    return beside and _is_rank_file_name(os.path.basename(path), *_rank_file_frame(output_path))
-
-
-def _same_file(first: str, second: str) -> bool:
-    """Whether two paths name one file: the file itself when both exist, else where the paths resolve to."""
-    try:
-        return os.path.samefile(first, second)
-    except OSError:
-        return os.path.realpath(first) == os.path.realpath(second)
-
-
-def _inside(folder: str, path: str) -> bool:
-    """Whether ``path`` is ``folder`` or lies below it, as the places the two resolve to."""
-    folder, path = os.path.realpath(folder), os.path.realpath(path)
-    try:
-        return os.path.commonpath([folder, path]) == folder
-    except ValueError:
-        return False
-
-
-def _input_files(request: dict, request_path: str, hf_home: str | None) -> list[tuple[str, str]]:
-    """The input files of the run, each with what a message calls it: the request file and the dataset file.
-
-    The dataset file is the one sglbench_content.py ``dataset_file`` gives for ``content.dataset`` of the
-    request: the local file, or the place of a fetched one in the cache folder, where an earlier run may have
-    left it and where a download would put it. Nothing is made, looked for or fetched. The file is listed
-    whatever the content of the run turns out to be: that is known only once the model config was read.
-    """
-    dataset = request["content"]["dataset"]
-    place = content.dataset_file(dataset["uri"], dataset["cache_dir"], hf_home)
-    name = "the cached dataset file" if content.dataset_is_remote(dataset["uri"]) else "the dataset file"
-    return [("the request file", request_path), (name, place)]
-
-
-def _input_problem(request: dict, request_path: str, hf_home: str | None) -> str | None:
-    """Why an input file of the run would be lost to its result files, or None.
-
-    The launcher deletes the result files of an earlier run at its start and writes its own at its end, a
-    failed one for a refused request too. An input file under one of those names, or a link to one, would be
-    lost, so such a launch is refused before anything is deleted or written.
-    """
-    output_path = request["run"]["output_path"]
-    try:
-        result_files = _old_outputs(output_path)
-    except OSError:
-        result_files = list(_result_paths(output_path))
-    for name, path in _input_files(request, request_path, hf_home):
-        # The files that are there, and the names the writer will use: the file of a rank need not exist
-        # yet, and a dataset that is fetched to such a name would be put where that rank's file goes.
-        if _is_result_file(output_path, path) or any(_same_file(path, result) for result in result_files):
-            return f"{name} {path!r} is one of the result files of the run"
-    return None
-
-
-def _backend_problem(request: dict, document: dict) -> str | None:
-    """Why the request is not one for this launcher, or None: it names another backend than SGLang.
-
-    The text is the contract's (selfbench_contract.py ``request_refusals``, which refuses such a request
-    before it looks at any of its fields).
-    """
-    if request["target"]["backend"] == rules.BACKEND:
-        return None
-    return "; ".join(refusal["message"] for refusal in contract.request_refusals(rules.capabilities(), document))
-
-
-def _request_problem(request: dict, document: dict, request_path: str, hf_home: str | None) -> str | None:
-    """Why the request cannot be run, or None. Such a request is answered with a failed result.
-
-    - What SGLang's capability table refuses of it (selfbench_contract.py ``request_refusals`` with
-      sglbench_rules.py ``capabilities``): the text of every refusal, in the order of the request's fields.
-      The collector asks the same table when it plans a cell, so a request it wrote passes here.
     - A points manifest that the grid module cannot read, whose points are not the same for every request
       of a batch, or that holds no point for a phase of the request (sglbench_rules.py
       ``points_file_refusal``, through the table's rule for a points file). The collector holds the points
@@ -788,22 +467,18 @@ def _request_problem(request: dict, document: dict, request_path: str, hf_home: 
       beside the result files under the name the contract gives it (``resolved_arguments_path``), before the
       dataset is read, so its name must be neither that of a result file nor that of an input file.
     """
-    table = rules.capabilities()
-    refusals = contract.request_refusals(table, document)
-    if refusals:
-        return "; ".join(refusal["message"] for refusal in refusals)
     workload = request["workload"]
     if workload["points"]["manifest"] is not None:
         found = rules.points_file_refusal(workload["points"]["manifest"], workload["phases"])
-        refusal = contract.capability_refusal(table, rules.FEATURE_POINTS_FILE, found)
+        refusal = contract.capability_refusal(rules.capabilities(), rules.FEATURE_POINTS_FILE, found)
         if refusal is not None:
             return refusal
     output_path = request["run"]["output_path"]
     dump = contract.resolved_arguments_path(output_path)
-    if _is_result_file(output_path, dump):
+    if core_driver.is_result_file(output_path, dump):
         return f"the dump of the resolved arguments {dump!r} would be one of the result files of the run"
-    for name, path in _input_files(request, request_path, hf_home):
-        if _same_file(path, dump):
+    for name, path in core_driver.input_files(request, request_path, hf_home):
+        if core_driver.same_file(path, dump):
             return f"the dump of the resolved arguments {dump!r} would replace {name} of the run"
     return None
 
@@ -821,7 +496,7 @@ def _hold_rows(rows: list[dict], checks: list, reason: str, texts: list[str] | N
     variables are held twice, and most rows of the second time repeat the first. A row with the verdict
     ``fail`` ends the run with ``reason`` before the engine is built. The detail of that failure is
     ``texts`` joined, or without them the rule and the detail of every row that failed, as the driver words
-    the rows it makes after the build (``BenchmarkRun._check_facts``). The result then holds the row: the
+    the rows it makes after the build (selfbench_driver.py ``Run._check_facts``). The result then holds the row: the
     contract validator accepts a row that failed in a result of these two reasons only, so nothing else is
     refused between the row and the end of the run.
     """
@@ -1249,7 +924,7 @@ def _parse_sglang_arguments(sglang_argv: list[str]) -> object:
     sys.stderr = copy
     try:
         return _sglang_call("parsing its arguments", compat.parse_server_args, sglang_argv)
-    except _StopRequested:
+    except core_driver.StopRequested:
         raise
     except SystemExit as error:
         message = copy.close() or _PARSER_SILENT_TEXT
@@ -1261,7 +936,7 @@ def _parse_sglang_arguments(sglang_argv: list[str]) -> object:
             sys.stderr = real
         if copy.failed:
             # The stream took no write during the parse: the launcher's own lines go the way ``_say`` takes.
-            _give_up_stderr()
+            core_driver.give_up_stderr()
 
 
 def _check_expert_parallel(view: object, experts: dict) -> None:
@@ -1545,7 +1220,7 @@ def _check_layout(request: dict, native: dict) -> None:
     SGLang's own sizes and leaves ``moe_tp`` out; this holds the rest. The number of attention-DP ranks is
     among the six, so from here on the number the request names, by which SGLang's variables were held, is
     the number SGLang resolved. The driver holds the same once the recorder headers were read
-    (sglbench_driver.py ``BenchmarkRun._check_facts``, whose two sentences these are), and the contract
+    (sglbench_driver.py ``BenchmarkRun._check_layout``, whose two sentences these are), and the contract
     validator in every result that is not failed; here such a run ends before the model is loaded.
     """
     try:
@@ -1787,7 +1462,7 @@ def _dump_resolved_arguments(request: dict, sha256: str, run_id: str, version: s
     try:
         _write_dump(path, payload)
     except OSError as error:
-        detail = f"the dump of the resolved arguments {path!r} could not be written: {_described(error)}"
+        detail = f"the dump of the resolved arguments {path!r} could not be written: {core_driver.described(error)}"
         raise _Failed(driver.REASON_INTERNAL, detail) from error
     return path
 
@@ -1812,7 +1487,7 @@ def _download(url: str, target: str) -> None:
     with urllib.request.urlopen(url, timeout=DATASET_DOWNLOAD_TIMEOUT_SECONDS) as response, open(target, "xb") as out:
         written = 0
         while True:
-            piece = response.read(_FILE_PIECE_BYTES)
+            piece = response.read(core_content.FILE_PIECE_BYTES)
             if not piece:
                 break
             out.write(piece)
@@ -1826,11 +1501,11 @@ def _download(url: str, target: str) -> None:
 def _fetch_dataset(url: str, target: str) -> None:
     """Download the dataset of a text run into the file ``target``, and say so first.
 
-    It is the ``fetch`` of sglbench_content.py ``resolve_dataset``, which calls it at most once, with the whole
+    It is the ``fetch`` of selfbench_content.py ``resolve_dataset``, which calls it at most once, with the whole
     address, for a dataset that is not in the cache folder. The line shows the address without its query
     string: a signed address carries its token there.
     """
-    _say(f"downloading the dataset {content.shown_dataset_uri(url)}")
+    _say(f"downloading the dataset {core_content.shown_dataset_uri(url)}")
     _download(url, target)
 
 
@@ -1839,10 +1514,10 @@ def _refuse_dataset_in_results(output_path: str, place: str) -> None:
 
     The inputs of a run lie outside that folder, which AISim's collector copies whole as what the run wrote.
     A dataset file that has the very name of a result file is refused earlier, before anything is deleted
-    (``_input_problem``).
+    (selfbench_driver.py ``input_problem``).
     """
     results = os.path.dirname(output_path) or os.curdir
-    if _inside(results, place):
+    if core_driver.inside(results, place):
         raise _rejected(
             f"the dataset file {place!r} lies in the folder of the result files, {results!r}; the inputs of a "
             "run lie outside it"
@@ -1853,7 +1528,7 @@ def _load_dataset(request: dict, environ: Mapping[str, str]) -> tuple[dict, list
     """The record of the dataset of a text run and its texts. It runs before the engine is built.
 
     ``content.dataset`` of the request names the dataset, the digest its file must have and the folder a
-    fetched file is cached in, each null for the default. sglbench_content.py ``load_dataset`` finds the
+    fetched file is cached in, each null for the default. selfbench_content.py ``load_dataset`` finds the
     file, fetches it when it is not in the cache folder, hashes it, parses it and takes its texts. Of the
     environment two variables are read, ``ENV_HF_HOME`` and ``ENV_TEMP_ROOT``, for the cache folder of a
     request that names none (``dataset_cache_folder``); an empty value counts as unset. The record says
@@ -1869,9 +1544,9 @@ def _load_dataset(request: dict, environ: Mapping[str, str]) -> tuple[dict, list
     dataset = request["content"]["dataset"]
     output_path = request["run"]["output_path"]
     hf_home = environ.get(ENV_HF_HOME) or None
-    _refuse_dataset_in_results(output_path, content.dataset_file(dataset["uri"], dataset["cache_dir"], hf_home))
+    _refuse_dataset_in_results(output_path, core_content.dataset_file(dataset["uri"], dataset["cache_dir"], hf_home))
     try:
-        record, texts = content.load_dataset(
+        record, texts = core_content.load_dataset(
             dataset["uri"],
             dataset["sha256"],
             dataset["cache_dir"],
@@ -1879,7 +1554,7 @@ def _load_dataset(request: dict, environ: Mapping[str, str]) -> tuple[dict, list
             temp_root=environ.get(ENV_TEMP_ROOT) or None,
             fetch=_fetch_dataset,
         )
-    except content.DatasetError as error:
+    except core_content.DatasetError as error:
         raise _Failed(error.reason, error.detail) from error
     _refuse_dataset_in_results(output_path, record["path"])
     return record, texts
@@ -1906,7 +1581,7 @@ def _build_text_pool(engine: object, texts: list[str], id_limit: int) -> content
         pool = content.TextPool([], 0, id_limit)
     except ValueError as error:
         # The pool words its refusal for a token range. The range it was given here is the model's ids.
-        detail = f"the model counts {id_limit} token ids, which a text pool refuses: {_one_line(error)}"
+        detail = f"the model counts {id_limit} token ids, which a text pool refuses: {core_driver.one_line(error)}"
         raise _Failed(driver.REASON_TOKEN_RANGE, detail) from error
     encoded = 0
     try:
@@ -1916,7 +1591,7 @@ def _build_text_pool(engine: object, texts: list[str], id_limit: int) -> content
             pool.add(compat.encode_texts(engine, batch))
             encoded += len(batch)
     except Exception as error:
-        raise _Failed(driver.REASON_TOKENIZER_UNAVAILABLE, _described(error)) from error
+        raise _Failed(driver.REASON_TOKENIZER_UNAVAILABLE, core_driver.described(error)) from error
     _say(
         f"the text pool holds {pool.tokens} tokens in {pool.conversations} conversations: {encoded} of "
         f"{len(texts)} texts went through {tokenizer} in {time.monotonic() - started:.1f} s, and "
@@ -1942,12 +1617,38 @@ class _EngineAdapter:
     request ran on (sglbench_compat.py ``generate_batch``).
 
     ``stop_requested()`` is asked by the driver after every ``generate``. It is true when SGLang took a stop
-    signal for itself during the call (sglbench_compat.py ``stop_requested``), and when the launcher's own
+    signal for itself during the call (sglbench_compat.py ``stop_requested``), and when the shared driver's
     handler raised a stop that did not reach ``main``: Python drops what a destructor raises, and library
     code may catch every exception.
+
+    How a stop arrives under SGLang (selfbench_driver.py ``StopRequested`` says what holds for every engine):
+
+    - before the first request, and for SIGINT always: ``StopRequested``, from the shared driver's handler;
+    - after the first request, for SIGTERM: SGLang puts a handler of its own on the event loop
+      (srt/managers/tokenizer_manager.py ``TokenizerManager.auto_create_handle_loop``). It only sets a flag,
+      and ``sigterm_watchdog`` acts on it only when it finds no request in flight; it runs only while the
+      engine's loop runs, which here is inside an engine call, after ``generate_request`` has registered the
+      requests of that call (``_init_req_state``). So ``generate`` takes the signal back after every engine
+      call (``SignalStops.reclaim``), and the stop arrives as ``StopRequested`` again. If SGLang does reach
+      its ``sys.exit(0)``, that leaves the engine call as a plain ``SystemExit``. A SIGTERM during the very
+      first engine call stays SGLang's. Run once on an engine, on 2026-11-16 with SGLang 0.5.22: a SIGTERM
+      sent in the sweep, after the first request, ended the run as ``stopped: signal SIGTERM`` with exit
+      code 65, and SGLang's own handler logged nothing. The first-call case and SGLang's ``sys.exit(0)``
+      were read and not run;
+    - a SIGTERM that SGLang's handler took during an engine call raises nothing: ``stop_requested`` says so.
+
+    ``StopRequested`` is a ``SystemExit``, which asyncio lets leave its loop, and the driver and
+    sglbench_compat.py ``generate_batch`` let it pass. SGLang makes uvloop the event loop policy when its
+    engine module is imported (srt/entrypoints/engine.py); uvloop's source was not read. The launch of
+    2026-11-16 with a SIGTERM in the sweep recorded the stop, but not whether the signal arrived inside an
+    engine call, so that uvloop's loop treats the exception as asyncio's does is still not established.
+
+    At the end of a run the shared driver ignores both signals where the handler is still its own
+    (``SignalStops.ignore``). A handler that SGLang has put in its place is left alone: it does nothing while
+    its event loop does not run.
     """
 
-    def __init__(self, engine: object, stops: _SignalStops) -> None:
+    def __init__(self, engine: object, stops: core_driver.SignalStops) -> None:
         self._engine = engine
         self._stops = stops
 
@@ -1955,7 +1656,7 @@ class _EngineAdapter:
         try:
             return compat.generate_batch(self._engine, prompts, rids, max_new_tokens, ENGINE_CALL_TIMEOUT_SECONDS)
         finally:
-            # SGLang puts a handler of its own on SIGTERM in its first request; see ``_SignalStops.reclaim``.
+            # SGLang puts a handler of its own on SIGTERM in its first request; see ``SignalStops.reclaim``.
             self._stops.reclaim()
 
     def stop_requested(self) -> bool:
@@ -1982,7 +1683,7 @@ def _build_engine(server_args: object) -> object:
     except _BUILD_REFUSALS as error:
         raise _engine_refused("building the engine", error) from error
     except Exception as error:
-        raise _Failed(driver.REASON_ENGINE_CALL, f"the engine build raised {_described(error)}") from error
+        raise _Failed(driver.REASON_ENGINE_CALL, f"the engine build raised {core_driver.described(error)}") from error
 
 
 def _token_range(engine: object) -> tuple[int, int]:
@@ -1995,7 +1696,9 @@ def _token_range(engine: object) -> tuple[int, int]:
     try:
         return driver.ordinary_token_range(**compat.vocabulary(engine))
     except Exception as error:
-        raise _rejected(f"the token range cannot be taken from the tokenizer: {_described(error)}") from error
+        raise _rejected(
+            f"the token range cannot be taken from the tokenizer: {core_driver.described(error)}"
+        ) from error
 
 
 def _text_id_limit(engine: object) -> int:
@@ -2007,60 +1710,14 @@ def _text_id_limit(engine: object) -> int:
     try:
         return compat.model_vocabulary_size(engine)
     except Exception as error:
-        raise _rejected(f"the vocabulary size cannot be taken from the model config: {_described(error)}") from error
+        raise _rejected(
+            f"the vocabulary size cannot be taken from the model config: {core_driver.described(error)}"
+        ) from error
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Result files, the final wait and the exit code
+# What the launcher says about the KV pool
 # ---------------------------------------------------------------------------------------------------------------
-
-
-def _old_outputs(output_path: str) -> list[str]:
-    """The result files an earlier run may have left: the file of rank 0, the merged file and, beside them,
-    every file with the name of the file of a rank above 0.
-
-    An earlier run in the same directory may have had more attention-DP ranks than the request of this run
-    names. The directory is therefore listed and every name of the form ``_rank_file_frame`` describes is
-    taken, whatever its rank.
-    """
-    paths = list(_result_paths(output_path))
-    # The directory as the output path spells it, which is where the writer puts the files. An absolute
-    # spelling with ``..`` collapsed names another directory when a part before the ``..`` is a link.
-    directory = os.path.dirname(output_path) or os.curdir
-    head, tail = _rank_file_frame(output_path)
-    try:
-        names = sorted(os.listdir(directory))
-    except FileNotFoundError:
-        names = []
-    paths.extend(os.path.join(directory, name) for name in names if _is_rank_file_name(name, head, tail))
-    return paths
-
-
-def _remove_old_outputs(output_path: str) -> None:
-    """Delete the rank files and the merged file of an earlier run, and nothing else.
-
-    A rank file that was left behind would be read with the new ones: AISim's collector takes every
-    ``benchmark*.json`` under the results directory for a rank file of the cell.
-
-    The results directory also holds files of the collector and of its gate (the provenance file, the points
-    receipt, logs), which are not the launcher's. Under the gate nothing is found here: it refuses to start
-    when a result file exists (collector/fpm_forward/runtime/fpm_exec.sh).
-    """
-    for path in _old_outputs(output_path):
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
-
-
-def _stay_alive(seconds: float) -> None:
-    """Wait for ``seconds`` on the monotonic clock. A sleep that returns early is taken up again."""
-    deadline = time.monotonic() + seconds
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return
-        time.sleep(remaining)
 
 
 # What the launcher can say of a pool that is not above the model's context. The limits do not tell a pool
@@ -2120,7 +1777,7 @@ def _say_pool_cut(run: driver.BenchmarkRun) -> None:
         # A note about the grid must not change the outcome of the run, and neither must a fault that cannot
         # be put into words.
         try:
-            fault = _described(error)
+            fault = core_driver.described(error)
         except Exception:
             fault = type(error).__name__
         lines = [f"what the KV pool takes from the prefill grid could not be worked out: {fault}"]
@@ -2131,102 +1788,225 @@ def _say_pool_cut(run: driver.BenchmarkRun) -> None:
             return
 
 
-# The kind of the ``diagnostics[]`` entry for an engine shutdown that raised in a run that ended by itself.
-DIAGNOSTIC_SHUTDOWN_ERROR = "engine_shutdown_error"
+# ---------------------------------------------------------------------------------------------------------------
+# The launcher as the adapter of the shared driver
+# ---------------------------------------------------------------------------------------------------------------
 
 
-def _shut_down(engine: object) -> str | None:
-    """Shut the engine down; what the shutdown raised, as one line, or None.
+def _recorder_dir(context: core_adapter.RunContext) -> str:
+    """The directory the recorder of this run writes to.
 
-    srt/entrypoints/engine.py ``Engine.shutdown`` raises RuntimeError when its child processes are not gone
-    after 60 s. The line is printed here; the caller decides what else it changes.
+    It is new for every run and absolute: the scheduler processes read its name from the environment.
     """
-    try:
-        compat.shutdown(engine)
-    except BaseException as error:
-        fault = _described(error)
-        _say(f"the engine shutdown failed: {fault}")
-        return fault
-    return None
+    output_path = context.request["run"]["output_path"]
+    return os.path.join(os.path.dirname(os.path.abspath(output_path)), RECORDER_DIR_NAME, context.run_id)
 
 
-def _finish(run: driver.BenchmarkRun, engine: object | None, stops: _SignalStops) -> int:
-    """End the engine, write the result files, print the outcome, wait, and return the exit code.
+class _Session:
+    """The engine of one launch, as the shared driver asks for it (selfbench_adapter.py ``EngineSession``).
 
-    The order depends on how the run ended.
-
-    A run that ended by itself, complete, at its time budget or on a failure of its own: the shutdown comes
-    first. It ends the scheduler processes, so the recorder logs do not change any more when the gate accepts
-    the result files and the collector copies the results directory. The write does not depend on the
-    shutdown having worked: what the shutdown raised is printed and written into ``diagnostics[]``, and a
-    complete run stays complete.
-
-    A run that was told to stop, by a signal or by an exit SGLang raised after it took the signal for itself:
-    the write comes first. Whoever sent the stop waits a limited time for the process (the gate of AISim's
-    collector waits ``run.stop_grace_seconds``), and SGLang's shutdown alone can take longer (sglbench_compat.py
-    ``shutdown``). Before the write SGLang's watchdog of its child processes is stopped
-    (sglbench_compat.py ``stop_subprocess_watchdog``): the stop reaches the scheduler processes too, and the
-    watchdog answers the first of them that ends by killing this process within about a second. Then the
-    engine is shut down. What the shutdown raises then goes to standard error only: the files are written,
-    and the files of a run are written once.
-
-    In both orders a signal changes nothing from the start of the write: the gate sends SIGTERM once it has
-    accepted the files, and a second write would replace files it has already read.
+    The steps of the run are the driver module's (sglbench_driver.py ``BenchmarkRun``). The launcher's own
+    are what needs the engine object: the token range and the text pool before the run, the lines about the
+    KV pool, and how SGLang is ended.
     """
-    told_to_stop = stops.raised is not None or bool(stops.late) or run.stop_reason == artifact.STOP_REASON_SIGNAL
-    if engine is not None and told_to_stop:
-        try:
-            compat.stop_subprocess_watchdog(engine)
-        except BaseException as error:
-            _say(f"SGLang's watchdog of its child processes could not be stopped: {_described(error)}")
-    elif engine is not None:
-        fault = _shut_down(engine)
-        if fault is not None:
-            run.add_diagnostic({"kind": DIAGNOSTIC_SHUTDOWN_ERROR, "error": fault})
 
-    stops.ignore()
-    if stops.raised is not None:
-        # Recorded already when the stop reached ``main``; this is for a stop that was lost on its way.
-        run.record_failure(driver.REASON_STOPPED, f"signal {stops.raised}")
-    if stops.late:
-        run.record_failure(driver.REASON_STOPPED, f"signal {stops.late[0]} before the result files were written")
+    def __init__(
+        self,
+        bench: driver.BenchmarkRun,
+        engine: object,
+        stops: core_adapter.Stops,
+        dataset: dict | None,
+        texts: list[str] | None,
+    ) -> None:
+        self._bench = bench
+        self._engine = engine
+        self._stops = stops
+        # Both None unless the run is a text run.
+        self._dataset = dataset
+        self._texts = texts
 
-    write_error = None
-    paths: list[str] = []
-    try:
-        paths = run.write()["paths"]
-    except Exception as error:
-        write_error = _described(error)
-    status, reason, failure = run.status, run.reason, run.failure
-
-    # Once more, and before the outcome, so that the outcome stays the last thing the launcher prints about
-    # the run.
-    _say_pool_cut(run)
-    if write_error is None and status == artifact.STATUS_COMPLETE:
-        code = run.exit_code
-        _say(f"complete: wrote {', '.join(paths)}")
-    elif write_error is None and status == artifact.STATUS_PARTIAL:
-        code = run.exit_code
-        _say(f"PARTIAL: the time budget ended the run ({reason}); wrote {', '.join(paths)}")
-    elif status == artifact.STATUS_FAILED:
-        code = run.exit_code
-        _say(f"FAILED: {reason}")
-        if failure is not None and failure["engine_message"] is not None:
-            _say(f"SGLang's message: {' '.join(failure['engine_message'].split())}")
-        if write_error is None:
-            _say(f"wrote the failed result {', '.join(paths)}")
+    def prepare(self) -> None:
+        """Take the token range from the tokenizer and, for a text run, build the text pool."""
+        engine = self._engine
+        token_low, token_high = _token_range(engine)
+        pool = None
+        if self._texts is not None:
+            # Only the allocated first tokens come from the token range: a text keeps its own ids.
+            _say(
+                "the engine is built; the first token of each prompt part comes from the token ids "
+                f"[{token_low}, {token_high}), the other tokens are dataset text"
+            )
+            pool = _build_text_pool(engine, self._texts, _text_id_limit(engine))
+            # The pool holds the token ids; the texts are not needed again.
+            self._texts = None
         else:
-            _say(f"the failed result could not be written: {write_error}")
-    else:
-        # A run that measured, and whose files could not be written.
-        code = contract.exit_code(artifact.STATUS_FAILED, driver.REASON_INTERNAL)
-        _say(f"FAILED: {driver.REASON_INTERNAL}: the result files could not be written: {write_error}")
+            _say(f"the engine is built; prompts use the token ids [{token_low}, {token_high})")
+        self._bench.attach(
+            _EngineAdapter(engine, self._stops),
+            token_low=token_low,
+            token_high=token_high,
+            text_pool=pool,
+            dataset=self._dataset,
+        )
 
-    if engine is not None and told_to_stop:
-        _shut_down(engine)
-    # Nothing is written during the wait and nothing can end the process: see FINAL_WAIT_SECONDS.
-    _stay_alive(FINAL_WAIT_SECONDS)
-    return code
+    def read_facts(self) -> None:
+        self._bench.read_facts()
+
+    def engine(self) -> dict | None:
+        return self._bench.engine()
+
+    def plan_points(self) -> dict:
+        return self._bench.plan_points()
+
+    def note_plan(self) -> None:
+        """Say what the KV pool takes from the prefill grid (``_say_pool_cut``)."""
+        _say_pool_cut(self._bench)
+
+    def settle_protocol(self) -> None:
+        self._bench.settle_protocol()
+
+    def protocol(self) -> dict | None:
+        return self._bench.protocol()
+
+    def run(self, points: object, sink: core_adapter.Sink, stop: core_adapter.Stop) -> None:
+        self._bench.run(points, sink, stop)
+
+    def prepare_stop(self) -> None:
+        """Stop SGLang's watchdog of its child processes, before the files of a stopped run are written.
+
+        The stop reaches the scheduler processes too, and the watchdog answers the first of them that ends
+        by killing this process within about a second (sglbench_compat.py ``stop_subprocess_watchdog``).
+        What the call raises is printed and changes nothing else.
+        """
+        try:
+            compat.stop_subprocess_watchdog(self._engine)
+        except BaseException as error:
+            _say(f"SGLang's watchdog of its child processes could not be stopped: {core_driver.described(error)}")
+
+    def close(self) -> None:
+        """Shut the engine down.
+
+        srt/entrypoints/engine.py ``Engine.shutdown`` raises RuntimeError when its child processes are not
+        gone after 60 s, and SGLang's shutdown alone can take longer than a stop waits (sglbench_compat.py
+        ``shutdown``). The shared driver prints what is raised and decides what else it changes
+        (selfbench_driver.py ``_finish``).
+        """
+        compat.shutdown(self._engine)
+
+
+class SglangAdapter:
+    """The launcher as the shared driver asks for it (selfbench_adapter.py ``EngineAdapter``), for one launch.
+
+    The driver owns the order of the launch (selfbench_driver.py ``main``); the members are SGLang's steps
+    of it. One object serves one launch: ``preflight`` keeps what ``open`` builds the engine from.
+    """
+
+    def __init__(self) -> None:
+        self.name = rules.BACKEND
+        self.title = TITLE
+        self.log_name = LOG_NAME
+        self.usage = USAGE
+        self.rules = rules.RULES
+        self.producer = artifact.PRODUCER
+        # What ``preflight`` leaves for ``open``: SGLang's resolved arguments, the run and, for a text run,
+        # the record of the dataset and its texts.
+        self._server_args: object = None
+        self._bench: driver.BenchmarkRun | None = None
+        self._dataset: dict | None = None
+        self._texts: list[str] | None = None
+
+    def request_problem(self, context: core_adapter.RunContext) -> str | None:
+        return _request_problem(context.request, context.request_path, context.environ.get(ENV_HF_HOME) or None)
+
+    def run_note(self, context: core_adapter.RunContext) -> str:
+        return f", recorder logs in {_recorder_dir(context)}"
+
+    def preflight(self, context: core_adapter.RunContext) -> None:
+        """The start-up checks, the run, the dump of the resolved arguments and the dataset of a text run.
+
+        The module docstring gives the order, items 5 to 8.
+        """
+        request, document, environ = context.request, context.document, context.environ
+        declared = request["engine"]["environment"]
+        ranks = request["target"]["layout"]["dp"]
+        # The launcher's part of the ``engine`` block and its rows of ``checks[]``. Both are filled in as the
+        # launch goes on; they are read when a result is built.
+        parts: dict = {}
+        checks = context.checks
+        recorder_dir = _recorder_dir(context)
+        os.makedirs(recorder_dir)
+        environ[recorder.ENV_RECORDER_DIR] = recorder_dir
+        # The recorder of every scheduler process reads the energy counters of the GPUs in a run whose
+        # request asks for a power window, and in no other run, whatever the pod had set.
+        if request["measurement"]["power_window_seconds"] is None:
+            environ.pop(recorder.ENV_POWER, None)
+        else:
+            environ[recorder.ENV_POWER] = "1"
+
+        server_args, view, experts, version = _start_up_checks(
+            request, document, list(context.engine_argv), environ, parts, checks
+        )
+        # A power window is measured for a model without expert layers (sglbench_rules.py, the note on
+        # power). The row decided on the request's own word for the model; it decides once more on what
+        # the pod found, so a run with a window ends here for a model whose expert layers only the pod
+        # finds.
+        _hold_to_the_experts_of_the_pod(request, experts, "target.model.has_expert_layers", bool(experts))
+        text_run = _is_text_run(request, experts)
+        _check_expert_parallel(view, experts)
+        _check_dp_attention(view, experts)
+        native, run_settings = _resolved_settings(view, experts)
+        parts["native"] = native
+        _hold_facts(document, {"native": native}, checks)
+        _check_layout(request, native)
+        settings = driver.RunSettings(
+            request=document,
+            request_sha256=context.request_sha256,
+            run_id=context.run_id,
+            started_at_utc=context.started_at_utc,
+            environment=context.environment,
+            engine=parts,
+            checks=checks,
+            # What the model decides once its config was read, when the request leaves it open.
+            content_source=content.CONTENT_TEXT_CHAINS if text_run else content.CONTENT_SEEDED_IDS,
+            **run_settings,
+        )
+        self._bench = driver.BenchmarkRun(
+            settings,
+            recorder_dir,
+            started_at=context.started_at,
+            clock=context.clock,
+            sleep=context.sleep,
+            run=context.run,
+        )
+        if ranks > 1:
+            _switch_on_input_blocker(view, environ, declared, native)
+            _say(
+                f"DP attention with {ranks} ranks: {ENV_INPUT_BLOCKER} is set to "
+                f"{environ.get(ENV_INPUT_BLOCKER)} for the scheduler processes, as the request declares, "
+                "and every call carries the same number of prompts for every rank"
+            )
+        dump = _dump_resolved_arguments(request, context.request_sha256, context.run_id, version, server_args)
+        _say(f"SGLang's resolved arguments are in {dump}")
+
+        if text_run:
+            # Before the engine is built: a dataset that cannot be had then costs seconds and no model load.
+            self._dataset, self._texts = _load_dataset(request, environ)
+            _say(
+                f"text run: the dataset {self._dataset['path']} (SHA-256 {self._dataset['sha256']}) gives "
+                f"{self._dataset['conversations']} texts"
+            )
+        self._server_args = server_args
+        _say(f"SGLang {version}: the start-up checks passed; building the engine")
+
+    def open(self, context: core_adapter.RunContext) -> _Session:
+        """Build the engine and return its session at once, so that the engine is ended whatever fails next."""
+        engine = _build_engine(self._server_args)
+        texts, self._texts = self._texts, None
+        return _Session(self._bench, engine, context.stops, self._dataset, texts)
+
+    def check_rows(self, measurements: object, ranks: int, failure: object) -> None:
+        """SGLang's own rules for the rows of a result (sglbench_artifact.py ``check_rows``)."""
+        artifact.check_rows(measurements, ranks, failure)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -2236,183 +2016,7 @@ def _finish(run: driver.BenchmarkRun, engine: object | None, stops: _SignalStops
 
 def main(argv: list[str] | None = None) -> int:
     """Run one benchmark and return the exit code. The module docstring gives the order of the steps."""
-    # The clock is read before anything else, and before SGLang is imported: the gate's own deadline counts
-    # from the start of the process, so the time budget must count the engine build as well.
-    started_at = time.monotonic()
-    started_at_utc = driver.utc_now()
-    hf_home = os.environ.get(ENV_HF_HOME) or None
-    try:
-        request_path, engine_argv = _read_command_line(sys.argv[1:] if argv is None else list(argv))
-        read = _read_request(request_path)
-        problem = _backend_problem(read["request"], read["document"])
-        if problem is not None:
-            raise _Refused(problem, _NO_FILE_FOR_ANOTHER_BACKEND)
-        problem = _input_problem(read["request"], request_path, hf_home)
-        if problem is not None:
-            raise _Refused(problem, _NO_FILE_OVER_AN_INPUT)
-    except _Refused as refusal:
-        _say(f"FAILED: {driver.REASON_REJECTED}: {refusal.reason}")
-        _say(refusal.note)
-        return contract.exit_code(artifact.STATUS_FAILED, driver.REASON_REJECTED)
-    document, request = read["document"], read["request"]
-    output_path = request["run"]["output_path"]
-    declared = request["engine"]["environment"]
-    ranks = request["target"]["layout"]["dp"]
-
-    # The environment as the pod inherited it. SGLang is not imported yet: the import rewrites variables
-    # under its legacy prefix, and the record is of what the pod was given. The values of SGLang's variables
-    # that the rules name and of those the request declares are kept as they are, every other variable of
-    # SGLang as the digest of its value, and a retired name of the contract by its name alone.
-    environment = contract.environment_record(os.environ, declared, rules.MEASUREMENT_ENV, rules.ENVIRONMENT_PREFIXES)
-    # One for every launch, as in Dynamo's vLLM benchmark: AISim refuses a run id it has seen before.
-    run_id = uuid.uuid4().hex
-    # The launcher's part of the ``engine`` block and its rows of ``checks[]``. Both are filled in as the run
-    # goes on; the driver reads them when a result is built.
-    parts: dict = {}
-    checks: list = []
-    settings = driver.RunSettings(
-        request=document,
-        request_sha256=read["sha256"],
-        run_id=run_id,
-        started_at_utc=started_at_utc,
-        environment=environment,
-        # Provisional: these three come from SGLang's resolved arguments and are replaced after the checks.
-        expected_scheduler_processes=1,
-        prefill_max_requests=None,
-        max_queued_requests=None,
-        engine=parts,
-        checks=checks,
-        # What the request asks for by name. With ``auto`` the model decides, once its config was read.
-        content_source=(
-            content.CONTENT_TEXT_CHAINS
-            if request["content"]["source"] == contract.CONTENT_DATASET_TEXT
-            else content.CONTENT_SEEDED_IDS
-        ),
-    )
-    # The recorder directory is new for every run and absolute: the scheduler processes read its name from
-    # the environment.
-    recorder_dir = os.path.join(os.path.dirname(os.path.abspath(output_path)), RECORDER_DIR_NAME, run_id)
-
-    def new_run(run_settings: driver.RunSettings) -> driver.BenchmarkRun:
-        return driver.BenchmarkRun(
-            run_settings, recorder_dir, started_at=started_at, clock=time.monotonic, sleep=time.sleep
-        )
-
-    try:
-        run = new_run(settings)
-    except (TypeError, ValueError) as error:
-        # The driver builds the barest failed result of the request once, to know that a failure can be
-        # written. A request or an environment record with which not even that passes leaves no file.
-        _say(f"FAILED: {driver.REASON_INTERNAL}: no result can be written for this launch: {_described(error)}")
-        _say("no result file was written or deleted")
-        return contract.exit_code(artifact.STATUS_FAILED, driver.REASON_INTERNAL)
-    stops = _SignalStops()
-    engine = None
-    try:
-        try:
-            stops.install()
-            # The failed result of a refused request needs the directory too; the gate makes it, a shell does
-            # not.
-            os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-            _remove_old_outputs(output_path)
-            _say(
-                f"run {run_id}: request {request_path} (SHA-256 {read['sha256']}), phases "
-                f"{'+'.join(request['workload']['phases'])}, output {output_path}, recorder logs in {recorder_dir}"
-            )
-            if environment["retired_set"]:
-                _say(
-                    "set in the pod and not read, because the request decides: " + ", ".join(environment["retired_set"])
-                )
-            problem = _request_problem(request, document, request_path, hf_home)
-            if problem is not None:
-                raise _rejected(problem)
-            os.makedirs(recorder_dir)
-            os.environ[recorder.ENV_RECORDER_DIR] = recorder_dir
-            # The recorder of every scheduler process reads the energy counters of the GPUs in a run whose
-            # request asks for a power window, and in no other run, whatever the pod had set.
-            if request["measurement"]["power_window_seconds"] is None:
-                os.environ.pop(recorder.ENV_POWER, None)
-            else:
-                os.environ[recorder.ENV_POWER] = "1"
-
-            server_args, view, experts, version = _start_up_checks(
-                request, document, engine_argv, os.environ, parts, checks
-            )
-            # A power window is measured for a model without expert layers (sglbench_rules.py, the note on
-            # power). The row decided on the request's own word for the model; it decides once more on what
-            # the pod found, so a run with a window ends here for a model whose expert layers only the pod
-            # finds.
-            _hold_to_the_experts_of_the_pod(request, experts, "target.model.has_expert_layers", bool(experts))
-            text_run = _is_text_run(request, experts)
-            # From here on the run knows its content source, so that a text run that is refused for its layout
-            # or fails on its dataset, before any prompt exists, is still written as a text run.
-            source = content.CONTENT_TEXT_CHAINS if text_run else content.CONTENT_SEEDED_IDS
-            settings = dataclasses.replace(settings, content_source=source)
-            run = new_run(settings)
-            _check_expert_parallel(view, experts)
-            _check_dp_attention(view, experts)
-            native, run_settings = _resolved_settings(view, experts)
-            parts["native"] = native
-            _hold_facts(document, {"native": native}, checks)
-            _check_layout(request, native)
-            settings = dataclasses.replace(settings, **run_settings)
-            run = new_run(settings)
-            if ranks > 1:
-                _switch_on_input_blocker(view, os.environ, declared, native)
-                _say(
-                    f"DP attention with {ranks} ranks: {ENV_INPUT_BLOCKER} is set to "
-                    f"{os.environ.get(ENV_INPUT_BLOCKER)} for the scheduler processes, as the request declares, "
-                    "and every call carries the same number of prompts for every rank"
-                )
-            dump = _dump_resolved_arguments(request, read["sha256"], run_id, version, server_args)
-            _say(f"SGLang's resolved arguments are in {dump}")
-
-            dataset, texts, pool = None, None, None
-            if text_run:
-                # Before the engine is built: a dataset that cannot be had then costs seconds and no model load.
-                dataset, texts = _load_dataset(request, os.environ)
-                _say(
-                    f"text run: the dataset {dataset['path']} (SHA-256 {dataset['sha256']}) gives "
-                    f"{dataset['conversations']} texts"
-                )
-            _say(f"SGLang {version}: the start-up checks passed; building the engine")
-            engine = _build_engine(server_args)
-            token_low, token_high = _token_range(engine)
-            if text_run:
-                # Only the allocated first tokens come from the token range: a text keeps its own ids.
-                _say(
-                    "the engine is built; the first token of each prompt part comes from the token ids "
-                    f"[{token_low}, {token_high}), the other tokens are dataset text"
-                )
-                pool = _build_text_pool(engine, texts, _text_id_limit(engine))
-                # The pool holds the token ids; the texts are not needed again.
-                texts = None
-            else:
-                _say(f"the engine is built; prompts use the token ids [{token_low}, {token_high})")
-            run.execute(
-                _EngineAdapter(engine, stops),
-                token_low=token_low,
-                token_high=token_high,
-                text_pool=pool,
-                dataset=dataset,
-                # ``run`` is the run this call belongs to: the name is not bound again after this point.
-                on_grid=lambda: _say_pool_cut(run),
-            )
-        finally:
-            # From here on a signal is noted and not raised, so that what follows cannot be interrupted.
-            stops.disarm()
-    except _Failed as failure:
-        run.record_failure(failure.reason, failure.detail or None, failure.engine_message or None)
-    except _StopRequested as stop:
-        run.record_failure(driver.REASON_STOPPED, stop.what)
-    except Exception as error:
-        # Not a failure the launcher knows: the traceback goes to stderr for whoever has to find the cause.
-        _say_traceback()
-        run.record_failure(driver.REASON_INTERNAL, _described(error))
-    except BaseException as error:
-        # SystemExit and KeyboardInterrupt that the launcher did not raise itself: see ``_StopRequested``.
-        run.record_failure(driver.REASON_STOPPED, _stop_text(error))
-    return _finish(run, engine, stops)
+    return core_driver.main(SglangAdapter(), argv)
 
 
 if __name__ == "__main__":

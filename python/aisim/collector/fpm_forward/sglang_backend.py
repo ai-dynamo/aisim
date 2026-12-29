@@ -77,7 +77,6 @@ The sizes of a cell with data-parallel ranks (DEP)
 from __future__ import annotations
 
 import dataclasses
-import json
 import math
 import re
 from collections import Counter
@@ -87,6 +86,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from .runtime import selfbench_contract, sglbench_rules
 from .selfbench_api import (
+    ADAPTERS_WITHOUT_POWER,
     CHANNEL_COLLECTOR,
     CHANNEL_EXTRA_ENV,
     CHANNEL_POD_COMMAND,
@@ -286,33 +286,12 @@ _MIN_SAMPLE_CAP = 2
 
 # The time of a step record that the rows of an SGLang cell publish (``SglangBackend.published_measurement``).
 _PUBLISHED_METRIC = selfbench_contract.METRIC_WALL_TIME
-# How many differing fields a refusal names of a request echo that is not the request of the cell.
-_SHOWN_FIELDS = 5
 
 
 def _refuse(refusal: str | None) -> None:
     """Raise the refusal of a capability rule; nothing for a value the table accepts."""
     if refusal is not None:
         raise ValueError(refusal)
-
-
-def _differing_fields(left: Any, right: Any, path: str = "") -> list[str]:
-    """The fields in which two request documents differ, by their dotted names, in sorted order.
-
-    Two values are the same when their JSON text is, so 1 and 1.0 differ, as they do in the text of a
-    request file (``selfbench_contract.request_text``). A block that only one document has is one field.
-    """
-    if isinstance(left, dict) and isinstance(right, dict):
-        fields: list[str] = []
-        for key in sorted(set(left) | set(right)):
-            name = f"{path}.{key}" if path else str(key)
-            if key not in left or key not in right:
-                fields.append(name)
-            else:
-                fields.extend(_differing_fields(left[key], right[key], name))
-        return fields
-    same = json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
-    return [] if same else [path or "the whole document"]
 
 
 def _coordinates(points: Any) -> Counter:
@@ -330,9 +309,9 @@ def _coordinates(points: Any) -> Counter:
     )
 
 
-# The switches of the two adapters of Dynamo's vLLM worker that run without a power window (runner.py
-# ``_cell_generator_overrides``).
-_ADAPTERS_WITHOUT_POWER = ("DYN_FPM_DSV41_REAL_KV", "DYN_FPM_GLM53FLASH_REAL_KV")
+# The switches of the two adapters of Dynamo's vLLM worker that run without a power window, which a plan that
+# measures power refuses (``SglangBackend.check_deployment``).
+_ADAPTERS_WITHOUT_POWER = ADAPTERS_WITHOUT_POWER
 
 
 def _refused(reason: str) -> ValueError:
@@ -1082,6 +1061,12 @@ _PLAN_NOTICE = (
     "result of a cell names each one its pod held."
 )
 _PHASE_WORDS = {_PREFILL: " (in a prefill cell)", _DECODE: " (in a decode cell)"}
+# The line of ``SglangBackend.entries_notice`` for the entries of one channel that have no effect on a cell: the
+# cell, the channel and the names, joined by a comma and a blank.
+_CELL_NOTICE = (
+    "cell {cell_id}: no effect on this cell: {channel} sets {names}. An SGLang cell reads none of them, and its "
+    "result names each one its pod held."
+)
 
 
 class SglangBackend:
@@ -1607,6 +1592,24 @@ class SglangBackend:
             undecided=frozenset(entry.name for entry in outcome.undecided),
         )
 
+    def entries_notice(self, cell: FPMCell, channel: str, names: Sequence[str]) -> str:
+        """The line for the entries ``names`` of ``channel`` that have no effect on ``cell``."""
+        return _CELL_NOTICE.format(cell_id=cell.cell_id, channel=channel, names=", ".join(names))
+
+    def sampling_facts(self, plan: FPMCollectionPlan, cell: FPMCell, *, generated: bool) -> dict[str, str]:
+        """What the sampling record of an SGLang cell says beyond its request. Nothing of it depends on the plan.
+
+        The launcher seeds every decode context through SGLang's radix cache and refuses a run without it, and
+        the command of a cell never switches it off. An SGLang engine captures its own CUDA graph sizes and
+        the launcher reads them from it, so the new-token axis of a generated prefill grid comes from the
+        engine, and the record holds no capture count and no host-side axis count.
+        """
+        if cell.workload_kind != _PREFILL:
+            return {"decode_radix_cache": "enabled"}
+        if generated:
+            return {"prefill_new_token_axis_source": "sglang_engine_cuda_graph_sizes"}
+        return {}
+
     def check_deployment(self, plan: FPMCollectionPlan, cell: FPMCell, generator_overrides: dict[str, Any]) -> None:
         """Refuse the deployment inputs of a cell that cannot start an SGLang image, before anything is rendered.
 
@@ -1626,9 +1629,9 @@ class SglangBackend:
                 "K8sConfig.k8s_image must name the SGLang image; the Generator's default is a runtime image of Dynamo"
             )
         # The collector gives no power window to a cell whose inputs switch one of these adapters on, by the
-        # value of the entry (runner.py ``_cell_generator_overrides``). The request of a cell is derived
-        # without the values of such entries, so it would ask for the window all the same. An SGLang cell
-        # runs neither adapter, so the entry is refused by its name.
+        # value of the entry (runner.py ``_cell_generator_overrides``), and the request of such a cell then
+        # asks for none. A plan that measures power needs the window in every cell, and an SGLang cell runs
+        # neither adapter, so the entry is refused by its name, whatever its value.
         if getattr(plan.options, "measure_power", False):
             held = {
                 item.get("name")
@@ -1873,34 +1876,27 @@ class SglangBackend:
         )
 
     def validate_evidence(self, evidence: CellEvidence, cell: FPMCell, plan: FPMCollectionPlan | None = None) -> None:
-        """Refuse the results of a collected SGLang cell that are not what the host asked of the pod.
+        """Refuse the results of a collected SGLang cell that are not what an SGLang cell publishes.
 
         ``evidence`` holds rank results that the contract validator accepted with SGLang's rules, so every
         result agrees with the request it echoes: the layout and the KV-cache label of its ``engine`` block
         are those of the echo, and the fact rules hold what SGLang resolved and stored against it
-        (runtime/sglbench_rules.py ``fact_checks``). What is held here, in this order, each with a text of
+        (runtime/sglbench_rules.py ``fact_checks``). The host has held the results to the request file, the
+        record of the launch, the cell, the plan, the attempt and the installed release
+        (selfbench_host.py ``hold_evidence``). What is held here, in this order, each with a text of
         ``selfbench_host.refusal``:
 
         - The cell has no execution identity. A result of the contract has no key for the execution mode that
           such a cell is validated and published by, and the collection of an SGLang cell holds none.
           ``check_plan`` refuses such a model when the plan is made; a caller with a cell of its own making
           is refused here.
-        - Every rank result echoes the request file of the cell folder, and its ``run.request_sha256`` is the
-          digest of the bytes of that file.
-        - ``engine.argv`` of every rank result is the argument list in the record of the launch. Nothing else
-          holds the model path, the served name and the memory fraction of a run: no fact rule reads them.
-        - The request is that of the cell, and that of the plan and of the attempt where the caller names them.
-        - The request measures the phase of the cell, in the layout of the cell and under its KV-cache label.
-          The rows of the cell are published under the cell's own layout and label.
-        - ``engine.version`` of every rank result is the release that the provenance file of the pod records
-          as installed.
         - Every rank result names the time that the rows of the cell publish (``published_measurement``).
         - Nothing is held of the power blocks here. The contract validator holds that the step records of
           a result carry a power block exactly when its request asks for a power window, and the host
           combines the blocks of the ranks (selfbench_host.py ``validate_collection``).
         - ``run.measured_seconds`` of every rank result is the sum over the points, in the order of the rows,
-          of the largest time any rank took for the point, as the launcher writes it
-          (runtime/sglbench_artifact.py ``build_rank_artifact``). The contract validator holds the number only
+          of the largest time any rank took for the point, as the pod writes it
+          (runtime/selfbench_artifact.py ``build_rank_result``). The contract validator holds the number only
           to be at most the elapsed time. The tolerance is that of the same check on a rank artifact outside
           the registry (native_artifact.py ``validate_native_collection``).
         - The request of a plan whose model the planner takes for one with expert layers says that the model
@@ -1918,66 +1914,12 @@ class SglangBackend:
         ``plan`` is not read: every caller of the host hands over the values above, with or without a plan.
         """
         from . import selfbench_host
-        from .config import PARALLEL_AXES
 
         refusal = selfbench_host.refusal
-        launch_file = selfbench_host.LAUNCH_FILENAME
         if cell.execution_identity[0]:
             raise ValueError(refusal("execution_identity"))
-        staged = evidence.request
-        for rank, result in enumerate(evidence.rank_results):
-            differing = _differing_fields(result["request"], staged)
-            if differing:
-                fields = ", ".join(differing[:_SHOWN_FIELDS]) + (" and more" if len(differing) > _SHOWN_FIELDS else "")
-                raise ValueError(refusal("echo", rank=rank, request_file=REQUEST_FILENAME, fields=fields))
-            found = result["run"]["request_sha256"]
-            if found != evidence.request_sha256:
-                raise ValueError(
-                    refusal(
-                        "request_digest",
-                        rank=rank,
-                        found=found,
-                        request_file=REQUEST_FILENAME,
-                        expected=evidence.request_sha256,
-                    )
-                )
-        rendered = list(evidence.engine_argv)
-        for rank, result in enumerate(evidence.rank_results):
-            if result["engine"]["argv"] != rendered:
-                raise ValueError(
-                    refusal(
-                        "argv", rank=rank, found=result["engine"]["argv"], expected=rendered, launch_file=launch_file
-                    )
-                )
-
-        request = selfbench_contract.read_request(staged)
-        run = request["run"]
-        identity = (
-            ("cell_id", run["cell_id"], cell.cell_id),
-            ("plan", run["plan_sha256"], evidence.plan_sha256),
-            ("attempt", run["attempt_id"], evidence.attempt_id),
-        )
-        for name, found, expected in identity:
-            if expected is not None and found != expected:
-                raise ValueError(refusal(name, found=found, expected=expected))
-        phases = request["workload"]["phases"]
-        if phases != [cell.workload_kind]:
-            raise ValueError(refusal("phases", found=" and ".join(phases), expected=cell.workload_kind))
-        layout = {axis: request["target"]["layout"][axis] for axis in PARALLEL_AXES}
-        of_the_cell = {axis: getattr(cell.topology, axis) for axis in PARALLEL_AXES}
-        if layout != of_the_cell:
-            raise ValueError(refusal("layout", found=layout, expected=of_the_cell))
-        if request["engine"]["kv_cache_dtype"] != cell.kv_cache_dtype:
-            raise ValueError(
-                refusal("kv_label", found=request["engine"]["kv_cache_dtype"], expected=cell.kv_cache_dtype)
-            )
-
+        request = selfbench_contract.read_request(evidence.request)
         results = evidence.rank_results
-        for rank, result in enumerate(results):
-            if result["engine"]["version"] != evidence.runtime_version:
-                raise ValueError(
-                    refusal("release", rank=rank, found=result["engine"]["version"], expected=evidence.runtime_version)
-                )
         for rank, result in enumerate(results):
             metric = result["protocol"]["timing"]["metric"]
             if metric != _PUBLISHED_METRIC:

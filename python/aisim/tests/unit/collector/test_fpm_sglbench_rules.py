@@ -1528,7 +1528,15 @@ def test_step_estimate_takes_no_sample_that_is_not_a_time(sample):
 # The module alone
 # -----------------------------------------------------------------------------------------------------------------
 
-SIBLINGS = ["selfbench_contract", "sglbench_artifact", "sglbench_compat", "sglbench_grid", "sglbench_rules"]
+SIBLINGS = [
+    "selfbench_artifact",
+    "selfbench_contract",
+    "selfbench_grid",
+    "sglbench_artifact",
+    "sglbench_compat",
+    "sglbench_grid",
+    "sglbench_rules",
+]
 
 _IMPORT_ALONE = """
 import sys

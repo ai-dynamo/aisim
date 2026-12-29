@@ -53,6 +53,7 @@ from .test_fpm_selfbench_registry import _loaded_by
 if str(RUNTIME) not in sys.path:
     sys.path.append(str(RUNTIME))
 
+import selfbench_driver as core_driver
 import sglbench_launcher as launcher
 
 pytestmark = pytest.mark.unit
@@ -507,7 +508,8 @@ def test_reference_cell_request_and_launch(tmp_path, monkeypatch, name, phase):
     assert launch.engine_argv == tuple(argv)
     assert set(_flags(argv)) <= SGLANG_FLAGS - POWER_FLAGS
     # The launcher's own reader of its command line takes the command and hands SGLang's parser the arguments.
-    assert launcher._read_command_line(list(command[2:])) == (f"/tmp/fpm-bench/{REQUEST_FILENAME}", argv)
+    read = core_driver.read_command_line(list(command[2:]), launcher.USAGE)
+    assert read == (f"/tmp/fpm-bench/{REQUEST_FILENAME}", argv)
     # The gate waits for the time budget of the request, the headroom and the last point with a full retry.
     wait = {"prefill": 16980, "decode": 15120}[phase]
     assert launch.spec == FpmLaunchSpec(
@@ -1012,7 +1014,7 @@ def test_token_budget_as_the_cap_never_cuts_the_new_token_axis(tmp_path, monkeyp
     axis = grid.prefill_new_token_axis(limits, grid.SampleCaps(prefill_max_new_token_samples=cap))
 
     n_limit = grid.largest_prefill_new_tokens(limits)
-    uncut = grid.graph_axis(graph_sizes, n_limit)
+    uncut = grid.core_grid.graph_axis(graph_sizes, n_limit)
     # The cap of the cell cuts nothing: the axis is the whole graph axis with the low end, which is put on the
     # axis after the cut and does not count against the cap.
     assert axis == sorted({*uncut, *low_end})

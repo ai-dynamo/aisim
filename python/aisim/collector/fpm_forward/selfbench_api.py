@@ -51,6 +51,12 @@ READER_REPEATABILITY = "repeatability"
 READER_READINESS = "readiness"
 READER_ONBOARD = "onboard"
 
+# The switches of the two adapters of Dynamo's vLLM worker that run without a power window. The collector gives
+# a cell no window where its inputs hold one of them with the value 1 (runner.py ``_cell_generator_overrides``),
+# and the request of such a cell asks for none (selfbench_host.py ``_placeholder_base``). A backend whose
+# plans measure power in every cell refuses such an entry by its name (``Backend.check_deployment``).
+ADAPTERS_WITHOUT_POWER = ("DYN_FPM_DSV41_REAL_KV", "DYN_FPM_GLM53FLASH_REAL_KV")
+
 
 class OperatorEntry(NamedTuple):
     """One variable that an operator sets for the pod of a cell, or one key of the command that the pod spec
@@ -268,7 +274,12 @@ class Backend(Protocol):
         ...
 
     def read_collector_flags(self, cli_args: Sequence[str]) -> dict[str, Any]:
-        """What the collector's argument list of a cell gives the request of that cell, by request field."""
+        """What the collector's argument list of a cell gives the request of that cell, by request field.
+
+        The mapping holds ``workload.points.source`` for every list, also for one that names no points file:
+        the host reads it to hold the list against the points file of the cell
+        (``selfbench_host.request_values``).
+        """
         ...
 
     def request_defaults(self) -> dict[str, Any]:
@@ -307,6 +318,28 @@ class Backend(Protocol):
         """
         ...
 
+    def entries_notice(self, cell: FPMCell, channel: str, names: Sequence[str]) -> str:
+        """The line that tells the operator that entries have no effect on ``cell``.
+
+        ``names`` are the names of the entries of ``channel`` that ``read_cell_entries`` reported as without
+        an effect, in the order of the deployment inputs. The host logs the line as it is, once for the cell
+        (``selfbench_host.OperatorEntries.notice``). It names the cell, the channel and every name, and no
+        value: the backend words it, as it words the lines of ``check_plan_entries`` for the plan.
+        """
+        ...
+
+    def sampling_facts(self, plan: FPMCollectionPlan, cell: FPMCell, *, generated: bool) -> dict[str, str]:
+        """What the sampling record of ``cell`` says of the backend's own way to sample, by the key of the record.
+
+        The collector writes the record of a cell (runner.py ``_selfbench_sampling_metadata``): the points
+        file of a plan with one, and the caps that the request of a generated prefill grid holds. What the
+        backend returns here is added after them: facts of its engine or of its launcher that no request
+        field holds, read from the plan and the cell. ``generated`` says whether the points of the cell are
+        generated; they are those of a points file otherwise. A backend with nothing to add returns an empty
+        mapping.
+        """
+        ...
+
     def check_deployment(self, plan: FPMCollectionPlan, cell: FPMCell, generator_overrides: dict[str, Any]) -> None:
         """Refuse the deployment inputs of ``cell`` that cannot start the backend, before anything is rendered."""
         ...
@@ -322,17 +355,17 @@ class Backend(Protocol):
         ...
 
     def validate_evidence(self, evidence: CellEvidence, cell: FPMCell, plan: FPMCollectionPlan | None = None) -> None:
-        """Refuse the results of a collected cell that are not what the host asked of the pod.
+        """Refuse the results of a collected cell that are not what a cell of this backend publishes.
 
         ``evidence`` is what the host read of the cell (``selfbench_host.validate_collection``): results that
         the contract validator accepted, the request file and the record of the launch of the cell folder,
         the release the provenance file records, and what the caller holds of the plan. The contract
-        validator compares a result with nothing outside it. This check compares the results with the
-        request that was staged, with the arguments that were rendered, with ``cell`` and with those values
-        of the plan. Every check runs on the evidence and the cell, so a caller with a plan and one without
-        hold the same things; ``plan`` is the plan object where a caller has it, and None otherwise.
+        validator compares a result with nothing outside it. Every check runs on the evidence and the cell,
+        so a caller with a plan and one without hold the same things; ``plan`` is the plan object where a
+        caller has it, and None otherwise.
 
-        The host compares none of the following itself, so every backend holds each of them:
+        The host has held the following before this call, for a cell of every backend
+        (``selfbench_host.hold_evidence``), so no backend holds them again:
 
         - every rank result echoes the request file of the cell folder (``evidence.request``), and its
           ``run.request_sha256`` is the digest of the bytes of that file (``evidence.request_sha256``);
@@ -345,7 +378,10 @@ class Backend(Protocol):
         - ``engine.version`` of every rank result is the release that the provenance file of the pod records
           as installed (``evidence.runtime_version``).
 
-        What a backend holds beyond these is its own. Raises ``ValueError`` with the refusal.
+        After this call the host holds the points of every rank result to the grid rules of the backend
+        (``selfbench_host.hold_grid``). What a backend holds here is its own: what its rows publish and what
+        the caller holds of the plan beyond its hash (``evidence.has_expert_layers``, ``evidence.points``,
+        ``evidence.measures_power``). Raises ``ValueError`` with the refusal.
         """
         ...
 

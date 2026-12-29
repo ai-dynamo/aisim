@@ -6,20 +6,22 @@ no GPU, no pod.
 
 ``native_artifact.validate_native_collection`` hands a cell of a backend of the self-benchmark registry to
 ``selfbench_host.validate_collection``. That function holds the files of the cell folder to the contract, to
-the request file and the record of the launch beside them, and to the evidence check of the backend
-(``SglangBackend.validate_evidence``). ``database.aggregate_cell`` publishes the rows of such a cell with what
-``SglangBackend.published_measurement`` says of them.
+the request file and the record of the launch beside them (``selfbench_host.hold_evidence``), to the evidence
+check of the backend (``SglangBackend.validate_evidence``) and to the grid rules of the backend, run again on
+the inputs a result records (``selfbench_host.hold_grid``). ``database.aggregate_cell`` publishes the rows of
+such a cell with what ``SglangBackend.published_measurement`` says of them.
 
 A cell comes from a real collection plan of the backend ``sglang``, planned from the typed model configurations
 of ``test_fpm_sglang_host`` (no checkpoint, and no model configuration that is loaded by a name), and its
 request is derived as the cell loop of the runner derives it. Where a test needs a layout no such plan has, the
 cell is the stand-in of ``test_fpm_runner`` with the request of the fixture. The result files are those of the
-FAKE run of ``test_fpm_sglbench_artifact``: its points and its times are typed in there, and the writer of the
-pod builds the files from them.
+FAKE run of ``test_fpm_sglbench_artifact``: its points are those that the request of the cell plans on the FAKE
+rank, its times are typed in there, and the writer of the pod builds the files from them.
 """
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import fnmatch
 import hashlib
@@ -41,6 +43,7 @@ from collector.fpm_forward.native_artifact import (
     validate_native_collection,
 )
 from collector.fpm_forward.planner import build_collection_plan
+from collector.fpm_forward.runtime import selfbench_artifact as core_artifact
 from collector.fpm_forward.runtime import selfbench_contract as contract
 from collector.fpm_forward.runtime import sglbench_artifact as artifact
 from collector.fpm_forward.runtime import sglbench_rules as rules
@@ -56,18 +59,21 @@ from .test_fpm_sglbench_artifact import (
     EXPECTED_REGIMES,
     FAKE_ATTEMPT_ID,
     FAKE_ELAPSED_SECONDS,
-    FAKE_GRID_DIGEST,
     FAKE_PLAN_SHA256,
     FAKE_RUN_ID,
+    GRID_DIGESTS,
     POD_SGLANG_VERSION,
     _cell_documents,
     _collected_cell,
     _decode_points,
+    _elapsed_seconds,
     _expected_wall_time,
     _failure,
     _pod,
     _points,
     _rank_artifacts,
+    _run_points,
+    _write_points_file,
 )
 from .test_fpm_sglbench_artifact import _request as _fixture_request
 from .test_fpm_sglbench_artifact import _validate as _validate_without_a_plan
@@ -112,11 +118,23 @@ def _with_the_plan_hash_of_the_fixture(plan):
     return dataclasses.replace(plan, sha256=FAKE_PLAN_SHA256)
 
 
-def _dense_plan(tmp_path: Path, **options):
-    """The dense plan of the host test on one GPU: a prefill cell and a decode cell, each on one GPU."""
+def _campaign_options(tmp_path: Path, **options):
+    """The options of a plan on one GPU with a points file that lists the points of the FAKE run of both phases
+    (``_points``): the FAKE pod of a cell of such a plan measures those points."""
+    return _options(fpm_max_gpus=1, fpm_benchmark_points_file=_write_points_file(tmp_path), **options)
+
+
+def _dense_plan(tmp_path: Path, *, generated: bool = False, **options):
+    """The dense plan of the host test on one GPU: a prefill cell and a decode cell, each on one GPU.
+
+    The plan has a points file that lists the points of the FAKE run of both phases, which are the points
+    the FAKE pod of a cell measures (``_campaign_options``). ``generated`` leaves the file out: such a plan
+    generates its grid, and the FAKE pod of its cell measures the grid that the rules generate.
+    """
     folder = tmp_path / "plan"
     folder.mkdir(exist_ok=True)
-    plan = build_collection_plan(**_plan_inputs(folder, options=_options(fpm_max_gpus=1, **options)))
+    made = _options(fpm_max_gpus=1, **options) if generated else _campaign_options(tmp_path, **options)
+    plan = build_collection_plan(**_plan_inputs(folder, options=made))
     assert [(cell.workload_kind, cell.topology.total_gpus) for cell in plan.cells] == [("prefill", 1), ("decode", 1)]
     return _with_the_plan_hash_of_the_fixture(plan)
 
@@ -143,7 +161,7 @@ def _collect(
 
     The folder gets the request file and the record of the launch of ``request`` (the request of ``cell``
     without one), the provenance file of a pod with the SGLang ``release`` installed, and the result files of a
-    complete FAKE run of that request over ``points`` (the points of the phase without them). ``edit`` changes
+    complete FAKE run of that request over ``points`` (the points the request plans without them). ``edit`` changes
     the rank results before they are written; the writer refuses what the contract refuses, so a result that
     the contract refuses is made by ``_edit_file`` afterwards. ``extra`` replaces arguments of the builder of
     a rank result (``_rank_artifacts``), such as the measurements of a run with a power window.
@@ -153,7 +171,7 @@ def _collect(
     pod = _pod(root, cell, sglang_version=release, request=request)
     phase = cell.workload_kind
     payloads = _rank_artifacts(
-        phase, _points(phase) if points is None else points, dp=cell.topology.dp, request=request, **extra
+        phase, _run_points(request) if points is None else points, dp=cell.topology.dp, request=request, **extra
     )
     if edit is not None:
         edit(payloads)
@@ -280,7 +298,7 @@ def test_a_collected_cell_of_a_plan_is_accepted_with_what_a_result_has_no_key_fo
         ((0, _expected_wall_time(point, 0)),) for point in points
     ]
     assert collection.rank_timings == ((0, FAKE_ELAPSED_SECONDS, _measured_seconds(points)),)
-    assert (collection.runtime_run_id, collection.runtime_grid_digest) == (FAKE_RUN_ID, FAKE_GRID_DIGEST)
+    assert (collection.runtime_run_id, collection.runtime_grid_digest) == (FAKE_RUN_ID, GRID_DIGESTS[phase])
     # What a result has no key for. The seed regime of a point is the word the publication reads, and a decode
     # cell has a warm-up record, without which its rows would not be published as real KV. The prompts of a
     # model without expert layers are seeded token ids, so the record names no dataset.
@@ -797,7 +815,7 @@ def test_a_rank_file_holds_the_rank_its_name_stands_for(tmp_path):
     assert _pod(root, cell, request=request) == pod
     payloads = _rank_artifacts("prefill", _points("prefill"), dp=2, request=request)
     contract.validate_rank_set(payloads[1:], rules.RULES)
-    artifact.atomic_write_json(str(pod / "benchmark.json"), payloads[1])
+    core_artifact.atomic_write_json(str(pod / "benchmark.json"), payloads[1])
 
     assert _refused(lambda: _validate_without_a_plan(cell, root)) == refusal(
         "rank_of_file", path=pod / "benchmark.json", found=1, expected=0
@@ -841,26 +859,29 @@ def test_a_result_of_a_run_that_failed_before_its_engine_was_built_is_refused_by
     }
 
 
-def test_a_complete_result_with_a_skipped_point_is_taken_by_the_contract_and_refused_here(tmp_path):
+def test_a_complete_result_with_a_skipped_point_is_refused_here_before_the_contract_validator_is_asked(tmp_path):
     plan = _dense_plan(tmp_path)
     cell = _cell(plan, "prefill")
     points = _points("prefill")
     root = tmp_path / "cell"
+    pod = _collect(root, plan, cell)
 
-    def skip_the_last_point(payloads: list[dict]) -> None:
-        for payload in payloads:
-            row = payload["results"].pop()
-            payload["skipped_points"] = [{"point": row["point"], "reason": "samples_disagree"}]
-            payload["coverage"] = {
-                "expected_points": len(points),
-                "completed_points": len(points) - 1,
-                "skipped_points": 1,
-            }
-        # The contract validator takes the result: it is complete, and no point is unaccounted for.
-        contract.validate_rank_set(payloads, rules.RULES)
+    def skip_the_last_point(result: dict) -> None:
+        row = result["results"].pop()
+        result["skipped_points"] = [{"point": row["point"], "reason": "samples_disagree"}]
+        result["coverage"] = {
+            "expected_points": len(points),
+            "completed_points": len(points) - 1,
+            "skipped_points": 1,
+        }
 
-    pod = _collect(root, plan, cell, edit=skip_the_last_point)
+    _edit_results(pod, skip_the_last_point)
 
+    # The request of an SGLang cell says that a point that fails ends the run, so the contract validator
+    # refuses the result too. The host takes no skipped point of any backend, and says so first.
+    (result,) = [json.loads((pod / "benchmark.json").read_text())]
+    with pytest.raises(ValueError, match=r"^result\.skipped_points: must be empty in a result with the status"):
+        contract.validate_result(result, rules.RULES)
     assert _refused(lambda: _validate(plan, cell, root)) == refusal("skipped", path=pod / "benchmark.json")
 
 
@@ -905,7 +926,8 @@ def test_what_the_engine_resolved_is_held_to_the_request_by_the_rules_of_the_bac
 def test_the_result_of_a_model_with_expert_layers_that_sent_seeded_token_ids_is_refused(tmp_path):
     folder = tmp_path / "plan"
     folder.mkdir()
-    plan = _with_the_plan_hash_of_the_fixture(build_collection_plan(**_moe_plan_inputs(folder)))
+    options = _options(fpm_parallel_presets=["tep"], fpm_benchmark_points_file=_write_points_file(tmp_path))
+    plan = _with_the_plan_hash_of_the_fixture(build_collection_plan(**_moe_plan_inputs(folder, options=options)))
     cell = _cell(plan, "prefill")
     assert plan_is_moe(plan) is True and _request(plan, cell)["target"]["model"]["has_expert_layers"] is True
     root = tmp_path / "cell"
@@ -1055,7 +1077,8 @@ def test_results_that_are_not_those_of_the_launch_of_the_cell_are_refused(tmp_pa
 def test_what_the_plan_says_of_expert_layers_is_held_in_one_direction(tmp_path):
     folder = tmp_path / "plan"
     folder.mkdir()
-    plan = _with_the_plan_hash_of_the_fixture(build_collection_plan(**_moe_plan_inputs(folder)))
+    options = _options(fpm_parallel_presets=["tep"], fpm_benchmark_points_file=_write_points_file(tmp_path))
+    plan = _with_the_plan_hash_of_the_fixture(build_collection_plan(**_moe_plan_inputs(folder, options=options)))
     cell = _cell(plan, "prefill")
     root = tmp_path / "cell"
     _collect(root, plan, cell)
@@ -1162,14 +1185,15 @@ def test_the_release_and_the_named_time_of_every_rank_result_are_held_by_its_ran
     cell = _stand_in_cell(dp=2)
     root = tmp_path / "cell"
     _pod_folder, _output_path, payloads = _two_rank_results(root, cell)
+    selfbench_host.hold_evidence(_evidence_of_the_files(root, payloads), cell)
     BACKEND.validate_evidence(_evidence_of_the_files(root, payloads), cell)
 
     # The contract validator refuses a rank result of another release than the request names and one that names
-    # the time of a GPU on the clock of the host, so such results reach the backend only when they are handed
-    # over directly.
+    # the time of a GPU on the clock of the host, so such results reach the two checks only when they are
+    # handed over directly: the release is the host's to hold, and the named time the backend's.
     payloads[1]["engine"]["version"] = "0.5.22"
     with pytest.raises(ValueError) as refused:
-        BACKEND.validate_evidence(_evidence_of_the_files(root, payloads), cell)
+        selfbench_host.hold_evidence(_evidence_of_the_files(root, payloads), cell)
     assert str(refused.value) == refusal("release", rank=1, found="0.5.22", expected=POD_SGLANG_VERSION)
 
     payloads[1]["engine"]["version"] = POD_SGLANG_VERSION
@@ -1228,7 +1252,7 @@ def test_a_request_echo_is_compared_as_json_text_and_a_refusal_names_five_of_the
 
     def refused(echo: dict) -> str:
         with pytest.raises(ValueError) as error:
-            BACKEND.validate_evidence(_evidence_of_the_files(root, [{**result, "request": echo}]), cell)
+            selfbench_host.hold_evidence(_evidence_of_the_files(root, [{**result, "request": echo}]), cell)
         return str(error.value)
 
     def echo_with(changes: dict) -> dict:
@@ -1241,8 +1265,8 @@ def test_a_request_echo_is_compared_as_json_text_and_a_refusal_names_five_of_the
             block[key] = value
         return echo
 
-    BACKEND.validate_evidence(_evidence_of_the_files(root, [result]), cell)
-    # A changed echo is handed to the backend directly, in the result of the cell. Five fields that differ are
+    selfbench_host.hold_evidence(_evidence_of_the_files(root, [result]), cell)
+    # A changed echo is handed to the check directly, in the result of the cell. Five fields that differ are
     # all named, in sorted order.
     changes = {
         "workload.imbalanced": True,
@@ -1297,6 +1321,201 @@ def test_a_result_that_names_another_time_than_the_rows_publish_is_refused_by_th
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# The grid of a result
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _a_complete_result(tmp_path: Path) -> dict:
+    """The rank result of a FAKE run of the prefill cell of the dense plan: the four points its request plans."""
+    plan = _dense_plan(tmp_path)
+    cell = _cell(plan, "prefill")
+    request = _request(plan, cell)
+    (result,) = _rank_artifacts("prefill", _run_points(request), request=request)
+    assert [row["point"]["benchmark_id"] for row in result["results"]] == [1, 2, 3, 4]
+    return result
+
+
+def _grid_refusal(name: str, **values) -> str:
+    """The text of the refusal ``name`` of the grid check for rank 0 under the rule set of the backend."""
+    return refusal(name, rank=0, rules=BACKEND.rules.name, version=BACKEND.rules.version, **values)
+
+
+def _refused_by_the_grid(result: dict, grid_rules=BACKEND.rules) -> str:
+    with pytest.raises(ValueError) as refused:
+        selfbench_host.hold_grid(grid_rules, [result])
+    assert type(refused.value) is ValueError
+    return str(refused.value)
+
+
+def test_the_rows_of_a_result_are_held_to_the_points_of_its_grid_whatever_their_order_and_their_state(tmp_path):
+    result = _a_complete_result(tmp_path)
+    block = copy.deepcopy(result["grid"])
+    selfbench_host.hold_grid(BACKEND.rules, [result])
+
+    # The order of the rows is that of the run, and the stamp of a cached state says how the run made it: the
+    # contract validator holds it against the state of the row.
+    real, synthetic = contract.REAL_STATE_STAMPS["prefill"], contract.SYNTHETIC_STATE_STAMPS["prefill"]
+    assert any(real in row["point"]["sample_reasons"] for row in result["results"])
+    result["results"].reverse()
+    for row in result["results"]:
+        row["point"]["sample_reasons"] = [
+            synthetic if name == real else name for name in row["point"]["sample_reasons"]
+        ]
+    selfbench_host.hold_grid(BACKEND.rules, [result])
+    # The rules were run on a copy of the inputs.
+    assert result["grid"] == block
+
+    # Every rank result is held, and a refusal names the rank.
+    second = copy.deepcopy(result)
+    second["grid"]["digest"] = "0" * 64
+    with pytest.raises(ValueError) as refused:
+        selfbench_host.hold_grid(BACKEND.rules, [result, second])
+    assert str(refused.value) == refusal(
+        "grid_rerun",
+        rank=1,
+        key="digest",
+        found="0" * 64,
+        expected=GRID_DIGESTS["prefill"],
+        rules=BACKEND.rules.name,
+        version=BACKEND.rules.version,
+    )
+
+
+def _raises_a_key_error(_inputs):
+    raise KeyError("FAKE")
+
+
+# name -> (the change of the ``grid`` block, the rule set, what the rules answer)
+INPUTS_WITHOUT_A_GRID = {
+    "a key of the inputs is missing": (
+        lambda block: block["inputs"].pop("limits"),
+        BACKEND.rules,
+        "inputs must have exactly the keys ['phases', 'source', 'limits', 'caps', 'manifest'], "
+        "got ['caps', 'manifest', 'phases', 'source']",
+    ),
+    "a limit that is no number": (
+        lambda block: block["inputs"]["limits"].update(max_req_input_len=None),
+        BACKEND.rules,
+        "limits: max_req_input_len must be an int, got NoneType: None",
+    ),
+    "a point of the list that the rank does not admit": (
+        lambda block: block["inputs"]["limits"].update(max_running_requests=1),
+        BACKEND.rules,
+        None,
+    ),
+    # An error of another class than ValueError is named by its class.
+    "rules that fail on the inputs": (
+        lambda block: None,
+        SimpleNamespace(name=BACKEND.rules.name, version=BACKEND.rules.version, grid=_raises_a_key_error),
+        "KeyError: 'FAKE'",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(INPUTS_WITHOUT_A_GRID))
+def test_a_result_from_whose_inputs_the_rules_plan_no_grid_is_refused(tmp_path, name):
+    change, grid_rules, answer = INPUTS_WITHOUT_A_GRID[name]
+    result = _a_complete_result(tmp_path)
+    change(result["grid"])
+    if answer is None:
+        # What the grid module says of a point of a list that does not fit.
+        with pytest.raises(ValueError) as unfit:
+            BACKEND.rules.grid(copy.deepcopy(result["grid"]["inputs"]))
+        answer = str(unfit.value)
+        assert answer.startswith("prefill[0]: explicit benchmark point is infeasible: reason=running_limit ")
+
+    assert _refused_by_the_grid(result, grid_rules) == _grid_refusal("grid_inputs", error=answer)
+
+
+# key of the ``grid`` block -> (a value the rules do not give for the inputs of the FAKE result, what they give)
+ANOTHER_GRID_BLOCK = {
+    "digest": ("0" * 64, GRID_DIGESTS["prefill"]),
+    "source": ("generated", "manifest"),
+    "expected_points": (5, 4),
+    "missing_phases": (["prefill"], []),
+    "excluded": ([{"FAKE": 1}], []),
+}
+
+
+@pytest.mark.parametrize("key", list(ANOTHER_GRID_BLOCK))
+def test_a_grid_block_that_the_rules_do_not_give_for_its_inputs_is_refused_by_its_key(tmp_path, key):
+    found, expected = ANOTHER_GRID_BLOCK[key]
+    result = _a_complete_result(tmp_path)
+    assert result["grid"][key] == expected
+    result["grid"][key] = found
+
+    assert _refused_by_the_grid(result) == _grid_refusal("grid_rerun", key=key, found=found, expected=expected)
+
+
+def _point_text(point: dict, **changed) -> str:
+    """The JSON text of a planned point as a refusal shows it: sorted keys, without the stamp of a cached state."""
+    reasons = [name for name in point["sample_reasons"] if name not in contract.STATE_STAMPS]
+    return json.dumps({**point, "sample_reasons": reasons, **changed}, sort_keys=True)
+
+
+# name -> (the change of the rows, the problem the refusal names; ``{planned}`` is the planned point of id 2)
+ROWS_OUTSIDE_THE_GRID = {
+    "an id that no planned point has": (
+        lambda rows: rows[1]["point"].update(benchmark_id=9),
+        "results[1] has the id 9, and no planned point has it",
+    ),
+    "the id of an earlier row": (
+        lambda rows: rows[1]["point"].update(benchmark_id=1),
+        "results[1] has the id 1 of an earlier row",
+    ),
+    "another coordinate than the planned point of the id": (
+        lambda rows: rows[1]["point"].update(batch_size=7),
+        "results[1] holds the point {changed}, and the planned point of its id is {planned}",
+    ),
+    "a planned point without a row": (
+        lambda rows: rows.pop(),
+        "no row holds the planned points with the ids [4]",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(ROWS_OUTSIDE_THE_GRID))
+def test_rows_that_are_not_the_planned_points_of_the_grid_are_refused(tmp_path, name):
+    change, problem = ROWS_OUTSIDE_THE_GRID[name]
+    result = _a_complete_result(tmp_path)
+    planned = result["results"][1]["point"]
+    problem = problem.format(planned=_point_text(planned), changed=_point_text(planned, batch_size=7))
+    change(result["results"])
+
+    assert _refused_by_the_grid(result) == _grid_refusal("grid_points", problem=problem)
+
+
+def test_a_collected_cell_whose_grid_block_is_not_that_of_the_rules_is_refused_after_the_evidence_check(tmp_path):
+    plan = _dense_plan(tmp_path)
+    cell = _cell(plan, "prefill")
+    root = tmp_path / "cell"
+    pod = _collect(root, plan, cell)
+    assert len(_validate(plan, cell, root).points) == 4
+
+    def another_digest(result: dict) -> None:
+        result["grid"]["digest"] = "0" * 64
+
+    # The contract validator takes the block: it holds its shape, and that every rank result has the same.
+    _edit_results(pod, another_digest)
+    message = refusal(
+        "grid",
+        cell_id=cell.cell_id,
+        folder=pod,
+        error=_grid_refusal("grid_rerun", key="digest", found="0" * 64, expected=GRID_DIGESTS["prefill"]),
+    )
+    # The error is the one on which a resume fails a passed cell.
+    assert _refused(lambda: _validate(plan, cell, root)) == message
+    # The rows are not published either.
+    assert _refused(lambda: database.aggregate_cell(plan, cell, root, expected_attempt_id=FAKE_ATTEMPT_ID)) == message
+
+    # A result that the evidence check refuses is refused by it, as before.
+    _edit_file(pod / PROVENANCE_FILENAME, lambda document: document["runtime"].update(backend_version="0.5.22"))
+    assert _refused(lambda: _validate(plan, cell, root)) == _evidence(
+        cell, pod, "release", rank=0, found=POD_SGLANG_VERSION, expected="0.5.22"
+    )
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # The points of the plan
 # ---------------------------------------------------------------------------------------------------------------
 
@@ -1308,16 +1527,14 @@ def _coordinates(points: list[dict], phase: str) -> list[dict]:
 
 
 def _manifest_plan(tmp_path: Path):
-    """The dense plan with a points file that holds the points of the FAKE run of both phases."""
-    points = {phase: _coordinates(_points(phase), phase) for phase in ("prefill", "decode")}
-    path = tmp_path / "points.json"
-    path.write_text(json.dumps({"schema_version": 3, **points}))
-    return _dense_plan(tmp_path, fpm_benchmark_points_file=str(path))
+    """The dense plan, by the name of what the tests below hold of it: its points file holds the points of the
+    FAKE run of both phases."""
+    return _dense_plan(tmp_path)
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
 def test_the_points_of_a_cell_are_those_of_the_plan(tmp_path, phase):
-    plan, generated = _manifest_plan(tmp_path), _dense_plan(tmp_path)
+    plan, generated = _manifest_plan(tmp_path), _dense_plan(tmp_path, generated=True)
     cell = _cell(plan, phase)
     source = plan_points_source(plan)
     digest = plan.options.benchmark_points_sha256
@@ -1327,13 +1544,16 @@ def test_the_points_of_a_cell_are_those_of_the_plan(tmp_path, phase):
     assert plan_points_source(dataclasses.replace(generated, backend="vllm")) is None
     root, other_root = tmp_path / "manifest", tmp_path / "generated"
     pod = _collect(root, plan, cell)
+    # The FAKE pod of the cell of the other plan measures the grid that the rules generate for its request,
+    # which has more points than the file.
+    generated_points = _run_points(_request(generated, cell))
     other_pod = _collect(other_root, generated, cell)
     # The request carries the text of the file with its digest, and the cell measured the points of the file.
     points = _request(plan, cell)["workload"]["points"]
     assert (points["source"], points["sha256"]) == ("manifest", digest)
     assert json.loads(points["manifest"]) == source.manifest
     assert len(_validate(plan, cell, root).points) == len(_points(phase))
-    assert len(_validate(generated, cell, other_root).points) == len(_points(phase))
+    assert len(_validate(generated, cell, other_root).points) == len(generated_points) > len(_points(phase))
 
     def refused(folder: Path, expected_points: SglangPointsSource) -> str:
         return _refused(lambda: _validate(plan, cell, folder, expected_points=expected_points))
@@ -1394,7 +1614,7 @@ def test_a_run_that_measured_once_a_coordinate_the_frozen_points_name_twice_is_r
 
 
 def test_the_summary_of_a_cell_reads_from_the_plan_what_its_caller_does_not_name(tmp_path):
-    plan, generated = _manifest_plan(tmp_path), _dense_plan(tmp_path)
+    plan, generated = _manifest_plan(tmp_path), _dense_plan(tmp_path, generated=True)
     cell = _cell(plan, "prefill")
     root = tmp_path / "cell"
     pod = _collect(root, plan, cell)
@@ -1477,7 +1697,6 @@ ROW_COLUMNS = {
     "partition_policy": "balanced_v1",
     "pp": 1,
     "runtime_backend_version": "0.5.23",
-    "runtime_grid_digest": "fake-grid-digest",
     "runtime_run_id": "fake-run-1",
     "source_plan_sha256": "5" * 64,
     "system": "h200_sxm",
@@ -1507,6 +1726,7 @@ def _expected_rows(phase: str, **columns) -> list[dict]:
     cell_id, regime, points = ROWS[phase]
     names = ("batch_size", "total_prefill_tokens", "total_kv_read_tokens", "latency_ms")
     shared = {**ROW_COLUMNS, "cell_id": cell_id, "workload_kind": phase, "kv_seed_regime": regime, **columns}
+    shared["runtime_grid_digest"] = GRID_DIGESTS[phase]
     return [{**shared, **dict(zip(names, point, strict=True))} for point in points]
 
 
@@ -1654,9 +1874,11 @@ def test_a_collection_holds_the_time_its_results_name_and_carries_the_name(tmp_p
     on_the_host = [measurement.rank_wall_times for measurement in collection.points]
 
     # SGLang's evidence check takes no time but the wall time, and its capability table no clock but the
-    # host's. A backend that takes the clock of a GPU is stood in for by leaving that check out.
+    # host's. A backend that takes the clock of a GPU is stood in for by leaving that check out, and with it
+    # the echo of the request, which the host holds: the request of an SGLang cell names the clock of the host.
     _edit_results(pod, _onto_the_gpu_clock)
     monkeypatch.setattr(SglangBackend, "validate_evidence", lambda _backend, _evidence, _cell: None)
+    monkeypatch.setattr(selfbench_host, "hold_evidence", lambda _evidence, _cell: None)
     collection = _validate(plan, cell, root)
     assert collection.measurement_metric == "gpu_time"
     result = json.loads((pod / "benchmark.json").read_text())
@@ -1799,7 +2021,9 @@ def _campaign(
             if run is not None:
                 payloads = run(self)
             else:
-                payloads = _rank_artifacts(phase, _points(phase), dp=self.cell.topology.dp, request=self.request)
+                payloads = _rank_artifacts(
+                    phase, _run_points(self.request), dp=self.cell.topology.dp, request=self.request
+                )
             artifact.write_artifacts(str(self.pod / "benchmark.json"), payloads)
 
         def collect(self, _pods, *, require_benchmark=True):
@@ -1867,15 +2091,17 @@ def _forget(tmp_path: Path, *keys: str) -> None:
     path.write_text(json.dumps(checkpoint))
 
 
-def _read_from_the_files(cell) -> dict:
+def _read_from_the_files(cell, request: dict | None = None) -> dict:
     """What the record of a passed cell holds of its result files: the number of its points, and the timing of
-    its ranks."""
-    points = _points(cell.workload_kind)
+    its ranks. The points are those of the FAKE run of ``request``, and without one those of the points file
+    of the plans here."""
+    points = _points(cell.workload_kind) if request is None else _run_points(request)
+    measured = _measured_seconds(points)
     return {
         "measured_point_count": len(points),
         "runtime_rank_count": 1,
-        "benchmark_elapsed_seconds": FAKE_ELAPSED_SECONDS,
-        "measured_iteration_seconds": _measured_seconds(points),
+        "benchmark_elapsed_seconds": _elapsed_seconds(measured),
+        "measured_iteration_seconds": measured,
     }
 
 
@@ -1884,7 +2110,7 @@ def test_a_cell_is_validated_from_its_own_folder_after_the_private_delivery_fold
     environment = [{"name": "SGLANG_PRIVATE_SETTING", "value": secret}]
     overrides = {"K8sConfig": {"k8s_image": FAKE_IMAGE, "extra_env": environment}}
     plan = build_collection_plan(
-        **_plan_inputs(tmp_path, options=_options(fpm_max_gpus=1), generator_overrides=overrides)
+        **_plan_inputs(tmp_path, options=_campaign_options(tmp_path), generator_overrides=overrides)
     )
 
     errors, records, pods = _campaign(monkeypatch, tmp_path, plan, overrides)
@@ -1935,7 +2161,7 @@ def test_the_retained_folder_of_a_private_delivery_is_rendered_without_the_varia
     overrides = {"K8sConfig": {"k8s_image": FAKE_IMAGE, "extra_env": [reference]}}
     monkeypatch.setenv("SGLANG_PRIVATE_SETTING", secret)
     plan = build_collection_plan(
-        **_plan_inputs(tmp_path, options=_options(fpm_max_gpus=1), generator_overrides=overrides)
+        **_plan_inputs(tmp_path, options=_campaign_options(tmp_path), generator_overrides=overrides)
     )
 
     # The cell loop reads the private values of the campaign and of each cell from the environment of the
@@ -1969,7 +2195,7 @@ def test_a_slurm_cell_of_a_private_delivery_is_asked_for_its_results_in_the_fold
     secret = "synthetic-private-setting"
     environment = [{"name": "SGLANG_PRIVATE_SETTING", "value": secret}]
     overrides = {"K8sConfig": {"k8s_image": FAKE_IMAGE, "extra_env": environment}}
-    options = _options(fpm_max_gpus=1, fpm_executor="slurm", fpm_slurm_container_image="example/sglang:test")
+    options = _campaign_options(tmp_path, fpm_executor="slurm", fpm_slurm_container_image="example/sglang:test")
     plan = build_collection_plan(**_plan_inputs(tmp_path, options=options, generator_overrides=overrides))
     # The Slurm runner of a private delivery works in a folder of the private root of the operator, which lies
     # outside the campaign and is the operator's alone.
@@ -1987,11 +2213,10 @@ def test_a_slurm_cell_of_a_private_delivery_is_asked_for_its_results_in_the_fold
         assert pod.collected_into == pod.rendered_into / "diagnostics" / "raw" / POD
         assert private_root in pod.rendered_into.parents and not pod.rendered_into.exists()
         assert pod.cell_dir == _cell_folder(tmp_path, plan, pod.cell)
-        assert sorted(path.name for path in (pod.cell_dir / "raw" / POD).iterdir()) == [
-            "benchmark.json",
-            "benchmark_merged.json",
-            PROVENANCE_FILENAME,
-        ]
+        # The plan has a points file, so the pod left the receipt of the file beside its results.
+        assert sorted(path.name for path in (pod.cell_dir / "raw" / POD).iterdir()) == sorted(
+            ["benchmark.json", "benchmark_merged.json", PROVENANCE_FILENAME, runner.POINTS_RECEIPT_FILENAME]
+        )
         record = records[pod.cell.cell_id]
         assert record["status"] == "passed"
         assert {key: record[key] for key in _read_from_the_files(pod.cell)} == _read_from_the_files(pod.cell)
@@ -2074,7 +2299,7 @@ def test_a_resume_keeps_a_passed_cell_whose_files_it_cannot_read_and_fails_one_w
 ):
     overrides = {"K8sConfig": {"k8s_image": FAKE_IMAGE}}
     plan = build_collection_plan(
-        **_plan_inputs(tmp_path, options=_options(fpm_max_gpus=1), generator_overrides=overrides)
+        **_plan_inputs(tmp_path, options=_campaign_options(tmp_path), generator_overrides=overrides)
     )
     prefill, decode = plan.cells
     errors, passed, _pods = _campaign(monkeypatch, tmp_path, plan, overrides)
@@ -2127,7 +2352,7 @@ def test_a_passed_cell_without_its_merged_file_stays_passed_is_not_published_and
 ):
     overrides = {"K8sConfig": {"k8s_image": FAKE_IMAGE}}
     plan = build_collection_plan(
-        **_plan_inputs(tmp_path, options=_options(fpm_max_gpus=1), generator_overrides=overrides)
+        **_plan_inputs(tmp_path, options=_campaign_options(tmp_path), generator_overrides=overrides)
     )
     prefill, _decode = plan.cells
     errors, passed, _pods = _campaign(monkeypatch, tmp_path, plan, overrides)

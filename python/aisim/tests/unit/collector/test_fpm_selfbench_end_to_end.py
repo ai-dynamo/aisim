@@ -55,8 +55,8 @@ from .test_fpm_sglbench_launcher import (
     _fake_dataset_records,
     _launch_rendered_cell,
     _process_state,  # noqa: F401
-    content,
     contract,
+    core_content,
     launcher,
 )
 
@@ -370,7 +370,7 @@ def test_a_moe_collection_reads_the_default_dataset_from_the_cache_folder_of_the
     # The request of a plan names no dataset, so a pod reads the default one from its cache folder, which a
     # fixture of the launcher test points into the temporary directory. A FAKE file lies there under the name
     # of the default dataset, and its digest stands in for the pinned one.
-    cached = Path(content.DEFAULT_DATASET_CACHE_DIR) / content.DEFAULT_DATASET_URI.rpartition("/")[2]
+    cached = Path(core_content.DEFAULT_DATASET_CACHE_DIR) / core_content.DEFAULT_DATASET_URI.rpartition("/")[2]
     # The file is written below, so its folder is held to lie in the temporary directory before anything is
     # created: the cache folder that the launcher names for a pod is a folder of the machine.
     assert tmp_path in cached.parents
@@ -378,7 +378,7 @@ def test_a_moe_collection_reads_the_default_dataset_from_the_cache_folder_of_the
     digest = hashlib.sha256(data).hexdigest()
     cached.parent.mkdir()
     cached.write_bytes(data)
-    monkeypatch.setattr(content, "DEFAULT_DATASET_SHA256", digest)
+    monkeypatch.setattr(core_content, "DEFAULT_DATASET_SHA256", digest)
 
     def prepare(world):
         # The FAKE engine of a pod loads a model whose config has the expert key of the plan's model.

@@ -40,6 +40,7 @@ from collector.fpm_forward.runtime import selfbench_contract as contract
 from collector.fpm_forward.runtime import sglbench_artifact as artifact
 from collector.fpm_forward.runtime import sglbench_content as content
 from collector.fpm_forward.runtime import sglbench_grid as grid
+from collector.fpm_forward.runtime import sglbench_rules as rules
 from collector.fpm_forward.selfbench_registry import selfbench_backend
 
 import aisim_core
@@ -53,9 +54,9 @@ from .test_fpm_sglbench_artifact import (
     FAKE_ATTEMPT_ID,
     FAKE_PLAN_SHA256,
     POD_SGLANG_VERSION,
-    _build_kwargs,
     _pod,
     _rank_artifacts,
+    _request,
 )
 from .test_fpm_sglbench_grid import H200_DECODE_GRAPH_ROWS, H200_PAGE_1, H200_PAGE_64, H200_PREFILL_GRAPH_ROWS, _ladder
 
@@ -275,8 +276,17 @@ def _publish_with_fake_times(
         assert built.missing_phases == () and built.source == "generated"
         grids[phase] = built
         cell_dir = root / "cells" / cell.cell_id
-        pod = _pod(cell_dir, cell)
-        output_path = str(pod / "benchmark.json")
+        output_path = str(cell_dir / "raw" / "pod-0" / "benchmark.json")
+        # The request of the cell generates its grid, as the plan says, under the caps of this grid.
+        request = _request(phase, output_path=output_path, cell=cell)
+        request["workload"]["points"] = {
+            "source": "generated",
+            "manifest": None,
+            "sha256": None,
+            "caps": {name: getattr(caps or grid.SampleCaps(), field) for name, field in rules.CAP_FIELDS.items()},
+        }
+        pod = _pod(cell_dir, cell, request=request)
+        assert output_path == str(pod / "benchmark.json")
         points = built.point_dicts()
         measurements = []
         fake_elapsed = 0.0
@@ -297,13 +307,14 @@ def _publish_with_fake_times(
             fake_ms[phase, record["benchmark_id"]] = fake_seconds * 1000.0
         # The result of the request that _pod wrote for the cell: its engine block is the one of a FAKE pod
         # that resolved the layout and the KV cache of the cell, which publication holds against the cell. The
-        # grid block names the digest of the planned grid.
-        planned = _build_kwargs(phase, points, output_path=output_path, cell=cell)["grid"] | {"digest": built.digest}
+        # grid block is the one the grid rules give for the request on a rank with the limits of this grid:
+        # the planned points and their digest, with the inputs from which the host plans them again.
+        planned = rules.grid(rules.grid_inputs(request, limits.as_dict()))
+        assert planned.pop("points") == points and planned["digest"] == built.digest
         (payload,) = _rank_artifacts(
             phase,
             points,
-            output_path=output_path,
-            cell=cell,
+            request=request,
             run_id=FAKE_RUN_ID,
             elapsed_seconds=fake_elapsed,
             measurements=measurements,

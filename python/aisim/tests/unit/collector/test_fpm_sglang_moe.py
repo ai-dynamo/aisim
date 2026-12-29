@@ -56,6 +56,7 @@ from collector.fpm_forward.native_artifact import (
     plan_points_source,
     validate_native_collection,
 )
+from collector.fpm_forward.runtime import selfbench_artifact as core_artifact
 from collector.fpm_forward.runtime import selfbench_contract as contract
 from collector.fpm_forward.runtime import sglbench_artifact as artifact
 from collector.fpm_forward.runtime import sglbench_content as content
@@ -73,6 +74,7 @@ from .test_fpm_sglbench_artifact import (
     _points,
     _protocol,
     _rank_artifacts,
+    _run_points,
 )
 
 pytestmark = pytest.mark.unit
@@ -168,6 +170,11 @@ def _request(plan, cell) -> dict:
     return selfbench_host.build_request(plan, cell, values, attempt_id=ATTEMPT)[0]
 
 
+def _planned(plan, cell) -> int:
+    """How many points a FAKE run of ``cell`` measures: those that the request of the cell plans on the FAKE rank."""
+    return len(_run_points(_request(plan, cell)))
+
+
 def _with_points(request: dict, points_file: dict | None) -> dict:
     """``request`` with the points of ``points_file``, or with the generated grid for None.
 
@@ -188,14 +195,14 @@ def _digest(text: str) -> str:
 
 def _results(cell, request: dict, points: list[dict] | None = None, **extra) -> list[dict]:
     """The rank results of a complete FAKE run of ``request`` for ``cell``: one per data-parallel rank, whatever
-    the TP size. Without ``points`` they are the points of the phase of the cell.
+    the TP size. Without ``points`` they are the points that the request plans on the FAKE rank.
 
     The run resolved what the request asks for. A request of a model with expert layers is answered with
     dataset text, and the protocol block then names ``FAKE_DATASET``. ``extra`` replaces arguments of the
     writer's ``build_rank_artifact``.
     """
     phase = cell.workload_kind
-    points = _points(phase) if points is None else points
+    points = _run_points(request) if points is None else points
     if request["target"]["model"]["has_expert_layers"] and "protocol" not in extra:
         extra["protocol"] = _protocol(request, points)
         extra["protocol"]["content"]["dataset"] = dict(FAKE_DATASET)
@@ -237,7 +244,7 @@ def _collected(root: Path, plan, cell, *, points=None, request: dict | None = No
 
 
 def _rank_file(pod: Path, rank: int) -> Path:
-    return Path(artifact.rank_output_path(str(pod / "benchmark.json"), rank))
+    return Path(core_artifact.rank_output_path(str(pod / "benchmark.json"), rank))
 
 
 def _edit_file(path: Path, edit) -> None:
@@ -414,7 +421,7 @@ def test_the_files_of_one_data_parallel_rank_are_no_result_of_a_dep_cell(tmp_pat
     )
     pod = _collected(tmp_path, plan, tep)
 
-    assert len(_validate(plan, tep, tmp_path).points) == len(_points("decode"))
+    assert len(_validate(plan, tep, tmp_path).points) == _planned(plan, tep)
     # The files are asked for by the names of the ranks of the cell, and the second rank left none.
     assert _refused_plainly(lambda: _validate(plan, dep, tmp_path)) == refusal(
         "missing_rank", path=_rank_file(pod, 1), cell_id=dep.cell_id, ranks=2
@@ -571,7 +578,7 @@ def test_a_moe_result_that_differs_from_its_cell_is_refused(tmp_path, name):
     assert plan_is_moe(plan) is True
     cell = _cell(plan, phase, strategy)
     pod = _collected(tmp_path, plan, cell)
-    assert len(_validate(plan, cell, tmp_path).points) == len(_points(phase))
+    assert len(_validate(plan, cell, tmp_path).points) == _planned(plan, cell)
 
     # One file per data-parallel rank, each with the same change.
     _edit_results(pod, cell, change)
@@ -632,7 +639,7 @@ def _as_run_with_expert_layers_found(plan, cell) -> dict:
     engine = _engine(request)
     engine["model"]["has_expert_layers"] = True
     engine["native"]["moe"] = {"ep_size": 1}
-    protocol = _protocol(request, _points(cell.workload_kind))
+    protocol = _protocol(request, _run_points(request))
     protocol["content"].update(source="dataset_text", dataset=dict(FAKE_DATASET))
     checks = rules.fact_checks(request, engine)
     assert {row["rule"]: row["verdict"] for row in checks}["model.has_expert_layers"] == "adjusted"
@@ -660,12 +667,12 @@ def test_the_files_of_a_dense_cell_are_accepted_with_the_sizes_of_the_cell(tmp_p
     assert (recorded["moe"] and recorded["moe"]["ep_size"]) == ep_size
 
     # ``_validate`` passes what the plan says of the model, which is False here.
-    assert len(_validate(plan, cell, tmp_path).points) == len(_points(phase))
+    assert len(_validate(plan, cell, tmp_path).points) == _planned(plan, cell)
     # The row builder and the summary the runner keeps read the same files, from the plan.
     rows = aggregate_cell(plan, cell, tmp_path, expected_attempt_id=ATTEMPT)
     assert [(row["parallel_strategy"], row["tp"]) for row in rows] == [(strategy, cell.topology.tp)] * len(rows)
     summary = runner._runtime_collection_summary(cell, tmp_path / "raw", backend="sglang", is_moe=plan_is_moe(plan))
-    assert summary["measured_point_count"] == len(rows) == len(_points(phase))
+    assert summary["measured_point_count"] == len(rows) == _planned(plan, cell)
 
 
 # name: (the strategy of the cell, the files of the pod, the change of the rank result on disk, the refusal of
@@ -739,7 +746,7 @@ def test_a_dense_result_that_differs_from_its_cell_is_refused(tmp_path, name):
     plan = _dense_plan()
     cell = _cell(plan, phase, strategy)
     pod = _collected(tmp_path, plan, cell, **files(plan, cell))
-    assert len(_validate(plan, cell, tmp_path).points) == len(_points(phase))
+    assert len(_validate(plan, cell, tmp_path).points) == _planned(plan, cell)
 
     _edit_results(pod, cell, change)
 
@@ -810,9 +817,9 @@ def test_a_plan_of_both_kv_cache_dtypes_takes_the_files_of_each_cell_for_that_ce
         pod = _collected(own, plan, cell)
         recorded = json.loads(_rank_file(pod, 0).read_text())["engine"]["kv_cache"]
         assert recorded == {"dtype": label, **KV_CACHE_OF_A_LABEL[label], "prefix_cache": True}
-        assert len(_validate(plan, cell, own).points) == len(_points(phase))
+        assert len(_validate(plan, cell, own).points) == _planned(plan, cell)
         rows = aggregate_cell(plan, cell, own, expected_attempt_id=ATTEMPT)
-        assert {row["kv_cache_dtype"] for row in rows} == {label} and len(rows) == len(_points(phase))
+        assert {row["kv_cache_dtype"] for row in rows} == {label} and len(rows) == _planned(plan, cell)
 
         # A run under the same label in the folder of the cell with the other label: the request of that cell
         # in all but the label, and the results of a run of it. Refused, by the plan and without one.
@@ -938,7 +945,7 @@ def test_the_files_of_a_pod_that_ran_a_points_file_are_refused_for_a_plan_withou
     # As a launcher writes them for the request of the cell, the files are those of the plan.
     accepted = tmp_path / "accepted"
     _collected(accepted, plan, cell)
-    assert len(_validate(plan, cell, accepted).points) == len(_points(phase))
+    assert len(_validate(plan, cell, accepted).points) == _planned(plan, cell)
 
     # A pod that was given a request with a points file ran the points of that file. Every other rule passes:
     # the files account for every point they expected.
@@ -953,7 +960,7 @@ def test_the_files_of_a_pod_that_ran_a_points_file_are_refused_for_a_plan_withou
         found_source="manifest",
         found_digest=_digest(json.dumps(ONE_POINT_FILE)),
     )
-    assert len(_validate(plan, cell, refused_root, expected_points=None).points) == len(_points(phase))
+    assert len(_validate(plan, cell, refused_root, expected_points=None).points) == len(_run_points(request))
     assert _refused(lambda: _validate(plan, cell, refused_root)) == message
     # The writer of the rows refuses them too, so no row of the other points is published as the cell.
     assert _refused(lambda: aggregate_cell(plan, cell, refused_root, expected_attempt_id=ATTEMPT)) == message
@@ -1722,7 +1729,8 @@ def test_a_campaign_of_the_default_preset_renders_the_sizes_of_each_layout_and_p
     # TP row says moe_tp 2 and moe_ep 1 where a TEP row says moe_tp 1 and moe_ep 2.
     table = tmp_path / "systems" / SYSTEM / "sglang" / LABEL_WITH_TABLES
     rows = pq.read_table(table / "fpm_forward_perf.parquet").to_pylist()
-    assert len(rows) == 4 * (len(_points("prefill")) + len(_points("decode")))
+    planned = {cell.cell_id: _planned(plan, cell) for cell in plan.cells}
+    assert len(rows) == sum(planned.values())
     # The table lies under the data label of the plan, and its metadata names the backend and counts the rows.
     metadata = json.loads((table / "fpm_forward_perf.metadata.json").read_text())
     assert (metadata["backend"], metadata["backend_version"]) == ("sglang", LABEL_WITH_TABLES)
@@ -1742,30 +1750,34 @@ def test_a_campaign_of_the_default_preset_renders_the_sizes_of_each_layout_and_p
         )
         for row in rows
     )
+
+    def count(phase: str, strategy: str) -> int:
+        return planned[_cell(plan, phase, strategy).cell_id]
+
     assert labels == {
-        ("prefill", "single", 1, 1, 1, 1, "n/a"): len(_points("prefill")),
-        ("prefill", "dep", 1, 2, 1, 2, "n/a"): len(_points("prefill")),
-        ("prefill", "pure_tp", 2, 1, 2, 1, "n/a"): len(_points("prefill")),
-        ("prefill", "tep", 2, 1, 1, 2, "n/a"): len(_points("prefill")),
-        ("decode", "single", 1, 1, 1, 1, "real_kv"): len(_points("decode")),
-        ("decode", "dep", 1, 2, 1, 2, "real_kv"): len(_points("decode")),
-        ("decode", "pure_tp", 2, 1, 2, 1, "real_kv"): len(_points("decode")),
-        ("decode", "tep", 2, 1, 1, 2, "real_kv"): len(_points("decode")),
+        ("prefill", "single", 1, 1, 1, 1, "n/a"): count("prefill", "single"),
+        ("prefill", "dep", 1, 2, 1, 2, "n/a"): count("prefill", "dep"),
+        ("prefill", "pure_tp", 2, 1, 2, 1, "n/a"): count("prefill", "pure_tp"),
+        ("prefill", "tep", 2, 1, 1, 2, "n/a"): count("prefill", "tep"),
+        ("decode", "single", 1, 1, 1, 1, "real_kv"): count("decode", "single"),
+        ("decode", "dep", 1, 2, 1, 2, "real_kv"): count("decode", "dep"),
+        ("decode", "pure_tp", 2, 1, 2, 1, "real_kv"): count("decode", "pure_tp"),
+        ("decode", "tep", 2, 1, 1, 2, "real_kv"): count("decode", "tep"),
     }
     # The pure TP rows and the TEP rows of each phase carry the ids of two cells.
     assert len({row["cell_id"] for row in rows if row["parallel_strategy"] in ("pure_tp", "tep")}) == 4
     # A DEP row carries the batch of one rank, as the points of the FAKE launcher run name it.
+    dep = _cell(plan, "decode", "dep")
     dep_decode = sorted(
-        (row for row in rows if (row["workload_kind"], row["parallel_strategy"]) == ("decode", "dep")),
-        key=lambda row: row["total_kv_read_tokens"],
+        (row["batch_size"], row["total_kv_read_tokens"])
+        for row in rows
+        if (row["workload_kind"], row["parallel_strategy"]) == ("decode", "dep")
     )
-    assert [(row["batch_size"], row["total_kv_read_tokens"]) for row in dep_decode] == sorted(
-        ((point["batch_size"], point["total_kv_read_tokens"]) for point in _points("decode")),
-        key=lambda sizes: sizes[1],
+    assert dep_decode == sorted(
+        (point["batch_size"], point["total_kv_read_tokens"]) for point in _run_points(_request(plan, dep))
     )
 
     # A resume reads the two rank files of a DEP cell again and takes them without a rerun.
-    dep = _cell(plan, "decode", "dep")
     attempt_id = checkpoint["cells"][dep.cell_id]["attempt_id"]
     checkpoint["cells"][dep.cell_id] = {"status": "interrupted", "attempt_id": attempt_id}
     del checkpoint["database"]

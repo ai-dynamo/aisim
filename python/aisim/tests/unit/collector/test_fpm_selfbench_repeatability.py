@@ -44,6 +44,7 @@ from .test_fpm_selfbench_validation import (
     POD,
     PROVENANCE_FILENAME,
     _campaign,
+    _campaign_options,
     _collect,
     _coordinates,
     _dense_plan,
@@ -53,7 +54,7 @@ from .test_fpm_selfbench_validation import (
     _two_rank_results,
 )
 from .test_fpm_sglang_host import _moe_plan_inputs, _options, _plan_inputs
-from .test_fpm_sglbench_artifact import _expected_wall_time, _points, _rank_artifacts
+from .test_fpm_sglbench_artifact import _expected_wall_time, _points, _rank_artifacts, _write_points_file
 from .test_fpm_sglbench_artifact import _validate as _validate_without_a_plan
 
 pytestmark = pytest.mark.unit
@@ -92,12 +93,12 @@ def _no_retired_name_in_the_environment(monkeypatch):
 
 
 def _source(monkeypatch, tmp_path: Path, **options):
-    """Collect the FAKE source campaign: a prefill cell and a decode cell on one GPU. Returns the plan, the
-    campaign folder and the checkpoint file."""
+    """Collect the FAKE source campaign: a prefill cell and a decode cell on one GPU, on the points of a points
+    file that lists the points of the FAKE run. Returns the plan, the campaign folder and the checkpoint file."""
     folder = tmp_path / "source"
     folder.mkdir()
     plan = build_collection_plan(
-        **_plan_inputs(folder, options=_options(fpm_max_gpus=1, **options), generator_overrides=OVERRIDES)
+        **_plan_inputs(folder, options=_campaign_options(folder, **options), generator_overrides=OVERRIDES)
     )
     errors, records, _pods = _campaign(monkeypatch, folder, plan, OVERRIDES)
     assert errors == []
@@ -165,11 +166,8 @@ def _launches(monkeypatch, *, run_ids=None, slower=None, edit=None) -> list:
         def execute(self, _pods, *, timeout_seconds):
             index = started.index(self)
             (phase,) = self.request["workload"]["phases"]
-            points, listed = _points(phase), self.request["workload"]["points"]
-            if listed["source"] == "manifest":
-                # A request with a points list: the FAKE points of the phase that the list names.
-                wanted = json.loads(listed["manifest"])[phase]
-                points = [point for point in points if _coordinates([point], phase)[0] in wanted]
+            # The points the request plans on the FAKE rank: those of its points list, numbered in its order.
+            points = artifact_tests._run_points(self.request)
             # A pod records the words its request asked for the cached state with.
             protocol = artifact_tests._protocol(self.request, points)
             for kind, asked in self.request["state"].items():
@@ -651,7 +649,7 @@ def test_a_campaign_is_a_smoke_by_the_manifest_of_its_last_run_or_by_its_checkpo
 
 
 def test_a_cell_is_held_to_the_points_source_and_the_expert_layers_of_its_plan(tmp_path):
-    plan, generated = _manifest_plan(tmp_path), _dense_plan(tmp_path)
+    plan, generated = _manifest_plan(tmp_path), _dense_plan(tmp_path, generated=True)
     cell = next(cell for cell in plan.cells if cell.workload_kind == "prefill")
     root = tmp_path / "cell"
     pod = _collect(root, plan, cell)
@@ -677,7 +675,8 @@ def test_a_cell_is_held_to_the_points_source_and_the_expert_layers_of_its_plan(t
 def test_a_campaign_of_an_expert_model_on_more_than_one_rank_is_checked_and_repeated(monkeypatch, tmp_path):
     folder = tmp_path / "source"
     folder.mkdir()
-    plan = build_collection_plan(**_moe_plan_inputs(folder, options=_options(), generator_overrides=OVERRIDES))
+    options = _options(fpm_benchmark_points_file=_write_points_file(folder))
+    plan = build_collection_plan(**_moe_plan_inputs(folder, options=options, generator_overrides=OVERRIDES))
     ranks = {cell.cell_id: cell.topology.dp for cell in plan.cells}
     assert sorted(set(ranks.values())) == [1, 2]
     assert {cell.topology.tp for cell in plan.cells} == {1, 2}
