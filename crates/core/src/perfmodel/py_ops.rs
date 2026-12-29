@@ -342,6 +342,36 @@ impl PyOperation {
         self.inner.weight_bytes()
     }
 
+    /// OCP MXFP8 block-32 E8M0 scale bytes for ops whose quant mode matches one
+    /// of the checkpoint-inferred MXFP8 lanes.
+    #[pyo3(signature = (gemm_modes=Vec::new(), moe_modes=Vec::new()))]
+    fn _mxfp8_scale_bytes(&self, gemm_modes: Vec<String>, moe_modes: Vec<String>) -> PyResult<f64> {
+        let mut parsed_gemm = Vec::with_capacity(gemm_modes.len());
+        for name in gemm_modes {
+            let mode =
+                serde_json::from_value::<GemmQuantMode>(serde_json::Value::String(name.clone()))
+                    .map_err(|_| {
+                        PyValueError::new_err(format!("unknown GEMM quant mode: {name:?}"))
+                    })?;
+            if mode == GemmQuantMode::Fp8Ootb {
+                return Err(PyValueError::new_err(
+                    "unknown GEMM quant mode: \"fp8_ootb\"",
+                ));
+            }
+            parsed_gemm.push(mode);
+        }
+        let mut parsed_moe = Vec::with_capacity(moe_modes.len());
+        for name in moe_modes {
+            let mode =
+                serde_json::from_value::<MoeQuantMode>(serde_json::Value::String(name.clone()))
+                    .map_err(|_| {
+                        PyValueError::new_err(format!("unknown MoE quant mode: {name:?}"))
+                    })?;
+            parsed_moe.push(mode);
+        }
+        Ok(self.inner.mxfp8_scale_bytes(&parsed_gemm, &parsed_moe))
+    }
+
     #[getter(_name)]
     fn name(&self) -> String {
         self.inner.name().to_string()

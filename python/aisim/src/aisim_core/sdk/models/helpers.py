@@ -1657,3 +1657,81 @@ def mtp_scale_factor(nextn: int, num_layers: int) -> float:
 
 
 MXFP8_BLOCK_SIZE = 32
+
+
+def infer_mxfp8_scale_lanes(
+    raw_config: dict | None,
+    *,
+    architecture: str | None = None,
+    gemm_explicit: bool = False,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return ``(gemm_modes, moe_modes)`` whose ops carry MXFP8 block-32 E8M0 scales.
+
+    MXFP8 checkpoints alias onto existing FP8 SDK modes (typically ``fp8_block``,
+    or ``fp8`` on Qwen3.5/Qwen4-Exp mixed-precision splits) for kernel-table
+    pricing. Scale bytes are a physical property of the checkpoint's MXFP8
+    weights, so ops on the checkpoint's inferred MXFP8 lane retain their
+    block-32 scales even when the caller explicitly passes that same mode
+    (for example, replay capacity forwarding a resolved ``fp8_block`` dtype).
+    128x128 ``fp8_block`` checkpoints and explicit overrides to other lanes do
+    not add MXFP8 scales.
+    """
+    if not isinstance(raw_config, dict):
+        return (), ()
+    if architecture is None:
+        architectures = raw_config.get("architectures") or []
+        architecture = architectures[0] if architectures else raw_config.get("architecture")
+    family = common.ARCHITECTURE_TO_MODEL_FAMILY.get(architecture) if architecture else None
+
+    quant_cfg = _language_quant_config(raw_config)
+    hf_section = _hf_quant_section(raw_config)
+    quant_algo = _normalize_quant_algo(
+        raw_config.get("quant_algo")
+        or hf_section.get("quant_algo")
+        or hf_section.get("quantization_algo")
+        or quant_cfg.get("quant_algo")
+        or quant_cfg.get("quantization_algo")
+    )
+    quant_method = _normalize_quant_algo(quant_cfg.get("quant_method"))
+    quant_dynamic = raw_config.get("quant_dynamic")
+
+    gemm_modes: list[str] = []
+    moe_modes: list[str] = []
+
+    if quant_algo == "mxfp8" or quant_method in ("mxfp8", "modelopt_mxfp8", "modelopt-mxfp8"):
+        if architecture != "Nemotron4ForConditionalGeneration":
+            gemm_modes.append(common.GEMMQuantMode.fp8_block.name)
+        moe_modes.append(common.MoEQuantMode.fp8_block.name)
+        return tuple(gemm_modes), tuple(moe_modes)
+
+    if quant_algo == "mixed_precision":
+        gemm_algos, moe_algos = _collect_mixed_precision_layer_algos(raw_config)
+        base_quant_method = str(quant_cfg.get("quant_method", "")).lower()
+        weight_block_size = quant_cfg.get("weight_block_size")
+
+        has_ple_mxfp8 = False
+        if family == "QWEN4EXP" and not gemm_explicit:
+            targets = modelopt_mixed_precision_targets(raw_config)
+            if targets:
+                patterns = [str(p) for p in quant_exclude_patterns(raw_config)]
+                has_ple_mxfp8 = any(
+                    "ngram_embedding" in key.lower() and algo == "mxfp8" and not _modelopt_key_excluded(key, patterns)
+                    for key, algo in targets.items()
+                )
+        if base_quant_method != "fp8" and "fp8_block" not in gemm_algos and ("mxfp8" in gemm_algos or has_ple_mxfp8):
+            gemm_modes.append(common.GEMMQuantMode.fp8_block.name)
+        # Qwen3.5/Qwen4-Exp's per-layer checkpoint split maps MXFP8 onto
+        # GEMMQuantMode.fp8. When gemm_explicit is True that split is disabled,
+        # so an explicit per-tensor fp8 override must not receive MXFP8 scales.
+        if (
+            not gemm_explicit
+            and family in ("QWEN35", "QWEN4EXP")
+            and "mxfp8" in gemm_algos
+            and not (base_quant_method == "fp8" and not weight_block_size and quant_dynamic is True)
+        ):
+            gemm_modes.append(common.GEMMQuantMode.fp8.name)
+
+        if "mxfp8" in moe_algos and "fp8_block" not in moe_algos:
+            moe_modes.append(common.MoEQuantMode.fp8_block.name)
+
+    return tuple(gemm_modes), tuple(moe_modes)

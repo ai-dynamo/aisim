@@ -204,6 +204,55 @@ impl DsaModuleOp {
         bytes * self.scale_factor
     }
 
+    /// OCP MXFP8 block-32 E8M0 scale bytes for projection groups matching `gemm_modes`.
+    pub fn mxfp8_scale_bytes(&self, gemm_modes: &[GemmQuantMode]) -> f64 {
+        if gemm_modes.is_empty() {
+            return 0.0;
+        }
+        let dims = crate::perf_database::dsa::dsa_dims(&self.architecture);
+        let h = dims.hidden_size as f64;
+        let q_lora = dims.q_lora_rank as f64;
+        let kv_lora = dims.kv_lora_rank as f64;
+        let qk = (dims.qk_nope_head_dim + dims.qk_rope_head_dim) as f64;
+        let v = dims.v_head_dim as f64;
+        let idx = (dims.index_head_dim * dims.index_n_heads) as f64;
+        let local_heads = f64::from(self.num_heads);
+        let quants = self
+            .attn_projection_quant_modes
+            .unwrap_or(DsaProjectionQuants {
+                q: self.gemm_quant_mode,
+                kv: self.gemm_quant_mode,
+                o: self.gemm_quant_mode,
+                indexer: self.gemm_quant_mode,
+            });
+        let q_params = h * q_lora + q_lora * local_heads * qk;
+        let kv_params = h * (kv_lora + dims.qk_rope_head_dim as f64)
+            + kv_lora * local_heads * (dims.qk_nope_head_dim as f64 + v);
+        let o_params = local_heads * v * h;
+        let indexer_params = q_lora * idx + h * dims.index_n_heads as f64;
+
+        let mut elems = 0.0;
+        if gemm_modes.contains(&quants.q) {
+            elems += q_params;
+        }
+        if gemm_modes.contains(&quants.kv) {
+            elems += kv_params;
+        }
+        if gemm_modes.contains(&quants.o) {
+            elems += o_params;
+            if dims.output_gate {
+                elems += o_params;
+            }
+        }
+        if gemm_modes.contains(&quants.indexer) {
+            elems += indexer_params;
+            if dims.output_gate {
+                elems += h * dims.index_head_dim as f64;
+            }
+        }
+        (elems / 32.0) * self.scale_factor
+    }
+
     /// Amortization weight after the missing-skip-table degradation. A
     /// (system, backend, version) without suitable reuse measurements degrades
     /// to all-full (`w = 1.0`) instead of omitting the unmeasured layers.

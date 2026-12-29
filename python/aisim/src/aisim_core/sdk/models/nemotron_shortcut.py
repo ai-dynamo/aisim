@@ -651,13 +651,13 @@ class NemotronShortcutModel(BaseModel):
             return self._vllm_resident_weights_bytes()
         cfg = self.extra_params
         weights = sum(
-            op.get_weights()
+            op.get_weights() + self._op_mxfp8_scale_bytes(op)
             for op in self.context_ops
             if not op._name.startswith(_DRAFT_PREFIX)
             and not (cfg.tie_word_embeddings and op._name == "context_logits_gemm")
         )
         weights += sum(
-            op.get_weights()
+            op.get_weights() + self._op_mxfp8_scale_bytes(op)
             for op in self.context_ops
             if op._name.startswith(_DRAFT_PREFIX) and not op._name.endswith("_logits_gemm")
         )

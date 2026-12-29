@@ -118,9 +118,29 @@ impl MoeExpertComputeOp {
         let raw = f64::from(self.hidden_size)
             * f64::from(self.inter_size)
             * f64::from(self.num_experts)
-            * self.quant_mode.mapping().memory
+            * self.quant_mode.weight_memory()
             * num_gemms;
         (raw / f64::from(self.moe_ep_size)).floor() * self.scale_factor
+    }
+
+    /// OCP MXFP8 block-32 E8M0 scale bytes (1 byte per 32 weights along K).
+    pub fn mxfp8_scale_bytes(&self) -> f64 {
+        let ep = self.moe_ep_size.max(1);
+        if self.hidden_size % 32 == 0 && self.inter_size % 32 == 0 {
+            let num_gemms = if self.is_gated { 3.0 } else { 2.0 };
+            let raw_scales = f64::from(self.hidden_size)
+                * f64::from(self.inter_size)
+                * f64::from(self.num_experts)
+                * num_gemms
+                / 32.0;
+            return (raw_scales / f64::from(ep)).floor() * self.scale_factor;
+        }
+        let up_mult = if self.is_gated { 2.0 } else { 1.0 };
+        let per_expert_scales =
+            up_mult * f64::from(self.inter_size) * f64::from(self.hidden_size.div_ceil(32))
+                + f64::from(self.hidden_size) * f64::from(self.inter_size.div_ceil(32));
+        let total_scales = f64::from(self.num_experts) * per_expert_scales;
+        (total_scales / f64::from(ep)).floor() * self.scale_factor
     }
 
     /// Query the expert compute at the PER-ATTENTION-DP-RANK token count

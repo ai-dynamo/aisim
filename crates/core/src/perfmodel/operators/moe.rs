@@ -287,10 +287,33 @@ impl MoeOp {
         let raw = f64::from(self.hidden_size)
             * f64::from(self.inter_size)
             * f64::from(self.num_experts)
-            * self.quant_mode.mapping().memory
+            * self.quant_mode.weight_memory()
             * num_gemms;
         let per_ep = (raw / f64::from(self.moe_ep_size)).floor();
         (per_ep / f64::from(self.moe_tp_size)).floor() * self.scale_factor
+    }
+
+    /// OCP MXFP8 block-32 E8M0 scale bytes (1 byte per 32 weights along K).
+    pub fn mxfp8_scale_bytes(&self) -> f64 {
+        let tp = self.moe_tp_size.max(1);
+        let ep = self.moe_ep_size.max(1);
+        if self.hidden_size % 32 == 0 && self.inter_size % (tp * 32) == 0 {
+            let num_gemms = if self.is_gated { 3.0 } else { 2.0 };
+            let raw_scales = f64::from(self.hidden_size)
+                * f64::from(self.inter_size)
+                * f64::from(self.num_experts)
+                * num_gemms
+                / 32.0;
+            let per_ep = (raw_scales / f64::from(ep)).floor();
+            return (per_ep / f64::from(tp)).floor() * self.scale_factor;
+        }
+        let local_inter = self.inter_size.div_ceil(tp);
+        let up_mult = if self.is_gated { 2.0 } else { 1.0 };
+        let per_expert_scales =
+            up_mult * f64::from(local_inter) * f64::from(self.hidden_size.div_ceil(32))
+                + f64::from(self.hidden_size) * f64::from(local_inter.div_ceil(32));
+        let total_scales = f64::from(self.num_experts) * per_expert_scales;
+        (total_scales / f64::from(ep)).floor() * self.scale_factor
     }
 
     pub fn new(

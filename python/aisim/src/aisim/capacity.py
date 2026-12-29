@@ -10,6 +10,7 @@ State sizing is re-exported from the shared estimator SDK.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from functools import cache
 from typing import Any
@@ -597,10 +598,11 @@ def estimate_kv_bytes_per_token(
 ) -> int:
     """Derive token-only KV bytes/rank, preserving the model's physical layout.
 
-    Kimi K3 and GLM-5.3-Flash hybrid models own their token/state split and
-    sparse/packed MLA layouts. A generic MLA formula cannot represent them;
-    fixed recurrent state is excluded from this token rate and must be
-    configured separately in Replay.
+    Models that override ``BaseModel.get_kvcache_rank_bytes_per_token`` own
+    their token/state split and sparse/packed layouts. A generic formula cannot
+    represent them; fixed recurrent state is excluded from this token rate and
+    must be configured separately in Replay. Fractional per-token byte rates
+    are rounded up with ``math.ceil`` so byte budgets never under-count.
     """
 
     if fpm_profile is not None:
@@ -646,7 +648,13 @@ def estimate_kv_bytes_per_token(
     architectures = raw_config.get("architectures") or []
     architecture = architectures[0] if architectures else None
     kvcache_quant_mode = _quant_mode_name("kvcache", kvcache_quant_mode)
-    if ARCHITECTURE_TO_MODEL_FAMILY.get(architecture) in ("KIMIK3", "GLM53FLASH"):
+    family = ARCHITECTURE_TO_MODEL_FAMILY.get(architecture)
+    model_cls = None
+    if family is not None:
+        from aisim_core.sdk.models.base import _MODEL_REGISTRY
+
+        model_cls = _MODEL_REGISTRY.get(family)
+    if model_cls is not None and model_cls.owns_rank_kv_bytes_per_token():
         from aisim_core.sdk.config_builders import build_model_config
         from aisim_core.sdk.models import get_model
 
@@ -666,7 +674,10 @@ def estimate_kv_bytes_per_token(
         )
         model_config.language_only = True
         model = get_model(model_name, model_config, backend)
-        return int(model.get_kvcache_rank_bytes_per_token())
+        rate = float(model.get_kvcache_rank_bytes_per_token())
+        if not math.isfinite(rate) or rate <= 0:
+            raise ValueError(f"could not derive KV bytes per token for model {model_name!r}")
+        return math.ceil(rate)
 
     from aisim_core.sdk.config import validate_parallel_size
 
@@ -701,12 +712,16 @@ def estimate_kv_bytes_per_token(
             raise ValueError("DeepSeek V4 stores fp8_ds_mla KV; use kvcache_quant_mode fp8")
         if kvcache_quant_mode is not None:
             estimator.set_kvcache_quant_mode(kvcache_quant_mode)
-        return int(estimator.kv_bytes_per_token())
+        value = estimator.kv_bytes_per_token()
+        if value is None or not math.isfinite(float(value)) or float(value) <= 0:
+            raise ValueError(f"could not derive KV bytes per token for model {model_name!r}")
+        return math.ceil(float(value))
     if kvcache_quant_mode is not None:
         estimator.set_kvcache_quant_mode(kvcache_quant_mode)
     value = estimator.kv_bytes_per_token()
-    if value is None or value <= 0:
+    if value is None or not math.isfinite(float(value)) or float(value) <= 0:
         raise ValueError(f"could not derive KV bytes per token for model {model_name!r}")
+    raw_bytes = math.ceil(float(value))
     if dcp_size != 1:
         # Decode CP stripes tokens across ranks that otherwise replicate KV.
         # Match the native model's replication limit; never shard distinct heads.
@@ -717,8 +732,8 @@ def estimate_kv_bytes_per_token(
                 f"auto KV geometry dcp_size={dcp_size} must divide tp_size={tp_size} "
                 f"and not exceed KV-head replication={replication}"
             )
-        return -(-int(value) // dcp_size)
-    return int(value)
+        return -(-raw_bytes // dcp_size)
+    return raw_bytes
 
 
 @cache
