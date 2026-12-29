@@ -10,6 +10,7 @@
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
+use crate::perfmodel::config::MAX_DRAFT_TOKENS;
 use crate::splitmix64_at;
 
 const DEFAULT_CONDITIONAL_ACCEPT_RATES: [f64; 5] = [0.85, 0.3, 0.0, 0.0, 0.0];
@@ -23,8 +24,8 @@ pub fn normalize_conditional_accept_rates(
     rates: Option<&str>,
 ) -> anyhow::Result<Vec<f64>> {
     anyhow::ensure!(
-        (1..=7).contains(&nextn),
-        "aic_nextn must be in 1..=7, got {nextn}"
+        (1..=MAX_DRAFT_TOKENS as usize).contains(&nextn),
+        "aic_nextn must be in 1..={MAX_DRAFT_TOKENS}, got {nextn}"
     );
     let mut parsed = match rates.map(str::trim).filter(|rates| !rates.is_empty()) {
         Some(rates) => rates
@@ -159,7 +160,7 @@ mod tests {
         );
         assert_eq!(sampler.sample_accepted_tokens(), 8);
         assert_eq!(sampler.sample_accepted_tokens_up_to(7), 7);
-        assert!(normalize_conditional_accept_rates(8, curve).is_err());
+        assert!(normalize_conditional_accept_rates(MAX_DRAFT_TOKENS as usize + 1, curve).is_err());
     }
 
     #[test]
@@ -224,6 +225,31 @@ mod tests {
         );
         for rates in ["nan", "inf", "-0.1", "1.1", "not-a-rate"] {
             assert!(normalize_conditional_accept_rates(1, Some(rates)).is_err());
+        }
+    }
+
+    #[test]
+    fn depth_is_bounded_by_the_shared_limit_only() {
+        let deepest = MAX_DRAFT_TOKENS as usize;
+        // Past the built-in defaults every position is zero-filled.
+        let defaults = normalize_conditional_accept_rates(deepest, None).unwrap();
+        assert_eq!(defaults.len(), deepest);
+        assert_eq!(defaults[..2], [0.85, 0.3]);
+        assert!(defaults[2..].iter().all(|rate| *rate == 0.0));
+
+        let all_accepted = vec!["1"; deepest].join(",");
+        let rates = normalize_conditional_accept_rates(deepest, Some(&all_accepted)).unwrap();
+        let mut sampler = SpeculativeDecodeSampler::new(rates, 42);
+        assert_eq!(sampler.sample_accepted_tokens(), deepest + 1);
+
+        for depth in [0, deepest + 1] {
+            let error = normalize_conditional_accept_rates(depth, None).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("1..={MAX_DRAFT_TOKENS}")),
+                "{error}"
+            );
         }
     }
 

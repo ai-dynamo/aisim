@@ -18,7 +18,8 @@ SETUPTOOLS = "setuptools>=84"
 ALLOWED_LICENSES = (
     "MIT;MIT License;MIT-CMU;MIT AND PSF-2.0;MIT OR AFL-2.1;Apache-2.0;"
     "Apache Software License;Apache-2.0 OR BSD-2-Clause;Apache Software License; BSD License;"
-    "BSD License;BSD-2-Clause;BSD-3-Clause;3-Clause BSD License;BSD-3-Clause AND ISC;"
+    "BSD License;BSD-2-Clause;BSD-3-Clause;3-Clause BSD License;BSD-3-Clause AND ISC;BSD-3-Clause AND MIT;"
+    "BSD-3-Clause AND 0BSD AND MIT AND CC0-1.0;"
     "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0;MPL-2.0 AND MIT;"
     "PSF-2.0;Python Software Foundation License"
 )
@@ -30,7 +31,9 @@ def check_licenses(
     if inventory_only and inventory is None:
         raise ValueError("inventory-only collection requires an output path")
     with (pyproject or PYPROJECT).open("rb") as manifest:
-        dependencies = tomllib.load(manifest)["project"]["dependencies"]
+        project = tomllib.load(manifest)["project"]
+    # Keep auditing the Bayesian optimizer after it moves out of the base install.
+    dependencies = [*project["dependencies"], *project.get("optional-dependencies", {}).get("search", [])]
     dependencies = [d for d in dependencies if not d.lower().startswith(("aisim-core", "aisimulate-core"))]
     with tempfile.TemporaryDirectory(prefix="aisim-licenses-") as temporary:
         requirements = Path(temporary) / "runtime-deps.txt"

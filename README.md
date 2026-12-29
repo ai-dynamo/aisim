@@ -72,6 +72,9 @@ python3 -m pip install aisim
 aisim --help
 ```
 
+The base install supports prediction and random search. For the default
+Bayesian optimizer in `aisim recommend`, run `python3 -m pip install 'aisim[search]'`.
+
 ### Default operation data
 
 By default, AISim resolves [`ai-dynamo/aisim-data@main`](https://huggingface.co/datasets/ai-dynamo/aisim-data) to one commit per online process. It verifies file hashes and caches the results by commit. Offline runs without a configured source use the release's shipped revision from the cache. Set `AISIM_DATASET=<repo>@<full SHA>` to select a specific revision. The wheel still includes separate [DeepSeek V4.1 operator profiles](python/aisim/src/aisim_core/systems/profiles/dsv41/README.md).
@@ -166,12 +169,14 @@ Use `aisim` and `aisim_core` for new Python imports; `aisimulate` and `aisimulat
 ### With Dynamo
 
 In a fresh Linux environment with Python 3.12, install the published AISim
-and Dynamo wheels together so pip can select compatible releases.
+and Dynamo wheels together so pip can select compatible releases. Dynamo 1.7.1
+is the first release that provides the integration for stable AISim wheels. This example
+includes Bayesian search. For prediction alone, replace `'aisim[search]'` with `aisim`.
 
 <!-- readme-check: dynamo-install -->
 ```bash
 python3 -m pip install --extra-index-url https://pypi.nvidia.com \
-  --only-binary=aisim,ai-dynamo,ai-dynamo-runtime aisim ai-dynamo
+  --only-binary=aisim,ai-dynamo,ai-dynamo-runtime 'aisim[search]' 'ai-dynamo>=1.7.1'
 python3 -m pip check
 aisim predict --help
 ```
@@ -524,12 +529,12 @@ git checkout "${AISIM_REF:-${AISIMULATE_REF:-main}}"
 
 uv venv --python 3.12 --seed .venv
 source .venv/bin/activate
-uv pip install -e ./python/aisim
+uv pip install -e './python/aisim[search]'
 python -m pip check
 ```
 
 After pulling native Rust changes, rebuild the editable installation with
-`uv pip install --reinstall-package aisim -e ./python/aisim`.
+`uv pip install --reinstall-package aisim -e './python/aisim[search]'`.
 Run the command in the environment that owns your `aisim` executable.
 
 Normal builds do not require Git LFS. AISim uses [the default operation data](#default-operation-data)

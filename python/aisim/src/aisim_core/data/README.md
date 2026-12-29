@@ -47,12 +47,71 @@ HF dataset ──fetch──▶ local cache ──loader──▶ predictor inpu
 
 Other environment variables: `AISIM_DATA_CONFIGURATION`, `AISIM_DATA_MAX_BYTES`, `AISIM_DATA_OFFLINE`, `AISIM_DATA_CACHE`.
 
-## Integrity and observation versions
+## Dataset documentation
+
+The tree validator treats the paths in `METADATA_FILES` in [mirror.py](mirror.py) as repository metadata.
+These documents can appear without a measurement manifest. Each file must contain UTF-8 text and stay within 4 MiB.
+The validator rejects symlinks, binary signatures and Git LFS pointers. The public profile also scans the text for sensitive content.
+The exception for `docs/dsv41-pr304.md` covers only that file.
+
+The disclosure scanner flags internal hostnames. It permits the public NVIDIA vulnerability reporting and PGP key links in documentation.
+The exception applies only to the hostname in a complete HTTPS link. The scanner still examines the rest of the text and all credential fields.
+
+To add a public endpoint, add a host and path pattern to `_PUBLIC_ENDPOINT_PATTERNS` in [redaction.py](redaction.py).
+Escape dots in the hostname. Test the public URL and a similar URL that must stay blocked.
+Increment `VALIDATOR_VERSION` in [mirror.py](mirror.py) when the policy changes.
+
+## JSON and YAML size limits
+
+The tree validator parses every JSON and YAML file whole. The default limit is 4 MiB (`max_json_bytes` in [hygiene.py](hygiene.py)).
+Contributor candidate checks run before manifest verification, so all candidate JSON files keep the 4 MiB limit.
+For JSON under `data/fpm/` between 4 and 128 MiB, the validator checks the indexes before deciding whether the file qualifies for the exception below.
+
+One exception covers measured samples that an FPM entry stores as JSON.
+A file under `data/fpm/` may reach 128 MiB (`max_payload_json_bytes`) when a verified FPM manifest declares it as a JSON artifact with the role `fpm-library-metadata` or `fpm-provenance`.
+A shared file keeps the 4 MiB limit if any owner fails these requirements or an index lists it as a support file.
+All owners must agree on the file size and SHA-256 digest, including owners discovered by the filenames `manifest.json` and `aisim-manifest.json` outside the catalog.
+The validator still verifies its digest, parses it strictly and, in the public profile, scans it for sensitive content.
+For a large payload the validator rechecks the dataset index, category indexes, indexed manifests and conventional manifest files against the bytes used to grant the exception.
+Indexed manifests must pass strict JSON checks regardless of their filename, even when a caller supplies a parsed manifest.
+Before granting the wider limit, disclosure checks each indexed owner's catalog pin against the exact manifest bytes it parsed.
+An unindexed owner can restrict a shared file but cannot grant the larger size limit. Standalone disclosure still checks its manifest size and parses the JSON strictly.
+If an indexed owner cannot be read, verified or parsed, no payload can qualify for the larger limit.
+If the tree validator has verified and parsed that owner but an artifact fails validation, only that owner's files lose the exception.
+The standalone FPM entry checker requires a strict JSON manifest of at most 4 MiB.
+It reads the metadata sidecar once and uses the same bounded bytes for digest verification and strict JSON parsing.
+When the selection includes a preloaded manifest or any of its artifacts, even a small one, the manifest must match its bounded source document.
+Standalone disclosure discovers indexed owners of selected artifacts, including category support files and manifests owned by other manifests, regardless of file size or manifest filename.
+It also discovers conventional `manifest.json` and `aisim-manifest.json` owners outside the index and selection.
+That discovery stays within dataset payload roots; private `evidence/` blobs are hash-checked by the mirror and cannot block an unrelated public selection.
+Every matching owner's disclosure policy applies before shared request rows can use the self-collected exception.
+It checks both current and preloaded declarations so a newly added artifact cannot escape its owner's disclosure policy.
+An unreadable current declaration leaves membership unresolved and fails the check, including when the preloaded declaration does not list the selected file.
+Indexes, manifests and every other JSON file keep the 4 MiB limit, and so does a large file that no manifest declares with one of these roles.
+
+## Catalog paths and integrity
 
 Moved FPM catalogs declare `data/fpm` as the category root. Embedded legacy `data/<rest>` keys resolve to
 `data/fpm/<rest>` for transport and local reads; their stored strings and identities remain unchanged. Historical
 catalogs that declare the old root retain their original paths. Resolution follows the pinned catalog, without
 falling back between old and new files.
+Within each category, the tree validator and fetch planner require declarations for the same physical file
+to agree on SHA-256 digest, size, format, schema and row count.
+Promotion copies and registers category support at its verified physical path. When source and target support
+declarations resolve to the same path in a category, all other fields must match. Promotion registers identical
+declarations once and rejects conflicts before copying files.
+Promotion rejects a new category layout if it would move an existing category index.
+E2E request and observation support tables require a verified E2E configuration owner under the default disclosure policy.
+Only an owner's source policy can establish the self-collected request-row exception; the explicit
+`allow_request_rows` override also permits ownerless request tables. Observation support tables receive the same
+withheld-provenance checks as manifest artifacts, including at moved physical paths.
+Under the default aggregates-only policy, every observation table needs a nonempty text source on each row.
+InferenceX observations remain restricted even when another category declares the table.
+Operation YAML sidecar declarations use resolved physical paths. Host-cost and E2E manifest entries must use
+physical catalog paths. Snapshot tables, member manifests and their artifacts must also use physical paths.
+The FPM path aliases do not extend the snapshot contract.
+
+## Integrity and observation versions
 
 E2E schema minor 3 adds an optional `observation_sha256` to observations and snapshot members. AIPerf keeps
 `raw_record_sha256` as the raw-summary audit digest, `record_sha256` as the evidence revision, and uses

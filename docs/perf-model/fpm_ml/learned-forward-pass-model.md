@@ -236,7 +236,7 @@ python -m aisim_core.sdk.fpm_learned train \
   depth. A capture that mixes depths can pass the width checks at the maximum
   depth. Verify the deployment used MTP because other chain-draft schemes
   such as EAGLE share the same field values.
-  The trainer defaults to 0 and accepts depths from 0 to 5.
+  The trainer defaults to 0 and accepts depths from 0 to 16.
   Train one artifact per depth.
   Older vLLM hook captures may contain false zeros. Recollect with the updated
   hook when a known MTP deployment reports zero. An explicit `--nextn` must
@@ -295,7 +295,12 @@ python -m aisim_core.sdk.fpm_learned train \
 
 The command prints the train-set fit and a random-holdout report per store
 (MAPE, median and p95 APE), scored through the compiled Rust model, which is
-the only prediction path. The random holdout is a smoke check only:
+the only prediction path. For each store and the overall sample, the report
+computes the median and p95 by linear interpolation at zero-based positions
+`0.50 × (n - 1)` and `0.95 × (n - 1)` in the sorted absolute percentage errors.
+For example, errors of 0% and 20% give a median of 10% and a p95 of 19%.
+
+The random holdout is a smoke check only:
 consecutive steps are correlated, so for a real accuracy number train on one
 set of files and score another with `evaluate --model ... --fpm ...` (for
 example a capture run with a different seed and different concurrency tiers,

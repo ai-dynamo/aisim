@@ -19,7 +19,7 @@ pub use rank::{SchedulerRank, engine_seed_offset};
 use crate::engine::common::protocols::DirectRequest;
 pub(crate) use crate::engine::common::protocols::ForwardPassSnapshot;
 use crate::engine::common::protocols::OutputSignal;
-use crate::engine::generalized::SameTimestampRetry;
+use crate::engine::generalized::{AttentionDpBalanceRankStatus, SameTimestampRetry};
 use crate::engine::host_offload::HostTierHandle;
 use crate::engine::{
     CacheTierAttribution, DecodeAcceptance, ForwardPassMetrics, HostOffloadObserver, IterationMs,
@@ -482,9 +482,9 @@ fn ensure_consistent_work(work: &RankWork) -> anyhow::Result<()> {
 }
 
 impl EngineCore {
-    pub(crate) fn prepare_group_pass(&mut self, wave_step: u64) {
+    pub(crate) fn prepare_group_pass(&mut self, wave_step: u64, now_ms: f64) {
         match self {
-            Self::Sglang(core) => core.prepare_group_pass(wave_step),
+            Self::Sglang(core) => core.prepare_group_pass(wave_step, now_ms),
             Self::Vllm(core) => core.begin_group_pass(),
             Self::Custom(_) => {}
         }
@@ -520,6 +520,16 @@ impl EngineCore {
             Self::Sglang(core) => core.finish_group_pass(any_rank_prefilled, any_rank_ran_model),
             Self::Vllm(core) => core.finish_group_pass(any_rank_ran_model),
             Self::Custom(_) => {}
+        }
+    }
+
+    pub(crate) fn adp_balance_status(
+        &mut self,
+        now_ms: f64,
+    ) -> Option<AttentionDpBalanceRankStatus> {
+        match self {
+            Self::Vllm(core) => Some(core.adp_balance_status(now_ms)),
+            Self::Sglang(_) | Self::Custom(_) => None,
         }
     }
 
