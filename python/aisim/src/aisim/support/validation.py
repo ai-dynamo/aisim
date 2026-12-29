@@ -203,8 +203,15 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
         extent["unavailable"] = "latency_ms must contain finite values greater than 0"
         return extent
     if power_schema:
-        policy = metadata.get("measurement_policy")
-        if not isinstance(policy, str) or not policy or any(row["measurement_policy"] != policy for row in rows):
+        from collector.fpm_forward.database import power_measurement_policy
+
+        policy = power_measurement_policy(deployment.backend)
+        if (
+            policy is None
+            or metadata.get("backend") != deployment.backend
+            or metadata.get("measurement_policy") != policy
+            or any(row["measurement_policy"] != policy for row in rows)
+        ):
             extent["unavailable"] = "the published FPM timing table has an invalid measurement_policy column"
             return extent
         for row in rows:
