@@ -1523,13 +1523,14 @@ def create_plan(request: SupportRequest, output_dir: str | Path, *, overwrite: b
         # Inspect every generated file before writing any file. Existing data,
         # checkpoints and results are never replaced or deleted. Only verified
         # generated inputs may change after an evaluation-only request edit.
-        pending: dict[Path, bytes] = {}
+        pending: dict[Path, tuple[bytes, bool]] = {}
         for relative, content in documents.items():
             destination = root / relative
             if destination.is_symlink():
                 raise ValueError(f"refusing symlinked plan output {destination}")
-            if not destination.exists() or destination.read_bytes() != content:
-                pending[relative] = content
+            exists = destination.exists()
+            if not exists or destination.read_bytes() != content:
+                pending[relative] = content, exists
         if refresh is None and nonempty and prior != plan and len(pending) > 1:
             refresh = _refresh_record(root, saved, prior, documents)
             with tempfile.NamedTemporaryFile(dir=root, prefix=_STAGE_PREFIX) as handle:
@@ -1537,20 +1538,27 @@ def create_plan(request: SupportRequest, output_dir: str | Path, *, overwrite: b
                 handle.flush()
                 os.fsync(handle.fileno())
                 os.link(handle.name, journal)
-        for relative, content in pending.items():
+        for relative, (content, existed) in pending.items():
             destination = root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
-            if not destination.exists():
+            if not nonempty:
                 with destination.open("xb") as handle:
                     handle.write(content)
-            else:
-                # os.replace requires the source and destination on one filesystem;
-                # a pilot directory can be a mount separate from the campaign root.
-                with tempfile.TemporaryDirectory(dir=destination.parent, prefix=_STAGE_PREFIX) as stage:
+                continue
+            # Stage every refresh on the destination filesystem, including repairs
+            # of missing files. A partial final file would look like a user edit.
+            with tempfile.TemporaryDirectory(dir=destination.parent, prefix=_STAGE_PREFIX) as stage:
+                if existed:
                     with tempfile.NamedTemporaryFile(dir=stage, delete=False) as handle:
                         temporary = Path(handle.name)
                         handle.write(content)
                     os.replace(temporary, destination)
+                else:
+                    # Preserve exclusive creation if another writer filled the gap.
+                    temporary = Path(stage) / destination.name
+                    with temporary.open("xb") as handle:
+                        handle.write(content)
+                    os.link(temporary, destination)
         if refresh is not None:
             journal.unlink()
         (root / "systems/data").mkdir(parents=True, exist_ok=True)

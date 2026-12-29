@@ -476,6 +476,52 @@ def test_legacy_sdk_archive_overwrite_and_repair_preserve_verified_inputs(tmp_pa
     assert check_plan(request, root, for_collection=True) == hardware
 
 
+@pytest.mark.parametrize("directory", ["predict", "recommend"])
+def test_interrupted_missing_pilot_repair_can_retry(tmp_path, monkeypatch, directory):
+    root, request, hardware, _, _ = _legacy_sdk_campaign(tmp_path, monkeypatch)
+    before = _file_contents(root)
+    pilot = root / directory / "pilot.yaml"
+    pilot.unlink()
+    original_open = Path.open
+
+    def interrupt(path, mode="r", *args, **kwargs):
+        handle = original_open(path, mode, *args, **kwargs)
+        if mode == "xb" and path.is_relative_to(pilot.parent):
+            with handle:
+                handle.write(b"engine:")
+            raise InterruptedError("partial pilot")
+        return handle
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", interrupt)
+        with pytest.raises(InterruptedError, match="partial pilot"):
+            create_plan(request, root, overwrite=True)
+    assert not pilot.exists()
+    with pytest.raises(ValueError, match="refresh"):
+        check_plan(request, root, for_collection=True)
+    create_plan(request, root, overwrite=True)
+    _assert_estimator_refresh(root, before, {relative: (root / relative).read_bytes() for relative in before})
+    assert check_plan(request, root, for_collection=True) == hardware
+
+
+def test_missing_pilot_repair_preserves_concurrent_creation(tmp_path, monkeypatch):
+    root, request, _, _, _ = _legacy_sdk_campaign(tmp_path, monkeypatch)
+    pilot = root / "predict/pilot.yaml"
+    pilot.unlink()
+    link = os.link
+
+    def race(source, destination):
+        link(source, destination)
+        if destination == root / ".support-refresh.json":
+            # The plan has inspected every input but has not published any repairs yet.
+            pilot.write_bytes(b"another writer's config")
+
+    monkeypatch.setattr(os, "link", race)
+    with pytest.raises(FileExistsError):
+        create_plan(request, root, overwrite=True)
+    assert pilot.read_bytes() == b"another writer's config"
+
+
 @pytest.mark.parametrize("tamper", ["sdk_capacity", "generated_yaml", "duplicate_sdk_capacity"])
 def test_legacy_sdk_archive_repair_rejects_changed_hardware(tmp_path, monkeypatch, tamper):
     root, request, hardware, _, _ = _legacy_sdk_campaign(tmp_path, monkeypatch)
