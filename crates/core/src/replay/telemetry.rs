@@ -124,6 +124,15 @@ pub struct ReplayRankOutputTokens {
     pub delivered_output_tokens: u64,
 }
 
+/// Scheduler counters for a rank that made observations in this interval.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+pub struct ReplayRankSchedulerInterval {
+    pub worker_id: usize,
+    pub dp_rank: u32,
+    pub preemptions: u64,
+    pub g1_prefix_cache_lookup: Option<crate::engine::PrefixCacheLookupCounts>,
+}
+
 /// Traffic observations over one telemetry interval.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ReplayTrafficMetricsSnapshot {
@@ -174,6 +183,121 @@ pub struct ReplayTelemetryHostCache {
     pub metrics: crate::engine::HostCacheMetrics,
 }
 
+/// Number of distinct sessions with at least one scheduler-running request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReplayRunningSessions {
+    pub fleet_running_sessions: Option<usize>,
+    pub workers: Vec<ReplayWorkerRunningSessions>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReplayWorkerRunningSessions {
+    pub role: &'static str,
+    pub worker_id: usize,
+    /// Unknown when any running request lacks session evidence.
+    pub running_sessions: Option<usize>,
+}
+
+pub(crate) type RunningSessionKey<'a> = (Option<&'a str>, Option<&'a str>, &'a str);
+
+#[derive(Default)]
+pub(crate) struct RunningSessions<'a> {
+    workers: Vec<ReplayWorkerRunningSessions>,
+    fleet: FxHashSet<RunningSessionKey<'a>>,
+}
+
+impl<'a> RunningSessions<'a> {
+    pub(crate) fn record_worker(
+        &mut self,
+        role: &'static str,
+        worker_id: usize,
+        sessions: Option<FxHashSet<RunningSessionKey<'a>>>,
+    ) {
+        let running_sessions = sessions.as_ref().map(FxHashSet::len);
+        if let Some(sessions) = sessions {
+            self.fleet.extend(sessions);
+        }
+        self.workers.push(ReplayWorkerRunningSessions {
+            role,
+            worker_id,
+            running_sessions,
+        });
+    }
+
+    pub(crate) fn finish(self) -> ReplayRunningSessions {
+        ReplayRunningSessions {
+            fleet_running_sessions: self
+                .workers
+                .iter()
+                .all(|row| row.running_sessions.is_some())
+                .then_some(self.fleet.len()),
+            workers: self.workers,
+        }
+    }
+}
+
+/// Count and modeled duration for one batch type in a sample interval.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct ReplayForwardBatchStats {
+    pub pass_count: u64,
+    /// Summed modeled forward time in milliseconds, once per logical worker pass.
+    pub duration_ms: f64,
+}
+
+/// Completed forwards by batch type for one worker role.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct ReplayForwardBatchMetrics {
+    pub prefill_only: ReplayForwardBatchStats,
+    pub decode_only: ReplayForwardBatchStats,
+    pub mixed: ReplayForwardBatchStats,
+}
+
+pub(crate) enum ForwardBatch {
+    Prefill(f64),
+    Decode(f64),
+    Mixed(f64),
+}
+
+impl ForwardBatch {
+    pub(crate) fn from_ranks(
+        ranks: impl IntoIterator<Item = crate::engine::RankForwardBatch>,
+    ) -> Option<Self> {
+        let mut prefill = false;
+        let mut decode = false;
+        let mut duration_ms: f64 = 0.0;
+        for rank in ranks {
+            prefill |= rank.prefill;
+            decode |= rank.decode;
+            duration_ms = duration_ms.max(rank.duration_ms);
+        }
+
+        match (prefill, decode) {
+            (true, false) => Some(Self::Prefill(duration_ms)),
+            (false, true) => Some(Self::Decode(duration_ms)),
+            (true, true) => Some(Self::Mixed(duration_ms)),
+            (false, false) => None,
+        }
+    }
+}
+
+impl ReplayForwardBatchMetrics {
+    pub(crate) fn record(&mut self, batch: ForwardBatch) {
+        let (entry, duration_ms) = match batch {
+            ForwardBatch::Prefill(ms) => (&mut self.prefill_only, ms),
+            ForwardBatch::Decode(ms) => (&mut self.decode_only, ms),
+            ForwardBatch::Mixed(ms) => (&mut self.mixed, ms),
+        };
+        entry.pass_count += 1;
+        entry.duration_ms += duration_ms;
+    }
+
+    pub(crate) fn has_observations(&self) -> bool {
+        self.prefill_only.pass_count != 0
+            || self.decode_only.pass_count != 0
+            || self.mixed.pass_count != 0
+    }
+}
+
 /// Policy-neutral replay state sampled after a virtual timestamp has settled.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ReplayTelemetrySnapshot {
@@ -181,6 +305,9 @@ pub struct ReplayTelemetrySnapshot {
     /// Present for observers; absent from telemetry capture exports.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completion_feedback: Option<crate::replay::CompletionFeedbackSnapshot>,
+    /// Point-in-time session counts, populated by offline telemetry capture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub running_sessions: Option<ReplayRunningSessions>,
     pub host_caches: Vec<ReplayTelemetryHostCache>,
     pub sample_ordinal: u64,
     pub kind: ReplayTelemetrySampleKind,
@@ -195,6 +322,17 @@ pub struct ReplayTelemetrySnapshot {
     pub decode_scheduler_metrics: Vec<ReplaySchedulerMetricsSnapshot>,
     pub prefill_interval_metrics: ReplaySchedulerIntervalMetrics,
     pub decode_interval_metrics: ReplaySchedulerIntervalMetrics,
+    /// Sparse interval rows, including observations from ranks that retired.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prefill_rank_intervals: Vec<ReplayRankSchedulerInterval>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub decode_rank_intervals: Vec<ReplayRankSchedulerInterval>,
+    /// Completed forwards on prefill workers in the sampling interval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_forward_batches: Option<ReplayForwardBatchMetrics>,
+    /// Completed forwards on decode or aggregated workers in the sampling interval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_forward_batches: Option<ReplayForwardBatchMetrics>,
     /// Requests admitted by Replay but still awaiting worker placement.
     pub router_pending_prefill_requests: usize,
     pub router_pending_decode_requests: usize,
@@ -838,6 +976,7 @@ mod tests {
     ) -> ReplayTelemetrySnapshot {
         ReplayTelemetrySnapshot {
             completion_feedback: None,
+            running_sessions: None,
             host_caches: Vec::new(),
             sample_ordinal,
             kind,
@@ -846,8 +985,12 @@ mod tests {
             traffic: ReplayTrafficMetricsSnapshot::default(),
             prefill_scheduler_metrics: Vec::new(),
             decode_scheduler_metrics: Vec::new(),
+            prefill_rank_intervals: Vec::new(),
+            decode_rank_intervals: Vec::new(),
             prefill_interval_metrics: ReplaySchedulerIntervalMetrics::default(),
             decode_interval_metrics: ReplaySchedulerIntervalMetrics::default(),
+            prefill_forward_batches: None,
+            decode_forward_batches: None,
             router_pending_prefill_requests: 0,
             router_pending_decode_requests: 0,
             active_prefill_ids: Vec::new(),
@@ -857,6 +1000,48 @@ mod tests {
             draining_prefill_ids: Vec::new(),
             draining_decode_ids: Vec::new(),
         }
+    }
+
+    #[test]
+    fn forward_time_counts_one_dp_group_and_ignores_empty_work() {
+        use crate::engine::RankForwardBatch;
+
+        let prompt = RankForwardBatch {
+            prefill: true,
+            decode: false,
+            duration_ms: 3.0,
+        };
+        let decode = RankForwardBatch {
+            prefill: false,
+            decode: true,
+            duration_ms: 5.0,
+        };
+        let mut stats = ReplayForwardBatchMetrics::default();
+        assert!(ForwardBatch::from_ranks([]).is_none());
+        stats.record(ForwardBatch::from_ranks([prompt, decode]).unwrap());
+        stats.record(ForwardBatch::from_ranks([prompt]).unwrap());
+        stats.record(ForwardBatch::from_ranks([decode]).unwrap());
+        assert_eq!(
+            stats.mixed,
+            ReplayForwardBatchStats {
+                pass_count: 1,
+                duration_ms: 5.0
+            }
+        );
+        assert_eq!(
+            stats.prefill_only,
+            ReplayForwardBatchStats {
+                pass_count: 1,
+                duration_ms: 3.0
+            }
+        );
+        assert_eq!(
+            stats.decode_only,
+            ReplayForwardBatchStats {
+                pass_count: 1,
+                duration_ms: 5.0
+            }
+        );
     }
 
     #[test]
@@ -894,6 +1079,23 @@ mod tests {
                 }]
             );
         }
+    }
+
+    #[test]
+    fn running_session_counts_deduplicate_across_pools_and_distinguish_plays() {
+        let first = (Some("lane"), Some("play-1"), "conversation");
+        let second = (Some("lane"), Some("play-2"), "conversation");
+        let mut sessions = RunningSessions::default();
+        sessions.record_worker("prefill", 0, Some([first].into_iter().collect()));
+        sessions.record_worker("decode", 0, Some([first, second].into_iter().collect()));
+        let counts = sessions.finish();
+        assert_eq!(counts.workers[0].running_sessions, Some(1));
+        assert_eq!(counts.workers[1].running_sessions, Some(2));
+        assert_eq!(counts.fleet_running_sessions, Some(2));
+
+        let mut incomplete = RunningSessions::default();
+        incomplete.record_worker("agg", 0, None);
+        assert_eq!(incomplete.finish().fleet_running_sessions, None);
     }
 
     #[test]
@@ -958,6 +1160,33 @@ mod tests {
             assert_eq!(runtime.next_periodic_at_ms().unwrap(), 20.0);
             assert_eq!(runtime.next_sample_ordinal(), 4);
         }
+    }
+
+    #[test]
+    fn capture_distinguishes_absent_and_unknown_running_sessions() {
+        let mut row = ReplayTelemetrySample {
+            phase: "profile",
+            sample: sample(0, ReplayTelemetrySampleKind::Baseline, 0.0, 0.0),
+        };
+        let absent = serde_json::to_value(&row).unwrap();
+        assert!(absent.get("running_sessions").is_none());
+
+        let mut sessions = RunningSessions::default();
+        sessions.record_worker("prefill", 0, None);
+        sessions.record_worker("decode", 1, Some(FxHashSet::default()));
+        row.sample.running_sessions = Some(sessions.finish());
+
+        let encoded = serde_json::to_value(&row).unwrap();
+        assert_eq!(
+            encoded["running_sessions"],
+            serde_json::json!({
+                "fleet_running_sessions": null,
+                "workers": [
+                    {"role": "prefill", "worker_id": 0, "running_sessions": null},
+                    {"role": "decode", "worker_id": 1, "running_sessions": 0}
+                ]
+            })
+        );
     }
 
     #[test]

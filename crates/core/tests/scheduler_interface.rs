@@ -292,18 +292,33 @@ fn replay_spec(requests: Vec<ReplayRequest>) -> ReplaySpec {
 #[rstest::rstest]
 #[case::default(1.0)]
 #[case::zero_is_unscaled(0.0)]
-fn a_scheduler_outside_the_crate_runs_a_replay(#[case] speedup_ratio: f64) {
+fn a_scheduler_outside_the_crate_runs_a_replay_with_telemetry(#[case] speedup_ratio: f64) {
     let mut spec = replay_spec(vec![request("a", 3), request("b", 5), request("c", 2)]);
+    for request in &mut spec.requests {
+        request.session_id = Some(request.id.clone());
+    }
     spec.engine["rank"]["speedup_ratio"] = speedup_ratio.into();
     // The scheduler prices each pass with the timing provider it is built
     // with: the configuration's fixed model, 2 ms per decode pass.
     let factory = ReplayEngineFactory::new()
         .with_scheduler(|identity, timing| fifo(identity.dp_rank, timing, false));
 
-    let report = Replayer::new(spec, factory).unwrap().run().unwrap();
+    let report = Replayer::new(spec, factory)
+        .unwrap()
+        .with_telemetry_capture(1.0)
+        .unwrap()
+        .run()
+        .unwrap();
 
     assert_eq!(report.request_counts.completed_requests, 3);
     assert_eq!(report.request_counts.total_output_tokens, 10);
+    let capture = report.telemetry.as_ref().unwrap();
+    assert!(!capture.samples.is_empty());
+    for row in &capture.samples {
+        let counts = row.sample.running_sessions.as_ref().unwrap();
+        assert_eq!(counts.fleet_running_sessions, None);
+        assert_eq!(counts.workers[0].running_sessions, None);
+    }
     let finished: Vec<(Option<&str>, f64)> = report
         .per_request
         .iter()
@@ -451,9 +466,13 @@ fn a_pass_completes_with_the_statistics_the_scheduler_reports() {
     );
 }
 
-#[test]
-fn a_replay_advances_to_the_deadline_a_scheduler_reports() {
-    let spec = replay_spec(vec![request("a", 3)]);
+#[rstest::rstest]
+fn a_replay_advances_to_the_deadline_a_scheduler_reports(#[values(false, true)] host_loop: bool) {
+    let mut spec = replay_spec(vec![request("a", 3)]);
+    if host_loop {
+        spec.engine["rank"]["backend"] = "sglang".into();
+        spec.engine["rank"]["sglang"]["host_loop"] = true.into();
+    }
     let factory = ReplayEngineFactory::new().with_scheduler(|identity, timing| {
         Ok(Box::new(Fifo {
             dp_rank: identity.dp_rank,
@@ -466,11 +485,28 @@ fn a_replay_advances_to_the_deadline_a_scheduler_reports() {
         }))
     });
 
-    let report = Replayer::new(spec, factory).unwrap().run().unwrap();
+    let report = Replayer::new(spec, factory)
+        .unwrap()
+        .with_telemetry_capture(1.0)
+        .unwrap()
+        .run()
+        .unwrap();
 
     // Three 2 ms passes that start at the deadline, not at arrival.
     assert_eq!(report.request_counts.completed_requests, 1);
     assert_eq!(report.per_request[0].terminal_time_ms, 36.0);
+    let mut prefill = (0, 0.0);
+    let mut decode = (0, 0.0);
+    for row in report.telemetry.unwrap().samples {
+        if let Some(batches) = row.sample.decode_forward_batches {
+            prefill.0 += batches.prefill_only.pass_count;
+            prefill.1 += batches.prefill_only.duration_ms;
+            decode.0 += batches.decode_only.pass_count;
+            decode.1 += batches.decode_only.duration_ms;
+        }
+    }
+    assert_eq!(prefill, (1, 2.0));
+    assert_eq!(decode, (2, 4.0));
 }
 
 #[test]

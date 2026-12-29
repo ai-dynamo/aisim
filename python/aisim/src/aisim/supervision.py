@@ -607,13 +607,6 @@ def _main(argv: Sequence[str] | None, cleanup: ExitStack) -> int:
                         "telemetry capture requires offline native vLLM/SGLang aggregated or disaggregated replay "
                         "without an encoder pool"
                     )
-            if (
-                config.traffic is not None
-                and config.traffic.load.agentic_warmup_policy != "repeated_prefixes"
-                and args.command == "predict"
-                and args.online
-            ):
-                raise ValueError(f"{config.traffic.load.agentic_warmup_policy} requires offline execution")
             encoder = config.engine.workers.encoder
             if encoder is not None:
                 if args.command == "predict" and (args.stack != "engine" or args.online or adapter_raw):
@@ -636,14 +629,18 @@ def _main(argv: Sequence[str] | None, cleanup: ExitStack) -> int:
         worker_command = [sys.executable, "-m", "aisim.resource_worker", "cli"]
         if raw is not None:
             warmup = "repeated_prefixes" if config.traffic is None else config.traffic.load.agentic_warmup_policy
-            if args.stack not in _BUILTIN_STACKS and warmup != "repeated_prefixes":
-                # Only the stack knows its warmup support. Ask a supervised process before output cleanup
-                # (--overwrite, or reuse of a failed run's directory), resource admission or output adapters.
+            from .config.engine import session_affinity_pinned
+
+            pinned = session_affinity_pinned(config.engine)
+            if args.stack not in _BUILTIN_STACKS and (warmup != "repeated_prefixes" or pinned):
+                # Only the stack knows its warmup and session affinity support. Ask a supervised process before
+                # output cleanup (--overwrite, or reuse of a failed run's directory), resource admission or output
+                # adapters.
                 directory = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="aisim-warmup-"))
                 refusal = Path(directory) / "refusal"
                 command = [sys.executable, "-m", "aisim.resource_worker", "warmup-support", str(refusal), args.stack]
                 try:
-                    probe = run_process([*command, warmup], policy=policy)
+                    probe = run_process([*command, warmup, *(["session_affinity"] if pinned else [])], policy=policy)
                 except ResourceLimitError as exc:
                     probe = {"status": "resource_limited", "reason": str(exc)}
                 if probe["status"] == "failed" and probe.get("exit_code", 0) < 0:
@@ -659,6 +656,14 @@ def _main(argv: Sequence[str] | None, cleanup: ExitStack) -> int:
                     except OSError:
                         pass
                     parser.error(f"{args.config}: {reason}")
+                if pinned and (probe.get("status") != "completed" or probe.get("exit_code") != 0):
+                    # Only native replay that the stack confirms honors the pin; without that answer, stop before
+                    # cleanup rather than replay unpinned sessions.
+                    parser.error(
+                        f"{args.config}: could not confirm that stack {args.stack!r} supports "
+                        f"scheduler.session_affinity: its capability check ended with {probe.get('status')} "
+                        f"(exit {probe.get('exit_code')})"
+                    )
                 try:
                     from yaml import safe_dump
 

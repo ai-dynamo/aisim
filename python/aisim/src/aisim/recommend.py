@@ -37,6 +37,7 @@ from .config_adapter import (
 from .output_adapter import RecommendationOutputAdapter, RecommendationOutputContext, resolve_output_callbacks
 from .resources import GuardedRunnerFactory, discover_host, resolve_budget
 from .sweeper.config import SmartSearchConfig
+from .sweeper.forward_pass_estimator import request_systems_paths
 from .sweeper.model_hw import FixedCapacityResolver
 from .sweeper.provider import InfeasibleCandidate, SweepContext
 from .sweeper.replay import ReplayOutputRequirements, ReplaySpec, RunnerFactory
@@ -127,6 +128,8 @@ def _run_recommendation(
         raise ValueError("encoder pools require --stack engine without adapters")
     if config.engine.speculation is not None and (stack != "engine" or adapter_configs):
         raise ValueError(f"{config.engine.speculation.kind} speculation requires --stack engine without adapters")
+    if config.engine.tokenization is not None and stack != "engine":
+        raise ValueError("engine.tokenization requires --stack engine")
     smart = recommendation_to_sweeper(config, adapter_configs=adapter_configs, stack=stack)
     if config.traffic is None:
         workload = smart.workload
@@ -335,6 +338,7 @@ def recommendation_to_sweeper(
         "estimation_mode",
         "fallback_policy",
         "estimator_config",
+        "tokenization",
     ):
         if name in engine:
             search_space[name] = deepcopy(engine[name])
@@ -542,6 +546,9 @@ def _role_search_space(
         scheduler = raw.get("scheduler") or {}
         if not isinstance(scheduler, dict):
             raise ValueError(f"engine.workers.{public_role}.scheduler must be a mapping")
+        if scheduler.get("session_affinity"):
+            # EngineRecommendationConfig requires one value for both pools of a disaggregated pair.
+            result["agg_session_affinity" if legacy_role == "agg" else "disagg_session_affinity"] = True
         if legacy_role == "agg":
             intervals = {field: scheduler[field] for field in PREFILL_INTERVAL_FIELDS.values() if field in scheduler}
             if intervals:
@@ -929,16 +936,23 @@ def _recommendation_workload(raw: dict[str, Any] | None) -> dict[str, Any]:
                 field="arrival_speedup_ratio",
                 integer=False,
             )
-            if load.get("agentic_lanes") is not None:
-                result["agentic_lanes"] = load["agentic_lanes"]
+            if (lanes := load.get("agentic_lanes")) is not None:
+                if isinstance(lanes, dict) and "per_attention_rank" in lanes:
+                    lanes = lanes["per_attention_rank"]
+                    result["scale_agentic_lanes_by_attention_dp"] = True
+                _configure_load_domain(result, lanes, field="agentic_lanes", integer=True)
             if load.get("agentic_snapshot") is not None:
                 result["agentic_snapshot"] = deepcopy(load["agentic_snapshot"])
             if load.get("agentic_warmup"):
                 result["agentic_warmup"] = True
+            if load.get("agentic_warmup_requests_per_lane") is not None:
+                result["agentic_warmup_requests_per_lane"] = load["agentic_warmup_requests_per_lane"]
             if load.get("agentic_warmup_policy", "repeated_prefixes") != "repeated_prefixes":
                 result["agentic_warmup_policy"] = load["agentic_warmup_policy"]
             if load.get("agentic_profile") is not None:
                 result["agentic_profile"] = deepcopy(load["agentic_profile"])
+            if load.get("ignore_trace_delays") is True:
+                result["ignore_trace_delays"] = True
         if isinstance(stop, dict) and stop.get("max_virtual_time_seconds") is not None:
             result["max_sim_time_ms"] = 1_000.0 * float(stop["max_virtual_time_seconds"])
         return result
@@ -1042,6 +1056,8 @@ def _goal(config: CoreRecommendationConfig) -> dict[str, Any]:
         "target": target,
         "strict_sla": config.optimization.strict_sla,
     }
+    if config.optimization.pareto_objectives is not None:
+        payload["pareto_objectives"] = list(config.optimization.pareto_objectives)
     if config.optimization.constraints.metrics:
         payload["metric_constraints"] = [c.model_dump(mode="json") for c in config.optimization.constraints.metrics]
     if config.optimization.constraints.min_goodput_rps is not None:
@@ -1094,6 +1110,8 @@ def _candidate_prediction(
                 engine[name] = deepcopy(raw_engine[name])
     if sample.get("speculation") is not None:
         engine["speculation"] = deepcopy(sample["speculation"])
+    if sample.get("tokenization") is not None:
+        engine["tokenization"] = deepcopy(sample["tokenization"])
     if deployment.encoder is not None:
         from .config.epd import encoder_prediction_fields
 
@@ -1166,13 +1184,13 @@ def _candidate_prediction(
             }
             # Per-role roots can differ; preserve them next to the role's timing.
             # A packed snapshot's own root moves with the snapshot, which the
-            # timing already names. A regression or learned model reads no
-            # performance data, so its prediction names no root to relocate.
-            if (
-                resolved["systems_paths"]
-                and resolved["estimation_mode"] not in _FITTED_MODES
-                and packed_systems_root(resolved["estimator_config"]) is None
-            ):
+            # timing already names. Fitted models need only the hardware
+            # definitions the caller selected for deployment.
+            if resolved["estimation_mode"] in _FITTED_MODES:
+                configured = (raw_worker.get("timing") or {}).get("systems_paths")
+                if configured:
+                    timing["systems_paths"] = list(request_systems_paths(configured))
+            elif resolved["systems_paths"] and packed_systems_root(resolved["estimator_config"]) is None:
                 timing["systems_paths"] = list(resolved["systems_paths"])
             timing["database_mode"] = resolved["database_mode"]
             policy = resolved["transfer_policy"]
@@ -1244,6 +1262,7 @@ def _candidate_prediction(
             "scheduler": {
                 "max_batched_tokens": sample[f"{role}_max_num_batched_tokens"],
                 "max_sequences": sample[f"{role}_max_num_seqs"],
+                **({"session_affinity": True} if sample.get("session_affinity") else {}),
                 **{
                     field: sample[field]
                     for field in PREFILL_INTERVAL_FIELDS.values()
@@ -1327,6 +1346,7 @@ def _candidate_traffic(raw: dict[str, Any] | None, sample: dict[str, Any]) -> di
         "sessions_per_second",
         "fraction",
         "speedup",
+        "agentic_lanes",
     ):
         value = load.get(name)
         if isinstance(value, dict):
@@ -1335,9 +1355,12 @@ def _candidate_traffic(raw: dict[str, Any] | None, sample: dict[str, Any]) -> di
                 "requests_per_second": "request_rate",
                 "sessions_per_second": "request_rate",
                 "speedup": "arrival_speedup_ratio",
+                "agentic_lanes": "agentic_lanes",
             }.get(name)
             if internal is not None and sample.get(internal) is not None:
                 load[name] = sample[internal]
             else:
                 raise ValueError(f"candidate did not materialize traffic.load.{name}")
+    if "agentic_lanes_per_rank" in sample:
+        load["agentic_lanes_per_rank"] = sample["agentic_lanes_per_rank"]
     return traffic

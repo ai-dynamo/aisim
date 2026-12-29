@@ -475,7 +475,10 @@ def _backend_policies(
         expected_markers["config.engine_args.attention_config.backend"] = f"AttentionBackendEnum.{native_attention}"
         expected_markers["config.engine_args.attention_config.indexer_kv_dtype"] = "fp8"
     if options.enforce_eager:
-        expected_markers["config.engine_args.enforce_eager"] = "True"
+        eager_marker = (
+            "config.server_args.disable_cuda_graph" if backend == "sglang" else "config.engine_args.enforce_eager"
+        )
+        expected_markers[eager_marker] = "True"
     if moe != "auto":
         extra_cli_args += ["--kernel-config", json.dumps({"moe_backend": moe})]
         expected_markers["config.engine_args.kernel_config.moe_backend"] = moe
@@ -640,6 +643,17 @@ class FPMCollectionPlan(CollectionEvidence):
     runtime_backend_version: str | None = None
     backend_version: str | None = None
     _legacy_runtime_memory_policy_json: str | None = field(default=None, repr=False)
+    _system_spec_json: str | None = field(default=None, repr=False)
+    # A verified resume can bind hardware without rewriting a historical plan's identity.
+    _execution_system_spec_json: str | None = field(default=None, repr=False)
+    # Readiness compares against current admission even when execution keeps a legacy hash.
+    _resume_comparison_plan: FPMCollectionPlan | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def system_spec(self) -> dict[str, Any] | None:
+        """Frozen hardware, or verified execution hardware for a legacy resume."""
+        spec = self._system_spec_json if self._system_spec_json is not None else self._execution_system_spec_json
+        return json.loads(spec) if spec is not None else None
 
     def to_dict(self) -> dict[str, object]:
         prefill_sampling = self.options.prefill_sampling.to_dict()
@@ -735,6 +749,8 @@ class FPMCollectionPlan(CollectionEvidence):
             payload["runtime_backend_version"] = self.runtime_backend_version
         if self.backend_version is not None:
             payload["backend_version"] = self.backend_version
+        if self._system_spec_json is not None:
+            payload["system_spec"] = json.loads(self._system_spec_json)
         return payload
 
 
@@ -1201,27 +1217,14 @@ def _require_sglang_launcher_inputs(
         ("--fpm-cudagraph-mode", options.cudagraph_mode is not None),
         ("--fpm-cudagraph-capture-sizes", options.cudagraph_capture_sizes is not None),
         ("--fpm-max-cudagraph-capture-size", options.max_cudagraph_capture_size is not None),
-        ("--fpm-enforce-eager", options.enforce_eager),
         ("--fpm-decoder-replay", options.decoder_replay),
     ):
         if given:
             raise ValueError(f"{flag} is a vLLM engine setting and is not supported with --backend sglang")
-    # Deviation note (no power window).
-    # What differs: a vLLM plan measures the GPU power of each point by default (--fpm-measure-power, Dynamo's
-    # --benchmark-power-window-s). The launcher has no power window, so an SGLang plan measures none: the
-    # option is off by default for this backend (config.py, FPMCollectionOptions.from_args) and refused here
-    # when it is given.
-    # Direction of the error: none in a table. The rows of an SGLang table carry no power, as those of a vLLM
-    # campaign that was collected with --no-fpm-measure-power.
-    # Why refused and not ignored: a plan that held measure_power would say its rows carry power when they
-    # carry none. Refusing keeps the saved plan true to the rows, and the default command needs no option.
-    # How to retire it: give the launcher a power window that writes the power block the host validates
-    # (native_artifact.py, _validate_power), and drop this refusal. The default stays off.
-    if options.measure_power:
-        raise ValueError(
-            "--fpm-measure-power is not supported with --backend sglang: the launcher has no power window, so an "
-            "SGLang plan measures no power and its rows carry no power_w; leave the option out"
-        )
+    if options.enforce_eager and not options.measure_power:
+        raise ValueError("SGLang FPM eager collection is supported only with --fpm-measure-power")
+    if options.measure_power and (not options.enforce_eager or options.benchmark_points_json is None):
+        raise ValueError("SGLang FPM power requires --fpm-enforce-eager and an explicit points file")
     if options.benchmark_points_json is not None:
         # A points file is read here as the launcher reads it in the pod, and held against the one rule of the
         # launcher's grid that needs no engine: every request of a point is the same, so the totals of a point
@@ -1335,8 +1338,17 @@ def build_collection_plan(
     generator_overrides: dict[str, Any] | None = None,
     runtime_instrumentation=None,
     runtime_launch: dict[str, Any] | None = None,
+    runtime_probe_context: dict[str, Any] | None = None,
     runtime_configuration: str = "collection",
+    system_spec: dict[str, Any] | None = None,
 ) -> FPMCollectionPlan:
+    if runtime_launch is not None and runtime_launch.get("schema_version") == "aisimulate-runtime-probe-launch/v1":
+        if runtime_probe_context is not None:
+            raise ValueError("provide only one accepted runtime probe context")
+        if not isinstance(runtime_launch.get("launch"), dict):
+            raise ValueError("accepted runtime probe context requires launch facts")
+        runtime_probe_context = runtime_launch
+        runtime_launch = runtime_probe_context["launch"]
     if backend not in ("vllm", "sglang"):
         raise ValueError(f"FPM collection supports only backend=vllm and backend=sglang, got {backend!r}")
     collector_config = dict(collector_config or {})
@@ -1359,6 +1371,8 @@ def build_collection_plan(
     ):
         raise ValueError("runtime_backend_version must be a nonempty observed package version")
     profile = load_fpm_profile(fpm_profile) if fpm_profile is not None else None
+    if system_spec is not None and profile is None:
+        raise ValueError("--fpm-system-spec requires --fpm-model-profile")
     if profile is not None:
         if profile.model != model_path:
             raise ValueError(
@@ -1389,7 +1403,8 @@ def build_collection_plan(
         )
     # Freeze resolved warm-up defaults as well as explicit deployment inputs;
     # changing the default must not resume a campaign under its old plan hash.
-    generator_config_sha256 = _canonical_hash(semantic_generator_overrides(generator_overrides or {}))
+    generator_config = semantic_generator_overrides(generator_overrides or {})
+    generator_config_sha256 = _canonical_hash(generator_config)
     capability = resolve_model_capability(
         backend=backend,
         model_path=model_path,
@@ -1408,6 +1423,9 @@ def build_collection_plan(
     if capability.template_id == GENERIC_RUNTIME_TEMPLATE_ID:
         _require_real_prefix_seeding(capability, generator_overrides)
     options = options.resolve_model_execution(capability.architecture)
+    options = options.resolve_prefill_content(
+        backend=backend, is_moe=capability.is_moe, generator_overrides=generator_config
+    )
     execution = execution_identity(
         capability.model_config.payload,
         decoder_replay=options.decoder_replay,
@@ -1420,7 +1438,7 @@ def build_collection_plan(
     # Eager timing and the shared text corpus belong to DeepSeek V4.1 alone. GLM-5.3-Flash also has an execution
     # identity, but its producer requires the runtime's CUDA graph policy and seeds its own tokens.
     eager_required = capability.architecture == "DeepseekV41ForCausalLM"
-    if options.enforce_eager and not eager_required:
+    if options.enforce_eager and not eager_required and backend != "sglang":
         raise ValueError("explicit eager FPM collection is currently qualified only for DeepSeek V4.1")
     # The producer contract of these two models hangs on the execution identity, which comes from the architectures
     # field of config.json. Without it the identity is the legacy one, and the reader would skip the contract.
@@ -1441,7 +1459,17 @@ def build_collection_plan(
         allow_pure_tp=capability.allow_pure_tp,
     )
     if backend == "sglang":
+        if options.measure_power and (
+            runtime_backend_version != "0.5.23"
+            or capability.is_moe
+            or any(topology.total_gpus != 2 or topology.tp != 2 for topology in candidate_topologies)
+        ):
+            raise ValueError("SGLang FPM power requires v0.5.23 and dense TP2/DP1")
         _require_sglang_launcher_cells(is_moe=capability.is_moe, execution=execution, topologies=candidate_topologies)
+        if options.measure_power:
+            # Dense SGLang uses TP alone at runtime. The native SDK still
+            # requires the model-parallel widths in the profile key to agree.
+            candidate_topologies = tuple(replace(topology, moe_tp=topology.tp) for topology in candidate_topologies)
     policy_architecture = (
         "KimiK31ForConditionalGeneration"
         if (capability.model_config.payload.get("architectures") or [])[:1] == ["KimiK31ForConditionalGeneration"]
@@ -1571,6 +1599,27 @@ def build_collection_plan(
             raise ValueError(
                 f"GLM-5.3-Flash collection requires a model revision of 40 lowercase hex characters, got {revision!r}"
             )
+    system_spec_json = None
+    if profile is not None:
+        from aisim_core.sdk.perf_database import load_hardware_spec
+
+        if system_spec is None:
+            system_spec = load_hardware_spec(system)
+        if not isinstance(system_spec, dict):
+            raise ValueError(f"invalid hardware specification for system {system!r}")
+        gpu = system_spec.get("gpu")
+        if not isinstance(gpu, dict) or "mem_capacity" not in gpu:
+            raise ValueError(f"missing gpu.mem_capacity for system {system!r} in hardware roots")
+        if type(gpu["mem_capacity"]) is not int or gpu["mem_capacity"] <= 0:
+            raise ValueError(f"invalid gpu.mem_capacity for system {system!r}")
+        # Freeze an owned copy once, before admission and rendering can see different roots.
+        system_spec = json.loads(json.dumps(system_spec))
+        from aisim.generator.naive import _get_system_config
+
+        count = _get_system_config(system, system_spec=system_spec)["gpus_per_node"]
+        node = system_spec.setdefault("node", {})
+        node["num_gpus_per_node"] = count
+        system_spec_json = json.dumps(system_spec, sort_keys=True, separators=(",", ":"))
     topologies, topology_memory_admission = filter_memory_infeasible_topologies(
         backend=backend,
         model_path=model_path,
@@ -1582,6 +1631,7 @@ def build_collection_plan(
         max_batch_size=options.prefill_sampling.max_batch_size,
         gpu_memory_utilization=options.gpu_memory_utilization,
         worker_type=options.worker_type,
+        system_spec=system_spec,
     )
     weight_quantization = capability.dtype.gemm_quant_mode
     runnable_dtype_pairs = {
@@ -1682,6 +1732,8 @@ def build_collection_plan(
         "cells": [cell.to_dict() for cell in cells],
     }
     profile_json = None
+    if system_spec is not None:
+        canonical["system_spec"] = system_spec
     if profile is not None:
         canonical["fpm_profile"] = profile.model_dump(mode="json")
         profile_json = json.dumps(canonical["fpm_profile"], sort_keys=True, separators=(",", ":"))
@@ -1716,12 +1768,15 @@ def build_collection_plan(
             options=options,
             profile=profile,
             generator_overrides=generator_overrides or {},
+            system_spec=system_spec,
+            probe_context=runtime_probe_context,
         )
         canonical["runtime_observation"] = {
             "manifest": str(bundle.manifest_path),
             "bundle_sha256": bundle.sha256,
             "launch": launch,
             "configuration": runtime_configuration,
+            "probe_context": runtime_probe_context,
         }
         runtime_observation_json = json.dumps(canonical["runtime_observation"], sort_keys=True)
     elif runtime_launch is not None:
@@ -1751,6 +1806,7 @@ def build_collection_plan(
         _runtime_observation_json=runtime_observation_json,
         runtime_backend_version=runtime_backend_version,
         backend_version=backend_version,
+        _system_spec_json=system_spec_json,
     )
 
 

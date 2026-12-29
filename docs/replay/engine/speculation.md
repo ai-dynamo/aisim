@@ -26,7 +26,7 @@ verification round, including draft operations for schemes that model them.
 |---|---|---|---|
 | `engine.speculation` | Unset (off) | Fixed ngram or MTP depth choices | Ngram block or registered-scheme block below. Rejected together with `nextn` or `nextn_accepted`; omit it to disable speculation. |
 | `engine.speculation.kind` | Required | Fixed ngram or MTP depth choices | `ngram` for prompt lookup; registered schemes include `mtp`, `eagle3`, `dflash`, `dspark`, and `draft_model`, subject to model/backend and replay limits below. Only `mtp` supports the scoped G2 composition below. |
-| `engine.speculation.depth.choices` | Required for an MTP depth search | Searched | Unique integers from 0 to 16. Zero disables speculation. |
+| `engine.speculation.depth.choices` | Required for an MTP depth search | Searched | Unique integers from 0 to 16. Zero disables speculation. A fitted snapshot requires a single choice equal to its saved depth. |
 | `engine.speculation.params` | `{}` | Rejected | Scheme-specific cost parameters. The scheme must resolve to 1–16 draft tokens; EAGLE requires a chain. |
 | `engine.speculation.draft_model_path` | Unset | Rejected | Draft checkpoint path or model ID, when required by the scheme. |
 | `engine.speculation.draft_config` | Unset | Rejected | Resolved draft geometry retained with the cost identity. See the [cost configuration](../../perf-model/configuration.md#speculative-decoding-configuration) for checkpoint requirements. |
@@ -37,6 +37,7 @@ verification round, including draft operations for schemes that model them.
 | `engine.speculation.disable_eagle_block_drop` | `false` | Fixed for MTP | Registered schemes only. Prefix-cache hits keep their last matched block; see [prefix caching](#prefix-caching). |
 | `engine.nextn` | `0` (off) | fixed or searched | MTP/EAGLE draft tokens, 0 to 16. `recommend` also takes `{choices: [...]}` or a linear `{range: {min, max, step}}` to [search the depth](#searching-the-draft-depth). For a measured SD-round FPM profile, must equal its recorded draft depth. AFD decode communication also uses the model’s MTP work scale. |
 | `engine.nextn_accepted` | Unset | fixed, or one value per searched depth | Required when `nextn > 0`. Expected accepted **draft** tokens per round, excluding the base token, in `[0, nextn]`. With a searched depth, a table from each positive depth to its value. |
+| `engine.nextn_acceptance_sampling` | `independent` | Rejected | How rounds draw the accepted count from `nextn_accepted`: `independent` (each attention-DP rank samples its own seeded stream) or `trtllm_forced` (TensorRT-LLM's forced acceptance, identical on every rank). `trtllm_forced` requires `backend: trtllm`, `nextn > 0` and `nextn_accepted`, and rejects `engine.speculation` and AFD. See [TensorRT-LLM forced acceptance](#trtllm-forced-acceptance). |
 
 `recommend` retains the fixed flat ngram input and the legacy `nextn` input,
 which is fixed or a [search domain](#searching-the-draft-depth) with one acceptance per depth. [MTP depth choices](../../sweeper/search-space.md#mtp-draft-depth) compare positive depths and an optional depth-zero baseline in one search.
@@ -133,6 +134,13 @@ still selects the regression, then Runner preflight rejects its untrained fit;
 it does not retry OP. Select `estimation_mode: op_level` explicitly for OP
 timing. See
 [engine replay timing](../../perf-model/configuration.md#engine-replay-timing).
+For `recommend` with a fitted vLLM snapshot, set `engine.speculation.depth.choices`
+to a single value equal to the snapshot's draft depth. Use `[0]` and an empty
+`acceptance_rates` list for a snapshot fitted without speculation. For a
+positive depth, `recommend` saves the conditional rates and seed in the
+prediction configuration. To compare depths, run a separate recommendation
+with the matching snapshot at each depth.
+
 An explicit `fpm_learned` artifact trained on MTP-on step captures also accepts
 MTP (`nextn: N` or `kind: mtp` with `depth: N`) through depth 5 on vLLM or
 SGLang workers. Select operation-level timing for MTP depths 6 and 7. The
@@ -303,7 +311,10 @@ TensorRT-LLM (`backend: trtllm`) follows its PyExecutor with one-model MTP:
 - Acceptance follows `nextn_accepted` as above. TensorRT-LLM's forced
   acceptance (`TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=f`) emits
   `1 + floor(f)` tokens, plus one more with probability `frac(f)`: the same
-  distribution with `nextn_accepted: f`; only the random stream differs.
+  distribution with `nextn_accepted: f`. To also reproduce how its draws are
+  correlated across requests and attention-DP ranks, set
+  `nextn_acceptance_sampling: trtllm_forced`; see
+  [TensorRT-LLM forced acceptance](#trtllm-forced-acceptance).
 - A request on a disaggregated decode worker keeps the earlier approximation:
   its first round charges no drafts and may emit `nextn + 1` tokens. An
   activated handoff still waits if an earlier round stopped generation in
@@ -312,6 +323,49 @@ TensorRT-LLM (`backend: trtllm`) follows its PyExecutor with one-model MTP:
 These rules adapt `PyExecutor._prepare_and_schedule_batch`,
 `KVCacheV2Scheduler._try_schedule_generation` and `MTPWorker` in
 [TensorRT-LLM 7a44720abe](https://github.com/NVIDIA/TensorRT-LLM/tree/7a44720abe0f72f78f45a9db4cf95d1d443aec77)
+(Apache-2.0).
+
+<a id="trtllm-forced-acceptance"></a>
+
+#### TensorRT-LLM forced acceptance
+
+Set `nextn_acceptance_sampling: trtllm_forced` to replay a TensorRT-LLM run
+with `TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=f`. Set `nextn` to the MTP
+draft depth and `nextn_accepted` to `f`.
+
+```yaml
+engine:
+  backend: trtllm
+  nextn: 3
+  nextn_accepted: 1.6
+  nextn_acceptance_sampling: trtllm_forced
+```
+
+Every pass with model work increments one counter for the attention-DP group,
+including idle ranks. It starts at zero and survives periods of inactivity.
+Each rank numbers its generation rows in admission order, starting at slot
+zero. Context rows take no slot and emit one token when they finish prefill.
+
+A generation row emits `min(floor(f) + 1, nextn + 1)` tokens. It emits one
+more if there is room in the round and
+`pool[(counter × 6007 + slot × 1009) mod 65536] < frac(f)`. Replay clips the
+result to the remaining output length. Replay fills the float32 pool with
+SplitMix64 using TensorRT-LLM's seed (`0xACCE9D`). TensorRT-LLM uses
+`torch.rand`, so the draws differ from the server's at the same index.
+
+Rows in the same slot across ranks draw together. Replay warns when forced
+acceptance is enabled with attention DP and zero request-path jitter, since
+requests that arrive together can keep ranks in lockstep. Configure the
+serving path's measured spread with
+[`engine.extra_cpu_overhead.jitter_ms`](README.md#extra-cpu-overhead).
+
+Direct replay ranks must encode the forced count as conditional
+`aic_nextn_accept_rates` with leading ones, an optional fraction, and trailing
+zeros. Replay omits CUDA graph warmup, which the server excludes from its
+counter. The rule adapts `_ensure_force_accept_rng_state` and
+`_apply_force_accepted_tokens` in `tensorrt_llm/_torch/speculative/interface.py`
+and the strict-accept kernel in `tensorrt_llm/_torch/speculative/fused_accept.py`
+at [TensorRT-LLM 7a44720abe](https://github.com/NVIDIA/TensorRT-LLM/tree/7a44720abe0f72f78f45a9db4cf95d1d443aec77)
 (Apache-2.0).
 
 These are scheduling/progress semantics, not a new timing estimator: the

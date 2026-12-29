@@ -44,7 +44,15 @@ from tqdm import tqdm
 from ..aiperf_metrics import AIPerfMetric, NoSamplesError, metric_value
 from ..power import POWER_FIELDS, normalize_power_summary
 from ..resources import ResourceLimitError
-from .config import Candidate, OptimizationGoal, OptimizationTarget, SmartSearchConfig
+from .afd_parallel import AFDTopology
+from .config import (
+    TRAFFIC_LOAD_SEARCH_FIELDS,
+    Candidate,
+    OptimizationGoal,
+    OptimizationTarget,
+    SmartSearchConfig,
+    Workload,
+)
 from .deploy import InfeasibleEngineSetting, build_backend_deployment
 from .discovery import resolve_providers
 from .epd import add_encoder_choices, apply_encoder_overlay, language_replay_key, resolve_encoder_catalog
@@ -52,6 +60,7 @@ from .forward_pass_estimator import ForwardPassEstimatorResolver
 from .kv_estimate import resolve_backend_version
 from .kv_load import InfeasibleKVCapacity, check_grouped_window_startup, resolve_kv_load
 from .model_hw import FixedCapacityResolver
+from .parallel_enum import DisaggParallelConfig, ReplicaParallelConfig
 from .provider import (
     SEARCH_SPACE_FRAGMENT_API_VERSION,
     AdapterReplaySpec,
@@ -535,9 +544,20 @@ def _freeze(value: Any) -> Any:
     return ("hashable", type(value).__qualname__, value)
 
 
-def _suggestion_cache_key(suggestion: Suggestion, context: Any) -> Any:
+def _integer_traffic_load(value: Any) -> int:
+    return max(1, round(float(value)))
+
+
+def _suggestion_cache_key(suggestion: Suggestion, context: Any, *, load_integer: bool = False) -> Any:
     """A run-local full-sample key; parallel equality alone is not a cache hit."""
-    return (context, _freeze(suggestion.selection), _freeze(suggestion.parallel_config))
+    selection = suggestion.selection
+    if load_integer and "traffic_load" in selection:
+        try:
+            selection = selection | {"traffic_load": _integer_traffic_load(selection["traffic_load"])}
+        except (TypeError, ValueError, OverflowError):
+            # Keep invalid values distinct and let candidate materialization report the error.
+            pass
+    return (context, _freeze(selection), _freeze(suggestion.parallel_config))
 
 
 def _with_encoder_snapshot(sample, selection, encoder_catalog):
@@ -556,6 +576,42 @@ def _with_encoder_snapshot(sample, selection, encoder_catalog):
     return sample
 
 
+def _candidate_workload(
+    sample: dict[str, Any],
+    selection: Mapping[str, Any],
+    parallel: ReplicaParallelConfig | DisaggParallelConfig | AFDTopology,
+    workload: Workload,
+) -> tuple[dict[str, Any], int | None]:
+    concurrency = workload.concurrency
+    # Replay uses the resolved lane count without the search domain or scaling flag.
+    exclude = {"scale_agentic_lanes_by_attention_dp"}
+    if workload.load_search_field == "agentic_lanes":
+        exclude.update(TRAFFIC_LOAD_SEARCH_FIELDS)
+    payload = workload.model_dump(mode="json", exclude=exclude)
+    if "traffic_load" in selection:
+        value = selection["traffic_load"]
+        load_value = _integer_traffic_load(value) if workload.load_integer else float(value)
+        field = workload.load_search_field
+        if field is None:
+            raise ValueError("traffic_load selection has no load_search_field")
+        payload[field] = load_value
+        sample["traffic_load"] = load_value
+        sample[field] = load_value
+        if field in {"concurrency", "replay_concurrency"}:
+            concurrency = int(load_value)
+    if (lanes := payload["agentic_lanes"]) is not None:
+        if workload.scale_agentic_lanes_by_attention_dp:
+            # Use decode ranks in P/D to match the per-rank concurrency convention.
+            worker = parallel.decode if isinstance(parallel, DisaggParallelConfig) else parallel
+            ranks = worker.a_replica_count if isinstance(worker, AFDTopology) else worker.shape.dp * worker.replicas
+            sample["agentic_lanes_per_rank"] = lanes
+            sample["agentic_lane_ranks"] = ranks
+            lanes *= ranks
+            payload["agentic_lanes"] = lanes
+        sample["agentic_lanes"] = lanes
+    return payload, concurrency
+
+
 def _suggestion_snapshot(suggestion: Suggestion, config: SmartSearchConfig, *, encoder_catalog=None) -> dict[str, Any]:
     """Best-effort JSON snapshot for a candidate rejected before replay."""
 
@@ -565,6 +621,8 @@ def _suggestion_snapshot(suggestion: Suggestion, config: SmartSearchConfig, *, e
             selection=suggestion.selection,
             parallel_config=suggestion.parallel_config,
         )
+        if config.workload.agentic_lanes is not None:
+            _candidate_workload(sample, suggestion.selection, suggestion.parallel_config, config.workload)
     except Exception:
         parallel_config = suggestion.parallel_config
         if is_dataclass(parallel_config) and not isinstance(parallel_config, type):
@@ -601,6 +659,7 @@ def _materialize_one(
             selection=selection,
             parallel_config=parallel_config,
         )
+        workload_payload, concurrency = _candidate_workload(sample, selection, parallel_config, config.workload)
         encoder = None
         if config.search_space.encoder is not None:
             sample = _with_encoder_snapshot(sample, selection, encoder_catalog)
@@ -674,22 +733,6 @@ def _materialize_one(
         sample["backend_version"] = backend_version
         sample["forward_pass_estimators"] = {role: asdict(value) for role, value in forward_pass_estimators.items()}
         check_grouped_window_startup(sample, config.search_space, parallel_config, backend_version)
-        concurrency = config.workload.concurrency
-        workload_payload = config.workload.model_dump(mode="json")
-        if "traffic_load" in selection:
-            load_value: int | float
-            if config.workload.load_integer:
-                load_value = max(1, round(float(selection["traffic_load"])))
-            else:
-                load_value = float(selection["traffic_load"])
-            field = config.workload.load_search_field
-            if field is None:
-                raise ValueError("traffic_load selection has no load_search_field")
-            workload_payload[field] = load_value
-            sample["traffic_load"] = load_value
-            sample[field] = load_value
-            if field in {"concurrency", "replay_concurrency"}:
-                concurrency = int(load_value)
         ratio_value = selection.get("kv_load_ratio")
         if ratio_value is None and config.workload.load_search_field == "kv_load_ratio":
             ratio_value = sample.get("kv_load_ratio")
@@ -1086,6 +1129,24 @@ def _score_prepared(
             runner_metadata=replay_result.metadata,
             report_metrics=report,
         )
+    if (
+        effective_targets.intersection(
+            {OptimizationTarget.TOTAL_THROUGHPUT, OptimizationTarget.TOTAL_THROUGHPUT_PER_GPU}
+        )
+        and "total_throughput_tok_s" not in report
+    ):
+        return _EvalResult(
+            candidate=None,
+            observe_metrics=None,
+            outcome="failed",
+            reason=(
+                "runner contract violation: total-token objective requires "
+                "total_throughput_tok_s; output throughput cannot be used as a fallback"
+            ),
+            reason_category=ReasonCategory.RUNNER_CONTRACT,
+            runner_metadata=replay_result.metadata,
+            report_metrics=report,
+        )
     sample = prepared.sample
     if not is_feasible(int(sample["used_gpus"]), config.search_space.gpu_budget):
         # Over gpu_budget: report as infeasible to the optimizer (observe_infeasible, not
@@ -1352,6 +1413,14 @@ class Sweeper:
         capabilities.require_replay_spec_version(REPLAY_SPEC_API_VERSION)
         # Each candidate's runner check would only mark it failed, so refuse unsupported warmup once here.
         capabilities.require_agentic_warmup_policy(config.workload.agentic_warmup_policy)
+        if (
+            config.workload.agentic_warmup_requests_per_lane is not None
+            and not capabilities.supports_agentic_warmup_requests_per_lane
+        ):
+            raise ValueError("runner does not support agentic_warmup_requests_per_lane")
+        if config.workload.ignore_trace_delays and not capabilities.supports_ignore_trace_delays:
+            raise ValueError("runner does not support ignore_trace_delays")
+        capabilities.require_session_affinity(config.search_space.session_affinity_active())
         encoder_catalog = None
         output_requirements = self._output_requirements
         language_replays: dict[str, _ReplayEvaluation] | None = None
@@ -1450,7 +1519,10 @@ class Sweeper:
 
         # Parallel across worker processes when parallel_evals > 1. Spawn keeps
         # runner runtimes isolated and lets each worker reuse one runner instance.
+        from ..resource_scheduler import WavePool
+
         resource_aware = callable(getattr(runner_factory, "admit_wave", None))
+        wave_pool = WavePool() if resource_aware else None
         use_pool = (
             resource_aware
             or (sweep.parallel_evals > 1 and per_round > 1)
@@ -1490,6 +1562,8 @@ class Sweeper:
             except BaseException:
                 # Do not wait forever for an unrelated hung replay when orchestration,
                 # scoring, observation, or cancellation aborts the sweep.
+                if wave_pool is not None:
+                    wave_pool.close(interrupted=True)
                 _terminate_pool(pool_box[0])
                 pool_box[0] = None
                 if sequential_runner is not None:
@@ -1505,6 +1579,8 @@ class Sweeper:
                 pool_box[0] = None
                 if sequential_runner is not None:
                     sequential_runner.close()
+                if wave_pool is not None:
+                    wave_pool.close()
 
         def _pool_error(detail: str) -> RuntimeError:
             return RuntimeError(
@@ -1570,6 +1646,7 @@ class Sweeper:
                     evaluate=_worker_eval,
                     workers=worker_count,
                     timeout=max_eval_seconds,
+                    pool_state=wave_pool,
                 ):
                     suggestion, prepared = todo[index]
                     if isinstance(result, InterruptedEvaluation):
@@ -1754,16 +1831,21 @@ class Sweeper:
                     "study_id": f"sweeper_{branch.deployment_mode}_{run_nonce}",
                     "objectives": sampler_objectives,
                 }
-                if sweep.max_trials is not None:
+                branch_budget = branch_budgets[branch_index]
+                if branch_budget is not None:
                     sampler_kwargs.update(
                         algorithm=sweep.algorithm,
                         seed=_branch_sampler_seed(sweep.seed, branch.deployment_mode),
                     )
+                    if sampler_factory is make_branch_sampler:
+                        # Fix sampler selection from the initial allocation;
+                        # later budget redistribution does not replace a study.
+                        sampler_kwargs["first_batch_size"] = min(per_round, branch_budget)
                 branch_states.append(
                     _BranchSearchState(
                         branch=branch,
                         sampler=sampler_factory(branch, **sampler_kwargs),
-                        budget=branch_budgets[branch_index],
+                        budget=branch_budget,
                     )
                 )
 
@@ -1860,7 +1942,9 @@ class Sweeper:
                             )
                             continue
 
-                        key = _suggestion_cache_key(suggestion, cache_context)
+                        key = _suggestion_cache_key(
+                            suggestion, cache_context, load_integer=config.workload.load_integer
+                        )
                         cached = replay_cache.get(key)
                         if cached is not None:
                             cached_metrics, cached_reason = cached
@@ -1924,7 +2008,9 @@ class Sweeper:
                         observe_metrics = evaluation.observe_metrics
                         outcome = evaluation.outcome
                         reason = evaluation.reason
-                        key = _suggestion_cache_key(suggestion, cache_context)
+                        key = _suggestion_cache_key(
+                            suggestion, cache_context, load_integer=config.workload.load_integer
+                        )
                         duplicates = duplicates_by_key.get(key, [])
                         if outcome in ("failed", "infeasible", "resource_limited"):
                             if evaluation.reason_category in {
@@ -1992,6 +2078,8 @@ class Sweeper:
 
                 round_no += 1
                 if on_round is not None:
+                    if wave_pool is not None:
+                        wave_pool.close()
                     on_round(round_no, list(candidates))
                 exhausted = getattr(sampler, "exhausted", False)
                 if unique_this_round < round_target or exhausted:

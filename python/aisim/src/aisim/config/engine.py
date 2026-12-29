@@ -14,6 +14,7 @@ import itertools
 import json
 import math
 import operator
+import warnings
 from collections.abc import Mapping
 from functools import partial
 from typing import Annotated, Any, Literal
@@ -23,6 +24,7 @@ from pydantic import (
     BeforeValidator,
     Field,
     PrivateAttr,
+    SerializationInfo,
     StrictBool,
     TypeAdapter,
     field_validator,
@@ -58,6 +60,7 @@ NonNegativeFloat = Annotated[float, Field(strict=True, ge=0, allow_inf_nan=False
 Fraction = Annotated[float, Field(strict=True, gt=0, le=1, allow_inf_nan=False)]
 EngineMode = Literal["aggregated", "disaggregated"]
 Backend = Literal["vllm", "sglang", "trtllm"]
+NextnAcceptanceSampling = Literal["independent", "trtllm_forced"]
 KvBytesPerToken = PositiveInt | Literal["auto"]
 AFDExpertParallel = PositiveInt | Literal["n_f_nodes", "f_gpu_count"]
 
@@ -165,6 +168,13 @@ class PassLaunchConfig(StrictModel):
     eager_queue_fraction: Annotated[float, Field(strict=True, ge=0, lt=1, allow_inf_nan=False)]
 
 
+class AttentionDpBalanceConfig(StrictModel):
+    """TensorRT-LLM attention-DP context-prefill balancing."""
+
+    timeout_iters: PositiveInt = 50
+    batching_wait_iters: NonNegativeInt = 0
+
+
 class SchedulerPredictionConfig(StrictModel):
     chunked_prefill_size: PositiveInt | None = None
     max_batched_tokens: PositiveInt = 8192
@@ -214,6 +224,14 @@ class SchedulerPredictionConfig(StrictModel):
             "With an offloading_v0_32 or simple_cpu_v0_32 CPU tier, a finished load is admitted only after vLLM "
             "(Model Runner V2) polls the connector. With MTP and G2, launch timing requires a recurrent state cache "
             "and disable_eagle_block_drop=true."
+        ),
+    )
+    attention_dp_balance: AttentionDpBalanceConfig | None = Field(
+        default=None,
+        description=(
+            "TensorRT-LLM attention-DP workers only: balance context prefills across attention-DP ranks. "
+            "Unset disables balancing; timeout_iters waits for context work on every rank before admitting it anyway, "
+            "and batching_wait_iters holds full context batches while generation continues."
         ),
     )
 
@@ -1125,16 +1143,43 @@ class TokenizationConfig(StrictModel):
     base_ms: NonNegativeFloat = 0.0
     per_input_token_us: NonNegativeFloat = 0.0
 
+    def replay_payload(self) -> dict[str, int | float] | None:
+        if self.base_ms == 0 and self.per_input_token_us == 0:
+            return None
+        return {
+            "workers": self.workers,
+            "base_ms": self.base_ms,
+            "per_input_token_ms": self.per_input_token_us / 1000.0,
+        }
+
 
 class ExtraCpuOverheadConfig(StrictModel):
-    """Unqueued serving-path CPU time before the engine: HTTP receive and first-chunk work."""
+    """Unqueued serving-path CPU time before the engine: HTTP receive and first-chunk work.
+
+    ``jitter_ms`` adds a uniform per-request spread in ``[0, jitter_ms)`` on top.
+    """
 
     base_ms: NonNegativeFloat = 0.0
     per_input_token_us: NonNegativeFloat = 0.0
+    jitter_ms: NonNegativeFloat = 0.0
 
     @property
     def active(self) -> bool:
-        return bool(self.base_ms or self.per_input_token_us)
+        return bool(self.base_ms or self.per_input_token_us or self.jitter_ms)
+
+    @property
+    def jitter_only(self) -> bool:
+        return self.model_fields_set == {"jitter_ms"}
+
+    @model_serializer(mode="wrap")
+    def _serialize_overhead(self, handler: Any):
+        payload = handler(self)
+        if self.jitter_only:
+            payload.pop("base_ms", None)
+            payload.pop("per_input_token_us", None)
+        elif self.jitter_ms == 0:
+            payload.pop("jitter_ms", None)
+        return payload
 
 
 class DetokenizationConfig(StrictModel):
@@ -1242,6 +1287,9 @@ class EstimatorPolicyConfig(StrictModel):
         # False across saved configuration round trips.
         if "enable_eplb" not in self.model_fields_set:
             payload.pop("enable_eplb", None)
+        # The default keeps saved configurations byte-identical.
+        if payload.get("nextn_acceptance_sampling") == "independent":
+            payload.pop("nextn_acceptance_sampling")
         return payload
 
     @model_validator(mode="after")
@@ -1408,12 +1456,41 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
     strict_provenance: StrictBool | None = None
     context_length: PositiveInt | Literal["max"] = "max"
     speculation: SpeculationConfig | None = None
+    # How MTP rounds draw accepted drafts: per-rank streams, or TensorRT-LLM's
+    # forced acceptance shared by every attention-DP rank.
+    nextn_acceptance_sampling: NextnAcceptanceSampling = "independent"
     workers: WorkersPredictionConfig = Field(default_factory=WorkersPredictionConfig)
     kv_transfer: KvTransferConfig | None = None
     tokenization: TokenizationConfig | None = None
     extra_cpu_overhead: ExtraCpuOverheadConfig | None = None
     detokenization: DetokenizationConfig | None = None
     kv_connector: KvConnectorConfig | None = None
+
+    @model_serializer(mode="wrap")
+    def _preserve_omitted_context_length(self, handler: Any, info: SerializationInfo):
+        payload = super()._preserve_omitted_eplb(handler)
+        # A fixed AFD workload distinguishes omission from an explicit "max".
+        # Serializing the default must not turn it into a full-window reservation.
+        if has_afd(self.workers):
+            if "context_length" not in self.model_fields_set:
+                payload.pop("context_length", None)
+            elif (
+                info.exclude_defaults
+                and self.context_length == "max"
+                and (info.include is None or "context_length" in info.include or "__all__" in info.include)
+                and (
+                    info.exclude is None
+                    or (
+                        info.exclude.get("context_length", info.exclude.get("__all__")) not in (True, ...)
+                        if isinstance(info.exclude, Mapping)
+                        else "context_length" not in info.exclude and "__all__" not in info.exclude
+                    )
+                )
+            ):
+                # Here the schema default is an authored reservation policy.
+                # Compact dumps must not turn explicit "max" into omission.
+                payload["context_length"] = self.context_length
+        return payload
 
     @field_validator("model", "hardware")
     @classmethod
@@ -1463,6 +1540,8 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
                 "engine.tokenization, engine.extra_cpu_overhead and SGLang frontend stages all price "
                 "request-path CPU time; use one"
             )
+        if self.nextn_acceptance_sampling == "trtllm_forced" and has_afd(self.workers):
+            raise ValueError("nextn_acceptance_sampling=trtllm_forced is unsupported for AFD")
         _validate_afd_workers(self)
         _validate_worker_roles(modes={self.mode}, workers=self.workers, has_transfer=self.kv_transfer is not None)
         _validate_decode_radix_cache(
@@ -1479,6 +1558,7 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
         _validate_prediction_launch(self)
         _validate_prediction_host(self)
         _validate_speculation(self, modes={self.mode}, backends={self.backend})
+        _validate_nextn_acceptance_sampling(self)
         return self
 
 
@@ -1559,10 +1639,23 @@ class PrefillIntervalSearch(StrictModel):
     prefill_decode_interval: NonNegativeInt | Choices[NonNegativeInt] | None = None
 
 
+def _omit_unpinned_sessions(self, handler):
+    # False is the replay default: saved configs and fingerprints keep their shape without the pin. No return
+    # annotation: the serialization JSON schema then stays the typed model schema.
+    payload = handler(self)
+    if payload.get("session_affinity") is False:
+        payload.pop("session_affinity")
+    return payload
+
+
 class SchedulerRecommendationConfig(PrefillIntervalSearch):
+    # Not searched: every candidate replays with the same session placement. Disaggregated roles must match.
+    session_affinity: StrictBool = False
     chunked_prefill_size: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
     max_batched_tokens: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
     max_sequences: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
+
+    _omit_unpinned = model_serializer(mode="wrap")(_omit_unpinned_sessions)
 
     @field_validator("chunked_prefill_size")
     @classmethod
@@ -1666,6 +1759,15 @@ class AFDWorkerRecommendationConfig(AFDWorkerPredictionConfig):
     scheduler: SchedulerRecommendationConfig | None = None
     kv_cache: KvCacheRecommendationConfig | None = None
 
+    @field_validator("scheduler")
+    @classmethod
+    def _unpinned_scheduler_is_no_scheduler(cls, value):
+        # After strict validation: a block that only states the default (session_affinity: false) serializes as no
+        # block, as before the field existed. An authored {} keeps its historical form.
+        if value is not None and value.model_fields_set == {"session_affinity"} and value.session_affinity is False:
+            return None
+        return value
+
 
 class EncoderRecommendationConfig(StrictModel):
     """Finite encoder domains; scalar values pin a single choice."""
@@ -1730,6 +1832,7 @@ class EngineRecommendationConfig(EstimatorPolicyConfig):
     # A domain makes the draft depth a search dimension. Depth 0 is a candidate without speculative decoding.
     nextn: DraftDepth | Choices[DraftDepth] | IntegerRange = 0
     nextn_accepted: NonNegativeFloat | AcceptedByDraftDepth | None = None
+    tokenization: TokenizationConfig | None = None
     speculation: NgramSpeculationConfig | MtpDepthSearch | None = None
     workers: WorkersRecommendationConfig = Field(default_factory=WorkersRecommendationConfig)
     kv_transfer: KvTransferConfig | None = None
@@ -1764,6 +1867,7 @@ class EngineRecommendationConfig(EstimatorPolicyConfig):
             raise ValueError("workers.aggregated.context_length must be set as engine.context_length")
         _validate_worker_hardware(modes=modes, workers=self.workers)
         _validate_afd_workers(self)
+        _validate_session_affinity(self.workers, modes)
         _validate_worker_roles(modes=modes, workers=self.workers, has_transfer=self.kv_transfer is not None)
         backends = set(self.backend.choices) if isinstance(self.backend, Choices) else {self.backend}
         if isinstance(self.backend_version, dict):
@@ -2315,6 +2419,27 @@ def _validate_speculation(engine, *, modes: set[str], backends: set[str]) -> Non
             raise ValueError(f"{kind} speculation requires default timing to preserve draft costs")
 
 
+def _validate_nextn_acceptance_sampling(engine: EnginePredictionConfig) -> None:
+    """TensorRT-LLM forced acceptance replays TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS = nextn_accepted."""
+    if engine.nextn_acceptance_sampling == "independent":
+        return
+    if engine.backend != "trtllm":
+        raise ValueError("nextn_acceptance_sampling=trtllm_forced requires backend=trtllm")
+    if engine.speculation is not None:
+        raise ValueError("nextn_acceptance_sampling=trtllm_forced requires nextn and nextn_accepted, not speculation")
+    if not engine.nextn or engine.nextn_accepted is None:
+        raise ValueError("nextn_acceptance_sampling=trtllm_forced requires nextn > 0 and nextn_accepted")
+    if (engine.extra_cpu_overhead is None or engine.extra_cpu_overhead.jitter_ms == 0) and any(
+        worker is not None and not is_afd_worker(worker) and worker.parallelism.attention_data > 1
+        for worker in (engine.workers.aggregated, engine.workers.decode)
+    ):
+        warnings.warn(
+            "TensorRT-LLM forced acceptance with attention DP and zero request-path jitter can keep ranks "
+            "in lockstep. Set engine.extra_cpu_overhead.jitter_ms to the serving path's measured spread.",
+            stacklevel=3,
+        )
+
+
 def _validate_worker_hardware(*, modes: set[str], workers) -> None:
     for role in ("aggregated", "prefill", "decode"):
         worker = getattr(workers, role)
@@ -2352,6 +2477,7 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             ("chunked_prefill_size", "sglang", None),
             ("scheduler_select_time_ms", "sglang", 0.0),
             ("launch", "vllm", None),
+            ("attention_dp_balance", "trtllm", None),
         ):
             if engine.backend != backend and getattr(worker.scheduler, field) != default:
                 raise ValueError(f"workers.{role}.scheduler.{field} is supported only for backend={backend}")
@@ -2365,6 +2491,8 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             and worker.host_loop
         ):
             raise ValueError(f"workers.{role}.scheduler.scheduler_select_time_ms requires host_loop=false")
+        if worker.scheduler.attention_dp_balance is not None and role != "aggregated":
+            raise ValueError(f"workers.{role}.scheduler.attention_dp_balance is supported only for aggregated workers")
         if worker.scheduler.load_balance_method == "trtllm_adp" and (
             engine.backend != "trtllm" or role != "aggregated"
         ):
@@ -2380,18 +2508,7 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
                     f"workers.{role}.scheduler.load_balance_method is supported only for aggregated workers "
                     "and the disaggregated decode role"
                 )
-    # One placement setting pins both pools, so the two roles cannot disagree.
-    # An AFD role has no such field and counts as unset.
-    pinned = {
-        not is_afd_worker(worker) and worker.scheduler.session_affinity
-        for role in ("prefill", "decode")
-        if (worker := getattr(engine.workers, role)) is not None
-    }
-    if len(pinned) > 1:
-        raise ValueError(
-            "workers.prefill.scheduler.session_affinity and workers.decode.scheduler.session_affinity must match: "
-            "disaggregated replay pins a session in both pools"
-        )
+    _validate_session_affinity(engine.workers, {engine.mode})
 
 
 def _validate_prediction_launch(engine: EnginePredictionConfig) -> None:
@@ -2489,6 +2606,34 @@ def _validate_prediction_host(engine: EnginePredictionConfig) -> None:
                 f"workers.{role}.host_loop and workers.{role}.vision are supported only for backend=sglang"
             )
         require_native_vl_parallelism(worker)
+
+
+def session_affinity_pinned(engine) -> bool:
+    """Whether a worker of a selected topology pins sessions (prediction or recommendation engine)."""
+    modes = set(engine.mode.choices) if isinstance(engine.mode, Choices) else {engine.mode}
+    roles = (("aggregated",) if "aggregated" in modes else ()) + (
+        ("prefill", "decode") if "disaggregated" in modes else ()
+    )
+    return any(
+        getattr(getattr(getattr(engine.workers, role), "scheduler", None), "session_affinity", False) for role in roles
+    )
+
+
+def _validate_session_affinity(workers, modes: set[str]) -> None:
+    """AFD replay places sessions without a pin, and one pin covers both pools of a disaggregated pair."""
+    pinned = {}
+    for role in ("aggregated", "prefill", "decode"):
+        worker = getattr(workers, role)
+        if worker is None:
+            continue
+        pinned[role] = worker.scheduler is not None and worker.scheduler.session_affinity
+        if pinned[role] and is_afd_worker(worker):
+            raise ValueError(f"workers.{role}.scheduler.session_affinity is not supported for AFD")
+    if "disaggregated" in modes and pinned.get("prefill", False) != pinned.get("decode", False):
+        raise ValueError(
+            "workers.prefill.scheduler.session_affinity and workers.decode.scheduler.session_affinity must match: "
+            "one setting pins both pools"
+        )
 
 
 def _validate_afd_workers(engine) -> None:
