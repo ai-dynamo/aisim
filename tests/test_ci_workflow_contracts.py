@@ -4113,7 +4113,11 @@ def test_release_artifact_handoffs_cannot_mix_versions():
         assert download["with"]["name"] == wheel
     assert wheel == "fpe-release-wheel-${{ inputs.release }}"
     upload = jobs["generate"]["steps"][-1]["with"]["name"]
-    pattern = next(s["with"]["pattern"] for s in jobs["qualify"]["steps"] if "pattern" in s.get("with", {}))
+    download = next(s["with"] for s in jobs["qualify"]["steps"] if "pattern" in s.get("with", {}))
+    assert download["skip-decompress"] == "true"
+    assert download["path"] == "fpe-release-results"
+    assert "run_release_fpe.py package --report-archives" in _run_commands(jobs["qualify"])
+    pattern = download["pattern"]
     versions = ["0.12.0", "0.13.0", "0.13.0-rc1", "0.13.0--preview"]
     for selected in versions:
         selected_pattern = pattern.replace("${{ inputs.release }}", selected)
