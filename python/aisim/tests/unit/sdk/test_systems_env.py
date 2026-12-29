@@ -373,6 +373,111 @@ def test_prediction_compiler_preserves_literal_default(monkeypatch, tmp_path, co
     assert nested_replay.metrics["mean_e2e_latency_ms"] == baseline.metrics["mean_e2e_latency_ms"]
 
 
+def test_packed_snapshot_replay_does_not_compose_the_default_dataset(monkeypatch, tmp_path):
+    """A packed snapshot owns its tables, so a retained ``default`` token must not compose the release dataset.
+
+    An unpacked snapshot still reads the external root, so the same token expands.
+    """
+    import copy
+    from dataclasses import replace
+
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.config import CorePredictionConfig
+    from aisim.runner import EngineReplayRunnerFactory, _materialize_engine_role
+    from aisim_core.data import default_systems
+    from aisim_core.data.ensure import MissingDataError
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    systems = tmp_path / "default-systems"
+    systems.mkdir()
+    (systems / f"{SYSTEM}.yaml").write_bytes((PACKAGED_SYSTEMS_DIR / f"{SYSTEM}.yaml").read_bytes())
+    (systems / "query_versions.yaml").write_text("schema_version: 1\ndefaults:\n  vllm: {current: '0.32.0'}\n")
+    (systems / f"data/{SYSTEM}/gemm/{BACKEND}/0.32.0").mkdir(parents=True)
+    root = str(systems)
+    calls: list[str] = []
+
+    def _local_default() -> str:
+        calls.append("expand")
+        return root
+
+    def _cold_default() -> str:
+        calls.append("cold")
+        raise MissingDataError("cold offline default dataset")
+
+    monkeypatch.setattr(default_systems, "default_systems_path", _local_default)
+    monkeypatch.setattr(default_systems, "resolved_default_systems_path", lambda: root)
+    for name in ("AISIM_DATASET", "AISIM_DATA_LOCAL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "data-cache"))
+    model_path = Path(__file__).resolve().parents[5] / "tests/e2e/configs/unified_cli/fixtures/tiny-model"
+    config = CorePredictionConfig.model_validate(
+        {
+            "engine": {
+                "model": str(model_path),
+                "hardware": SYSTEM,
+                "backend": BACKEND,
+                "backend_version": "0.32.0",
+                "context_length": 1024,
+                "database_mode": "SOL",
+                "estimation_mode": "op_level",
+                "systems_paths": ["default"],
+                "workers": {"aggregated": {"kv_cache": {"capacity": {"type": "fixed", "blocks": 128}}}},
+            },
+            "traffic": {
+                "source": {"type": "synthetic", "input_tokens": 8, "output_tokens": 2},
+                "load": {"type": "concurrency", "concurrency": 1},
+                "stop": {"requests": 1},
+            },
+        }
+    )
+    spec = prediction_to_replay_spec(config)
+    deployment = spec.backend_deployment
+    materialized = _materialize_engine_role(
+        BACKEND, deployment.backend_version, {}, deployment.agg_engine_args, "aggregated"
+    )
+    timing = materialized["rank"]["timing_model"]["config"]
+    assert timing["systems_paths"] == [root]
+    built = RustForwardPassPerfModel.best_available(timing)
+    packed = built.save_state_snapshot(tmp_path / "packed", include_perf_db=True)
+    unpacked = built.save_state_snapshot(tmp_path / "unpacked", include_perf_db=False)
+    assert packed["systems_paths"] == [os.path.abspath(tmp_path / "packed" / "perf_db" / "systems")]
+
+    def _replay_rank(saved: dict) -> dict:
+        args = {key: copy.deepcopy(materialized[key]) for key in ("rank", "dp_size", "tensor_parallel_size")}
+        config = copy.deepcopy(saved)
+        config["systems_paths"] = ["default"]
+        args["rank"]["timing_model"]["config"] = config
+        return args
+
+    calls.clear()
+    monkeypatch.setattr(default_systems, "default_systems_path", _cold_default)
+    monkeypatch.setattr(default_systems, "resolved_default_systems_path", lambda: None)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cold-cache"))
+    monkeypatch.setenv(SYSTEMS_PATH_ENV, str(tmp_path / "env-current"))
+    monkeypatch.setenv(DEPRECATED_SYSTEMS_PATH_ENV, str(tmp_path / "env-legacy"))
+    packed_args = _replay_rank(packed)
+    packed_resolved = _materialize_engine_role(BACKEND, deployment.backend_version, {}, packed_args, "aggregated")
+    assert packed_resolved["rank"]["timing_model"]["config"]["systems_paths"] == ["default"]
+    assert calls == []
+    packed_spec = replace(spec, backend_deployment=replace(deployment, agg_engine_args=packed_args))
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        packed_replay = runner.run(packed_spec)
+    finally:
+        runner.close()
+    assert packed_replay.metrics["completed_requests"] == 1
+    assert calls == []
+
+    calls.clear()
+    monkeypatch.setattr(default_systems, "default_systems_path", _local_default)
+    monkeypatch.setattr(default_systems, "resolved_default_systems_path", lambda: root)
+    unpacked_args = _replay_rank(unpacked)
+    unpacked_resolved = _materialize_engine_role(BACKEND, deployment.backend_version, {}, unpacked_args, "aggregated")
+    assert unpacked_resolved["rank"]["timing_model"]["config"]["systems_paths"] == [root]
+    assert calls == ["expand"]
+
+
 @pytest.mark.parametrize("reader", ["forward-pass roots", "deployment roots", "data tools"])
 def test_without_either_name_each_reader_uses_the_default_root(reader):
     with _warnings() as caught:
