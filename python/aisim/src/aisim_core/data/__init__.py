@@ -19,6 +19,7 @@ import pyarrow.parquet as pq
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationInfo, field_validator
 
 from aisim_core.data.fpm_layout import OTHER_CATEGORY_PREFIXES, PHYSICAL_PREFIX, storage_path
+from aisim_core.data.op_schema import OP_TABLE_SCHEMA_ID, check_power_columns
 
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Category = Literal["op-latency", "fpm", "e2e", "eval", "systems", "host-cost"]
@@ -284,6 +285,11 @@ def _verify(root: Path, artifact: Artifact, *, data: bytes | None = None) -> Pat
         or pq.ParquetFile(path if data is None else pa.BufferReader(data)).metadata.num_rows != artifact.rows
     ):
         raise ValueError(f"Parquet row count mismatch: {artifact.path}")
+    if artifact.format == "parquet" and artifact.artifact_schema == OP_TABLE_SCHEMA_ID:
+        try:
+            check_power_columns(pq.ParquetFile(path))
+        except ValueError as exc:
+            raise ValueError(f"{exc}: {artifact.path}") from exc
     return path
 
 

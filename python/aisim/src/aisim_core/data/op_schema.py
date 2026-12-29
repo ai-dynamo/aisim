@@ -15,7 +15,9 @@ import hashlib
 from pathlib import Path
 
 import pyarrow as pa
-from pydantic import BaseModel, ConfigDict
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
+from pydantic import BaseModel, ConfigDict, Field
 
 OP_TABLE_SCHEMA_ID = "aisim-op-latency/v1"
 OP_REUSE_MANIFEST_SCHEMA_ID = "aisim-op-reuse-manifest/v1"
@@ -41,6 +43,21 @@ class OpLatencyRow(BaseModel):
 
     model_config = ConfigDict(extra="allow", populate_by_name=True)
     kernel_source: str
+    # Each column may be omitted independently. A present column is non-null DOUBLE; 0.0 means unavailable.
+    power: float = Field(
+        default=0.0,
+        strict=True,
+        ge=0,
+        allow_inf_nan=False,
+        description="Mean GPU power over the timing window in watts; 0.0 when unavailable.",
+    )
+    power_limit: float = Field(
+        default=0.0,
+        strict=True,
+        ge=0,
+        allow_inf_nan=False,
+        description="GPU power management limit in watts; 0.0 when unavailable.",
+    )
 
 
 class OpReuseManifestRow(_OpRow):
@@ -149,3 +166,24 @@ def table_content_sha256(table: pa.Table) -> str:
     with pa.ipc.new_stream(sink, table.schema) as writer:
         writer.write_table(table)
     return hashlib.sha256(sink.getvalue().to_pybytes()).hexdigest()
+
+
+OP_POWER_COLUMNS = ("power", "power_limit")
+
+
+def check_power_columns(parquet: pq.ParquetFile) -> None:
+    """Raise ``ValueError`` when an op table's optional power columns break the ``aisim-op-latency/v1`` contract.
+
+    Absent columns are fine. A present one must be Parquet DOUBLE with no nulls and only finite values >= 0
+    (``0.0`` marks an unavailable measurement).
+    """
+    names = set(parquet.schema_arrow.names)
+    for name in OP_POWER_COLUMNS:
+        if name not in names:
+            continue
+        if not pa.types.is_float64(parquet.schema_arrow.field(name).type):
+            raise ValueError(f"op table column {name} must be a Parquet DOUBLE")
+        column = parquet.read(columns=[name]).column(name)
+        valid = pc.and_(pc.is_finite(column), pc.greater_equal(column, 0))
+        if column.null_count or not pc.all(valid, min_count=0).as_py():
+            raise ValueError(f"op table column {name} must hold finite values >= 0 and no nulls (0.0 = unavailable)")

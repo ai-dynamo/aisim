@@ -715,6 +715,31 @@ def test_validate_reports_corruption_and_names(run, tmp_path):
     assert status == 1 and report["ok"] is False and {"names", "dataset"} <= checks
 
 
+@pytest.mark.parametrize("name", ["power", "power_limit"])
+def test_validate_op_power_allows_empty_columns_but_not_null_cells(run, tmp_path, name):
+    from aisim_core.data.op_schema import OP_TABLE_SCHEMA_ID
+
+    document = json.loads(run.files["data/op-latency/h200_sxm/manifest.json"])
+    manifest = tmp_path / "manifest.json"
+    path = tmp_path / "ops.parquet"
+    for values in ([], [0.0], [None]):
+        table = pa.table(
+            {"kernel_source": pa.array(["x"] * len(values), pa.string()), name: pa.array(values, pa.float64())}
+        )
+        write_parquet(table, path, OP_TABLE_SCHEMA_ID)
+        document["artifacts"] = [
+            _artifact_json("a", path.name, path.read_bytes(), rows=len(table), schema=OP_TABLE_SCHEMA_ID)
+        ]
+        manifest.write_text(json.dumps(document))
+        status, out, _ = run("data", "validate", str(manifest))
+        report = json.loads(out)
+        if values == [None]:
+            assert status == 1 and not report["ok"]
+            assert "no nulls" in report["findings"][0]["message"]
+        else:
+            assert status == 0 and report["ok"], report
+
+
 def test_validate_checks_uncataloged_manifest_when_catalog_present(run, tmp_path):
     root = tmp_path / "ds"
     _write_dataset(root, run.files)
@@ -902,7 +927,7 @@ def test_validate_usage_errors(run, tmp_path):
     assert run("data", "validate", str(tmp_path / "missing"))[0] == 2
 
 
-def test_validate_entry_check_extension_point(run, tmp_path):
+def test_validate_entry_check_extension_point(run, tmp_path, monkeypatch):
     from aisim import data_validate
 
     root = tmp_path / "ds"
@@ -913,11 +938,9 @@ def test_validate_entry_check_extension_point(run, tmp_path):
         seen.append(path)
         return [{"check": "extra", "path": path, "message": "nope"}]
 
+    monkeypatch.setitem(data_validate.ENTRY_CHECKS, "op-latency", [])
     data_validate.register_entry_check("op-latency", check)
-    try:
-        status, out, _ = run("data", "validate", str(root))
-    finally:
-        data_validate.ENTRY_CHECKS.clear()
+    status, out, _ = run("data", "validate", str(root))
     assert status == 1 and len(seen) == 2 and {f["check"] for f in json.loads(out)["findings"]} == {"extra"}
 
 
