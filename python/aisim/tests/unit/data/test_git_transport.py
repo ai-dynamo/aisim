@@ -414,7 +414,7 @@ def test_the_scratch_repository_is_removed_with_the_transport(hub):
     transport = GitTransport(token=False, endpoint=hub.endpoint)
     _read(transport, sha, "data/a/one.parquet")
     mirror = next(iter(transport._mirrors.values()))
-    root, reader = mirror.root, mirror._readers[0]
+    root, reader = mirror.root, mirror._readers[False]
     assert root.is_dir() and reader.poll() is None
 
     del transport, mirror

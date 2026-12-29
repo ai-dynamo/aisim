@@ -129,8 +129,8 @@ def _chunks(data: bytes) -> Iterator[bytes]:
         yield data[start : start + _CHUNK]
 
 
-def _dispose(root: str, readers: list[subprocess.Popen], held: list) -> None:
-    for reader in readers:
+def _dispose(root: str, readers: dict[bool, subprocess.Popen], held: list) -> None:
+    for reader in readers.values():
         try:
             reader.kill()
             reader.wait(timeout=10)
@@ -172,7 +172,7 @@ class _Mirror:
         self._env = dict(env)
         _sweep(Path(tempfile.gettempdir()))
         self.root = Path(tempfile.mkdtemp(prefix=_SCRATCH_PREFIX))
-        self._readers: list[subprocess.Popen] = []
+        self._readers: dict[bool, subprocess.Popen] = {}  # body reader and header-only size reader
         self._held: list = []
         self._finalizer = weakref.finalize(self, _dispose, str(self.root), self._readers, self._held)
         if fcntl is not None:
@@ -229,13 +229,22 @@ class _Mirror:
             self.git("fetch", "--quiet", "--depth=1", "--no-tags", "origin", f"+{sha}:refs/aisim/{sha}")
             self._commits.add(sha)
 
-    def blob(self, sha: str, path: str) -> bytes | None:
+    def blob(self, sha: str, path: str, *, max_bytes: int | None = None) -> bytes | None:
         """Bytes of ``path`` at ``sha`` as git stores them (an LFS file is its pointer); ``None`` if absent."""
+        return self._query(sha, path, max_bytes=max_bytes)
+
+    def blob_size(self, sha: str, path: str) -> int | None:
+        """Size from the object header, without reading a body (an LFS file reports its pointer's size)."""
+        return self._query(sha, path, size_only=True)
+
+    def _query(
+        self, sha: str, path: str, *, size_only: bool = False, max_bytes: int | None = None
+    ) -> bytes | int | None:
         if not _plain(path):
             raise _UnsupportedPathError("git cannot read this path from a commit")
         with self._reading:
             try:
-                reader = self._reader()
+                reader = self._reader(size_only=size_only)
                 reader.stdin.write(f"{sha}:{path}\n".encode())
                 reader.stdin.flush()
                 header = reader.stdout.readline()
@@ -244,15 +253,25 @@ class _Mirror:
                 if header.endswith(b" missing\n"):
                     return None
                 _, kind, size = header.rsplit(b" ", 2)
-                data = reader.stdout.read(int(size))
+                size = int(size)
+                if kind != b"blob":
+                    if not size_only:
+                        self._stop_reader()
+                    return None
+                if size_only:
+                    return size
+                if max_bytes is not None and size > max_bytes:
+                    self._stop_reader()  # do not drain the rejected body; the next request starts a fresh pipe
+                    raise IntegrityError(path, f"metadata is {size} bytes, over the {max_bytes}-byte cap")
+                data = reader.stdout.read(size)
                 reader.stdout.read(1)  # the line feed that ends every object
             except (OSError, ValueError) as exc:
                 self._stop_reader()  # the pipe is out of step: the next call starts a new process
                 raise _GitError(f"git cat-file failed: {exc}") from exc
-        return data if kind == b"blob" else None
+        return data
 
     def _stop_reader(self) -> None:
-        for reader in self._readers:
+        for reader in self._readers.values():
             try:
                 reader.kill()
                 reader.wait(timeout=10)
@@ -260,13 +279,12 @@ class _Mirror:
                 pass
         self._readers.clear()
 
-    def _reader(self) -> subprocess.Popen:
-        if self._readers and self._readers[0].poll() is None:
-            return self._readers[0]
-        self._stop_reader()
+    def _reader(self, *, size_only: bool = False) -> subprocess.Popen:
+        if size_only in self._readers and self._readers[size_only].poll() is None:
+            return self._readers[size_only]
         try:
             reader = subprocess.Popen(
-                self._command("cat-file", "--batch"),
+                self._command("cat-file", "--batch-check" if size_only else "--batch"),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -274,7 +292,7 @@ class _Mirror:
             )
         except OSError as exc:
             raise _GitError(f"cannot start git: {exc}") from exc
-        self._readers.append(reader)
+        self._readers[size_only] = reader
         return reader
 
     def object_path(self, oid: str) -> Path:
@@ -378,7 +396,11 @@ class GitTransport:
             if not self._has_commit(repo, sha):
                 return None
             try:
-                blob = self._blob(repo, sha, path)
+                size = self._mirror(repo).blob_size(sha, path)
+                if size is None or size > _POINTER_MAX_BYTES:
+                    return size
+                # Only small objects can be LFS pointers. Never read a large ordinary blob to measure it.
+                blob = self._blob(repo, sha, path, max_bytes=_POINTER_MAX_BYTES)
             except _UnsupportedPathError:
                 pass  # only the fallback can tell
             except _GitError as exc:
@@ -387,14 +409,18 @@ class GitTransport:
                 return None  # not in the commit: opening the file reports it
             else:
                 pointer = _pointer(blob)
-                return len(blob) if pointer is None else pointer[1]
+                return size if pointer is None else pointer[1]
         probe = getattr(self._fallback, "file_size", None)
         return None if probe is None else probe(repo, sha, path)
 
-    def open_file(self, repo: str, sha: str, path: str) -> Iterator[bytes]:
+    def open_metadata(self, repo: str, sha: str, path: str, *, max_bytes: int) -> Iterator[bytes]:
+        """Refuse oversized metadata at its object header, before buffering a Git blob or fetching LFS bytes."""
+        return self.open_file(repo, sha, path, max_bytes=max_bytes)
+
+    def open_file(self, repo: str, sha: str, path: str, *, max_bytes: int | None = None) -> Iterator[bytes]:
         if self._failure is None:
             try:
-                source = self._read(repo, sha, path)
+                source = self._read(repo, sha, path, max_bytes=max_bytes)
             except _UnsupportedPathError as exc:
                 if self._fallback is None:
                     raise TransferError(f"{path}: {exc}") from exc
@@ -425,6 +451,9 @@ class GitTransport:
             for path in paths:
                 if not (_INCLUDE_SAFE.fullmatch(path) and _plain(path)):
                     continue
+                size = mirror.blob_size(sha, path)
+                if size is None or size > _POINTER_MAX_BYTES:
+                    continue  # only LFS pointers need a bulk transfer; never buffer ordinary artifact bodies
                 blob = mirror.blob(sha, path)
                 pointer = None if blob is None else _pointer(blob)
                 if pointer is not None:
@@ -436,23 +465,27 @@ class GitTransport:
 
     # ------------------------------------------------------------------ git
 
-    def _blob(self, repo: str, sha: str, path: str) -> bytes:
+    def _blob(self, repo: str, sha: str, path: str, *, max_bytes: int | None = None) -> bytes:
         mirror = self._mirror(repo)
         mirror.ensure_commit(sha)
-        blob = mirror.blob(sha, path)
+        blob = mirror.blob(sha, path, max_bytes=max_bytes)
         if blob is None:
             raise TransferError(f"{path}: not in {repo}@{sha}")
         return blob
 
-    def _read(self, repo: str, sha: str, path: str) -> bytes | Path:
+    def _read(self, repo: str, sha: str, path: str, *, max_bytes: int | None = None) -> bytes | Path:
         """The bytes of a small file, or the local path of a downloaded LFS file."""
-        blob = self._blob(repo, sha, path)
+        if path == DATASET_INDEX_PATH:
+            max_bytes = _METADATA_CAP_BYTES if max_bytes is None else min(max_bytes, _METADATA_CAP_BYTES)
+        # A small metadata payload can have a larger LFS pointer. Inspect at most that fixed overhead first.
+        blob_limit = None if max_bytes is None else max(max_bytes, _POINTER_MAX_BYTES)
+        blob = self._blob(repo, sha, path, max_bytes=blob_limit)
         pointer = _pointer(blob)
+        size = len(blob) if pointer is None else pointer[1]
+        if max_bytes is not None and size > max_bytes:
+            raise IntegrityError(path, f"metadata is {size} bytes, over the {max_bytes}-byte cap")
         if pointer is None:
             return blob
-        # The root catalog has no declared size. A cold size probe cannot see its pointer until the pack arrives.
-        if path == DATASET_INDEX_PATH and pointer[1] > _METADATA_CAP_BYTES:
-            raise IntegrityError(path, f"metadata is {pointer[1]} bytes, over the {_METADATA_CAP_BYTES}-byte cap")
         mirror = self._mirror(repo)
         if not mirror.has_object(*pointer):
             if not _INCLUDE_SAFE.fullmatch(path):

@@ -70,6 +70,9 @@ class _AliasTransport:
     def open_file(self, repo, sha, path):
         return self.transport.open_file(repo, sha, self.reference.path(path))
 
+    def open_metadata(self, repo, sha, path, *, max_bytes):
+        return _open_metadata(self.transport, repo, sha, self.reference.path(path), max_bytes)
+
     def file_size(self, repo, sha, path):
         probe = getattr(self.transport, "file_size", None)
         return None if probe is None else probe(repo, sha, self.reference.path(path))
@@ -184,6 +187,9 @@ class Transport(Protocol):
         Bulk transports that cannot read a single file in isolation supply ``metadata_transport(repo, sha)``
         for bounded planning. Only the original transport is used for the accepted artifact selection.
 
+        A transport that buffers files before yielding may offer ``open_metadata(repo, sha, path, *, max_bytes)``
+        to reject oversized metadata before buffering its body. Artifact reads still use ``open_file``.
+
         A transport that can move many files at once may offer ``prefetch(repo, sha, paths) -> None``. A caller
         about to open several files names them through :func:`prefetch` first; ``open_file`` must work without it.
         """
@@ -192,6 +198,11 @@ class Transport(Protocol):
 def _metadata_transport(transport: Transport, repo: str, sha: str) -> Transport:
     hook = getattr(transport, "metadata_transport", None)
     return transport if hook is None else hook(repo, sha)
+
+
+def _open_metadata(transport: Transport, repo: str, sha: str, path: str, max_bytes: int) -> Iterator[bytes]:
+    hook = getattr(transport, "open_metadata", None)
+    return transport.open_file(repo, sha, path) if hook is None else hook(repo, sha, path, max_bytes=max_bytes)
 
 
 def prefetch(transport: Transport | None, repo: str, sha: str, paths: Iterable[str]) -> None:
@@ -643,7 +654,7 @@ class _Planner:
                 raise BudgetExceededError(plan, self.budget)
         chunks: list[bytes] = []
         received = 0
-        for chunk in transport.open_file(plan.repo, plan.revision, ref.path):
+        for chunk in _open_metadata(transport, plan.repo, plan.revision, ref.path, limit):
             received += len(chunk)
             if received > limit:
                 raise IntegrityError(ref.path, f"metadata transfer exceeds {limit} bytes")

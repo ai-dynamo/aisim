@@ -64,6 +64,11 @@ A caller names the files it is about to read with `prefetch(transport, repo, sha
 a transport without one ignores it. The cache checks size and SHA-256 the same way for either transport. The CI
 dataset validator (`python -m aisim_core.data.validate`) stays on the Hub client.
 
+During planning, the optional `open_metadata(repo, sha, path, *, max_bytes)` transport hook lets Git check the
+metadata limit before buffering an ordinary blob or downloading an LFS payload. Oversized metadata raises
+`IntegrityError` without switching transports. Size probes and prefetch inspect object headers and small LFS
+pointers without reading large ordinary blobs. Artifact downloads keep their own declared size limits.
+
 Git checks nothing out. It fetches into a scratch repository under the temporary directory (`TMPDIR`), which holds a
 second copy of the downloaded files until the download ends and is then removed. A scratch repository left by a
 killed process is removed by the next git download.
