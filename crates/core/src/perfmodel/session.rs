@@ -915,9 +915,10 @@ pub(crate) fn get_mix_step_ops<'a>(
     if decode_batch > 0 {
         let mut memo = QueryMemo::new(generation_plan, generation_ops);
         for (index, op) in generation_ops.iter().enumerate() {
-            if !(op.is_generation_attention() || op.name().starts_with("draft_")) {
+            if !op.runs_in_mixed_decode() {
                 continue;
             }
+            // Rank metrics already count verification tokens, as in decode-only steps.
             let ctx = RuntimeContext {
                 batch_size: decode_batch,
                 beam_width: 1,

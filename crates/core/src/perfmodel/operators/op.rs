@@ -832,6 +832,15 @@ impl Op {
         matches!(self, Op::Qwen38MtpIteration(_))
     }
 
+    /// Operations priced at the decode shape in pass 3 of a mixed step.
+    /// Target verify graphs and iteration terms have no `draft_` prefix.
+    pub(crate) fn runs_in_mixed_decode(&self) -> bool {
+        self.is_generation_attention()
+            || self.name().starts_with("draft_")
+            || self.is_mtp_graph()
+            || self.is_mtp_iteration()
+    }
+
     /// True if this op's name matches Python's mix-step filter for the
     /// context-attention bucket. Python uses literal string equality on
     /// `"context_attention"` — that's the LLAMA / MOE attention op name.

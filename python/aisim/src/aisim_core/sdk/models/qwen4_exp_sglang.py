@@ -821,9 +821,14 @@ class Qwen4ExpSglangModel(Qwen35Model):
         return max(0, seq_len) * self._qsa_kv_bytes_per_token() + self._fixed_state_bytes_per_request()
 
     def get_kvcache_max_tokens(self, kv_budget_bytes: float) -> int:
-        # One request's fixed state, the Qwen3.5 single-pool convention.
+        return self.get_kvcache_batch_capacity(kv_budget_bytes, 1)
+
+    def get_kvcache_batch_capacity(self, kv_budget_bytes: float, max_batch_size: int) -> int:
+        """Reserve GDN, PLE and pending QSA state for every scheduler slot."""
+        if max_batch_size <= 0:
+            return 0
         per_token = self._qsa_kv_bytes_per_token()
-        budget = kv_budget_bytes - self._fixed_state_bytes_per_request()
+        budget = kv_budget_bytes - max_batch_size * self._fixed_state_bytes_per_request()
         if budget <= 0 or per_token <= 0:
             return 0
         return int(budget // per_token)

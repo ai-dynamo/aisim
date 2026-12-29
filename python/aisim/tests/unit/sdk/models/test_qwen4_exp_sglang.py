@@ -504,6 +504,26 @@ def _mtp_decode_step(requests, nextn):
 SERVING_GDN = {("b200_sxm", 1, 1): ("bfloat16", False), ("h200_sxm", 2, 2): ("float32", True)}
 
 
+def test_mixed_rank_prices_verify_graph_and_iteration_once(checkpoint):
+    path = checkpoint(quant=NVFP4_NVIDIA_QUANT, text=_text_config(mamba_ssm_dtype="bfloat16"))
+    estimator = RustForwardPassPerfModel.best_available(_forward_pass_config(path, "b200_sxm", 1, 1, 3, "HYBRID"))
+    try:
+        step = _mtp_decode_step(8, 3)  # Already packed: 32 verify tokens for 8 requests.
+        step["scheduled_requests"].update(num_prefill_requests=1, sum_prefill_tokens=64)
+        detail = estimator.estimate_forward_pass_detailed([step])
+        operations = detail["ranks"][0]["operations"]
+        latency = {op["name"]: op["latency_ms"] for op in operations}
+        # B200 TP1, nextn 3: measured verify replay and per-request iteration fits.
+        assert latency["generation_verify_graph"] == pytest.approx(0.4302)
+        kernels, idle = MTP_ITERATION[("b200_sxm", 1, 1)]
+        for name, (fixed, slope) in zip(MTP_ITERATION_KERNELS, kernels, strict=True):
+            assert latency[f"iteration_{name}"] == pytest.approx((fixed + slope * 8) / 1000)
+        assert latency["iteration_host_idle"] == pytest.approx(idle / 1000)
+        assert estimator.estimate_forward_pass_time_ms([step]) == pytest.approx(sum(latency.values()))
+    finally:
+        estimator.close()
+
+
 @pytest.mark.parametrize(("system", "quant", "tp", "ep"), [("b200_sxm", "nvfp4", 1, 1), ("h200_sxm", "fp8", 2, 2)])
 def test_mtp_iteration_terms_price_the_work_between_the_forwards(checkpoint, system, quant, tp, ep):
     """Each MTP decode iteration prices, once, the GPU work SGLang runs outside the
@@ -1140,6 +1160,19 @@ def test_kv_and_state_memory(checkpoint):
     assert model._ple_state_bytes_per_request() == 4 * 2560 * 9 * 2 + 16
     # Pending QSA ring: ratio x (12 layers x 128 x 2 B + 3 x 8 B RoPE).
     assert model._qsa_state_bytes_per_request() == 4 * (12 * 128 * 2 + 24)
+
+
+@pytest.mark.parametrize("nextn", [0, 3])
+def test_rank_capacity_reserves_fixed_state_for_each_scheduler_slot(checkpoint, nextn):
+    model = build(checkpoint(), tp=2, nextn=nextn)
+    # 64 sequences of 128 tokens each, including each sequence's GDN, PLE and QSA state.
+    sequence = model.get_kvcache_bytes_per_sequence(128)
+    assert model.get_kvcache_max_tokens(sequence) == 128
+    assert model.get_kvcache_rank_batch_capacity(sequence, 1) == 128
+    assert model.get_kvcache_rank_batch_capacity(64 * sequence, 64) == 8192
+    assert model.get_kvcache_rank_batch_capacity(64 * sequence - 1, 64) == 8191
+    assert model.get_kvcache_rank_batch_capacity(64 * model.get_kvcache_bytes_per_sequence(0), 64) == 0
+    assert model.get_kvcache_rank_batch_capacity(sequence, 0) == 0
 
 
 def test_pinned_ple_table_stays_off_device_and_vision_is_resident(checkpoint):

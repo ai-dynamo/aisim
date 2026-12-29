@@ -775,10 +775,7 @@ impl MixStepPlan {
         }
         let generation_slot = generation
             .iter()
-            .map(|op| {
-                (op.is_generation_attention() || op.name().starts_with("draft_"))
-                    .then(|| slot_of(op))
-            })
+            .map(|op| op.runs_in_mixed_decode().then(|| slot_of(op)))
             .collect();
         Self {
             names: names.into(),
@@ -3297,16 +3294,7 @@ impl Engine {
             // isl_pass3 = isl + osl//2 and a single step (osl=2, i=0).
             let s = isl + osl / 2 + 1;
             for op in &self.generation_ops {
-                // Decode attention, the draft ops, the MTP graph terms and the
-                // MTP decode-iteration terms run once per verify forward. The
-                // target-verify graph term (`generation_verify_graph`) carries
-                // no `draft_` prefix, so it is selected by variant, like the
-                // draft graph terms and the iteration terms.
-                if !op.is_generation_attention()
-                    && !op.name().starts_with("draft_")
-                    && !op.is_mtp_graph()
-                    && !op.is_mtp_iteration()
-                {
+                if !op.runs_in_mixed_decode() {
                     continue;
                 }
                 // The draft's TokenScale maps this verification-width
@@ -5815,6 +5803,14 @@ pub(crate) mod tests {
         }
         let iteration_ms = expected.iter().map(|(_, us)| us).sum::<f64>() / 1000.0;
         assert!((total - base_total - iteration_ms).abs() < 1e-12);
+        // Adding a prefill does not change the already packed verification batch.
+        let mixed = rank_fpm(1, 64, 0, requests * 4, requests * 4 * 4096);
+        let mixed_ms = |engine: &Engine| {
+            engine
+                .forward_pass_time_ms(std::slice::from_ref(&mixed))
+                .unwrap()
+        };
+        assert!((mixed_ms(&with) - mixed_ms(&without) - iteration_ms).abs() < 1e-12);
         let in_a_forward = |name: &str| {
             name.starts_with("generation_")
                 || (name.starts_with("draft_")

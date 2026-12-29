@@ -4054,6 +4054,16 @@ def estimate_kv_cache(
     if fpm_profile is not None:
         if moe_kernel_source is not None:
             raise ValueError("FPM profiles do not support moe_kernel_source")
+        for field, selector in (
+            ("linear_attention_prefill_backend", linear_attention_prefill_backend),
+            ("linear_attention_decode_backend", linear_attention_decode_backend),
+            ("linear_attention_verify_backend", linear_attention_verify_backend),
+            ("cuda_graph_backend_prefill", cuda_graph_backend_prefill),
+        ):
+            if selector is not None:
+                raise ValueError(f"FPM profiles do not support {field}")
+        if linear_attention_replayssm_spec is not False:
+            raise ValueError("FPM profiles do not support linear_attention_replayssm_spec")
         if sparse_kv_offload is not None or spec_state_mode is not None:
             raise ValueError("FPM profiles do not support sparse_kv_offload or spec_state_mode")
         if colocated_encoder or reserved_bytes or encoder_parallel is not None:
