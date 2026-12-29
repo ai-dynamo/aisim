@@ -273,6 +273,26 @@ pinned repository's `LICENSE` and its full text is included here as `LICENSE`.
 Modified for AISim's synchronous leases, synthetic token IDs and fixed
 timing model. No upstream implementation or production request is vendored.
 
+## SGLang v0.5.23 scheduler receive skipper
+
+`crates/core/src/engine/scheduler/sglang/recv_skipper.rs` in this repository
+is translated and modified from SGLang v0.5.23 at immutable commit
+`297e54fd105e974cdf401e5b4d20253a22c16f90`: the receive counter, its
+threshold and reset, and the per-batch weights.
+
+Source: https://github.com/sgl-project/sglang/tree/297e54fd105e974cdf401e5b4d20253a22c16f90
+
+Original paths:
+`python/sglang/srt/managers/scheduler_components/recv_skipper.py`
+(`SchedulerRecvSkipper`) and `python/sglang/srt/environ.py`
+(`SGLANG_SCHEDULER_RECV_SKIPPER_WEIGHT_*` defaults).
+Copyright 2023-2026 SGLang Team. Apache-2.0; the license is at the pinned
+repository's `LICENSE` and its full text is included here as `LICENSE`.
+Modified for AISim's discrete-event passes: each receive is decided when the
+previous iteration ends, and iterations without a batch are priced at zero
+time. Files that only wire this module into the scheduler, configuration and
+documentation cite SGLang's behavior and copy no SGLang code.
+
 ## SGLang native FPM counter correction
 
 The following repository-root files derive from
@@ -400,6 +420,28 @@ Upstream license: https://github.com/NVIDIA/TensorRT-LLM/blob/7a44720abe0f72f78f
 Modified for the shared replay scheduler core and per-arrival placement in
 virtual time; the forced-acceptance pool values come from SplitMix64, not
 `torch.rand`. No TensorRT-LLM code is vendored.
+
+## TensorRT-LLM attention-DP context balancing
+
+The paths in this entry are relative to the repository root. The
+`attention_dp_balance` configuration and group state machine in
+`crates/core/src/engine/{config.rs,generalized/contracts.rs,generalized/engine.rs}`,
+the scheduler policy and occupancy snapshot in
+`crates/core/src/engine/scheduler/{mod.rs,rank.rs,vllm/core.rs,vllm/policy.rs}`,
+the focused tests in `crates/core/src/engine/generalized/tests.rs` and
+`tests/test_cli_config.py`, and the description in
+`docs/replay/engine/workers.md` are modified behavioral adaptations of
+NVIDIA TensorRT-LLM at commit
+`a9aab9605ab233104355a72770a8cc13ce365280`:
+https://github.com/NVIDIA/TensorRT-LLM/tree/a9aab9605ab233104355a72770a8cc13ce365280
+
+Original path: `tensorrt_llm/_torch/pyexecutor/py_executor.py`
+(`_balance_adp_requests`). Copyright (c) 2022-2026 NVIDIA CORPORATION &
+AFFILIATES. All rights reserved. Licensed under Apache-2.0; the full license
+is reproduced in `LICENSE`. Upstream license:
+https://github.com/NVIDIA/TensorRT-LLM/blob/a9aab9605ab233104355a72770a8cc13ce365280/LICENSE
+Modified for AISim's group-pass scheduler in virtual time. No TensorRT-LLM
+code is vendored.
 
 ## AIPerf AgentX snapshot oracle
 
@@ -1793,7 +1835,7 @@ The SM90 index-score arithmetic and query-width formulas in
 and `docs/perf-model/models/deepseek-v41.md` are independently expressed, modified
 analytical adaptations of those same pinned BF16 indexer contracts.
 
-The measured operator databases and adjacent documentation under
+The measured operator databases referenced by the documentation under
 `src/aisim_core/systems/profiles/dsv41/` contain AISim timings
 and geometry adapted from the same serving contracts (modified). Their
 README and adjacent provenance identify the immutable collection runtime

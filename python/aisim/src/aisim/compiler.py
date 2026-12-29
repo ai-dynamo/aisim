@@ -79,7 +79,8 @@ def prediction_to_replay_spec(
     pinned ``host-cost`` dataset (:mod:`aisim_core.host_cost.replay`) for token replay without adapters. It
     fills ``engine.tokenization`` and ``engine.extra_cpu_overhead`` only where the config leaves them unset, and only
     for a deployment that has been measured; there is no default for any other. ``cpu_overhead_host_cpu`` is the
-    serving nodes' host CPU model (for example ``"Intel(R) Xeon(R) Platinum 8559C"``) and is required with it: a
+    serving nodes' host CPU model as ``lscpu`` reports it (for example ``"Intel(R) Xeon(R) Platinum 8559C"``, or
+    ``"Neoverse-V2"`` on Grace) and is required with it: a
     system name does not say which CPU its hosts have, and a measurement is used only on the CPU it was taken on.
     """
     if (cpu_overhead_endpoint is None) != (cpu_overhead_host_cpu is None):
@@ -1228,6 +1229,8 @@ def _worker_engine_args(
         payload["async_scheduling"] = worker.scheduler.async_scheduling
     if worker.scheduler.launch is not None:
         payload["launch"] = worker.scheduler.launch.model_dump(mode="json")
+    if worker.scheduler.attention_dp_balance is not None:
+        payload["attention_dp_balance"] = worker.scheduler.attention_dp_balance.model_dump(mode="json")
     if engine.speculation is not None:
         payload["speculation"] = engine.speculation.model_dump(mode="json")
     if engine.backend_version is not None:
@@ -1505,6 +1508,12 @@ def _worker_engine_args(
     if backend == "sglang":
         if worker.scheduler.scheduler_select_time_ms:
             payload.setdefault("sglang", {})["scheduler_select_time_ms"] = worker.scheduler.scheduler_select_time_ms
+        if worker.scheduler.scheduler_recv_interval != 1:
+            payload.setdefault("sglang", {})["scheduler_recv_interval"] = worker.scheduler.scheduler_recv_interval
+        if worker.scheduler.overlap_output_release is not None:
+            payload.setdefault("sglang", {})["overlap_output_release"] = (
+                worker.scheduler.overlap_output_release.model_dump(mode="json")
+            )
         # SGLang chunks a prefill at `--chunked-prefill-size`, the public `max_batched_tokens`. Without it
         # the scheduler keeps its 8192 default, and a PD prefill or aggregate worker launched with a smaller
         # chunk is priced on passes several times larger than any it runs. Replay chunks whole pages,
@@ -1528,8 +1537,8 @@ def _worker_model_control(engine, worker, name: str, saved: dict):
     value = getattr(worker.timing, name, None)
     if value is None:
         value = getattr(engine, name)
-        if name == "enable_eplb" and name not in engine.model_fields_set and name in saved:
-            return saved[name]
+        if name in {"enable_eplb", "linear_attention_replayssm_spec"} and name not in engine.model_fields_set:
+            return saved.get(name, value)
     return saved.get(name) if value is None else value
 
 
@@ -1628,7 +1637,16 @@ def _resolve_kv_bytes_per_token(
             else {}
         ),
         **_kv_geometry_controls(engine, worker),
+        nextn=_mtp_depth(engine),
     )
+
+
+def _mtp_depth(engine: EnginePredictionConfig) -> int:
+    """MTP draft depth, from `nextn` or the equivalent `speculation: {kind: mtp}`."""
+    speculation = engine.speculation
+    if speculation is not None and getattr(speculation, "kind", None) == "mtp":
+        return speculation.num_speculative_tokens
+    return engine.nextn or 0
 
 
 def _traffic(
@@ -1666,10 +1684,14 @@ def _traffic(
                 workload["agentic_snapshot"] = load.agentic_snapshot.model_dump(mode="json")
             if load.agentic_warmup:
                 workload["agentic_warmup"] = True
+            if load.agentic_warmup_requests_per_lane is not None:
+                workload["agentic_warmup_requests_per_lane"] = load.agentic_warmup_requests_per_lane
             if load.agentic_warmup_policy != "repeated_prefixes":
                 workload["agentic_warmup_policy"] = load.agentic_warmup_policy
             if load.agentic_profile is not None:
                 workload["agentic_profile"] = load.agentic_profile.model_dump(mode="json")
+            if load.ignore_trace_delays:
+                workload["ignore_trace_delays"] = True
         if stop is not None and stop.max_virtual_time_seconds is not None:
             workload["max_sim_time_ms"] = 1_000.0 * stop.max_virtual_time_seconds
         return workload, None

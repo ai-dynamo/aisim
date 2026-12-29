@@ -2469,8 +2469,9 @@ def test_result_writers_refuse_to_replace_files_that_appeared(tmp_path) -> None:
 
 
 @pytest.mark.parametrize("resource_limited", [0, 1])
+@pytest.mark.parametrize("output_format", ["json", "table"])
 def test_recommendation_writes_an_empty_result_before_returning_failure(
-    tmp_path, monkeypatch, capsys, resource_limited
+    tmp_path, monkeypatch, capsys, resource_limited, output_format
 ) -> None:
     import aisim.recommend as recommendation_module
 
@@ -2493,7 +2494,7 @@ def test_recommendation_writes_an_empty_result_before_returning_failure(
     status = cli._recommend(
         SimpleNamespace(
             stack="engine",
-            format="json",
+            format=output_format,
             output_dir=str(output),
             overwrite=False,
         ),
@@ -2506,7 +2507,12 @@ def test_recommendation_writes_an_empty_result_before_returning_failure(
         "failed": 1,
         "feasible": 0,
     }
-    assert "saved full result" in capsys.readouterr().err
+    captured = capsys.readouterr()
+    if output_format == "json":
+        assert json.loads(captured.out) == []
+    else:
+        assert captured.out == ""
+    assert "no feasible candidate found; saved full result" in captured.err
 
 
 def _detail_config(tmp_path):
@@ -3303,6 +3309,16 @@ def test_predict_reports_effective_timing_provenance_without_details(
         {"aggregated": {}},
         {"aggregated": {"estimator": "op_level", "timing_source": "aic"}},
         {"aggregated": {"unavailable_reason": True}},
+        {
+            "aggregated": {
+                "estimator": "op_level",
+                "timing_source": "aic",
+                "data_version": "0.24.0",
+                "notes": "context_host_launch: prefill graph backend unknown; priced as breakable",
+            }
+        },
+        {"aggregated": {"estimator": "op_level", "timing_source": "aic", "data_version": "0.24.0", "notes": [""]}},
+        {"aggregated": {"estimator": "op_level", "timing_source": "aic", "data_version": "0.24.0", "notes": None}},
     ],
 )
 def test_predict_rejects_malformed_runner_provenance_before_output(tmp_path, monkeypatch, capsys, provenance):

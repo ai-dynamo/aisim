@@ -59,11 +59,14 @@ engine:
 | `workers.<role>.scheduler.prefill_schedule_interval` | `1` | `{choices: [1, 8]}` for aggregated attention DP > 1 | vLLM only. See [vLLM prefill schedule interval](#vllm-prefill-schedule-interval). |
 | `workers.<role>.scheduler.prefill_decode_interval` | `0` | `{choices: [0, 8]}` for aggregated attention DP > 1 | SGLang only. See [SGLang prefill/decode interval](#sglang-prefilldecode-interval). |
 | `workers.<role>.scheduler.scheduler_select_time_ms` | `0` | predict only | A positive cost requires the built-in engine, `backend: sglang`, `host_loop: false`, and no AFD on the worker. See [SGLang batch-selection cost](#sglang-batch-selection-cost). |
+| `workers.<role>.scheduler.scheduler_recv_interval` | `1` (SGLang's default) | predict only | SGLang only (`--scheduler-recv-interval`). Positive integer; `1` reads arrivals on every scheduler iteration. Rejected on a disaggregated `decode` worker and on AFD workers. See [SGLang receive interval](#sglang-receive-interval). |
+| `workers.aggregated.scheduler.overlap_output_release` | Unset | predict only | SGLang only, on aggregated workers with MTP (`speculation.kind: mtp` or legacy `nextn` above 0), `host_loop: false`, `scheduler_select_time_ms: 0` and `attention_data: 1`, and `--stack engine`. MTP is required because a prefill's blocking `run_batch` was measured only with it. `{result_processing_ms, decode_result_processing_ms, disable_consecutive_prefill_overlap}`: each pass's outputs, first tokens included, leave when SGLang's overlap loop processes its result, after the next batch has run, and a finished request keeps its slot and KV until the next batch is formed. Unset releases them at their pass end. The processing times are measured on the deployment: `result_processing_ms` defaults to `0` and `decode_result_processing_ms` to `result_processing_ms`; `disable_consecutive_prefill_overlap` defaults to `false`, as in SGLang. See [SGLang overlap-loop output release](#sglang-overlap-output-release). |
 | `workers.decode.scheduler.load_balance_method` | `round_robin` | predict only | SGLang PD decode only (`--load-balance-method`). `total_tokens` places a request on the attention-DP rank with the smallest scheduler token budget; `round_robin` takes ranks in turn. |
 | `workers.aggregated.scheduler.load_balance_method` | `round_robin` | predict only | `round_robin`, `total_tokens`, or `trtllm_adp` (`backend: trtllm` only). `trtllm_adp` places a request on the attention-DP rank TensorRT-LLM's default attention-DP router picks. See [TensorRT-LLM attention-DP routing](#trtllm-adp-routing). |
-| `workers.<role>.scheduler.session_affinity` | `false` | predict only | Boolean; `--stack engine`. Every request of a session goes to the worker and attention-DP rank that served the session's first request. In disaggregated mode set the same value on `prefill` and `decode`. See [Session affinity](#session-affinity). |
+| `workers.<role>.scheduler.session_affinity` | `false` | predict and fixed in recommend | Keep each session on its first worker and attention-DP rank. See [Session affinity](#session-affinity). |
 | `workers.<role>.scheduler.async_scheduling` | vLLM: on except with ngram drafts or MTP + G2 without a recurrent state cache. TensorRT-LLM: on for aggregated and decode workers, off for prefill workers. | predict only | Boolean for [vLLM async scheduling](#vllm-async-scheduling) and [TensorRT-LLM overlap scheduling](#tensorrt-llm-overlap-scheduler). |
 | `workers.aggregated.scheduler.launch` | Unset | predict only | vLLM only, with async scheduling, on one-GPU workers (`tensor`, `pipeline`, `attention_data` and `prefill_context` of 1) and `--stack engine`. `{decode_ms, piecewise_ms, eager_ms, max_cudagraph_capture_size, eager_queue_fraction}`: CPU launch costs measured on the deployment. Outputs leave once the next pass is launched, and an arrival joins the first pass decided after it. With an `offloading_v0_32` or `simple_cpu_v0_32` CPU tier, a finished load waits for vLLM Model Runner V2 to check the connector; V1 CPU-tier timing is not covered. See [CPU-tier loads](#vllm-cpu-tier-loads) and [vLLM pass launch](#vllm-pass-launch). |
+| `workers.aggregated.scheduler.attention_dp_balance` | Unset | predict only | Aggregated TensorRT-LLM only. `{timeout_iters: 50, batching_wait_iters: 0}` by default when the block is present. Balances context prefills across attention-DP ranks. See [TensorRT-LLM attention-DP context balancing](#trtllm-adp-context-balancing). |
 | `workers.{aggregated,prefill}.host_loop` | `false` | fixed | SGLang only; `aggregated` in aggregated mode, `prefill` in disaggregated mode. Each pass is one overlap-scheduler iteration. Implied by `frontend` and `host_profile`. See [SGLang host loop, frontend and vision](#sglang-host-loop-frontend-and-vision). |
 | `workers.{aggregated,prefill}.frontend` | Unset | fixed | Ordered `stages`, each `{workers, service_ms, concurrency_scale}`, plus optional `measured_for` (model, frontend, feature transport and image shape the stages were measured on). Exclusive with `host_profile`. Unset together with `host_profile`, a worker with images encodes them on the GPU and prices no frontend stage, so its TTFT starts at the scheduler. |
 | `workers.{aggregated,prefill}.host_profile` | Unset | fixed | `{path, frontend}` with `frontend` `python` (SGLang's default HTTP server with its `TokenizerManager`) or `rust` (the embedded Rust server, `SGLANG_RUST_SERVER=1`, whose Rust extensions are built from an SGLang source tree). Frontend stages from a host cost table written by `python -m aisim.vl.collect`; a relative `path` resolves against the working directory of `collect` and `predict` alike. The table describes SGLang's CPU image-processor path (`--image-processor-backend pil`); SGLang 0.5.19's default `auto` on a GPU host runs the fast torchvision processor on the serving GPU, which is not priced, so a deployment matches its table only when launched with that flag. No table is read or measured unless this field is set. Unavailable on a monolithic prefill companion of an AFD role. |
@@ -211,6 +214,11 @@ run: there is no TTL, and a pinned session stays on its rank when that rank is
 busier than the others. Requests without a session id are placed as before,
 and plain `synthetic` traffic, where every request is its own session, ignores
 the field.
+
+`recommend` keeps the affinity setting fixed for all candidates of each
+topology. Aggregated and disaggregated candidates can use different values.
+`predict` and `recommend` reject affinity on AFD workers. The runner must
+advertise session affinity support for the selected topologies.
 
 Turn it on for multi-turn traffic served by more than one cache, such as a
 [Weka trace](../workloads.md) on several workers or ranks, where each agent
@@ -781,6 +789,34 @@ request's blocks serve the next pass, as in TensorRT-LLM's serial
 [TensorRT-LLM 7a44720abe](https://github.com/NVIDIA/TensorRT-LLM/blob/7a44720abe0f72f78f45a9db4cf95d1d443aec77/tensorrt_llm/_torch/pyexecutor/py_executor.py)
 (Apache-2.0).
 
+<a id="trtllm-adp-context-balancing"></a>
+
+### TensorRT-LLM attention-DP context balancing
+
+`attention_dp_balance` mirrors TensorRT-LLM's `_balance_adp_requests` for an
+aggregated worker with attention DP greater than 1. While every rank is still
+generating, a rank holding new context work waits for context work to be
+present on every rank. If that does not happen within `timeout_iters` group
+passes, replay admits the context anyway; `timeout_iters` counts group passes,
+including pure-decode passes, as TensorRT-LLM does. Once every rank has context
+work, `batching_wait_iters` counts additional full-generation passes to batch
+before the contexts are admitted. A rank whose generation is not yet running
+does not hold back cold-start context work.
+
+```yaml
+engine:
+  backend: trtllm
+  workers:
+    aggregated:
+      parallelism: {attention_data: 4}
+      scheduler:
+        attention_dp_balance: {timeout_iters: 50, batching_wait_iters: 0}
+```
+
+Behavior follows
+[TensorRT-LLM a9aab960](https://github.com/NVIDIA/TensorRT-LLM/blob/a9aab9605ab233104355a72770a8cc13ce365280/tensorrt_llm/_torch/pyexecutor/py_executor.py)
+(Apache-2.0).
+
 ### SGLang batch-selection cost
 
 `scheduler_select_time_ms` adds measured CPU batch-selection time to each
@@ -845,6 +881,210 @@ force a peer rank idle while another rank prefills; Replay still lets that peer
 decode in the same round. Behavior follows SGLang at commit
 [`20621aa`](https://github.com/sgl-project/sglang/blob/20621aa14bda7726a8a968f326198eac61717fef/python/sglang/srt/managers/scheduler.py#L1211).
 
+<a id="sglang-receive-interval"></a>
+
+### SGLang receive interval
+
+`scheduler_recv_interval: N` mirrors SGLang's `--scheduler-recv-interval`. Its
+default, `1`, is SGLang's default and reads new requests at the top of every
+scheduler iteration, as replay does without it. Above `1`, a request that
+arrives while the worker decodes stays in the scheduler's socket, invisible
+to scheduling, until an iteration reads it. Aggregated and prefill workers
+accept it; `workers.decode` in disaggregated mode and AFD workers reject it.
+
+```yaml
+engine:
+  mode: aggregated
+  model: nvidia/Kimi-K2.5-NVFP4
+  hardware: b200_sxm
+  backend: sglang
+  workers:
+    aggregated:
+      scheduler: {scheduler_recv_interval: 10}
+```
+
+Each iteration adds the weight of the previous iteration's batch to a counter.
+The iteration that brings the counter to `N` or above reads the socket and
+resets the counter to zero:
+
+| Previous iteration | Weight |
+| --- | --- |
+| Decode or speculative verify | 1 |
+| Prefill (EXTEND) | 1000 |
+| No batch | 1 |
+
+For `N` up to 1000, the iteration after a prefill always reads. During decode
+the worker reads every `N` iterations, so an arrival waits up to `N - 1` more
+decode steps than with `N = 1`, `(N - 1) / 2` on average. With attention DP,
+every rank weighs the group's synchronized batch, so a rank without work
+still waits for its peers' decode iterations.
+
+An iteration without a batch counts 1 like a decode. When the worker has
+nothing to run, SGLang repeats such iterations without blocking:
+`--sleep-on-idle` is off by default, and when on, its socket poll returns at
+once. They run only CPU housekeeping, which replay prices at zero time, like
+every round without model work:
+
+- After the whole worker drains, or after virtual time passes with no rank
+  able to run, those iterations have already read the socket, so the next
+  pass reads arrivals at once.
+- At the same instant, replay runs them one by one, each counting 1. A
+  request still unread when the last batch finishes is read within `N`
+  zero-time iterations of that instant. Requests already queued, such as a
+  prompt waiting for KV, or the end of a prefill/decode-interval block can
+  form a batch first; the empty iterations before it still count 1 each.
+
+Each request is received once. A cancellation removes a request that has not
+been read, as for one still waiting; it owns no KV and produces no output.
+
+Not modeled: the receive delay of a disaggregated decode worker, which also
+reads each request through the skipper before it preallocates KV; the delay
+of an abort for a received request, which SGLang also reads through the
+socket (a waiting request can even be prefilled first) while replay applies
+it at once; the CPU time of idle iterations; and weights changed with the
+`SGLANG_SCHEDULER_RECV_SKIPPER_WEIGHT_*` environment variables. Behavior
+follows SGLang v0.5.23
+[`recv_skipper.py`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler_components/recv_skipper.py),
+its call in
+[`request_receiver.py:92-94`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler_components/request_receiver.py#L92-L94),
+and the weights in
+[`environ.py:675-678`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/environ.py#L675-L678).
+
+<a id="sglang-overlap-output-release"></a>
+
+### SGLang overlap-loop output release
+
+SGLang runs its overlap scheduler loop by default. Each iteration runs the
+next batch before it processes the previous batch's result, and processing a
+result is what sends that batch's tokens to the client, first tokens and
+decode tokens alike:
+
+- running a decode returns once the decode is launched;
+- running a prefill returns only once its forward ends, so the tokens of a
+  pass followed by a prefill wait for that whole prefill.
+
+`overlap_output_release` models when each pass's outputs leave:
+
+| Next pass | Outputs leave at |
+| --- | --- |
+| Prefill | the end of that prefill's forward + the processing time |
+| Decode | the start of that decode + the processing time |
+| None: nothing to run | the end of this pass + the processing time |
+
+The processing time is `result_processing_ms` for a prefill pass and
+`decode_result_processing_ms` for a decode pass.
+
+Because the loop forms the next batch before it processes the result that
+finishes a request, the finished request still holds its running slot and its
+KV while that batch is formed, but does not run in it:
+
+- At `max_running_requests`, the next pass is a decode of the other requests,
+  or, when nothing else runs, an iteration without a batch; a waiting request
+  is admitted one pass later, and the finished request's last token leaves
+  without waiting for that prefill.
+- If the next decode, sized for every MTP draft token, does not fit while
+  finished requests hold KV, it is skipped instead of retracting.
+- With nothing else to run, the finished requests are freed when their pass
+  ends.
+
+```yaml
+engine:
+  backend: sglang
+  nextn: 3
+  workers:
+    aggregated:
+      scheduler:
+        overlap_output_release:
+          result_processing_ms: 5
+          decode_result_processing_ms: 7
+          disable_consecutive_prefill_overlap: false
+```
+
+`disable_consecutive_prefill_overlap: true` mirrors
+`SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP=1`: SGLang then processes a
+prefill's result before it runs a following prefill, so a prefill followed by
+a prefill releases its outputs at the end of its own pass +
+`result_processing_ms`. A decode followed by a prefill still waits for it.
+
+Defaults:
+
+- Without `overlap_output_release`, outputs leave at their pass end, as before.
+- `result_processing_ms` defaults to `0`, and an unset
+  `decode_result_processing_ms` takes the value of `result_processing_ms`.
+  Replay neither fits nor assumes a value; measure them on your deployment.
+  The values in the example are only an illustration.
+- `disable_consecutive_prefill_overlap` defaults to `false`, SGLang's default.
+
+The field requires MTP: use `engine.speculation.kind: mtp` with fixed KV
+capacity and default timing, or legacy `engine.nextn` above 0, not both.
+A prefill's `run_batch` was measured to block only on deployments with MTP,
+while SGLang v0.5.23 launches a non-speculative prefill without waiting for
+its forward.
+
+Results leave in pass order. If a later result finishes processing first,
+it waits for the earlier release. For a request with at least two output
+tokens, TPOT is `(last release - first release) / (output tokens - 1)`.
+For one request running alone with a prefill followed only by decodes,
+let `D` be the time from the prefill's end to the last decode's end. With
+prefill and decode processing times `P` and `Q`, respectively, TPOT is
+`max(0, D + Q - P) / (output tokens - 1)`. Equal processing times leave
+TPOT unchanged; if `P` is at least `D + Q`, all tokens leave together.
+With other requests, a following prefill can delay a release, so use the
+actual first and last release times.
+
+Measure both values from step records that carry, for each batch, the host
+time at which `run_batch` starts, the time at which `process_batch_result`
+ends, and the batch's device time:
+
+- `result_processing_ms`: for every prefill step that sends a first token and
+  is followed by a decode step, the median time from the decode's
+  `run_batch` start to the end of the prefill's result processing;
+- `decode_result_processing_ms`: for every decode step followed by a decode
+  step, the median time from the later of the next decode's `run_batch` start
+  and this decode's device end to the end of this decode's result processing.
+  The overlap loop launches the next decode while this one still runs, and
+  replay already spends that time in the pass.
+
+Results leave in pass order. Cancelling a request drops its held outputs, and
+a request stays owned by the worker until its last output leaves. When a pass
+retracts a request, the output the previous pass produced for it is dropped,
+as SGLang skips a retracted request when it processes that result; the request
+generates the token again after readmission.
+
+Not modeled:
+
+- The host time between a prefill's forward end and the start of the next
+  pass, such as processing the previous result and selecting the next batch.
+  The next pass still starts when the prefill ends.
+- Both processing times include the next decode's launch. Behind a prefill's
+  forward, SGLang processes a result a few milliseconds sooner.
+- The wait of a prefill for a decode that is still on the GPU.
+- The SGLang line at which running a prefill blocks has not been identified.
+- SGLang drops from the decode after a finish only requests whose next token
+  finishes them by length. A request that ends on a stop token or on a
+  multi-token MTP accept runs there once more, and SGLang retracts rather than
+  skips if that decode does not fit. Replay neither prices that row nor
+  retracts for it.
+- After an iteration without a batch, SGLang processes the previous result
+  before it forms the next batch. Replay admits the next batch at once,
+  `decode_result_processing_ms` earlier.
+- The host loop, attention DP, disaggregated and AFD workers, which reject the
+  field. Only offline replay (`--stack engine`) releases the held outputs.
+
+Behavior follows SGLang v0.5.23
+[`event_loop_overlap` and `is_disable_overlap_for_batch`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler.py#L2061-L2156),
+the retracted-request skips in
+[`batch_result_processor.py:345`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler_components/batch_result_processor.py#L345)
+and
+[`:1023`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler_components/batch_result_processor.py#L1023)
+the flag's default in
+[`environ.py:693`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/environ.py#L693),
+and, for the finished request's slot,
+[`get_num_allocatable_reqs`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler.py#L4027-L4050),
+[`_reqs_finishing_inflight` and `update_running_batch`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler.py#L4444-L4473)
+and
+[`next_output_finishes_by_length`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/schedule_batch.py#L1661-L1663).
+
 <a id="sglang-host-loop-frontend-and-vision"></a>
 
 ### SGLang host loop, frontend and vision
@@ -852,10 +1092,15 @@ decode in the same round. Behavior follows SGLang at commit
 `host_loop: true` models each pass of an SGLang aggregated or prefill worker as
 one iteration of the overlap scheduler loop (`event_loop_overlap`): requests are
 received at iteration boundaries and a forward's outputs become visible one
-iteration later. `frontend` or `host_profile` adds the request path ahead of
-the scheduler as pools of black-box stages and implies `host_loop`; `vision`
-sizes the embedding cache and lays out the vision tower for images encoded on
-the worker. In disaggregated mode the fields go on `workers.prefill` and
+iteration later. The host loop assumes that running a prefill returns at its
+launch, as running a decode does. Measured deployments with MTP block until
+the prefill's forward ends (see
+[SGLang overlap-loop output release](#sglang-overlap-output-release)); there, the host
+loop releases the outputs before a prefill up to one prefill forward early and
+selects the next batch before that prefill ends. `frontend` or `host_profile`
+adds the request path ahead of the scheduler as pools of black-box stages and
+implies `host_loop`; `vision` sizes the embedding cache and lays out the vision
+tower for images encoded on the worker. In disaggregated mode the fields go on `workers.prefill` and
 `workers.decode` stays a plain worker.
 
 ```yaml

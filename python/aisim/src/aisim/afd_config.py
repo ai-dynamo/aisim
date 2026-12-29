@@ -95,10 +95,15 @@ def validate_afd_worker(worker):
         raise ValueError("scheduler.chunked_prefill_size is unsupported for AFD; use afd.chunked_prefill_size")
     if scheduler is not None and getattr(scheduler, "scheduler_select_time_ms", 0.0):
         raise ValueError("scheduler.scheduler_select_time_ms is unsupported for AFD")
+    if scheduler is not None and getattr(scheduler, "scheduler_recv_interval", 1) != 1:
+        raise ValueError("scheduler.scheduler_recv_interval is unsupported for AFD")
+    if scheduler is not None and getattr(scheduler, "overlap_output_release", None) is not None:
+        raise ValueError("scheduler.overlap_output_release is unsupported for AFD")
     if scheduler is not None and (
         getattr(scheduler, "prefill_schedule_interval", 1) not in (None, 1)
         or getattr(scheduler, "async_scheduling", None) is not None
         or getattr(scheduler, "launch", None) is not None
+        or getattr(scheduler, "attention_dp_balance", None) is not None
     ):
         raise ValueError("AFD uses the SGLang scheduler; vLLM scheduling controls are unsupported")
     return worker
