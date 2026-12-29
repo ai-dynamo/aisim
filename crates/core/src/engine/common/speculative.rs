@@ -160,7 +160,7 @@ mod tests {
         );
         assert_eq!(sampler.sample_accepted_tokens(), 8);
         assert_eq!(sampler.sample_accepted_tokens_up_to(7), 7);
-        assert!(normalize_conditional_accept_rates(8, curve).is_err());
+        assert!(normalize_conditional_accept_rates(MAX_DRAFT_TOKENS as usize + 1, curve).is_err());
     }
 
     #[test]
