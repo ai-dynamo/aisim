@@ -27,8 +27,8 @@ It is evidence for the mechanism, not a performance table: the models are small,
 the grids are small, the workstation ran other CPU work during most of its
 runs, and the nodes of the two later allocations were shared. The first four
 groups loaded earlier states of the runtime files and the next two the state
-`second-intermediate-tree`; the last two loaded `final-tree`, the files of this
-change as they stand at its end.
+`second-intermediate-tree`; the last two loaded `final-tree`, the last state of
+the files that this record ran.
 [Code identity, raw runs and GPU time](#code-identity-raw-runs-and-gpu-time) says
 which runtime files each group loaded and where the run directories are. A
 statement is a measurement of these runs unless it says that it was read in source
@@ -974,7 +974,7 @@ Against the state `intermediate-tree`, six of the eleven files differ
 (`vllmbench_artifact.py`, `vllmbench_launcher.py`, `vllmbench_preflight.py`,
 `vllmbench_scheduler.py`, `vllmbench_timing.py`, `vllmbench_types.py`). Seven
 files changed again afterwards, and the [final-tree matrix](#final-tree-matrix)
-repeats this matrix on the files as they stand at the end of this change. This
+repeats this matrix on the last state of the files that this record ran. This
 section stays in the record for two reasons: its manifest cells wrote the frozen
 test fixture, and its launcher runs are the same matrix on another evening, on
 which no decode step without a CUDA graph of the two decode `auto` runs read
@@ -1205,7 +1205,7 @@ record.
 ## Final-tree matrix
 
 The runs above loaded earlier states of the runtime files. The 18 runs of this
-section loaded the files of this change as they stand at its end (runtime state
+section loaded the last state of the files that this record ran (runtime state
 `final-tree` in [`runs.json.gz`](runs.json.gz), which lists the sha256 of each): 12
 launcher runs by hand (`ft-*`) and 6 collector cells (`c-ft-*`). The files were
 not committed; the tree is AISim main
@@ -1400,8 +1400,10 @@ All runs of the table loaded the files of this state, except the last row
   in the cache (0.4 to 1.0 s where every run of the first pass compiled for
   15 to 18 s). A launcher run of the second pass took 42 to 69 s, and its rank
   file records `limits.num_gpu_blocks: 2920` where the files of the first pass
-  record 2888. A launcher run with an output path of its own compiles the
-  model, as every run of the first pass, the probes and the controls did.
+  record 2888. With these files a launcher run with an output path of its own
+  compiled the model, as every run of the first pass, the probes and the
+  controls did. Later files keep the benchmark block out of the key
+  ([record](../fpm_vllmbench_compile_cache_20261228/README.md)).
 - The probe, control and second-pass runs are no records of this section. The
   `forward_index` and the `iteration_index` of every sample of their decode
   `auto` runs equal those of `ft-decode-auto` (7 runs), and likewise for the
@@ -1951,10 +1953,13 @@ the runtime files it loaded (`runtime_state`, described under `runtime_states`):
 | 6 runs on two GPUs (`*-fixed`) | `intermediate-tree` with two files changed in a scratch copy | `kit/runtime-fix.sha256` and `patches/` of the two-GPU archive |
 | 19 parity runs of Dynamo's worker | Dynamo `77723136624bbcb3270725443f9026dcd6f45d27` with an extension built at `b71c73469d`; seven of them with the tracer lines | `instr-patches/` of the parity archive |
 | 10 launcher runs and 6 collector cells of the second intermediate state, 54 runs of the second two-GPU allocation | State `second-intermediate-tree`: the 11 `vllmbench_*.py` files as they stood for these runs (10 December, 21:28 PST, to 11 December, 01:02 PST), uncommitted, on AISim main `7ad9c9ec94499022d580bae41881aa78419f8b63`. Each launcher run of the matrix recorded the 11 sha256 values before it started and found them unchanged after it ended; the cells staged the same files; the two-GPU allocation checked its copy on the node at its start and at its end | `runtime_states["second-intermediate-tree"]` of `runs.json.gz`; `command.txt` and `result.json` of each run directory, `logs/slurm-runtime` of each cell and `runtime-final/SHA256SUMS` of the archive of the matrix; `kit/runtime.sha256` of the archive of the allocation |
-| 12 final-tree launcher runs, 6 final-tree collector cells, 74 runs of the third two-GPU allocation | State `final-tree`: the 11 `vllmbench_*.py` files of this change as they stand at its end, uncommitted, on AISim main `8e9c22ee665c7a46319c99c962d6535b3629d8bb`. Recorded as for the state before: by every launcher run before and after it (11 December, 17:18 to 17:35 PST), by the files the cells staged (17:53 to 18:19 PST), and by the two-GPU allocation, which copied the files at 14:58 PST and checked its copy on the node at its start and at its end | `runtime_states["final-tree"]` of `runs.json.gz`; `command.txt` and `result.json` of each run directory, `logs/slurm-runtime` of each cell and `runtime-final/SHA256SUMS` of the final-tree archive; `kit/runtime.sha256` of the archive of the allocation |
+| 12 final-tree launcher runs, 6 final-tree collector cells, 74 runs of the third two-GPU allocation | State `final-tree`: the 11 `vllmbench_*.py` files as they stood for these runs, uncommitted, on AISim main `8e9c22ee665c7a46319c99c962d6535b3629d8bb`. Recorded as for the state before: by every launcher run before and after it (11 December, 17:18 to 17:35 PST), by the files the cells staged (17:53 to 18:19 PST), and by the two-GPU allocation, which copied the files at 14:58 PST and checked its copy on the node at its start and at its end | `runtime_states["final-tree"]` of `runs.json.gz`; `command.txt` and `result.json` of each run directory, `logs/slurm-runtime` of each cell and `runtime-final/SHA256SUMS` of the final-tree archive; `kit/runtime.sha256` of the archive of the allocation |
 
 The state `final-tree` is the last state of the runtime files that this record
-ran, and the state of the files of this change. It differs from the state
+ran. Three of its files changed after it, `vllmbench_points.py`,
+`vllmbench_launcher.py` and `vllmbench_scheduler.py`: the benchmark
+configuration left the keys of vLLM's caches
+([record](../fpm_vllmbench_compile_cache_20261228/README.md)). It differs from the state
 `second-intermediate-tree` in seven files and from `intermediate-tree` in the
 same seven; the [final-tree matrix](#final-tree-matrix) and the third
 allocation of [Two GPUs on the later states](#two-gpus-on-the-later-states) are
@@ -2015,7 +2020,7 @@ changes of the files were written and checked, of which no record was kept;
 and one earlier pass of the last two groups, on a state of the runtime files
 between `second-intermediate-tree` and `final-tree` that this record does not
 describe (four of the eleven files changed after it, and the runs were made
-again on the files as they stand): the workstation matrix with its test
+again on `final-tree`): the workstation matrix with its test
 sessions and control runs, 3,317 s, and a two-GPU allocation of 7,933 s,
 together 19,183 GPU-seconds. The phase split of a launcher run is in
 [Runs](#runs): the sweep takes seconds, the engine start and shutdown the rest.
@@ -2028,10 +2033,11 @@ AISIM_VLLMBENCH_GPU_TEST=1 <vllm python> -m pytest --noconftest -o addopts="" --
     tests/e2e/collector/test_fpm_vllmbench_gpu.py
 ```
 
-The test starts the launcher five times with the flags of the runs above (aggregated
+At the time of this record the test started the launcher five times with the flags
+of the runs above (aggregated
 with `auto`, decode with `host`, prefill with `cuda-event`, an aggregated sweep
 that is stopped with SIGTERM to the launcher alone, and a refused flag) and
-checks the result files. A single run, from `python/aisim` (the launcher starts
+checked the result files. A single run, from `python/aisim` (the launcher starts
 from any directory when it is given by its full path):
 
 ```bash
