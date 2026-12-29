@@ -602,6 +602,51 @@ def test_collect_rejects_missing_literal_companion_before_upload(handoff, missin
     assert transfer.collect(str(wheel)) == {"aisim.whl": wheel}
 
 
+@pytest.mark.parametrize("status", ["000", "200"])
+def test_interrupted_download_restarts_once_without_partial_bytes(tmp_path, monkeypatch, status):
+    path = tmp_path / "wheel"
+    retries = []
+
+    def run(command, **kwargs):
+        assert command[command.index("--output") + 1] == str(path)
+        assert "private-token" not in str(command)
+        retries.append(command[command.index("--retry") + 1])
+        if len(retries) == 1:
+            path.write_bytes(b"partial")
+            return SimpleNamespace(stdout=status, returncode=56)
+        assert not path.exists()
+        path.write_bytes(b"complete")
+        return SimpleNamespace(stdout="200", returncode=0)
+
+    monkeypatch.setattr(transfer.subprocess, "run", run)
+    monkeypatch.setattr(transfer.time, "sleep", lambda _: None)
+    transfer.transfer("https://artifactory.invalid/wheel", "private-token", path)
+    assert retries == ["3", "0"]
+    assert path.read_bytes() == b"complete"
+
+
+@pytest.mark.parametrize("upload,status,attempts", [(False, "000", 2), (True, "000", 1), (False, "403", 1)])
+def test_receive_error_is_bounded_and_never_replays_uploads_or_http_errors(
+    tmp_path, monkeypatch, upload, status, attempts
+):
+    path = tmp_path / "wheel"
+    path.write_bytes(b"original")
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(stdout=status, returncode=56, stderr="secret")
+
+    monkeypatch.setattr(transfer.subprocess, "run", run)
+    monkeypatch.setattr(transfer.time, "sleep", lambda _: None)
+    with pytest.raises(RuntimeError, match="curl exit 56") as error:
+        transfer.transfer("https://artifactory.invalid/wheel", "secret", path, upload=upload)
+    assert "secret" not in str(error.value)
+    assert len(calls) == attempts
+    if upload:
+        assert path.read_bytes() == b"original"
+
+
 @pytest.mark.parametrize("code,reason", [(6, "DNS"), (60, "TLS peer certificate"), (28, "timed out")])
 def test_curl_transport_diagnostics_do_not_expose_private_stderr(tmp_path, monkeypatch, code, reason):
     token = 'secret-"token\\value'

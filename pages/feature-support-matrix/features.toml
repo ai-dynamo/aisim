@@ -144,21 +144,21 @@ title = "Speculative decoding"
 name = "MTP"
 doc = "replay/engine/speculation.md#mtp"
 cells = ["limited", "limited", "limited"]
-note = "1–5 drafts with a supplied acceptance rate; TensorRT-LLM keeps its legacy scheduling approximation."
+note = "1–16 drafts with a supplied acceptance rate; TensorRT-LLM keeps its legacy scheduling approximation."
 
 [[sections.rows]]
 name = "EAGLE-3, DSPARK"
 doc = "replay/engine/speculation.md#registered-schemes"
 # config/engine.py _validate_speculation: vLLM and SGLang only.
 cells = ["limited", "limited", "not_supported"]
-note = "Linear 1–5 token drafts with a supplied acceptance rate; no tree drafting; model-family gates apply."
+note = "Linear 1–16 token drafts with a supplied acceptance rate; no tree drafting; model-family gates apply."
 
 [[sections.rows]]
 name = "DFlash, draft model"
 doc = "replay/engine/speculation.md#registered-schemes"
 # aisim_core/sdk/speculation/{dflash,draft_model}.py: _SUPPORTED_BACKENDS = ("vllm",).
 cells = ["limited", "not_supported", "not_supported"]
-note = "Linear 1–5 token drafts from a draft checkpoint; DFlash covers Llama and DeepSeek V4."
+note = "Linear 1–16 token drafts from a draft checkpoint; DFlash covers Llama and DeepSeek V4."
 
 [[sections.rows]]
 name = "N-gram prompt lookup"
