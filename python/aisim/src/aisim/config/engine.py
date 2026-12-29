@@ -2935,6 +2935,8 @@ def _validate_prediction_mamba_cache(engine: EnginePredictionConfig) -> None:
             raise ValueError("kv_cache.mamba_cache requires backend=sglang and mode=aggregated")
         if not worker.kv_cache.prefix_caching:
             raise ValueError("kv_cache.mamba_cache requires prefix_caching=true")
+        if worker.kv_cache.swa_prefix_tails not in (None, "auto"):
+            raise ValueError("kv_cache.mamba_cache does not support swa_prefix_tails")
         parallel = worker.parallelism
         if parallel.attention_data != 1 or parallel.prefill_context not in (None, 1) or parallel.pipeline != 1:
             raise ValueError("kv_cache.mamba_cache requires attention_data=1, prefill_context=1 and pipeline=1")

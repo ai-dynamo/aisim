@@ -658,6 +658,7 @@ def test_documented_sglang_mamba_cache_example_validates_and_lowers(monkeypatch)
     [
         ({"backend": "vllm"}, "mamba_cache requires backend=sglang"),
         ({"prefix_caching": False}, "mamba_cache requires prefix_caching=true"),
+        ({"swa_prefix_tails": 1}, "mamba_cache does not support swa_prefix_tails"),
         (
             {"hicache": {"num_host_blocks": 64}, "bytes_per_token": 1024},
             "max_host_states is required",
@@ -691,6 +692,19 @@ def test_prediction_rejects_invalid_sglang_mamba_cache(update, message) -> None:
     engine["workers"]["aggregated"]["kv_cache"].update(update)
     with pytest.raises(ValidationError, match=message):
         CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_sglang_mamba_cache_rejects_auto_swa_tails_before_replay(tmp_path) -> None:
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": ["DeepseekV4ForCausalLM"]}))
+    engine = {**_mamba_engine(), "model": str(tmp_path)}
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    with pytest.raises(ValueError, match="mamba_cache does not support swa_prefix_tails"):
+        prediction_to_replay_spec(config)
+
+    engine["workers"]["aggregated"]["kv_cache"]["swa_prefix_tails"] = None
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    args = prediction_to_replay_spec(config).backend_deployment.agg_engine_args
+    assert "mamba_cache" in args["sglang"] and "swa_prefix_tails" not in args["sglang"]
 
 
 def test_prediction_rejects_sglang_mamba_cache_on_a_disaggregated_worker() -> None:
