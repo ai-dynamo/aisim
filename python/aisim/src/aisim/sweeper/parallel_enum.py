@@ -104,12 +104,11 @@ def _ladder_upto(max_value: int, ladder: tuple[int, ...] = _DIM_LADDER) -> list[
     return [v for v in ladder if v <= max_value]
 
 
-def _backend_allows_moe_tp(backend: str, *, enable_wideep: bool, moe_backend: str | None) -> bool:
+def _backend_allows_moe_tp(backend: str, *, moe_backend: str | None) -> bool:
     """sglang's EP-only MoE *kernels* (deepep_moe / megamoe) require moe_tp=1. wideEP
     (multinode wide expert-parallelism) does NOT force it on its own: real GLM-5 sglang
     deployments run MoE tensor-parallel multinode (InferenceX reports EP=1), so MoE-TP
-    stays available. ``enable_wideep`` is accepted for call-site compatibility."""
-    del enable_wideep  # no longer gates MoE-TP; kept in the signature for callers
+    stays available."""
     return not (backend == "sglang" and moe_backend in {"deepep_moe", "megamoe"})
 
 
@@ -118,7 +117,6 @@ def enumerate_worker_shapes(
     is_moe: bool,
     backend: str,
     gpus_per_worker: int,
-    enable_wideep: bool = False,
     moe_backend: str | None = None,
     allow_moe_pure_tp: bool = True,
     allow_hybrid: bool = False,
@@ -159,7 +157,6 @@ def enumerate_worker_shapes(
                         and moe_tp > 1
                         and not _backend_allows_moe_tp(
                             backend,
-                            enable_wideep=enable_wideep,
                             moe_backend=moe_backend,
                         )
                     ):
@@ -197,7 +194,6 @@ def enumerate_parallel_configs(
     min_gpu_budget: int | None = None,
     min_gpus_per_worker: int = 1,
     gpus_per_worker_candidates: tuple[int, ...] = _DEFAULT_GPUS_PER_WORKER,
-    enable_wideep: bool = False,
     moe_backend: str | None = None,
     allow_moe_pure_tp: bool = True,
 ) -> list[ReplicaParallelConfig]:
@@ -224,7 +220,6 @@ def enumerate_parallel_configs(
             is_moe=is_moe,
             backend=backend,
             gpus_per_worker=g,
-            enable_wideep=enable_wideep,
             moe_backend=moe_backend,
             allow_moe_pure_tp=allow_moe_pure_tp,
         )
@@ -248,7 +243,6 @@ def enumerate_disagg_configs(
     min_gpu_budget: int | None = None,
     min_gpus_per_worker: int = 1,
     gpus_per_worker_candidates: tuple[int, ...] = _DEFAULT_GPUS_PER_WORKER,
-    enable_wideep: bool = False,
     moe_backend: str | None = None,
     allow_moe_pure_tp: bool = True,
 ) -> list[DisaggParallelConfig]:
@@ -271,7 +265,6 @@ def enumerate_disagg_configs(
         gpu_budget=gpu_budget,
         min_gpus_per_worker=min_gpus_per_worker,
         gpus_per_worker_candidates=gpus_per_worker_candidates,
-        enable_wideep=enable_wideep,
         moe_backend=moe_backend,
         allow_moe_pure_tp=allow_moe_pure_tp,
     )

@@ -362,9 +362,8 @@ def _trtllm_scale(phase):
 
 
 def _trtllm_cfg(enable_eplb, wideep_num_slots):
-    # enable_wideep=True dropped: the deprecated flag is inert -- the large-EP
-    # graph is selected by moe_comm_backend (set below), which is what this
-    # oracle exercises.
+    # The large-EP graph is selected by moe_comm_backend (set below), which is
+    # what this oracle exercises.
     cfg = config.ModelConfig(
         tp_size=1,
         moe_tp_size=1,

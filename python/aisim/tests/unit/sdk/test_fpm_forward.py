@@ -205,6 +205,16 @@ def _model_config(**overrides) -> sdk_config.ModelConfig:
     return sdk_config.ModelConfig(**defaults)
 
 
+def test_fpm_request_identity_asks_for_cells_collected_without_wideep():
+    """The tables keep the ``enable_wideep`` column and the collector records only False in it.
+    No ``ModelConfig`` field feeds it, so nothing on the config can move a request off those cells."""
+    config = _model_config()
+    config.enable_wideep = True  # a stray attribute, not a field
+    op = FPMForwardOp("decode", config, MODEL_PATH, sol_ops=[])
+    identity = dict(zip(_CELL_MATCH_COLUMNS, op._match_identity, strict=True))
+    assert (identity["enable_wideep"], identity["enable_eplb"]) == ("False", "False")
+
+
 @pytest.fixture
 def fpm_database_probe(tmp_path, request):
     """Invented K3 timings with real loader identity, not measured GPU data."""

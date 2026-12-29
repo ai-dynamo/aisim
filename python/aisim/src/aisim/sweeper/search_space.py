@@ -268,7 +268,6 @@ def _mixed_budget_candidates(search_space, backend: str, custom_by_role) -> list
                 is_moe=mh.is_moe,
                 backend=backend,
                 gpus_per_worker=width,
-                enable_wideep=mh.enable_wideep,
             )
         ]
         replica_key = f"{role}_replicas"
@@ -606,7 +605,6 @@ def _heterogeneous_disagg_configs(
                     is_moe=mh.is_moe,
                     backend=backend,
                     gpus_per_worker=config.shape.gpus_per_worker,
-                    enable_wideep=mh.enable_wideep,
                     allow_hybrid=True,
                 )
             ]
@@ -627,9 +625,7 @@ def _heterogeneous_disagg_configs(
         candidates = [
             ReplicaParallelConfig(shape, 1)
             for width in _DEFAULT_GPUS_PER_WORKER
-            for shape in enumerate_worker_shapes(
-                is_moe=mh.is_moe, backend=backend, gpus_per_worker=width, enable_wideep=mh.enable_wideep
-            )
+            for shape in enumerate_worker_shapes(is_moe=mh.is_moe, backend=backend, gpus_per_worker=width)
         ]
         return tuple(
             (width, replicas)
