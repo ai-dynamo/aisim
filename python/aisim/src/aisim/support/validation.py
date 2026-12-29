@@ -139,17 +139,17 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
         table = parquet.read()
         # Native replay uses the Parquet string type, even when Arrow restores a dictionary.
         text_columns = {column.path for column in parquet.schema if column.logical_type.type == "STRING"}
-        # Preserve profile strings that the native reader retypes from legacy Parquet annotations.
-        profile_text = (*nullable_text, *backend_columns)
+        if use_execution_columns:
+            nullable_text += EXECUTION_COLUMNS
+        # Preserve identity strings that the native reader retypes from legacy Parquet annotations.
+        identity_text = (*nullable_text, *backend_columns)
         for column in parquet.schema:
             name = column.path
-            if name in profile_text and column.converted_type in ("ENUM", "JSON"):
+            if name in identity_text and column.converted_type in ("ENUM", "JSON"):
                 index = table.schema.get_field_index(name)
                 if index >= 0:
                     table = table.set_column(index, name, table[index].cast(pa.string()))
                     text_columns.add(name)
-        if use_execution_columns:
-            nullable_text += EXECUTION_COLUMNS
         # Native replay requires the columns but treats null identity values as empty.
         for name in (*nullable_text, *topology_columns):
             index = table.schema.get_field_index(name)

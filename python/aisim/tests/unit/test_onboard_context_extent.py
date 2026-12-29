@@ -362,7 +362,8 @@ def test_validate_fpm_treats_nullable_profile_identity_values_as_unmatched(tmp_p
     assert "No one-request context was measured for decode." in _mark_extent(request, extent)
 
 
-def test_validate_fpm_accepts_native_json_annotated_profile_strings(tmp_path):
+@pytest.mark.parametrize("column", ["kv_cache_dtype", "execution_profile"])
+def test_validate_fpm_accepts_native_json_annotated_profile_strings(tmp_path, column):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -374,7 +375,6 @@ def test_validate_fpm_accepts_native_json_annotated_profile_strings(tmp_path):
     _extent_rows(tmp_path, request)("decode", 1, 0, 262144)
     path = tmp_path / "systems/data/gb200/vllm/0.24.0/fpm_forward_perf.parquet"
     table = pq.ParquetFile(path).read()
-    column = "kv_cache_dtype"
     table = table.set_column(table.schema.get_field_index(column), column, table[column].cast(pa.json_()))
     pq.write_table(table, path)
 
