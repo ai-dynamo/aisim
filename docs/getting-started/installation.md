@@ -9,7 +9,19 @@ Use Python **3.11–3.14** in an isolated environment. Simulation runs on the ho
 
 Python 3.14 support requires this source revision or a release that includes the updated Vizier/JAX dependencies; `aisim==0.14.0b1` requires Python 3.11–3.13. The Bayesian sweeper uses an exact `google-vizier-dev` pin because stable Vizier still pins an Equinox version incompatible with the required newer JAX.
 
-Prefer a fresh environment for this upgrade. When reusing an environment, uninstall `google-vizier` before installing the updated AISim wheel: `google-vizier` and `google-vizier-dev` own the same `vizier` package, and the old distribution retains incompatible dependency requirements. Run `python -m pip check` after installation.
+The base install supports prediction and random search without JAX or Vizier.
+The default Bayesian optimizer in `aisim recommend` uses the search extra.
+
+```bash
+python -m pip install 'aisim[search]'
+python -m pip check
+```
+
+For a local build, run `python -m pip install '/path/to/aisim-VERSION-PLATFORM.whl[search]'`
+with your wheel path. The `dev` extra already includes `search`.
+Prefer a fresh environment for Bayesian search. When reusing an environment,
+uninstall `google-vizier` before installing the search extra because
+`google-vizier` and `google-vizier-dev` own the same `vizier` package.
 
 ## Choose a package and matching documentation
 
@@ -155,7 +167,12 @@ the equivalent compiler and linker tools. The workspace uses Rust edition
 [build action](../../.github/actions/build-platform-wheel/action.yml) for CI's
 toolchain choices and [DEVELOPMENT.md](../../DEVELOPMENT.md) for validation.
 
-Current performance data is checked-in Parquet. Git LFS is needed only for
+AISim fetches [measured operator tables](../reference/cli.md#default-operation-data)
+from the pinned Hugging Face dataset on first use. After an upgrade,
+`aisim init --all` can reuse a previously saved dataset revision. To cache
+the current release's DeepSeek V4.1 profiles before going offline, follow the
+[profile warm-up instructions](../../python/aisim/src/aisim_core/systems/profiles/dsv41/README.md)
+while connected. Git LFS is needed only for
 retained legacy text assets and tests that use them. Re-run `uv sync` after
 changes to Rust or packaging, and verify the imported paths shown above point
 to the intended environment.
