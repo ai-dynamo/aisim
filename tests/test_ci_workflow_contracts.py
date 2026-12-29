@@ -5065,6 +5065,9 @@ def test_nightly_license_matrix_covers_the_smoked_python_versions():
         ("License", "MIT", True),
         ("License", "GPL-3.0-only", False),
         ("License-Expression", "BSD-3-Clause AND ISC", True),
+        ("License-Expression", "BSD-3-Clause AND MIT", True),
+        ("License-Expression", "BSD-3-Clause AND 0BSD AND MIT AND CC0-1.0", True),
+        ("License-Expression", "BSD-3-Clause AND MIT AND GPL-3.0-only", False),
         ("License-Expression", "BSD-3-Clause AND GPL-3.0-only", False),
     ],
 )
