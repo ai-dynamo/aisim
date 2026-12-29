@@ -247,6 +247,20 @@ def test_validate_fpm_context_extent_uses_legacy_identity_for_schema_6(
     assert _context_extent(request, tmp_path)["decode"]["max_request_context_tokens"] == 524288
 
 
+@pytest.mark.parametrize("schema_version", [5, 9])
+def test_validate_fpm_reports_unsupported_timing_table_schema(tmp_path, schema_version):
+    from aisim.support.validation import _context_extent, _mark_extent
+
+    request = _request()
+    _extent_rows(tmp_path, request, schema_version=schema_version)("decode", 1, 0, 262144)
+
+    extent = _context_extent(request, tmp_path)
+
+    reason = "the published FPM timing table has an unsupported schema"
+    assert extent["unavailable"] == reason
+    assert _mark_extent(request, extent) == [f"the context extent is unavailable: {reason}"]
+
+
 def test_validate_fpm_context_extent_is_unavailable_without_a_profile_deployment(tmp_path):
     from aisim.support.validation import _context_extent, _mark_extent
 
