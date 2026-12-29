@@ -9,7 +9,7 @@ import pytest
 import yaml
 from collector import case_generator, skips
 from collector.model_cases import _backend_registry_ops, build_collection_case_plan
-from collector.op_plans import OP_PLANS, plan
+from collector.op_plans import OP_PLANS, XpuAttentionCase, plan
 from collector.skips import SKIPS, case_dtypes, filter_cases
 
 pytestmark = pytest.mark.unit
@@ -121,6 +121,8 @@ def test_model_entries_name_a_whole_model_or_one_op(monkeypatch):
         ([{"dtype": "fp8", "sm": ["89"]}], "SM versions"),
         ([{"backend": "trtllm", "model": "A", "dtype": "fp8"}], "may name only run selectors"),
         ([{"backend": "trtllm", "model": ["A", 1]}], "case-file architectures"),
+        # Model rows drop before cases merge, where the run's XPU system is unknown.
+        ([{"backend": "vllm", "model": "A", "system": "b60"}], "cannot name a system"),
     ],
 )
 def test_malformed_entries_are_rejected(entries, message):
@@ -143,9 +145,11 @@ def test_entries_name_known_backends_ops_and_case_files():
 
 def test_case_keys_exist_on_the_op_plans_they_name():
     for entry in SKIPS:
-        keys = set(entry) - {"backend", "op", "sm", "sm_except", "model", "dtype", "dispatch"}
+        keys = set(entry) - {"backend", "op", "sm", "sm_except", "system", "model", "dtype", "dispatch"}
         for op in _listed(entry.get("op", [])):
             case_type = OP_PLANS[op].case_type if op in OP_PLANS else None
+            if "system" in entry and op in ("attention_context", "attention_generation"):
+                case_type = XpuAttentionCase
             for key in keys if case_type is not None else ():
                 assert key in case_type._fields or isinstance(getattr(case_type, key, None), property), (entry, key)
             if "dispatch" in entry:
@@ -223,3 +227,18 @@ def test_vllm_plans_mxfp8_activation_moe_for_deepseek_v4_only(monkeypatch):
     assert {"openai/gpt-oss-120b", "openai/gpt-oss-20b", "moonshotai/Kimi-K3"} <= vllm
     sglang = {case.model_name for case in plan("moe", "sglang", 100).cases if case.moe_type == "w4a8_mxfp4_mxfp8"}
     assert {"openai/gpt-oss-120b", "moonshotai/Kimi-K3"} <= sglang
+
+
+def test_zipf_moe_cases_run_on_sglang_only():
+    from collector.op_plans import MoeCase
+
+    def case(distribution, alpha):
+        return MoeCase("fp8_block", (32,), 2560, 640, 10, 512, 1, 2, "Qwen/Qwen3.8-Flash-Next-FP8", distribution, alpha)
+
+    zipf, power_law = case("zipf", 1.04), case("power_law", 1.2)
+    for sm in (90, 100, 103, 120):
+        for backend in ("trtllm", "vllm"):
+            kept, skipped = filter_cases([zipf, power_law], backend, "moe", sm)
+            assert kept == [power_law]
+            assert [(entry["op"], region) for _case, entry, region in skipped] == [("moe", "distribution=zipf")]
+        assert filter_cases([zipf, power_law], "sglang", "moe", sm)[0] == [zipf, power_law]

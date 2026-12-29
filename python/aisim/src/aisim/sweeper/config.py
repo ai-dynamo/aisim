@@ -21,11 +21,23 @@ from __future__ import annotations
 import math
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationInfo,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
+from aisim.config.engine import SGLANG_ENGINE_LAUNCH_FIELDS
 from aisim.config.traffic import AgenticProfileOptions, AgenticSnapshotOptions, WekaChatTemplate
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS
 
 from ..aiperf_metrics import AIPerfMetric, MetricConstraint
 from ..config.ais_perf_model import anchor_paths, reject_repeated_keys, warn_old_keys
@@ -41,6 +53,7 @@ from ..config.common import (
 )
 from ..config.engine import (
     PREFILL_INTERVAL_FIELDS,
+    AcceptedByDraftDepth,
     MtpDepthSearch,
     NgramSpeculationConfig,
     PositiveInt,
@@ -51,6 +64,8 @@ from ..config.engine import (
 )
 from .ais_perf_model import lower_search_space
 
+TRAFFIC_LOAD_SEARCH_FIELDS = ("load_search_field", "load_choices", "load_range", "load_integer", "load_log_scale")
+
 
 class OptimizationTarget(str, Enum):
     """What the search optimizes for.
@@ -59,11 +74,16 @@ class OptimizationTarget(str, Enum):
     multi-objective mode: the search optimizes the Pareto tradeoff between the scalar
     targets listed in :attr:`OptimizationGoal.pareto_objectives` (default: throughput per
     GPU vs per-user throughput — the InferenceX tok/s/gpu vs tok/s/user frontier).
+
+    ``throughput*`` counts output tokens; ``total_throughput*`` counts input and output
+    tokens, for benchmarks whose throughput axis includes the prompt.
     """
 
     THROUGHPUT = "throughput"  # maximize replay throughput
     THROUGHPUT_PER_GPU = "throughput_per_gpu"  # maximize throughput / avg GPU (tok/s/gpu)
     THROUGHPUT_PER_USER = "throughput_per_user"  # maximize mean per-user output throughput (tok/s/user)
+    TOTAL_THROUGHPUT = "total_throughput"  # maximize input + output token throughput
+    TOTAL_THROUGHPUT_PER_GPU = "total_throughput_per_gpu"  # maximize total throughput / avg GPU (tok/s/gpu)
     TTFT = "ttft"  # minimize mean time to first token
     E2E_LATENCY = "e2e_latency"  # minimize mean end-to-end latency
     GOODPUT = "goodput"  # maximize SLA-satisfying throughput
@@ -115,6 +135,10 @@ class SLATarget(BaseModel):
 # Used to gate their SLA requirement on both the scalar
 # target and the per-objective list under a pareto goal.
 _SLA_TARGETS = frozenset({OptimizationTarget.GOODPUT, OptimizationTarget.GOODPUT_PER_GPU})
+
+# Targets that count input tokens as well as output tokens. Only a replay report carries
+# ``total_throughput_tok_s``; the analytical EPD overlay composes output tokens only.
+_TOTAL_TOKEN_TARGETS = frozenset({OptimizationTarget.TOTAL_THROUGHPUT, OptimizationTarget.TOTAL_THROUGHPUT_PER_GPU})
 
 # Adapters that keep min_gpus well defined. Router placement adds no GPUs and leaves the
 # engine pool static; Planner autoscaling would make the provisioned GPU count time-varying.
@@ -270,6 +294,14 @@ class EncoderSearch(BaseModel):
         return value
 
 
+def _validate_agentic_lane_value(value: Any, info: ValidationInfo) -> Any:
+    if (info.data or {}).get("load_search_field") == "agentic_lanes" and (
+        type(value) not in (int, float) or value < 1 or value % 1 != 0
+    ):
+        raise ValueError("agentic_lanes load search values must be positive integers")
+    return value
+
+
 class Workload(BaseModel):
     """Traffic every candidate is evaluated against (KV load may be searched for Pareto).
 
@@ -323,8 +355,8 @@ class Workload(BaseModel):
     load_type: str | None = None
     # Unified-CLI internal search dimension for a public traffic.load field.
     load_search_field: str | None = None
-    load_choices: list[int | float] | None = None
-    load_range: list[float] | None = None
+    load_choices: list[Annotated[int | float, BeforeValidator(_validate_agentic_lane_value)]] | None = None
+    load_range: list[Annotated[float, BeforeValidator(_validate_agentic_lane_value)]] | None = None
     load_integer: bool = False
     load_log_scale: bool = False
 
@@ -338,10 +370,13 @@ class Workload(BaseModel):
     weka_chat_template: WekaChatTemplate | None = None
     arrival_speedup_ratio: float = 1.0  # scale trace inter-arrival times
     agentic_lanes: int | None = Field(default=None, strict=True, gt=0)
+    scale_agentic_lanes_by_attention_dp: bool = Field(default=False, strict=True)
     agentic_snapshot: AgenticSnapshotOptions | None = None
     agentic_warmup: bool = Field(default=False, strict=True)
+    agentic_warmup_requests_per_lane: int | None = Field(default=None, strict=True, gt=0)
     agentic_warmup_policy: Literal["repeated_prefixes", "live_trajectory_v1", "primers_only"] = "repeated_prefixes"
     agentic_profile: AgenticProfileOptions | None = None
+    ignore_trace_delays: bool = Field(default=False, strict=True)
     # Closed-loop replay over a *trace*: cap in-flight requests at this many (the
     # trace's timestamps are ignored; a new request starts as one finishes). For a
     # *synthetic* closed-loop workload use ``concurrency`` or ``kv_load_ratio`` instead.
@@ -404,6 +439,13 @@ class Workload(BaseModel):
         result = handler(self)
         if self.agentic_warmup_policy == "repeated_prefixes":
             result.pop("agentic_warmup_policy", None)
+        if self.agentic_warmup_requests_per_lane is None:
+            result.pop("agentic_warmup_requests_per_lane", None)
+        if not self.ignore_trace_delays:
+            result.pop("ignore_trace_delays", None)
+        # Keep existing search fingerprints when lane scaling is disabled.
+        if not self.scale_agentic_lanes_by_attention_dp:
+            result.pop("scale_agentic_lanes_by_attention_dp", None)
         # Saved workloads without a chat template serialize as before it existed.
         if self.weka_chat_template is None:
             result.pop("weka_chat_template", None)
@@ -459,6 +501,12 @@ class Workload(BaseModel):
             return None
         return 1000.0 / self.request_rate
 
+    def _validate_load_domain(self) -> None:
+        if self.load_choices is not None and not self.load_choices:
+            raise ValueError("load_choices must be nonempty")
+        if self.load_range is not None and (len(self.load_range) != 2 or self.load_range[0] >= self.load_range[1]):
+            raise ValueError("load_range must contain [min, max] with min < max")
+
     @model_validator(mode="after")
     def _validate_workload(self) -> Workload:
         if self.agentic_profile is not None:
@@ -486,14 +534,42 @@ class Workload(BaseModel):
             raise ValueError("live_trajectory_v1 requires agentic_warmup and agentic_profile")
         if self.agentic_warmup_policy == "primers_only" and not self.agentic_warmup:
             raise ValueError("primers_only requires agentic_warmup")
+        if self.agentic_warmup_requests_per_lane is not None:
+            if not self.agentic_warmup:
+                raise ValueError("agentic_warmup_requests_per_lane requires agentic_warmup")
+            if self.agentic_warmup_policy == "primers_only":
+                raise ValueError("agentic_warmup_requests_per_lane cannot be combined with primers_only")
+        if self.ignore_trace_delays:
+            if self.arrival_speedup_ratio != 1.0 or self.load_search_field == "arrival_speedup_ratio":
+                raise ValueError("ignore_trace_delays cannot be combined with arrival_speedup_ratio")
+            if (
+                self.trace_path is None
+                or self.source_type != "trace"
+                or self.load_type != "trace_timestamps"
+                or self.replay_concurrency is not None
+                or self.load_search_field == "replay_concurrency"
+                or self.trace_format not in {"weka", "agentic_mooncake", "dynamo"}
+            ):
+                raise ValueError("ignore_trace_delays requires weka, agentic_mooncake, or agentic dynamo input")
         if self.agentic_snapshot is not None and self.agentic_lanes is None:
             raise ValueError("agentic_snapshot requires positive agentic_lanes")
-        if (
-            self.agentic_snapshot is not None
-            and self.agentic_snapshot.initial_selections is not None
-            and len(self.agentic_snapshot.initial_selections) != self.agentic_lanes
-        ):
-            raise ValueError("initial_selections must contain exactly one selection per lane")
+        if self.load_search_field == "agentic_lanes":
+            if self.agentic_lanes is None or not self.load_integer:
+                raise ValueError("agentic_lanes load search requires positive agentic_lanes and load_integer=True")
+            if (self.load_choices is None) == (self.load_range is None):
+                raise ValueError("agentic_lanes load search requires exactly one of load_choices or load_range")
+            self._validate_load_domain()
+            if self.load_choices is not None and self.agentic_lanes not in self.load_choices:
+                raise ValueError("agentic_lanes must be one of load_choices")
+            if self.load_range is not None and not self.load_range[0] <= self.agentic_lanes <= self.load_range[1]:
+                raise ValueError("agentic_lanes must be within load_range")
+        if self.scale_agentic_lanes_by_attention_dp and self.agentic_lanes is None:
+            raise ValueError("scale_agentic_lanes_by_attention_dp requires positive agentic_lanes")
+        if self.agentic_snapshot is not None and self.agentic_snapshot.initial_selections is not None:
+            if self.load_search_field == "agentic_lanes" or self.scale_agentic_lanes_by_attention_dp:
+                raise ValueError("initial_selections requires a fixed agentic_lanes count")
+            if len(self.agentic_snapshot.initial_selections) != self.agentic_lanes:
+                raise ValueError("initial_selections must contain exactly one selection per lane")
         if self.agentic_lanes is not None:
             if (
                 self.trace_path is None
@@ -546,10 +622,7 @@ class Workload(BaseModel):
             raise ValueError(f"concurrency must be a positive integer, got {self.concurrency!r}")
         if self.request_count is not None and (isinstance(self.request_count, bool) or self.request_count <= 0):
             raise ValueError("request_count must be a positive integer")
-        if self.load_choices is not None and not self.load_choices:
-            raise ValueError("load_choices must be nonempty")
-        if self.load_range is not None and (len(self.load_range) != 2 or self.load_range[0] >= self.load_range[1]):
-            raise ValueError("load_range must contain [min, max] with min < max")
+        self._validate_load_domain()
         if self.kv_load_ratio is not None:
             ratios = self.kv_load_ratio if isinstance(self.kv_load_ratio, list) else [self.kv_load_ratio]
             if isinstance(self.kv_load_ratio, list) and len(ratios) != 2:
@@ -647,13 +720,29 @@ class SearchSpace(BaseModel):
     min_gpu_budget: int | None = None
     context_length: int | None = None
     startup_time: float | None = None
-    aic_nextn: int | None = Field(default=None, strict=True, ge=0, le=5)
+    aic_nextn: int | None = Field(default=None, strict=True, ge=0, le=MAX_DRAFT_TOKENS)
     nextn_accepted: float | None = Field(default=None, strict=True, ge=0, allow_inf_nan=False)
+    # A draft-depth search domain: each candidate draws one depth and takes its acceptance from the table. Depth 0 is
+    # a candidate without speculative decoding. aic_nextn and nextn_accepted then hold the deepest depth, at which
+    # the parallel shapes that fit are enumerated before a candidate is drawn.
+    aic_nextn_choices: list[int] | None = None
+    nextn_accepted_by_nextn: AcceptedByDraftDepth | None = None
     enable_chunked_prefill: bool | None = Field(default=None, strict=True)
     enable_eplb: bool = Field(default=False, strict=True)
     wideep_num_slots: int | None = Field(default=None, strict=True, gt=0)
     moe_backend: str | None = None
     moe_kernel_source: str | None = None
+    # SGLang Gated DeltaNet kernel lanes, fixed for every candidate; None keeps
+    # SGLang's default lane. They require an SGLang-only search.
+    linear_attention_prefill_backend: str | None = None
+    linear_attention_decode_backend: str | None = None
+    # SGLang --linear-attn-verify-backend (None follows the decode lane) and
+    # --enable-linear-replayssm-spec, fixed for every candidate; SGLang only.
+    linear_attention_verify_backend: str | None = None
+    linear_attention_replayssm_spec: bool = Field(default=False, strict=True)
+    # SGLang --cuda-graph-backend-prefill, fixed for every candidate; None is
+    # unknown. SGLang only.
+    cuda_graph_backend_prefill: str | None = None
     attention_backend: str | None = None
     gemm_quant_mode: str | None = None
     moe_quant_mode: str | None = None
@@ -661,6 +750,10 @@ class SearchSpace(BaseModel):
     fmha_quant_mode: str | None = None
     comm_quant_mode: str | None = None
     tokenization: TokenizationConfig | None = None
+    # Session pinning (scheduler.session_affinity) of aggregated candidates and of disaggregated pairs. Not searched;
+    # omitted from the serialization when false so default inputs keep their fingerprint.
+    agg_session_affinity: bool = False
+    disagg_session_affinity: bool = False
     speculation: NgramSpeculationConfig | MtpDepthSearch | None = None
     encoder: EncoderSearch | None = None
 
@@ -910,6 +1003,18 @@ class SearchSpace(BaseModel):
         if not self._uses_legacy_estimator_provider():
             for role in ("agg", "prefill", "decode"):
                 result.pop(f"{role}_forward_model", None)
+        for name in ("agg_session_affinity", "disagg_session_affinity"):
+            if not result.get(name):
+                result.pop(name, None)
+        # Unset SGLang lanes and prefill graph backend keep a saved search
+        # byte-identical; an authored ReplaySSM false stays, as in the engine config.
+        for name in SGLANG_ENGINE_LAUNCH_FIELDS:
+            value = result.get(name)
+            if value is None or (value is False and name not in self.model_fields_set):
+                result.pop(name, None)
+        for name in ("aic_nextn_choices", "nextn_accepted_by_nextn"):
+            if result.get(name) is None:
+                result.pop(name, None)
         return result
 
     @model_validator(mode="after")
@@ -942,6 +1047,12 @@ class SearchSpace(BaseModel):
 
         return self._state_snapshots.get(role)
 
+    def session_affinity_active(self) -> bool:
+        """Whether a topology selected in deployment_mode pins sessions."""
+        return (self.agg_session_affinity and "agg" in self.deployment_mode) or (
+            self.disagg_session_affinity and "disagg" in self.deployment_mode
+        )
+
     @field_validator("afd_roles", mode="before")
     @classmethod
     def _validate_afd_role_domains(cls, value):
@@ -973,6 +1084,13 @@ class SearchSpace(BaseModel):
                 raise ValueError(
                     "AFD modes do not support parallel_configs/parallel_configs_by_mode; use role topology"
                 )
+            # AFD replay places sessions without a pin, so a pinned AFD pool would be scored unpinned.
+            pinned = {"aggregated"} if self.agg_session_affinity else set()
+            if self.disagg_session_affinity:
+                pinned |= {"prefill", "decode"}
+            for role, raw in self.afd_roles.items():
+                if role in pinned or (raw.get("scheduler") or {}).get("session_affinity"):
+                    raise ValueError(f"session affinity is not supported for the AFD {role} role")
         return self
 
     @field_validator("database_mode", mode="before")
@@ -986,6 +1104,28 @@ class SearchSpace(BaseModel):
         from aisim_core.sdk.config import normalize_kernel_source
 
         return normalize_kernel_source(value, "moe_kernel_source")
+
+    @field_validator(
+        "linear_attention_prefill_backend", "linear_attention_decode_backend", "linear_attention_verify_backend"
+    )
+    @classmethod
+    def _validate_linear_attention_backend(cls, value, info):
+        if value is None:
+            # An unset lane keeps SGLang's default; checking it needs no native runtime.
+            return None
+        from aisim_core.sdk.config import normalize_linear_attention_backend
+
+        return normalize_linear_attention_backend(value, info.field_name)
+
+    @field_validator("cuda_graph_backend_prefill")
+    @classmethod
+    def _validate_cuda_graph_backend_prefill(cls, value):
+        if value is None:
+            # Unset is unknown; checking it needs no native runtime.
+            return None
+        from aisim_core.sdk.config import normalize_cuda_graph_backend_prefill
+
+        return normalize_cuda_graph_backend_prefill(value)
 
     @model_validator(mode="after")
     def _validate_estimator_controls(self):
@@ -1114,6 +1254,21 @@ class SearchSpace(BaseModel):
     def _validate_engine_controls(self):
         if self.decode_radix_cache and "sglang" not in self.backend:
             raise ValueError("decode_radix_cache requires a search with backend=sglang")
+        # Every candidate builds its estimator with the lanes, and only SGLang
+        # accepts them: another searched backend would fail every candidate.
+        lanes = [
+            name
+            for name in (
+                "linear_attention_prefill_backend",
+                "linear_attention_decode_backend",
+                "linear_attention_verify_backend",
+                "linear_attention_replayssm_spec",
+                "cuda_graph_backend_prefill",
+            )
+            if is_active_engine_model_control(name, getattr(self, name))
+        ]
+        if lanes and set(self.backend) != {"sglang"}:
+            raise ValueError(f"{', '.join(lanes)} require a search with backend=sglang only, got {self.backend}")
         if self.decode_radix_cache and "disagg" in self.deployment_mode:
             if not self.decode_enable_prefix_caching:
                 raise ValueError("decode_radix_cache requires decode_enable_prefix_caching=true for SGLang decode")
@@ -1124,6 +1279,7 @@ class SearchSpace(BaseModel):
                 "enable_chunked_prefill is unsupported for AFD; "
                 "use workers.<role>.afd.chunked_prefill_size to size the chunked-prefill window"
             )
+        self._validate_draft_depth_domain()
         if self.aic_nextn and self.nextn_accepted is None:
             raise ValueError("aic_nextn requires explicit nextn_accepted")
         if self.nextn_accepted is not None and (not self.aic_nextn or self.nextn_accepted > self.aic_nextn):
@@ -1145,6 +1301,32 @@ class SearchSpace(BaseModel):
             if unsupported:
                 raise ValueError(f"engine model controls {unsupported} are unsupported for AFD")
         return self
+
+    def _validate_draft_depth_domain(self) -> None:
+        depths, accepted = self.aic_nextn_choices, self.nextn_accepted_by_nextn
+        if depths is None and accepted is None:
+            return
+        if depths is None or accepted is None:
+            raise ValueError("aic_nextn_choices and nextn_accepted_by_nextn must be set together")
+        if (
+            len(depths) < 2
+            or len(set(depths)) != len(depths)
+            or any(not 0 <= depth <= MAX_DRAFT_TOKENS for depth in depths)
+        ):
+            raise ValueError(f"aic_nextn_choices needs at least two distinct depths in 0..={MAX_DRAFT_TOKENS}")
+        if self.aic_nextn != max(depths):
+            raise ValueError("aic_nextn must be the deepest of aic_nextn_choices")
+        if set(accepted) != {depth for depth in depths if depth}:
+            raise ValueError("nextn_accepted_by_nextn needs one entry for each positive depth in aic_nextn_choices")
+        if any(not 0 <= value <= depth for depth, value in accepted.items()):
+            raise ValueError("nextn_accepted_by_nextn values must be within [0, depth]")
+        if self.nextn_accepted != accepted[self.aic_nextn]:
+            raise ValueError("nextn_accepted must be the acceptance of the deepest of aic_nextn_choices")
+        # A recorded profile and an AFD pool each price one draft depth.
+        if self.fpm_profile is not None:
+            raise ValueError("aic_nextn_choices cannot be combined with fpm_profile, which records one draft depth")
+        if self.afd_roles:
+            raise ValueError("aic_nextn_choices is unsupported for AFD")
 
     def requested_backend_version(self, backend: str) -> str | None:
         """Return the version pin for ``backend``; ``None`` means resolve latest."""
@@ -1431,6 +1613,7 @@ class SmartSearchConfig(BaseModel):
             or workload.load_search_field is not None
             or workload.load_choices is not None
             or workload.load_range is not None
+            or workload.scale_agentic_lanes_by_attention_dp
         ):
             raise ValueError("min_gpus requires a fixed absolute traffic load")
         if workload.is_trace_based:
@@ -1492,6 +1675,8 @@ class SmartSearchConfig(BaseModel):
             targets = self.goal.resolved_pareto_objectives if self.goal.is_pareto else [self.goal.target]
             if set(targets) & _SLA_TARGETS or (self.goal.sla is not None and not self.goal.requires_aggregate_sla):
                 raise ValueError("analytical EPD supports aggregate strict_sla, not per-request goodput")
+            if set(targets) & _TOTAL_TOKEN_TARGETS:
+                raise ValueError("analytical EPD reports output-token throughput only, not total-token throughput")
             workload.require_fixed_epd()
         elif workload.isl is None or workload.osl is None:
             raise ValueError("native encoder replay requires synthetic traffic with isl and osl, not a trace")

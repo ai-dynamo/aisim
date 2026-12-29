@@ -198,6 +198,54 @@ mod tests {
     use crate::perf_database::PerfDatabase;
 
     #[test]
+    fn saved_afd_pools_reject_unsupported_sglang_controls() {
+        use crate::perfmodel::engine::spec::EngineSpec;
+
+        let db = Arc::new(
+            PerfDatabase::load(
+                &crate::test_systems::path(""),
+                "h200_sxm",
+                "sglang",
+                "0.5.14",
+            )
+            .unwrap(),
+        );
+        for role in ["a", "f"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+                "parity_tests/perfmodel/goldens/afd_specs/moe_pure_h200_{role}_sglang.json"
+            ));
+            let spec: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            Engine::build(serde_json::from_value(spec.clone()).unwrap(), db.clone()).unwrap();
+            for (field, value) in [
+                ("cuda_graph_backend_prefill", serde_json::json!("full")),
+                (
+                    "linear_attention_prefill_backend",
+                    serde_json::json!("triton"),
+                ),
+                (
+                    "linear_attention_decode_backend",
+                    serde_json::json!("triton"),
+                ),
+                (
+                    "linear_attention_verify_backend",
+                    serde_json::json!("triton"),
+                ),
+                ("linear_attention_replayssm_spec", serde_json::json!(true)),
+            ] {
+                let mut invalid = spec.clone();
+                invalid["engine"][field] = value;
+                let invalid: EngineSpec = serde_json::from_value(invalid).unwrap();
+                let wire = EngineSpec::from_bincode(&invalid.to_bincode().unwrap()).unwrap();
+                assert!(
+                    matches!(Engine::build(wire, db.clone()), Err(AicError::InvalidEngineConfig(msg)) if msg.contains("AFD") && msg.contains(field)),
+                    "{role}: {field}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn physical_weights_count_source_layers_and_copies_without_work_scaling() {
         use crate::common::enums::GemmQuantMode;
         use crate::operators::GemmOp;

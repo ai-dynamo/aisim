@@ -18,6 +18,8 @@ from .recipes.inferencex_recipe import _normalize_yaml_server_args
 
 API = "https://inferencex.semianalysis.com/api/v1/"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# Source resolution runs without an AISim wheel. Mirror aisim_core.fpm_profile.MAX_DRAFT_TOKENS.
+MAX_DRAFT_TOKENS = 16
 
 
 def read_api(route, params, cache: Path):
@@ -67,10 +69,15 @@ def log_files(point, cache):
     return result
 
 
+def _validate_depth(depth):
+    if type(depth) is not int or not 1 <= depth <= MAX_DRAFT_TOKENS:
+        raise ValueError(f"unsupported or missing MTP depth: replay supports 1..{MAX_DRAFT_TOKENS}")
+    return depth
+
+
 def validate_mtp(value):
-    depth, accepted = value["depth"], value["accepted_draft_tokens"]
-    if type(depth) is not int or not 1 <= depth <= 5:
-        raise ValueError("unsupported MTP depth: replay supports 1..5")
+    depth = _validate_depth(value["depth"])
+    accepted = value["accepted_draft_tokens"]
     if type(accepted) not in (int, float) or not math.isfinite(accepted) or not 0 <= accepted <= depth:
         raise ValueError("accepted draft tokens must be finite and within [0, depth]")
     if value.get("kind") not in {"observed_counters", "observed_log_samples", "configured_synthetic"}:
@@ -155,9 +162,7 @@ def mtp_depth(args, backend):
         if method not in {"mtp", "deepseek_mtp", "qwen3_next_mtp", "qwen3_5_mtp"}:
             raise ValueError(f"unsupported speculation scheme: {method or 'missing'}")
         depth = spec.get("num_speculative_tokens", spec.get("max_draft_len"))
-    if type(depth) is not int or not 1 <= depth <= 5:
-        raise ValueError("unsupported or missing MTP depth")
-    return depth
+    return _validate_depth(depth)
 
 
 def acceptance(args, text, backend):

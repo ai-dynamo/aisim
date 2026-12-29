@@ -179,19 +179,29 @@ def package_reports(
 ) -> None:
     required_probes = validate_required_probes(probe_plan, {**expected, "wheel_sha256": wheel_sha})
     qualifier = load_tool("qualify_fpe_support_matrix")
+    builder = load_tool("build_fpe_support_matrix")
+    web_rows = []
+
+    def summarize(rows: list[dict], metadata: dict) -> None:
+        # Qualification enforces one shard per (system, backend), so a web
+        # cell cannot span shards. Retain only the compact rows between files.
+        web_rows.extend(builder.build_web_rows(rows, metadata))
+
     report = qualifier.qualify(
         reports,
         expected_shards=shards,
         expected_sha=expected["source_sha"],
         expected_wheel_sha256=wheel_sha,
         required_probes=required_probes,
+        on_shard=summarize,
     )
     report.update(expected)
     report["required_probes"] = required_probes
     destination.mkdir(parents=True)
     (destination / "fpe-qualification.json").write_text(json.dumps(report, indent=2) + "\n")
-    builder = ROOT / PROBES / "build_fpe_support_matrix.py"
-    subprocess.run([sys.executable, str(builder), str(reports), "--output-dir", str(destination / DATA)], check=True)
+    # Preserve the builder's global cell ordering regardless of shard filenames.
+    web_rows.sort(key=lambda r: (r["HuggingFaceID"], r["Architecture"], r["System"], r["Backend"], r["Version"]))
+    builder.write_web_matrix(web_rows, destination / DATA)
     # Keep copyable reproducers tied to the same release and tooling checkouts.
     import csv
 

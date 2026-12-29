@@ -72,14 +72,17 @@ python3 -m pip install aisim
 aisim --help
 ```
 
+The base install supports prediction and random search. For the default
+Bayesian optimizer in `aisim recommend`, run `python3 -m pip install 'aisim[search]'`.
+
 ### Default operation data
 
 Since 0.15.0, AISim downloads the default operation database from [`ai-dynamo/aisim-data`](https://huggingface.co/datasets/ai-dynamo/aisim-data) on first use. It selects the revision pinned in the release, verifies file hashes and caches the results. The wheel still includes separate [DeepSeek V4.1 operator profiles](python/aisim/src/aisim_core/systems/profiles/dsv41/README.md).
 
 If your code read `aisim_core/systems/data` inside the installed package, use `--systems-paths`, `AICONFIGURATOR_SYSTEMS_PATH` or a composed root instead.
 
-The first prediction downloads about 235 MB and needs network access; later runs
-reuse the cache. Use a [Hugging Face token](#hugging-face-token) to avoid rate
+The first prediction downloads about 241 MiB of operation data and needs network
+access. Later runs reuse the cache. Use a [Hugging Face token](#hugging-face-token) to avoid rate
 limits. Choose when the data arrives:
 
 | Command | Effect |
@@ -165,12 +168,14 @@ Use `aisim` and `aisim_core` for new Python imports; `aisimulate` and `aisimulat
 ### With Dynamo
 
 In a fresh Linux environment with Python 3.12, install the published AISim
-and Dynamo wheels together so pip can select compatible releases.
+and Dynamo wheels together so pip can select compatible releases. Dynamo 1.7.1
+is the first release that provides the integration for stable AISim wheels. This example
+includes Bayesian search. For prediction alone, replace `'aisim[search]'` with `aisim`.
 
 <!-- readme-check: dynamo-install -->
 ```bash
 python3 -m pip install --extra-index-url https://pypi.nvidia.com \
-  --only-binary=aisim,ai-dynamo,ai-dynamo-runtime aisim ai-dynamo
+  --only-binary=aisim,ai-dynamo,ai-dynamo-runtime 'aisim[search]' 'ai-dynamo>=1.7.1'
 python3 -m pip check
 aisim predict --help
 ```
@@ -523,18 +528,18 @@ git checkout "${AISIM_REF:-${AISIMULATE_REF:-main}}"
 
 uv venv --python 3.12 --seed .venv
 source .venv/bin/activate
-uv pip install -e ./python/aisim
+uv pip install -e './python/aisim[search]'
 python -m pip check
 ```
 
 After pulling native Rust changes, rebuild the editable installation with
-`uv pip install --reinstall-package aisim -e ./python/aisim`.
+`uv pip install --reinstall-package aisim -e './python/aisim[search]'`.
 Run the command in the environment that owns your `aisim` executable.
 
-Current performance profiles are checked-in Parquet files, so normal builds
-and usage do not require Git LFS. Install Git LFS and run `git lfs pull` only
-when working with retained legacy `*.txt` performance assets or their
-compatibility tests.
+Normal builds do not require Git LFS. AISim downloads operation tables
+from the pinned Hugging Face dataset on first use, including the
+[DeepSeek-V4.1 SILICON profiles](python/aisim/src/aisim_core/systems/profiles/dsv41/README.md)
+for B300 and GB300. Select the matching profile for each prediction.
 
 ## Accuracy evidence
 

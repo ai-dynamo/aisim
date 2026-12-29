@@ -1020,9 +1020,10 @@ python3 -m collector.fpm_forward "${collect_args[@]}" --plan-only
 
 **Expected:** the command prints the frozen plan as JSON, with one prefill cell
 and one decode cell at TP 1, and launches nothing. Planning refuses an option
-SGLang cells do not take, such as `--fpm-model-profile`, an explicit capture
-list or `--fpm-measure-power`, and names it. The points of each cell are
-planned in the pod, from the limits and graph sizes the engine reports.
+SGLang cells do not take, such as `--fpm-model-profile` or an explicit
+capture list, and names it. This TP1 example uses latency-only collection.
+The points of each cell are planned in the pod, from the limits and graph
+sizes the engine reports.
 
 This example was collected on Kubernetes. On Slurm, pass `--fpm-executor slurm`
 and `--fpm-slurm-container-image` in place of the Kubernetes image, inside your
@@ -1062,7 +1063,7 @@ export FPM_PARQUET="$FPM_RUN/systems/data/h200_sxm/sglang/$FPM_SGLANG_VERSION/fp
 ```
 
 Expect `backend` `sglang`, `backend_version` equal to `FPM_SGLANG_VERSION`,
-metadata schema 7 and no power: an SGLang plan measures none. The
+and metadata schema 7. This TP1 plan collects latency only. The
 `validate-collection` and `finalize` steps of B4 and B5 do not apply.
 Collection repeatability and runtime memory therefore remain unverified for an
 SGLang table; record them as open results.
@@ -1256,8 +1257,10 @@ the pair as in [B4](#b4-inspect-the-published-pair).
 
 ### F4. Predict watts from the table
 
-`onboard finalize` resolves runtime memory for vLLM 0.27.0, 0.32.0 and 0.33.0
-only. The memory of this campaign therefore stays pending, and the generated
+`onboard finalize` supports vLLM 0.27.0, 0.32.0, 0.33.0 and audited patches of
+0.32 and 0.33. It also supports exactly 0.35.0 for local full-history retention
+under the [runtime memory constraints](implementation.md#finalize-runtime-memory).
+This campaign uses 0.34.0, so its memory stays pending and the generated
 `predict/pilot.yaml` stops with `FPM memory is pending runtime profiling`. Use
 the example configuration of the published profile with the campaign's own
 table instead, from the repository root:
