@@ -547,6 +547,44 @@ def test_sglang_prefill_decode_interval_reaches_native_scheduler(tmp_path, inter
     assert (running["output_length"], waiting["output_length"]) == (6, 2)
 
 
+@pytest.mark.parametrize("interval", [None, 1, 10], ids=["default", "every_iteration", "ten"])
+def test_sglang_scheduler_recv_interval_reaches_native_scheduler(tmp_path, interval) -> None:
+    trace = tmp_path / "recv-interval.jsonl"
+    trace.write_text(
+        "\n".join(
+            json.dumps(row)
+            for row in [
+                {"request_id": "running", "timestamp": 0, "input_length": 8, "output_length": 30, "hash_ids": [1]},
+                {"request_id": "waiting", "timestamp": 3.5, "input_length": 8, "output_length": 2, "hash_ids": [2]},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    engine = _engine()
+    engine["backend"] = "sglang"
+    if interval is not None:
+        engine["workers"]["aggregated"]["scheduler"] = {"scheduler_recv_interval": interval}
+    report = _run(
+        {
+            "engine": engine,
+            "traffic": {
+                "source": {"type": "trace", "paths": [str(trace)], "format": "mooncake", "block_size": 8},
+                "load": {"type": "trace_timestamps"},
+            },
+        }
+    )
+    running, waiting = sorted(report.metadata["native_report"]["per_request"], key=lambda row: row["arrival_time_ms"])
+
+    # Every forward takes 1 ms, so pass k starts at k ms. The prefill at pass 0
+    # makes pass 1 read the socket. With N=10, ten decode iterations later
+    # pass 11 reads it again; the request that arrived during pass 3 waits
+    # for it. Reading every iteration admits it at pass 4.
+    assert waiting["arrival_time_ms"] == pytest.approx(3.5)
+    assert waiting["first_admit_ms"] == pytest.approx(11.0 if interval == 10 else 4.0)
+    assert (running["output_length"], waiting["output_length"]) == (30, 2)
+    assert report.metrics["completed_requests"] == 2
+
+
 @pytest.mark.parametrize("selection_ms", [0.0, 1.5])
 def test_sglang_scheduler_selection_cost_reaches_native_scheduler(selection_ms: float) -> None:
     engine = _engine()
