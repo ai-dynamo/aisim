@@ -1171,8 +1171,9 @@ sizing. The search then needs no cache settings:
 - The recommendation logs one warning for the search. Each candidate records
   its sizes and the warning text in `recommendation.json` under
   `provenance.runner_metadata.state_cache.<role>`.
-- The saved prediction YAML sets neither a state cache nor a capacity, and
-  `aisim predict` reproduces the candidate from it. Use that YAML: deployment
+- The saved prediction YAML omits `state_cache` and records `capacity` with
+  either the default pool's memory fraction or the fixed block count.
+  Use `aisim predict` with that YAML to reproduce the candidate. Deployment
   generation cannot express a hybrid cache.
 
 The search needs an absolute traffic load. A `kv_capacity_fraction` load counts
