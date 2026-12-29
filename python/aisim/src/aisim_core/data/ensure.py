@@ -210,15 +210,19 @@ def pin_from_environment(env: Mapping[str, str] | None = None) -> DataPin | None
     categories = dataset_categories(env)
     local = env.get("AISIM_DATA_LOCAL")
     spec = env.get("AISIM_DATASET")
-    if "op-latency" in categories and env.get("AISIM_OP_LATENCY_DATASET") and not local:
-        if not spec and env.get("AISIM_OP_LATENCY_LOCAL"):
+    if "op-latency" in categories:
+        operation = operation_dataset(env)  # Check conflicting remote selectors even for local runs.
+        operation_local = env.get("AISIM_OP_LATENCY_LOCAL")
+        if not local and not spec and (operation or operation_local):
+            if any(c != "op-latency" for c in categories):
+                raise ValueError(
+                    "Operation-only sources cannot select other categories; set AISIM_DATASET for multiple categories "
+                    "or use AISIM_DATA_LOCAL"
+                )
             # The default systems root composes this directory without a remote pin.
-            return None
-        if not spec and any(c != "op-latency" for c in categories):
-            raise ValueError(
-                "AISIM_OP_LATENCY_DATASET selects only op-latency; set AISIM_DATASET for multiple categories"
-            )
-        spec = operation_dataset(env)
+            if operation_local:
+                return None
+            spec = operation
     from_saved = False
     if not spec and not local:
         saved = load_config(config_path(env))  # a corrupt saved config raises ConfigError
