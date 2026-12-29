@@ -797,7 +797,7 @@ class Qwen4ExpSglangModel(Qwen35Model):
         three-axis int64 RoPE positions (qsa_kv_pool.py)."""
         cfg: common.Qwen4ExpConfig = self.extra_params
         # Each pool shares one position ring across its layers. SGLang's
-        # draft worker owns a separate one-layer pool at every MTP depth.
+        # draft worker owns one separate one-layer pool, independent of MTP depth.
         layers = cfg.layer_types.count("full_attention") + (cfg.mtp_num_hidden_layers if self._nextn else 0)
         pools = 2 if self._nextn else 1
         return cfg.indexer_compress_ratio * (layers * cfg.indexer_kv_heads * cfg.indexer_head_dim * 2 + pools * 3 * 8)

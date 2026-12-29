@@ -1160,6 +1160,34 @@ def test_all_qsa_decoder_has_no_gdn_projections_and_keeps_stage_local_kv(checkpo
         estimate_kv_bytes_per_token(path, pp_size=5, **options)
 
 
+@pytest.mark.parametrize("nextn", [0, 3])
+def test_all_qsa_naive_fallback_cannot_size_request_state(checkpoint, nextn):
+    from aisim_core.sdk.memory import estimate_kv_cache
+
+    # PP2 needs config-only sizing. Supply the FFN width so the naive weight
+    # estimate is possible, but the KV rate alone cannot size the pending rings.
+    path = checkpoint(text=_text_config(layer_types=["full_attention"] * LAYERS, intermediate_size=640))
+    with pytest.raises(ValueError, match="QSA.*runtime state reservations"):
+        estimate_kv_cache(
+            path,
+            "h200_sxm",
+            "sglang",
+            "0.5.23",
+            tp_size=2,
+            pp_size=2,
+            moe_tp_size=2,
+            moe_ep_size=1,
+            max_num_tokens=8192,
+            max_batch_size=64,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.85,
+            kvcache_quant_mode="bfloat16",
+            nextn=nextn,
+            allow_naive_fallback=True,
+            gpu_memory_capacity_bytes_override=140 * 1024**3,
+        )
+
+
 def test_no_ple_needs_neither_table_nor_request_state(checkpoint):
     text = _text_config(ple_layer_ids=[])
     for key in (

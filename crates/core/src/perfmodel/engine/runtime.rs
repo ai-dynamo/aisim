@@ -5577,6 +5577,9 @@ pub(crate) mod tests {
         let mut twice = last.clone();
         twice.push(floor.clone());
         assert!(check(twice, generation_ops()).is_err());
+        let mut attention = crate::operators::glm53flash::tests::attention("kda");
+        attention.measured = vec![floor.clone()];
+        assert!(check(vec![Op::Glm53Attention(attention)], generation_ops()).is_err());
         let mut generation = generation_ops();
         generation.push(floor);
         assert!(check(last, generation).is_err());

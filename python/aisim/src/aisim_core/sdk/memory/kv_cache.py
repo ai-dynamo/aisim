@@ -3711,6 +3711,9 @@ class NaiveKVCacheEstimator:
         if self.geometry.get("recurrent_cache"):
             # The marginal K/V rate stays available; a token capacity would also need the per-request state.
             raise ValueError("capacity for recurrent layers requires runtime state reservations")
+        if "qsa_layers" in self.geometry:
+            # Even without recurrent layers, each request needs pending QSA indexer rings.
+            raise ValueError("capacity for QSA layers requires runtime state reservations")
         if "deepseek_v4" in self.geometry:
             raise ValueError("DeepSeek V4 packed cache capacity requires runtime group allocations")
 
