@@ -464,9 +464,12 @@ class NemotronShortcutModel(BaseModel):
         # decode row's Top-K key positions; each prefill group's union of slots and its size, and, for the union core,
         # each token's mask words, at 32 keys per word. vLLM takes the union core for at most 32 heads per rank, and the
         # token or FA4 core, one token per group, above that or for NVFP4 K/V (sdsa/backend.py, SdsaConfig.prefill).
-        # The rows are sized at full width, which they reach once a context holds a group's index_topk keys each. vLLM
-        # gathers narrower rows for shorter contexts, and takes the token core for a step whose context passes 64 keys
-        # per query row; both depend on the step's context, which this per-token size does not see.
+        # Each prefill token carries its share of a full group's full-width union row and size, plus its own mask row:
+        # exact when each request's new tokens fill whole groups and its context holds a group's index_topk keys.
+        # vLLM gathers a whole union row for every group a request uses, so a request that leaves its last group
+        # partly empty sends more per token; a context shorter than a group's index_topk keys sends narrower rows, so
+        # less; and a step whose context passes 64 keys per query row takes the token core. All three depend on the
+        # step's requests, which this per-token size does not see.
         topk, heads = self.extra_params.index_topk, self._num_heads // self.config.tp_size
         if not context:
             words = topk
