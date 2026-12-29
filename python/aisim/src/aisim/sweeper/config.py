@@ -36,6 +36,7 @@ from pydantic import (
 )
 
 from aisim.config.traffic import AgenticProfileOptions, AgenticSnapshotOptions, WekaChatTemplate
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS
 
 from ..aiperf_metrics import AIPerfMetric, MetricConstraint
 from ..config.ais_perf_model import anchor_paths, reject_repeated_keys, warn_old_keys
@@ -51,6 +52,7 @@ from ..config.common import (
 )
 from ..config.engine import (
     PREFILL_INTERVAL_FIELDS,
+    AcceptedByDraftDepth,
     MtpDepthSearch,
     NgramSpeculationConfig,
     PositiveInt,
@@ -714,8 +716,13 @@ class SearchSpace(BaseModel):
     min_gpu_budget: int | None = None
     context_length: int | None = None
     startup_time: float | None = None
-    aic_nextn: int | None = Field(default=None, strict=True, ge=0, le=5)
+    aic_nextn: int | None = Field(default=None, strict=True, ge=0, le=MAX_DRAFT_TOKENS)
     nextn_accepted: float | None = Field(default=None, strict=True, ge=0, allow_inf_nan=False)
+    # A draft-depth search domain: each candidate draws one depth and takes its acceptance from the table. Depth 0 is
+    # a candidate without speculative decoding. aic_nextn and nextn_accepted then hold the deepest depth, at which
+    # the parallel shapes that fit are enumerated before a candidate is drawn.
+    aic_nextn_choices: list[int] | None = None
+    nextn_accepted_by_nextn: AcceptedByDraftDepth | None = None
     enable_chunked_prefill: bool | None = Field(default=None, strict=True)
     enable_eplb: bool = Field(default=False, strict=True)
     wideep_num_slots: int | None = Field(default=None, strict=True, gt=0)
@@ -984,6 +991,9 @@ class SearchSpace(BaseModel):
         for name in ("agg_session_affinity", "disagg_session_affinity"):
             if not result.get(name):
                 result.pop(name, None)
+        for name in ("aic_nextn_choices", "nextn_accepted_by_nextn"):
+            if result.get(name) is None:
+                result.pop(name, None)
         return result
 
     @model_validator(mode="after")
@@ -1211,6 +1221,7 @@ class SearchSpace(BaseModel):
                 "enable_chunked_prefill is unsupported for AFD; "
                 "use workers.<role>.afd.chunked_prefill_size to size the chunked-prefill window"
             )
+        self._validate_draft_depth_domain()
         if self.aic_nextn and self.nextn_accepted is None:
             raise ValueError("aic_nextn requires explicit nextn_accepted")
         if self.nextn_accepted is not None and (not self.aic_nextn or self.nextn_accepted > self.aic_nextn):
@@ -1232,6 +1243,32 @@ class SearchSpace(BaseModel):
             if unsupported:
                 raise ValueError(f"engine model controls {unsupported} are unsupported for AFD")
         return self
+
+    def _validate_draft_depth_domain(self) -> None:
+        depths, accepted = self.aic_nextn_choices, self.nextn_accepted_by_nextn
+        if depths is None and accepted is None:
+            return
+        if depths is None or accepted is None:
+            raise ValueError("aic_nextn_choices and nextn_accepted_by_nextn must be set together")
+        if (
+            len(depths) < 2
+            or len(set(depths)) != len(depths)
+            or any(not 0 <= depth <= MAX_DRAFT_TOKENS for depth in depths)
+        ):
+            raise ValueError(f"aic_nextn_choices needs at least two distinct depths in 0..={MAX_DRAFT_TOKENS}")
+        if self.aic_nextn != max(depths):
+            raise ValueError("aic_nextn must be the deepest of aic_nextn_choices")
+        if set(accepted) != {depth for depth in depths if depth}:
+            raise ValueError("nextn_accepted_by_nextn needs one entry for each positive depth in aic_nextn_choices")
+        if any(not 0 <= value <= depth for depth, value in accepted.items()):
+            raise ValueError("nextn_accepted_by_nextn values must be within [0, depth]")
+        if self.nextn_accepted != accepted[self.aic_nextn]:
+            raise ValueError("nextn_accepted must be the acceptance of the deepest of aic_nextn_choices")
+        # A recorded profile and an AFD pool each price one draft depth.
+        if self.fpm_profile is not None:
+            raise ValueError("aic_nextn_choices cannot be combined with fpm_profile, which records one draft depth")
+        if self.afd_roles:
+            raise ValueError("aic_nextn_choices is unsupported for AFD")
 
     def requested_backend_version(self, backend: str) -> str | None:
         """Return the version pin for ``backend``; ``None`` means resolve latest."""

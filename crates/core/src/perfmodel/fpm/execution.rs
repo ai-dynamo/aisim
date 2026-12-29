@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::AicError;
+use crate::perfmodel::config::MAX_DRAFT_TOKENS;
 
 pub const FPM_SPECULATIVE_ROUND_PREFIX: &str = "speculative_round_v1:";
 
@@ -63,8 +64,10 @@ fn pinned_revision(name: &str, value: &str) -> Result<(), AicError> {
 
 impl FpmExecutionProfile {
     pub fn validate(&self) -> Result<(), AicError> {
-        if !(1..=5).contains(&self.num_draft_tokens) {
-            return Err(invalid("num_draft_tokens must be in 1..=5"));
+        if !(1..=MAX_DRAFT_TOKENS).contains(&self.num_draft_tokens) {
+            return Err(invalid(format!(
+                "num_draft_tokens must be in 1..={MAX_DRAFT_TOKENS}"
+            )));
         }
         if self.draft_model.trim().is_empty()
             || self.draft_model.trim() != self.draft_model
@@ -140,6 +143,20 @@ mod tests {
     }
 
     #[test]
+    fn draft_depth_is_bounded_by_the_shared_limit() {
+        for (depth, valid) in [
+            (0, false),
+            (1, true),
+            (MAX_DRAFT_TOKENS, true),
+            (MAX_DRAFT_TOKENS + 1, false),
+        ] {
+            let mut profile = binding().execution_profile;
+            profile.num_draft_tokens = depth;
+            assert_eq!(profile.validate().is_ok(), valid, "depth {depth}");
+        }
+    }
+
+    #[test]
     fn selector_pins_every_identity_without_changing_legacy_labels() {
         let original = binding();
         let selector = original.selector().unwrap();
@@ -183,7 +200,10 @@ mod tests {
             selector.replace("model_step_cuda", "scheduler_wall_time"),
             selector.replace("\"num_draft_tokens\":3", "\"num_draft_tokens\":true"),
             selector.replace("\"num_draft_tokens\":3", "\"num_draft_tokens\":0"),
-            selector.replace("\"num_draft_tokens\":3", "\"num_draft_tokens\":6"),
+            selector.replace(
+                "\"num_draft_tokens\":3",
+                &format!("\"num_draft_tokens\":{}", MAX_DRAFT_TOKENS + 1),
+            ),
             selector.replace("\"kind\":", "\"unknown\":1,\"kind\":"),
             selector.replace(&"2".repeat(40), "main"),
         ] {

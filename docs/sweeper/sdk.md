@@ -116,6 +116,8 @@ spaces. Public config adapters and SDK providers are distinct contracts; see
 | `parallel_configs` | `[]` | optional pinned parallel configurations |
 | `startup_time` | `None` | optional simulated worker startup time |
 | `aic_nextn` | `None` | optional speculative-decoding depth |
+| `aic_nextn_choices` | `None` | optional draft depths to search; set together with `nextn_accepted_by_nextn` |
+| `nextn_accepted_by_nextn` | `None` | accepted draft tokens for each positive depth in `aic_nextn_choices` |
 
 <a id="ais-perf-model"></a>
 
@@ -363,13 +365,21 @@ its cells cannot represent. Custom timing and analytical encoder runs reject
 these model controls. AFD roles accept precision overrides, kernel selectors and
 MTP, while rejecting EPLB, redundant slots and nondefault `moe_backend`.
 
-`aic_nextn` is the compute-side MTP draft depth (0–5); zero disables MTP.
+`aic_nextn` is the compute-side MTP draft depth (0–16); zero disables MTP.
 For a positive depth, set `nextn_accepted`
 explicitly to the expected number of accepted draft tokens, between zero and
 that depth. Replay realizes a fractional expected count with guaranteed whole
 tokens followed by one Bernoulli token; it does not estimate model acceptance.
 `enable_chunked_prefill` is optional and applies to aggregated/prefill roles;
 omission preserves the backend default.
+
+To search the depth, list at least two depths in `aic_nextn_choices` and give
+`nextn_accepted_by_nextn` one accepted count per positive depth. Depth zero is
+a candidate without MTP, recorded with `aic_nextn: None`. `aic_nextn` and
+`nextn_accepted` must then hold the deepest depth and its accepted count:
+parallel shapes are enumerated at that depth, and each candidate is timed at
+its own. The search is rejected with `fpm_profile`, AFD roles and a calibrated
+snapshot. See [searching the draft depth](../replay/engine/speculation.md#searching-the-draft-depth).
 
 `Workload.cached_prefix_tokens` is an exact shared prefix for synthetic traffic.
 It must fit the shortest generated input, including a configured random-length
