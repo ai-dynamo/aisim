@@ -9634,4 +9634,43 @@ mod shortest_prefill_first {
         assert_eq!(core.running.len(), 1);
         assert_eq!(ids(&core.waiting), vec![2, 3]);
     }
+
+    #[test]
+    fn lpm_orders_waiting_requests_only_when_a_slot_opens() {
+        let mut core = SglangCore::new(args(Some("lpm"), 64, 1));
+        let prefix: Vec<u32> = (100..120).collect();
+        cache(&mut core.kv_manager, &prefix);
+        core.receive(DirectRequest {
+            uuid: Some(Uuid::from_u128(1)),
+            ..direct_request((0..8).collect(), 4)
+        });
+        let first = core.execute_pass_internal(None, 0.0);
+
+        // Only the second arrival shares the 20-token cached prefix.
+        core.receive(DirectRequest {
+            uuid: Some(Uuid::from_u128(2)),
+            ..direct_request((200..208).collect(), 4)
+        });
+        core.receive(DirectRequest {
+            uuid: Some(Uuid::from_u128(3)),
+            ..direct_request((100..124).collect(), 4)
+        });
+
+        let full = core.execute_pass_internal(None, first.end_ms);
+        assert!(full.admissions.is_empty());
+        assert_eq!(core.running.len(), 1);
+        assert_eq!(ids(&core.waiting), vec![2, 3]);
+        let mut now = full.end_ms;
+        for _ in 0..5 {
+            let pass = core.execute_pass_internal(None, now);
+            now = pass.end_ms;
+            if let Some(admitted) = pass.admissions.first() {
+                assert_eq!(admitted.uuid.as_u128(), 3);
+                assert_eq!(ids(&core.waiting), vec![2]);
+                return;
+            }
+            assert_eq!(ids(&core.waiting), vec![2, 3]);
+        }
+        panic!("no admission after the first request released its slot");
+    }
 }
