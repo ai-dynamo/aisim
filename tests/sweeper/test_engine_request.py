@@ -264,6 +264,91 @@ def test_search_space_rejects_an_inconsistent_draft_depth_domain(changes, error)
         type(space).model_validate({**space.model_dump(mode="python"), **changes})
 
 
+_MINIMAL_FPM_PROFILE = {
+    "schema_version": 1,
+    "model": "deepseek-ai/DeepSeek-V3",
+    "model_revision": "fixture-v1",
+    "architecture": "DeepseekV3ForCausalLM",
+    "context_length": 4096,
+    "num_experts": 256,
+    "provenance": "Fictional profile for negative-coverage tests only.",
+    "deployments": [
+        {
+            "system": "h200_sxm",
+            "backend": "vllm",
+            "backend_version": "0.5.14",
+            "tp": 8,
+            "dp": 1,
+            "moe_tp": 1,
+            "moe_ep": 8,
+            "gemm_quant_mode": "fp8_block",
+            "moe_quant_mode": "fp8_block",
+            "fmha_quant_mode": "bfloat16",
+            "comm_quant_mode": "half",
+            "kv_cache_dtype": "fp8",
+            "resources": {
+                "kv_bytes_per_token": 512,
+                "cache_layout": "linear",
+                "max_num_tokens": 8192,
+                "max_batch_size": 256,
+                "provenance": "Fictional.",
+            },
+        }
+    ],
+}
+
+
+_AFD_WORKERS = {"aggregated": {"type": "afd", "afd": {"a_batch_size": 8}}}
+_NGRAM = {"kind": "ngram", "num_speculative_tokens": 1, "acceptance_rates": [0.5]}
+
+
+@pytest.mark.parametrize(
+    "changes,error",
+    [
+        ({"fpm_profile": _MINIMAL_FPM_PROFILE}, "nextn domain cannot be combined with fpm_profile"),
+        ({"backend": "sglang", "workers": _AFD_WORKERS}, "nextn domain is unsupported for AFD"),
+        ({"speculation": _NGRAM}, "speculation cannot be combined with nextn or nextn_accepted"),
+    ],
+    ids=["profile", "afd", "speculation"],
+)
+def test_recommendation_rejects_incompatible_draft_depth_domain(changes, error):
+    raw = _depth_domain({"choices": [0, 2]}, {2: 1.0})
+    # Avoid unrelated AFD validation errors from the default model and prefill controls.
+    for name in (*CONTROLS, "enable_chunked_prefill"):
+        del raw["engine"][name]
+    raw["engine"].update({"backend": "vllm", **changes})
+    with pytest.raises(ValidationError, match=error):
+        CoreRecommendationConfig.model_validate(raw)
+
+
+@pytest.mark.parametrize(
+    "changes,error",
+    [
+        ({"fpm_profile": _MINIMAL_FPM_PROFILE}, "aic_nextn_choices cannot be combined with fpm_profile"),
+        ({"backend": ["sglang"], "afd_roles": _AFD_WORKERS}, "aic_nextn_choices is unsupported for AFD"),
+        ({"speculation": _NGRAM}, "speculation cannot be combined with aic_nextn"),
+    ],
+    ids=["profile", "afd", "speculation"],
+)
+def test_search_space_rejects_incompatible_draft_depth_domain(changes, error):
+    from aisim.sweeper.config import SearchSpace
+
+    with pytest.raises(ValidationError, match=error):
+        SearchSpace.model_validate(
+            {
+                "model_name": "deepseek-ai/DeepSeek-V3",
+                "hardware_sku": "h200_sxm",
+                "backend": ["vllm"],
+                "deployment_mode": ["agg"],
+                "aic_nextn": 2,
+                "nextn_accepted": 1.0,
+                "aic_nextn_choices": [0, 2],
+                "nextn_accepted_by_nextn": {2: 1.0},
+                **changes,
+            }
+        )
+
+
 def test_search_space_preserves_string_key_acceptance_when_sampling():
     source = CoreRecommendationConfig.model_validate(_depth_domain({"choices": [2, 7]}, {2: 1.25, 7: 3.0}))
     smart = recommendation_to_sweeper(source)

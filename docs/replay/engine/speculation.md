@@ -142,9 +142,9 @@ prediction configuration. To compare depths, run a separate recommendation
 with the matching snapshot at each depth.
 
 An explicit `fpm_learned` artifact trained on MTP-on step captures also accepts
-MTP (`nextn: N` or `kind: mtp` with `depth: N`) through depth 5 on vLLM or
-SGLang workers. Select operation-level timing for MTP depths 6 and 7. The
-learned estimator prices each speculative decode step as one measured round.
+MTP (`nextn: N` or `kind: mtp` with `depth: N`) at depths 1–16 on vLLM or
+SGLang workers. The learned estimator prices each speculative decode step as
+one measured round.
 The artifact's recorded training depth (`metadata.nextn`) must equal N. An artifact
 trained without MTP is rejected. Each decode request is queried at its verify
 width: SGLang supplies `nextn + 1` for every request, while vLLM supplies each
