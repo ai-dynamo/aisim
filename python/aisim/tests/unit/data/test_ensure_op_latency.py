@@ -132,6 +132,23 @@ def native_dataset(tmp_path, monkeypatch):
     return published, systems, config
 
 
+def test_local_operation_tables_override_legacy_remote_pin_offline(native_dataset, tmp_path, monkeypatch):
+    published, systems, config = native_dataset
+    for name in ("AISIM_DATASET", "AISIM_DATA_LOCAL", "AISIM_DATA_CATEGORIES", "AICONFIGURATOR_SYSTEMS_PATH"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty-cache"))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setenv("AISIM_OP_LATENCY_DATASET", "other/dataset@" + "a" * 40)
+    monkeypatch.setenv("AISIM_OP_LATENCY_LOCAL", str(published))
+    shutil.rmtree(systems / "data")
+    payload = config.to_dict()
+    payload.pop("systems_paths")
+    model = res.RustForwardPassPerfModel.best_available(payload)
+    selected = Path(model.diagnostics()["provenance"]["selected_systems_root"])
+    assert json.loads((selected / ".aisim-default-systems.json").read_text())["root"] == str(published)
+    assert model.predict_prefill_latency(1, 4) >= 7.0
+
+
 @pytest.mark.parametrize("as_mapping", [False, True])
 def test_the_best_available_consumer_receives_the_complete_root(native_dataset, tmp_path, as_mapping):
     published, systems, config = native_dataset
