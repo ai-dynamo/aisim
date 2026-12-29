@@ -375,6 +375,11 @@ def test_prefill_kv_sample_cap_keeps_every_power_of_two_up_to_the_context():
     )
 
 
+def test_prefill_sampling_profile_rejects_unknown_kv_read_sample_policy():
+    with pytest.raises(ValueError, match="FPM prefill KV-read sample policy must be one of"):
+        PrefillSamplingProfile.build(max_isl=512, max_batch_size=32, kv_read_sample_policy="bogus")
+
+
 def test_collection_options_forward_the_context_to_prefill_sampling():
     options = FPMCollectionOptions.from_args(
         _args(fpm_max_model_len=1048576, fpm_max_num_batched_tokens=512, fpm_max_num_seqs=32)
