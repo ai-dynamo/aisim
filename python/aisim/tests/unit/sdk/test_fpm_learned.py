@@ -219,6 +219,8 @@ def test_learned_construction_needs_no_operation_data_on_a_cold_offline_host(tmp
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cold-cache"))
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", "unset")
     monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH")
+    # A dataset mounted for the rest of the suite must not satisfy this cold-cache precondition.
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)  # no set_systems_paths() override either
     clear_default_systems_cache()
     with pytest.raises(MissingDataError):  # the precondition: composing the default root would fail here
