@@ -2315,6 +2315,30 @@ mod tests {
     }
 
     #[test]
+    fn mamba_hicache_match_pins_the_host_state_while_reserving_its_copy() {
+        let mut manager = mamba_hicache_manager(1, |config| config.max_states = 4);
+        let prompt: Vec<u32> = (0..65).collect();
+        mamba_seed(&mut manager, &prompt[..64]);
+        manager.evict(64);
+
+        // One device checkpoint and three running slots fill the device pool.
+        mamba_seed(&mut manager, &(1000..1064).collect::<Vec<_>>());
+        let running = manager.allocate_for_request(&[2000]).unwrap().lease;
+        assert_eq!(manager.mamba_free_states(), 0);
+        let mut waiting = lease_with_hashes(&prompt, 1);
+        let matched = manager.admission_host_match(&mut waiting, 64);
+        assert_eq!(matched.host_tokens, 64);
+
+        // Writing back the device checkpoint must leave the only host slot to the match.
+        assert!(manager.check_mamba_match_capacity(&mut waiting, matched.device_tokens));
+        assert_eq!(manager.cache.mamba_checkpoint_count(), 0);
+        assert_eq!(host_match(&manager, &prompt).0, matched);
+        assert_eq!(manager.cache.mamba_host_victim(), waiting.mamba_match_node);
+        manager.abort(waiting);
+        manager.abort(running);
+    }
+
+    #[test]
     fn mamba_hicache_match_stops_at_the_deepest_device_or_host_state() {
         let mut manager = mamba_hicache_manager(8, |config| config.max_states_per_path = Some(1));
         let path: Vec<u32> = (0..192).collect();

@@ -1019,9 +1019,22 @@ fn hybrid_state_pool_drains_under_mtp_and_hicache_with_state_bounded_reuse() {
                         ));
                     }
                 }
+                // Only a decode checkpoint can cover the first generated token.
+                let mut input = prompt(500_000, 4 * PAGE - 1);
+                let output = prompt(600_000, 4);
+                let mut donor = request("decode-donor", 1600.0, input.clone(), output.len());
+                donor.output_token_ids = Some(output.clone());
+                requests.push(donor);
+                input.extend(output);
+                requests.push(request("decode-probe", 1800.0, input, 1));
                 let label = format!("{policy:?} overlap={overlap} {strategy:?}");
                 let report = run_without_kv_events(agg_with(rank, requests));
                 assert_all_completed(&report);
+                assert_eq!(
+                    record(&report, "decode-probe").first_admission_reused_input_tokens,
+                    4 * PAGE,
+                    "{label}"
+                );
                 let mut reused = 0;
                 for (index, (id, _)) in prompts.iter().enumerate() {
                     let hit = record(&report, id).first_admission_reused_input_tokens;

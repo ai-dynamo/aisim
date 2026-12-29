@@ -241,7 +241,7 @@ impl RadixCache {
         }
     }
 
-    /// The least recently demoted host-only state a load does not pin
+    /// The least recently demoted host-only state pinned by neither a load nor a Mamba match
     /// (SGLang `get_lru_no_host_lock`).
     pub(crate) fn mamba_host_victim(&self) -> Option<NodeId> {
         self.mamba
@@ -249,7 +249,7 @@ impl RadixCache {
             .host_lru
             .iter()
             .map(|&(_, id)| id)
-            .find(|&id| !self.host_locked(id))
+            .find(|&id| !self.host_locked(id) && !self.mamba_locked(id))
     }
 
     /// Free a host copy but keep the node (SGLang's host tombstone).

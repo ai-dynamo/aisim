@@ -171,7 +171,8 @@ fixed token blocks alone do not account for a recurrent decoder's state.
 prefix hit ends at the deepest matched node that holds one, even when the KV
 match reaches further. Splitting an edge creates no state. When the KV match
 does reach past the last state, the next prefill records a branch checkpoint at
-the last 64-token grid point inside that KV match. Otherwise a prefill
+the last multiple of `prefill_checkpoint_interval` (default: 64 tokens)
+inside that KV match. Otherwise a prefill
 checkpoints the last whole interval of its chunk, and a final chunk shorter than
 one interval records none. Each prefill publishes its prompt up to that
 checkpoint; with `host_loop`, publication waits until its forward is observed,

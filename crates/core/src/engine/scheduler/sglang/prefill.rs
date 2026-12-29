@@ -193,9 +193,10 @@ pub(super) fn get_new_batch_prefill(
             waiting.push_front(req);
             break;
         }
+        let mut device_tokens = matched.device_tokens;
         let mut host_tokens = matched.host_tokens;
         let (start, chunk_tokens, output_reserve) = loop {
-            let cached_prefix = matched.device_tokens + host_tokens;
+            let cached_prefix = device_tokens + host_tokens;
             let start = req.materialized_tokens.max(cached_prefix);
             // SGLang `extend_input_len`: tokens left to compute beyond the matched/owned prefix.
             let extend_input = req.current_sequence_len().saturating_sub(start);
@@ -205,7 +206,7 @@ pub(super) fn get_new_batch_prefill(
             }
 
             let capacity = if first_admission {
-                kv_manager.protected_admission_capacity(&req.kv_lease, matched.device_tokens)
+                kv_manager.protected_admission_capacity(&req.kv_lease, device_tokens)
             } else {
                 kv_manager.cache().available_tokens() + kv_manager.cache().evictable_size
             } + allocated_this_pass;
@@ -281,18 +282,27 @@ pub(super) fn get_new_batch_prefill(
                 let pool = kv_manager
                     .cache()
                     .total_tokens()
-                    .saturating_sub(matched.device_tokens);
-                if required > pool {
-                    host_tokens = 0;
-                    continue;
-                }
-                match kv_manager.load_host_prefix(
-                    &req.kv_lease,
-                    &req.sequence_tokens,
-                    cached_prefix,
-                    required,
-                ) {
+                    .saturating_sub(device_tokens);
+                let loaded = if required > pool {
+                    Some(0)
+                } else {
+                    kv_manager.load_host_prefix(
+                        &req.kv_lease,
+                        &req.sequence_tokens,
+                        cached_prefix,
+                        required,
+                    )
+                };
+                match loaded {
                     Some(0) => {
+                        // The device KV part of a host hit need not end on a checkpoint.
+                        // Size the retry from the same state that allocation can reuse.
+                        if config.mamba_cache.is_some() {
+                            device_tokens = kv_manager.admission_prefix_match(
+                                &mut req.kv_lease,
+                                device_tokens / config.block_size,
+                            );
+                        }
                         host_tokens = 0;
                         continue;
                     }

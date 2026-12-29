@@ -464,6 +464,70 @@ mod mamba_tests {
         assert_eq!(run(true), run(false));
     }
 
+    #[test]
+    fn mamba_hicache_oversized_load_reselects_from_the_device_checkpoint() {
+        let mut args = test_args(16, 16, 32);
+        args.kv_cache_bytes_per_token = Some(1_000);
+        let sglang = args.sglang.as_mut().unwrap();
+        sglang.hicache = Some(crate::engine::SglangHiCacheConfig {
+            write_policy: crate::engine::SglangHiCacheWritePolicy::WriteBack,
+            ..crate::engine::SglangHiCacheConfig::new(16)
+        });
+        sglang.mamba_cache = Some(SglangMambaCacheConfig {
+            prefill_checkpoint_interval: 128,
+            decode_checkpoint_interval: 128,
+            max_states: 16,
+            strategy: Default::default(),
+            max_states_per_path: None,
+            max_host_states: Some(16),
+        });
+        let mut core = SglangCore::new_with_kv_capture(args, 0);
+        // Decode donates two checkpoints at 128. Their shared 64-token fork has only KV.
+        let mut now = 0.0;
+        for suffix in [64, 1000] {
+            core.receive(DirectRequest {
+                output_token_ids: Some(vec![127, 128]),
+                ..direct_request((0..64).chain(suffix..suffix + 63).collect(), 2)
+            });
+            for _ in 0..8 {
+                if core.is_drained() {
+                    break;
+                }
+                now = core.execute_hidden_pass(now).end_ms;
+            }
+            assert!(core.is_drained());
+        }
+        core.kv_manager.evict(64);
+        let prompt = (0..128).collect::<Vec<_>>();
+        let cache = core.kv_manager.cache();
+        let hashes = cache.page_hashes(&prompt);
+        assert_eq!(cache.mamba_prefix_match(&hashes), (0, 64));
+        assert_eq!(cache.mamba_match(&hashes, true).state_pages, 8);
+
+        // Retract after one output. The whole request fits (129 + 97 + 16 < 256),
+        // but loading needs 64 + 16 (one token rounded up) + 97 + 16 = 193 > 256 - 64.
+        core.receive(direct_request(prompt, 98));
+        let mut request = core.waiting.pop_front().unwrap();
+        request.append_output_token(128, 16);
+        request.reset_for_retract();
+        core.waiting.push_back(request);
+        let admitted = get_new_batch_prefill(
+            &mut core.waiting,
+            &mut core.kv_manager,
+            &core.config,
+            0.7,
+            &[],
+            false,
+            Some(0),
+            0,
+            None,
+            None,
+        );
+        assert_eq!(admitted.prefill_fpm[0].prefix_tokens, 0);
+        assert_eq!(admitted.prefill_fpm[0].tokens_computed, 32);
+        assert_eq!(admitted.can_run[0].materialized_tokens, 32);
+    }
+
     #[rstest::rstest]
     fn mamba_state_pressure_evicts_the_least_recent_state_and_drains(
         #[values(false, true)] host_loop: bool,
