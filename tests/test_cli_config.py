@@ -2937,8 +2937,11 @@ def test_afd_prediction_rejects_sglang_overlap_output_release():
         CorePredictionConfig.model_validate(raw)
 
 
-@pytest.mark.parametrize("field", ["min_free_slots_delay", "prefill_max_requests", "prefill_delayer"])
-def test_afd_prediction_rejects_admission_controls(field):
+@pytest.mark.parametrize(
+    "field,value",
+    [*_ADMISSION_CONTROLS.items(), ("schedule_policy", "fcfs"), ("schedule_policy", "shortest_prefill_first")],
+)
+def test_afd_prediction_rejects_admission_controls(field, value):
     raw = {
         "engine": {
             **_engine(),
@@ -2947,7 +2950,7 @@ def test_afd_prediction_rejects_admission_controls(field):
                 "aggregated": {
                     "type": "afd",
                     "afd": {"n_a_nodes": 1, "n_f_nodes": 1, "tp_a": 1, "a_batch_size": 8},
-                    "scheduler": {field: _ADMISSION_CONTROLS[field]},
+                    "scheduler": {field: value},
                 },
             },
         },
