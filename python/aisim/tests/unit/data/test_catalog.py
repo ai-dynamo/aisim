@@ -267,6 +267,50 @@ def test_known_systems_without_data_are_all_missing(built):
     assert Catalog(root).systems() == {"b200_sxm": NEW, "h200_sxm": NEW} == known_system_specs(systems)
 
 
+def test_rubin_fpm_placeholders_have_no_measurement_data(built):
+    root, systems, _ = built
+    gpu = "vr_nvl72"
+    shutil.copyfile(catalog_module.PACKAGED_SYSTEMS_DIR / f"{gpu}.yaml", systems / f"{gpu}.yaml")
+    rubin_spec = known_system_specs(systems)[gpu]
+    prior_shards = {path: path.read_bytes() for path in catalog_files(root) if path.parent.name != "catalog"}
+
+    build_catalog(root, systems_dir=systems)
+
+    assert set(Catalog(root).systems()) == {"b200_sxm", "h200_sxm", gpu}
+    rubin_rows = Catalog(root).rows(hardware=gpu)
+    assert {(row.layer, row.model, row.status) for row in rubin_rows} == {
+        ("op", None, "missing"),
+        ("fpm", QWEN, "missing"),
+        ("fpm", DSV4, "missing"),
+    }
+    fpm_rows = Catalog(root).rows(hardware=gpu, layer="fpm")
+    assert all(row.n_configs == row.n_eval_records == row.gpu_n_recorded == 0 for row in fpm_rows)
+    assert all(row.acc_mape_pct is None and row.gpu_seconds is None for row in fpm_rows)
+    new_shards = {path for path in catalog_files(root) if path.parent.name != "catalog"} - set(prior_shards)
+    assert new_shards == {shard_path(root, "op", gpu), shard_path(root, "fpm", gpu)}
+    assert {path: path.read_bytes() for path in prior_shards} == prior_shards
+
+    write_record(root, _record(_ident(QWEN, hw=gpu), "fpm", 2.0, rubin_spec, "2026-11-02T00:00:00Z"))
+    write_record(root, _record(_ident(DSV4, hw=gpu), "e2e", 4.0, rubin_spec, "2026-11-02T00:00:00Z"))
+    rows = build_catalog(root, systems_dir=systems)
+    assert {(row.layer, row.model, row.status) for row in rows if row.hardware == gpu} == {
+        ("op", None, "missing"),
+        ("fpm", QWEN, "have"),
+        ("fpm", DSV4, "missing"),
+        ("e2e", DSV4, "have"),
+    }
+    assert {path: path.read_bytes() for path in prior_shards} == prior_shards
+
+
+@pytest.mark.parametrize("annotation", ["op", ["op", "unknown"], ["op", "op"], [["op"]]])
+def test_catalog_rejects_invalid_placeholder_layers(dataset, monkeypatch, annotation):
+    root, systems = dataset
+    entries = {"b200_sxm": {"catalog_placeholder_layers": annotation}}
+    monkeypatch.setattr(catalog_module, "registry", lambda: {"kinds": {"hardware": {"entries": entries}}})
+    with pytest.raises(ValueError, match="catalog_placeholder_layers must be a list of distinct catalog layers"):
+        build_catalog(root, systems_dir=systems, write=False)
+
+
 def test_sharded_zstd_parquet_with_schema_id(built):
     root, _, _ = built
     assert shard_path(root, "fpm", "b200_sxm").is_file() and shard_path(root, "e2e", "h200_sxm").is_file()

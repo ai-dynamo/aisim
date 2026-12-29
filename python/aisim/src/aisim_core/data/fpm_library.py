@@ -45,6 +45,10 @@ METADATA_FILE = "fpm_forward_perf.metadata.json"
 
 ROLE_LIBRARY = "fpm-library"
 ROLE_METADATA = "fpm-library-metadata"
+ROLE_PROVENANCE = "fpm-provenance"
+# JSON artifacts that carry measured samples (per-population timings, raw launch records) and may therefore
+# exceed the size limit for structured documents. Dataset validation still parses and scans them whole.
+LARGE_JSON_ROLES = frozenset({ROLE_METADATA, ROLE_PROVENANCE})
 NATIVE_MEDIAN_POLICIES = {
     "vllm_native_fpm_prefix_seed_median_v1": (
         "vllm",
@@ -337,11 +341,11 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
-def read_library_metadata(path: Path) -> dict[str, Any]:
-    """Read a sidecar strictly and check the library schema name, version and ``resources``."""
+def read_library_metadata(path: Path, *, data: bytes | None = None) -> dict[str, Any]:
+    """Read a sidecar strictly, using verified ``data`` when supplied and ``path`` for diagnostics."""
     try:
         raw = json.loads(
-            Path(path).read_text(encoding="utf-8"),
+            data.decode("utf-8") if data is not None else Path(path).read_text(encoding="utf-8"),
             parse_constant=_reject_constant,
             parse_float=_reject_nonfinite_float,
             object_pairs_hook=_reject_duplicate_keys,
@@ -543,6 +547,9 @@ def stage_fpm_library(
     (the active systems roots follow as a fallback unless ``include_active_roots`` is false, which keeps a pinned
     operation-data root from falling back to other tables), so operation data stays reachable while the FPM
     directory is isolated.
+    Dataset-pin preparation supplies its complete root set with ``include_active_roots=False``: an FPM-only pin
+    never implicitly composes the default operation dataset. Operation tables stay reachable only when the pin or
+    explicitly configured roots supply them; packaged hardware and lookup policies are its final fallback.
     Sources outside the destination are linked, never modified; a schema-6 sidecar that needs recovery is
     rewritten in the staged copy. A recovered sidecar inside the destination is copied before replacement;
     the Parquet input must resolve outside the destination. ``output_dir`` is created (a previous staging there

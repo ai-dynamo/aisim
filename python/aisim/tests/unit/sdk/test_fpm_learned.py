@@ -348,6 +348,23 @@ def test_reference_predict_and_evaluate() -> None:
     assert report["pure_decode"]["mape_pct"] == pytest.approx(10.0)  # (0% + 20%) / 2
 
 
+@pytest.mark.parametrize(
+    ("observed_ms", "median", "p95"),
+    [
+        ([8], 25, 25),
+        ([5, 10], 50, 95),  # Errors 0%, 100%.
+        ([5, 10, 8], 25, 92.5),  # 25 + 0.9 * (100 - 25).
+        ([5, 10, 8, 6.25], 42.5, 94),  # Errors 0%, 25%, 60%, 100%. p95 = 60 + 0.85 * 40.
+    ],
+)
+def test_evaluate_interpolates_ape_percentiles(observed_ms, median, p95):
+    iterations = [[_decode_fpm(2, 100, ms / 1000)] for ms in observed_ms]
+    report = fpm_learned.evaluate(_stump_artifact(), iterations, predict=lambda ranks: 10.0)
+    for kind in ("pure_decode", "_all"):
+        assert report[kind]["median_ape_pct"] == pytest.approx(median)
+        assert report[kind]["p95_ape_pct"] == pytest.approx(p95)
+
+
 def test_validate_artifact_rejects_unsupported_and_malformed() -> None:
     good = _stump_artifact()
     fpm_learned.validate_artifact(good)
@@ -771,12 +788,11 @@ def test_training_nextn_requires_verify_widths_in_request_lists():
     assert fpm_learned.training_nextn([[_decode_fpm(2, 100, 0.01)]], nextn=3) == 3
 
 
-def test_trained_depth_must_be_one_a_configuration_accepts():
-    """Configuration validation accepts nextn and MTP depth 0..=5; validate_artifact keeps the loader's u32 bound."""
+def test_trained_depth_must_be_within_the_learned_fpm_range():
     with pytest.raises(ValueError, match=r"nextn must be an integer in \[0, 5\]"):
         fpm_learned.training_nextn([[_decode_fpm(1, 50, 0.01)]], 6)
     assert fpm_learned.training_nextn([[_decode_fpm(1, 50, 0.01)]], 5) == 5
-    for steps in (6, 2**32):
+    for steps in (6, 7, 2**32):
         for width_only in (False, True):
             fpm = _mtp_fpm(1, 50, 0.01, steps=steps)
             if width_only:
@@ -870,6 +886,21 @@ def test_mixed_steps_must_list_a_verify_width_for_every_decode_request():
         fpm_learned.training_nextn([[_listed_decode([4, 4], steps=3)], [_listed_mixed([4, 2, 100], 2, steps=3)]])
     with pytest.raises(ValueError, match="fit MTP depth 0"):
         fpm_learned.training_nextn([[_listed_mixed([4, 4, 100], 2)]])
+
+
+@pytest.mark.parametrize(
+    "widths, prefill_tokens, max_decode_tokens",
+    [([1, 3, 1], 1, 2), ([1, 2, 3, 1], 3, 3)],
+)
+def test_mixed_vllm_must_cover_decode_tokens_with_two_listed_widths(widths, prefill_tokens, max_decode_tokens):
+    # Both steps leave four tokens for two decodes at depth 1, but neither lists two widths of 2.
+    step = _listed_mixed(widths, 2, steps=1, prefill_tokens=prefill_tokens)
+    scheduled = step["scheduled_requests"]
+    scheduled["spec_verify_width_is_limit"] = True
+    with pytest.raises(ValueError, match=rf"leave 4 tokens beyond sum_prefill_tokens.*at most {max_decode_tokens}"):
+        fpm_learned.training_nextn([[step]])
+    scheduled["sum_prefill_tokens"] = sum(widths) - max_decode_tokens
+    assert fpm_learned.training_nextn([[step]]) == 1
 
 
 def test_learned_identity_spells_an_mtp_scheme_as_nextn():
