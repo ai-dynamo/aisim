@@ -113,9 +113,9 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
     required_types = {
         "enable_wideep": pa.types.is_boolean,
         "enable_eplb": pa.types.is_boolean,
-        "batch_size": pa.types.is_integer,
-        "total_kv_read_tokens": pa.types.is_integer,
-        "total_prefill_tokens": pa.types.is_integer,
+        "batch_size": pa.types.is_int64,
+        "total_kv_read_tokens": pa.types.is_int64,
+        "total_prefill_tokens": pa.types.is_int64,
         "latency_ms": pa.types.is_float64,
     }
     nullable_text = tuple(

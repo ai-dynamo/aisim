@@ -225,6 +225,29 @@ def test_onboard_validation_reads_timing_table_under_partition_like_path(validat
     assert validation["context_extent"]["decode"]["max_request_context_tokens"] == 1024
 
 
+def test_onboard_validation_rejects_non_native_coordinate_type(validation_case):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    args, _request, plan, _trace, output = validation_case
+    path = plan / "systems/data/h200_sxm/vllm/0.25.1/fpm_forward_perf.parquet"
+    table = pq.ParquetFile(path).read()
+    index = table.schema.get_field_index("batch_size")
+    table = table.set_column(index, "batch_size", table[index].cast(pa.int32()))
+    pq.write_table(table, path)
+    metadata_path = path.with_suffix(".metadata.json")
+    metadata = json.loads(metadata_path.read_text())
+    metadata["parquet_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    metadata_path.write_text(json.dumps(metadata))
+
+    assert cli.main(args) != 0
+    validation = json.loads((output / "validation.json").read_text())
+    assert validation["status"] == "incomplete"
+    assert (
+        validation["context_extent"]["unavailable"] == "the published FPM timing table has an invalid batch_size column"
+    )
+
+
 @pytest.mark.parametrize(
     "variant", ["missing", "execution_profile", "model_path", "workload_kind", "null_digest", "power_window"]
 )
