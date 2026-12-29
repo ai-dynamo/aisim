@@ -230,6 +230,7 @@ def test_learned_construction_needs_no_operation_data_on_a_cold_offline_host(tmp
 
     assert model.estimate_forward_pass_time_ms([_decode_fpm(1, 50, 0.0)]) == pytest.approx(10.0)
     assert "AISIM_SYSTEMS_PATH" not in os.environ
+    assert "AICONFIGURATOR_SYSTEMS_PATH" not in os.environ
 
 
 @pytest.mark.parametrize("enabled", [False, True, None], ids=["disabled", "enabled", "default_hybrid"])
