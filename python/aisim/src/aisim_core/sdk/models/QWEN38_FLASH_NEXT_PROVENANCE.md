@@ -53,7 +53,7 @@ inferred from the configuration. The pinned images are:
 | vLLM | `v0.31.0` | `sha256:c1c9f6fd5c109ba7f0546a59f5b2f15fb87f64c77782e90a27b648b42a8e67c3` |
 | SGLang | `v0.5.21` | `sha256:b1259f3ea3275f66237c498ea388919729018bc9f01c3d638391e06e2cf3f469` |
 
-### The n-gram table is offloaded by default; the model prices it in HBM
+### Runtime and modeled n-gram table placement
 
 `vllm.config.engram.EngramConfig.cpu_offload` defaults to `True`, which keeps
 the 51.2e9-parameter table in **pinned host memory** and gathers rows through
@@ -63,7 +63,7 @@ table is `PLEVocabParallelEmbedding` over the **ETP group**;
 rank holds `num_embeddings / tp` rows. `EngramConfig.dp_shared_memory` defaults
 on whenever `cpu_offload` is on and DP > 1.
 
-SGLang has the equivalent switch under a different name: its
+SGLang v0.5.21 has the equivalent switch under a different name: its
 `arg_groups/model_overrides/qwen4_exp.py` sets
 `ple_offload_embedding = get_platform().is_cuda and dtype == torch.bfloat16`
 when the flag is unset, so the BF16 checkpoint offloads and the FP8 one does
@@ -74,8 +74,10 @@ not. Its offloaded table is `Qwen4ExpPinnedHostEmbedding`, a
 AISim defaults PLE n-gram table residency per backend (with
 `ple_offload_embedding` and `ple_offload_backend` as explicit overrides):
 TensorRT-LLM defaults to **pinned host memory** (`HostEmbeddingOp`, zero GPU
-resident weight bytes, priced over `node.pcie_bw`), whereas vLLM and SGLang
-default to **HBM residency sharded over TP** (`cpu_offload=False`). The
+resident weight bytes, priced over `node.pcie_bw`). The SGLang v0.5.23 model
+also defaults to **pinned host memory**, with `ple_offload_embedding=false`
+selecting resident weights. Only the vLLM model defaults to **HBM residency
+sharded over TP** (`cpu_offload=False`). The
 DeepSeek-V4.1 FPM identity remains stricter: `sdk/fpm_identity.py` raises
 unless `engram_cpu_offload is False` is passed explicitly, and
 `forward_model='fpm'` rejects pinned PLE placement on Qwen4Exp.

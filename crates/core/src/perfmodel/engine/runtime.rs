@@ -1735,29 +1735,11 @@ impl Engine {
     }
 
     fn reject_sd_round_ops(ops: &[Op]) -> Result<(), AicError> {
-        fn contains_sd_round(ops: &[Op]) -> bool {
-            ops.iter().any(|op| match op {
-                Op::FpmForward(op) => {
-                    op.match_identity
-                        .get(16)
-                        .is_some_and(|selector| selector.starts_with("speculative_round"))
-                        || contains_sd_round(&op.sol_ops)
-                }
-                Op::TokenScale(op) => contains_sd_round(std::slice::from_ref(&op.op)),
-                Op::TokenSwitch(op) => {
-                    contains_sd_round(std::slice::from_ref(&op.at_most))
-                        || contains_sd_round(&op.above)
-                }
-                Op::Dsv41Stage(op) => contains_sd_round(&op.children),
-                Op::Overlap(op) => contains_sd_round(&op.group_a) || contains_sd_round(&op.group_b),
-                Op::Fallback(op) => {
-                    contains_sd_round(std::slice::from_ref(&op.primary))
-                        || contains_sd_round(&op.fallback)
-                }
-                _ => false,
-            })
+        fn is_sd_round(op: &Op) -> bool {
+            matches!(op, Op::FpmForward(fpm) if fpm.match_identity.get(16)
+                .is_some_and(|selector| selector.starts_with("speculative_round")))
         }
-        if contains_sd_round(ops) {
+        if ops.iter().any(|op| op.any_in_tree(is_sd_round)) {
             return Err(AicError::InvalidEngineConfig(
                 "full SD-round FPM requires an explicitly bound whole-round execution path".into(),
             ));
@@ -1769,15 +1751,16 @@ impl Engine {
     /// the context ops before it, so it may only be the last context op. It
     /// prices the engine's SGLang `cuda_graph_backend_prefill`.
     fn validate_prefill_host_floor(spec: &EngineSpec) -> Result<(), AicError> {
-        let floors = spec
-            .context_ops
+        // Only a direct final context floor is consumed by the context walker.
+        let context = match spec.context_ops.split_last() {
+            Some((Op::Qwen38PrefillHost(_), rest)) => rest,
+            _ => spec.context_ops.as_slice(),
+        };
+        if context
             .iter()
-            .enumerate()
-            .filter(|(_, op)| op.is_prefill_host_floor())
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        let last_only = floors.is_empty() || floors == [spec.context_ops.len() - 1];
-        if !last_only || spec.generation_ops.iter().any(Op::is_prefill_host_floor) {
+            .chain(&spec.generation_ops)
+            .any(|op| op.any_in_tree(Op::is_prefill_host_floor))
+        {
             return Err(AicError::InvalidEngineConfig(
                 "the prefill host floor must be the last context op, once".into(),
             ));
@@ -5597,6 +5580,43 @@ pub(crate) mod tests {
         let mut generation = generation_ops();
         generation.push(floor);
         assert!(check(last, generation).is_err());
+    }
+
+    #[test]
+    fn prefill_host_floor_cannot_be_nested_in_either_switch_branch() {
+        use crate::operators::op::TokenSwitchOp;
+        let floor = Op::Qwen38PrefillHost(crate::operators::qwen38::Qwen38PrefillHostOp {
+            name: "context_host_launch".into(),
+            tp_size: 1,
+            moe_ep_size: 1,
+            cuda_graph_backend_prefill: None,
+        });
+        let norm = Op::Elementwise(ElementwiseOp {
+            name: "norm".into(),
+            scale_factor: 1.0,
+            bytes_per_token: 8192.0,
+            scale_num_tokens: 1,
+            seq_split: 1,
+        });
+        for (small, large) in [(floor.clone(), norm.clone()), (norm, floor)] {
+            let switch = Op::TokenSwitch(TokenSwitchOp {
+                name: "switch".into(),
+                max_tokens: 16,
+                at_most: Box::new(small),
+                above: vec![large],
+            });
+            for (context, generation) in [
+                (vec![switch.clone()], generation_ops()),
+                (context_ops(), vec![switch]),
+            ] {
+                let spec = EngineSpec::new(fixture_engine_config(None), context, generation);
+                let bytes = spec.to_bincode().unwrap();
+                let err = Engine::from_spec_bytes(&bytes, std::path::Path::new("/nonexistent"))
+                    .err()
+                    .expect("nested floor must be rejected before loading the database");
+                assert!(err.to_string().contains("prefill host floor"), "{err}");
+            }
+        }
     }
 
     #[test]

@@ -1146,6 +1146,37 @@ def test_kv_bytes_per_token_counts_only_the_qsa_and_mtp_layers(checkpoint, tp, n
     assert model._qsa_kv_bytes_per_token() == expected
 
 
+def test_all_qsa_decoder_has_no_gdn_projections_and_keeps_stage_local_kv(checkpoint):
+    from aisim.capacity import estimate_kv_bytes_per_token
+
+    path = checkpoint(text=_text_config(layer_types=["full_attention"] * LAYERS))
+    model = build(path)
+    for phase in (model.context_ops, model.generation_ops):
+        assert not any("_gdn_" in op._name for op in phase)
+    # TP2: one BF16 K/V head and a replicated compressed index key per layer.
+    options = dict(tp_size=2, backend="sglang", backend_version="0.5.23", kvcache_quant_mode="bfloat16")
+    assert estimate_kv_bytes_per_token(path, pp_size=2, **options) == 24 * (1024 + 64)
+    with pytest.raises(ValueError, match="resident attention layers"):
+        estimate_kv_bytes_per_token(path, pp_size=5, **options)
+
+
+def test_no_ple_needs_neither_table_nor_request_state(checkpoint):
+    text = _text_config(ple_layer_ids=[])
+    for key in (
+        "ple_embed_dim",
+        "ple_conv_kernel_size",
+        "ngram_size",
+        "heads_per_ngram",
+        "ngram_vocab_size_base",
+        "split_ngram_parts",
+        "make_ngram_vocab_size_divisible_by",
+    ):
+        text.pop(key)
+    model = build(checkpoint(text=text))
+    assert model.ple_host_table_bytes() == 0
+    assert model._ple_state_bytes_per_request() == 0
+
+
 def test_kv_and_state_memory(checkpoint):
     model = build(checkpoint(), tp=2)
     # 12 QSA layers x (2 x 1 KV head x 256 x 2 B + 128 x 2 B / 4).
@@ -1160,6 +1191,33 @@ def test_kv_and_state_memory(checkpoint):
     assert model._ple_state_bytes_per_request() == 4 * 2560 * 9 * 2 + 16
     # Pending QSA ring: ratio x (12 layers x 128 x 2 B + 3 x 8 B RoPE).
     assert model._qsa_state_bytes_per_request() == 4 * (12 * 128 * 2 + 24)
+    # The draft worker has its own pending key and three-axis RoPE rings.
+    assert with_mtp._qsa_state_bytes_per_request() == 4 * (13 * 128 * 2 + 2 * 24)
+    assert with_mtp._fixed_state_bytes_per_request() - model._fixed_state_bytes_per_request() == 1120
+
+
+@pytest.mark.parametrize(("nextn", "state", "rate"), [(0, 57_925_744, 13_056), (3, 57_926_864, 14_144)])
+def test_native_capacity_reserves_each_slots_state(checkpoint, nextn, state, rate):
+    from aisim_core.sdk.memory import estimate_kv_cache
+
+    # TP2 byte counts derived from the layer dimensions in test_kv_and_state_memory.
+    result = estimate_kv_cache(
+        checkpoint(),
+        "h200_sxm",
+        "sglang",
+        "0.5.23",
+        tp_size=2,
+        moe_tp_size=2,
+        moe_ep_size=1,
+        max_num_tokens=8192,
+        max_batch_size=64,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.85,
+        kvcache_quant_mode="bfloat16",
+        nextn=nextn,
+    )
+    assert result["source"] == "native"
+    assert result["total_kv_size_tokens"] == (result["total_kv_size_bytes"] - 64 * state) // rate
 
 
 @pytest.mark.parametrize("nextn", [0, 3])

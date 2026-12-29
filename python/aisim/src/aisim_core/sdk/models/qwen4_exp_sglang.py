@@ -518,7 +518,7 @@ class Qwen4ExpSglangModel(Qwen35Model):
         replaced = {f"{phase}{suffix}" for suffix in _REPLACED_SUFFIXES}
         verified = {"generation_gdn_conv1d", "generation_gdn_recurrence"} if self._nextn else set()
         in_proj, in_proj_ba = f"{phase}_gdn_in_proj_gemm", f"{phase}_gdn_in_proj_ba_gemm"
-        fuse_in_proj = self._fuses_gdn_in_proj()
+        fuse_in_proj = counts["linear"] > 0 and self._fuses_gdn_in_proj()
         if fuse_in_proj:
             by_name = {op._name: op for op in base_ops}
             fused_in_proj = self._fused_gdn_in_proj(in_proj, by_name[in_proj], by_name[in_proj_ba])
@@ -773,7 +773,7 @@ class Qwen4ExpSglangModel(Qwen35Model):
     def ple_host_table_bytes(self) -> float:
         """Per-rank PLE table bytes outside device memory (pinned host or file)."""
         cfg: common.Qwen4ExpConfig = self.extra_params
-        if self._ple_placement == "resident":
+        if not cfg.ple_layer_ids or self._ple_placement == "resident":
             return 0.0
         width = cfg.ple_embed_dim // ((cfg.ngram_size - 1) * cfg.heads_per_ngram)
         element = 1 if self._ple_dtype == "float8_e4m3fn" else 2
@@ -796,13 +796,18 @@ class Qwen4ExpSglangModel(Qwen35Model):
         """Pending BF16 indexer keys of the open compression group and their
         three-axis int64 RoPE positions (qsa_kv_pool.py)."""
         cfg: common.Qwen4ExpConfig = self.extra_params
-        layers = cfg.layer_types.count("full_attention")
-        return cfg.indexer_compress_ratio * (layers * cfg.indexer_kv_heads * cfg.indexer_head_dim * 2 + 3 * 8)
+        # Each pool shares one position ring across its layers. SGLang's
+        # draft worker owns a separate one-layer pool at every MTP depth.
+        layers = cfg.layer_types.count("full_attention") + (cfg.mtp_num_hidden_layers if self._nextn else 0)
+        pools = 2 if self._nextn else 1
+        return cfg.indexer_compress_ratio * (layers * cfg.indexer_kv_heads * cfg.indexer_head_dim * 2 + pools * 3 * 8)
 
     def _ple_state_bytes_per_request(self) -> float:
         """PLE dilated short-conv state (BF16) and the n-gram context
         (ple_state_pool.py)."""
         cfg: common.Qwen4ExpConfig = self.extra_params
+        if not cfg.ple_layer_ids:
+            return 0.0
         state_len = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size
         conv = len(cfg.ple_layer_ids) * cfg.hc_count * self._hidden_size * state_len * 2
         return conv + (cfg.ngram_size - 1) * 8

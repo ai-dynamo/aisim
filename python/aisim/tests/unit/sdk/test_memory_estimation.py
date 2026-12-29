@@ -1864,6 +1864,29 @@ def test_memory_preflight_refuses_an_invalid_known_config_and_reads_the_decoder_
     assert (out["source"], out["kv_size_per_token_bytes"]) == ("naive_fallback", _UNKNOWN_DECODER_KV_BYTES)
 
 
+def test_naive_fallback_cannot_hide_invalid_replayssm_flags(tmp_path, monkeypatch):
+    path = _write_config(tmp_path, _UNKNOWN_WRAPPER_CONFIG)
+    options = dict(
+        max_num_tokens=8192,
+        max_batch_size=32,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        gpu_memory_capacity_bytes_override=200 * _GIB,
+        allow_naive_fallback=True,
+    )
+    result = memory.estimate_kv_cache(path, "h200_sxm", "vllm", linear_attention_replayssm_spec=False, **options)
+    assert result["source"] == "naive_fallback"
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid ReplaySSM flag reached an estimator")
+
+    monkeypatch.setattr(memory.KVCacheEstimator, "from_request", unexpected)
+    monkeypatch.setattr(memory.NaiveKVCacheEstimator, "from_model_path", unexpected)
+    for flag in (0, None, ""):
+        with pytest.raises(ValueError, match="linear_attention_replayssm_spec must be a boolean"):
+            memory.estimate_kv_cache(path, "h200_sxm", "vllm", linear_attention_replayssm_spec=flag, **options)
+
+
 def test_naive_fallback_raises_without_config():
     # HF id that is neither local nor pre-cached, with download disabled -> no
     # config -> raise rather than guess with a placeholder constant.

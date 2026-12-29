@@ -91,7 +91,7 @@ from aisim_core.sdk.common import (
     indexer_cache_entry_bytes,
     parse_support_matrix_version,
 )
-from aisim_core.sdk.config import validate_parallel_size
+from aisim_core.sdk.config import normalize_linear_attention_replayssm_spec, validate_parallel_size
 from aisim_core.sdk.config_builders import apply_nextn, build_model_config, validate_moe_controls, validate_nextn
 from aisim_core.sdk.errors import ModelBuildRefusal
 from aisim_core.sdk.fpm_model_metadata import attach_quantization_sidecar, inherit_decoder_precision
@@ -2917,7 +2917,7 @@ class NaiveKVCacheEstimator:
         return window, num_swa, num_global
 
     @staticmethod
-    def _recurrent_layout(types: Any) -> dict:
+    def _recurrent_layout(types: Any, *, qsa: bool = False) -> dict:
         """Geometry of a Gated-DeltaNet-style hybrid: ``linear_attention`` layers hold per-request recurrent state.
 
         ``full_attention_layer_ids`` lists the ``full_attention`` layers, the only ones that hold token-linear
@@ -2925,9 +2925,11 @@ class NaiveKVCacheEstimator:
         fixed-size ``MambaSpec`` page). A layer list that mixes in any other layer kind leaves it unset: the
         layout is not a plain full/linear split.
         """
-        if "linear_attention" not in types:
+        recurrent = "linear_attention" in types
+        if not recurrent and not qsa:
             return {}
-        layout: dict[str, Any] = {"recurrent_cache": True}
+        # QSA needs the stage-local layer IDs even on an all-attention decoder.
+        layout: dict[str, Any] = {"recurrent_cache": True} if recurrent else {}
         if set(types) <= {"full_attention", "linear_attention"}:
             layout["full_attention_layer_ids"] = tuple(i for i, kind in enumerate(types) if kind == "full_attention")
         return layout
@@ -3009,6 +3011,7 @@ class NaiveKVCacheEstimator:
                     if swa_queries:
                         swa_dim = parsed["hidden_size"] // layout_integer(swa_queries, "sliding attention query heads")
             types = getattr(extra, "layer_types", ()) or hf_config.get("layer_types") or ()
+            qsa = isinstance(extra, Qwen4ExpConfig) and backend == "sglang"
             return {
                 **({"deepseek_v4": extra} if isinstance(extra, DeepSeekV4Config) else {}),
                 **(
@@ -3020,10 +3023,10 @@ class NaiveKVCacheEstimator:
                             extra, qwen4_exp_sglang.QSA_INDEXER_DTYPE
                         ),
                     }
-                    if isinstance(extra, Qwen4ExpConfig) and backend == "sglang"
+                    if qsa
                     else {}
                 ),
-                **cls._recurrent_layout(types),
+                **cls._recurrent_layout(types, qsa=qsa),
                 "layers": parsed.get("layers"),
                 "num_attention_heads": parsed.get("n"),
                 "swa_query_heads": swa_queries,
@@ -4049,6 +4052,7 @@ def estimate_kv_cache(
 
     # Validate the compute-side MTP depth before any fallback path.
     validate_nextn(nextn)
+    normalize_linear_attention_replayssm_spec(linear_attention_replayssm_spec)
     if request_occupancy_tokens is not None and fpm_profile is None:
         raise ValueError("request_occupancy_tokens requires an FPM profile")
     if fpm_profile is not None:
@@ -4062,7 +4066,7 @@ def estimate_kv_cache(
         ):
             if selector is not None:
                 raise ValueError(f"FPM profiles do not support {field}")
-        if linear_attention_replayssm_spec is not False:
+        if linear_attention_replayssm_spec:
             raise ValueError("FPM profiles do not support linear_attention_replayssm_spec")
         if sparse_kv_offload is not None or spec_state_mode is not None:
             raise ValueError("FPM profiles do not support sparse_kv_offload or spec_state_mode")

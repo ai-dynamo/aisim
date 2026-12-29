@@ -814,6 +814,22 @@ impl Op {
         }
     }
 
+    /// Inspect both branches of executable composites, even if a particular
+    /// runtime shape or data source would select only one.
+    pub(crate) fn any_in_tree(&self, predicate: fn(&Op) -> bool) -> bool {
+        let matches = |op: &Op| op.any_in_tree(predicate);
+        predicate(self)
+            || match self {
+                Op::FpmForward(op) => op.sol_ops.iter().any(matches),
+                Op::TokenScale(op) => matches(&op.op),
+                Op::TokenSwitch(op) => op.ops().any(matches),
+                Op::Dsv41Stage(op) => op.children.iter().any(matches),
+                Op::Overlap(op) => op.group_a.iter().chain(&op.group_b).any(matches),
+                Op::Fallback(op) => matches(&op.primary) || op.fallback.iter().any(matches),
+                _ => false,
+            }
+    }
+
     /// The eager prefill host floor, which the context walker combines with
     /// the other context ops instead of adding.
     pub fn is_prefill_host_floor(&self) -> bool {

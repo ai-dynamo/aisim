@@ -1068,8 +1068,14 @@ Per token, each QSA layer (and the MTP layer when `nextn > 0`) stores full K/V
 for its rank's KV heads plus one compressed indexer key per
 `indexer_compress_ratio` tokens. Each request also holds the GDN recurrent and
 convolution state (in the checkpoint's `mamba_ssm_dtype`), the PLE
-convolution state and n-gram context, and the QSA pending-key ring. Speculative
-GDN verification buffers are not counted. The vision tower is loaded for
+convolution state and n-gram context (when PLE is present), and the QSA
+pending-key and position rings. The analytical capacity reserves this state
+for each scheduler slot before dividing the remaining bytes by the token rate.
+With MTP, the [one-layer draft pool](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/mem_cache/kv_cache_configurator.py#L2614-L2621)
+has [its own rings](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/mem_cache/qsa_kv_pool.py#L166-L204):
+four pending BF16 keys of width 128 and four three-axis int64 positions
+add `4 × (128 × 2 + 3 × 8) = 1,120` bytes per slot, independent of draft depth.
+Speculative GDN verification buffers are not counted. The vision tower is loaded for
 text-only serving unless the checkpoint is language-model-only, so its weights
 are resident.
 
