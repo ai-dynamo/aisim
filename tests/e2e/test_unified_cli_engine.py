@@ -783,6 +783,82 @@ def test_agentic_snapshot_prediction_and_recommendation_keep_identical_evidence(
     assert recommended["traffic"]["load"].get("agentic_warmup", False) is warmup
 
 
+@pytest.mark.parametrize(
+    ("lane_domain", "expected_lanes"),
+    [
+        ({"choices": [1, 2]}, [1, 2]),
+        ({"range": {"min": 4, "max": 4, "step": 1}}, [4]),
+        ({"range": {"min": 4, "max": 4, "scale": "log"}}, [4]),
+    ],
+    ids=["choices", "singleton-linear-range", "singleton-log-range"],
+)
+def test_agentic_lanes_domain_recommendation_replays_each_lane_count(
+    tmp_path: Path, lane_domain: dict, expected_lanes: list[int]
+) -> None:
+    config = yaml.safe_load(
+        (_REPO_ROOT / _CONFIG_ROOT / "predict/engine/12-trace-weka-jsonl-agentic-lane.yaml").read_text()
+    )
+    # Fixed timing does not need performance data or backend-version discovery.
+    config["engine"]["backend_version"] = "0.32.0"
+    worker = config["engine"]["workers"]["aggregated"]
+    worker["kv_cache"]["block_size"] = 2
+    worker["kv_cache"]["capacity"]["blocks"] = 2048
+    worker["parallelism"]["preset"] = False
+    config["traffic"]["load"].update(agentic_lanes=lane_domain, agentic_snapshot={"seed": 42})
+    config["optimization"] = {"target": "throughput", "constraints": {"max_candidate_gpus": 1}}
+    config["optimizer"] = {"algorithm": "random", "max_trials": len(expected_lanes), "parallelism": 1, "seed": 11}
+    recommendation_config = tmp_path / "recommend.yaml"
+    recommendation_config.write_text(yaml.safe_dump(config))
+    output = tmp_path / "recommendation"
+
+    _run_cli(
+        "recommend",
+        "--stack",
+        "engine",
+        "--config",
+        str(recommendation_config),
+        "--output-dir",
+        str(output),
+        "--format",
+        "json",
+    )
+
+    result = json.loads((output / "recommendation.json").read_text())
+    completed_by_lanes = {}
+    for candidate in result["candidates"]:
+        assert candidate["status"] == "feasible", candidate.get("reason")
+        lanes = candidate["prediction_config"]["traffic"]["load"]["agentic_lanes"]
+        assert type(lanes) is int
+        if len(expected_lanes) > 1:
+            assert candidate["config"]["agentic_lanes"] == lanes
+        assert candidate["provenance"]["workload"]["agentic_lanes"] == lanes
+        # One snapshot per lane shows the replay ran this candidate's lane count.
+        assert len(candidate["provenance"]["runner_metadata"]["agentic_snapshots"]) == lanes
+        completed_by_lanes[lanes] = candidate["metrics"]["completed_requests"]
+    assert sorted(completed_by_lanes) == expected_lanes
+
+    recommended_paths = sorted((output / "recommendations").glob("*.yaml"))
+    assert recommended_paths
+    for index, recommended_path in enumerate(recommended_paths):
+        lanes = yaml.safe_load(recommended_path.read_text())["traffic"]["load"]["agentic_lanes"]
+        assert type(lanes) is int
+        prediction_output = tmp_path / f"prediction-{index}"
+        _run_cli(
+            "predict",
+            "--stack",
+            "engine",
+            "--config",
+            str(recommended_path),
+            "--output-dir",
+            str(prediction_output),
+            "--format",
+            "json",
+        )
+        prediction = json.loads((prediction_output / "prediction.json").read_text())
+        assert len(prediction["agentic_snapshots"]) == lanes
+        assert prediction["completed_requests"] == completed_by_lanes[lanes]
+
+
 @pytest.mark.parametrize("snapshot", [False, True], ids=["finite", "snapshot"])
 def test_recommend_per_rank_agentic_lane_counts_round_trip(tmp_path: Path, snapshot: bool) -> None:
     fixture = _REPO_ROOT / _CONFIG_ROOT / "predict/engine/12-trace-weka-jsonl-agentic-lane.yaml"

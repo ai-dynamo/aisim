@@ -1350,6 +1350,9 @@ def _candidate_traffic(raw: dict[str, Any] | None, sample: dict[str, Any]) -> di
     ):
         value = load.get(name)
         if isinstance(value, dict):
+            if set(value) == {"range"} and value["range"]["min"] == value["range"]["max"]:
+                load[name] = value["range"]["min"]
+                continue
             internal = {
                 "concurrency": "concurrency",
                 "requests_per_second": "request_rate",

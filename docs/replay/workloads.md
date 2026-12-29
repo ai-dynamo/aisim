@@ -487,6 +487,44 @@ other controls:
 For example, a 100-play corpus with 4 lanes and a snapshot replays 4 plays,
 not 100.
 
+<a id="agentic-lanes-search"></a>
+
+`recommend` also accepts a search domain for `agentic_lanes`, so one
+recommendation compares deployments across lane counts:
+
+```yaml
+traffic:
+  source: {type: trace, format: weka, paths: [trace.jsonl]}
+  load:
+    type: trace_timestamps
+    agentic_lanes: {choices: [1, 4, 8, 16]}
+    agentic_snapshot: {seed: 42}
+    agentic_profile: {}
+```
+
+The domain is `choices` or an integer `range` with a `step` or
+`scale: log`, as for any [recommendation domain](../sweeper/search-space.md#recommendation-domains).
+Each candidate replays one lane count from the domain, and its recommended
+prediction YAML carries that count as a plain integer. With
+`optimization.target: pareto`, the front then traces throughput per GPU against
+per-user throughput over the lane counts as well as the deployment shapes.
+`predict` takes one integer only.
+
+To scale the total with the deployment, wrap a positive integer, choices, or
+an integer range in `per_attention_rank`. See
+[per-rank lane search](../sweeper/search-space.md#agentic-lane-load).
+
+Limits:
+
+- A recommendation searches one traffic load field. A domain for both
+  `agentic_lanes` and `speedup` is rejected.
+- `agentic_snapshot.initial_selections` lists one cut per lane, so it requires
+  one fixed lane count. A seeded snapshot works with a domain.
+- `optimization.target: min_gpus` requires a fixed lane count, because every
+  candidate must serve the same load.
+- The host-memory plan is sized for the largest lane count in the domain. Each
+  candidate is then admitted on its own lane count.
+
 A play's client work ends when all its requests complete, or, after a failure,
 when all dispatched requests are terminal. Server cleanup, such as P/D source
 holds, can continue after the lane moves on.
@@ -499,13 +537,6 @@ also waits for its authored offset from the play start (or snapshot cut). With
 requests follow their dependency edges, with the snapshot exception below. A
 [continuous profile](#agentic-profile) drops that wait for requests that depend
 on other requests.
-
-In `recommend`, use `agentic_lanes: {choices: [32, 64, 128]}` to search lane counts.
-You can also use an integer [range](../sweeper/search-space.md#numeric-range).
-To scale the total with the deployment, wrap a positive integer, choices, or
-an integer range in `per_attention_rank`. See [per-rank lane search](../sweeper/search-space.md#agentic-lane-load).
-Each recommendation can search a single traffic load field, such as `agentic_lanes` or `speedup`.
-For imported snapshot selections or `min_gpus`, set `agentic_lanes` to a plain integer.
 
 <a id="agentic-snapshot"></a>
 
