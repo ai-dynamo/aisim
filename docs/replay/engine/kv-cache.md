@@ -56,7 +56,7 @@ All paths below are under `engine.workers.<role>.kv_cache`.
 | `capacity.bytes` | Unset | predict only | G1 bytes per attention-DP rank, instead of `blocks`. Requires explicit `block_size` and numeric `bytes_per_token`, unless `state_cache: {}` infers them. |
 | `host_offload` | Unset (off) | fixed | G2 block; see [host offload](#host-offload-g2). |
 | `hicache` | Unset (off) | Rejected | SGLang host KV cache for aggregated prediction; see [SGLang HiCache](#sglang-hicache). |
-| `mamba_cache` | Unset (off) | Rejected | SGLang hybrid (Mamba/GDN) prefix states for aggregated prediction: where a prefix hit can end, and the state pool with its LRU; see [SGLang hybrid prefix states](#sglang-hybrid-prefix-states). |
+| `mamba_cache` | Unset (off) | predict only | SGLang hybrid (Mamba/GDN) prefix states for aggregated prediction: where a prefix hit can end, and the state pool with its LRU; see [SGLang hybrid prefix states](#sglang-hybrid-prefix-states). |
 | `g3_offload` | Unset (off) | Rejected | G3 block; see [G3 offload](#g3-offload). |
 | `kvcr` | Unset (off) | Rejected | KVCR block; see [KVCR peer fetch](#kvcr-peer-fetch). |
 | `state_cache` | Unset (off; a Kimi K3 prediction [estimates it](#default-estimate-for-kimi-k3)) | MTP depth search | Recurrent-state block; see [state cache](#state-cache). |
@@ -131,8 +131,8 @@ choices do not reserve simulated GPU pages or change predicted serving times.
 
 A hybrid model such as Qwen3.5 carries a recurrent (Mamba/GDN) state beside its
 KV. SGLang reuses a cached prefix only where it also holds that state, so
-`kv_cache.mamba_cache` models SGLang v0.5.23 hybrid prefix reuse with the
-`extra_buffer` state strategy. It applies to an aggregated SGLang worker with
+`kv_cache.mamba_cache` models SGLang v0.5.23 hybrid prefix reuse with
+`extra_buffer` or `extra_buffer_lazy`. It applies to an aggregated SGLang worker with
 prefix caching; Belady eviction, KV events, native host offload, G3 offload and
 SWA prefix tails are rejected. Attention DP, prefill context parallelism and
 pipeline parallelism must be one. It works with MTP and with [HiCache](#sglang-hicache).
@@ -155,7 +155,7 @@ engine:
 
 | Field under `mamba_cache` | Default | Meaning |
 |---|---|---|
-| `max_states` | Required | State slots per attention-DP rank: the deployment's effective `max_mamba_cache_size`, which SGLang logs at startup (`Mamba Cache is allocated. max_mamba_cache_size: N`). Running requests, waiting copies and cached states share it. |
+| `max_states` | Required | State slots per attention-DP rank: the deployment's effective `max_mamba_cache_size`, which SGLang logs at startup (`Mamba Cache is allocated. max_mamba_cache_size: N`). Must fit one running request and one cached checkpoint: at least 4 for `extra_buffer` or 3 for `extra_buffer_lazy`. |
 | `prefill_checkpoint_interval` | `64` | Prefill checkpoint grid in tokens: SGLang's lcm of the Mamba chunk (64) and the page. A multiple of `block_size`. |
 | `decode_checkpoint_interval` | `256` | SGLang `--mamba-track-interval`. A multiple of `prefill_checkpoint_interval`. |
 | `strategy` | `extra_buffer` | SGLang `--mamba-radix-cache-strategy`: `extra_buffer` or `extra_buffer_lazy`. `extra_buffer` assumes overlap scheduling, SGLang's default; see [the state pool](#sglang-hybrid-prefix-states). |
@@ -196,14 +196,22 @@ evicted:
 - A leaf goes whole, KV and state, through KV eviction.
 
 KV-pressure eviction removes whole leaves with their states; with this option it
-never truncates a leaf, as SGLang evicts nodes whole. If no state can be
-evicted while no running request could free one, the replay stops with an
-error. With `max_states_per_path`, a new state frees the shallowest states on its
+never truncates a leaf, as SGLang evicts nodes whole. With `max_states_per_path`,
+a new state frees the shallowest states on its
 path beyond the cap; tails, forks, leaves and pinned states stay, and so does
 their KV. With `extra_buffer_lazy`, a decode checkpoint takes a slot only if one
 is free, and holds it through the decode step, so requests crossing a checkpoint
 in the same step compete for the free slots. A request that finds none loses its
 tracked state.
+
+The minimum pool size does not guarantee every checkpoint will fit. An
+unfinished request keeps its previous checkpoint pinned while reserving a
+replacement. If no slot is free or evictable, replay reports a capacity error
+unless an unobserved `extra_buffer_lazy` decode forward holds a boundary slot
+under `host_loop`. In that case replay skips the prefill checkpoint, so later
+requests cannot reuse it. The boundary slot is released when the host observes
+the forward. Admission still fails if no running request can free a needed slot
+and no state is evictable.
 
 **With HiCache.** A backup copies the node's state too, while host state slots
 last; it evicts the least recently demoted host-only state first, removing a

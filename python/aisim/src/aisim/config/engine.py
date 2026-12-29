@@ -2820,6 +2820,9 @@ def _validate_prediction_mamba_cache(engine: EnginePredictionConfig) -> None:
             raise ValueError("kv_cache.mamba_cache requires backend=sglang and mode=aggregated")
         if not worker.kv_cache.prefix_caching:
             raise ValueError("kv_cache.mamba_cache requires prefix_caching=true")
+        parallel = worker.parallelism
+        if parallel.attention_data != 1 or parallel.prefill_context not in (None, 1) or parallel.pipeline != 1:
+            raise ValueError("kv_cache.mamba_cache requires attention_data=1, prefill_context=1 and pipeline=1")
         hicache = worker.kv_cache.hicache is not None
         mamba = worker.kv_cache.mamba_cache
         if hicache != (mamba.max_host_states is not None):

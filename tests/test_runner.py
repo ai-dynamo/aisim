@@ -1519,7 +1519,7 @@ def test_runner_replays_sglang_mamba_cache_natively_with_state_bounded_reuse(hic
             "output_tokens": output,
         }
 
-    first = list(range(300))
+    prompt = list(range(384))
     payload = {
         "version": 1,
         "topology": execution["topology"],
@@ -1527,15 +1527,17 @@ def test_runner_replays_sglang_mamba_cache_natively_with_state_bounded_reuse(hic
         "adapters": execution["adapters"],
         "record_per_request": True,
         "requests": [
-            request("first", first, 0.0, 4),
-            request("second", first + list(range(10_000, 10_100)), 1000.0, 1),
+            request("first", prompt[:256], 0.0, 4),
+            request("second", prompt, 1000.0, 1),
+            request("branch", prompt[:320] + list(range(10_000, 10_100)), 2000.0, 1),
         ],
     }
     report = json.loads(_runtime.run_replay_json(json.dumps(payload)))
-    assert report["completed_requests"] == 2
+    assert report["completed_requests"] == 3
     rows = {row["request_id"]: row for row in report["per_request"]}
-    # The KV hit covers all 300 prompt tokens, but the first prompt's last state is at 256.
     assert rows["second"]["first_admission_reused_input_tokens"] == 256
+    # The branch shares five full KV pages, but only the fourth and sixth end in states.
+    assert rows["branch"]["first_admission_reused_input_tokens"] == 256
 
 
 def test_runner_preserves_native_host_offload_rank_config():

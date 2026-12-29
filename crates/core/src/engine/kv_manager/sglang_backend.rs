@@ -384,8 +384,7 @@ impl SglangKvManager {
         }
     }
 
-    /// State-pool pressure is resolved by the state LRU. The only remaining error is a request
-    /// that cannot get its slots while no running request will release any.
+    /// Report unsatisfiable admissions and prefill checkpoints without a replacement slot.
     pub(crate) fn validate_mamba_capacity(&self) -> anyhow::Result<()> {
         if let Some(error) = &self.mamba_capacity_error {
             anyhow::bail!("{error}");
@@ -1085,14 +1084,28 @@ impl SglangKvManager {
                 .saturating_sub(lease.cached_tokens / self.cache.page_size()),
         );
         let complete_pages = complete_len / self.cache.page_size();
-        // SGLang donates the tracked slot to the tree and allocates a replacement, evicting
-        // states if it must (`prepare_for_caching_req`, `_alloc_mamba_slot`).
-        if self.mamba_cache.is_some() && !self.reserve_mamba_states(1) {
-            self.mamba_capacity_error.get_or_insert_with(|| {
-                "SGLang Mamba state pool has no evictable state for a prefill checkpoint"
-                    .to_string()
-            });
-            return;
+        if let Some(config) = self.mamba_cache {
+            // Consume even a skipped checkpoint so finish cannot donate it later. A newer
+            // chunk may already have selected a different endpoint under the host loop.
+            if lease
+                .mamba_prefill_checkpoint
+                .is_some_and(|end| end <= complete_len)
+            {
+                lease.mamba_prefill_checkpoint = None;
+            }
+            // Donating the tracked slot requires a replacement. A lazy decode forward
+            // can temporarily hold the last slot until the host observes it.
+            if !self.reserve_mamba_states(1) {
+                if config.strategy != crate::engine::SglangMambaStrategy::ExtraBufferLazy
+                    || self.mamba_unobserved_boundary_states == 0
+                {
+                    self.mamba_capacity_error.get_or_insert_with(|| {
+                        "SGLang Mamba state pool has no evictable state for a prefill checkpoint"
+                            .to_string()
+                    });
+                }
+                return;
+            }
         }
         let page_hashes = &lease.page_hashes[..complete_pages];
         let pages = &mut lease.pages[..complete_pages];
@@ -1107,13 +1120,6 @@ impl SglangKvManager {
         );
         lease.last_node = Some(new_last_node);
         lease.cached_tokens = complete_len;
-        if self.mamba_cache.is_some()
-            && lease
-                .mamba_prefill_checkpoint
-                .is_some_and(|checkpoint| checkpoint <= complete_len)
-        {
-            lease.mamba_prefill_checkpoint = None;
-        }
         self.mark_swa_insert(
             lease,
             new_last_node,

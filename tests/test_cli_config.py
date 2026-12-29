@@ -697,6 +697,21 @@ def test_prediction_rejects_sglang_mamba_cache_on_a_disaggregated_worker() -> No
         CorePredictionConfig.model_validate({"engine": engine})
 
 
+@pytest.mark.parametrize("axis", ["attention_data", "prefill_context", "pipeline"])
+def test_prediction_rejects_sglang_mamba_cache_with_unsupported_parallelism(axis) -> None:
+    engine = _mamba_engine()
+    engine["workers"]["aggregated"]["parallelism"] = {axis: 2}
+    with pytest.raises(ValidationError, match=rf"mamba_cache requires .*{axis}=1"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_recommendation_rejects_sglang_mamba_cache() -> None:
+    engine = {**_engine(), "mode": "aggregated", "backend": "sglang"}
+    engine["workers"]["aggregated"]["kv_cache"] = {"mamba_cache": {"max_states": 16}}
+    with pytest.raises(ValidationError, match="mamba_cache currently supports prediction only"):
+        CoreRecommendationConfig.model_validate({"engine": engine, "optimization": {"target": "throughput"}})
+
+
 def test_prediction_sglang_scheduler_recv_interval_defaults_to_sglangs_one_and_round_trips() -> None:
     engine = _engine()
     engine["backend"] = "sglang"

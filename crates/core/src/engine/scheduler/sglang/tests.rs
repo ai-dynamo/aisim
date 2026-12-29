@@ -301,14 +301,7 @@ mod mamba_tests {
         );
     }
 
-    #[rstest::rstest]
-    fn mamba_lazy_boundary_slot_is_held_until_its_forward_is_observed(
-        #[values(false, true)] host_loop: bool,
-    ) {
-        // Lazy mode: two running requests hold two slots each, leaving one spare. The first
-        // crosses its 64-token boundary one decode step before the second. Under the host loop
-        // the second step is formed before the first one's forward is observed, so the spare
-        // slot is still taken and the second request tracks nothing to donate.
+    fn lazy_core(host_loop: bool) -> SglangCore {
         let mut args = test_args(4096, 1, 1024);
         let sglang = args.sglang.as_mut().unwrap();
         sglang.host_loop = host_loop;
@@ -320,7 +313,18 @@ mod mamba_tests {
             max_states_per_path: None,
             max_host_states: None,
         });
-        let mut core = SglangCore::new_with_kv_capture(args, 0);
+        SglangCore::new_with_kv_capture(args, 0)
+    }
+
+    #[rstest::rstest]
+    fn mamba_lazy_boundary_slot_is_held_until_its_forward_is_observed(
+        #[values(false, true)] host_loop: bool,
+    ) {
+        // Lazy mode: two running requests hold two slots each, leaving one spare. The first
+        // crosses its 64-token boundary one decode step before the second. Under the host loop
+        // the second step is formed before the first one's forward is observed, so the spare
+        // slot is still taken and the second request tracks nothing to donate.
+        let mut core = lazy_core(host_loop);
         core.receive(direct_request((0..62).collect(), 8));
         core.receive(direct_request((1000..1061).collect(), 8));
         let mut now = 0.0;
@@ -338,13 +342,63 @@ mod mamba_tests {
     }
 
     #[test]
-    fn mamba_hicache_chunk_backups_mark_no_state_between_checkpoints() {
-        // Under the host loop with HiCache, every chunk records a backup for when its forward
-        // is observed. A 128-token chunk under a 256-token checkpoint grid ends on no
-        // checkpoint, so observing it must not set a recurrent state at 128: HiCache leaves
-        // the states the run publishes as they are without it.
+    fn mamba_lazy_held_boundary_skips_prefill_checkpoint_without_aborting() {
+        let mut core = lazy_core(true);
+        // The first decode takes the fifth slot at token 64 before the host observes
+        // the second request's prefill. Its checkpoint must not reappear at finish.
+        let prompt: Vec<u32> = (1000..1070).collect();
+        core.receive(direct_request((0..63).collect(), 8));
+        core.receive(direct_request(prompt.clone(), 8));
+        let first = core.try_execute_hidden_pass(0.0).unwrap();
+        assert_eq!(first.admissions.len(), 2);
+        let mut now = first.end_ms;
+        let mut completed = 0;
+        for _ in 0..16 {
+            let pass = core.try_execute_hidden_pass(now).unwrap();
+            now = pass.end_ms;
+            completed += pass
+                .output_signals
+                .iter()
+                .filter(|s| s.completed && !s.rejected)
+                .count();
+            assert_eq!(checkpoint(&core, &prompt), 0);
+            if core.is_drained() {
+                break;
+            }
+        }
+        assert!(core.is_drained());
+        assert_eq!(completed, 2);
+        assert_eq!(core.kv_manager.cache().mamba_checkpoint_count(), 1);
+    }
+
+    #[test]
+    fn mamba_extra_buffer_keeps_previous_checkpoint_pinned_during_replacement() {
+        let mut core = core(false, 256, 4);
+        let prompt: Vec<u32> = (0..768).collect();
+        core.receive(direct_request(prompt.clone(), 2));
+        let first = core.try_execute_hidden_pass(0.0).unwrap();
+        assert_eq!(checkpoint(&core, &prompt), 256);
+        // Three active slots plus the locked checkpoint leave no replacement slot.
+        let error = core.try_execute_hidden_pass(first.end_ms).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no evictable state for a prefill checkpoint")
+        );
+        assert_eq!(checkpoint(&core, &prompt), 256);
+    }
+
+    #[rstest::rstest]
+    #[case(128, 0)]
+    #[case(384, 256)]
+    fn mamba_hicache_chunk_backups_mark_no_state_between_checkpoints(
+        #[case] chunk: usize,
+        #[case] expected: usize,
+    ) {
+        // A 128-token chunk cannot publish a state. A 384-token chunk publishes and
+        // backs up a checkpoint at 256, not at the end of the chunk.
         let run = |hicache: bool| {
-            let mut args = test_args(4096, 1, 128);
+            let mut args = test_args(4096, 1, chunk);
             args.kv_cache_bytes_per_token = Some(1_000);
             let sglang = args.sglang.as_mut().unwrap();
             sglang.host_loop = true;
@@ -358,7 +412,7 @@ mod mamba_tests {
                 max_host_states: hicache.then_some(32),
             });
             let mut core = SglangCore::new_with_kv_capture(args, 0);
-            let prompt: Vec<u32> = (0..384).collect();
+            let prompt: Vec<u32> = (0..512).collect();
             core.receive(direct_request(prompt.clone(), 2));
             let mut now = 0.0;
             let mut states = Vec::new();
@@ -370,11 +424,27 @@ mod mamba_tests {
                     "no state may end a hit between checkpoints"
                 );
                 states.push(checkpoint(&core, &prompt));
+                if hicache && states.len() == 2 {
+                    // The first chunk's observed commit starts the backup, not finish.
+                    assert_eq!(
+                        core.kv_manager.cache().mamba_host_state_count(),
+                        usize::from(expected > 0)
+                    );
+                }
                 if core.is_drained() {
                     break;
                 }
             }
             assert!(core.is_drained());
+            assert_eq!(checkpoint(&core, &prompt), expected);
+            if hicache && expected > 0 {
+                let cache = core.kv_manager.cache();
+                let matched = cache.mamba_match(&cache.page_hashes(&prompt), true);
+                assert_eq!(matched.kv_pages, expected);
+                let node = matched.node.unwrap();
+                assert!(cache.has_mamba_host_state(node));
+                assert!(cache.host_backup_resident(node));
+            }
             states
         };
         assert_eq!(run(true), run(false));
