@@ -20,9 +20,9 @@ from aisim_core.data.ensure import (
     ensure_data,
     pin_from_environment,
 )
-from aisim_core.data.fetch import Cache, Selection
+from aisim_core.data.fetch import Cache, RevisionError, Selection
 from aisim_core.data.loaders import FpmData, FpmLoader
-from tests.unit.data.test_fetch import REPO, SHA, FakeTransport, _artifact_json, build_repo
+from tests.unit.data.test_fetch import REPO, SHA, FakeTransport, NoNetwork, _artifact_json, build_repo
 
 pytestmark = pytest.mark.unit
 
@@ -864,3 +864,74 @@ def test_a_nested_download_marker_leaves_the_outer_hold_in_place(tmp_path, monke
             assert marker.exists()
         assert marker.exists()
     assert not marker.exists()
+
+
+@pytest.mark.parametrize("read", ["category-index", "version-policy"])
+def test_preselection_reads_are_marked_for_the_supervisor(tmp_path, files, monkeypatch, read):
+    """Category index and version policy reads hold the marker on a cold cache and release it afterwards."""
+    marker = tmp_path / "downloading"
+    monkeypatch.setenv(ensure_mod.DOWNLOAD_MARKER_ENV, str(marker))
+    index = json.dumps(
+        {"schema_version": "aisim-category-index/v1", "category": "op-latency", "entries": [], "support": []}
+    ).encode()
+    files["catalog/op-latency.json"] = index
+    dataset = json.loads(files["catalog/dataset.json"])
+    dataset["categories"]["op-latency"] = {
+        "root": "op-latency",
+        "layout": "category",
+        "index": _artifact_json(
+            "op", "catalog/op-latency.json", index, format="json", schema="aisim-category-index/v1"
+        ),
+    }
+    files["catalog/dataset.json"] = json.dumps(dataset).encode()
+    marked = []
+
+    class Watched(FakeTransport):
+        def open_file(self, repo, sha, path):
+            marked.append(marker.exists())
+            return super().open_file(repo, sha, path)
+
+    transport = Watched(files)
+    p = pin(tmp_path)
+
+    def run():
+        out = ensure_mod.EnsuredData(config=dict(CONFIG))
+        if read == "category-index":
+            ensure_mod._remote_category_index(p, transport, "fpm", out)
+        else:
+            with pytest.raises(MissingDataError, match="publishes no"):
+                ensure_mod._version_policy(p, transport, out)
+
+    run()
+    assert "catalog/dataset.json" in transport.opened
+    expected = "catalog/fpm.json" if read == "category-index" else "catalog/op-latency.json"
+    assert expected in transport.opened
+    assert marked and all(marked) and not marker.exists()
+    marked.clear()
+    run()
+    assert marked == [] and not marker.exists()
+
+
+@pytest.mark.parametrize("offline", [True, False])
+@pytest.mark.parametrize("revision", [SHA, "main"])
+def test_resolving_a_pinned_revision_offline_takes_no_marker(tmp_path, monkeypatch, offline, revision):
+    """An offline pin, or a pin without a transport, resolves without holding the marker."""
+
+    marker = tmp_path / "downloading"
+    monkeypatch.setenv(ensure_mod.DOWNLOAD_MARKER_ENV, str(marker))
+    states = []
+    original = ensure_mod.resolve_revision
+
+    def watched(*args, **kwargs):
+        states.append(marker.exists())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ensure_mod, "resolve_revision", watched)
+    p = DataPin(repo=REPO, revision=revision, categories=("fpm",), cache_dir=tmp_path / "cache", offline=offline)
+    transport = NoNetwork() if offline else None
+    if revision == SHA:
+        assert ensure_mod._resolve_pinned_revision(transport, p) == SHA
+    else:
+        with pytest.raises(RevisionError, match="offline"):
+            ensure_mod._resolve_pinned_revision(transport, p)
+    assert states == [False] and not marker.exists()
