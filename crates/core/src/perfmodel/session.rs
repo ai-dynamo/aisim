@@ -820,7 +820,7 @@ pub(crate) fn get_mix_step_ops<'a>(
     let mut total = 0.0_f64;
     let mut memo = QueryMemo::new(context_plan, context_ops);
     for (index, op) in context_ops.iter().enumerate() {
-        if op.is_context_attention() || op.name().starts_with("draft_") {
+        if op.runs_in_mixed_prefill(generation_ops) {
             continue;
         }
         let x = if op.is_logits_gemm() {
@@ -874,7 +874,7 @@ pub(crate) fn get_mix_step_ops<'a>(
     let scale_factor = ((isl_eff_pass2 + ctx_tokens - 1) / ctx_tokens.max(1)).max(1) as f64;
     let mut memo = QueryMemo::new(context_plan, context_ops);
     for (index, op) in context_ops.iter().enumerate() {
-        if !(op.is_context_attention() || op.name().starts_with("draft_")) {
+        if !op.runs_in_mixed_prefill(generation_ops) {
             continue;
         }
         let ctx = RuntimeContext {

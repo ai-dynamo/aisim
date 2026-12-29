@@ -349,6 +349,28 @@ fn estimate_kwargs<'py>(
         kwargs.set_item("scheduler_block_size", block_size)?;
     }
     kwargs.set_item("moe_kernel_source", engine.moe_kernel_source.as_deref())?;
+    kwargs.set_item(
+        "linear_attention_prefill_backend",
+        engine.linear_attention_prefill_backend.as_deref(),
+    )?;
+    kwargs.set_item(
+        "linear_attention_decode_backend",
+        engine.linear_attention_decode_backend.as_deref(),
+    )?;
+    kwargs.set_item(
+        "linear_attention_verify_backend",
+        engine.linear_attention_verify_backend.as_deref(),
+    )?;
+    kwargs.set_item(
+        "linear_attention_replayssm_spec",
+        engine.linear_attention_replayssm_spec,
+    )?;
+    kwargs.set_item(
+        "cuda_graph_backend_prefill",
+        engine
+            .cuda_graph_backend_prefill
+            .map(crate::PrefillCudaGraphBackend::as_str),
+    )?;
     if let Some(offload) = &engine.sparse_kv_offload {
         let json = serde_json::to_string(offload)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
@@ -647,26 +669,13 @@ mod tests {
     }
 
     #[cfg(feature = "embed-python")]
-    #[test]
-    fn profile_memory_preserves_exact_quantization_and_rejects_wire_conflicts() {
-        use crate::DataType;
-
-        pyo3::Python::initialize();
-        for (gemm_mode, weight_dtype, moe_mode, moe_dtype) in [
-            ("fp8_block", DataType::Fp8Block, "nvfp4", DataType::Nvfp4),
-            ("int8_wo", DataType::Int8, "nvfp4", DataType::Nvfp4),
-            ("int4_wo", DataType::Int4, "nvfp4", DataType::Nvfp4),
-            ("sq", DataType::Int8, "nvfp4", DataType::Nvfp4),
-            ("nvfp4", DataType::Nvfp4, "int4_wo", DataType::Int4),
-        ] {
-            let mut req = python_forwarding_request();
-            req.cuda_graph_reserved_bytes = 0;
-            req.gpu_memory_capacity_bytes_override = Some(1_000);
-            req.engine.quantization.weight_dtype = Some(weight_dtype);
-            req.engine.quantization.moe_dtype = Some(moe_dtype);
-            req.engine.quantization.activation_dtype = Some(DataType::Fp8);
-            req.engine.quantization.kv_cache_dtype = Some(DataType::Fp8);
-            req.engine.extra.insert("fpm_profile".into(), serde_json::json!({
+    fn profile_memory_request(gemm_mode: &str, moe_mode: &str) -> KvCacheEstimateRequest {
+        let mut req = python_forwarding_request();
+        req.cuda_graph_reserved_bytes = 0;
+        req.gpu_memory_capacity_bytes_override = Some(1_000);
+        req.engine.extra.insert(
+            "fpm_profile".into(),
+            serde_json::json!({
                 "schema_version": 1,
                 "model": "test-model",
                 "model_revision": "native-memory-fixture-v1",
@@ -686,7 +695,57 @@ mod tests {
                         "provenance": "Declared rank-local arithmetic fixture; excludes CUDA graphs"
                     }
                 }]
-            }).to_string());
+            })
+            .to_string(),
+        );
+        req
+    }
+
+    #[cfg(feature = "embed-python")]
+    #[test]
+    fn profile_memory_rejects_sglang_overrides() {
+        use serde_json::json;
+
+        pyo3::Python::initialize();
+        let req = profile_memory_request("fp8_block", "nvfp4");
+        for (field, value) in [
+            ("linear_attention_prefill_backend", json!("triton")),
+            ("linear_attention_decode_backend", json!("flashinfer")),
+            ("linear_attention_verify_backend", json!("triton")),
+            ("linear_attention_replayssm_spec", json!(true)),
+            ("cuda_graph_backend_prefill", json!("disabled")),
+        ] {
+            let mut wire = serde_json::to_value(&req).unwrap();
+            wire["engine"][field] = value;
+            let error = estimate_kv_cache(serde_json::from_value(wire).unwrap())
+                .expect_err("FPM must reject explicit SGLang controls");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("FPM profiles do not support {field}")),
+                "{error}"
+            );
+        }
+    }
+
+    #[cfg(feature = "embed-python")]
+    #[test]
+    fn profile_memory_preserves_exact_quantization_and_rejects_wire_conflicts() {
+        use crate::DataType;
+
+        pyo3::Python::initialize();
+        for (gemm_mode, weight_dtype, moe_mode, moe_dtype) in [
+            ("fp8_block", DataType::Fp8Block, "nvfp4", DataType::Nvfp4),
+            ("int8_wo", DataType::Int8, "nvfp4", DataType::Nvfp4),
+            ("int4_wo", DataType::Int4, "nvfp4", DataType::Nvfp4),
+            ("sq", DataType::Int8, "nvfp4", DataType::Nvfp4),
+            ("nvfp4", DataType::Nvfp4, "int4_wo", DataType::Int4),
+        ] {
+            let mut req = profile_memory_request(gemm_mode, moe_mode);
+            req.engine.quantization.weight_dtype = Some(weight_dtype);
+            req.engine.quantization.moe_dtype = Some(moe_dtype);
+            req.engine.quantization.activation_dtype = Some(DataType::Fp8);
+            req.engine.quantization.kv_cache_dtype = Some(DataType::Fp8);
             for backend in ["auto", "future_pinned_moe"] {
                 let mut profile: serde_json::Value =
                     serde_json::from_str(&req.engine.extra["fpm_profile"]).unwrap();
@@ -755,6 +814,44 @@ mod tests {
             let error = estimate_from_dict(out.as_any()).unwrap_err();
             assert!(error.to_string().contains("no scalar token capacity"));
         });
+    }
+
+    #[cfg(feature = "python")]
+    #[test]
+    fn memory_kwargs_preserve_sglang_controls_and_defaults() {
+        use pyo3::prelude::*;
+        use pyo3::types::PyDictMethods;
+
+        pyo3::Python::initialize();
+        Python::attach(|py| -> PyResult<()> {
+            let mut req = python_forwarding_request();
+            req.engine.backend = BackendKind::Sglang;
+            let defaults = estimate_kwargs(py, &req)?;
+            req.engine.linear_attention_prefill_backend = Some("triton".into());
+            req.engine.linear_attention_decode_backend = Some("flashinfer".into());
+            req.engine.linear_attention_verify_backend = Some("triton".into());
+            req.engine.linear_attention_replayssm_spec = true;
+            req.engine.cuda_graph_backend_prefill = Some(crate::PrefillCudaGraphBackend::Breakable);
+            let explicit = estimate_kwargs(py, &req)?;
+            for (field, expected) in [
+                ("linear_attention_prefill_backend", "triton"),
+                ("linear_attention_decode_backend", "flashinfer"),
+                ("linear_attention_verify_backend", "triton"),
+                ("cuda_graph_backend_prefill", "breakable"),
+            ] {
+                assert!(defaults.get_item(field)?.unwrap().is_none(), "{field}");
+                assert_eq!(
+                    explicit.get_item(field)?.unwrap().extract::<String>()?,
+                    expected,
+                    "{field}"
+                );
+            }
+            let replay = "linear_attention_replayssm_spec";
+            assert!(!defaults.get_item(replay)?.unwrap().extract::<bool>()?);
+            assert!(explicit.get_item(replay)?.unwrap().extract::<bool>()?);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[cfg(feature = "python")]

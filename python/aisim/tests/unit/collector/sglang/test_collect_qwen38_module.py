@@ -144,6 +144,24 @@ def test_a_checkpoint_disagreeing_with_its_declared_row_fails_loudly(monkeypatch
     assert mod._checked_text_config(FP8)["indexer_budget"] == 2048
 
 
+def test_patched_checkpoints_are_private_and_independent(monkeypatch, tmp_path):
+    from collector.sglang import qwen38_checkpoints as checkpoints
+
+    monkeypatch.setattr(checkpoints.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(checkpoints, "checkpoint_config_dir", lambda _: str(tmp_path))
+    config = {"architectures": [checkpoints.QWEN4EXP_ARCHITECTURE], "text_config": {"num_hidden_layers": 48}}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    (tmp_path / "hf_quant_config.json").write_text('{"dtype": "fp8"}')
+
+    first = Path(checkpoints.write_patched_checkpoint_dir(FP8, {"num_hidden_layers": 4}, "qsa"))
+    second = Path(checkpoints.write_patched_checkpoint_dir(FP8, {"num_hidden_layers": 2}, "qsa"))
+    assert first != second
+    for directory, layers in ((first, 4), (second, 2)):
+        assert directory.stat().st_mode & 0o077 == 0
+        assert json.loads((directory / "config.json").read_text())["text_config"]["num_hidden_layers"] == layers
+        assert json.loads((directory / "hf_quant_config.json").read_text()) == {"dtype": "fp8"}
+
+
 @pytest.mark.parametrize(
     ("component", "phase", "prefix", "x", "seq_len"),
     [
@@ -958,6 +976,21 @@ def test_the_cgroup_headroom_is_the_tightest_ancestor_limit(monkeypatch, tmp_pat
     assert mod._cgroup_memory_headroom() == 64 * gib
     # A container with its own namespace sees "/" and an unlimited root.
     (tmp_path / "self_cgroup").write_text("0::/\n")
+    assert mod._cgroup_memory_headroom() == float("inf")
+
+
+def test_cgroup_namespace_path_outside_mount_is_not_walked(monkeypatch, tmp_path):
+    mod = _import_module(monkeypatch)
+    mount = tmp_path / "cgroup"
+    mount.mkdir()
+    monkeypatch.setattr(mod, "_CGROUP_MOUNTS", (("v2", str(mount), "memory.max", "memory.current", _V2_STAT_KEYS),))
+
+    def read_text(path):
+        # Fail on the first escaped read so a regression cannot hang the test at "/".
+        assert path == mod._PROC_SELF_CGROUP
+        return "0::/../cgroup-other/job\n"
+
+    monkeypatch.setattr(mod, "_read_text", read_text)
     assert mod._cgroup_memory_headroom() == float("inf")
 
 

@@ -843,9 +843,16 @@ impl Op {
         matches!(self, Op::Qwen38MtpIteration(_))
     }
 
-    /// Context operations priced at the prefill shape in pass 2, not shared with decode.
-    pub(crate) fn runs_in_mixed_prefill(&self) -> bool {
-        self.is_context_attention() || self.name().starts_with("draft_")
+    fn is_gdn_verify(&self) -> bool {
+        matches!(self, Op::Gdn(gdn) if gdn.phase == "verify")
+    }
+
+    /// A dedicated GDN verify pass replaces the decode share of the context
+    /// kernels. Graphs without verify kernels retain combined GDN pricing.
+    pub(crate) fn runs_in_mixed_prefill(&self, generation: &[Op]) -> bool {
+        self.is_context_attention()
+            || self.name().starts_with("draft_")
+            || (matches!(self, Op::Gdn(_)) && generation.iter().any(Op::is_gdn_verify))
     }
 
     /// Operations priced at the decode shape in pass 3 of a mixed step.
@@ -853,6 +860,7 @@ impl Op {
     pub(crate) fn runs_in_mixed_decode(&self) -> bool {
         self.is_generation_attention()
             || self.name().starts_with("draft_")
+            || self.is_gdn_verify()
             || self.is_mtp_graph()
             || self.is_mtp_iteration()
     }

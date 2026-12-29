@@ -18,8 +18,10 @@ and a floating revision could change the module a row measures.
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
+import shutil
 import tempfile
 
 QWEN4EXP_ARCHITECTURE = "Qwen4ExpForConditionalGeneration"
@@ -95,11 +97,9 @@ def write_patched_checkpoint_dir(model_path: str, text_overrides: dict, tag: str
         raise ValueError(f"{model_path} has no nested text_config")
     nested.update(text_overrides)
 
-    target_dir = os.path.join(
-        tempfile.gettempdir(),
-        f"aic_qwen38_{tag}_{model_path.replace('/', '_')}_{os.getpid()}",
-    )
-    os.makedirs(target_dir, exist_ok=True)
+    target_dir = tempfile.mkdtemp(prefix=f"aic_qwen38_{tag}_{model_path}_".replace("/", "_"))
+    # SGLang keeps the model path on the runner for the worker's lifetime.
+    atexit.register(shutil.rmtree, target_dir, ignore_errors=True)
     with open(os.path.join(target_dir, "config.json"), "w") as f:
         json.dump(config, f)
     for filename in _OPTIONAL_FILES:

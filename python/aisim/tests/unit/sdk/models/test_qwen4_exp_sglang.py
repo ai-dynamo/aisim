@@ -306,6 +306,35 @@ def test_mtp_target_verify_prices_gdn_layers_from_the_verify_rows(checkpoint, ne
     assert {recurrence["source"], conv["source"]} == {"silicon"}
 
 
+@pytest.mark.parametrize(("nextn", "isl"), [(0, 64), (3, 64), (3, 96), (3, 48)])
+def test_mixed_gdn_matches_prefill_and_verify_rows(checkpoint, nextn, isl):
+    path = checkpoint()
+    config = _forward_pass_config(path, "h200_sxm", 2, 2, nextn, "HYBRID", replayssm=bool(nextn))
+    model = build(path, tp=2, ep=2, nextn=nextn, linear_attention_replayssm_spec=bool(nextn))
+    database = get_database_view("h200_sxm", "sglang", "0.5.23", database_mode="HYBRID")
+    composed = estimate_mixed_step_breakdown_with_rust(
+        model, database, ctx_tokens=64, gen_tokens=8, isl=isl, osl=2, prefix=0
+    )["per_op_latency_ms"]
+    # The rank API takes packed rows; the composed API takes requests.
+    packed = 8 * (nextn + 1)
+    step = _decode_step(packed)
+    step["scheduled_requests"].update(num_prefill_requests=1, sum_prefill_tokens=64)
+    _, rank = _step_latencies(config, step)
+    # Without a verify phase, GDN still runs once at the combined shape.
+    _, prefill = _step_latencies(config, _prefill_step(64 if nextn else 64 + packed))
+    for costs in (composed, rank):
+        for name in ("context_gdn_conv1d", "context_gdn_scan"):
+            assert costs[name] == pytest.approx(prefill[name])
+        if nextn:
+            assert costs["generation_gdn_conv1d"] == pytest.approx(
+                36 * (_H200_TP2_VERIFY_CONV + _H200_TP2_VERIFY_SPLIT)
+            )
+            assert costs["generation_gdn_recurrence"] == pytest.approx(36 * _H200_TP2_VERIFY_REPLAYSSM)
+        else:
+            assert "generation_gdn_conv1d" not in costs
+            assert "generation_gdn_recurrence" not in costs
+
+
 def test_raw_gdn_view_keeps_the_verify_width_axis():
     """The raw data plane nests verify rows by requests, then width, like context
     rows by batch, then sequence length (it keeps only float32-state rows)."""

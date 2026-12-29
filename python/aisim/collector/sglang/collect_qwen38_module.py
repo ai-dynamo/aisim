@@ -362,8 +362,10 @@ def _cgroup_memory_headroom() -> float:
         path = own.get(version)
         if path is None or not os.path.isdir(mount):
             continue
+        mount = os.path.normpath(mount)
         level = os.path.normpath(os.path.join(mount, path.lstrip("/")))
-        while True:
+        # A namespace-relative /../ path can put the process outside this mount.
+        while os.path.commonpath((mount, level)) == mount:
             limit, usage = _read_text(os.path.join(level, limit_name)), _read_text(os.path.join(level, usage_name))
             if limit is not None and usage is not None and limit.strip().isdigit() and usage.strip().isdigit():
                 stat = _read_text(os.path.join(level, "memory.stat")) or ""
@@ -380,7 +382,7 @@ def _cgroup_memory_headroom() -> float:
                 # v1 reports "no limit" as a page-rounded huge value.
                 if int(limit) < 2**62:
                     headroom = min(headroom, max(0.0, float(int(limit) - charged)))
-            if os.path.normpath(level) == os.path.normpath(mount):
+            if level == mount:
                 break
             level = os.path.dirname(level)
     return headroom

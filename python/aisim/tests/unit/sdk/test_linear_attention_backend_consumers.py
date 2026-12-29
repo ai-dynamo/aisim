@@ -499,6 +499,43 @@ def test_engine_yaml_saved_config_and_replay_preserve_verify_selectors(selectors
         assert role["rank"]["timing_model"]["config"].get(field) == selectors.get(field)
 
 
+def test_replayssm_snapshot_supplies_only_an_omitted_engine_switch(tmp_path):
+    source = ForwardPassPerfModelConfig(**_canonical(kv_block_size=1, linear_attention_replayssm_spec=True))
+    model = RustForwardPassPerfModel.best_available(source)
+    try:
+        saved = model.save_state_snapshot(tmp_path / "snapshot")
+    finally:
+        model.close()
+
+    def compiled(**controls):
+        engine = EnginePredictionConfig(
+            model=source.model,
+            hardware=source.system,
+            backend=source.backend,
+            backend_version=source.backend_version,
+            estimation_mode=source.estimation_mode,
+            estimator_config=saved["estimator_config"],
+            transfer_policy=saved["transfer_policy"],
+            database_mode=saved["database_mode"],
+            workers={
+                "aggregated": {
+                    "parallelism": {"tensor": source.tp, "moe_tensor": source.moe_tp_size},
+                    "kv_cache": {"block_size": 1, "capacity": {"type": "fixed", "blocks": 100}},
+                }
+            },
+            **controls,
+        )
+        engine = EnginePredictionConfig.model_validate_json(engine.model_dump_json())
+        args = _worker_engine_args(engine, engine.workers.aggregated, "aggregated", transfer_bytes_per_token=None)
+        return args["timing_model"]["config"]
+
+    for config in (compiled(), compiled(linear_attention_replayssm_spec=True)):
+        assert config["linear_attention_replayssm_spec"] is True
+        RustForwardPassPerfModel.best_available(config).close()
+    with pytest.raises(ValueError, match="pinned identity at linear_attention_replayssm_spec"):
+        RustForwardPassPerfModel.best_available(compiled(linear_attention_replayssm_spec=False))
+
+
 def test_engine_yaml_rejects_invalid_verify_selectors_and_afd():
     with pytest.raises(ValueError, match="linear_attention_verify_backend"):
         EnginePredictionConfig(model=QWEN35, hardware="h200_sxm", linear_attention_verify_backend="nv_cutedsl")

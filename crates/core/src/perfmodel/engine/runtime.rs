@@ -748,8 +748,7 @@ struct MixStepPlan {
     /// Slot of each context operation, which runs in the shared or the
     /// context-attention/draft pass.
     context_slot: Vec<usize>,
-    /// Slot of each generation-attention/draft operation; that pass runs no
-    /// other generation operation.
+    /// Slot of each operation selected by the decode pass.
     generation_slot: Vec<Option<usize>>,
 }
 
@@ -765,10 +764,10 @@ impl MixStepPlan {
             })
         };
         let mut context_slot = vec![0; context.len()];
-        // Pass 1 skips context attention and draft work, which the later passes run.
+        // Follow the same shared/prefill order as the two mixed-step walkers.
         for attention in [false, true] {
             for (index, op) in context.iter().enumerate() {
-                if op.runs_in_mixed_prefill() == attention {
+                if op.runs_in_mixed_prefill(generation) == attention {
                     context_slot[index] = slot_of(op);
                 }
             }
@@ -2196,10 +2195,9 @@ impl Engine {
 
     /// The mix-step pass of every operation name a mixed operation-graph
     /// rank of [`Self::forward_pass_estimate`] reports, as
-    /// [`get_mix_step_ops`] composes it: context attention and draft prefill
-    /// run in the prefill pass, generation attention and MTP decode work in
-    /// the decode pass and every other context operation in the shared non-attention
-    /// pass. `None` when name folding merges operations of different passes,
+    /// [`get_mix_step_ops`] composes it. Attention, draft work and GDN kernels
+    /// with a distinct verify phase run in their respective passes. Other
+    /// context work is shared. `None` when name folding merges operations of different passes,
     /// as for GLM-5.3 attention named alike in both phases, or when a mixed
     /// rank is not a mix step: whole-model FPM, DSv4.1 stages, or measured
     /// scopes without a mix-step composition.
@@ -2208,7 +2206,7 @@ impl Engine {
             return None;
         }
         let context = self.context_ops.iter().map(|op| {
-            let pass = if op.runs_in_mixed_prefill() {
+            let pass = if op.runs_in_mixed_prefill(&self.generation_ops) {
                 MixedPass::ContextAttention
             } else {
                 MixedPass::SharedNonAttention
@@ -3232,7 +3230,7 @@ impl Engine {
         for op in &self.context_ops {
             // Only target operations share a forward across prefill and
             // verification. The draft has its own phase-specific graph.
-            if op.runs_in_mixed_prefill() {
+            if op.runs_in_mixed_prefill(&self.generation_ops) {
                 continue;
             }
             if let Op::Qwen38PrefillHost(floor) = op {
@@ -3275,21 +3273,27 @@ impl Engine {
             let scale2 = isl.div_ceil(ctx_tokens) as f64;
             let mut attn = 0.0;
             for op in &self.context_ops {
-                if !op.runs_in_mixed_prefill() {
+                if !op.runs_in_mixed_prefill(&self.generation_ops) {
                     continue;
                 }
-                // Draft prefill uses the same whole-prefill amortization
-                // as target attention, independently of decode work. It
-                // never sees the combined target verification token count.
+                // GDN uses the packed prefill tokens from pass 1, excluding
+                // verification. Undo the bucket's later whole-ISL division:
+                // a partial chunk already has its exact price.
+                let (batch, tokens, cached, scale) = if matches!(op, Op::Gdn(_)) {
+                    (1, ctx_tokens - prefix1, prefix1, scale2)
+                } else {
+                    (batch2, isl - prefix, prefix, 1.0)
+                };
                 let result = query_context_op(
                     op,
                     &self.db,
-                    batch2,
-                    isl - prefix,
-                    prefix,
+                    batch,
+                    tokens,
+                    cached,
                     seq_imbalance_correction_scale,
                     None,
-                )?;
+                )?
+                .scaled(scale);
                 attn += result.latency_ms;
                 // RAW results to the sink; the per-op wrapper divides the
                 // FOLDED values by scale2 with one true division per name

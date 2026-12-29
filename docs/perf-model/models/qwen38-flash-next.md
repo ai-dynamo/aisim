@@ -582,6 +582,16 @@ The agg estimator's composed mixed steps price the verify graph term and the
 two draft graph terms once per step that has decode requests, with the decode
 work; a prefill-only composed step prices none of them.
 
+With target GDN verify kernels, both mixed-step APIs price the context
+convolution and scan at the prefill shape only. The verify convolution and
+recurrence use the packed decode rows. For H200 TP2/EP2 with ReplaySSM,
+64 prefill tokens and eight requests at `nextn=3`, the 36 layers cost
+1.7415 ms for prefill plus 0.6414 ms for verify. Pricing all 96 tokens as
+context instead gave 1.8148 ms total. This compares model outputs against
+the separate kernel rows, not a measured mixed serving step. Without a verify
+phase the GDN kernels still use the combined shape. Projection GEMMs keep
+their combined token count in both cases.
+
 | System | TP | Verify graph (us per replay) | Batch range |
 | --- | --- | --- | --- |
 | `b200_sxm` | 1 | 291.3 | 3-9 (407-430 at 7-9 in one capture; open) |
