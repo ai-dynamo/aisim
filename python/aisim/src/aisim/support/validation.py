@@ -105,10 +105,7 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
     if not path.is_file():
         extent["unavailable"] = "the published FPM timing table is missing"
         return extent
-    string_types = (pa.string(), pa.large_string())
-    required = {
-        "model_path": lambda dtype: dtype in string_types,
-        "workload_kind": lambda dtype: dtype in string_types,
+    required_numeric = {
         "batch_size": pa.types.is_integer,
         "total_kv_read_tokens": pa.types.is_integer,
         "total_prefill_tokens": pa.types.is_integer,
@@ -127,15 +124,21 @@ def _context_extent(request: SupportRequest, plan: Path) -> dict[str, Any]:
         # The timing table is one file, even under a Hive-style parent directory.
         parquet = pq.ParquetFile(path)
         table = parquet.read()
+        # Native replay uses the Parquet string type, even when Arrow restores a dictionary.
+        text_columns = {column.path for column in parquet.schema if column.logical_type.type == "STRING"}
         if use_execution_columns:
-            # Native replay uses Parquet string types and treats null identity values as empty.
-            text_columns = {column.path for column in parquet.schema if column.logical_type.type == "STRING"}
+            # Native replay treats null execution identity values as empty.
             for name in EXECUTION_COLUMNS:
                 index = table.schema.get_field_index(name)
                 if index < 0 or (name not in text_columns and table[index].null_count != table.num_rows):
                     extent["unavailable"] = f"the published FPM timing table has an invalid {name} column"
                     return extent
-        for name, check_type in required.items():
+        for name in ("model_path", "workload_kind"):
+            index = table.schema.get_field_index(name)
+            if index < 0 or name not in text_columns or table[index].null_count:
+                extent["unavailable"] = f"the published FPM timing table has an invalid {name} column"
+                return extent
+        for name, check_type in required_numeric.items():
             index = table.schema.get_field_index(name)
             if index < 0 or not check_type(table.schema.field(index).type) or table[index].null_count:
                 extent["unavailable"] = f"the published FPM timing table has an invalid {name} column"

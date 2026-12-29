@@ -225,8 +225,8 @@ def test_onboard_validation_reads_timing_table_under_partition_like_path(validat
     assert validation["context_extent"]["decode"]["max_request_context_tokens"] == 1024
 
 
-@pytest.mark.parametrize("execution_columns", ["missing", "dictionary", "null_digest"])
-def test_onboard_validation_uses_schema_7_execution_identity(validation_case, execution_columns):
+@pytest.mark.parametrize("variant", ["missing", "execution_profile", "model_path", "workload_kind", "null_digest"])
+def test_onboard_validation_uses_schema_7_timing_table(validation_case, variant):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -235,17 +235,20 @@ def test_onboard_validation_uses_schema_7_execution_identity(validation_case, ex
     metadata_path = path.with_suffix(".metadata.json")
     metadata = json.loads(metadata_path.read_text())
     metadata["schema_version"] = 7
-    if execution_columns != "missing":
+    if variant != "missing":
         table = pq.ParquetFile(path).read()
         profile = pa.array(["full"] * table.num_rows)
-        digest = pa.nulls(table.num_rows) if execution_columns == "null_digest" else pa.array([""] * table.num_rows)
+        digest = pa.nulls(table.num_rows) if variant == "null_digest" else pa.array([""] * table.num_rows)
         for name, column in (
             ("model_config_sha256", digest),
-            ("execution_profile", profile.dictionary_encode() if execution_columns == "dictionary" else profile),
+            ("execution_profile", profile),
             ("engram_residency", pa.array(["none"] * table.num_rows)),
             ("input_modality", pa.array(["text"] * table.num_rows)),
         ):
             table = table.append_column(name, column)
+        if variant != "null_digest":
+            index = table.schema.get_field_index(variant)
+            table = table.set_column(index, variant, table[index].dictionary_encode())
         pq.write_table(table, path)
         metadata["parquet_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     metadata_path.write_text(json.dumps(metadata))
@@ -253,7 +256,7 @@ def test_onboard_validation_uses_schema_7_execution_identity(validation_case, ex
     status = cli.main(args)
     validation = json.loads((output / "validation.json").read_text())
     assert "replay has not completed" not in validation["issues"]
-    if execution_columns == "missing":
+    if variant == "missing":
         assert status != 0
         assert validation["prediction_exit_code"] != 0
         assert validation["context_extent"]["unavailable"] == (
@@ -262,6 +265,7 @@ def test_onboard_validation_uses_schema_7_execution_identity(validation_case, ex
     else:
         assert status == 0
         assert validation["status"] == "covered"
+        assert validation["context_extent"]["prefill"]["max_request_context_tokens"] == 768
         assert validation["context_extent"]["decode"]["max_request_context_tokens"] == 1024
 
 
