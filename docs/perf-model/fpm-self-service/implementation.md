@@ -1644,8 +1644,11 @@ computes only the increment for deeper points, and decode warm-up runs its grid 
 shallower points reuse seeded prefixes. Seeding therefore costs about `sum over B of min(B * C, KV capacity)` prompt
 tokens per prefill cell, at most `C + 2 * KV capacity` with three batch samples, plus re-seeding when the prefix cache
 evicts a chain. At a long-context prefill rate `R`, that is `(C + 2 * capacity) / R`: for example about 8 minutes for
-`C` = 1M, a capacity of 4M tokens and `R` = 20,000 tokens per second. Measure `R` and the actual point count in the smoke
-run before budgeting a campaign; the power window adds about 2 seconds per point. `validate-fpm` reports the longest
+`C` = 1M, a capacity of 4M tokens and `R` = 20,000 tokens per second. Use a smoke run to estimate `R` and observe the
+initialized KV capacity. Estimate the formal point count from the formal sampling settings or a representative
+formal run. Allow about 2 seconds per formal point when measuring power.
+
+`validate-fpm` reports the longest
 one-request context that the published rows of the replayed cell measure (`context_extent`). That cell has the
 system, backend, version and native identity of the profile deployment, including its execution suffix and DCP.
 If the profile deployment or its timing table is missing, the report records the extent as `unavailable`. The report
