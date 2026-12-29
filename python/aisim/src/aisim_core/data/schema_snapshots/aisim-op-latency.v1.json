@@ -8,32 +8,18 @@
       "type": "string"
     },
     "power": {
-      "anyOf": [
-        {
-          "minimum": 0,
-          "type": "number"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
+      "default": 0.0,
       "description": "Mean GPU power over the timing window in watts; 0.0 when unavailable.",
-      "title": "Power"
+      "minimum": 0,
+      "title": "Power",
+      "type": "number"
     },
     "power_limit": {
-      "anyOf": [
-        {
-          "minimum": 0,
-          "type": "number"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
+      "default": 0.0,
       "description": "GPU power management limit in watts; 0.0 when unavailable.",
-      "title": "Power Limit"
+      "minimum": 0,
+      "title": "Power Limit",
+      "type": "number"
     }
   },
   "required": [

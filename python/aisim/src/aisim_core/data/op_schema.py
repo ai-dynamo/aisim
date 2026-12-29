@@ -43,14 +43,20 @@ class OpLatencyRow(BaseModel):
 
     model_config = ConfigDict(extra="allow", populate_by_name=True)
     kernel_source: str
-    # Optional power columns written by the collector when the GPU reports power. Both are Parquet DOUBLE with no
-    # nulls. ``0.0`` is the sentinel for an unavailable measurement (a running GPU has no valid zero-watt reading),
-    # and the SDK reads it as uncovered power data; the energy of a row is ``power x latency``.
-    power: float | None = Field(
-        default=None, ge=0, description="Mean GPU power over the timing window in watts; 0.0 when unavailable."
+    # Each column may be omitted independently. A present column is non-null DOUBLE; 0.0 means unavailable.
+    power: float = Field(
+        default=0.0,
+        strict=True,
+        ge=0,
+        allow_inf_nan=False,
+        description="Mean GPU power over the timing window in watts; 0.0 when unavailable.",
     )
-    power_limit: float | None = Field(
-        default=None, ge=0, description="GPU power management limit in watts; 0.0 when unavailable."
+    power_limit: float = Field(
+        default=0.0,
+        strict=True,
+        ge=0,
+        allow_inf_nan=False,
+        description="GPU power management limit in watts; 0.0 when unavailable.",
     )
 
 
@@ -178,5 +184,6 @@ def check_power_columns(parquet: pq.ParquetFile) -> None:
         if not pa.types.is_float64(parquet.schema_arrow.field(name).type):
             raise ValueError(f"op table column {name} must be a Parquet DOUBLE")
         column = parquet.read(columns=[name]).column(name)
-        if column.null_count or not pc.all(pc.and_(pc.is_finite(column), pc.greater_equal(column, 0))).as_py():
+        valid = pc.and_(pc.is_finite(column), pc.greater_equal(column, 0))
+        if column.null_count or not pc.all(valid, min_count=0).as_py():
             raise ValueError(f"op table column {name} must hold finite values >= 0 and no nulls (0.0 = unavailable)")

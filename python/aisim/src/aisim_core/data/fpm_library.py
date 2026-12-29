@@ -62,7 +62,7 @@ NATIVE_MEDIAN_POLICIES = {
     ),
 }
 NATIVE_CUDA_POLICIES = {"vllm_native_fpm_model_step_cuda_v1", "vllm_native_ar_model_step_cuda_v1"}
-# Schema 8 pairs only with this policy (vLLM): rows add the measured per-GPU power window.
+# The Python data library supports the vLLM schema-8 pair.
 POWER_WINDOW_POLICY = "dynamo_native_single_sample_power_window_v1"
 ROLE_LEGACY_MANIFEST = "legacy-configuration-manifest"
 PREDICTION_ROLES = (ROLE_LIBRARY, ROLE_METADATA)
@@ -304,8 +304,14 @@ class FpmLibraryRowV8(FpmLibraryRowV7):
     non-null value is finite and greater than zero. Power is never derived from latency, TDP or power limits.
     """
 
+    backend: Literal["vllm"]
     measurement_policy: Literal["dynamo_native_single_sample_power_window_v1"]
-    power_w: float | None = Field(description="Mean per-GPU power over the power window in watts; null when absent.")
+    power_w: float | None = Field(
+        strict=True,
+        gt=0,
+        allow_inf_nan=False,
+        description="Mean per-GPU power over the power window in watts; null when absent.",
+    )
 
 
 NATIVE_REQUIRED_COLUMNS_V8 = tuple(

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""FPM entry checks for dataset validation (a later ``aisim data validate`` calls these).
+"""FPM entry checks for dataset validation, including ``aisim data validate``.
 
 Each function returns findings and never raises for a bad entry, so a validator can report them all:
 
@@ -285,7 +285,7 @@ def _check_fpm_manifest(
 
 
 def _check_execution_rows(parquet: Path, columns: set[str], policy: str) -> tuple[str, str] | None:
-    # Match the native schema-7 reader. A legacy full-text row can predate KV seed provenance.
+    # Schemas 7 and 8 share execution identity. A legacy full-text row can predate KV seed provenance.
     required = [*EXECUTION_COLUMNS, "workload_kind", "total_kv_read_tokens"]
     speculative_policy = policy == "vllm_native_fpm_model_step_cuda_v1"
     topology = ["tp", "pp", "dp", "cp", "moe_ep", "moe_tp"]
@@ -310,14 +310,14 @@ def _check_execution_rows(parquet: Path, columns: set[str], policy: str) -> tupl
         required.extend(("measurement_reduction", "source_sample_count"))
     required.extend(evidence)
     if missing := set(required) - columns:
-        return "library-measurement-policy", f"schema-7 {policy!r} is missing row evidence: {sorted(missing)}"
+        return "library-measurement-policy", f"{policy!r} is missing row evidence: {sorted(missing)}"
     if "kv_seed_regime" in columns:
         required.append("kv_seed_regime")
     for batch in pq.ParquetFile(parquet).iter_batches(batch_size=4096, columns=required):
         for name in EXECUTION_COLUMNS:
             values = batch.column(name)
             if values.null_count or not (pa.types.is_string(values.type) or pa.types.is_large_string(values.type)):
-                return "library-execution-identity", f"schema-7 {name} must contain recorded, non-null strings"
+                return "library-execution-identity", f"{name} must contain recorded, non-null strings"
         try:
             speculative_profiles = {
                 label
