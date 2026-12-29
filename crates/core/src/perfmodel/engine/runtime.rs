@@ -1463,6 +1463,38 @@ impl Engine {
             &db,
             spec.context_ops.iter().chain(&spec.generation_ops),
         )?;
+        // Saved plans can enter here without passing through the SDK or FPM config.
+        if spec.afd_plan.is_some() {
+            let config = &spec.engine;
+            for (field, active) in [
+                (
+                    "linear_attention_prefill_backend",
+                    config.linear_attention_prefill_backend.is_some(),
+                ),
+                (
+                    "linear_attention_decode_backend",
+                    config.linear_attention_decode_backend.is_some(),
+                ),
+                (
+                    "linear_attention_verify_backend",
+                    config.linear_attention_verify_backend.is_some(),
+                ),
+                (
+                    "linear_attention_replayssm_spec",
+                    config.linear_attention_replayssm_spec,
+                ),
+                (
+                    "cuda_graph_backend_prefill",
+                    config.cuda_graph_backend_prefill.is_some(),
+                ),
+            ] {
+                if active {
+                    return Err(AicError::InvalidEngineConfig(format!(
+                        "AFD does not support {field}"
+                    )));
+                }
+            }
+        }
         for (field, value) in [
             (
                 "linear_attention_prefill_backend",
