@@ -87,9 +87,18 @@ fn direct_request(tokens: Vec<u32>, max_output_tokens: usize) -> DirectRequest {
 
 mod mamba_tests {
     use super::*;
-    use crate::engine::SglangMambaCacheConfig;
+    use crate::engine::{SglangMambaCacheConfig, SglangMambaStrategy};
 
     fn core(host_loop: bool, chunk: usize, max_states: usize) -> SglangCore {
+        core_with_strategy(host_loop, chunk, max_states, Default::default())
+    }
+
+    fn core_with_strategy(
+        host_loop: bool,
+        chunk: usize,
+        max_states: usize,
+        strategy: SglangMambaStrategy,
+    ) -> SglangCore {
         let mut args = test_args(4096, 1, chunk);
         let sglang = args.sglang.as_mut().unwrap();
         sglang.host_loop = host_loop;
@@ -97,7 +106,7 @@ mod mamba_tests {
             prefill_checkpoint_interval: 256,
             decode_checkpoint_interval: 256,
             max_states,
-            strategy: Default::default(),
+            strategy,
             max_states_per_path: None,
             max_host_states: None,
         });
@@ -371,14 +380,19 @@ mod mamba_tests {
         assert_eq!(core.kv_manager.cache().mamba_checkpoint_count(), 1);
     }
 
-    #[test]
-    fn mamba_extra_buffer_keeps_previous_checkpoint_pinned_during_replacement() {
-        let mut core = core(false, 256, 4);
+    #[rstest::rstest]
+    #[case(SglangMambaStrategy::ExtraBuffer, 4)]
+    #[case(SglangMambaStrategy::ExtraBufferLazy, 3)]
+    fn mamba_keeps_previous_checkpoint_pinned_during_replacement(
+        #[case] strategy: SglangMambaStrategy,
+        #[case] max_states: usize,
+    ) {
+        let mut core = core_with_strategy(false, 256, max_states, strategy);
         let prompt: Vec<u32> = (0..768).collect();
         core.receive(direct_request(prompt.clone(), 2));
         let first = core.try_execute_hidden_pass(0.0).unwrap();
         assert_eq!(checkpoint(&core, &prompt), 256);
-        // Three active slots plus the locked checkpoint leave no replacement slot.
+        // At minimum capacity, the active slots and locked checkpoint fill the pool.
         let error = core.try_execute_hidden_pass(first.end_ms).unwrap_err();
         assert!(
             error
