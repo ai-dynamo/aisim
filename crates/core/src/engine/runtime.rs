@@ -144,8 +144,8 @@ impl EngineFactory {
     /// `kv_connector` and `launch` must be unset, and its KV cache fields are not read.
     /// It also owns pass timing: `speedup_ratio` must be 0 or 1 and
     /// `decode_speedup_ratio` must be 1 (unscaled).
-    /// SGLang `frontend` stages run inside the SGLang scheduler, so `frontend`
-    /// must be unset too.
+    /// SGLang `frontend` stages and `sglang.overlap_output_release` require
+    /// the built-in SGLang scheduler, so both must be unset too.
     pub fn with_scheduler(
         self,
         build: impl Fn(RankIdentity, Arc<dyn TimingModel>) -> Result<Box<dyn Scheduler>>
@@ -186,9 +186,9 @@ impl EngineFactory {
     }
 
     /// Whether ranks built by this factory can hold outputs past their pass
-    /// (vLLM `launch`).
+    /// (vLLM `launch`, SGLang `overlap_output_release`).
     pub(crate) fn can_hold_outputs(&self) -> bool {
-        self.config.launch.is_some()
+        self.config.launch.is_some() || self.config.sglang.overlap_output_release.is_some()
     }
 
     pub(crate) fn uses_sglang_host_loop(&self) -> bool {
@@ -221,10 +221,10 @@ impl EngineFactory {
                 self.config.native_host_offload.is_none()
                     && self.config.kv_connector.is_none()
                     && self.belady_oracle.is_none()
-                    && self.config.launch.is_none()
+                    && !self.can_hold_outputs()
                     && self.config.attention_dp_balance.is_none(),
                 "a custom scheduler owns its KV tiers and its pass launch; unset host_offload, \
-                 kv_connector, launch, attention_dp_balance and the Belady policy"
+                 kv_connector, launch, sglang.overlap_output_release, attention_dp_balance and the Belady policy"
             );
             return SchedulerRank::with_scheduler(
                 identity,
@@ -315,6 +315,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn overlap_output_release_rejects_attention_dp_ranks() {
+        use crate::engine::generalized::RankEngine;
+
+        let config: EngineConfig = serde_json::from_value(serde_json::json!({
+            "backend": "sglang",
+            "aic_nextn": 1,
+            "sglang": {"overlap_output_release": {}}
+        }))
+        .unwrap();
+        let factory = EngineFactory::new(config.clone()).unwrap();
+        let identity = EngineIdentity::new(0);
+        for size in [1, 2] {
+            for dp_rank in 0..size {
+                let id = identity.rank(dp_rank, NonZeroU32::new(size).unwrap());
+                for rank in [factory.build_rank(id), SchedulerRank::new(id, &config)] {
+                    if size == 1 {
+                        assert!(rank.is_ok());
+                    } else {
+                        assert_eq!(
+                            rank.err().unwrap().to_string(),
+                            "sglang.overlap_output_release requires dp_size=1"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn custom_scheduler_rejects_overlap_output_release_before_build() {
+        let config: EngineConfig = serde_json::from_value(serde_json::json!({
+            "backend": "sglang",
+            "aic_nextn": 1,
+            "sglang": {"overlap_output_release": {}}
+        }))
+        .unwrap();
+        let error = EngineFactory::new(config)
+            .unwrap()
+            .with_scheduler(|_, _| unreachable!("validation must precede the scheduler builder"))
+            .build_rank(EngineIdentity::new(0).rank(0, NonZeroU32::MIN))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("sglang.overlap_output_release"));
     }
 
     fn afd_declaration(window: Option<usize>) -> EngineConfig {

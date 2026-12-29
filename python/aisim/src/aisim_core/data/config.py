@@ -49,7 +49,7 @@ def shipped_pin() -> tuple[str, str]:
         raise ConfigError(f"{PIN_FILE}: unreadable shipped pin: {exc}") from exc
     try:
         data = json.loads(text)
-        return str(data.get("repo") or DEFAULT_REPO), str(data["revision"])
+        return str(data.get("repo_id") or data.get("repo") or DEFAULT_REPO), str(data["revision"])
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise ConfigError(f"{PIN_FILE}: malformed shipped pin: {type(exc).__name__}: {exc}") from exc
 
@@ -102,25 +102,45 @@ def save_config(config: InitConfig, path: Path | None = None) -> Path:
     return path
 
 
+def dataset_categories(env: Mapping[str, str]) -> tuple[str, ...]:
+    return tuple(c.strip() for c in (env.get("AISIM_DATA_CATEGORIES") or "op-latency").split(",") if c.strip())
+
+
+def operation_dataset(env: Mapping[str, str]) -> str | None:
+    """Honor existing operation pins without repurposing a pin for another category."""
+    spec = env.get("AISIM_DATASET") if "op-latency" in dataset_categories(env) else None
+    legacy = env.get("AISIM_OP_LATENCY_DATASET")
+    if legacy and spec and legacy != spec:
+        raise ValueError("AISIM_OP_LATENCY_DATASET conflicts with AISIM_DATASET; use AISIM_DATASET alone")
+    return spec or legacy
+
+
 def resolve_source(
     repo: str | None = None,
     revision: str | None = None,
     *,
     env: Mapping[str, str] | None = None,
     config: InitConfig | None = None,
+    category: str | None = None,
+    offline: bool = False,
 ) -> tuple[str, str]:
-    """``(repo, revision)``: flag, then ``AISIM_DATASET=<repo>@<revision>``, then config, then the shipped pin."""
+    """Resolve flags, environment and saved config before applying the category's default."""
+    if repo and revision:
+        return repo, revision
     env = os.environ if env is None else env
     shipped_repo, shipped_revision = shipped_pin()
+    op_latency = category == "op-latency"
     env_repo = env_revision = None
-    spec = env.get("AISIM_DATASET")
+    spec = operation_dataset(env) if op_latency else env.get("AISIM_DATASET")
     if spec:
         env_repo, sep, env_revision = spec.partition("@")
         if not sep or not env_repo or not env_revision:
             raise ValueError("AISIM_DATASET must be <owner>/<name>@<revision>")
     repo = repo or env_repo or (config.repo if config else None) or shipped_repo
     # A revision only means something for its repository: keep the pair together unless overridden.
-    default_revision = shipped_revision if repo == shipped_repo else FALLBACK_REVISION
+    saved_repository = config is not None and config.repo == repo
+    use_latest = op_latency and not saved_repository and not offline
+    default_revision = shipped_revision if repo == shipped_repo and not use_latest else FALLBACK_REVISION
     revision = (
         revision
         or (env_revision if repo == env_repo else None)

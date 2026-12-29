@@ -18,7 +18,8 @@ git clone https://github.com/ai-dynamo/aisim
 cd aisim
 ```
 
-AISim loads measured operator tables from the pinned Hugging Face dataset.
+AISim loads [measured operator tables](docs/reference/cli.md#default-operation-data)
+from Hugging Face or a local dataset.
 Only the retained legacy `*.txt` performance assets and their compatibility
 tests require Git LFS. For that work, install Git LFS and run `git lfs pull`.
 
@@ -59,6 +60,7 @@ configuration listed in the private test manifest.
 
 ```bash
 python scripts/ci/private_test_configs.py restore --payload-file PAYLOAD
+export AISIM_DATASET="$(jq -r '.repo_id + "@" + .revision' python/aisim/src/aisim_core/data/op_latency_pin.json)"
 python scripts/ci/compose_systems_root.py
 python -m pytest python/aisim/tests/unit/sdk/models/test_deepseek_v41.py \
   -k test_model_geometries_hit_pinned_silicon_measurements
@@ -67,8 +69,8 @@ python scripts/ci/private_test_configs.py clean
 
 ### Operation data for Rust tests
 
-Rust tests read the same systems directory. Export its path before `cargo test`.
-The script reuses the cache or downloads the pinned dataset on first use.
+The CI comparisons stage one shared snapshot of the current Hugging Face dataset.
+To use the same snapshot across local Python and Rust tests, compose it once and export its systems directory:
 
 ```bash
 unset AICONFIGURATOR_SYSTEMS_PATH
@@ -196,7 +198,9 @@ reporter dialog. Keep the timeout enabled when running CI.
 
 ## Data Collection (Advanced)
 
-The pinned dataset provides measurements for supported systems, so most development requires no data collection.
+Most development requires no data collection. By default, AISim gets operation
+measurements from `ai-dynamo/aisim-data@main` online and uses the shipped revision
+from the cache offline.
 
 If you need to collect new data for a new GPU type or framework version, refer
 to the [Collector README](python/aisim/collector/README.md).

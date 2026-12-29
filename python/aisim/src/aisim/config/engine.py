@@ -175,12 +175,45 @@ class AttentionDpBalanceConfig(StrictModel):
     batching_wait_iters: NonNegativeInt = 0
 
 
+class SglangOverlapOutputReleaseConfig(StrictModel):
+    """When SGLang's overlap loop releases each pass's outputs, measured on the deployment."""
+
+    result_processing_ms: NonNegativeFloat = Field(
+        default=0.0,
+        description=(
+            "Measured time from the moment the next batch is run (a decode's launch, a prefill's forward end) to the "
+            "release of a prefill pass's outputs, in ms. Unset is zero."
+        ),
+    )
+    decode_result_processing_ms: NonNegativeFloat | None = Field(
+        default=None,
+        description=(
+            "The same for a decode pass's outputs. Unset uses result_processing_ms, delaying every output alike."
+        ),
+    )
+    disable_consecutive_prefill_overlap: StrictBool = Field(
+        default=False,
+        description=(
+            "SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP (SGLang default false): process a prefill's result before a "
+            "following prefill runs instead of after its forward."
+        ),
+    )
+
+
 class SchedulerPredictionConfig(StrictModel):
     chunked_prefill_size: PositiveInt | None = None
     max_batched_tokens: PositiveInt = 8192
     max_sequences: PositiveInt = 256
     scheduler_select_time_ms: NonNegativeFloat = Field(
         default=0.0, description="SGLang only: measured serial batch-selection cost per pass with model work."
+    )
+    scheduler_recv_interval: PositiveInt = Field(
+        default=1,
+        description=(
+            "SGLang only (--scheduler-recv-interval, SGLang default 1): read arrivals once the weighted count of "
+            "scheduler iterations since the last read reaches N. Decode, verify and empty iterations count 1 and "
+            "a prefill 1000; a drained or idle scheduler reads at once. Not modeled on a disaggregated decode worker."
+        ),
     )
     prefill_schedule_interval: PositiveInt = Field(
         default=1, description="vLLM only: admit prefill once every N attention-DP group passes."
@@ -232,6 +265,16 @@ class SchedulerPredictionConfig(StrictModel):
             "TensorRT-LLM attention-DP workers only: balance context prefills across attention-DP ranks. "
             "Unset disables balancing; timeout_iters waits for context work on every rank before admitting it anyway, "
             "and batching_wait_iters holds full context batches while generation continues."
+        ),
+    )
+    overlap_output_release: SglangOverlapOutputReleaseConfig | None = Field(
+        default=None,
+        description=(
+            "SGLang aggregated workers with MTP only: release each pass's outputs, first tokens included, when the "
+            "overlap loop processes its result, after the next batch has run (a decode's launch, a prefill's forward "
+            "end) plus the measured processing time; a finished request keeps its slot and KV until the next batch is "
+            "formed. Unset releases them at their pass end. MTP is required because a prefill's blocking run_batch was "
+            "measured only with it."
         ),
     )
 
@@ -1603,6 +1646,7 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
         _validate_backend_block_sizes(backends={self.backend}, modes={self.mode}, workers=self.workers)
         _validate_prediction_scheduler_backend(self)
         _validate_prediction_launch(self)
+        _validate_prediction_overlap_output_release(self)
         _validate_prediction_host(self)
         _validate_speculation(self, modes={self.mode}, backends={self.backend})
         _validate_nextn_acceptance_sampling(self)
@@ -2523,8 +2567,10 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             ("prefill_decode_interval", "sglang", 0),
             ("chunked_prefill_size", "sglang", None),
             ("scheduler_select_time_ms", "sglang", 0.0),
+            ("scheduler_recv_interval", "sglang", 1),
             ("launch", "vllm", None),
             ("attention_dp_balance", "trtllm", None),
+            ("overlap_output_release", "sglang", None),
         ):
             if engine.backend != backend and getattr(worker.scheduler, field) != default:
                 raise ValueError(f"workers.{role}.scheduler.{field} is supported only for backend={backend}")
@@ -2538,6 +2584,10 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             and worker.host_loop
         ):
             raise ValueError(f"workers.{role}.scheduler.scheduler_select_time_ms requires host_loop=false")
+        if worker.scheduler.scheduler_recv_interval != 1 and role == "decode":
+            raise ValueError(
+                f"workers.{role}.scheduler.scheduler_recv_interval is not modeled on a disaggregated decode worker"
+            )
         if worker.scheduler.attention_dp_balance is not None and role != "aggregated":
             raise ValueError(f"workers.{role}.scheduler.attention_dp_balance is supported only for aggregated workers")
         if worker.scheduler.load_balance_method == "trtllm_adp" and (
@@ -2556,6 +2606,31 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
                     "and the disaggregated decode role"
                 )
     _validate_session_affinity(engine.workers, {engine.mode})
+
+
+def _validate_prediction_overlap_output_release(engine: EnginePredictionConfig) -> None:
+    """`scheduler.overlap_output_release` holds an aggregated SGLang rank's outputs past their pass."""
+    for role in ("prefill", "decode"):
+        worker = getattr(engine.workers, role)
+        if worker is not None and not is_afd_worker(worker) and worker.scheduler.overlap_output_release is not None:
+            raise ValueError(f"workers.{role}.scheduler.overlap_output_release is supported only on aggregated workers")
+    worker = engine.workers.aggregated
+    if worker is None or is_afd_worker(worker) or worker.scheduler.overlap_output_release is None:
+        return
+    if getattr(worker, "host_loop", False) or worker.scheduler.scheduler_select_time_ms:
+        raise ValueError(
+            "workers.aggregated.scheduler.overlap_output_release requires host_loop=false and "
+            "scheduler_select_time_ms=0"
+        )
+    if worker.parallelism.attention_data != 1:
+        raise ValueError("workers.aggregated.scheduler.overlap_output_release requires attention_data=1")
+    # A prefill's blocking run_batch was measured only with MTP; SGLang's non-speculative overlap path launches a
+    # prefill without waiting for it.
+    if not engine.nextn and (engine.speculation is None or engine.speculation.kind != "mtp"):
+        raise ValueError(
+            "workers.aggregated.scheduler.overlap_output_release requires MTP speculative decoding "
+            "(speculation.kind=mtp or nextn > 0)"
+        )
 
 
 def _validate_prediction_launch(engine: EnginePredictionConfig) -> None:
