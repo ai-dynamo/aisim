@@ -991,6 +991,9 @@ class SearchSpace(BaseModel):
         for name in ("agg_session_affinity", "disagg_session_affinity"):
             if not result.get(name):
                 result.pop(name, None)
+        for name in ("aic_nextn_choices", "nextn_accepted_by_nextn"):
+            if result.get(name) is None:
+                result.pop(name, None)
         return result
 
     @model_validator(mode="after")
