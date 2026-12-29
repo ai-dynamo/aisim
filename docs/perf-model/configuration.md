@@ -431,6 +431,12 @@ fields report their nested paths. The supported namespaces are:
   evidence from actual direct-FPM lookups, as described below. It requires
   explicit `estimation_mode: fpm_interpolation`, resolved `method: direct`, and
   `fallback_policy: deny`. It is omitted from normalized serialization when false.
+- `visual_language_steps`: absent by default. Pins a local Parquet library of
+  exact, image-conditioned vLLM language forwards or SGLang singleton Decode
+  runner measurements for an aggregated DP1 model.
+  Use explicit direct FPM in SILICON mode, deny fallback, and disable correction.
+  Query the model returned by `best_available` with
+  `estimate_visual_language_step_ms`.
 - `temporary_mixed_composition`: absent by default. An explicit learned-model
   policy for original self-benchmark A/A+C workloads. It pins missing mixed
   classes to the configured FPM interpolation method and optionally independent hybrid correction;
@@ -706,6 +712,38 @@ computation are owned by Rust.
 
 For fit configuration see [Online regression](methods/online-regression.md).
 For direct measurement coverage see [Whole-forward FPM](methods/whole-forward.md).
+
+### Exact visual language forwards
+
+The visual language library records measured CUDA intervals for an
+image-conditioned workload. Both clocks exclude image encoding, sampling,
+and host time.
+
+| Clock | Measured scope |
+| --- | --- |
+| `vllm_visual_language_forward_cuda_v1` | vLLM language-forward CUDA work, with the recorded graph and ordered slots. |
+| `sglang_visual_decode_runner_cuda_v1` | Stock SGLang Decode runner CUDA work, including work before and around the graph replay. Requires a singleton topology and one FULL-graph Decode slot. |
+
+The columns are `schema_version` (Int64, currently 1), `scope_json` and
+`route_json` (UTF-8), and `latency_ms` (Float64). Each row shares the same
+scope and records one route.
+
+| Field | Default | Behavior |
+| --- | --- | --- |
+| `estimator_config.visual_language_steps.path` | required | Local Parquet library. The resolved configuration saves an absolute path. |
+| `estimator_config.visual_language_steps.sha256` | required | SHA-256 of the Parquet file, verified at construction. |
+
+The library carries the measured model revision and execution settings. For
+this estimator, supply the library instead of `fpm_profile` and
+`fpm_checkpoint_source`.
+
+Call `model.estimate_visual_language_step_ms({"scope": scope, "route": route})`
+with the measured scope and route. The route includes the workload cohort,
+conditioning digest, CUDA graph mode, observed padding, and ordered Prefill
+and Decode slots. An unmeasured route raises a timing coverage error. The
+ordinary iteration API cannot infer these facts from aggregate scheduler
+metrics. Reopen the model with its saved canonical configuration and pinned
+Parquet library.
 
 ### State snapshots
 
