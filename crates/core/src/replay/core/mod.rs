@@ -9,8 +9,8 @@
 use anyhow::Result;
 use uuid::Uuid;
 
-use crate::replay::ReplayTerminalStatus;
 use crate::replay::protocol::{AuthoredKvHints, DirectRequest};
+use crate::replay::{ReplayTerminalStatus, WorkerStage};
 
 pub mod round_robin;
 
@@ -71,14 +71,25 @@ pub trait AdmissionSource {
     fn total_requests(&self) -> usize;
 }
 
+/// One worker rank's answer to the cache flush a [`ReplayWorkloadSource`]
+/// asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayCacheFlush {
+    pub stage: WorkerStage,
+    pub worker_id: usize,
+    pub dp_rank: u32,
+    /// False when the rank was not idle, so its cache is unchanged.
+    pub flushed: bool,
+}
+
 /// A reactive workload owned outside Replay and fed through the same
 /// admission seam as Replay's own workload driver.
 ///
 /// Replay owns the clock. The next instant is the earliest of the next engine
 /// event and the source's next wakeup ([`Self::next_wakeup_ms`]), a request to
 /// be stepped then that may produce nothing: empty steps are legal. A step is
-/// one [`Self::pop_ready`] call followed by one [`Self::pop_cancellations`]
-/// call. Each instant `t` runs four phases:
+/// one call each of [`Self::pop_ready`], [`Self::pop_cancellations`] and
+/// [`Self::pop_cache_flush`], in that order. Each instant `t` runs four phases:
 ///
 /// 1. **Wakeup step**, only if `t` is the source's wakeup or feedback awaits
 ///    it: Replay steps the source once, before engine work at `t` settles. Its
@@ -97,7 +108,7 @@ pub trait AdmissionSource {
 ///
 /// An instant whose only activity is an empty wakeup step leaves engine
 /// state untouched, so idle wakeups never change engine timing. A step that
-/// cancels a request is not empty.
+/// cancels a request or asks for a cache flush is not empty.
 ///
 /// Progress rules: after every step at `t` the next wakeup is `None` or finite
 /// and strictly later than `t`; a source not drained, with nothing in flight
@@ -161,6 +172,27 @@ pub trait ReplayWorkloadSource {
     /// cancellation and fails at the first one, whatever the request's state.
     fn pop_cancellations(&mut self, _now_ms: f64) -> Result<Vec<Uuid>> {
         Ok(Vec::new())
+    }
+
+    /// Whether the source asks every worker to flush its KV cache at
+    /// `now_ms`, as a client calls SGLang's `/flush_cache` on each server.
+    /// Replay calls it right after every `pop_cancellations` and applies it
+    /// after that step's cancellations. Defaults to `false`.
+    ///
+    /// A rank flushes only when it is fully idle, as SGLang does: it drops
+    /// every cached page and publishes one `KvEventData::Cleared`. A rank that
+    /// holds a request, even a cancelled one inside a pass not yet completed,
+    /// changes nothing. [`Self::on_cache_flush`] reports every rank's answer
+    /// at the same instant. The run fails on another backend than SGLang and
+    /// with the SGLang host cache (hicache) or Mamba cache.
+    fn pop_cache_flush(&mut self, _now_ms: f64) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// The answers to the flush asked for at `now_ms`, one for each rank of
+    /// each worker. Defaults to a no-op.
+    fn on_cache_flush(&mut self, _now_ms: f64, _ranks: &[ReplayCacheFlush]) -> Result<()> {
+        Ok(())
     }
 
     /// One client-visible output token, produced at replay instant `now_ms`.

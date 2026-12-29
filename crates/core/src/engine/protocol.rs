@@ -144,6 +144,11 @@ pub enum Command {
         request_id: Uuid,
         discard_pending_output: bool,
     },
+    /// SGLang's `/flush_cache`: drop every cached KV page and return the page
+    /// allocator to its initial state. It applies only when the rank is fully
+    /// idle; otherwise the result is [`CommandResult::Noop`] and nothing
+    /// changes, as SGLang reports failure. SGLang backend only.
+    FlushCache,
 }
 
 /// Result of applying a scheduler command.
@@ -242,6 +247,10 @@ pub enum KvEventData {
     Stored(StoredBlocks),
     /// The final physical copy of these hashes was evicted.
     Removed { block_hashes: Vec<u64> },
+    /// Every block this rank had published in this tier was dropped at once:
+    /// SGLang's `AllBlocksCleared`, recorded when a cache flush resets the
+    /// radix tree.
+    Cleared,
 }
 
 /// Cache tier whose residency a [`KvEvent`] describes.
