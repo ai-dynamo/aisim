@@ -177,6 +177,12 @@ def test_power_limit_is_a_measurement_not_an_identity_column(parquet_diff_module
     assert parquet_diff_module._select_key_columns(columns, columns) == ["framework", "shape"]
 
 
+def test_qwen38_qsa_sub_times_are_measurements_not_identity_columns(parquet_diff_module):
+    columns = ["component", "phase", "x", "seq_len", "latency", "indexer_latency", "topk_latency"]
+
+    assert parquet_diff_module._select_key_columns(columns, columns) == ["component", "phase", "x", "seq_len"]
+
+
 def test_power_metric_contract_rejects_null_non_double_and_invalid_values(parquet_diff_module):
     table = pa.table(
         {

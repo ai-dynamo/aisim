@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 import yaml
-
 from collector.framework_manifest import (
     get_collector_runtime,
     load_manifest,

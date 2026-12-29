@@ -33,7 +33,9 @@ MOE_RUNTIME_DEFAULTS = {
 
 def _load_functions(*names: str, namespace: dict | None = None) -> dict:
     tree = ast.parse(SOURCE_PATH.read_text(), filename=str(SOURCE_PATH))
-    selected = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    # run_moe_torch names its rows' distribution through _persisted_distribution (pure).
+    wanted = {*names, "_persisted_distribution"}
+    selected = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in wanted]
     from collector.helper import WORKER_RESTART
     from collector.sglang.moe_config_observation import observe_triton_config_selection
 
@@ -109,6 +111,7 @@ def _populate_gptoss_cases(
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(op_plans, "get_common_moe_test_cases", lambda: layers)
+        patch.setattr(op_plans, "get_model_sweep_moe_test_cases", lambda: [])
         patch.setattr(op_plans, "moe_planned_modes", lambda _model, _declared: sorted(allowed_modes))
         patch.setattr(op_plans, "get_moe_quantization_module_config", lambda *_args, **_kwargs: module_config or {})
         patch.setattr(op_plans, "get_sglang_moe_backend", runner)
@@ -839,12 +842,210 @@ def test_framework_moe_router_logits_are_explicitly_float32():
         next(
             node
             for node in ast.parse(SOURCE_PATH.read_text()).body
-            if isinstance(node, ast.FunctionDef) and node.name == "_benchmark_moe_layer"
+            if isinstance(node, ast.FunctionDef) and node.name == "_router_logits"
         ),
     )
 
     assert "balanced_logits(num_tokens, num_experts, topk).to(device=device, dtype=torch.float32)" in source
     assert "device=device, dtype=torch.float32" in source.split("power_law_logits_v3", maxsplit=1)[1]
+    assert "device=device, dtype=torch.float32" in source.split("zipf_logits", maxsplit=1)[1]
+
+
+@pytest.mark.parametrize(
+    ("distributed", "alpha", "persisted"),
+    [("balanced", 0.0, "balanced"), ("power_law", 1.2, "power_law_1.2"), ("zipf", 1.04, "zipf_1.04")],
+)
+def test_rows_persist_the_routing_and_its_exponent(distributed, alpha, persisted):
+    assert _load_functions()["_persisted_distribution"](distributed, alpha) == persisted
+
+
+class _Logits:
+    def __init__(self, label):
+        self.label = label
+
+    def to(self, **kwargs):
+        return (self.label, kwargs)
+
+
+def _router_logits_with_recording_builders(calls):
+    def builder(label):
+        def build(*args):
+            calls.append((label, args))
+            return _Logits(label)
+
+        return build
+
+    return _load_functions(
+        "_router_logits",
+        namespace={
+            "torch": SimpleNamespace(float32="float32"),
+            "balanced_logits": builder("balanced"),
+            "power_law_logits_v3": builder("power_law"),
+            "zipf_logits": builder("zipf"),
+            "zipf_routing_generator": lambda num_tokens: calls.append(("generator", num_tokens)) or f"gen{num_tokens}",
+        },
+    )["_router_logits"]
+
+
+def test_zipf_points_draw_five_routings_from_the_points_own_generator():
+    calls = []
+    router_logits = _router_logits_with_recording_builders(calls)
+    point = {"num_experts": 512, "topk": 10, "moe_ep_size": 2, "power_law_alpha": 1.04, "device": "cuda:0"}
+    logits = router_logits("zipf", num_tokens=32, **point)
+
+    assert logits == [("zipf", {"device": "cuda:0", "dtype": "float32"})] * 5
+    assert calls == [("generator", 32)] + [("zipf", (32, 512, 10, 2, 1.04, "gen32"))] * 5
+
+
+class _StubTensor:
+    """What the zipf path does with torch tensors, recorded instead of computed."""
+
+    def __init__(self, array=None):
+        self.array = array
+
+    def numpy(self):
+        return self.array
+
+    def sum(self, _dim):
+        return self
+
+    def bfloat16(self):
+        return self
+
+    def to(self, **kwargs):
+        return ("logits", kwargs)
+
+
+def _stub_torch(monkeypatch, calls):
+    """A torch stand-in that records every generator the zipf routing creates and every draw
+    it takes from one, in order, with the draw's dtype and device."""
+    import sys
+    import types
+
+    import numpy as np
+
+    rng = np.random.default_rng(0)
+    torch = types.ModuleType("torch")
+    torch.float32, torch.float64 = "float32", "float64"
+
+    class Generator:
+        def __init__(self, device):
+            self.id = sum(1 for call in calls if call[0] == "Generator")
+            calls.append(("Generator", self.id, device))
+
+        def manual_seed(self, seed):
+            calls.append(("manual_seed", self.id, seed))
+            return self
+
+    def randperm(n, *, generator, device):
+        calls.append(("randperm", generator.id, n, device))
+        return _StubTensor(rng.permutation(n))
+
+    def rand(*shape, generator, dtype, device):
+        calls.append(("rand", generator.id, shape, dtype, device))
+        return _StubTensor(rng.random(shape))
+
+    torch.Generator, torch.randperm, torch.rand = Generator, randperm, rand
+    torch.from_numpy = _StubTensor
+    functional = types.ModuleType("torch.nn.functional")
+    functional.one_hot = lambda ids, num_classes: _StubTensor(ids.array)
+    functional.softmax = lambda tensor, dim: tensor
+    torch.nn = types.ModuleType("torch.nn")
+    torch.nn.functional = functional
+    for name, module in (("torch", torch), ("torch.nn", torch.nn), ("torch.nn.functional", functional)):
+        monkeypatch.setitem(sys.modules, name, module)
+    return torch
+
+
+@pytest.mark.parametrize("num_tokens", [4, 32])
+def test_zipf_points_draw_the_order_then_float64_uniforms_from_one_generator(monkeypatch, num_tokens):
+    """The draw sequence behind the zipf rows, through the real helper.zipf_logits /
+    zipf_topk_ids / zipf_routing_generator with torch stubbed (CI has no torch): a token point
+    seeds one CPU generator with ZIPF_ROUTING_SEED + tokens and takes 5 draws from it, each
+    the expert order (randperm) and then float64 uniforms (rand), both on the CPU.
+    test_helper_zipf_routing.py pins what the numpy core makes of those draws."""
+    from collector import helper
+
+    calls = []
+    torch = _stub_torch(monkeypatch, calls)
+    router_logits = _load_functions(
+        "_router_logits",
+        namespace={
+            "torch": torch,
+            "zipf_logits": helper.zipf_logits,
+            "zipf_routing_generator": helper.zipf_routing_generator,
+        },
+    )["_router_logits"]
+    point = {"num_experts": 512, "topk": 10, "moe_ep_size": 4, "power_law_alpha": 1.04, "device": "cuda:0"}
+    logits = router_logits("zipf", num_tokens=num_tokens, **point)
+
+    assert logits == [("logits", {"device": "cuda:0", "dtype": "float32"})] * 5
+    draw = [("randperm", 0, 512, "cpu"), ("rand", 0, (num_tokens, 512), "float64", "cpu")]
+    assert calls == [
+        ("Generator", 0, "cpu"),
+        ("manual_seed", 0, helper.ZIPF_ROUTING_SEED + num_tokens),
+        *draw * 5,
+    ]
+
+
+@pytest.mark.parametrize("distributed", ["uniform", "random", "power_law_1.2", "zipf_1.04"])
+def test_an_unknown_routing_raises_instead_of_timing_another_input(distributed):
+    with pytest.raises(ValueError, match="Unsupported SGLang MoE routing distribution"):
+        _load_functions()["_persisted_distribution"](distributed, 1.04)
+
+
+@pytest.mark.parametrize("distributed", ["uniform", "random", "power_law_1.2", "zipf_1.04"])
+def test_router_logits_raises_on_an_unknown_routing_instead_of_drawing_zipf(distributed):
+    calls = []
+    router_logits = _router_logits_with_recording_builders(calls)
+    point = {"num_experts": 512, "topk": 10, "moe_ep_size": 2, "power_law_alpha": 1.04, "device": "cuda:0"}
+    with pytest.raises(ValueError, match="Unsupported SGLang MoE routing distribution"):
+        router_logits(distributed, num_tokens=32, **point)
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("distributed", "builder", "draws"), [("balanced", "balanced", 1), ("power_law", "power_law", 5)]
+)
+def test_balanced_and_power_law_points_keep_their_router_inputs(distributed, builder, draws):
+    calls = []
+    router_logits = _router_logits_with_recording_builders(calls)
+    point = {"num_experts": 512, "topk": 10, "moe_ep_size": 2, "power_law_alpha": 1.2, "device": "cuda:0"}
+    logits = router_logits(distributed, num_tokens=32, **point)
+    assert logits == [(builder, {"device": "cuda:0", "dtype": "float32"})] * draws
+    assert {label for label, _args in calls} == {builder}
+
+
+def test_an_unknown_routing_raises_before_the_layer_is_built():
+    layer_calls = []
+    fake_torch = SimpleNamespace(
+        set_default_device=lambda _device: None,
+        cuda=SimpleNamespace(set_device=lambda _device: None),
+    )
+    run = _load_functions(
+        "run_moe_torch",
+        namespace={
+            "torch": fake_torch,
+            "get_sm_version": lambda: 90,
+            "_benchmark_moe_layer": lambda **kwargs: layer_calls.append(kwargs),
+        },
+    )["run_moe_torch"]
+
+    with pytest.raises(ValueError, match="Unsupported SGLang MoE routing distribution 'uniform'"):
+        run(
+            "fp8_block",
+            [32],
+            2560,
+            640,
+            10,
+            512,
+            1,
+            2,
+            "Qwen/Qwen3.8-Flash-Next-FP8",
+            distributed="uniform",
+            perf_filename="moe.csv",
+        )
+    assert layer_calls == []
 
 
 def test_framework_int4_builds_grouped_compressed_tensors_config():

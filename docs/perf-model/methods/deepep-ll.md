@@ -267,7 +267,9 @@ weights explicitly.
 
 A model string
 `power_law_<alpha>` preserves its alpha; bare `power_law` and unknown names
-use the current default $`\alpha=1.2`$.
+use the current default $`\alpha=1.2`$. Unknown names include the MoE-compute
+routing `zipf_<s>` ([MoE workload sampling](../collector/moe-sampling.md#zipf-routing)),
+which this model does not sample.
 
 The random generator is `ChaCha8Rng` with base seed
 `0xA1C0_DEE5_EED0_0001`. Each trial derives a stable sub-seed from that base,

@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import aisim.sweeper.search as search_mod
-from aisim.sweeper.config import OptimizationGoal, SLATarget, SmartSearchConfig
+from aisim.sweeper.config import OptimizationGoal, SLATarget, SmartSearchConfig, Workload
 from aisim.sweeper.kv_load import KVLoadResolution
 from aisim.sweeper.parallel_enum import (
     DisaggParallelConfig,
@@ -1398,6 +1398,51 @@ def test_duplicate_full_samples_use_cache_and_are_replaced(monkeypatch):
     assert len(seen["sampler"].scored) == 5
 
 
+@pytest.mark.parametrize("integer", [True, False])
+def test_traffic_load_cache_uses_materialized_integer_count(monkeypatch, integer):
+    branch = _branch(_pc())
+    _stub(monkeypatch, branch)
+    load_field = "agentic_lanes" if integer else "arrival_speedup_ratio"
+    config = _config(max_rounds=2, max_trials=4, candidates_per_round=2, max_eval_seconds=None)
+    config.workload = Workload(
+        source_type="trace",
+        trace_path=TRACE,
+        trace_format="weka",
+        load_type="trace_timestamps",
+        agentic_lanes=1,
+        load_search_field=load_field,
+        load_range=[1, 2],
+        load_integer=integer,
+        load_log_scale=True,
+    )
+    draws = [1.1, 1.2, 1.3, 1.8]
+
+    class LoadSampler(_FakeSampler):
+        def suggest(self, count):
+            loads = draws[:count]
+            del draws[:count]
+            return [
+                Suggestion(_selection(256) | {"traffic_load": load}, branch.parallel_configs[0], load) for load in loads
+            ]
+
+    factory = _FakeRunnerFactory()
+    monkeypatch.setattr(
+        factory,
+        "capabilities",
+        lambda: RunnerCapabilities(supported_backend_topologies=(("*", "*"),), supports_agentic_lanes=True),
+    )
+    result = Sweeper(
+        runner_factory=factory,
+        sampler_factory=lambda branch, study_id, objectives, **_: LoadSampler(branch, study_id, objectives),
+        show_progress=False,
+    ).run(config)
+
+    expected = [1, 2] if integer else [1.1, 1.2, 1.3, 1.8]
+    assert [spec.workload[load_field] for spec in factory.runner.specs] == expected
+    assert result.counts.cache_hits == (2 if integer else 0)
+    assert not draws
+
+
 def test_cache_identity_preserves_distinct_json_scalar_types():
     parallel = _pc()
     boolean = Suggestion(
@@ -2038,6 +2083,51 @@ def test_aiperf_objective_separates_missing_samples_from_invalid_values(monkeypa
         assert all(
             c.reason.startswith("runner contract violation:") and "is invalid" in c.reason for c in result.candidates
         )
+
+
+@pytest.mark.parametrize(
+    "goal",
+    [
+        {"target": "total_throughput"},
+        {"target": "pareto", "pareto_objectives": ["total_throughput_per_gpu", "throughput"]},
+    ],
+)
+def test_total_token_objective_never_falls_back_to_a_missing_total(monkeypatch, goal):
+    _stub(monkeypatch, _branch(_pc()))
+
+    class TotalRunner(_FakeRunner):
+        def run(self, spec):
+            # 9 input tokens per output token over one hour on one GPU.
+            metrics = super().run(spec).metrics
+            total = metrics["output_throughput_tok_s"] * 10.0
+            return ReplayReport(metrics={**metrics, "total_throughput_tok_s": total, "duration_ms": 3_600_000.0})
+
+    base = _config()
+    config = SmartSearchConfig(search_space=base.search_space, workload=base.workload, sweep=base.sweep, goal=goal)
+
+    def sweep(runner):
+        return Sweeper(
+            runner_factory=_FakeRunnerFactory(runner), sampler_factory=_FakeSampler, show_progress=False
+        ).run(config, top_n=None)
+
+    # A report without the total is a contract failure, not a zero score.
+    missing = sweep(_FakeRunner())
+    assert {(c.status.value, c.reason_category.value) for c in missing.candidates} == {("failed", "runner_contract")}
+    assert all("total_throughput_tok_s" in c.reason for c in missing.candidates)
+
+    reported = sweep(TotalRunner())
+    assert reported.candidates
+    for candidate in reported.candidates:
+        assert candidate.status.value == "feasible"
+        total = candidate.metrics["total_throughput_tok_s"]
+        assert total == candidate.metrics["output_throughput_tok_s"] * 10.0
+        if candidate.objectives is None:
+            assert candidate.score == total
+        else:
+            assert candidate.objectives == {
+                "total_throughput_per_gpu": total,
+                "throughput": candidate.metrics["output_throughput_tok_s"],
+            }
 
 
 def test_per_user_objective_with_no_tpot_samples_feeds_infeasible_not_observe(monkeypatch):

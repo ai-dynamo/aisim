@@ -426,7 +426,8 @@ is a worker flag, not an `aisim predict` or `onboard init` option.
 | Setting | CUDA graphs | `torch.compile` |
 |---|---|---|
 | Worker `--enforce-eager` | Disabled; eager execution. | Disabled. |
-| Collector `--fpm-enforce-eager` | Disabled; emits worker `--enforce-eager`. | Disabled. |
+| Collector `--fpm-enforce-eager` for vLLM | Disabled via worker `--enforce-eager`. | Disabled. |
+| Collector `--fpm-enforce-eager` with SGLang power collection | Disabled via `--disable-cuda-graph`. | Unchanged by this flag. |
 | Onboarding `--cudagraph-mode NONE` / worker `cudagraph_mode=NONE` | Disabled. | Unchanged; may remain enabled. |
 
 See [vLLM's compilation guide](https://docs.vllm.ai/en/stable/design/debug_vllm_compile/)
@@ -685,7 +686,19 @@ report a null version with a reason. Fixed/polynomial timing also has no data
 version; polynomial timing reports source `built_in`, which covers both the default
 and explicit polynomial selection. Its unavailable reason names built-in timing;
 fixed timing uses `configured` and a matching reason. Custom runners that omit provenance report an
-explicit `unavailable_reason`. Malformed runner provenance fails before report
+explicit `unavailable_reason`. A role whose operation-level estimator has a
+note on how it priced an operation also has `notes`, a list of
+`<operation>: <label>` strings that the text output prints as
+`Timing (<role>) note: ...` lines. A note says that a price comes from data
+measured on another configuration (see the
+[prefill CUDA graph backend](../replay/engine/README.md#prefill-cuda-graph-backend)),
+that an operation has no measured data for the deployment and prices 0 (for
+example `not measured for this system, TP/EP size, SGLang version or nextn; no
+term` or `not measured on this GDN verify lane / state dtype; no term`), or
+over which range a measured constant was taken and that it is extrapolated
+outside it (`measured at <a-b> requests; extrapolated elsewhere`; see the
+[Qwen3.8-Flash-Next decode iteration terms](../perf-model/models/qwen38-flash-next.md#decode-iteration-outside-the-forwards)).
+Malformed runner provenance fails before report
 output with a diagnostic naming the invalid field. These are the executed estimator's values, not the
 requested `auto` mode. The same fields appear in saved `prediction.json`.
 
@@ -1085,6 +1098,11 @@ Check KV capacity against request lengths, context limits, and traffic stop limi
 | `missing-data` error naming `aisim data fetch --category model-config` | `AISIM_DATA_OFFLINE=1` and the model's config is not cached. | While online, run the printed command, then copy the cache directory to the offline host. |
 | `--online` is rejected | The selected stack must advertise online support, or the configuration uses a feature that requires offline execution. | Use `--stack engine`, an integration that supports online execution, or offline execution. |
 
-For automation, check the exit code as well as standard output. `--format json` changes successful
-summary output; validation and execution errors are reported on standard error. A completed recommendation
-with no feasible result still saves its result ledger and does not provide a YAML to predict.
+For automation, check the exit code as well as standard output. The CLI reports validation and
+execution errors on standard error.
+
+When a completed search selects no candidates, `aisim recommend --format json` writes `[]` followed
+by a newline to standard output. In table mode, progress messages may still appear, but the CLI
+prints no ranked rows. In both modes, the CLI writes a diagnostic to standard error, saves
+`recommendation.json`, and produces no prediction YAML files. It exits with status `3` if any
+candidate was resource-limited and `1` otherwise.

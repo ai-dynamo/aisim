@@ -171,21 +171,25 @@ class CandidateConstraints(StrictModel):
         return self
 
 
+# Scalar targets that can also be one axis of a Pareto front.
+ScalarObjective = Literal[
+    "throughput",
+    "throughput_per_gpu",
+    "throughput_per_user",
+    "total_throughput",
+    "total_throughput_per_gpu",
+    "goodput",
+    "goodput_per_gpu",
+    "ttft",
+    "e2e_latency",
+]
+
+
 class OptimizationConfig(StrictModel):
-    target: (
-        Literal[
-            "throughput",
-            "throughput_per_gpu",
-            "throughput_per_user",
-            "goodput",
-            "goodput_per_gpu",
-            "min_gpus",
-            "ttft",
-            "e2e_latency",
-            "pareto",
-        ]
-        | AIPerfMetric
-    ) = "throughput"
+    target: ScalarObjective | Literal["min_gpus", "pareto"] | AIPerfMetric = "throughput"
+    # Axes of the Pareto front, only with target "pareto". None keeps the default pair
+    # (throughput_per_gpu, throughput_per_user).
+    pareto_objectives: list[ScalarObjective | AIPerfMetric] | None = None
     hardware: str | None = None
     max_topology_candidates: PositiveStrictInt = 10_000
     strict_sla: bool = Field(default=False, strict=True)
@@ -195,6 +199,19 @@ class OptimizationConfig(StrictModel):
     def _validate_min_goodput(self) -> OptimizationConfig:
         if self.constraints.min_goodput_rps is not None and self.target != "min_gpus":
             raise ValueError("min_goodput_rps is only supported with min_gpus")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_pareto_objectives(self) -> OptimizationConfig:
+        objectives = self.pareto_objectives
+        if objectives is None:
+            return self
+        if self.target != "pareto":
+            raise ValueError("pareto_objectives is only valid when target is 'pareto'")
+        if len(objectives) < 2:
+            raise ValueError("pareto_objectives needs at least 2 objectives")
+        if len(set(objectives)) != len(objectives):
+            raise ValueError("pareto_objectives must be distinct")
         return self
 
     @field_validator("hardware")
@@ -292,6 +309,11 @@ ENGINE_MODEL_CONTROL_FIELDS = (
     "wideep_num_slots",
     "moe_backend",
     "moe_kernel_source",
+    "linear_attention_prefill_backend",
+    "linear_attention_decode_backend",
+    "linear_attention_verify_backend",
+    "linear_attention_replayssm_spec",
+    "cuda_graph_backend_prefill",
     "attention_backend",
     "gemm_quant_mode",
     "moe_quant_mode",
@@ -303,15 +325,26 @@ ENGINE_MODEL_CONTROL_FIELDS = (
 # Kernel selectors consumed by the native AFD per-pool models.
 AFD_KERNEL_CONTROL_FIELDS = ("attention_backend", "moe_kernel_source")
 
-# Pool-shaping controls not consumed by native AFD models.
-AFD_UNSUPPORTED_MODEL_CONTROLS = frozenset({"enable_eplb", "wideep_num_slots", "moe_backend"})
+# Pool-shaping and kernel-lane controls not consumed by native AFD models.
+AFD_UNSUPPORTED_MODEL_CONTROLS = frozenset(
+    {
+        "enable_eplb",
+        "wideep_num_slots",
+        "moe_backend",
+        "linear_attention_prefill_backend",
+        "linear_attention_decode_backend",
+        "linear_attention_verify_backend",
+        "linear_attention_replayssm_spec",
+        "cuda_graph_backend_prefill",
+    }
+)
 
 
 def is_active_engine_model_control(name: str, value: Any) -> bool:
     """Distinguish inactive defaults without treating invalid numeric zero as False."""
     if value is None:
         return False
-    if name == "enable_eplb":
+    if name in {"enable_eplb", "linear_attention_replayssm_spec"}:
         return value is not False
     if name == "moe_backend":
         return value != "default"
@@ -328,7 +361,18 @@ def omit_inactive_moe_controls(config: dict[str, Any]) -> dict[str, Any]:
     estimator_config = result.get("estimator_config")
     if isinstance(estimator_config, dict) and estimator_config.get("state_snapshot") is not None:
         return result
-    for name in ("moe_backend", "moe_kernel_source", "wideep_num_slots", "enable_eplb", "encoder_parallel"):
+    for name in (
+        "moe_backend",
+        "moe_kernel_source",
+        "linear_attention_prefill_backend",
+        "linear_attention_decode_backend",
+        "linear_attention_verify_backend",
+        "linear_attention_replayssm_spec",
+        "cuda_graph_backend_prefill",
+        "wideep_num_slots",
+        "enable_eplb",
+        "encoder_parallel",
+    ):
         if not is_active_engine_model_control(name, result.get(name)):
             result.pop(name, None)
     return result

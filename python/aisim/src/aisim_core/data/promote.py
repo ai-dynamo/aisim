@@ -52,10 +52,13 @@ from aisim_core.data import Artifact, CategoryIndex, CategoryReference, DatasetI
 from aisim_core.data.catalog import CATALOG_DIR, build_catalog
 from aisim_core.data.e2e import read_snapshot
 from aisim_core.data.eval import load_record, record_paths
-from aisim_core.data.hygiene import Finding, bounded_json_bytes, json_sidecar_value
+from aisim_core.data.fpm_layout import storage_path
+from aisim_core.data.hygiene import CandidatePolicy, Finding, bounded_json_bytes, checked_path, json_sidecar_value
 from aisim_core.data.mirror import (
     INTERNAL_REPO,
     NEVER_PROMOTED,
+    _parse_document,
+    _read_document,
     list_tree,
     snapshot_documents,
     validate_tree,
@@ -243,7 +246,25 @@ def _check_selected_files(source: Path, commit: str, files: Iterable[str]) -> No
         raise PromotionError("source must be a readable Git checkout") from exc
 
 
-def _category_support(source: Path, categories: Iterable[str]) -> dict[str, list[Artifact]]:
+def _read_category_index(
+    root: Path, category: str, relative: str, reference: CategoryReference | None
+) -> CategoryIndex:
+    """Verify the same bounded bytes we parse, including indexes outside the catalog directory."""
+    try:
+        data = bounded_json_bytes(checked_path(root, relative))
+        if reference is not None:
+            _verify(root, reference.index, data=data)
+        index = _parse_document(data, CategoryIndex)
+        if index.category != category:
+            raise ValueError(f"expected category {category}, got {index.category}")
+        return index
+    except (OSError, ValueError, RecursionError) as exc:
+        raise PromotionError(f"invalid category index {relative}: {str(exc).splitlines()[0]}") from exc
+
+
+def _category_support(
+    source: Path, categories: Iterable[str], *, references: Mapping[str, CategoryReference] | None = None
+) -> dict[str, list[Artifact]]:
     """The digest-pinned ``support`` files of the categories' source indexes.
 
     Every selection of a category needs them (op-latency: the lookup tables), so a promotion carries them
@@ -253,19 +274,26 @@ def _category_support(source: Path, categories: Iterable[str]) -> dict[str, list
     if not wanted:
         return {}
     try:
-        dataset = DatasetIndex.model_validate_json(bounded_json_bytes(source / CATALOG_DIR / "dataset.json"))
+        if references is None:
+            references = _read_document(source / CATALOG_DIR / "dataset.json", DatasetIndex).categories
         out: dict[str, list[Artifact]] = {}
         for category in wanted:
-            reference = dataset.categories.get(category)
+            reference = references.get(category)
             if reference is None:
                 continue
-            index = CategoryIndex.model_validate_json(_verify(source, reference.index).read_bytes())
+            relative = _category_index_path(category, references)
+            index = _read_category_index(source, category, relative, reference)
+            support: dict[str, Artifact] = {}
             for artifact in index.support:
-                _verify(source, artifact)
-            if index.support:
-                out[category] = list(index.support)
+                path = _verify(source, artifact).relative_to(source).as_posix()
+                # Target registration keys support by physical path. Never discard a conflicting descriptor.
+                normalized = artifact.model_copy(update={"path": path})
+                if support.setdefault(path, normalized) != normalized:
+                    raise ValueError(f"conflicting support declarations for {path}")
+            if support:
+                out[category] = list(support.values())
         return out
-    except (OSError, ValueError, ValidationError) as exc:  # a pinned support file that fails its digest
+    except (OSError, ValueError, RecursionError) as exc:
         raise PromotionError(f"category support is invalid: {str(exc).splitlines()[0]}") from exc
 
 
@@ -293,8 +321,16 @@ def _select(source: Path, directories: list[str], plan: PromotionPlan) -> None:
                         plan.findings.append(Finding("unreadable", f"selected file cannot be read: {exc}", rel))
 
 
-def _check_closure(source: Path, plan: PromotionPlan, manifests: Mapping[str, Manifest]) -> None:
+def _check_closure(
+    source: Path,
+    plan: PromotionPlan,
+    manifests: Mapping[str, Manifest],
+    *,
+    category_roots: Mapping[str, str] | None = None,
+) -> None:
+    # Selection lists physical files. Resolve stored keys with the layout that validated the source.
     chosen = set(plan.files)
+    roots = category_roots or {}
     snapshots = snapshot_documents(source, chosen)
     eval_records = {p.relative_to(source).as_posix() for p in record_paths(source / "eval", recursive=True)}
     configs: set[str] = set()
@@ -304,7 +340,7 @@ def _check_closure(source: Path, plan: PromotionPlan, manifests: Mapping[str, Ma
             plan.manifests.append(rel)
             configs.add(manifest.configuration_id)
             for a in manifest.artifacts:
-                if a.path not in chosen:
+                if storage_path(a.path, roots) not in chosen:
                     plan.findings.append(Finding("closure", f"artifact {a.path} is outside the selection", rel))
     for rel in sorted(chosen):
         if rel in snapshots:
@@ -414,7 +450,7 @@ def plan_promotion(
             )
         if entry and rel in entry.original_sha256:
             plan.lineage[rel] = entry.original_sha256[rel]
-    _check_closure(source, plan, shared.manifests)
+    _check_closure(source, plan, shared.manifests, category_roots=shared.category_roots)
     for f in shared.findings:  # unreferenced files would be copied without any content check
         if f.code == "orphan-file" and f.path in plan.files:
             plan.findings.append(Finding("orphan-file", f.message, f.path))
@@ -461,11 +497,43 @@ def _dump(model: BaseModel) -> str:
     return json.dumps(model.model_dump(mode="json", by_alias=True), indent=2, sort_keys=True, allow_nan=False) + "\n"
 
 
+def _merge_support(artifacts: Iterable[Artifact], category_roots: Mapping[str, str]) -> list[Artifact]:
+    pinned: dict[str, Artifact] = {}
+    for artifact in artifacts:
+        path = storage_path(artifact.path, category_roots)
+        normalized = artifact.model_copy(update={"path": path})
+        if pinned.setdefault(path, normalized) != normalized:
+            raise PromotionError(f"conflicting support declarations for {path}")
+    return [pinned[k] for k in sorted(pinned)]
+
+
+def _promotion_roots(categories: Mapping[str, CategoryReference], promoted: Iterable[str]) -> dict[str, str]:
+    current = {name: ref.root for name, ref in categories.items()}
+    roots = {**current, **{name: f"data/{name}" for name in promoted if name not in current}}
+    # Adding the first moved FPM category can change the physical path of another category's index.
+    # Registration and rollback must address the same files throughout the transaction.
+    for ref in categories.values():
+        if storage_path(ref.index.path, current) != storage_path(ref.index.path, roots):
+            raise PromotionError(f"promotion would remap existing category index: {ref.index.path}")
+    return roots
+
+
+def _category_index_path(category: str, categories: Mapping[str, CategoryReference]) -> str:
+    roots = {name: ref.root for name, ref in categories.items()}
+    if category in categories:
+        return storage_path(categories[category].index.path, roots)
+    reserved = {storage_path(ref.index.path, roots) for ref in categories.values()}
+    rel = f"{CATALOG_DIR}/{category}.json"
+    return f"{CATALOG_DIR}/{category}-index.json" if rel in reserved else rel
+
+
 def register_manifests(
     target: Path,
     manifest_paths: list[str],
     dataset_id: str,
     support: Mapping[str, Iterable[Artifact]] | None = None,
+    *,
+    require_fpm_layout: bool = False,
 ) -> None:
     """Add manifests to ``catalog/dataset.json`` and their category indexes (idempotent).
 
@@ -473,7 +541,7 @@ def register_manifests(
     """
     index_path = target / CATALOG_DIR / "dataset.json"
     dataset = (
-        DatasetIndex.model_validate_json(index_path.read_bytes())
+        _read_document(index_path, DatasetIndex)
         if index_path.is_file()
         else DatasetIndex(schema_version="aisim-dataset-index/v1", dataset_id=dataset_id, categories={})
     )
@@ -482,22 +550,21 @@ def register_manifests(
         manifest = Manifest.model_validate_json((target / rel).read_bytes())
         by_category.setdefault(manifest.category, []).append((rel, manifest))
     categories = dict(dataset.categories)
+    if require_fpm_layout and "fpm" not in categories:
+        # A non-FPM manifest can depend on the moved layout without selecting any FPM owners.
+        by_category.setdefault("fpm", [])
+    category_roots = _promotion_roots(categories, by_category)
     for category, items in sorted(by_category.items()):
-        if category in categories:
-            index_rel = categories[category].index.path
-        else:
-            reserved = {c.index.path for c in categories.values()}
-            index_rel = f"{CATALOG_DIR}/{category}.json"
-            if index_rel in reserved:  # another category already owns this path; never reuse it
-                index_rel = f"{CATALOG_DIR}/{category}-index.json"
+        index_rel = _category_index_path(category, categories)
         current = (
-            CategoryIndex.model_validate_json((target / index_rel).read_bytes())
-            if (target / index_rel).is_file()
+            _read_category_index(target, category, index_rel, categories.get(category))
+            if category in categories or (target / index_rel).is_file()
             else None
         )
         existing = {e.configuration_id: e for e in current.entries} if current else {}
-        pinned = {a.path: a for a in (current.support if current else [])}
-        pinned.update({a.path: a for a in (support or {}).get(category, [])})
+        pinned = _merge_support(
+            [*(current.support if current else []), *(support or {}).get(category, [])], category_roots
+        )
         for rel, manifest in items:
             existing[manifest.configuration_id] = Entry(
                 configuration_id=manifest.configuration_id,
@@ -509,7 +576,7 @@ def register_manifests(
             schema_version="aisim-category-index/v1",
             category=category,  # type: ignore[arg-type]
             entries=[existing[k] for k in sorted(existing)],
-            support=[pinned[k] for k in sorted(pinned)],
+            support=pinned,
         )
         (target / index_rel).parent.mkdir(parents=True, exist_ok=True)
         (target / index_rel).write_text(_dump(index), encoding="utf-8")
@@ -534,7 +601,13 @@ def _index_paths(target: Path, index_paths: Iterable[str] = ()) -> set[Path]:
 
 
 def _snapshot(target: Path, index_paths: Iterable[str] = ()) -> dict[str, bytes]:
-    return {p.relative_to(target).as_posix(): p.read_bytes() for p in _index_paths(target, index_paths)}
+    indexes = {*index_paths, f"{CATALOG_DIR}/dataset.json"}
+    return {
+        p.relative_to(target).as_posix(): (
+            bounded_json_bytes(p) if p.relative_to(target).as_posix() in indexes else p.read_bytes()
+        )
+        for p in _index_paths(target, indexes)
+    }
 
 
 def apply_promotion(
@@ -588,26 +661,48 @@ def _apply_promotion(
         if (target / rel).exists() and _sha(target / rel) != digest:
             raise PromotionError(f"target already has different content at {rel}; promotion never overwrites")
     _check_selected_files(source, plan.request.source_commit, plan.files)  # and the bytes of the recorded commit
-    promoted = {Manifest.model_validate_json((source / rel).read_bytes()).category for rel in plan.manifests}
-    support = _category_support(source, promoted)
+    promoted: set[str] = set()
+    paths: set[str] = set()
+    for rel in plan.manifests:
+        manifest = Manifest.model_validate_json((source / rel).read_bytes())
+        promoted.add(manifest.category)
+        paths.update(a.path for a in manifest.artifacts)
+    source_index = source / CATALOG_DIR / "dataset.json"
+    source_categories = _read_document(source_index, DatasetIndex).categories if promoted else {}
+    support = _category_support(source, promoted, references=source_categories)
     for artifacts in support.values():
         for artifact in artifacts:
             if artifact.path not in plan.files:
                 raise PromotionError(f"category support is outside the approved file selection: {artifact.path}")
     index_path = target / CATALOG_DIR / "dataset.json"
     _check_contained(target, list(plan.files) + [f"{CATALOG_DIR}/dataset.json"])
-    categories = DatasetIndex.model_validate_json(index_path.read_bytes()).categories if index_path.is_file() else {}
-    index_paths = {ref.index.path for ref in categories.values()}
+    categories = _read_document(index_path, DatasetIndex).categories if index_path.is_file() else {}
+    # Only the selected owners contribute support. Reproduce their path resolution, not the
+    # source FPM index or its unrelated entries, when adding the layout to a new target.
+    source_roots = {name: ref.root for name, ref in source_categories.items()}
+    require_fpm_layout = any(storage_path(path, source_roots) != path for path in paths)
+    if require_fpm_layout and "fpm" not in categories:
+        promoted.add("fpm")
+    category_roots = _promotion_roots(categories, promoted)
+    for path in sorted(paths):
+        if storage_path(path, category_roots) != storage_path(path, source_roots):
+            raise PromotionError(f"promotion would remap selected artifact: {path}")
+    current_support = _category_support(target, promoted, references=categories)
+    for category in promoted:
+        _merge_support([*current_support.get(category, []), *support.get(category, [])], category_roots)
+    index_paths = {storage_path(ref.index.path, category_roots) for ref in categories.values()}
     generated_indexes = {f"{CATALOG_DIR}/dataset.json"}
-    for rel in plan.manifests:
-        category = Manifest.model_validate_json((source / rel).read_bytes()).category
-        generated_indexes.add(
-            categories[category].index.path if category in categories else f"{CATALOG_DIR}/{category}.json"
-        )
+    for category in promoted:
+        generated_indexes.add(_category_index_path(category, categories))
     if overlap := generated_indexes & set(plan.files):
         raise PromotionError(f"generated indexes overlap approved files: {sorted(overlap)}")
     _check_contained(target, list(index_paths))
     _check_catalog_unlinked(target)  # before any write: a link into an outside directory must stay untouched
+    limit = CandidatePolicy().max_json_bytes
+    for rel in sorted(index_paths):
+        path = checked_path(target, rel)
+        if path.is_file() and path.stat().st_size > limit:
+            raise PromotionError(f"invalid category index {rel}: JSON exceeds the {limit}-byte limit")
     before = _snapshot(target, index_paths)
     added: list[Path] = []
     created_dirs: list[Path] = []
@@ -628,7 +723,9 @@ def _apply_promotion(
         for rel, digest in plan.files.items():
             if _sha(target / rel) != digest:
                 raise PromotionError(f"copied bytes differ from the reviewed bytes: {rel}")
-        register_manifests(target, plan.manifests, plan.request.target_repo, support)
+        register_manifests(
+            target, plan.manifests, plan.request.target_repo, support, require_fpm_layout=require_fpm_layout
+        )
         build_catalog(target)
         report = validate_tree(target, repo=plan.request.target_repo, profile="public")
         if not report.ok:
@@ -703,7 +800,7 @@ def _apply_promotion(
         for rel, data in sorted(before.items()):
             restored = target / rel
             try:
-                if restored.is_file() and restored.read_bytes() == data:
+                if restored.is_file() and _sha(restored) == hashlib.sha256(data).hexdigest():
                     continue
                 restored.parent.mkdir(parents=True, exist_ok=True)
                 restored.write_bytes(data)
