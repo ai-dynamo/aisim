@@ -16,8 +16,9 @@ use aisim_core::engine::{
     TimingEvidenceSummary, TimingModel, TimingModelConfig,
 };
 use aisim_core::replay::{
-    ProviderSpec, ReplayAdapters, ReplayEngineConfig, ReplayEngineFactory, ReplayRequest,
-    ReplaySpec, ReplayTopology, Replayer, WorkerPoolSpec,
+    DirectRequest, ProviderSpec, ReplayAdapters, ReplayEngineConfig, ReplayEngineFactory,
+    ReplayRequest, ReplaySpec, ReplayTerminalStatus, ReplayTopology, ReplayWorkloadSource,
+    Replayer, WorkerPoolSpec,
 };
 use uuid::Uuid;
 
@@ -537,6 +538,100 @@ fn a_cancel_removes_the_request_from_the_supplied_scheduler() {
             .unwrap();
         assert_eq!(engine.is_drained(), drained);
     }
+}
+
+#[rstest::rstest]
+fn a_supplied_scheduler_holds_a_canceled_request_until_its_pass_ends(
+    #[values(1, 2)] output_tokens: usize,
+) {
+    struct CancelInFlight {
+        submitted: bool,
+        canceled: bool,
+        output_tokens: usize,
+        feedback: Arc<Mutex<Vec<(f64, &'static str)>>>,
+    }
+
+    impl ReplayWorkloadSource for CancelInFlight {
+        fn next_wakeup_ms(&mut self) -> Option<f64> {
+            if !self.submitted {
+                Some(0.0)
+            } else {
+                (!self.canceled).then_some(1.0)
+            }
+        }
+
+        fn pop_ready(&mut self, _: f64, _: usize) -> anyhow::Result<Vec<DirectRequest>> {
+            if std::mem::replace(&mut self.submitted, true) {
+                return Ok(Vec::new());
+            }
+            Ok(vec![DirectRequest {
+                uuid: Some(Uuid::from_u128(1)),
+                tokens: vec![1; 4],
+                max_output_tokens: self.output_tokens,
+                ..Default::default()
+            }])
+        }
+
+        fn pop_cancellations(&mut self, now_ms: f64) -> anyhow::Result<Vec<Uuid>> {
+            Ok(
+                if now_ms == 1.0 && !std::mem::replace(&mut self.canceled, true) {
+                    vec![Uuid::from_u128(1)]
+                } else {
+                    Vec::new()
+                },
+            )
+        }
+
+        fn on_output_token(&mut self, _: Uuid, _: u32, _: f64) -> anyhow::Result<()> {
+            panic!("canceled pass output must be suppressed");
+        }
+
+        fn on_causal_terminal(
+            &mut self,
+            uuid: Uuid,
+            now_ms: f64,
+            status: ReplayTerminalStatus,
+        ) -> anyhow::Result<()> {
+            assert_eq!(uuid, Uuid::from_u128(1));
+            assert_eq!(status, ReplayTerminalStatus::Canceled);
+            self.feedback.lock().unwrap().push((now_ms, "terminal"));
+            Ok(())
+        }
+
+        fn on_quiescent(&mut self, uuid: Uuid, now_ms: f64) -> anyhow::Result<()> {
+            assert_eq!(uuid, Uuid::from_u128(1));
+            self.feedback.lock().unwrap().push((now_ms, "quiescent"));
+            Ok(())
+        }
+
+        fn is_drained(&self) -> bool {
+            self.feedback.lock().unwrap().len() == 2
+        }
+    }
+
+    let feedback = Arc::new(Mutex::new(Vec::new()));
+    let source = CancelInFlight {
+        submitted: false,
+        canceled: false,
+        output_tokens,
+        feedback: feedback.clone(),
+    };
+    let factory = ReplayEngineFactory::new()
+        .with_scheduler(|identity, timing| fifo(identity.dp_rank, timing, false));
+    let report = Replayer::new(replay_spec(Vec::new()), factory)
+        .unwrap()
+        .run_with_source(Box::new(source))
+        .unwrap();
+
+    // Fifo commits a 2 ms pass at 0 ms, including when it eagerly removes a
+    // request that would finish in that pass. Cancellation at 1 ms suppresses
+    // its output, but its committed membership holds quiescence until 2 ms.
+    assert_eq!(
+        *feedback.lock().unwrap(),
+        [(1.0, "terminal"), (2.0, "quiescent")]
+    );
+    assert_eq!(report.request_counts.completed_requests, 0);
+    assert_eq!(report.request_counts.total_output_tokens, 0);
 }
 
 #[test]
