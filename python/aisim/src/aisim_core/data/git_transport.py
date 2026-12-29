@@ -6,9 +6,9 @@
 A Hugging Face dataset repository is a git repository. The Hub limits the number of requests, not the bytes
 (anonymous: 3,000 ``/resolve/`` requests per five minutes per IP address), and the Hub client spends at least one
 such request on every file. The op-latency data is about 4,400 files, so a cold download cannot finish inside one
-window. Git moves the same bytes in bulk:
+window. Git moves files in bulk:
 
-* one shallow fetch of the pinned commit brings every small file (JSON, YAML and the LFS pointers) in one pack;
+* one shallow fetch of the pinned commit brings all non-LFS files and LFS pointers, even for unselected paths;
 * ``git lfs fetch`` asks the Hub for download addresses 100 files at a time and reads the files from the CDN.
 
 :class:`GitTransport` implements :class:`~aisim_core.data.fetch.Transport` on top of that:
@@ -21,6 +21,8 @@ window. Git moves the same bytes in bulk:
   before it is installed. This module adds no trust in what git returns.
 * :meth:`GitTransport.prefetch` is the bulk step. A caller that is about to open many files names them first, so
   their LFS files arrive in a few batches. ``open_file`` still works without it, one file at a time.
+* Bounded plans read uncached metadata individually through the fallback before any pack transfer. Git alone
+  needs cached metadata or an already fetched commit because a shallow fetch includes unrelated blobs.
 * With a ``fallback`` transport, a git failure is reported once on standard error and every later call uses the
   fallback. Without one, the failure is a :class:`~aisim_core.data.fetch.TransferError`.
 
@@ -43,7 +45,17 @@ import weakref
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 
-from aisim_core.data.fetch import _CHUNK, _FULL_SHA, RevisionError, TransferError, Transport, _check_repo
+from aisim_core.data.fetch import (
+    _CHUNK,
+    _FULL_SHA,
+    _METADATA_CAP_BYTES,
+    DATASET_INDEX_PATH,
+    IntegrityError,
+    RevisionError,
+    TransferError,
+    Transport,
+    _check_repo,
+)
 
 try:
     import fcntl
@@ -201,8 +213,11 @@ class _Mirror:
             self.git("config", "lfs.storage", "lfs")
             self._ready = True
 
+    def has_commit(self, sha: str) -> bool:
+        return sha in self._commits
+
     def ensure_commit(self, sha: str) -> None:
-        """Fetch ``sha`` (one pack with every small file of that commit) unless it is already here."""
+        """Fetch ``sha`` (all its Git blobs, including LFS pointers) unless it is already here."""
         if sha in self._commits:
             return
         if not _FULL_SHA.fullmatch(sha):
@@ -341,9 +356,27 @@ class GitTransport:
             raise RevisionError(f"{repo}@{revision} is not a branch or tag git can resolve")
         return self._fallback.resolve_revision(repo, revision)
 
+    def _has_commit(self, repo: str, sha: str) -> bool:
+        with self._lock:
+            mirror = self._mirrors.get(repo)
+            return mirror is not None and mirror.has_commit(sha)
+
+    def metadata_transport(self, repo: str, sha: str) -> Transport:
+        """Read metadata without fetching unselected blobs before a budget decision."""
+        if self._failure is None and self._has_commit(repo, sha):
+            return self
+        if self._fallback is None:
+            raise TransferError(
+                "Git-only downloads with a byte limit (including automatic data loading) need cached metadata; "
+                "use AISIM_DATA_TRANSPORT=auto to read metadata before fetching the commit"
+            )
+        return self._fallback
+
     def file_size(self, repo: str, sha: str, path: str) -> int | None:
-        """Size of ``path`` at ``sha`` from the fetched commit, before any LFS transfer; ``None`` when unknown."""
+        """Probe an existing commit without fetching a pack or any LFS payloads."""
         if self._failure is None:
+            if not self._has_commit(repo, sha):
+                return None
             try:
                 blob = self._blob(repo, sha, path)
             except _UnsupportedPathError:
@@ -417,6 +450,9 @@ class GitTransport:
         pointer = _pointer(blob)
         if pointer is None:
             return blob
+        # The root catalog has no declared size. A cold size probe cannot see its pointer until the pack arrives.
+        if path == DATASET_INDEX_PATH and pointer[1] > _METADATA_CAP_BYTES:
+            raise IntegrityError(path, f"metadata is {pointer[1]} bytes, over the {_METADATA_CAP_BYTES}-byte cap")
         mirror = self._mirror(repo)
         if not mirror.has_object(*pointer):
             if not _INCLUDE_SAFE.fullmatch(path):
@@ -428,11 +464,12 @@ class GitTransport:
         """The commit a branch, tag or full ref names on the remote; ``None`` when it names none of them."""
         if not revision or any(c in revision for c in " \t\n\0~^:?*[\\"):
             return None
-        refs = (
-            (revision,)
-            if revision.startswith("refs/")
-            else (f"refs/heads/{revision}", f"refs/tags/{revision}^{{}}", f"refs/tags/{revision}")
-        )
+        if revision.startswith("refs/tags/"):
+            refs = (f"{revision}^{{}}", revision)
+        elif revision.startswith("refs/"):
+            refs = (revision,)
+        else:
+            refs = (f"refs/heads/{revision}", f"refs/tags/{revision}^{{}}", f"refs/tags/{revision}")
         out = _run(["git", "-c", "credential.helper=", "ls-remote", "--", self._url(repo), *refs], self._environment())
         found = dict(reversed(line.split("\t", 1)) for line in out.decode().splitlines() if "\t" in line)
         return next((found[ref] for ref in refs if _FULL_SHA.fullmatch(found.get(ref, ""))), None)

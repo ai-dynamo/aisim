@@ -18,6 +18,7 @@ import pytest
 from aisim_core.data import fetch as fetch_module
 from aisim_core.data import git_transport
 from aisim_core.data.fetch import (
+    BudgetExceededError,
     Cache,
     HfTransport,
     IntegrityError,
@@ -29,7 +30,7 @@ from aisim_core.data.fetch import (
 )
 from aisim_core.data.git_transport import GitTransport, git_available
 
-from .test_fetch import REPO, build_repo
+from .test_fetch import REPO, NoNetwork, build_repo
 
 pytestmark = [
     pytest.mark.unit,
@@ -48,7 +49,8 @@ _HELPER_ENV = {
 
 
 def _git(cwd: Path, *args: str) -> str:
-    env = {**os.environ, **_HELPER_ENV}
+    env = {name: value for name, value in os.environ.items() if name not in git_transport._REPOSITORY_ENV}
+    env.update(_HELPER_ENV)
     return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout.strip()
 
 
@@ -190,10 +192,13 @@ def test_concurrent_readers_get_the_right_bytes(hub):
     assert read == [FILES[path] for path in paths]
 
 
-def test_file_size_reads_the_commit_without_an_lfs_transfer(hub, commands):
+def test_file_size_never_fetches_a_commit(hub, commands):
     sha = hub.commit(FILES)
     transport = GitTransport(token=False, endpoint=hub.endpoint)
 
+    assert transport.file_size(REPO, sha, "catalog/dataset.json") is None
+    assert not commands
+    assert _read(transport, sha, "catalog/dataset.json") == FILES["catalog/dataset.json"]
     assert transport.file_size(REPO, sha, "data/a/one.parquet") == len(FILES["data/a/one.parquet"])
     assert transport.file_size(REPO, sha, "catalog/dataset.json") == len(FILES["catalog/dataset.json"])
     assert transport.file_size(REPO, sha, "no/such/file") is None
@@ -210,7 +215,9 @@ def test_resolve_revision_reads_branches_and_tags(hub):
     assert transport.resolve_revision(REPO, "main") == second
     assert transport.resolve_revision(REPO, "refs/heads/main") == second
     assert transport.resolve_revision(REPO, "v1") == first
+    assert transport.resolve_revision(REPO, "refs/tags/v1") == first
     assert transport.resolve_revision(REPO, "v2") == second  # the commit an annotated tag points at, not the tag object
+    assert transport.resolve_revision(REPO, "refs/tags/v2") == second
     with pytest.raises(RevisionError, match="not a branch or tag"):
         transport.resolve_revision(REPO, "no-such-branch")
 
@@ -270,13 +277,11 @@ def test_a_size_probe_reaches_the_fallback_once_git_has_failed(tmp_path, capsys)
 
     transport = GitTransport(token=False, fallback=Sized(files=FILES), endpoint=f"file://{tmp_path / 'nowhere'}")
 
-    # The planner asks for a size before it opens anything: the failure is reported here, not swallowed.
+    assert transport.file_size(REPO, "d" * 40, "catalog/dataset.json") is None
+    assert _read(transport, "d" * 40, "catalog/dataset.json") == FILES["catalog/dataset.json"]
     assert transport.file_size(REPO, "d" * 40, "catalog/dataset.json") == len(FILES["catalog/dataset.json"])
     assert transport.file_size(REPO, "d" * 40, "data/b/notes.yaml") == len(FILES["data/b/notes.yaml"])
     assert capsys.readouterr().err.count("git download failed") == 1
-
-    with pytest.raises(TransferError, match="git transfer failed"):
-        GitTransport(token=False, endpoint=f"file://{tmp_path / 'nowhere'}").file_size(REPO, "d" * 40, "x.json")
 
 
 @pytest.mark.parametrize("path", ["./catalog/dataset.json", "../outside.json", "catalog/two\nlines.json"])
@@ -379,6 +384,21 @@ def test_git_auth_honors_the_implicit_token_opt_out(hub, monkeypatch, mocker, di
         assert env["GIT_CONFIG_VALUE_0"] == f"Authorization: Basic {credential}"
 
 
+def test_fixture_ignores_git_variables_of_an_enclosing_repository(hub, tmp_path, monkeypatch):
+    original = hub.commit(FILES)
+    index = hub.work / ".git" / "hook-index"
+    with monkeypatch.context() as hook:
+        hook.setenv("GIT_DIR", str(hub.work / ".git"))
+        hook.setenv("GIT_WORK_TREE", str(hub.work))
+        hook.setenv("GIT_INDEX_FILE", str(index))
+        other = LocalHub(tmp_path / "other")
+        sha = other.commit({"note": b"other"})
+
+    assert _git(other.bare, "rev-parse", "refs/heads/main") == sha
+    assert _git(hub.work, "rev-parse", "HEAD") == original
+    assert not index.exists()
+
+
 def test_git_variables_of_an_enclosing_repository_are_not_passed_on(hub, monkeypatch):
     sha = hub.commit(FILES)
     monkeypatch.setenv("GIT_DIR", str(hub.work / ".git"))  # as inside a git hook
@@ -445,6 +465,114 @@ def _dataset(tmp_path):
     files = build_repo(tmp_path)
     ids = tuple(entry["configuration_id"] for entry in json.loads(files["catalog/fpm.json"])["entries"])
     return files, Selection(category="fpm", configuration_ids=ids)
+
+
+def test_auto_fetch_cli_downloads_from_git(hub, tmp_path, monkeypatch, capsys):
+    from aisim.main import main
+
+    files, selection = _dataset(tmp_path)
+    sha = hub.commit(files)
+    hub.tag("v2", annotated=True)
+    monkeypatch.setenv("AISIM_DATA_TRANSPORT", "auto")
+    monkeypatch.setenv("HF_ENDPOINT", hub.endpoint)
+    monkeypatch.setenv("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
+    monkeypatch.setattr(fetch_module, "HfTransport", NoNetwork)
+    monkeypatch.delenv("AISIM_DATA_OFFLINE", raising=False)
+    monkeypatch.delenv("AISIM_DATA_MAX_BYTES", raising=False)
+    cache = tmp_path / "cache"
+    args = ["data", "fetch", "--repo", REPO, "--revision", "refs/tags/v2", "--cache-dir", str(cache)]
+
+    assert main([*args, "--category", "fpm", "--configuration", ",".join(selection.configuration_ids)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["plan"]["revision"] == sha
+    assert Path(result["root"]) == Cache(cache).commit_root(REPO, sha)
+    assert {path: Path(local).read_bytes() for path, local in result["paths"].items()} == files
+
+
+def test_zero_budget_refuses_uncached_catalog_before_git_fetch(hub, tmp_path, commands):
+    files, selection = _dataset(tmp_path)
+    sha = hub.commit({**files, "unselected.bin": b"not stored in LFS"})
+    transport = GitTransport(token=False, endpoint=hub.endpoint)
+
+    with pytest.raises(BudgetExceededError) as refused:
+        fetch(selection, repo=REPO, revision=sha, transport=transport, cache=Cache(tmp_path / "cache"), max_bytes=0)
+
+    assert [file.path for file in refused.value.plan.files] == ["catalog/dataset.json"]
+    assert not any("fetch" in command for command in commands)
+
+
+def test_dry_run_cli_respects_zero_metadata_budget(hub, tmp_path, commands, monkeypatch, capsys):
+    from aisim.main import main
+
+    files, selection = _dataset(tmp_path)
+    sha = hub.commit(files)
+    monkeypatch.setenv("AISIM_DATA_TRANSPORT", "git")
+    monkeypatch.setenv("HF_ENDPOINT", hub.endpoint)
+    monkeypatch.setenv("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
+    monkeypatch.setenv("AISIM_DATA_MAX_BYTES", "0")
+    monkeypatch.delenv("AISIM_DATA_OFFLINE", raising=False)
+    args = ["data", "fetch", "--dry-run", "--repo", REPO, "--revision", sha, "--cache-dir", str(tmp_path / "cache")]
+
+    assert main([*args, "--category", "fpm", "--configuration", ",".join(selection.configuration_ids)]) == 1
+    error = json.loads(capsys.readouterr().err.splitlines()[-1])
+    assert error["error"] == "over-budget" and error["max_bytes"] == 0
+    assert not any("fetch" in command for command in commands)
+
+
+def test_unbounded_plan_checks_catalog_pointer_before_lfs_transfer(hub, tmp_path, commands):
+    files, selection = _dataset(tmp_path)
+    path = "catalog/dataset.json"
+    files[path] = (
+        "version https://git-lfs.github.com/spec/v1\n"
+        f"oid sha256:{'a' * 64}\nsize {fetch_module._METADATA_CAP_BYTES + 1}\n"
+    ).encode()
+    sha = hub.commit(files)
+    transport = GitTransport(token=False, endpoint=hub.endpoint)
+    with pytest.raises(IntegrityError, match="metadata"):
+        fetch_module.plan(selection, repo=REPO, revision=sha, transport=transport, cache=Cache(tmp_path / "cache"))
+    assert not _lfs_fetches(commands)
+
+
+@pytest.mark.parametrize("limit_kind", ["below_catalog", "below_total", "exact"])
+def test_bounded_plan_defers_git_until_accepted(hub, tmp_path, commands, limit_kind):
+    files, selection = _dataset(tmp_path)
+    sha = hub.commit({**files, "unselected.bin": b"not stored in LFS"})
+    metadata = {path: data for path, data in files.items() if not path.endswith(".parquet")}
+    fallback = Recorder(files=metadata)
+    transport = GitTransport(token=False, fallback=fallback, endpoint=hub.endpoint)
+    cache = Cache(tmp_path / "cache")
+    total = sum(map(len, files.values()))
+    kwargs = dict(repo=REPO, revision=sha, transport=transport, cache=cache)
+
+    if limit_kind == "exact":
+        result = fetch(selection, **kwargs, max_bytes=total)
+        assert {path: local.read_bytes() for path, local in result.paths.items()} == files
+        assert set(fallback.opened) == set(metadata)
+        assert len(_lfs_fetches(commands)) == 1
+        return
+
+    limit = 1 if limit_kind == "below_catalog" else total - 1
+    with pytest.raises(BudgetExceededError):
+        fetch(selection, **kwargs, max_bytes=limit)
+
+    assert not any("fetch" in command for command in commands)
+    assert not list(cache.root.rglob("*.parquet"))
+
+
+def test_bounded_git_only_requires_cached_metadata(hub, tmp_path, commands):
+    files, selection = _dataset(tmp_path)
+    sha = hub.commit(files)
+    cache = Cache(tmp_path / "cache")
+    transport = GitTransport(token=False, endpoint=hub.endpoint)
+    kwargs = dict(repo=REPO, revision=sha, cache=cache, max_bytes=sum(map(len, files.values())))
+    with pytest.raises(TransferError, match="metadata"):
+        fetch(selection, **kwargs, transport=transport)
+    assert not commands
+
+    fetch_module.plan(selection, **kwargs, transport=Recorder(files=files))
+    result = fetch(selection, **kwargs, transport=transport)
+    assert {path: local.read_bytes() for path, local in result.paths.items()} == files
+    assert len(_lfs_fetches(commands)) == 1
 
 
 def test_fetch_plans_downloads_and_verifies_through_git(hub, tmp_path, commands):

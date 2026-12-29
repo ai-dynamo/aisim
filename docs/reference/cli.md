@@ -55,14 +55,23 @@ planning downloads as well as the artifacts.
 
 <a id="download-transport"></a>
 
-Dataset files are downloaded with `git` and `git-lfs` when both commands are installed. One fetch brings every small
-file of the pinned commit and the Parquet files come in bulk, one rate-limited request per 100 files, so a first
+Dataset files are downloaded with `git` and `git-lfs` when both commands are installed. One fetch brings the pinned
+commit and the LFS files come in bulk, one rate-limited request per 100 files, so a first
 download of the whole op-latency database stays far below the anonymous Hugging Face rate limit. Without the two
 commands, or when git fails, AISim says so on stderr and uses the Hugging Face Hub client, which sends requests for
 every file. `AISIM_DATA_TRANSPORT` chooses: `auto` (default), `git` (fail instead of falling back) or `hub`. Every
 file is checked against the dataset's recorded size and SHA-256 with either one, and the cache is the same. While a
 git download runs, the temporary directory (`TMPDIR`) holds a second copy of the files; it is removed when the
 download ends.
+
+For byte-limited downloads, `auto` reads uncached metadata individually through the Hub client before fetching
+a Git pack. This costs additional Hub requests for catalogs and manifests. `aisim data fetch` has a limit only
+when `AISIM_DATA_MAX_BYTES` is set, but automatic data loading and validation default to 256 MiB.
+With a limit, Git-only mode needs the metadata already cached or the commit already fetched; it never switches to
+the Hub. For a cold cache, use `auto` or prepopulate the cache with an explicit Git download without a limit.
+The limit counts uncached metadata and selected artifacts, not network traffic or temporary disk space. Once a
+plan is accepted, or during planning without a limit (including `--dry-run`), Git can fetch all non-LFS files
+and LFS pointers in the commit. Use `AISIM_DATA_TRANSPORT=hub` to avoid the pack.
 
 Both transports use `HF_TOKEN` or the login saved by `hf auth login`. A read-only token raises the Hub's request
 limits; set it in the environment for authenticated downloads. Git also reduces the request count for users
@@ -77,9 +86,9 @@ or saved login exists. Python callers can still opt into authentication with an 
 | `--configuration ID` | Select by configuration ID; repeat or comma-separate for several. |
 | `--purpose` | `prediction` (default) selects the data a predictor reads (`op-latency` and `fpm` only); `full-evidence` applies no purpose filter. `validation` and `results` are reserved and exit `2` as unsupported. |
 | `--repo` | Hugging Face dataset repository, `owner/name`. Default: `$AISIM_DATASET`, then the saved `init` config, then `ai-dynamo/aisim-data`. |
-| `--revision` | Branch, tag or commit SHA. Default: `$AISIM_DATASET`, then the saved `init` config, then the revision shipped with the package (`aisim_core/data/op_latency_pin.json`; `main` while the package ships no pin). A ref resolves once to a full SHA, reported as `plan.revision`; the cache is keyed by that SHA. |
+| `--revision` | Branch, tag or commit SHA. The Git transport also accepts `refs/heads/...` and `refs/tags/...`. Default: `$AISIM_DATASET`, then the saved `init` config, then the revision shipped with the package (`aisim_core/data/op_latency_pin.json`; `main` while the package ships no pin). A ref resolves once to a full commit SHA, reported as `plan.revision`; the cache is keyed by that SHA. |
 | `--cache-dir` | Cache root. Defaults to `$AISIM_DATA_CACHE`, then the user cache directory. |
-| `--dry-run` | Print the plan (`files`, `total_bytes`, `uncached_bytes`) and download no artifacts. The small catalog and manifest files needed to expand the plan are still cached. |
+| `--dry-run` | Print the plan (`files`, `total_bytes`, `uncached_bytes`). Only the metadata needed to expand the plan enters the cache. Git may still fetch a temporary [pack](#download-transport). |
 | `--offline` | Make no network requests. A missing file fails with `offline-missing` and the list of files; with `--dry-run` the list is reported in `missing` and the exit status is `0`. A non-SHA revision cannot be resolved offline. |
 | `--no-limit` | Ignore `AISIM_DATA_MAX_BYTES` for this download. |
 | `--refresh` | `model-config` only: resolve the model's branch again instead of reusing the commit recorded in the cache. |

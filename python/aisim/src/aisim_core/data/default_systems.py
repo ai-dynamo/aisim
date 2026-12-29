@@ -43,12 +43,16 @@ from aisim_core.data.fetch import (
     BudgetExceededError,
     Cache,
     DataFetchError,
+    FetchPlan,
     OfflineMissingError,
     PlannedFile,
     RevisionError,
     Selection,
     SelectionError,
+    TransferError,
     Transport,
+    _metadata_transport,
+    _ref,
     fetch,
     load_category_index,
     plan,
@@ -207,7 +211,10 @@ def _ensure_tree(
             return _fetch_all(repo, revision, cache, offline=False, max_bytes=max_bytes, transport=transport)
     except BudgetExceededError as exc:
         raise DataTooLargeError(
-            exc.plan.uncached_bytes, max_bytes, f"aisim data fetch --category op-latency --repo {repo}"
+            exc.plan.metadata_bytes + exc.plan.uncached_bytes,
+            max_bytes,
+            f"aisim data fetch --category op-latency --repo {repo}",
+            already_downloaded=exc.plan.metadata_bytes,
         ) from exc
     except (DataFetchError, SelectionError, OSError) as exc:
         raise MissingDataError(f"cannot obtain op-latency data {where}: {exc}", source=where) from exc
@@ -237,33 +244,54 @@ def _fetch_all(
     repo: str, revision: str, cache: Cache, *, offline: bool, max_bytes: int, transport: Transport | None
 ) -> tuple[Path, str]:
     sha = resolve_revision(transport, repo, revision, offline=offline)
-    _, index, _dataset = load_category_index(
-        "op-latency", repo=repo, revision=sha, transport=transport, cache=cache, offline=offline
+    common = {"repo": repo, "revision": sha, "transport": transport, "cache": cache}
+    accounting = FetchPlan(repo=repo, revision=sha, requested_revision=revision, offline=offline)
+    _, index, dataset = load_category_index(
+        "op-latency", **common, offline=offline, max_bytes=max_bytes, _accounting=accounting
     )
     selections = [
         Selection(category="op-latency", hardware=hardware)
         for hardware in sorted({e.identity.hardware for e in index.entries})
     ]
-    common = {"repo": repo, "revision": sha, "transport": transport, "cache": cache}
     if not offline:
-        # Thousands of small files: plan every hardware, enforce one budget, then download concurrently.
+        # Reserve disjoint manifest allowances before starting workers. The catalog and index are already paid for.
+        allowances = {sel.hardware: 0 for sel in selections}
+        roots = {name: ref.root for name, ref in dataset.categories.items()}
+        for entry in index.entries:
+            ref = _ref(entry.manifest, "manifest", roots)
+            if not cache.valid(repo, sha, ref.path, ref):
+                allowances[entry.identity.hardware] += entry.manifest.bytes
+                accounting.files.append(ref)
+        if accounting.metadata_bytes + accounting.uncached_bytes > max_bytes:
+            raise BudgetExceededError(accounting, max_bytes)
+
         with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
-            plans = list(pool.map(lambda sel: plan(sel, **common), selections))
-            todo = {f.path: f for p in plans for f in p.uncached}
-            if sum(f.bytes or 0 for f in todo.values()) > max_bytes:
-                raise BudgetExceededError(plans[0], max_bytes)
-            # A bulk transport (git) brings every file below in a few requests instead of one or more per file.
-            lookups = [path for path in _LOOKUP_FILES if not cache.valid(repo, sha, path, None)]
-            prefetch(transport, repo, sha, [*todo, *lookups])
-            list(pool.map(lambda f: _download(transport, cache, repo, sha, f), todo.values()))
+            plans = list(pool.map(lambda sel: plan(sel, **common, max_bytes=allowances[sel.hardware]), selections))
+            accounting.metadata_bytes += sum(p.metadata_bytes for p in plans)
+            # Shared support files (including the two lookups) occur once in each hardware plan.
+            files = {f.path: f for p in plans for f in p.files}
+            for path in _LOOKUP_FILES:
+                if path in files:
+                    continue
+                if "support" in index.model_fields_set:
+                    raise SelectionError(f"op-latency index lacks required lookup support: {path}")
+                if cache.valid(repo, sha, path, None):
+                    continue
+                # Legacy indexes omit support. Never fetch an unpriced lookup after accepting the plan.
+                probe = getattr(_metadata_transport(transport, repo, sha), "file_size", None)
+                size = probe(repo, sha, path) if probe is not None else None
+                if not isinstance(size, int) or size < 0:
+                    raise TransferError(f"cannot determine the size of unindexed lookup {path}")
+                files[path] = PlannedFile(path, size, None, "artifact", False)
+            accounting.files = list(files.values())
+            if accounting.metadata_bytes + accounting.uncached_bytes > max_bytes:
+                raise BudgetExceededError(accounting, max_bytes)
+            todo = accounting.uncached
+            prefetch(transport, repo, sha, [f.path for f in todo])
+            list(pool.map(lambda f: _download(transport, cache, repo, sha, f), todo))
     for selection in selections:  # verifies every cached file again; offline, so no transfer can happen here
         fetch(selection, repo=repo, revision=sha, transport=None, cache=cache, offline=True)
     for path in _LOOKUP_FILES:
-        if cache.valid(repo, sha, path, None):
-            continue
-        if offline or transport is None:
+        if not cache.valid(repo, sha, path, None):
             raise OfflineMissingError([path])
-        cache.store(
-            repo, sha, path, transport.open_file(repo, sha, path), PlannedFile(path, None, None, "catalog", False)
-        )
     return cache.commit_root(repo, sha), sha

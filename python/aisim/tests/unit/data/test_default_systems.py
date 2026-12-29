@@ -12,7 +12,9 @@ from pathlib import Path
 import pytest
 
 from aisim_core.data import default_systems as ds
-from aisim_core.data.ensure import MissingDataError
+from aisim_core.data.ensure import DataTooLargeError, MissingDataError
+
+from .test_op_tree import _support_declaration
 
 pytestmark = pytest.mark.unit
 
@@ -36,6 +38,21 @@ class DirTransport:
     def open_file(self, repo, sha, path):
         self.opened.append(path)
         yield (self.root / path).read_bytes()
+
+
+class BulkTransport(DirTransport):
+    """Only the metadata reader can open a file without fetching a pack."""
+
+    def __init__(self, root):
+        super().__init__(root)
+        self.metadata = DirTransport(root)
+        self.prefetched = []
+
+    def metadata_transport(self, repo, sha):
+        return self.metadata
+
+    def prefetch(self, repo, sha, paths):
+        self.prefetched.extend(paths)
 
 
 @pytest.fixture
@@ -62,6 +79,77 @@ def test_pin_file_names_a_full_commit_sha():
     pin = json.loads(ds.PIN_FILE.read_text())
     assert pin["repo_id"] == "ai-dynamo/aisim-data"
     assert re.fullmatch(r"[0-9a-f]{40}", pin["revision"])
+
+
+def test_cold_git_only_automatic_download_explains_metadata_requirement(tmp_path):
+    from aisim_core.data.git_transport import GitTransport
+
+    transport = GitTransport(token=False, endpoint=tmp_path.as_uri())
+    with pytest.raises(MissingDataError, match="automatic data loading.*cached metadata.*AISIM_DATA_TRANSPORT=auto"):
+        ds._ensure_tree("o/n", SHA, ds.Cache(tmp_path / "cache"), False, ds.DEFAULT_MAX_BYTES, transport)
+    assert not transport._mirrors
+
+
+def test_default_download_shares_one_budget_across_hardware_and_lookups(tree, tmp_path):
+    shutil.copytree(tree / "data/h200_sxm/gemm/vllm/1.0", tree / "data/l4/gemm/vllm/1.0")
+    root = tmp_path / "published"
+    _build(tree, root)
+    reference = DirTransport(root)
+    ds._ensure_tree("o/n", SHA, ds.Cache(tmp_path / "reference"), False, ds.DEFAULT_MAX_BYTES, reference)
+    total = sum((root / path).stat().st_size for path in set(reference.opened))
+    metadata = {path for path in reference.opened if path.startswith("catalog/") or path.endswith("/manifest.json")}
+    metadata_bytes = sum((root / path).stat().st_size for path in metadata)
+
+    for limit in (0, metadata_bytes - 1, total - 1):
+        transport = BulkTransport(root)
+        with pytest.raises(DataTooLargeError) as exc:
+            ds._ensure_tree("o/n", SHA, ds.Cache(tmp_path / str(limit)), False, limit, transport)
+        assert not transport.prefetched and not transport.opened
+        assert sum((root / path).stat().st_size for path in transport.metadata.opened) <= limit
+        if limit == total - 1:
+            assert exc.value.uncached_bytes == total
+
+    retry = BulkTransport(root)
+    ds._ensure_tree("o/n", SHA, ds.Cache(tmp_path / str(total - 1)), False, total - metadata_bytes, retry)
+    assert not retry.metadata.opened
+    transport = BulkTransport(root)
+    cache = ds.Cache(tmp_path / "exact")
+    ds._ensure_tree("o/n", SHA, cache, False, total, transport)
+    assert set(transport.metadata.opened) == metadata
+    assert sorted(transport.prefetched) == sorted(set(reference.opened) - metadata)
+    assert all(transport.opened.count(path) == 1 for path in ds._LOOKUP_FILES)
+    warm = BulkTransport(root)
+    ds._ensure_tree("o/n", SHA, cache, False, 0, warm)
+    assert not warm.metadata.opened and not warm.prefetched and not warm.opened
+
+
+def test_legacy_lookups_are_sized_before_prefetch(published, tmp_path):
+    _support_declaration(published, lambda index: index.pop("support"))
+    transport = BulkTransport(published)
+    cache = ds.Cache(tmp_path / "legacy")
+    with pytest.raises(MissingDataError, match="cannot determine the size"):
+        ds._ensure_tree("o/n", SHA, cache, False, ds.DEFAULT_MAX_BYTES, transport)
+    assert not transport.prefetched and not transport.opened
+    transport.metadata.file_size = lambda repo, sha, path: (published / path).stat().st_size
+    ds._ensure_tree("o/n", SHA, cache, False, ds.DEFAULT_MAX_BYTES, transport)
+    for path in ds._LOOKUP_FILES:
+        cache.discard("o/n", SHA, path)
+    total = sum((published / path).stat().st_size for path in ds._LOOKUP_FILES)
+    transport.opened.clear()
+    transport.prefetched.clear()
+    with pytest.raises(DataTooLargeError):
+        ds._ensure_tree("o/n", SHA, cache, False, total - 1, transport)
+    assert not transport.prefetched and not transport.opened
+    ds._ensure_tree("o/n", SHA, cache, False, total, transport)
+    assert sorted(transport.prefetched) == sorted(ds._LOOKUP_FILES)
+
+
+def test_incomplete_support_is_not_a_legacy_index(published, tmp_path):
+    _support_declaration(published, lambda index: index.update(support=[]))
+    transport = BulkTransport(published)
+    with pytest.raises(MissingDataError, match="required lookup support"):
+        ds._ensure_tree("o/n", SHA, ds.Cache(tmp_path / "broken"), False, ds.DEFAULT_MAX_BYTES, transport)
+    assert not transport.prefetched and not transport.opened
 
 
 def test_composes_root_from_the_pinned_revision_and_reuses_it(published, monkeypatch):

@@ -69,8 +69,8 @@ def _add_fetch_args(parser: Any) -> None:
         "--dry-run",
         action="store_true",
         help=(
-            "print the plan; downloads only the small catalog and manifest files. With --category model-config it "
-            "opens no connection and reports uncached models as to-fetch"
+            "print the plan and cache only metadata; Git may fetch non-LFS files and LFS pointers into temporary "
+            "storage. With --category model-config it opens no connection and reports uncached models as to-fetch"
         ),
     )
     parser.add_argument("--offline", action="store_true", help="make no network requests")

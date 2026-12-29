@@ -74,6 +74,9 @@ class _AliasTransport:
         probe = getattr(self.transport, "file_size", None)
         return None if probe is None else probe(repo, sha, self.reference.path(path))
 
+    def metadata_transport(self, repo, sha):
+        return _AliasTransport(_metadata_transport(self.transport, repo, sha), self.reference)
+
     def prefetch(self, repo, sha, paths):
         prefetch(self.transport, repo, sha, [self.reference.path(path) for path in paths])
 
@@ -176,11 +179,19 @@ class Transport(Protocol):
 
         A transport that cannot stop an oversized transfer while receiving it (it finishes the whole download before
         yielding) may also offer ``file_size(repo, sha, path) -> int | None``: the planner asks it for the size of a
-        file that declares none, before any transfer starts.
+        file that declares none before calling ``open_file``. The probe must not fetch unrelated files.
+
+        Bulk transports that cannot read a single file in isolation supply ``metadata_transport(repo, sha)``
+        for bounded planning. Only the original transport is used for the accepted artifact selection.
 
         A transport that can move many files at once may offer ``prefetch(repo, sha, paths) -> None``. A caller
         about to open several files names them through :func:`prefetch` first; ``open_file`` must work without it.
         """
+
+
+def _metadata_transport(transport: Transport, repo: str, sha: str) -> Transport:
+    hook = getattr(transport, "metadata_transport", None)
+    return transport if hook is None else hook(repo, sha)
 
 
 def prefetch(transport: Transport | None, repo: str, sha: str, paths: Iterable[str]) -> None:
@@ -617,17 +628,22 @@ class _Planner:
         # download before yielding (Hugging Face) can only be checked once its bytes arrive.
         limit = ref.bytes if ref.bytes is not None else _METADATA_CAP_BYTES
         size = ref.bytes
-        if size is None and (probe := getattr(self.transport, "file_size", None)) is not None:
-            # No declared size, and a transport that cannot be stopped mid-transfer: ask for it before any byte moves.
+        transport = self.transport
+        if self.budget is not None:
+            if plan.metadata_bytes + (size or 1) > self.budget:
+                self._add(ref)
+                raise BudgetExceededError(plan, self.budget)
+            transport = _metadata_transport(transport, plan.repo, plan.revision)
+        if size is None and (probe := getattr(transport, "file_size", None)) is not None:
             size = probe(plan.repo, plan.revision, ref.path)
             if size is not None and size > _METADATA_CAP_BYTES:
                 raise IntegrityError(ref.path, f"metadata is {size} bytes, over the {_METADATA_CAP_BYTES}-byte cap")
-        if self.budget is not None and plan.metadata_bytes + (size or 1) > self.budget:
-            self._add(ref)
-            raise BudgetExceededError(plan, self.budget)
+            if self.budget is not None and size is not None and plan.metadata_bytes + size > self.budget:
+                self._add(ref)
+                raise BudgetExceededError(plan, self.budget)
         chunks: list[bytes] = []
         received = 0
-        for chunk in self.transport.open_file(plan.repo, plan.revision, ref.path):
+        for chunk in transport.open_file(plan.repo, plan.revision, ref.path):
             received += len(chunk)
             if received > limit:
                 raise IntegrityError(ref.path, f"metadata transfer exceeds {limit} bytes")
@@ -658,9 +674,9 @@ def plan(
 ) -> FetchPlan:
     """List the files a selection needs: catalog, index, manifests and artifacts.
 
-    ``revision`` is resolved to a SHA once. Online, small metadata files are
-    downloaded to expand the dependency closure; artifacts are never downloaded
-    here. Offline, nothing is downloaded and absent files go in ``missing``.
+    ``revision`` is resolved to a SHA once. Online, planning caches only metadata.
+    Without a byte limit, Git may also fetch unselected non-LFS blobs into its temporary repository.
+    Offline, nothing is downloaded and absent files go in ``missing``.
     """
     selection.validate()
     repo, revision, transport = _resolve_source(repo, revision, transport, selection.category)
@@ -736,9 +752,10 @@ def fetch(
 ) -> FetchResult:
     """Resolve once, plan, enforce the budget, then download and verify.
 
-    ``max_bytes`` bounds the bytes still to download (cached files cost
-    nothing); a larger plan raises :class:`BudgetExceededError` before any
-    artifact transfer unless ``allow_over_budget`` is set. Offline with any
+    ``max_bytes`` counts uncached metadata and selected artifacts, not network
+    traffic. Unless ``allow_over_budget`` is set, an oversized plan raises
+    :class:`BudgetExceededError` before any artifact transfer. A bounded plan
+    reads metadata individually before starting a bulk Git fetch. Offline with any
     file missing raises :class:`OfflineMissingError` listing every such file.
     ``pinned_sha`` is a commit an earlier plan already resolved for ``revision``: it is used instead of resolving
     the revision again, while ``repo`` and ``revision`` still select the source, so a retired repository's alias and

@@ -87,6 +87,29 @@ def _successor_files(files):
     return files
 
 
+def test_bounded_successor_alias_maps_both_metadata_and_artifacts(tmp_path):
+    files = _successor_files(build_repo(tmp_path))
+    metadata = FakeTransport(files)
+
+    class Bulk(FakeTransport):
+        def metadata_transport(self, repo, sha):
+            assert (repo, sha) == (PUBLIC_REPO, SHA)
+            return metadata
+
+    bulk = Bulk(files)
+    result = fetch(
+        SEL,
+        repo=RETIRED_FPM_REPO,
+        revision="main",
+        transport=bulk,
+        cache=Cache(tmp_path / "cache"),
+        max_bytes=sum(map(len, files.values())),
+    )
+    assert "data/fpm/m1/manifest.json" in metadata.opened
+    assert bulk.opened == ["data/fpm/m1/data.parquet"]
+    assert "data/m1/data.parquet" in result.paths
+
+
 def test_successor_alias_maps_only_transport_paths_and_preserves_logical_keys(tmp_path):
     files = _successor_files(build_repo(tmp_path))
     cache = Cache(tmp_path / "cache")
