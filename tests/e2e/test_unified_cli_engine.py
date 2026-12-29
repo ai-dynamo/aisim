@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import csv
 import json
 import os
 import subprocess
@@ -21,6 +22,7 @@ from aisim.compiler import prediction_to_replay_spec
 from aisim.config.cli import CorePredictionConfig, CoreRecommendationConfig
 from aisim.sweeper import SweepResult
 from aisim.sweeper.result import CandidateStatus
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS
 
 pytestmark = [
     pytest.mark.integration,
@@ -384,6 +386,52 @@ def test_config_formats_reach_native_recommend_and_predict(tmp_path: Path, suffi
     assert json.loads(result.stdout)["completed_requests"] == 2
 
 
+def test_recommended_draft_depths_round_trip_through_predict(tmp_path: Path) -> None:
+    raw = yaml.safe_load((_REPO_ROOT / "examples/cli/dynamo-deployment-recommend.yaml").read_text())
+    accepted = {2: 1.2, MAX_DRAFT_TOKENS: 6.0}
+    raw["engine"].update(nextn={"choices": [0, *accepted]}, nextn_accepted=accepted)
+    parallelism = raw["engine"]["workers"]["aggregated"]["parallelism"]
+    parallelism["preset"] = parallelism["preset"][:1]
+    raw["optimization"]["constraints"] = {"max_candidate_gpus": 1}
+    raw["optimizer"]["max_trials"] = 12
+    # A JSON object has string keys, so this file also checks they are read as depths.
+    config = tmp_path / "depth.json"
+    config.write_text(json.dumps(raw))
+    output = tmp_path / "recommend"
+    _run_cli("recommend", "--stack", "engine", "--config", str(config), "--output-dir", str(output), "--format", "json")
+
+    result = SweepResult.from_json((output / "recommendation.json").read_text())
+    by_depth = {candidate.config["aic_nextn"] or 0: candidate for candidate in result.candidates}
+    assert result.counts.feasible == len(result.candidates) == len(by_depth) == 3
+    assert {depth: candidate.config["nextn_accepted"] for depth, candidate in by_depth.items()} == {0: None, **accepted}
+    # Each candidate is priced at its own depth, not at the deepest one of the domain.
+    assert len({candidate.metrics["mean_tpot_ms"] for candidate in result.candidates}) == 3
+
+    recommendation_paths = sorted((output / "recommendations").glob("*.yaml"))
+    assert len(recommendation_paths) == 3
+    for recommendation_path in recommendation_paths:
+        recommended = yaml.safe_load(recommendation_path.read_text(encoding="utf-8"))
+        _assert_concrete(recommended)
+        depth = recommended["engine"].get("nextn", 0)
+        candidate = by_depth.pop(depth)
+        assert recommended["engine"].get("nextn_accepted") == candidate.config["nextn_accepted"]
+        prediction = _run_cli(
+            "predict",
+            "--stack",
+            "engine",
+            "--config",
+            str(recommendation_path),
+            "--output-dir",
+            str(tmp_path / f"predict-{depth}"),
+            "--format",
+            "json",
+        )
+        metrics = json.loads(prediction.stdout)
+        assert metrics["completed_requests"] == 40
+        for key in ("mean_ttft_ms", "mean_tpot_ms", "output_throughput_tok_s"):
+            assert metrics[key] == pytest.approx(candidate.metrics[key])
+
+
 @pytest.mark.parametrize("backend", ["vllm", "sglang"])
 @pytest.mark.parametrize("trace", ["weka-two-plays.jsonl", "weka-relative.json"])
 def test_agentx_replay_cli_matches_public_python(backend: str, trace: str, tmp_path: Path) -> None:
@@ -735,6 +783,61 @@ def test_agentic_snapshot_prediction_and_recommendation_keep_identical_evidence(
     assert recommended["traffic"]["load"].get("agentic_warmup", False) is warmup
 
 
+@pytest.mark.parametrize("snapshot", [False, True], ids=["finite", "snapshot"])
+def test_recommend_per_rank_agentic_lane_counts_round_trip(tmp_path: Path, snapshot: bool) -> None:
+    fixture = _REPO_ROOT / _CONFIG_ROOT / "predict/engine/12-trace-weka-jsonl-agentic-lane.yaml"
+    config = yaml.safe_load(fixture.read_text())
+    config["traffic"]["load"]["agentic_lanes"] = {"per_attention_rank": {"choices": [1, 2]}}
+    if snapshot:
+        config["traffic"]["load"]["agentic_snapshot"] = {"seed": 42}
+    worker = config["engine"]["workers"]["aggregated"]
+    worker["parallelism"].update(preset=False, replicas={"choices": [1, 2]})
+    worker["kv_cache"].update(block_size=2, capacity={"type": "fixed", "blocks": 2048})
+    config["optimization"] = {"target": "throughput", "constraints": {"max_candidate_gpus": 2}}
+    config["optimizer"] = {"algorithm": "random", "max_trials": 4, "parallelism": 1, "seed": 11}
+    source = tmp_path / "recommend.yaml"
+    source.write_text(yaml.safe_dump(config))
+    output = tmp_path / "recommendation"
+    _run_cli("recommend", "--stack", "engine", "--config", str(source), "--output-dir", str(output))
+    candidates = json.loads((output / "recommendation.json").read_text())["candidates"]
+    with (output / "recommendation.csv").open(newline="") as csv_file:
+        csv_configs = {row["candidate_id"]: json.loads(row["config_json"]) for row in csv.DictReader(csv_file)}
+    expected = {(1, 1): 1, (1, 2): 2, (2, 1): 2, (2, 2): 4}
+    completed = {}
+    for candidate in candidates:
+        assert candidate["status"] == "feasible", candidate.get("reason")
+        sample = candidate["config"]
+        assert csv_configs[candidate["candidate_id"]] == sample
+        key = (sample["replicas"], sample["agentic_lanes_per_rank"])
+        assert sample["agentic_lane_ranks"] == sample["replicas"]
+        assert sample["agentic_lanes"] == candidate["provenance"]["workload"]["agentic_lanes"] == expected[key]
+        if snapshot:
+            assert len(candidate["provenance"]["runner_metadata"]["agentic_snapshots"]) == expected[key]
+        completed[key] = candidate["metrics"]["completed_requests"]
+    assert completed.keys() == expected.keys()
+
+    saved_paths = sorted((output / "recommendations").glob("*.yaml"))
+    saved_keys = set()
+    for path in saved_paths:
+        prediction = CorePredictionConfig.from_yaml(path)
+        replicas = prediction.engine.workers.aggregated.parallelism.replicas
+        load = prediction.traffic.load
+        key = (replicas, load.agentic_lanes_per_rank)
+        saved_keys.add(key)
+        assert load.agentic_lanes == expected[key]
+        prediction_output = tmp_path / f"prediction-{path.stem}"
+        _run_cli("predict", "--stack", "engine", "--config", str(path), "--output-dir", str(prediction_output))
+        report = json.loads((prediction_output / "prediction.json").read_text())
+        assert report["agentic_lanes"] == expected[key]
+        if snapshot:
+            assert len(report["agentic_snapshots"]) == expected[key]
+        else:
+            # The finite fixture contains two plays, even for the four-lane candidate.
+            assert len(report["agentic_play_outcomes"]) == 2
+        assert report["completed_requests"] == completed[key]
+    assert saved_keys == expected.keys()
+
+
 @pytest.mark.parametrize("target", ["throughput", "ttft", "e2e_latency", "pareto"])
 @pytest.mark.parametrize("output_format", ["json", "table"])
 def test_agentic_warmup_rejection_exports_evidence_without_ranking(
@@ -807,6 +910,7 @@ def test_agentic_warmup_rejection_exports_evidence_without_ranking(
         "json",
         expected_returncode=1,
     )
+    assert json.loads(recommended.stdout) == []
     assert "no feasible candidate found" in recommended.stderr
     result = json.loads((recommendation_output / "recommendation.json").read_text())
     [candidate] = result["candidates"]

@@ -11,6 +11,7 @@ use super::{EstimatorConfig, ForwardPassWorkerType};
 use crate::common::enums::{
     DatabaseMode, EncoderParallel, PrefillCudaGraphBackend, TransferPolicy,
 };
+use crate::perfmodel::config::MAX_DRAFT_TOKENS;
 use crate::{AfdPoolRole, AfdRoutingLocation, AicError, BackendKind};
 
 const fn one() -> u32 {
@@ -316,10 +317,12 @@ impl ForwardPassSpeculationConfig {
         }
         self.params["num_speculative_tokens"]
             .as_u64()
-            .filter(|depth| (1..=5).contains(depth))
+            .filter(|depth| (1..=u64::from(MAX_DRAFT_TOKENS)).contains(depth))
             .map(|depth| depth as u32)
             .ok_or_else(|| {
-                invalid_config("ngram num_speculative_tokens must be an integer in 1..=5")
+                invalid_config(format!(
+                    "ngram num_speculative_tokens must be an integer in 1..={MAX_DRAFT_TOKENS}"
+                ))
             })
     }
 }
@@ -1229,8 +1232,10 @@ impl ForwardPassPerfModelConfig {
                 ));
             }
         }
-        if self.nextn > 5 {
-            return Err(invalid_config("nextn must be in 0..=5"));
+        if self.nextn > MAX_DRAFT_TOKENS {
+            return Err(invalid_config(format!(
+                "nextn must be in 0..={MAX_DRAFT_TOKENS}"
+            )));
         }
         if let Some(speculation) = &self.speculation {
             if self.nextn != 0 {
@@ -2522,7 +2527,7 @@ mod tests {
         cfg.backend = BackendKind::Sglang;
         assert!(cfg.validate().is_err());
         cfg.backend = BackendKind::Vllm;
-        for depth in [0, 6] {
+        for depth in [0, MAX_DRAFT_TOKENS + 1] {
             cfg.speculation = Some(
                 serde_json::from_value(serde_json::json!({
                     "kind": "ngram", "params": {"num_speculative_tokens": depth}

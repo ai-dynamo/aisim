@@ -17,6 +17,7 @@ from aisim.sweeper.model_hw import NoViableParallelConfig
 from aisim.sweeper.parallel_enum import ParallelShape
 from aisim.sweeper.result import CandidateStatus
 from aisim.sweeper.search_space import enumerate_branches
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS
 
 pytestmark = [pytest.mark.unit, pytest.mark.pre_merge, pytest.mark.gpu_0]
 
@@ -291,6 +292,14 @@ def test_state_cache_mtp_search_requires_absolute_load():
         CoreRecommendationConfig.model_validate(raw)
 
 
+@pytest.mark.parametrize("depth", [7, MAX_DRAFT_TOKENS])
+def test_mtp_search_supports_the_shared_draft_depth_limit(depth):
+    sweep = MtpDepthSearch(kind="mtp", depth={"choices": [0, depth]}, acceptance_rates=[1.0] * depth)
+    selected = sweep.at_depth(depth)
+    assert selected.num_speculative_tokens == depth
+    assert selected.expected_accepted_tokens == depth
+
+
 def test_depth_curve_is_conditional_and_excludes_bonus():
     sweep = MtpDepthSearch(kind="mtp", depth={"choices": [0, 1, 3]}, acceptance_rates=[0.5, 0.5, 0.25])
     assert sweep.at_depth(0) is None
@@ -300,7 +309,9 @@ def test_depth_curve_is_conditional_and_excludes_bonus():
     with pytest.raises(ValidationError, match="largest MTP depth"):
         MtpDepthSearch(kind="mtp", depth={"choices": [0, 3]}, acceptance_rates=[1])
     with pytest.raises(ValidationError):
-        MtpDepthSearch(kind="mtp", depth={"choices": [8]}, acceptance_rates=[1] * 8)
+        MtpDepthSearch(
+            kind="mtp", depth={"choices": [MAX_DRAFT_TOKENS + 1]}, acceptance_rates=[1] * (MAX_DRAFT_TOKENS + 1)
+        )
 
 
 @pytest.mark.parametrize(

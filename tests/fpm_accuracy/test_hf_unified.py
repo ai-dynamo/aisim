@@ -25,13 +25,13 @@ from tests.fpm_accuracy.test_hf_dataset import CONFIGURATION_PATH, REVISION, SNA
 REPO = "ai-dynamo/aisim-data"
 
 
-def _legacy_and_unified(tmp_path: Path, edit=None) -> tuple[Path, Path]:
+def _legacy_and_unified(tmp_path: Path, edit=None, *, truth_name="truth.jsonl") -> tuple[Path, Path]:
     legacy = tmp_path / "legacy"
     content = f"{json.dumps(_fpm_payload())}\n".encode()
     _build_dataset(
         legacy,
         protocol_id="forward-pass-measurement-v1",
-        files=[("truth", "truth.jsonl", content)],
+        files=[("truth", truth_name, content)],
     )
     (legacy / "catalog/fpm.json").write_text(
         json.dumps(
@@ -115,15 +115,175 @@ def _refresh_index_hashes(unified: Path) -> None:
     dataset_path.write_text(json.dumps(dataset))
 
 
-@pytest.mark.parametrize("conflict", [False, True])
-def test_envelope_and_leaf_must_agree_on_the_library_digest(tmp_path: Path, conflict: bool) -> None:
+@pytest.mark.parametrize("category", ["e2e", "fpm", "op-latency"])
+def test_verified_leaf_cannot_reopen_another_category(tmp_path, category):
     _, unified = _legacy_and_unified(tmp_path)
-    if conflict:
+    path = unified / fpm_migration.target_path(f"{CONFIGURATION_PATH}/aisim-manifest.json")
+    envelope = json.loads(path.read_text())
+    leaf = next(a for a in envelope["artifacts"] if a["role"] == "legacy-configuration-manifest")
+    source = unified / leaf["path"]
+    leaf["path"] = f"data/fpm/{category}/other/manifest.json"
+    declared = unified / leaf["path"]
+    declared.parent.mkdir(parents=True)
+    declared.write_bytes(source.read_bytes())
+    shadow = unified / f"data/{category}/other/manifest.json"
+    shadow.parent.mkdir(parents=True)
+    shadow.write_text("{}")
+    path.write_text(json.dumps(envelope))
+    _refresh_index_hashes(unified)
+
+    with pytest.raises(DataError, match="ambiguous FPM path"):
+        HfDataset.from_local(unified, revision=REVISION, repo_id=REPO)
+
+
+@pytest.mark.parametrize("role", ["fpm-library", "fpm-library-metadata", "measurement-manifest", "measurement-data"])
+@pytest.mark.parametrize("first", [False, True])
+@pytest.mark.parametrize("conflict", ["sha256", "bytes", None])
+def test_conflicting_fpm_aliases_are_order_independent(tmp_path, role, first, conflict):
+    _, unified = _legacy_and_unified(tmp_path)
+    path = unified / fpm_migration.target_path(f"{CONFIGURATION_PATH}/aisim-manifest.json")
+    envelope = json.loads(path.read_text())
+    artifacts = envelope["artifacts"]
+    original = next(a for a in artifacts if a["role"] == role)
+    alias = {**original, "path": original["path"].replace("data/fpm/", "data/", 1)}
+    if conflict is not None:
+        alias[conflict] = "0" * 64 if conflict == "sha256" else original["bytes"] + 1
+    artifacts.insert(0 if first else len(artifacts), alias)
+    path.write_text(json.dumps(envelope))
+    _refresh_index_hashes(unified)
+
+    if conflict is None:
+        reader = HfDataset.from_local(unified, revision=REVISION, repo_id=REPO)
+        assert reader.measurement_case(CONFIGURATION_PATH)
+    else:
+        with pytest.raises(DataError, match="conflicting FPM declarations"):
+            HfDataset.from_local(unified, revision=REVISION, repo_id=REPO)
+
+
+@pytest.mark.parametrize("source", ["local", "hub"])
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "fpm-library",
+        "fpm-library-metadata",
+        "legacy-configuration-manifest",
+        "measurement-data",
+        "measurement-manifest",
+        "envelope",
+        "category-index",
+    ],
+)
+def test_logical_catalog_references_reach_measurement_case(tmp_path, monkeypatch, source, filtered, reference):
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.mirror import validate_tree
+
+    _, unified = _legacy_and_unified(tmp_path, truth_name="truth.json")
+    build_catalog(unified)
+    control = HfDataset.from_local(unified, revision=REVISION, repo_id=REPO).measurement_case(CONFIGURATION_PATH)
+    assert validate_tree(unified).ok
+    if reference not in {"envelope", "category-index"}:
         path = unified / fpm_migration.target_path(f"{CONFIGURATION_PATH}/aisim-manifest.json")
         envelope = json.loads(path.read_text())
-        next(a for a in envelope["artifacts"] if a["role"] == "fpm-library")["sha256"] = "0" * 64
+        artifact = next(a for a in envelope["artifacts"] if a["role"] == reference)
+        artifact["path"] = artifact["path"].replace("data/fpm/", "data/", 1)
+        path.write_text(json.dumps(envelope))
+    _refresh_index_hashes(unified)
+    if reference == "envelope":
+        path = unified / fpm_migration.CATEGORY_INDEX
+        category = json.loads(path.read_text())
+        entry = category["entries"][0]
+        entry["manifest"]["path"] = entry["manifest"]["path"].replace("data/fpm/", "data/", 1)
+        path.write_text(json.dumps(category))
+    elif reference == "category-index":
+        original = unified / fpm_migration.CATEGORY_INDEX
+        path = unified / "data/fpm/index.json"
+        original.rename(path)
+    dataset_path = unified / fpm_migration.DATASET_INDEX
+    dataset = json.loads(dataset_path.read_text())
+    if reference in {"envelope", "category-index"}:
+        dataset["categories"]["fpm"]["index"].update(
+            sha256=hashlib.sha256(path.read_bytes()).hexdigest(), bytes=path.stat().st_size
+        )
+    if reference == "category-index":
+        dataset["categories"]["fpm"]["index"]["path"] = "data/index.json"
+    dataset_path.write_text(json.dumps(dataset))
+    build_catalog(unified)
+    assert validate_tree(unified).ok
+
+    selection = {"models": ["Org/Model"], "configuration_paths": [CONFIGURATION_PATH]} if filtered else {}
+    if source == "local":
+        reader = HfDataset.from_local(unified, revision=REVISION, repo_id=REPO, **selection)
+    else:
+        _FakeTransport.root, _FakeTransport.opened = unified, []
+        monkeypatch.setattr(dataset_module, "HfTransport", _FakeTransport)
+        reader = HfDataset.from_hub(REPO, revision="main", cache_dir=tmp_path / "cache", **selection)
+    assert _signature(reader.measurement_case(CONFIGURATION_PATH)) == _signature(control)
+
+
+@pytest.mark.parametrize("owner", ["envelope", "support"])
+@pytest.mark.parametrize("conflict", [None, "sha256", "bytes", "format", "schema", "rows"])
+def test_logical_library_aliases_use_the_same_verification_fields(tmp_path, monkeypatch, owner, conflict):
+    from aisim_core.data.catalog import build_catalog
+    from aisim_core.data.mirror import validate_tree
+
+    _, unified = _legacy_and_unified(tmp_path, truth_name="truth.json")
+    path = unified / fpm_migration.target_path(f"{CONFIGURATION_PATH}/aisim-manifest.json")
+    envelope = json.loads(path.read_text())
+    library = next(a for a in envelope["artifacts"] if a["role"] == "fpm-library")
+    alias = {**library, "artifact_id": "other-declaration"}
+    library["path"] = library["path"].replace("data/fpm/", "data/", 1)
+    if conflict == "sha256":
+        alias[conflict] = "0" * 64
+    elif conflict in {"bytes", "rows"}:
+        alias[conflict] = (alias.get(conflict) or 0) + 1
+    elif conflict is not None:
+        alias[conflict] += "-other"
+
+    if owner == "envelope":
+        envelope["artifacts"].append(alias)
+    else:
+        index_path = unified / fpm_migration.CATEGORY_INDEX
+        index = json.loads(index_path.read_text())
+        index["support"] = [alias]
+        index_path.write_text(json.dumps(index))
+    path.write_text(json.dumps(envelope))
+    _refresh_index_hashes(unified)
+    build_catalog(unified)
+
+    _FakeTransport.root, _FakeTransport.opened = unified, []
+    monkeypatch.setattr(dataset_module, "HfTransport", _FakeTransport)
+    report = validate_tree(unified)
+    if conflict is not None:
+        assert not report.ok
+        with pytest.raises(DataError, match="conflicting digests or verification fields"):
+            HfDataset.from_hub(REPO, cache_dir=tmp_path / "cache")
+        with pytest.raises(DataError, match="conflicting FPM declarations"):
+            HfDataset.from_local(unified, revision=REVISION, repo_id=REPO)
+    else:
+        assert report.ok, report.findings
+        hub = HfDataset.from_hub(REPO, cache_dir=tmp_path / "cache")
+        local = HfDataset.from_local(unified, revision=REVISION, repo_id=REPO)
+        assert _signature(local.measurement_case(CONFIGURATION_PATH)) == _signature(
+            hub.measurement_case(CONFIGURATION_PATH)
+        )
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+@pytest.mark.parametrize("logical", [False, True])
+def test_envelope_and_leaf_must_agree_on_the_library_digest(tmp_path: Path, conflict: bool, logical: bool) -> None:
+    _, unified = _legacy_and_unified(tmp_path)
+    if conflict or logical:
+        path = unified / fpm_migration.target_path(f"{CONFIGURATION_PATH}/aisim-manifest.json")
+        envelope = json.loads(path.read_text())
+        library = next(a for a in envelope["artifacts"] if a["role"] == "fpm-library")
+        if logical:
+            library["path"] = library["path"].replace("data/fpm/", "data/", 1)
+        if conflict:
+            library["sha256"] = "0" * 64
         path.write_text(json.dumps(envelope))
         _refresh_index_hashes(unified)
+    if conflict:
         with pytest.raises(DataError, match="FPM library.*digest differs from its envelope"):
             HfDataset.from_local(unified, revision=REVISION, repo_id=REPO)
     else:
@@ -132,13 +292,20 @@ def test_envelope_and_leaf_must_agree_on_the_library_digest(tmp_path: Path, conf
 
 @pytest.mark.parametrize("conflict", [False, True])
 @pytest.mark.parametrize("role", ["measurement-manifest", "measurement-data"])
-def test_envelope_and_leaf_must_agree_on_the_measurement_digests(tmp_path: Path, role: str, conflict: bool) -> None:
+@pytest.mark.parametrize("logical", [False, True])
+def test_envelope_and_leaf_must_agree_on_the_measurement_digests(
+    tmp_path: Path, role: str, conflict: bool, logical: bool
+) -> None:
     _, unified = _legacy_and_unified(tmp_path)
-    if conflict:
+    if conflict or logical:
         # The local files and the hash-valid leaf agree with each other; only the envelope disagrees.
         path = unified / fpm_migration.target_path(f"{CONFIGURATION_PATH}/aisim-manifest.json")
         envelope = json.loads(path.read_text())
-        next(a for a in envelope["artifacts"] if a["role"] == role)["sha256"] = "0" * 64
+        artifact = next(a for a in envelope["artifacts"] if a["role"] == role)
+        if logical:
+            artifact["path"] = artifact["path"].replace("data/fpm/", "data/", 1)
+        if conflict:
+            artifact["sha256"] = "0" * 64
         path.write_text(json.dumps(envelope))
         _refresh_index_hashes(unified)
     dataset = HfDataset.from_local(unified, revision=REVISION, repo_id=REPO)
@@ -268,6 +435,75 @@ class _FakeTransport:
     def open_file(self, repo: str, sha: str, path: str) -> Iterator[bytes]:
         self.opened.append(path)
         yield (type(self).root / path).read_bytes()
+
+
+@pytest.mark.parametrize("source", ["local", "hub"])
+@pytest.mark.parametrize("case", ["undeclared", "ambiguous", "physical", "sha256", "bytes"])
+def test_fpm_sidecar_must_match_its_envelope(tmp_path, monkeypatch, source, case):
+    _, unified = _legacy_and_unified(tmp_path)
+    envelope_path = unified / fpm_migration.target_path(f"{CONFIGURATION_PATH}/aisim-manifest.json")
+    envelope = json.loads(envelope_path.read_text())
+    metadata = next(a for a in envelope["artifacts"] if a["role"] == "fpm-library-metadata")
+    leaf = next(a for a in envelope["artifacts"] if a["role"] == "legacy-configuration-manifest")
+    leaf_path = unified / leaf["path"]
+    document = json.loads(leaf_path.read_text())
+    if case in {"undeclared", "ambiguous", "physical"}:
+        data = (unified / metadata["path"]).read_bytes()
+        if case in {"ambiguous", "physical"}:
+            metadata["path"] = "data/fpm/e2e/other/meta.json"
+            declared = unified / metadata["path"]
+            declared.parent.mkdir(parents=True)
+            declared.write_bytes(data)
+            sidecar = "data/e2e/other/meta.json"
+            physical = sidecar
+        else:
+            sidecar, physical = "data/other/meta.json", "data/fpm/other/meta.json"
+        alternate = unified / physical
+        alternate.parent.mkdir(parents=True, exist_ok=True)
+        alternate.write_bytes(data + b"\n")  # Still binds the same parquet and configuration.
+        envelope["artifacts"].append(
+            {
+                **metadata,
+                "artifact_id": "alternate-sidecar",
+                "path": physical,
+                "role": "support",
+                "sha256": hashlib.sha256(alternate.read_bytes()).hexdigest(),
+                "bytes": alternate.stat().st_size,
+            }
+        )
+        document["fpm"][0]["metadata_path"] = metadata["path"] if case == "physical" else sidecar
+        leaf_path.write_text(json.dumps(document))
+        leaf.update(sha256=hashlib.sha256(leaf_path.read_bytes()).hexdigest(), bytes=leaf_path.stat().st_size)
+    else:
+        metadata[case] = "0" * 64 if case == "sha256" else metadata["bytes"] + 1
+    envelope_path.write_text(json.dumps(envelope))
+    _refresh_index_hashes(unified)
+    _FakeTransport.root, _FakeTransport.opened = unified, []
+    monkeypatch.setattr(dataset_module, "HfTransport", _FakeTransport)
+
+    def load_case():
+        if source == "local":
+            reader = HfDataset.from_local(unified, revision=REVISION, repo_id=REPO)
+        else:
+            reader = HfDataset.from_hub(REPO, cache_dir=tmp_path / "cache")
+        return reader.measurement_case(CONFIGURATION_PATH)
+
+    if case == "physical":
+        artifact = load_case().fpm_artifacts[0]
+        assert artifact.metadata_path == metadata["path"]
+        assert artifact.metadata_sha256 == metadata["sha256"]
+    else:
+        with pytest.raises(DataError, match="not declared|mismatch|differs from its envelope|size .* != declared"):
+            load_case()
+
+
+def test_fpm_sidecar_pin_survives_reader_initialization(tmp_path):
+    _, unified = _legacy_and_unified(tmp_path)
+    reader = HfDataset.from_local(unified, revision=REVISION, repo_id=REPO)
+    metadata = next((unified / "data/fpm").rglob("*.metadata.json"))
+    metadata.write_bytes(metadata.read_bytes() + b"\n")
+    with pytest.raises(DataError, match="differs from its envelope"):
+        reader.measurement_case(CONFIGURATION_PATH)
 
 
 @pytest.mark.parametrize("source", ["local", "hub"])

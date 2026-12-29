@@ -116,6 +116,8 @@ spaces. Public config adapters and SDK providers are distinct contracts; see
 | `parallel_configs` | `[]` | optional pinned parallel configurations |
 | `startup_time` | `None` | optional simulated worker startup time |
 | `aic_nextn` | `None` | optional speculative-decoding depth |
+| `aic_nextn_choices` | `None` | optional draft depths to search; set together with `nextn_accepted_by_nextn` |
+| `nextn_accepted_by_nextn` | `None` | accepted draft tokens for each positive depth in `aic_nextn_choices` |
 
 <a id="ais-perf-model"></a>
 
@@ -363,13 +365,21 @@ its cells cannot represent. Custom timing and analytical encoder runs reject
 these model controls. AFD roles accept precision overrides, kernel selectors and
 MTP, while rejecting EPLB, redundant slots and nondefault `moe_backend`.
 
-`aic_nextn` is the compute-side MTP draft depth (0–5); zero disables MTP.
+`aic_nextn` is the compute-side MTP draft depth (0–16); zero disables MTP.
 For a positive depth, set `nextn_accepted`
 explicitly to the expected number of accepted draft tokens, between zero and
 that depth. Replay realizes a fractional expected count with guaranteed whole
 tokens followed by one Bernoulli token; it does not estimate model acceptance.
 `enable_chunked_prefill` is optional and applies to aggregated/prefill roles;
 omission preserves the backend default.
+
+To search the depth, list at least two depths in `aic_nextn_choices` and give
+`nextn_accepted_by_nextn` one accepted count per positive depth. Depth zero is
+a candidate without MTP, recorded with `aic_nextn: None`. `aic_nextn` and
+`nextn_accepted` must then hold the deepest depth and its accepted count:
+parallel shapes are enumerated at that depth, and each candidate is timed at
+its own. The search is rejected with `fpm_profile`, AFD roles and a calibrated
+snapshot. See [searching the draft depth](../replay/engine/speculation.md#searching-the-draft-depth).
 
 `Workload.cached_prefix_tokens` is an exact shared prefix for synthetic traffic.
 It must fit the shortest generated input, including a configured random-length
@@ -421,6 +431,7 @@ Every `Workload` field:
 | `weka_chat_template` | `WekaChatTemplate \| None` | `None` | [Chat-template tokens](../replay/workloads.md#weka-chat-template) to add to replayed prompts: `request_tokens`, `user_tokens`, `assistant_tokens`, `tail_tokens` and `append_tail_tokens`, each a nonnegative integer, with `append_tail_tokens <= tail_tokens <= request_tokens`. `None` replays the trace's lengths. Requires `source_type: trace`, `trace_path`, and `trace_format: weka`. |
 | `arrival_speedup_ratio` | `float` | `1.0` | Scales the trace's inter-arrival times (open-loop trace only). `>1` speeds arrivals up. |
 | `agentic_lanes` | `int \| None` | `None` | Positive number of client play lanes for `weka`, `agentic_mooncake`, or agentic `dynamo` timestamp replay; does not cap concurrent child requests. Requires `source_type: trace`, `trace_path`, and `load_type: trace_timestamps`, with no `replay_concurrency`. |
+| `scale_agentic_lanes_by_attention_dp` | `bool` | `False` | Interpret `agentic_lanes` and its search domain as lanes per attention data-parallel rank. |
 | `agentic_snapshot` | `AgenticSnapshotOptions \| None` | `None` (unset) | Optional object with required unsigned 64-bit `seed` (`0` through `2^64 - 1`) and the optional import fields below. Requires positive `agentic_lanes`, `source_type: trace`, `trace_path`, and `load_type: trace_timestamps`, with no `replay_concurrency`; supported formats are `weka`, `agentic_mooncake`, and agentic `dynamo`. Unset preserves turn-zero execution. |
 | `agentic_snapshot.initial_selections` | `list[AgenticSnapshotSelection] \| None` | `None` (unset) | Exact imported `{source_play_id, t_star_ms}` cuts in lane order, with exactly one selection per `agentic_lanes`. Requires `corpus_cursor`; source IDs must exist in the input corpus and finite cuts must lie within the selected play's request-start bounds in the loaded graph's clock (Weka: play-relative milliseconds). Cuts are not re-sampled. |
 | `agentic_snapshot.corpus_cursor` | `int \| None` | `None` (unset) | Unsigned 64-bit next sequential source draw, including skipped draws. Requires `initial_selections` and must be at least their count; it may exceed the lane count. |
@@ -469,10 +480,20 @@ runners fail validation.
 ### Agentic lane search
 
 Set `load_search_field: agentic_lanes` and `load_integer: true` on `Workload`.
-Supply a domain with `load_choices` or `load_range`. For a range, set
+Supply exactly one domain with `load_choices` or `load_range`. For a range, set
 `load_log_scale: true` to sample on a log scale. Set `agentic_lanes` to a
 positive value from the domain for validation before sampling.
+Each choice and range bound must be a positive integer.
 Each candidate's `ReplaySpec.workload.agentic_lanes` carries the sampled count.
+
+Set `scale_agentic_lanes_by_attention_dp: true` to make the sampled value a
+lane count per attention data-parallel rank. A fixed `agentic_lanes` value
+also supports scaling. AISim uses the same
+[rank count](search-space.md#agentic-lane-load) as the CLI.
+`ReplaySpec.workload.agentic_lanes` then carries the resolved total.
+Each candidate records the total, the attention rank count, and the sampled
+value as `agentic_lanes`, `agentic_lane_ranks`, and `agentic_lanes_per_rank`.
+For imported snapshot selections or `min_gpus`, use a fixed total lane count.
 
 ## Validation (`Workload._validate_workload`)
 
