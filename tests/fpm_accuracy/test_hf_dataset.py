@@ -52,6 +52,7 @@ def _build_dataset(
     include_fpm: bool = True,
     dp: int = 1,
     tp: int = 1,
+    moe_tp: int | None = None,
     parallel_strategy: str = "single",
     dcp: int | None = None,
     framework: str = "vllm",
@@ -63,6 +64,7 @@ def _build_dataset(
         "sglang": SGLANG_POWER_MEASUREMENT_POLICY,
         "trtllm": TRTLLM_POWER_MEASUREMENT_POLICY,
     }.get(framework, POWER_MEASUREMENT_POLICY)
+    moe_tp = tp if moe_tp is None else moe_tp
     measurement_entries = []
     for index, (role, suffix, content) in enumerate(files):
         relative = f"{CONFIGURATION_PATH}/measurements/{suffix}"
@@ -114,7 +116,7 @@ def _build_dataset(
             "tp": tp,
             "pp": 1,
             "dp": dp,
-            "moe_tp": tp,
+            "moe_tp": moe_tp,
             "moe_ep": 1,
             "cp": 1,
         }
@@ -205,7 +207,7 @@ def _build_dataset(
         "tp": tp,
         "pp": 1,
         "dp": dp,
-        "moe_tp": tp,
+        "moe_tp": moe_tp,
         "moe_ep": 1,
         "cp": 1,
         "weight_quantization": "bfloat16",
@@ -383,6 +385,82 @@ def test_schema_eight_preserves_model_kind_and_native_tp_identity(tmp_path, fram
         "kv_cache_dtype": "bfloat16",
         "extra": {"parallel_strategy": strategy},
     }
+
+
+DENSE_TP_TABLES = [("sglang", 8), ("vllm", 6)]
+
+
+def _dense_tp_dataset(root, framework, fpm_schema_version, *, moe_tp):
+    return _build_dataset(
+        root,
+        protocol_id="forward-pass-record-v1",
+        files=[],
+        framework=framework,
+        fpm_schema_version=fpm_schema_version,
+        tp=2,
+        moe_tp=moe_tp,
+        parallel_strategy="tp",
+    )
+
+
+@pytest.mark.parametrize(("framework", "fpm_schema_version"), DENSE_TP_TABLES)
+def test_a_dense_tp_configuration_with_both_expert_widths_at_one_names_neither(tmp_path, framework, fpm_schema_version):
+    dataset = _dense_tp_dataset(tmp_path, framework, fpm_schema_version, moe_tp=1)
+    # The selector and the rows of the table carry moe_tp 1, and the case is held against them.
+    worker = dataset.measurement_case(CONFIGURATION_PATH).configuration.worker_config_record
+    assert worker.config.model.kind == "dense"
+    assert worker.config.parallelism.tensor_parallel_size == 2
+    assert worker.config.aic_engine_config == {
+        "schema_version": 1,
+        "model_name": "Org/Model",
+        "system_name": "h100_sxm",
+        "backend": framework,
+        "backend_version": "1.0",
+        "tp_size": 2,
+        "pp_size": 1,
+        "attention_dp_size": 1,
+        "cp_size": 1,
+        "weight_dtype": "bfloat16",
+        "kv_cache_dtype": "bfloat16",
+        "extra": {"parallel_strategy": "tp"},
+    }
+
+
+@pytest.mark.parametrize(("framework", "fpm_schema_version"), DENSE_TP_TABLES)
+@pytest.mark.parametrize("moe_tp", [1, 2])
+def test_the_sdk_takes_the_engine_config_of_a_dense_tp_configuration(tmp_path, framework, fpm_schema_version, moe_tp):
+    pytest.importorskip("aisim._runtime")
+    sdk = pytest.importorskip("aisim_core.sdk")
+    from scripts.fpm_accuracy.models.aic_config import map_worker_config_to_aic
+
+    dataset = _dense_tp_dataset(tmp_path, framework, fpm_schema_version, moe_tp=moe_tp)
+    worker = dataset.measurement_case(CONFIGURATION_PATH).configuration.worker_config_record
+    request = sdk.ForwardPassPerfModelConfig.from_legacy_engine_config(
+        map_worker_config_to_aic(worker), "aggregated", {}
+    )
+    assert request.tp == 2
+    assert (request.moe_tp_size, request.moe_ep_size) == ((None, None) if moe_tp == 1 else (2, 1))
+
+
+@pytest.mark.parametrize(("framework", "fpm_schema_version"), DENSE_TP_TABLES)
+@pytest.mark.parametrize(("manifest_moe_tp", "table_moe_tp"), [(1, 2), (2, 1)])
+def test_a_dense_tp_table_under_the_other_expert_width_is_refused(
+    tmp_path, framework, fpm_schema_version, manifest_moe_tp, table_moe_tp
+):
+    _dense_tp_dataset(tmp_path, framework, fpm_schema_version, moe_tp=table_moe_tp)
+    path = tmp_path / CONFIGURATION_PATH / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["moe_tp"] = manifest_moe_tp
+    _write_json(path, manifest)
+    dataset = HfDataset.from_local(tmp_path, revision=REVISION)
+    with pytest.raises(DataError, match="selects a different configuration: {'moe_tp'"):
+        dataset.measurement_case(CONFIGURATION_PATH)
+
+
+def test_a_configuration_of_another_strategy_names_both_expert_widths_at_one(tmp_path):
+    dataset = _build_dataset(tmp_path, protocol_id="forward-pass-record-v1", files=[])
+    engine = dataset.measurement_case(CONFIGURATION_PATH).configuration.worker_config_record.config.aic_engine_config
+    assert (engine["moe_tp_size"], engine["moe_ep_size"]) == (1, 1)
 
 
 @pytest.mark.parametrize("source", ["selector", "parquet"])
