@@ -35,6 +35,14 @@
 //! DECODE launch, which synchronizes with the previous forward before its
 //! kernels start, and an EXTEND launch, which does not, produce the same
 //! timeline, and the observation of a forward lands where that forward ends.
+//!
+//! This loop assumes that `run_batch` returns at launch for an EXTEND too.
+//! SGLang v0.5.23 step captures of MTP deployments show it blocking until the
+//! prefill's forward ends, which would move the observation of the previous
+//! forward, and the next selection, to that end. The blocking line is not
+//! identified and was not measured on the deployments this loop serves, so the
+//! loop keeps its assumption; `sglang.overlap_output_release`, which models the
+//! blocking for the non-host-loop pass, rejects `host_loop`.
 
 use std::collections::VecDeque;
 
@@ -65,6 +73,8 @@ pub(super) struct ForwardOutputs {
     pub(super) cache_commits: Vec<(Uuid, usize)>,
     /// Cancelled running requests whose KV cannot be cached or released before observation.
     pub(super) cancelled_requests: Vec<SglangRequest>,
+    /// Lazy Mamba boundary slots this forward holds until it is observed.
+    pub(super) mamba_boundary_states: usize,
 }
 
 impl ForwardOutputs {
@@ -104,6 +114,16 @@ impl HostLoop {
     /// Whether the loop owns no delivered request and no unobserved batch.
     pub(super) fn is_idle(&self) -> bool {
         self.inbox.is_empty() && self.in_flight.is_none()
+    }
+
+    /// Whether every launched forward has been observed.
+    pub(super) fn observed_every_forward(&self) -> bool {
+        self.in_flight.is_none()
+    }
+
+    /// Whether a delivered request waits for an iteration that receives it.
+    pub(super) fn has_inbox(&self) -> bool {
+        !self.inbox.is_empty()
     }
 
     pub(super) fn unobserved_output_tokens(&self) -> usize {

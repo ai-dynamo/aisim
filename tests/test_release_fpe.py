@@ -500,6 +500,107 @@ def test_complete_release_reports_produce_publishable_ci_artifact(tmp_path, prob
     assert all(row["SourceSHA"] == SHA for row in rows)
 
 
+def test_package_summarizes_one_shard_at_a_time_in_global_cell_order(tmp_path, probe_plan, monkeypatch):
+    source = tmp_path / "reports"
+    shards = reports(source, probe_plan["probes"])
+    destination = tmp_path / "web"
+    builder = RELEASE.load_tool("build_fpe_support_matrix")
+    raw, metadata = builder.load_artifacts([source])
+    expected = builder.build_web_rows(raw, metadata)
+    summarize = builder.build_web_rows
+    batches = []
+
+    def record(rows, metadata):
+        batches.append({(r["system"], r["backend"]) for r in rows})
+        return summarize(rows, metadata)
+
+    load = RELEASE.load_tool
+    monkeypatch.setattr(builder, "build_web_rows", record)
+    monkeypatch.setattr(
+        RELEASE, "load_tool", lambda name: builder if name == "build_fpe_support_matrix" else load(name)
+    )
+    RELEASE.package_reports(
+        source,
+        IDENTITY,
+        WHEEL,
+        shards,
+        destination,
+        probe_plan=probe_plan,
+        source_project=Path("release-source/python/aisim"),
+    )
+    assert batches == [{(s["system"], s["backend"])} for s in shards]
+    with (destination / RELEASE.DATA / "b200_sxm.csv").open(newline="") as handle:
+        actual = list(csv.DictReader(handle))
+    # The packager intentionally rewrites reproducer commands for the release checkout.
+    for row in [*actual, *expected]:
+        row.pop("Command")
+    assert actual == expected
+
+
+def test_release_archives_match_expanded_reports_without_extracting_files(tmp_path, probe_plan):
+    expanded = tmp_path / "expanded"
+    shards = reports(expanded, probe_plan["probes"])
+    archived = tmp_path / "archives"
+    for index, path in enumerate(sorted(expanded.rglob("fpe_support_matrix.json"))):
+        folder = archived / str(index)
+        folder.mkdir(parents=True)
+        with zipfile.ZipFile(folder / ("artifact" if index else "report.zip"), "w", zipfile.ZIP_DEFLATED) as z:
+            z.write(path, path.name)
+            z.writestr("fpe_support_matrix.csv", "unused")
+    results = []
+    for source in (expanded, archived):
+        out = tmp_path / f"out-{source.name}"
+        RELEASE.package_reports(
+            source,
+            IDENTITY,
+            WHEEL,
+            shards,
+            out,
+            probe_plan=probe_plan,
+            source_project=Path("release-source/python/aisimulate"),
+            report_archives=source == archived,
+        )
+        results.append({p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()})
+    assert results[0] == results[1]
+    assert not list(archived.rglob("*.json")) and not list(archived.rglob("*.csv"))
+
+
+@pytest.mark.parametrize("fault", ["missing", "ambiguous", "wrong-wheel", "corrupt"])
+def test_release_archive_failure_blocks_publication(tmp_path, probe_plan, fault):
+    source = tmp_path / "reports"
+    shards = reports(source, probe_plan["probes"])
+    archives = tmp_path / "archives"
+    archives.mkdir()
+    for i, path in enumerate(sorted(source.rglob("fpe_support_matrix.json"))):
+        archive = archives / f"{i}.zip"
+        if i == 0 and fault == "corrupt":
+            archive.write_bytes(b"truncated")
+            continue
+        data = json.loads(path.read_text())
+        with zipfile.ZipFile(archive, "w") as z:
+            if i == 0:
+                if fault == "missing":
+                    continue
+                if fault == "ambiguous":
+                    z.write(path, "nested/" + path.name)
+                if fault == "wrong-wheel":
+                    data["metadata"]["wheel_sha256"] = "d" * 64
+            z.writestr(path.name, json.dumps(data))
+    destination = tmp_path / "web"
+    with pytest.raises((ValueError, zipfile.BadZipFile)):
+        RELEASE.package_reports(
+            archives,
+            IDENTITY,
+            WHEEL,
+            shards,
+            destination,
+            probe_plan=probe_plan,
+            source_project=Path("release-source/python/aisimulate"),
+            report_archives=True,
+        )
+    assert not destination.exists()
+
+
 def test_incomplete_release_cannot_produce_a_web_artifact(tmp_path, probe_plan):
     source = tmp_path / "reports"
     shards = reports(source, probe_plan["probes"])

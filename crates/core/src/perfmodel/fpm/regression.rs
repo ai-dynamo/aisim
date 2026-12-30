@@ -202,7 +202,13 @@ impl RegressionStore {
 #[cfg(test)]
 const FEATURE_DIMENSION: usize = 2;
 const INACTIVE_SCALE_RELATIVE_TOLERANCE: f64 = 1e-12;
-const MIN_POSITIVE_PREDICTION_MS: f64 = 1e-6;
+const PREDICTION_FLOOR_MS: f64 = 1e-6;
+
+// Clamping an extrapolation to 1 ns turns it into a huge capacity when a
+// caller divides by the duration. Keep raw values for training and monitoring.
+fn serving_prediction_ms(raw_ms: f64) -> Option<f64> {
+    (raw_ms > PREDICTION_FLOOR_MS).then_some(raw_ms)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct RegressionObservation<const D: usize = 2> {
@@ -334,8 +340,7 @@ impl<const D: usize, const S: usize> BucketedRegression<D, S> {
         if !valid_features(raw_x) {
             return None;
         }
-        let prediction = self.fit.as_ref()?.predict(raw_x)?;
-        Some(prediction.max(MIN_POSITIVE_PREDICTION_MS))
+        serving_prediction_ms(self.fit.as_ref()?.predict(raw_x)?)
     }
 
     #[cfg(test)]
@@ -744,9 +749,8 @@ fn solve_linear_system(mut lhs: Vec<Vec<f64>>, mut rhs: Vec<f64>) -> Option<Vec<
 #[cfg(test)]
 mod tests {
     use super::{
-        BucketedRegression, INACTIVE_SCALE_RELATIVE_TOLERANCE, MIN_POSITIVE_PREDICTION_MS,
-        RegressionObservation, Standardization, StandardizedObservation, StoreStats,
-        fit_linear_active_set,
+        BucketedRegression, INACTIVE_SCALE_RELATIVE_TOLERANCE, RegressionObservation,
+        Standardization, StandardizedObservation, StoreStats, fit_linear_active_set,
     };
     use crate::RegressionFitConfig;
     use crate::fpm::options::ForwardPassPerfOptions;
@@ -990,7 +994,7 @@ mod tests {
     }
 
     #[test]
-    fn positive_slope_extrapolation_is_clamped_to_prediction_floor() {
+    fn positive_slope_extrapolation_can_be_unavailable_without_invalidating_the_fit() {
         let mut regression = BucketedRegression::new(
             &regression_options(),
             RegressionFitConfig::default().rebuild_interval,
@@ -1003,10 +1007,12 @@ mod tests {
         let fit = regression.fit.as_ref().unwrap();
         assert!(fit.coefficients[0] > 0.0);
         assert!(fit.predict(&[1.0, 0.0]).unwrap() <= 0.0);
-        assert_eq!(
-            regression.predict(&[1.0, 0.0]),
-            Some(MIN_POSITIVE_PREDICTION_MS)
-        );
+        // T(x) = x - 5 crosses zero at 5. A later query can still use the fit.
+        assert_eq!(regression.predict(&[1.0, 0.0]), None);
+        assert_eq!(regression.predict(&[5.0, 0.0]), None);
+        assert_eq!(regression.predict(&[5.0 + 0.5e-6, 0.0]), None);
+        assert_close(regression.predict(&[5.0 + 2e-6, 0.0]).unwrap(), 2e-6, 1e-10);
+        assert_close(regression.predict(&[7.0, 0.0]).unwrap(), 2.0, 1e-10);
     }
 
     #[test]
