@@ -604,9 +604,10 @@ or the file of `--fpm-benchmark-points-file`. Two rules keep them so.
   and every result file names the variable in `environment.retired_set`.
   Every rank file holds the request it answers (`request`), and validation
   refuses a cell whose rank files do not hold the request of `request.json`
-  or whose request does not name the points of the plan
+  (`hold_evidence` in `selfbench_host.py`, for the echo of the request and
+  its digest) or whose request does not name the points of the plan
   (`SglangBackend.validate_evidence` in `sglang_backend.py`), so such a
-  cell publishes no row. The same check refuses a rank file whose
+  cell publishes no row. The backend's check also refuses a rank file whose
   `grid.inputs` are not those that its request and the limits it records
   give: a file that records a smaller cap than its request is not read as
   a complete run of the smaller grid.
