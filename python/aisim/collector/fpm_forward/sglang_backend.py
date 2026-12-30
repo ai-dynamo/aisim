@@ -1381,10 +1381,15 @@ class SglangBackend:
         # would be planned with the layouts of expert layers and published as such a model, while the pod
         # runs it as a dense one: the layout is held as that of a tensor-parallel cell
         # (``sglbench_rules.layout_check``), and the prompts are those of a dense model, seeded token ids
-        # unless the request names dataset text. Such a plan is refused here, behind the refusals above. The
-        # other direction is not refused: a model the planner plans as a dense one can have expert layers by
-        # SGLang's rule, its cells are tensor-parallel cells, and the row on seeded token ids refuses that
-        # word for it below as in the pod.
+        # unless the request names dataset text. Such a plan is refused here, behind the refusals above.
+        #
+        # In the other direction a model the planner plans as a dense one can have expert layers by SGLang's
+        # rule. Its one-GPU cell is planned, and the row on seeded token ids refuses that word for it below
+        # as in the pod. A cell with tensor parallelism is refused: the planner gives it the layout of a dense
+        # model (moe_tp 1), the request names expert layers, and the pod lays a cell out as the kind of model
+        # its request names (``sglbench_rules.neutral_layout``), which for these sizes is a slice of every
+        # expert on every rank (moe_tp equal to tp). The launcher would refuse such a cell for its layout
+        # after the pod was started (sglbench_launcher.py ``_check_layout``).
         has_expert_layers = sglbench_rules.has_expert_layers(capability.model_config.payload)
         if capability.is_moe and not has_expert_layers:
             raise ValueError(
@@ -1393,6 +1398,18 @@ class SglangBackend:
                 "configuration it resolved, or the DSA operators among the selected ones, and SGLang's rule finds a "
                 f"value for none of {', '.join(sglbench_rules.EXPERT_KEYS)} in the configuration of the model"
             )
+        if has_expert_layers and not capability.is_moe:
+            for topology in topologies:
+                if topology.tp > 1:
+                    found = sglbench_rules.expert_layer_keys(capability.model_config.payload)
+                    raise ValueError(
+                        "SGLang FPM collection does not support tensor parallelism for a model that the planner "
+                        "takes for one without expert layers and in which SGLang finds them: the planner gives "
+                        "the cell the layout of a dense model (moe_tp 1), and SGLang runs it with a slice of every "
+                        f"expert on every rank (moe_tp {topology.tp}), so the pod would refuse the cell for its "
+                        f"layout; SGLang's rule finds a value for {', '.join(found)} in the configuration of the "
+                        f"model; got topology {topology.to_dict()}"
+                    )
         # What the options ask of the request itself (config.py, ``SELFBENCH_PLAN_FIELDS``): the time budget, the
         # engine options, the content of the prompts and how cached state comes to exist. The pod runs the
         # request of a cell through the table with the facts of that cell

@@ -462,7 +462,9 @@ that an SGLang cell has no translation for, a model that names one of five
 architectures of DeepSeek V4 and MiniMax-M3
 ([MoE cells](#moe-cells)), a model that the planner takes
 for one with expert layers and in whose configuration SGLang's rule finds
-none, a KV-cache dtype that SGLang
+none, a cell with tensor parallelism of a model that the planner takes for
+one without expert layers and in whose configuration SGLang's rule finds
+them (its one-GPU cell is planned), a KV-cache dtype that SGLang
 does not take (`--fpm-kv-cache-dtypes int8`), and, for an MoE model, every
 cell other than the one-GPU cell, the pure TP cells, the TEP cells and the
 DEP cells ([MoE cells](#moe-cells)).
