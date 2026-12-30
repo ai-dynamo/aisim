@@ -2256,8 +2256,9 @@ def _check_fpm(
     _keys(scheduled, f"{path}.scheduled_requests", SCHEDULED_REQUEST_KEYS)
     for key in SCHEDULED_REQUEST_KEYS:
         _int(scheduled[key], f"{path}.scheduled_requests.{key}", minimum=0)
-    # A point whose requests differ is split over the ranks; its record is then not the point's totals.
-    uniform = not any(key in point for key in _POINT_SPLIT_KEYS)
+    # A point whose requests differ is split over the ranks; its record is then not the point's totals. A
+    # split key that is null names no split, as for the producers and the readers of a point.
+    uniform = all(point.get(key) is None for key in _POINT_SPLIT_KEYS)
     if uniform and point["point_type"] in PHASES and scheduled != expected_scheduled_requests(point):
         _fail(
             f"{path}.scheduled_requests",

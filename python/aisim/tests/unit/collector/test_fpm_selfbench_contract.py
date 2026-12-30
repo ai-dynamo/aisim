@@ -1401,6 +1401,16 @@ FPM = ("fpms", 0)
         (rank_result, put(*ROW, *FPM, "counter_id", 7), "result.results[0].fpms[0].counter_id: is 7"),
         (rank_result, put(*ROW, *FPM, "wall_time", 1), "fpms[0].wall_time: must be a float above zero"),
         (rank_result, put(*ROW, *FPM, "scheduled_requests", "sum_prefill_tokens", 1), "fpms[0].scheduled_requests: is"),
+        # A split key that is null names no split: the record is still held to the totals of the point.
+        (
+            rank_result,
+            both(
+                put(*ROW, "point", "partition", None),
+                put(*ROW, "point", "rows", None),
+                put(*ROW, *FPM, "scheduled_requests", "sum_prefill_tokens", 1),
+            ),
+            "fpms[0].scheduled_requests: is",
+        ),
         # The estimate against the samples it names.
         (rank_result, put(*DECODE, *FPM, "wall_time", 0.06), "is 0.06, the method 'upper_median' gives 0.05"),
         (rank_result, put(*DECODE, *FPM, "estimate", "spread", 0.9), "fpms[0].estimate.spread: is 0.9"),
