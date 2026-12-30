@@ -799,6 +799,25 @@ def _validate_tgp_rows(rows: list[dict[str, Any]], limits: dict[str, int], *, re
         raise ValueError("capped FPM rows require matching baseline rows")
 
 
+def _validate_cap_aware_measurement_rows(rows: list[dict[str, Any]]) -> None:
+    """Reject rows the commit check and Rust loader would refuse after a replace.
+
+    Cap and power checks still accept a non-positive latency or a non-vLLM
+    backend. Sealing those rows makes the previously valid baseline unreadable.
+    """
+    for row in rows:
+        if row.get("backend") != "vllm":
+            raise ValueError("cap-aware FPM rows require the vLLM backend")
+        latency = row.get("latency_ms")
+        if (
+            isinstance(latency, bool)
+            or not isinstance(latency, int | float)
+            or not math.isfinite(latency)
+            or latency <= 0
+        ):
+            raise ValueError("cap-aware FPM rows require finite positive latency_ms")
+
+
 def _validate_power_schema(metadata: dict[str, Any], schema: Any) -> None:
     """Check a sealed pair before interpreting or republishing power rows."""
     import pyarrow as pa
@@ -979,6 +998,9 @@ def validate_formal_database_commit(
         # New checkpoints bind the actually achieved native coordinates,
         # including legal context clamping. Legacy explicit checkpoints and
         # first-publisher reuse must prove requested coverage from the table.
+        # Recorded DCP values are separate lookup identities, so a reused
+        # cap-aware cell must cover the request inside one DCP group. The
+        # comparison stays on the three workload coordinates.
         if explicit is not None and (
             cell.cell_id in reused_cell_ids or (expected_attempt_ids is not None and expected_cell_rows is None)
         ):
@@ -986,7 +1008,16 @@ def validate_formal_database_commit(
                 (point["batch_size"], point.get("total_prefill_tokens", 0), point["total_kv_read_tokens"])
                 for point in explicit[cell.workload_kind]
             }
-            if not requested <= coordinates:
+            if tgp_limits is not None and baselines and "dcp" in baselines[0]:
+                groups: dict[Any, set[tuple[Any, ...]]] = {}
+                for row in baselines:
+                    groups.setdefault(row["dcp"], set()).add(
+                        (row["batch_size"], row["total_prefill_tokens"], row["total_kv_read_tokens"])
+                    )
+                covered = any(requested <= group for group in groups.values())
+            else:
+                covered = requested <= coordinates
+            if not covered:
                 raise ValueError(f"committed FPM cell does not cover requested coordinates: {cell.cell_id}")
         # A null power_w is the column a schema-8 republish adds to older rows;
         # omitting it keeps cell digests sealed before that republish valid.
@@ -1291,6 +1322,7 @@ def write_formal_database(
         merged.sort(key=row_key)
         if cap_aware:
             _validate_tgp_rows(merged, tgp_limits, require_baselines=True)
+            _validate_cap_aware_measurement_rows(merged)
 
         # Additive schema evolution: rows merged from a parquet written before
         # kv_seed_regime existed lack the key, and pyarrow's from_pylist

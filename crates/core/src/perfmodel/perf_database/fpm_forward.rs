@@ -779,6 +779,13 @@ fn validate_sidecar(
         .transpose()?;
     let tgp_limits = match (measurement_policy.name(), metadata.get("tgp_limits")) {
         (FPM_TGP_MEASUREMENT_POLICY, Some(value)) => {
+            // Python `_validate_tgp_limits` accepts only a named object.
+            // `serde_json::from_value` also accepts a positional array.
+            if !value.is_object() {
+                return Err(structural(
+                    "invalid FPM tgp_limits: expected an object with named fields".into(),
+                ));
+            }
             let limits: FpmTgpLimits = serde_json::from_value(value.clone())
                 .map_err(|err| structural(format!("invalid FPM tgp_limits: {err}")))?;
             if limits.min_mw == 0
@@ -1437,13 +1444,28 @@ fn load_pair(
         }
     }
 
-    for (cell, phase, batch, prefill, kv, cap) in &seen_coords {
-        if cap.is_some()
-            && !seen_coords.contains(&(cell.clone(), *phase, *batch, *prefill, *kv, None))
-        {
-            return Err(structural(format!(
-                "FPM capped {phase} row at ({batch}, {prefill}, {kv}) has no matching baseline"
-            )));
+    // `seen_coords` stays the lookup-slot collision check. Baseline membership
+    // uses the physical row key with the cap cleared, the same identity as
+    // Python `_tgp_row_key`. A capped row cannot borrow a baseline that
+    // differs in `cell_id` or `weight_quantization`.
+    if sidecar.tgp_limits.is_some() {
+        let mut baseline_identities: BTreeSet<&[String]> = BTreeSet::new();
+        for row in &rows {
+            if row.enforced_tgp_cap_mw.is_none() {
+                baseline_identities.insert(&row.row_key[..row.row_key.len() - 1]);
+            }
+        }
+        for row in &rows {
+            let identity = &row.row_key[..row.row_key.len() - 1];
+            if row.enforced_tgp_cap_mw.is_some() && !baseline_identities.contains(identity) {
+                return Err(structural(format!(
+                    "FPM capped {} row at ({}, {}, {}) has no matching baseline",
+                    row.workload_kind,
+                    row.batch_size,
+                    row.total_prefill_tokens,
+                    row.total_kv_read_tokens
+                )));
+            }
         }
     }
 
@@ -4238,9 +4260,15 @@ pub(crate) mod tests {
 
     #[test]
     fn schema_eight_tgp_rejects_invalid_rows() {
-        let cases: [(&str, fn(&mut Vec<RowSpec>)); 5] = [
+        let cases: [(&str, fn(&mut Vec<RowSpec>)); 6] = [
             ("no matching baseline", |rows| {
                 rows.remove(1);
+            }),
+            ("no matching baseline", |rows| {
+                rows.iter_mut()
+                    .find(|row| row.enforced_tgp_cap_mw.is_some())
+                    .unwrap()
+                    .cell_id = Some("other-corpus");
             }),
             ("requires measured KV provenance", |rows| {
                 rows.iter_mut()
@@ -4274,9 +4302,15 @@ pub(crate) mod tests {
     #[test]
     fn schema_eight_tgp_requires_matching_policy_and_limits() {
         type Metadata = serde_json::Map<String, serde_json::Value>;
-        let cases: [(&str, fn(&mut Metadata)); 3] = [
+        let cases: [(&str, fn(&mut Metadata)); 4] = [
             ("invalid FPM tgp_limits bounds or increment", |metadata| {
                 metadata.get_mut("tgp_limits").unwrap()["increment_mw"] = 3_000.into();
+            }),
+            ("invalid FPM tgp_limits", |metadata| {
+                metadata.insert(
+                    "tgp_limits".into(),
+                    serde_json::json!([700_000, 350_000, 700_000, 1_000]),
+                );
             }),
             ("cap-aware FPM sidecar requires tgp_limits", |metadata| {
                 metadata.remove("tgp_limits");
