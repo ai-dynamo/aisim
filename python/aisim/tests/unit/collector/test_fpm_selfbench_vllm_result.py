@@ -2795,11 +2795,17 @@ def test_a_null_split_key_is_left_out() -> None:
     assert all("partition" not in point and "rows" not in point for point in _all_points(result))
     record = result["results"][0]["fpms"][0]
     record["scheduled_requests"]["sum_prefill_tokens"] += 1
-    with pytest.raises(ValueError, match=r"^result\.results\[0\]\.fpms\[0\]\.scheduled_requests: "):
+    not_the_totals = r"^result\.results\[0\]\.fpms\[0\]\.scheduled_requests: "
+    with pytest.raises(ValueError, match=not_the_totals):
         contract.validate_result(result)
-    # A split key that is there, null included, says that the requests of the point differ, and the counters
-    # of the record are then not held to the point's totals.
+    # A null split key names no split, as a key that is left out does: the counters of the record are held to
+    # the totals of the point all the same.
     result["results"][0]["point"]["partition"] = None
+    with pytest.raises(ValueError, match=not_the_totals):
+        contract.validate_result(result)
+    # A split key with a value says that the requests of the point differ, and the counters are then not held
+    # to the totals.
+    result["results"][0]["point"]["partition"] = [1]
     contract.validate_result(result)
 
 
