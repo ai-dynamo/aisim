@@ -1443,6 +1443,17 @@ FPM = ("fpms", 0)
             lambda payload: None,
             "result.protocol.content.source: is 'seeded_token_ids', the request asks for 'dataset_text'",
         ),
+        # The warm-up of the run is the one the request asks for: the campaign publishes the plan's count.
+        (
+            rank_result,
+            put("protocol", "warmup", "iterations", 0),
+            "result.protocol.warmup.iterations: is 0, the request asks for 5",
+        ),
+        (
+            lambda: rank_result(_changed(request_document, put("measurement", {"warmup_iterations": 0}))),
+            lambda payload: None,
+            "result.protocol.warmup.iterations: is 5, the request asks for 0",
+        ),
     ],
 )
 def test_validate_result_refuses(build, change, message):

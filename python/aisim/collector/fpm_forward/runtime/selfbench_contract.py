@@ -1954,7 +1954,10 @@ def _check_protocol(protocol: Any, request: dict[str, Any], rules: Any) -> dict[
 
     warmup = _mapping(block["warmup"], f"{path}.warmup")
     _keys(warmup, f"{path}.warmup", ("iterations", "prompt_tokens"))
-    _int(warmup["iterations"], f"{path}.warmup.iterations", minimum=0)
+    iterations = _int(warmup["iterations"], f"{path}.warmup.iterations", minimum=0)
+    asked = request["measurement"]["warmup_iterations"]
+    if iterations != asked:
+        _fail(f"{path}.warmup.iterations", f"is {iterations}, the request asks for {asked}")
     _optional(_at_least(0), warmup["prompt_tokens"], f"{path}.warmup.prompt_tokens")
 
     ranks = block.get("ranks")
