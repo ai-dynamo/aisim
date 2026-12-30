@@ -408,6 +408,11 @@ def test_launch_description_is_an_immutable_value():
         pytest.param(
             {"engine_command": ["python3", "a\0b"]}, "tokens must be strings without line breaks", id="token-nul"
         ),
+        pytest.param(
+            {"engine_command": ["python3", _Word.SGLANG]},
+            "tokens must be strings without line breaks",
+            id="token-str-subclass",
+        ),
         pytest.param({"engine_command": ["", "--flag"]}, "must start with the program to run", id="program-empty"),
         pytest.param({"exits_when_done": 1}, "launch exits_when_done must be a bool", id="exits-int"),
         pytest.param({"discovery": "nats"}, "launch discovery must be one of: etcd, none", id="discovery"),
