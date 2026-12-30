@@ -37,7 +37,8 @@ What ``main`` does, in this order
     1. Reads the clock. The time budget counts from here, so the engine build is inside it.
     2. Reads the command line and the request file. The reader refuses an unknown key. Refuses a request
        that names another backend than SGLang, and one whose dataset address could carry a secret
-       (``_dataset_address_problem``): every result holds its request, so no file is written for it.
+       (selfbench_driver.py ``dataset_address_problem``): every result holds its request, so no file is
+       written for it.
     3. Records the environment of the pod as it was inherited, before SGLang is imported
        (selfbench_contract.py ``environment_record``). Makes the run id and the run object, so that every
        later failure can be written as a failed result.

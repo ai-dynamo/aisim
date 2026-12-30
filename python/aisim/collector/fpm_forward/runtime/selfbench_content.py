@@ -19,6 +19,7 @@ contract module, for the reason words of a dataset.
     TextChain            one chain of pool conversations in a seeded order, each used at most once
     SlotSequence         the lazily grown token sequence of one slot
     conversation_texts   the texts of the conversations of a ShareGPT-style dataset that a run keeps
+    dataset_address_secret  the form in which the address of a dataset could carry a secret
     resolve_dataset      the local file of the dataset of a run, fetched once and held to its digest
     load_dataset         the texts of that file and the record of the dataset that a result carries
 
@@ -33,6 +34,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import struct
 import tempfile
@@ -501,6 +503,43 @@ def shown_dataset_uri(uri: str | None) -> str:
     name of the cached file leaves the query string out in the same way. The download uses the whole address.
     """
     return dataset_uri(uri).split("?")[0]
+
+
+# The three forms in which ``content.dataset.uri`` could carry a secret (``dataset_address_secret``).
+ADDRESS_AFTER_WHITE_SPACE = "white_space"
+ADDRESS_WITH_QUERY = "query"
+ADDRESS_WITH_USER = "user"
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def dataset_address_secret(value: str | None) -> str | None:
+    """The form in which the address of a dataset could carry a secret, or None: one of the three words above.
+
+    The request of a cell holds the address in clear, and every result holds the request it answers. So an
+    address with a scheme is not taken in the two forms that carry a secret: a query string, and user
+    information in the authority, which is the text between "://" and the next "/", "?" or "#". With both,
+    the query string is named. A value without a scheme is a path, and a "?" in it is part of a name. A
+    value that starts with white space is not taken whatever follows: an address behind it would be read as
+    a path, and its secret would stand in the request all the same.
+
+    Every launch holds its request to this before a file is written (selfbench_driver.py
+    ``dataset_address_problem``), so a launcher that is started by hand takes no other address than a cell.
+    A collector that takes the address from its operator holds it to the same rule when it plans a campaign
+    (sglang_backend.py ``_dataset_address_entry``).
+    """
+    if value is None:
+        return None
+    if value != value.lstrip():
+        return ADDRESS_AFTER_WHITE_SPACE
+    scheme = _SCHEME.match(value)
+    if scheme is None:
+        return None
+    rest = value[scheme.end() :]
+    if "?" in rest:
+        return ADDRESS_WITH_QUERY
+    if "@" in re.split(r"[/?#]", rest, maxsplit=1)[0]:
+        return ADDRESS_WITH_USER
+    return None
 
 
 def expected_dataset_sha256(uri: str | None, sha256: str | None) -> str | None:

@@ -84,7 +84,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from .runtime import selfbench_contract, sglbench_rules
+from .runtime import selfbench_content, selfbench_contract, sglbench_rules
 from .selfbench_api import (
     ADAPTERS_WITHOUT_POWER,
     CHANNEL_COLLECTOR,
@@ -729,25 +729,25 @@ def _dataset_value(value: str | None, context: _Context) -> _Decision | None:
 
 def _dataset_address_entry(_name: str, _row: _Entry, value: str | None, context: _Context) -> _Decision:
     # The address is taken as it is given, and the request of every cell holds it in clear. So it is refused
-    # in the forms that could carry a secret (runtime/sglbench_rules.py ``dataset_address_secret``, which
-    # says what they are; the launcher in the pod holds its request to the same rule).
+    # in the forms that could carry a secret (runtime/selfbench_content.py ``dataset_address_secret``, which
+    # says what they are; the launch in the pod holds its request to the same rule).
     decided = _dataset_value(value, context)
     if decided is not None:
         return decided
-    form = sglbench_rules.dataset_address_secret(value)
+    form = selfbench_content.dataset_address_secret(value)
     way = "Put the file into the pod and give its path, or put it into the cache folder under its own name and "
-    if form == sglbench_rules.ADDRESS_AFTER_WHITE_SPACE:
+    if form == selfbench_content.ADDRESS_AFTER_WHITE_SPACE:
         return _entry_refused(
             "the address of the dataset starts with white space, behind which an address with a scheme would be "
             "read as a path",
             "Give the value without the white space in front of it",
         )
-    if form == sglbench_rules.ADDRESS_WITH_QUERY:
+    if form == selfbench_content.ADDRESS_WITH_QUERY:
         return _entry_refused(
             "the address of the dataset carries a query string, which the request of every cell would hold in clear",
             way + "give the address without the query string",
         )
-    if form == sglbench_rules.ADDRESS_WITH_USER:
+    if form == selfbench_content.ADDRESS_WITH_USER:
         return _entry_refused(
             "the address of the dataset carries user information before the host, which the request of every "
             "cell would hold in clear",

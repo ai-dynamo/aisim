@@ -14,6 +14,7 @@ It names no engine: what touches an engine is the adapter's (selfbench_adapter.p
     StopRequested, SignalStops      a stop signal as an exception of the main thread, and who holds the handlers
     one_line, described, stop_text  the texts of an exception and of a stop
     read_command_line, read_request the command line and the request file of a launch
+    dataset_address_problem         whether the address of the dataset could carry a secret
     input_files, input_problem      the input files of a run, and whether one of them is a result file
     result_paths, is_result_file    the result files of a run, and whether a path is one of them
     old_outputs, remove_old_outputs the result files an earlier run left
@@ -343,6 +344,19 @@ def _same_json(first: object, second: object) -> bool:
 NO_FILE_WITHOUT_REQUEST = "no result file was written: only a request that was read names the output path"
 # Why a launch whose input file has the name of a result file leaves every file as it was.
 NO_FILE_OVER_AN_INPUT = "no result file was written or deleted: one of them is an input file of the run"
+# Why a launch whose request names the dataset by an address that could carry a secret leaves every file as
+# it was: not even a failed result could say so without the address.
+NO_FILE_WITH_THE_ADDRESS = (
+    "no result file was written or deleted: every result holds the request it answers, "
+    "and the address would stand in it in clear"
+)
+# What a launch says of such an address, by its form (selfbench_content.py ``dataset_address_secret``).
+_ADDRESS_FORMS = {
+    content.ADDRESS_AFTER_WHITE_SPACE: "starts with white space, behind which an address with a scheme would be "
+    "read as a path",
+    content.ADDRESS_WITH_QUERY: "carries a query string",
+    content.ADDRESS_WITH_USER: "carries user information before the host",
+}
 
 
 def no_file_for_another_backend(title: str) -> str:
@@ -400,6 +414,21 @@ def read_request(path: str) -> dict:
     except ValueError as error:
         reason = f"the request file {path!r} is refused: {one_line(error)}"
         raise Refused(reason, NO_FILE_WITHOUT_REQUEST) from error
+
+
+def dataset_address_problem(request: Mapping[str, Any]) -> str | None:
+    """Why the address of the dataset is not taken, or None: it has a form that could carry a secret.
+
+    The rule is selfbench_content.py ``dataset_address_secret``, whatever the backend: every result holds
+    the request it answers. The text names the form and does not repeat the address.
+    """
+    form = content.dataset_address_secret(request["content"]["dataset"]["uri"])
+    if form is None:
+        return None
+    return (
+        f"content.dataset.uri of the request {_ADDRESS_FORMS[form]}; put the file into the pod and give its "
+        "path, or put it into the cache folder under its own name and give the address in a form without that"
+    )
 
 
 def input_files(request: Mapping[str, Any], request_path: str, hf_home: str | None) -> list[tuple[str, str]]:
@@ -1272,6 +1301,9 @@ def main(adapter: adapters.EngineAdapter, argv: list[str] | None = None) -> int:
         if read["request"]["target"]["backend"] != adapter.name:
             problem = table_problem(adapter.rules, read["request"], read["document"])
             raise Refused(problem, no_file_for_another_backend(adapter.title))
+        problem = dataset_address_problem(read["request"])
+        if problem is not None:
+            raise Refused(problem, NO_FILE_WITH_THE_ADDRESS)
         problem = input_problem(read["request"], request_path, hf_home)
         if problem is not None:
             raise Refused(problem, NO_FILE_OVER_AN_INPUT)
