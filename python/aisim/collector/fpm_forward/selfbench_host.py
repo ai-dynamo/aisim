@@ -1180,6 +1180,14 @@ _REFUSALS = {
     ),
     # The points of a result against the grid rules of the backend: its text is one of those below.
     "grid": "the result files of cell {cell_id} in {folder} do not hold the points of their grid: {error}",
+    "grid_request": (
+        "rank result {rank}: grid.inputs of the result is not what the request of the cell and "
+        "engine.native.limits of the result give: they differ in {keys}"
+    ),
+    "grid_request_inputs": (
+        "rank result {rank}: no grid inputs follow from the request of the cell and engine.native.limits of the "
+        "result: {error}"
+    ),
     "grid_inputs": (
         "rank result {rank}: the grid rules {rules!r} version {version!r} plan no grid from grid.inputs of the "
         "result: {error}"
@@ -1545,8 +1553,10 @@ def hold_grid(rules: BackendRules, rank_results: Sequence[Mapping[str, Any]]) ->
 
     ``rank_results`` are complete results that the contract validator accepted with ``rules``, so the block
     names this rule set. Not held here: that the inputs are those of the request of the cell and of the
-    limits the engine reported. A result that is refused raises ``ValueError``; ``validate_collection`` puts
-    its text into the text ``grid``.
+    limits the engine reported. How a request gives the inputs of a grid function is the backend's, so that
+    is held by its evidence check, which runs before this one (``Backend.validate_evidence``; for SGLang,
+    sglang_backend.py). A result that is refused raises ``ValueError``; ``validate_collection`` puts its text
+    into the text ``grid``.
     """
     named = {"rules": rules.name, "version": rules.version}
     for rank, result in enumerate(rank_results):

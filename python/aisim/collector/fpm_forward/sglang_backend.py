@@ -77,6 +77,7 @@ The sizes of a cell with data-parallel ranks (DEP)
 from __future__ import annotations
 
 import dataclasses
+import json
 import math
 import re
 from collections import Counter
@@ -292,6 +293,22 @@ def _refuse(refusal: str | None) -> None:
     """Raise the refusal of a capability rule; nothing for a value the table accepts."""
     if refusal is not None:
         raise ValueError(refusal)
+
+
+def _differing_keys(found: Any, expected: Mapping[str, Any]) -> list[str]:
+    """The keys in which ``found`` is not the mapping ``expected``, their values compared as JSON text.
+
+    The keys of ``expected`` come first, in its order, and then those that ``found`` alone has. A key that
+    one of the two lacks differs, and what is no mapping differs in every key of ``expected``.
+    """
+    if not isinstance(found, Mapping):
+        return list(expected)
+    differing = [
+        key
+        for key in expected
+        if key not in found or json.dumps(found[key], sort_keys=True) != json.dumps(expected[key], sort_keys=True)
+    ]
+    return differing + sorted(str(key) for key in found if key not in expected)
 
 
 def _coordinates(points: Any) -> Counter:
@@ -1933,6 +1950,12 @@ class SglangBackend:
           those of the frozen file for the phase of the cell. A matching digest alone does not say which
           points ran, and the order of the rows is that of the run, so the coordinates are counted and not
           compared in order.
+        - ``grid.inputs`` of every rank result is what the pod plans from (runtime/sglbench_rules.py
+          ``grid_inputs``): the phases, the source, the caps and the points file of the request of the cell,
+          and the limits the rank reported (``engine.native.limits``, which the fact rules hold against the
+          request), in the form the grid function returns them. The host then holds the rows to the grid of
+          those inputs (selfbench_host.py ``hold_grid``). Without this a result could record other inputs
+          than its request, a smaller cap among them, and its fewer rows would be the whole grid of those.
 
         ``plan`` is not read: every caller of the host hands over the values above, with or without a plan.
         """
@@ -1959,37 +1982,54 @@ class SglangBackend:
             raise ValueError(refusal("expert_layers", found=request["target"]["model"]["has_expert_layers"]))
         if evidence.measures_power is True and request["measurement"]["power_window_seconds"] is None:
             raise ValueError(refusal("no_power_window"))
-        expected_points = evidence.points
-        if expected_points is None:
-            return
         points = request["workload"]["points"]
-        if expected_points.source == selfbench_contract.POINTS_MANIFEST:
-            wanted = f"the points file with the digest {expected_points.sha256!r}"
-            matches = points["source"] == selfbench_contract.POINTS_MANIFEST and (
-                points["sha256"] == expected_points.sha256
-            )
-        else:
-            wanted = "the generated grid"
-            matches = expected_points.source == points["source"] == selfbench_contract.POINTS_GENERATED
-        if not matches:
-            raise ValueError(
-                refusal("points_source", expected=wanted, found_source=points["source"], found_digest=points["sha256"])
-            )
-        if expected_points.source == selfbench_contract.POINTS_MANIFEST:
-            frozen = expected_points.manifest
-            if not isinstance(frozen, dict):
-                raise ValueError(refusal("points_manifest"))
-            wanted_points = _coordinates(frozen.get(cell.workload_kind))
-            found_points = _coordinates([row["point"] for row in results[0]["results"]])
-            if found_points != wanted_points:
+        expected_points = evidence.points
+        if expected_points is not None:
+            if expected_points.source == selfbench_contract.POINTS_MANIFEST:
+                wanted = f"the points file with the digest {expected_points.sha256!r}"
+                matches = points["source"] == selfbench_contract.POINTS_MANIFEST and (
+                    points["sha256"] == expected_points.sha256
+                )
+            else:
+                wanted = "the generated grid"
+                matches = expected_points.source == points["source"] == selfbench_contract.POINTS_GENERATED
+            if not matches:
                 raise ValueError(
                     refusal(
-                        "points_coordinates",
-                        phase=cell.workload_kind,
-                        missing=dict(wanted_points - found_points),
-                        unexpected=dict(found_points - wanted_points),
+                        "points_source",
+                        expected=wanted,
+                        found_source=points["source"],
+                        found_digest=points["sha256"],
                     )
                 )
+            if expected_points.source == selfbench_contract.POINTS_MANIFEST:
+                frozen = expected_points.manifest
+                if not isinstance(frozen, dict):
+                    raise ValueError(refusal("points_manifest"))
+                wanted_points = _coordinates(frozen.get(cell.workload_kind))
+                found_points = _coordinates([row["point"] for row in results[0]["results"]])
+                if found_points != wanted_points:
+                    raise ValueError(
+                        refusal(
+                            "points_coordinates",
+                            phase=cell.workload_kind,
+                            missing=dict(wanted_points - found_points),
+                            unexpected=dict(found_points - wanted_points),
+                        )
+                    )
+
+        for rank, result in enumerate(results):
+            try:
+                manifest = points["manifest"]
+                if manifest is not None:
+                    manifest = sglbench_rules.sglbench_grid.parse_points_manifest(manifest)
+                given = sglbench_rules.grid_inputs(evidence.request, result["engine"]["native"]["limits"], manifest)
+                expected_inputs = sglbench_rules.grid(given)["inputs"]
+            except (TypeError, ValueError) as error:
+                raise ValueError(refusal("grid_request_inputs", rank=rank, error=error)) from error
+            differing = _differing_keys(result["grid"]["inputs"], expected_inputs)
+            if differing:
+                raise ValueError(refusal("grid_request", rank=rank, keys=", ".join(differing)))
 
     def published_measurement(self, collection: NativeCollection) -> PublishedMeasurement:
         """How the rows of an SGLang cell publish its points: one sample of the wall time, with no repeat.

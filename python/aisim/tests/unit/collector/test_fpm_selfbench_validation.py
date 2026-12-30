@@ -1122,6 +1122,45 @@ def test_a_collected_cell_whose_grid_block_is_not_that_of_the_rules_is_refused_a
     )
 
 
+def test_a_grid_block_of_other_inputs_than_those_of_the_request_is_refused_with_its_fewer_rows(tmp_path):
+    plan = _dense_plan(tmp_path, generated=True)
+    cell = _cell(plan, "decode")
+    request = _request(plan, cell)
+    planned = _run_points(request)
+    root = tmp_path / "cell"
+    _collect(root, plan, cell)
+    assert len(_validate(plan, cell, root).points) == len(planned)
+    (result,) = _rank_artifacts("decode", planned, request=request)
+    limits = result["engine"]["native"]["limits"]
+    assert result["grid"]["inputs"] == rules.grid(rules.grid_inputs(request, limits))["inputs"]
+
+    def refusals(folder: Path) -> set[str]:
+        """What refuses the cell folder: the validator, and the publication, which then publishes no row."""
+        return {
+            _refused(lambda: _validate(plan, cell, folder)),
+            _refused(lambda: database.aggregate_cell(plan, cell, folder, expected_attempt_id=FAKE_ATTEMPT_ID)),
+        }
+
+    # The grid of two smaller caps than the request names, and the grid of a rank that admits fewer requests
+    # than the rank of the result reports. Each is planned by the rules, so each block is the one the rules
+    # give for its own inputs, and its rows are the whole grid of those.
+    smaller = copy.deepcopy(request)
+    smaller["workload"]["points"]["caps"] |= {"decode_context_token_samples": 2, "decode_batch_size_samples": 2}
+    other_inputs = {
+        "caps": rules.grid_inputs(smaller, limits),
+        "limits": rules.grid_inputs(request, limits | {"max_running_requests": 2}),
+    }
+    for key, inputs in other_inputs.items():
+        block = rules.grid(inputs)
+        points = block.pop("points")
+        assert 0 < len(points) < len(planned)
+        selfbench_host.hold_grid(BACKEND.rules, _rank_artifacts("decode", points, request=request, grid=block))
+
+        # The request file, the record of the launch and the echo of every result are those of the cell.
+        pod = _collect(tmp_path / key, plan, cell, points=points, grid=block)
+        assert refusals(tmp_path / key) == {_evidence(cell, pod, "grid_request", rank=0, keys=key)}
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # The points of the plan
 # ---------------------------------------------------------------------------------------------------------------

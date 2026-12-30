@@ -897,6 +897,10 @@ def _manifest_points(plan, cell, coordinates=None) -> list[dict]:
     ]
 
 
+# How the evidence check begins its refusal of a result whose grid inputs are not those of its request.
+_NOT_THE_INPUTS_OF_THE_REQUEST = "grid.inputs of the result is not what the request of the cell and "
+
+
 def _counted(points: list[dict]) -> dict:
     """How often each coordinate is among ``points``, in their order: batch size, new tokens, cached tokens."""
     return dict(
@@ -1053,8 +1057,9 @@ def test_correct_manifest_digest_does_not_admit_other_measured_coordinates(tmp_p
     # The request is that of the cell, with the digest of the file of the plan.
     pod = _collected(tmp_path, plan, cell, points=measured)
 
-    # Every other rule admits these complete, internally consistent rank files.
-    assert len(_validate(plan, cell, tmp_path, expected_points=None).points) == len(measured)
+    # A caller that names no points refuses these rank files as well: their grid inputs are not those that
+    # their request gives.
+    assert _NOT_THE_INPUTS_OF_THE_REQUEST in _refused(lambda: _validate(plan, cell, tmp_path, expected_points=None))
     message = _evidence_refusal(
         cell,
         pod,
@@ -1095,8 +1100,14 @@ def test_manifest_coordinate_comparison_preserves_counts_and_ignores_order(tmp_p
     }[case]
     pod = _collected(tmp_path, plan, cell, points=_manifest_points(plan, cell, coordinates))
     if case == "reordered":
-        assert len(_validate(plan, cell, tmp_path).points) == 2
-        assert len(aggregate_cell(plan, cell, tmp_path, expected_attempt_id=ATTEMPT)) == 2
+        # The coordinates are counted, so the other order is not what refuses these files. The next rule
+        # refuses them: a pod numbers the points of a file in the order of the file, so the grid of this run
+        # is not the one that the request gives.
+        for refused in (
+            _refused(lambda: _validate(plan, cell, tmp_path)),
+            _refused(lambda: aggregate_cell(plan, cell, tmp_path, expected_attempt_id=ATTEMPT)),
+        ):
+            assert _NOT_THE_INPUTS_OF_THE_REQUEST in refused and "points of the frozen manifest" not in refused
     else:
         assert _refused(lambda: _validate(plan, cell, tmp_path)) == _evidence_refusal(
             cell, pod, "points_coordinates", phase=phase, missing=_counted(manifest[phase][1:]), unexpected={}

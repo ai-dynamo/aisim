@@ -606,7 +606,10 @@ or the file of `--fpm-benchmark-points-file`. Two rules keep them so.
   refuses a cell whose rank files do not hold the request of `request.json`
   or whose request does not name the points of the plan
   (`SglangBackend.validate_evidence` in `sglang_backend.py`), so such a
-  cell publishes no row.
+  cell publishes no row. The same check refuses a rank file whose
+  `grid.inputs` are not those that its request and the limits it records
+  give: a file that records a smaller cap than its request is not read as
+  a complete run of the smaller grid.
 
 A cell whose engine runs one request at a time (`--fpm-max-num-seqs 1`)
 holds points of one request only, and the launcher's self-test then sends

@@ -473,18 +473,20 @@ def _run_points(request: dict) -> list[dict]:
 def _grid(request: dict, points: list[dict], limits: dict) -> dict:
     """The ``grid`` block of a run of ``points`` under ``request`` on ranks that report ``limits``.
 
-    Where the grid rules plan exactly ``points``, the block is what they return: for a request with a points
-    list, from a list of ``points``; for a request that generates its grid, from the request alone. The host
-    plans the same points from the inputs of such a block (``selfbench_host.hold_grid``).
+    Where the grid rules plan exactly ``points`` for the request, the block is what they return, as the pod
+    plans it (sglbench_driver.py ``_build_grid``): from the points list of the request, or from the request
+    alone where it generates its grid. The host plans the same points from the inputs of such a block
+    (``selfbench_host.hold_grid``), and the inputs are those the request gives
+    (``SglangBackend.validate_evidence``).
 
     Every other run gets a block with a FAKE digest and FAKE inputs, for which no grid was planned: points
-    that the rules refuse or number otherwise, and typed points under a request that generates its grid. The
-    contract validator takes such a block, and the host refuses the cell that carries it.
+    that the rules refuse or number otherwise, and points that are not those of the request. The contract
+    validator takes such a block, and the host refuses the cell that carries it.
     """
     read = contract.read_request(request)
-    from_a_list = read["workload"]["points"]["source"] == contract.POINTS_MANIFEST
+    listed = read["workload"]["points"]["manifest"]
     try:
-        manifest = grid.parse_points_manifest(_points_file(points)) if from_a_list else None
+        manifest = None if listed is None else grid.parse_points_manifest(listed)
         planned = rules.grid(rules.grid_inputs(request, limits, manifest))
     except ValueError:
         planned = None

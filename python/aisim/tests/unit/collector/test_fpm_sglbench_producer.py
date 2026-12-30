@@ -52,6 +52,7 @@ from .test_fpm_sglbench_artifact import (
     FAKE_ATTEMPT_ID,
     FAKE_PLAN_SHA256,
     POD_SGLANG_VERSION,
+    _engine,
     _pod,
     _rank_artifacts,
     _request,
@@ -259,6 +260,16 @@ def _publish_with_fake_times(
             "sha256": None,
             "caps": {name: getattr(caps or grid.SampleCaps(), field) for name, field in rules.CAP_FIELDS.items()},
         }
+        # The request leaves the limits to the engine, and the FAKE rank reports those of this grid: the host
+        # holds the inputs of a grid block to the request and to the limits its result records.
+        request["engine"]["limits"] = dict.fromkeys(request["engine"]["limits"])
+        engine = _engine(request)
+        engine["native"]["limits"] = limits.as_dict()
+        engine["limits"] |= {
+            "max_num_batched_tokens": limits.chunked_prefill_size,
+            "max_num_seqs": limits.max_running_requests,
+            "context_length": limits.max_req_input_len + 6,
+        }
         pod = _pod(cell_dir, cell, request=request)
         assert output_path == str(pod / "benchmark.json")
         points = built.point_dicts()
@@ -280,10 +291,11 @@ def _publish_with_fake_times(
             # AISim publishes milliseconds: the wall time times 1000.0 (aggregate_cell).
             fake_ms[phase, record["benchmark_id"]] = fake_seconds * 1000.0
         # The result of the request that _pod wrote for the cell: its engine block is the one of a FAKE pod
-        # that resolved the layout and the KV cache of the cell, which publication holds against the cell. The
-        # grid block is the one the grid rules give for the request on a rank with the limits of this grid:
-        # the planned points and their digest, with the inputs from which the host plans them again.
-        planned = rules.grid(rules.grid_inputs(request, limits.as_dict()))
+        # that resolved the layout and the KV cache of the cell, which publication holds against the cell, and
+        # that reports the limits of this grid. The grid block is the one the grid rules give for the request
+        # on a rank with those limits: the planned points and their digest, with the inputs from which the
+        # host plans them again.
+        planned = rules.grid(rules.grid_inputs(request, engine["native"]["limits"]))
         assert planned.pop("points") == points and planned["digest"] == built.digest
         (payload,) = _rank_artifacts(
             phase,
@@ -292,6 +304,8 @@ def _publish_with_fake_times(
             run_id=FAKE_RUN_ID,
             elapsed_seconds=fake_elapsed,
             measurements=measurements,
+            engine=engine,
+            checks=rules.fact_checks(request, engine),
             grid=planned,
         )
         artifact.write_artifacts(output_path, [payload])
