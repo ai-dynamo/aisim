@@ -348,6 +348,10 @@ USER_INFORMATION = Refused(
     "Put the file into the pod and give its path, or put it into the cache folder under its own name and give the "
     "address without the user information",
 )
+LEADING_WHITE_SPACE = Refused(
+    "the address of the dataset starts with white space, behind which an address with a scheme would be read as a path",
+    "Give the value without the white space in front of it",
+)
 NO_DIGEST = Refused(
     "its value is not a SHA-256 as a request holds it: 64 hexadecimal digits in lower case",
     "Give the digest in that form, or remove it",
@@ -460,7 +464,7 @@ COMMAND_WAY = (
     'python/aisim/collector/README.md gives under "SGLang cells"'
 )
 NO_EFFECT_NOTICE = (
-    "cell {cell_id}: no effect on this cell: K8sConfig.extra_env sets {names}. An SGLang cell reads none of them, "
+    "cell {cell_id}: no effect on this cell: K8sConfig.extra_env sets {names}. The cell reads none of them, "
     "and its result names each one its pod held."
 )
 
@@ -691,10 +695,13 @@ def test_an_entry_under_a_name_that_no_request_replaces_is_handed_to_nobody(tmp_
         ("file://user@host.invalid/conversations.json", USER_INFORMATION),
         # With both, the query string is named.
         ("https://user:password@host.invalid/conversations.json?signature=1", QUERY_STRING),
-        # Three forms pass: a fragment, user information that holds a slash, and a blank before the scheme.
+        # Two forms pass: a fragment, and user information that holds a slash.
         ("https://host.invalid/conversations.json#part", None),
         ("https://us/er:password@host.invalid/conversations.json", None),
-        (" https://user:password@host.invalid/conversations.json?signature=1", None),
+        # White space before the value is refused whatever follows: the address behind it would be read as a
+        # path, and its query string and user information would stand in the request.
+        (" https://user:password@host.invalid/conversations.json?signature=1", LEADING_WHITE_SPACE),
+        ("\t/data/conversations.json", LEADING_WHITE_SPACE),
         # A scheme may hold a plus sign, a dot and a hyphen behind its first letter.
         ("git+ssh://user:pw@host.invalid/f.json", USER_INFORMATION),
         ("a.b://u@host.invalid/f", USER_INFORMATION),
@@ -1968,7 +1975,7 @@ def test_the_record_of_a_passed_cell_names_what_its_pod_held_and_the_log_says_it
         assert records[cell.cell_id]["status"] == "passed"
         assert records[cell.cell_id]["retired_names_reported"] == left
     assert _held(caplog) == [
-        f"cell {cell.cell_id}: the pod held {FROM_ELSEWHERE}, DYN_BENCH_POOL_TAG, which no SGLang cell reads"
+        f"cell {cell.cell_id}: the pod held {FROM_ELSEWHERE}, DYN_BENCH_POOL_TAG, which the cell does not read"
         for cell in plan.cells
     ]
     lines = [record for record in caplog.records if ": the pod held " in record.getMessage()]

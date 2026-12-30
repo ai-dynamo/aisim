@@ -627,8 +627,8 @@ A variable under one of the names that the image sets is no input: the
 launcher does not read it, and the result files name it. The record of a
 passed cell in the checkpoint file lists such names under
 `retired_names_reported`, and the log of the collector names them once
-for the cell (`cell <cell_id>: the pod held DYN_BENCH_POOL_TAG, which no
-SGLang cell reads`). The list holds what reached the pod from the image
+for the cell (`cell <cell_id>: the pod held DYN_BENCH_POOL_TAG, which the
+cell does not read`). The list holds what reached the pod from the image
 or, on Slurm, from the environment of the collector: a name that `run.sh`
 of the cell assigns, or that `K8sConfig.extra_env` holds an entry for, is
 left out, and so are `DYN_BENCH_KV_WARMUP` and
@@ -704,8 +704,8 @@ value when the plan is made. Where the name alone decides, a reference is
 judged with the plan. Where the value decides, it is judged when its cell
 is derived, before the cell is rendered: the cell is refused, or the
 collector logs `cell <cell id>: no effect on this cell: K8sConfig.extra_env
-sets <names>. An SGLang cell reads none of them, and its result names each
-one its pod held.` That line is a warning of the collector's log: under
+sets <names>. The cell reads none of them, and its result names each one
+its pod held.` That line is a warning of the collector's log: under
 `python3 -m collector.fpm_forward` it goes to stderr, and under `collect.py`
 to stdout and to `collector.log`.
 
@@ -758,8 +758,11 @@ On Slurm a cell inherits the environment of the collector, and an SGLang
 cell reads none of the 37 names. With `--fpm-executor slurm` the plan is
 therefore refused when it is made if that environment holds one of 23 of
 them, also with an empty value: on a formal run, with `--smoke`, with
-`--resume` and with `--plan-only`, and before a folder is written. The
-refusal names the variable and not its value. It reads `the environment of
+`--resume` and with `--plan-only`, and before a folder is written. A
+repeatability run with the Slurm executor is refused the same way before it
+writes anything: it loads the plan of its source and makes none, so it
+holds the names by itself. The refusal names the variable and not its
+value. It reads `the environment of
 the collector sets <NAME>: a cell on Slurm inherits it, and an SGLang cell
 reads no such variable. Unset it before the collector is started;` and ends
 in one of six ways:
@@ -1511,7 +1514,7 @@ counts as unset, and the hash of a local path is compared too.
 
 | Entry | Meaning | When unset |
 |---|---|---|
-| `DYN_BENCH_KV_WARMUP_DATASET` | A URL (`http://` or `https://`), which is fetched whole, or the path of a file in the pod. A value that begins with another scheme is read as a path. A value with a scheme that carries a query string, or user information before the host, refuses the plan: the request of every cell would hold it in clear. | The file `ShareGPT_V3_unfiltered_cleaned_split.json` of the Hugging Face dataset `anon8231489123/ShareGPT_Vicuna_unfiltered`, the default of Dynamo's vLLM self-benchmark. |
+| `DYN_BENCH_KV_WARMUP_DATASET` | A URL (`http://` or `https://`), which is fetched whole, or the path of a file in the pod. A value that begins with another scheme is read as a path. A value with a scheme that carries a query string, or user information before the host, refuses the plan: the request of every cell would hold it in clear. A value that starts with white space refuses the plan as well, whatever follows it. | The file `ShareGPT_V3_unfiltered_cleaned_split.json` of the Hugging Face dataset `anon8231489123/ShareGPT_Vicuna_unfiltered`, the default of Dynamo's vLLM self-benchmark. |
 | `DYN_BENCH_KV_WARMUP_CACHE_DIR` | The folder where a URL's file is looked for under its own name, and where it is downloaded when it is not there. | `fpm_datasets` beside the folder `HF_HOME` names, when the launcher can make and write it; else a fresh private folder `fpm_datasets.<random>` under the folder `TMPDIR` names, or under `/tmp`. `/tmp/fpm_datasets` when `HF_HOME` is unset too. |
 | `DYN_BENCH_KV_WARMUP_SHA256` | The SHA-256 the file must have, whether it was downloaded, found in the cache folder or given as a path, as 64 hexadecimal digits in lower case. A value of another form refuses the plan. | The pinned hash of the default file when the dataset is the default URL. For any other dataset nothing is compared. |
 

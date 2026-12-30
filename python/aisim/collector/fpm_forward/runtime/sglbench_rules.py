@@ -84,7 +84,10 @@ except ModuleNotFoundError as error:
 # The backend's name: ``target.backend`` of a request these rules serve and ``engine.name`` of its result.
 BACKEND = "sglang"
 # The name and the version of this rule set, which a result records as ``grid.rules``. A change of a rule that
-# moves a grid or the verdict of a row of checks is a new version.
+# moves a grid or the verdict of a row of checks is a new version. A result is read under the rule set it names
+# and under no other (selfbench_contract.py ``_check_grid``): after a new version every reader refuses the
+# results collected under the earlier one, publication, readiness and repeatability among them, and their cells
+# are collected again.
 RULES_NAME = "sglbench_rules"
 RULES_VERSION = 1
 

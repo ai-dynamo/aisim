@@ -284,7 +284,7 @@ import time
 import traceback
 import urllib.request
 import uuid
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 
 import selfbench_contract as contract
 import sglbench_artifact as artifact
@@ -1496,9 +1496,9 @@ def _start_up_checks(
     version = compat.sglang_version()
     _hold_facts(document, {"version": version}, checks)
     parts["build"] = compat.build_facts()
-    # ``engine.argv`` of the result is what the launcher received. SGLang gets the same arguments, and the
-    # streaming flag when it is not among them.
-    parts["argv"] = list(engine_argv)
+    # ``engine.argv`` of the result is what the launcher received, without the value of an option that holds a
+    # secret. SGLang gets the arguments as they are, and the streaming flag when it is not among them.
+    parts["argv"] = _without_secret_values(engine_argv)
     sglang_argv = list(engine_argv)
     if STREAMING_FLAG not in sglang_argv:
         sglang_argv.append(STREAMING_FLAG)
@@ -1702,6 +1702,33 @@ _SECRET_FIELDS = (
     "watermark_config",
     "hicache_storage_backend_extra_config",
 )
+# What stands in the place of such a value, in the dump and in ``engine.argv`` of the result.
+_REDACTED = "<redacted>"
+
+
+def _without_secret_values(argv: Sequence[str]) -> list[str]:
+    """``argv`` with the value of each option of ``_SECRET_FIELDS`` replaced by ``_REDACTED``.
+
+    ``engine.argv`` of the result is copied to the collector host, as the dump of the resolved arguments is.
+    An option is known by its whole name, with dashes or with underscores (``--api-key``, ``--api_key``), and
+    its value is the text behind ``=`` or the next argument. A shortened name, which SGLang's parser also
+    takes, is not known here. The arguments of a collector cell are derived from the values of its request and
+    hold none of these options, so the host still finds the command it rendered.
+    """
+    names = {f"--{field}" for field in _SECRET_FIELDS} | {f"--{field.replace('_', '-')}" for field in _SECRET_FIELDS}
+    shown: list[str] = []
+    value_follows = False
+    for argument in argv:
+        name, assigned, _value = argument.partition("=")
+        if value_follows:
+            shown.append(_REDACTED)
+            value_follows = False
+        elif name in names and assigned:
+            shown.append(f"{name}={_REDACTED}")
+        else:
+            shown.append(argument)
+            value_follows = name in names
+    return shown
 
 
 def _json_ready(value: object) -> object:
@@ -1778,7 +1805,7 @@ def _dump_resolved_arguments(request: dict, sha256: str, run_id: str, version: s
     resolved = dict(compat.resolved_dict(server_args))
     for name in _SECRET_FIELDS:
         if resolved.get(name) is not None:
-            resolved[name] = "<redacted>"
+            resolved[name] = _REDACTED
     payload = {
         "producer": artifact.PRODUCER_NAME,
         "sglang_version": version,

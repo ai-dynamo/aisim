@@ -105,9 +105,12 @@ class Infrastructure(NamedTuple):
     # The executor of the plan: ``kubernetes`` or ``slurm``.
     executor: str
     # Whether the plan of the cell measures power. It is true for every cell of such a plan, also for a smoke
-    # start, whose request asks for no power window: a backend whose image must be able to measure the window
-    # checks it in the preflight of every start. The one cell it is false for is a cell whose deployment
-    # inputs switch on an adapter of Dynamo's vLLM worker that has no power window.
+    # start, whose request asks for no power window. The one cell it is false for is a cell whose deployment
+    # inputs switch on an adapter of Dynamo's vLLM worker that has no power window. The field is for a backend
+    # whose image must be able to measure the window and that holds its pod to that in the preflight of every
+    # start. No backend reads it yet: SGLang's preflight has no such check, and an SGLang point whose energy
+    # cannot be read keeps its latency and has no power, which one line of the host's log counts
+    # (selfbench_host.py ``validate_collection``, step 7).
     power_required: bool = False
 
 

@@ -390,6 +390,31 @@ def test_three_launches_of_each_cell_pass_and_the_report_states_what_the_executi
     assert len(launches) == 6
 
 
+def test_a_repeat_on_slurm_holds_the_retired_names_of_the_collectors_shell_as_the_making_of_a_plan_does(
+    monkeypatch, tmp_path
+):
+    plan, campaign, checkpoint = _source(monkeypatch, tmp_path)
+    launches = _launches(monkeypatch)
+    # FAKE: the plan of the source as a plan of the Slurm executor, whose cells inherit the environment of the
+    # collector. A repeat loads its plan and does not make it, so the check of a plan does not run for it.
+    on_slurm = dataclasses.replace(
+        plan,
+        options=dataclasses.replace(
+            plan.options, executor="slurm", slurm_container_image="example.invalid/sglang:test"
+        ),
+    )
+    monkeypatch.setenv("DYN_BENCH_POOL_TAG", "FAKE")
+
+    with pytest.raises(ValueError, match="DYN_BENCH_POOL_TAG.*a cell on Slurm inherits it"):
+        _repeat(tmp_path, on_slurm, campaign, checkpoint)
+    # Nothing of the repeat is written, and no cell is launched.
+    assert launches == [] and not (tmp_path / "repeat").exists()
+
+    # With the Kubernetes executor the environment of the collector reaches no pod and is not read.
+    assert _repeat(tmp_path, plan, campaign, checkpoint)["status"] == "passed"
+    assert len(launches) == 6
+
+
 def test_a_launch_whose_times_differ_makes_the_points_unstable(monkeypatch, tmp_path):
     plan, campaign, checkpoint = _source(monkeypatch, tmp_path)
     _launches(monkeypatch, slower={2: 1.5})

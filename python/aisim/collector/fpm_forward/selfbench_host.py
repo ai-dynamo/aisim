@@ -92,7 +92,7 @@ _POLICY_KEYS: dict[str, Any] = {"K8sConfig": None, "params": {"agg": {"extra_cli
 # The line of ``OperatorEntries.notice``: the cell, the list of the deployment inputs and the names of its
 # entries, joined by a comma and a blank.
 _NO_EFFECT_NOTICE = (
-    "cell {cell_id}: no effect on this cell: {channel} sets {names}. An SGLang cell reads none of them, and its "
+    "cell {cell_id}: no effect on this cell: {channel} sets {names}. The cell reads none of them, and its "
     "result names each one its pod held."
 )
 

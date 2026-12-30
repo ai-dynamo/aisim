@@ -3598,7 +3598,7 @@ def _run_collection_impl(
                 reported = selfbench_host.environment_summary(cell, cell_dir / "raw", archived_overrides)
                 for names in reported.values():
                     logger.warning(
-                        "cell %s: the pod held %s, which no SGLang cell reads", cell.cell_id, ", ".join(names)
+                        "cell %s: the pod held %s, which the cell does not read", cell.cell_id, ", ".join(names)
                     )
             checkpoint["cells"][cell.cell_id] = {
                 **base_record,

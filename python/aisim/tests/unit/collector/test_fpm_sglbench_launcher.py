@@ -4531,6 +4531,33 @@ def test_secrets_of_the_resolved_arguments_are_not_written_to_the_dump(tmp_path,
     assert launch.world.resolved_dict["api_key"] == "sk-FAKE-secret"
 
 
+def test_the_value_of_a_secret_option_is_not_written_into_the_arguments_of_the_result(tmp_path, monkeypatch):
+    # No cell of the collector holds such an option; a launcher that is started by hand may. One option is
+    # given with its value as the next argument and one with "=".
+    flags = ["--api-key", "sk-FAKE-secret", "--admin_api_key=adm-FAKE-secret"]
+
+    launch = _launch(tmp_path, monkeypatch, "prefill", flags=flags)
+
+    assert launch.code == 0
+    # SGLang gets the values. The result names the options and hides the values, in both of its files.
+    assert launch.world.sglang_argv[:3] == flags
+    hidden = ["--api-key", "<redacted>", "--admin_api_key=<redacted>"]
+    assert json.loads(launch.rank_path.read_text(encoding="utf-8"))["engine"]["argv"] == [
+        *hidden,
+        *launch.engine_argv[3:],
+    ]
+    for path in (launch.rank_path, launch.merged_path):
+        assert "FAKE-secret" not in path.read_text(encoding="utf-8")
+    # Every option whose value the dump hides is hidden here, under both spellings of its name.
+    for field in launcher._SECRET_FIELDS:
+        for name in (f"--{field}", f"--{field.replace('_', '-')}"):
+            assert launcher._without_secret_values([name, "FAKE", f"{name}=FAKE"]) == [
+                name,
+                "<redacted>",
+                f"{name}=<redacted>",
+            ]
+
+
 # Where SGLang defines the fields the dump hides, typed here on their own as ``(module, name, kind)``, the form
 # of the seam rows (``SGLANG_SEAM_NAMES``) in ``runtime/sglbench_compat.py``.
 SGLANG_SECRET_FIELD_ROWS = (
