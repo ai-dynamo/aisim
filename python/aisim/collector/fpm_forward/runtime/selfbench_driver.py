@@ -771,17 +771,24 @@ class Run:
         failure recorded after the time budget had ended the sweep has ``DEADLINE_PASSED`` at the end of
         its detail.
         """
+        problem = self._failure_problem(reason, detail, engine_message)
+        if problem is not None:
+            raise problem
+        self._fail(reason, detail, None, engine_message)
+
+    def _failure_problem(self, reason: object, detail: object, engine_message: object) -> Exception | None:
+        """The error for a failure that no result can carry with these three values, or None when one can."""
         if not self._is_reason(reason):
-            raise ValueError(
+            return ValueError(
                 f"reason must be a shared reason word of the contract or {self._own}<word>, got {reason!r}; the "
                 "detail is another argument"
             )
         for name, text in (("detail", detail), ("engine_message", engine_message)):
             if text is not None and (type(text) is not str or not text):
-                raise TypeError(f"{name} must be a str that is not empty, or None, got {text!r}")
+                return TypeError(f"{name} must be a str that is not empty, or None, got {text!r}")
         if reason == REASON_ENGINE_REFUSED and engine_message is None:
-            raise ValueError(f"the reason {REASON_ENGINE_REFUSED!r} needs the engine's text as engine_message")
-        self._fail(reason, detail, None, engine_message)
+            return ValueError(f"the reason {REASON_ENGINE_REFUSED!r} needs the engine's text as engine_message")
+        return None
 
     def _fail(
         self, reason: str, detail: str | None, point: Mapping[str, Any] | None, engine_message: str | None = None
@@ -828,7 +835,9 @@ class Run:
 
         A failure of the run is recorded, not raised: see ``status`` and ``reason``. A ``Failure`` the
         session raises is recorded with its reason, and for the point that was being staged unless it says
-        otherwise; a ``Stopped`` as the reason ``stopped`` for no point; any other ``Exception`` as
+        otherwise; one that no result can carry as it was raised (``record_failure`` says which) as
+        ``internal_error`` for no point, with what was raised in its text and the rows of the completed
+        points kept; a ``Stopped`` as the reason ``stopped`` for no point; any other ``Exception`` as
         ``internal_error`` for no point, with the point that was being staged in its text. An exception that
         is not an ``Exception`` (``SystemExit``, ``KeyboardInterrupt``) passes through, for the caller to
         record as a stop. A second call raises ``RuntimeError``. A run that already holds a failure asks the
@@ -845,8 +854,20 @@ class Run:
             self._run(session)
             self._finished = True
         except adapters.Failure as failure:
-            point = None if failure.no_point else self._current_point
-            self._fail(failure.reason, failure.detail, point, failure.engine_message)
+            # An empty detail or message counts as none, as where ``main`` records a failure.
+            detail, engine_message = failure.detail or None, failure.engine_message or None
+            problem = self._failure_problem(failure.reason, detail, engine_message)
+            if problem is None:
+                point = None if failure.no_point else self._current_point
+                self._fail(failure.reason, detail, point, engine_message)
+            else:
+                # Written as raised, the result would be refused when it is written, and the rows of the
+                # completed points would go with it. The failure then names no point; its text says which
+                # point was being staged.
+                staged = self._current_point
+                where = "" if staged is None else f" (while staging benchmark_id={staged['benchmark_id']})"
+                raised = f"{described(failure)}{where}"
+                self._fail(REASON_INTERNAL, f"{raised}; it cannot be written as raised: {one_line(problem)}", None)
         except adapters.Stopped as stop:
             # A stop is no finding about the point that was being staged, so the failure names none; the
             # detail says which call the stop was found after.

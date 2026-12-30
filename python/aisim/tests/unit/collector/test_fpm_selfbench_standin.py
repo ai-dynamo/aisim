@@ -345,6 +345,25 @@ UNWRITABLE_FAILURES = [
         ["request_problem", "preflight", "open", "prepare", ("close", []), "note_plan"],
         id="an engine's refusal without the engine's text, with the engine started",
     ),
+    pytest.param(
+        "run",
+        (contract.REASON_ENGINE_REFUSED, "FAKE: refused", 7),
+        "engine_message must be a str that is not empty, or None, got 7",
+        [
+            "request_problem",
+            "preflight",
+            "open",
+            "prepare",
+            "read_facts",
+            "plan_points",
+            "note_plan",
+            "settle_protocol",
+            "run",
+            ("close", []),
+            "note_plan",
+        ],
+        id="an engine message that is no text, in the run",
+    ),
 ]
 
 
@@ -367,6 +386,37 @@ def test_a_failure_that_no_result_can_carry_is_written_as_an_internal_error_and_
         "engine_message": None,
     }
     assert launched.script.events == events
+
+
+UNWRITABLE_POINT_FAILURES = [
+    pytest.param(
+        ("out_of_memory", "FAKE: no memory"),
+        "reason must be a shared reason word of the contract or standin:<word>, got 'out_of_memory'; the detail is "
+        "another argument",
+        id="a word that is no reason",
+    ),
+    pytest.param(
+        (contract.REASON_ENGINE_REFUSED, "FAKE: refused"),
+        "the reason 'engine_refused' needs the engine's text as engine_message",
+        id="an engine's refusal without the engine's text",
+    ),
+]
+
+
+@pytest.mark.parametrize(("failure", "why"), UNWRITABLE_POINT_FAILURES)
+def test_a_failure_of_a_point_that_no_result_can_carry_keeps_the_rows_of_the_points_before_it(tmp_path, failure, why):
+    launched = launch(request_document(tmp_path, dp=2), standin.Script(failing={3: failure}))
+
+    assert launched.code == contract.EXIT_INTERNAL
+    held_by_the_contract(launched)
+    for result in launched.ranks:
+        assert result["error"] == {
+            "reason": contract.REASON_INTERNAL,
+            "detail": f"Failure: {failure[0]}: {failure[1]} (while staging benchmark_id=3); it cannot be written "
+            f"as raised: {why}",
+            "engine_message": None,
+        }
+        assert [row["point"]["benchmark_id"] for row in result["results"]] == [1, 2]
 
 
 # ---------------------------------------------------------------------------------------------------------------

@@ -1463,7 +1463,14 @@ class BackendRules:
     measurement_env: tuple[str, ...] = ()
 
     def capabilities(self, backend_version: str | None = None) -> dict[str, Any]:
-        """The capability table of the backend, for one release where the releases differ."""
+        """The capability table of the backend, for one release where the releases differ.
+
+        The shared code asks with the release that a request names before the request is held against the
+        table (``request_refusals``), so the request may still be for another backend. The method therefore
+        returns a table for every value, ``None`` and a release the backend does not know included, and
+        raises for none. A backend that does not serve a release refuses it by a rule of the table for
+        ``target.backend_version``.
+        """
         raise NotImplementedError
 
     def fact_checks(self, request: dict[str, Any], engine: dict[str, Any]) -> list[dict[str, Any]]:
