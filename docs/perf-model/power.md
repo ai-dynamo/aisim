@@ -255,9 +255,10 @@ self-benchmark and the opt-in stock SGLang 0.5.23 eager dense TP2/DP1
 collector points under the `sglbench_single_sample_power_window_v1` policy.
 For vLLM tables using `dynamo_native_settled_tgp_window_v1`, queries at
 default TGP use baseline watts under the same coverage rules. The loader and
-default-TGP power path have contract tests. Replay lookup at a requested cap
-and its qualification are tracked in
-[AISIM-2657](https://linear.app/nvidia/issue/AISIM-2657).
+default-TGP power path have contract tests. The direct method also supports
+Replay lookup at a [requested cap](configuration.md#estimator-controls)
+through `estimator_config.fpm_interpolation.tgp_cap_w`. Its qualification is
+tracked in [AISIM-2657](https://linear.app/nvidia/issue/AISIM-2657).
 
 Numeric power is available on these paths:
 

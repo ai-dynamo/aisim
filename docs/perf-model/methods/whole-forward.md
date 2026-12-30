@@ -685,8 +685,9 @@ validation does not establish predictor support or measured serving accuracy.
 vLLM profiles with the `dynamo_native_settled_tgp_window_v1` policy provide
 default-TGP energy from the baseline rows when measured draw is available.
 The usual [Replay power coverage gate](../power.md#supported-paths) applies.
-Synthetic contract tests verify baseline latency and power readback. Replay
-lookup at a requested cap and its qualification are tracked in
+Synthetic contract tests verify baseline latency and power readback. The
+direct method also supports Replay lookup at a requested cap through
+`estimator_config.fpm_interpolation.tgp_cap_w`. Its qualification is tracked in
 [AISIM-2657](https://linear.app/nvidia/issue/AISIM-2657).
 The Gym accuracy dataset gate rejects the settled-TGP policy.
 
