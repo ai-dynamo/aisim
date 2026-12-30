@@ -1687,6 +1687,38 @@ mod tests {
     }
 
     #[test]
+    fn direct_tgp_rejects_a_cap_below_default_when_baseline_draw_is_missing() {
+        use crate::perf_database::fpm_forward::tests::{PowerCell, cap_aware_rows};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut rows = cap_aware_rows();
+        rows[1].power_w = Some(PowerCell::Double(None));
+        write_pair(tmp.path(), &rows);
+        let db = db_with_pair(tmp.path());
+        let mut direct = op(FpmPhase::Prefill);
+        direct.interpolation = FpmInterpolation::Direct;
+        // 497.5 W sits inside the measured 475-520 W bracket at 2048 tokens.
+        // 600 W exceeds the 590 W draw at 1024 tokens, so at 1536 tokens only
+        // the 2048-token anchor is unresolved.
+        for (cap, tokens) in [(497.5, 2048.0), (600.0, 1536.0)] {
+            direct.tgp_cap_w = Some(cap);
+            match direct.query_totals(&db, &[1.0, tokens, 0.0]) {
+                Err(AicError::FpmQueryUnsupported(reason)) => {
+                    assert!(reason.contains("baseline draw is missing"), "{reason}");
+                }
+                other => panic!("expected an unsupported query, got {other:?}"),
+            }
+        }
+
+        // At default TGP the baseline latency still answers with no energy.
+        direct.tgp_cap_w = Some(700.0);
+        let result = direct.query_totals(&db, &[1.0, 2048.0, 0.0]).unwrap();
+        assert_eq!(
+            (result.latency_ms, result.energy_wms),
+            (rows[1].latency_ms, 0.0)
+        );
+    }
+
+    #[test]
     fn direct_prefill_uses_nearest_token_covered_kv_sites() {
         use crate::perf_database::fpm_forward::tests::RowSpec;
         let rows = [
