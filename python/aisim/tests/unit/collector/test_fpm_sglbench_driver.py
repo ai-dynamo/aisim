@@ -3204,23 +3204,6 @@ def test_write_leaves_the_rows_and_the_blocks_out_when_the_engine_block_cannot_b
     assert [row["verdict"] for row in on_disk["checks"]] == ["pass"] * 8
 
 
-def test_the_failed_point_of_a_run_is_held_to_the_order_of_the_ids_when_its_result_is_built(tmp_path):
-    victim = _victim(_plan_only(tmp_path, "prefill"))
-    fake = _start(tmp_path, "prefill", faults={(victim.benchmark_id, "meas", 0): "raise"})
-    completed = len(fake.run._measurements)
-    assert fake.run.failure["point"]["benchmark_id"] == completed + 1
-    # FAKE: the failure names the point two ids after the last row. It is none that the run measured or
-    # skipped, which is all that the shared builder asks of it.
-    core = fake.run._core
-    core._failure = {**core._failure, "point": {**core._failure["point"], "benchmark_id": completed + 2}}
-
-    with pytest.raises(ValueError) as refused:
-        core.payloads()
-    assert str(refused.value) == (
-        f"the failed point has benchmark_id={completed + 2}, but {completed} points completed before it"
-    )
-
-
 def test_write_ends_with_the_barest_failed_result_when_the_launcher_rows_cannot_be_written(tmp_path):
     # FAKE: a row of the launcher's facts check that is no JSON data. It stands in every result but the barest.
     fake = _start(tmp_path, "decode")

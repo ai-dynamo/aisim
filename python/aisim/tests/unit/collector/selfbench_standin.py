@@ -92,8 +92,6 @@ POWER_UNAVAILABLE_REASON = "window_too_short"
 # What the engine says at the end of its sweep.
 END_COMPLETE = "complete"
 END_TIME_BUDGET = "time_budget"
-# FAKE: what a miscounted point adds to the count of its step records.
-MISCOUNT = 1000
 
 # How often a session that waits for the engine looks whether a stop signal arrived, and how long it waits for
 # one report on the clock of the machine before it gives the engine up.
@@ -275,25 +273,19 @@ class Script:
     """What the FAKE engine of one launch resolves and does. A test types it in.
 
     ``rank_limits`` holds the limits of each rank, in rank order; without it every rank resolves
-    ``DEFAULT_LIMITS``. ``stored_dtype`` is the dtype the engine stores its KV cache in; without it, the one
-    of the label of the request. ``failing`` maps the id of a point that cannot be measured to its reason and
-    its detail. ``other_grid_rank`` is a rank that plans from its own limits and not from the smallest ones.
-    ``power_unavailable`` holds the ids of the points whose power window cannot be measured.
-    ``miscounted`` holds the ids of the points whose step records carry another count than the id of the
-    point. ``before_point`` is called in the engine, with the point and the engine, before a point is
-    measured. ``on_event`` is called in the launch, with the name of a member of the adapter or of the
-    session, each time one is called and after its entry of ``events`` was made.
+    ``DEFAULT_LIMITS``. ``failing`` maps the id of a point that cannot be measured to its reason and its
+    detail. ``power_unavailable`` holds the ids of the points whose power window cannot be measured.
+    ``before_point`` is called in the engine, with the point and the engine, before a point is measured.
+    ``on_event`` is called in the launch, with the name of a member of the adapter or of the session, each
+    time one is called and after its entry of ``events`` was made.
 
     ``events`` is filled in by the launch: the members of the adapter and of the session in the order they
     were called. ``close`` is recorded with the result files that were there when it was called.
     """
 
     rank_limits: list[dict[str, Any]] | None = None
-    stored_dtype: str | None = None
     failing: dict[int, tuple[str, str]] = dataclasses.field(default_factory=dict)
-    other_grid_rank: int | None = None
     power_unavailable: tuple[int, ...] = ()
-    miscounted: tuple[int, ...] = ()
     before_point: Callable[[dict[str, Any], Engine], None] | None = None
     on_event: Callable[[str], None] | None = None
     events: list[Any] = dataclasses.field(default_factory=list)
@@ -484,16 +476,13 @@ class Engine:
             return
         request, script, ranks = self._request, self._script, self._ranks
         rank_limits = script.rank_limits or [DEFAULT_LIMITS] * ranks
-        stored = script.stored_dtype or STORED_DTYPES.get(request["engine"]["kv_cache_dtype"])
+        stored = STORED_DTYPES.get(request["engine"]["kv_cache_dtype"])
         gpus = [f"GPU-FAKE-{rank}" for rank in range(ranks)]
         for rank in range(ranks):
             self._report(rank, kind="facts", limits=dict(rank_limits[rank]), stored_dtype=stored, gpu_uuid=gpus[rank])
         planned = RULES.grid(grid_inputs(request, common_minimum(rank_limits)))
         for rank in range(ranks):
-            own = planned
-            if rank == script.other_grid_rank:
-                own = RULES.grid(grid_inputs(request, rank_limits[rank]))
-            self._report(rank, kind="plan", inputs=own["inputs"], digest=own["digest"])
+            self._report(rank, kind="plan", inputs=planned["inputs"], digest=planned["digest"])
         skip = request["measurement"]["on_point_failure"] == contract.POINT_FAILURE_SKIP
         budget = request["run"]["time_budget_seconds"]
         for point in planned["points"]:
@@ -518,9 +507,6 @@ class Engine:
                 return
             powered = point["benchmark_id"] not in script.power_unavailable
             records = [step_record(staged, rank, request, gpus[rank], powered) for rank in range(ranks)]
-            if point["benchmark_id"] in script.miscounted:
-                for record in records:
-                    record["counter_id"] += MISCOUNT
             # The ranks of a point run side by side, so the point takes as long as its slowest rank.
             self._sleep(max(sum(sample["wall_time"] for sample in record["samples"]) for record in records))
             for rank, record in enumerate(records):

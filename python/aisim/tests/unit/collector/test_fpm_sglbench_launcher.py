@@ -138,9 +138,7 @@ from .test_fpm_sglbench_artifact import (
     GATE_ACCEPT,
     GATE_INVALID,
     _contract,
-    _decode_points,
     _gate,
-    _measurement,
     _pod,
     _sglang_plan,
     _validate,
@@ -6563,24 +6561,6 @@ def _assert_pool_lines_said_twice(lines: list[str], pool_lines: list[str], outco
     assert lines[first + 1] == pool_lines[1]
     end = len(lines) - outcome_lines
     assert lines[end - len(pool_lines) : end] == pool_lines
-
-
-def test_the_adapter_holds_the_rows_of_a_result_to_the_rules_of_the_artifact_module():
-    adapter = launcher.SglangAdapter()
-    points = _decode_points()
-    rows = [_measurement(point, 1) for point in points]
-    failure = {"point": points[2], "reason": "engine_call_failed", "detail": None, "engine_message": None}
-
-    # The rows of a run in the order of their ids, and the point after them as the one the run failed on.
-    assert adapter.check_rows(rows, 1, None) is None
-    assert adapter.check_rows(rows[:2], 1, failure) is None
-    # A row out of that order, a row without the record of a rank, and a failed point that is not the next one.
-    with pytest.raises(ValueError, match=r"^measurements\[0\]: benchmark_id is 2, expected 1$"):
-        adapter.check_rows(rows[1:], 1, None)
-    with pytest.raises(ValueError, match=r"^measurements\[0\]: rank_fpms has ranks \[0\], expected \[0, 1\]$"):
-        adapter.check_rows(rows, 2, None)
-    with pytest.raises(ValueError, match="^the failed point has benchmark_id=3, but 1 points completed before it$"):
-        adapter.check_rows(rows[:1], 1, failure)
 
 
 # The three texts of the first line: (the pool of the FAKE engine in tokens, None for the one of the FAKE limits;

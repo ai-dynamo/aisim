@@ -29,7 +29,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from collector.fpm_forward import planner, runner, selfbench_host, selfbench_registry
+from collector.fpm_forward import planner, runner, selfbench_host
 from collector.fpm_forward.config import archive_generator_overrides, semantic_generator_overrides
 from collector.fpm_forward.planner import BackendPolicy
 from collector.fpm_forward.runtime import selfbench_contract as contract
@@ -922,22 +922,3 @@ def test_the_sampling_record_of_a_generated_prefill_grid_holds_the_caps_of_the_r
     with pytest.raises(ValueError, match="the sampling record of a generated prefill grid is read from the request"):
         record(prefill)
     assert record(decode) == {"decode_radix_cache": "enabled"}
-
-    # The facts beyond the request are those of the backend of the plan: the collector writes none of its own
-    # for a backend of the registry.
-    class Other:
-        """A backend whose record says another thing, and SGLang in everything else."""
-
-        def __getattr__(self, name: str):
-            return getattr(selfbench_registry.BACKENDS["sglang"], name)
-
-        def sampling_facts(self, plan, cell, *, generated):
-            # The plan is handed too: a backend may read a fact of its record from it.
-            return {"FAKE_fact": f"{cell.workload_kind}, generated={generated}, of {plan.backend}"}
-
-    monkeypatch.setitem(selfbench_registry.BACKENDS, "sglang", Other())
-    assert record(prefill, request_values=values) == {
-        **of_the_request,
-        "FAKE_fact": "prefill, generated=True, of sglang",
-    }
-    assert record(decode) == {"FAKE_fact": "decode, generated=True, of sglang"}

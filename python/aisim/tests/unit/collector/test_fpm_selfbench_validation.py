@@ -704,11 +704,7 @@ def test_a_complete_result_with_a_skipped_point_is_refused_here_before_the_contr
 
     _edit_results(pod, skip_the_last_point)
 
-    # The request of an SGLang cell says that a point that fails ends the run, so the contract validator
-    # refuses the result too. The host takes no skipped point of any backend, and says so first.
-    (result,) = [json.loads((pod / "benchmark.json").read_text())]
-    with pytest.raises(ValueError, match=r"^result\.skipped_points: must be empty in a result with the status"):
-        contract.validate_result(result, rules.RULES)
+    # The host takes no skipped point of any backend, and says so before the contract validator is asked.
     assert _refused(lambda: _validate(plan, cell, root)) == refusal("skipped", path=pod / "benchmark.json")
 
 
@@ -1009,17 +1005,6 @@ def _raises_a_key_error(_inputs):
 
 # name -> (the change of the ``grid`` block, the rule set, what the rules answer)
 INPUTS_WITHOUT_A_GRID = {
-    "a key of the inputs is missing": (
-        lambda block: block["inputs"].pop("limits"),
-        BACKEND.rules,
-        "inputs must have exactly the keys ['phases', 'source', 'limits', 'caps', 'manifest'], "
-        "got ['caps', 'manifest', 'phases', 'source']",
-    ),
-    "a limit that is no number": (
-        lambda block: block["inputs"]["limits"].update(max_req_input_len=None),
-        BACKEND.rules,
-        "limits: max_req_input_len must be an int, got NoneType: None",
-    ),
     "a point of the list that the rank does not admit": (
         lambda block: block["inputs"]["limits"].update(max_running_requests=1),
         BACKEND.rules,

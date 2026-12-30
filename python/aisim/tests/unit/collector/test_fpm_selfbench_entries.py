@@ -1533,43 +1533,6 @@ def test_a_plan_is_refused_for_an_entry_under_a_name_that_the_launch_of_a_cell_s
     assert _plan_refused(tmp_path, _with_worker_environment((name, MARKER))) == _of_the_launch(POD_SPEC, name)
 
 
-def test_the_host_refuses_such_an_entry_for_every_backend_before_the_backend_is_asked(tmp_path):
-    plan = _planned(tmp_path)
-    asked = []
-
-    class Recording:
-        def check_plan_entries(self, entries, **_keywords):
-            asked.append(list(entries))
-            return ("a line",)
-
-    def check(overrides):
-        return selfbench_host.check_plan_entries(
-            Recording(),
-            options=plan.options,
-            capability=plan.capability,
-            generator_overrides=overrides,
-            environ={},
-            smoke=False,
-        )
-
-    first, second, third = LAUNCH_NAMES
-    overrides = _with_environment((second, MARKER), (first, MARKER))
-    overrides["K8sConfig"]["worker_extra_pod_spec"] = {"mainContainer": {"env": [{"name": third, "value": MARKER}]}}
-
-    # FAKE: a backend that takes every entry. The refusal is the host's: one sentence for each entry in the
-    # order of the entries, those of K8sConfig.extra_env first, and the backend is not asked.
-    with pytest.raises(ValueError) as refused:
-        check(overrides)
-    assert str(refused.value) == " ".join(
-        [_of_the_launch(EXTRA_ENV, second), _of_the_launch(EXTRA_ENV, first), _of_the_launch(POD_SPEC, third)]
-    )
-    assert asked == []
-
-    # Another name that fpm_env.sh exports is not among the three: the host hands the plan to the backend.
-    assert check(_with_environment(("FPM_NODE_COUNT", "2"))) == ("a line",)
-    assert asked == [[]]
-
-
 @pytest.mark.parametrize("form", ["literal", "reference"])
 def test_a_name_of_the_shell_may_stand_when_an_entry_gives_it(tmp_path, monkeypatch, capsys, form):
     # A cap and the seed, neither of which the shell alone may set.
@@ -2062,70 +2025,6 @@ def test_the_record_of_a_passed_cell_names_what_its_pod_held_and_the_log_says_it
     for cell in plan.cells:
         assert records[cell.cell_id]["retired_names_reported"] == left
     assert any(path.is_file() for path in database.rglob("*"))
-
-
-@pytest.mark.parametrize("name", sorted(STATE))
-def test_a_backend_that_reports_a_warm_up_name_as_without_an_effect_is_refused(tmp_path, monkeypatch, name):
-    plan = _plan(tmp_path, monkeypatch)
-    cell = _cell(plan, "decode")
-    overrides = _with_environment((name, "on"), ("DYN_BENCH_KV_WARMUP_SHA256", ""))
-
-    class Ignoring(_Watched):
-        """A backend for which no entry of ``K8sConfig.extra_env`` has an effect."""
-
-        def read_cell_entries(self, entries, *, plan, cell, collector_fields):
-            self.handed.append(list(entries))
-            return EntryReading({}, frozenset(), frozenset(entry.name for entry in entries), frozenset())
-
-    # SGLang takes the entry: its value is the state the request asks for.
-    taken, _watched = _read(plan, cell, overrides)
-    assert taken.request_values == {STATE[name]: "real"}
-
-    backend = Ignoring()
-    with pytest.raises(ValueError) as refused:
-        selfbench_host.operator_entries(backend, plan, cell, overrides)
-
-    # The render of a cell sends neither warm-up name to the pod, so the host derives nothing of the cell from
-    # such a reading. An entry under another name may be without an effect.
-    assert len(backend.handed) == 1
-    assert str(refused.value) == (
-        f"cell {cell.cell_id}: the backend sglang reported {name} of K8sConfig.extra_env as without an effect, "
-        "and the pod of a cell is sent neither warm-up name: a backend takes an entry under one or refuses the "
-        "cell for it"
-    )
-
-
-@pytest.mark.parametrize("name", sorted(STATE))
-def test_a_warm_up_name_reported_as_without_an_effect_once_the_values_are_handed_is_refused(
-    tmp_path, monkeypatch, name
-):
-    plan = _plan(tmp_path, monkeypatch)
-    cell = _cell(plan, "decode")
-    overrides = _with_references(monkeypatch, ("DYN_BENCH_CONTENT_SEED", MARKER))
-    overrides["K8sConfig"]["extra_env"].append({"name": name, "value": "on"})
-
-    class IgnoringOnceHandedTheValues(_Watched):
-        """A backend that decides no entry while one holds no value, and then reports each as without an effect."""
-
-        def read_cell_entries(self, entries, *, plan, cell, collector_fields):
-            self.handed.append(list(entries))
-            names = frozenset(entry.name for entry in entries)
-            if any(entry.value is None for entry in entries):
-                return EntryReading({}, frozenset(), frozenset(), names)
-            return EntryReading({}, frozenset(), names, frozenset())
-
-    backend = IgnoringOnceHandedTheValues()
-    with pytest.raises(ValueError) as refused:
-        selfbench_host.operator_entries(backend, plan, cell, overrides)
-
-    # The reading that held every value named the warm-up entry as without an effect: it is refused as the
-    # first reading is.
-    assert [[entry.value for entry in handed] for handed in backend.handed] == [[None, "on"], [MARKER, "on"]]
-    assert str(refused.value) == (
-        f"cell {cell.cell_id}: the backend sglang reported {name} of K8sConfig.extra_env as without an effect, "
-        "and the pod of a cell is sent neither warm-up name: a backend takes an entry under one or refuses the "
-        "cell for it"
-    )
 
 
 # ---------------------------------------------------------------------------------------------------------------

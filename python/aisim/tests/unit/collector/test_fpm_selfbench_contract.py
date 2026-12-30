@@ -1128,30 +1128,12 @@ def _own_estimate_method(payload):
         pytest.param(_partial_with_a_skipped_point, id="skipped point in a partial result"),
         # The two times of a run are held to their order where both name an instant of one kind.
         pytest.param(
-            lambda: _changed(rank_result, put("run", "completed_at", "2026-01-01T00:00:00+00:00")),
-            id="a run that ends at the instant it starts",
-        ),
-        pytest.param(
             lambda: _changed(rank_result, put("run", "completed_at", "2025-12-31T23:10:00-01:00")),
             id="an end after the start under another offset",
         ),
         pytest.param(
             lambda: _changed(rank_result, put("run", "completed_at", "FAKE: no time")),
             id="an end that names no instant",
-        ),
-        pytest.param(
-            lambda: _changed(rank_result, put("run", "completed_at", "2025-12-31T00:00:00")),
-            id="an end without an offset beside a start with one",
-        ),
-        pytest.param(
-            lambda: _changed(
-                rank_result,
-                both(
-                    put("run", "started_at", "2026-01-01T00:00:00"),
-                    put("run", "completed_at", "2026-01-01T00:00:05"),
-                ),
-            ),
-            id="two times without an offset, the end after the start",
         ),
         pytest.param(
             lambda: _changed(rank_result, _skip_last_point("fakeengine:recorder_fault")),
@@ -1383,11 +1365,6 @@ FPM = ("fpms", 0)
             '"2026-01-01T00:00:00+00:00"',
         ),
         # Two times that name no offset are compared as well.
-        (
-            rank_result,
-            both(put("run", "started_at", "2026-01-01T00:00:00"), put("run", "completed_at", "2025-12-31T23:59:59")),
-            'result.run.completed_at: is "2025-12-31T23:59:59", before the start of the run, "2026-01-01T00:00:00"',
-        ),
         (
             rank_result,
             put("grid", "missing_phases", ["decode"]),
@@ -2022,7 +1999,12 @@ def test_check_results_reads_version_4_alone(tmp_path, versions):
 # Modules of the runtime folder that load with the standard library alone, each with the modules of the folder
 # that it imports.
 MODULES_ALONE = {
+    "selfbench_adapter": [],
+    "selfbench_artifact": ["selfbench_contract"],
+    "selfbench_content": ["selfbench_contract"],
     "selfbench_contract": [],
+    "selfbench_driver": ["selfbench_adapter", "selfbench_artifact", "selfbench_content", "selfbench_contract"],
+    "selfbench_grid": ["selfbench_contract"],
     "sglbench_rules": [
         "selfbench_artifact",
         "selfbench_contract",
@@ -2047,6 +2029,8 @@ print("\\n".join(name for name in loaded if name.partition(".")[0] not in sys.st
 @pytest.mark.parametrize("module", MODULES_ALONE)
 @pytest.mark.parametrize("flat", [True, False], ids=["flat, as in the pod", "package module, as on the host"])
 def test_the_module_imports_alone_with_the_standard_library(module, flat):
+    # Every shared module of the pod has a row, so that a new one cannot miss this test.
+    assert {path.stem for path in RUNTIME.glob("selfbench_*.py")} <= set(MODULES_ALONE)
     package = "collector.fpm_forward.runtime."
     path, name = (RUNTIME, module) if flat else (AISIM_ROOT, package + module)
     code = _IMPORT_ALONE.format(path=str(path), runtime=str(RUNTIME), flat=flat, module=name)

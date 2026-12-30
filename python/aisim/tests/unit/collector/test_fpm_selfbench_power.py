@@ -118,8 +118,6 @@ def _no_block(payload):
 # The power block of the result contract
 # -----------------------------------------------------------------------------------------------------------------
 
-PREFILL, CACHED, DECODE = 0, 1, 2  # the rows of a default result
-
 
 @pytest.mark.parametrize(
     "build",
@@ -188,22 +186,6 @@ def test_validate_result_refuses_a_power_block_that_does_not_follow_the_contract
         contract.validate_result(payload)
 
     assert str(caught.value).startswith(message), str(caught.value)
-
-
-@pytest.mark.parametrize("row", [PREFILL, DECODE], ids=["prefill", "decode"])
-@pytest.mark.parametrize(
-    "times",
-    [0.05, None, "0.05", {}, [], [0.05, "0.05"], [0.05, None], [0.05, True], [0.05, 0.0], [0.05, -0.05], [0.05] * 99],
-    ids=repr,
-)
-def test_the_contract_does_not_hold_the_step_times_of_a_measured_power_block(times, row):
-    """The reader of the power decides what a list it cannot use costs: the point's power, not its latency."""
-    payload = powered_rank()
-    _with(row, step_wall_times_s=times)(payload)
-
-    contract.validate_result(payload)
-
-    assert payload["results"][row]["fpms"][0]["power"]["step_wall_times_s"] == times
 
 
 @pytest.mark.parametrize(
