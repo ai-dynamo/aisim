@@ -323,6 +323,9 @@ def test_fpm_workload_node_count_rejects_unknown_kind():
 
 class _Word(str, enum.Enum):
     SGLANG = "sglang"
+    PREFILL = "prefill"
+    NONE = "none"
+    PATH = "/results/benchmark.json"
 
 
 class _Number(int, enum.Enum):
@@ -368,19 +371,28 @@ def test_launch_description_is_an_immutable_value():
         pytest.param({"phase": "warmup"}, "launch phase must be one of: agg, prefill, decode", id="phase"),
         # An enum member that is also a str passes a membership test and is written by its member name.
         pytest.param({"backend": _Word.SGLANG}, "launch backend must be one of", id="backend-str-subclass"),
+        pytest.param({"phase": _Word.PREFILL}, "launch phase must be one of", id="phase-str-subclass"),
+        pytest.param({"discovery": _Word.NONE}, "launch discovery must be one of", id="discovery-str-subclass"),
+        pytest.param({"output_path": _Word.PATH}, "launch output_path must be a string", id="output-str-subclass"),
         pytest.param({"output_path": 5}, "launch output_path must be a string", id="output-path-type"),
         pytest.param({"output_path": "/results/out.json"}, "benchmark output basename", id="output-path-name"),
-        # The shared check accepts these two; with a trailing slash the shell and the Python naming of the
+        # The shared check accepts these three; with a trailing slash the shell and the Python naming of the
         # rank files disagree.
         pytest.param({"output_path": "/results/benchmark.json/"}, "normalized path on one line", id="output-slash"),
         pytest.param({"output_path": "/results/benchmark\n.json"}, "normalized path on one line", id="output-nl"),
+        pytest.param({"output_path": "/results/a\0b/benchmark.json"}, "normalized path on one line", id="output-nul"),
         # The rules of a positive integer are tested once, on the layout sizes.
         pytest.param({"wait_timeout_seconds": 0}, "wait_timeout_seconds must be a positive integer", id="wait-zero"),
         pytest.param({"layout": {"tp": 4}}, "launch layout must be an FpmLayout", id="layout-mapping"),
         pytest.param({"engine_command": []}, "non-empty list or tuple of strings", id="command-empty"),
+        # A string is a sequence of its characters: taken as a command it would be one token per character.
+        pytest.param({"engine_command": "python3 launcher.py"}, "non-empty list or tuple of strings", id="command-str"),
         pytest.param({"engine_command": ["python3", 4]}, "tokens must be strings without line breaks", id="token-int"),
         pytest.param(
             {"engine_command": ["python3", "a\rb"]}, "tokens must be strings without line breaks", id="token-cr"
+        ),
+        pytest.param(
+            {"engine_command": ["python3", "a\0b"]}, "tokens must be strings without line breaks", id="token-nul"
         ),
         pytest.param(
             {"engine_command": ["python3", _Word.SGLANG]},
@@ -391,6 +403,7 @@ def test_launch_description_is_an_immutable_value():
         pytest.param({"exits_when_done": 1}, "launch exits_when_done must be a bool", id="exits-int"),
         pytest.param({"discovery": "nats"}, "launch discovery must be one of: etcd, none", id="discovery"),
         pytest.param({"result_schema_versions": []}, "non-empty collection of integers", id="versions-empty"),
+        pytest.param({"result_schema_versions": "2"}, "non-empty collection of integers", id="versions-str"),
         pytest.param({"result_schema_versions": [2, "3"]}, "entries must be a positive integer", id="version-str"),
         pytest.param({"result_schema_versions": [2, 2]}, "must not repeat a version", id="version-repeated"),
     ],
