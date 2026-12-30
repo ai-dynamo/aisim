@@ -24,6 +24,8 @@ from collector.fpm_forward import selfbench_api
 from collector.fpm_forward.runtime import selfbench_adapter
 from collector.fpm_forward.runtime import selfbench_contract as contract
 
+pytestmark = pytest.mark.unit
+
 # Each protocol: the attributes it holds, and its methods with the names of their parameters behind ``self``.
 PROTOCOLS = {
     selfbench_api.Backend: (
