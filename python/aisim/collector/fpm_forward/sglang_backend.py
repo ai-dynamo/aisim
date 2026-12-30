@@ -964,7 +964,11 @@ def _read_entries(entries: Sequence[OperatorEntry], kind: _Kind, option_values: 
     4. Every entry of ``K8sConfig.extra_env`` is decided by the rule of its row: its value is taken for the
        request field of the row, it has no effect, it is refused, or it is left undecided because the rule
        needs a value that the entry does not hold.
-    5. A taken value and an option of the plan that set one request field must be equal.
+    5. A taken value and an option of the plan that set one request field must be equal. An entry that switches
+       real state on is not taken beside ``--fpm-state auto``: the option leaves the state to the run, the entry
+       asks for the state this run stages, and the request keeps the word of the option. The archive of a
+       campaign holds such an entry for each switch whether or not one was written (config.py
+       ``with_kv_warmup_defaults``), so a launch from the archive could not hold it against the option.
     6. The three dataset names give the one field ``content.dataset``.
 
     No sentence of ``problems`` holds the value of an entry.
@@ -1029,6 +1033,8 @@ def _read_entries(entries: Sequence[OperatorEntry], kind: _Kind, option_values: 
     for entry, row in of_extra_env:
         decision = row.rule(entry.name, row, entry.value, context)
         if decision.outcome == _TAKEN:
+            if row.rule is _state_entry and option_values.get(row.field) == selfbench_contract.AUTO:
+                continue
             taken[row.field] = (entry, decision.value)
         elif decision.outcome == _IGNORED_OUTCOME:
             ignored.append(entry)

@@ -725,7 +725,7 @@ SGLang cell:
 |---|---|
 | `DYN_BENCH_PREFILL_CONTENT` | `random` and `sharegpt_chain` go into `content.source`, as `seeded_token_ids` and `dataset_text`. An empty value has no effect. Any other value refuses the plan, and so does `random` for a model with expert layers ([MoE cells](#moe-cells)). |
 | `DYN_BENCH_CONTENT_SEED` | The value goes into `content.seed`. An empty value, or one with a character below U+0020 such as a tab or a line break, refuses the plan. |
-| `DYN_BENCH_PREFILL_REAL_SEED`, `DYN_BENCH_KV_WARMUP` | `on`, `1` and `true`, in upper or lower case, go into the request as `real`: `DYN_BENCH_PREFILL_REAL_SEED` into `state.prefill_prefix`, `DYN_BENCH_KV_WARMUP` into `state.decode_context`. `off`, `0` and `false` refuse the plan, because the launcher stages real cached state only; any other value, an empty one included, is refused for every backend. |
+| `DYN_BENCH_PREFILL_REAL_SEED`, `DYN_BENCH_KV_WARMUP` | `on`, `1` and `true`, in upper or lower case, go into the request as `real`: `DYN_BENCH_PREFILL_REAL_SEED` into `state.prefill_prefix`, `DYN_BENCH_KV_WARMUP` into `state.decode_context`. Beside `--fpm-state auto` such an entry is not taken and the request keeps `auto`: the option leaves the state to the run, and the archive of a campaign holds an entry for each switch whether or not one was written. `off`, `0` and `false` refuse the plan, because the launcher stages real cached state only; any other value, an empty one included, is refused for every backend. |
 | `DYN_BENCH_KV_WARMUP_DATASET`, `DYN_BENCH_KV_WARMUP_SHA256`, `DYN_BENCH_KV_WARMUP_CACHE_DIR` | In a cell that sends dataset text the values go into `content.dataset.uri`, `.sha256` and `.cache_dir`; [MoE cells](#moe-cells) has the values that refuse the plan. In a cell that sends seeded token ids, and with an empty value, the entry has no effect. |
 | `DYN_PREFIX_MAX_BATCH_SIZE_SAMPLES` | In a formal prefill cell without a points file the value goes into `workload.points.caps.prefill_batch_size_samples` ([Prefill batch sizes](#prefill-batch-sizes)). In every other cell the entry has no effect. |
 | `DYN_DECODE_MAX_KV_READ_TOKEN_SAMPLES`, `DYN_DECODE_MAX_BATCH_SIZE_SAMPLES` | In a formal decode cell without a points file the values go into `workload.points.caps.decode_context_token_samples` and `workload.points.caps.decode_batch_size_samples`. In every other cell the entry has no effect. |
@@ -750,6 +750,8 @@ plan of the prefill phase alone. An option and an entry that give
 one field of the request different values refuse the plan as well
 (`K8sConfig.extra_env sets DYN_BENCH_CONTENT_SEED, and --fpm-content-seed
 gives content.seed of the request another value. Give the setting once.`).
+An entry that switches real cached state on beside `--fpm-state auto` is
+no such pair (the table above).
 A refusal names the place of the entry, its name, the reason and the way
 on: `K8sConfig.extra_env sets DYN_BENCH_POOL_TAG: it is not supported.
 Remove it.`
@@ -2474,7 +2476,9 @@ The archive holds an entry for `DYN_BENCH_KV_WARMUP` and for
 `DYN_BENCH_PREFILL_REAL_SEED` whether or not one was written, so a launch
 from the archive asks for real cached state by its word where the campaign
 left the state to the run. The comparison leaves the word of the request
-out and reads what each run resolved.
+out and reads what each run resolved. A campaign planned with
+`--fpm-state auto` is repeated with `auto`: the entries of the archive are
+no second setting beside that option.
 
 A smoke campaign is no source of a comparison. Its cells ran under the
 limits of a smoke, which no launch of a repeat runs under, so the command

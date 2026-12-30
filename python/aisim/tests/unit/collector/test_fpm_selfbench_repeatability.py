@@ -772,10 +772,22 @@ def test_the_dataset_of_two_launches_is_compared_by_what_says_which_text_was_mea
 # ---------------------------------------------------------------------------------------------------------------
 
 
+# The state option of the source plan, and the cached state each launch of the repeat asks for.
+STATE_OF_A_REPEAT = [
+    # The archive names the cached state that the campaign left to the run, so each launch asks for it by its
+    # word.
+    pytest.param({}, "real", id="no-state-option"),
+    # ``--fpm-state auto`` leaves the state to the run in so many words. The entries of the archive are no
+    # second setting beside it, and each launch asks what the campaign asked.
+    pytest.param({"fpm_state": "auto"}, "auto", id="state-auto"),
+]
+
+
+@pytest.mark.parametrize(("options", "asked"), STATE_OF_A_REPEAT)
 def test_the_command_repeats_an_sglang_campaign_with_the_deployment_inputs_the_campaign_archived(
-    monkeypatch, tmp_path, capsys
+    monkeypatch, tmp_path, capsys, options, asked
 ):
-    _plan, campaign, checkpoint = _source(monkeypatch, tmp_path)
+    _plan, campaign, checkpoint = _source(monkeypatch, tmp_path, **options)
     archived = json.loads((campaign / "generator-overrides.json").read_text())
     assert archived["K8sConfig"]["k8s_image"] == FAKE_IMAGE
     launches = _launches(monkeypatch)
@@ -790,8 +802,8 @@ def test_the_command_repeats_an_sglang_campaign_with_the_deployment_inputs_the_c
 
     printed = json.loads(capsys.readouterr().out)
     assert (len(launches), printed["status"]) == (6, "passed")
-    # The archive names the cached state that the campaign left to the run, so each launch asked for it by
-    # its word. The comparison reads the protocol as each run resolved it.
+    # The archive holds an entry for each state switch although none was written. The comparison reads the
+    # protocol as each run resolved it.
     assert archived["K8sConfig"]["extra_env"] == [
         {"name": "DYN_BENCH_KV_WARMUP", "value": "on"},
         {"name": "DYN_BENCH_PREFILL_REAL_SEED", "value": "on"},
@@ -799,7 +811,7 @@ def test_the_command_repeats_an_sglang_campaign_with_the_deployment_inputs_the_c
     source_request = json.loads(next(campaign.rglob("request.json")).read_text())
     assert source_request["state"] == {"prefill_prefix": "auto", "decode_context": "auto"}
     assert {json.dumps(launch.request["state"], sort_keys=True) for launch in launches} == {
-        json.dumps({"prefill_prefix": "real", "decode_context": "real"}, sort_keys=True)
+        json.dumps({"prefill_prefix": asked, "decode_context": asked}, sort_keys=True)
     }
     assert printed == json.loads((tmp_path / "repeat" / repeatability.REPORT_FILENAME).read_text())
     assert printed["execution"]["warnings"] == STATEMENTS
