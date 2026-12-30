@@ -36,7 +36,8 @@ What decides a run
 What ``main`` does, in this order
     1. Reads the clock. The time budget counts from here, so the engine build is inside it.
     2. Reads the command line and the request file. The reader refuses an unknown key. Refuses a request
-       that names another backend than SGLang.
+       that names another backend than SGLang, and one whose dataset address could carry a secret
+       (``_dataset_address_problem``): every result holds its request, so no file is written for it.
     3. Records the environment of the pod as it was inherited, before SGLang is imported
        (selfbench_contract.py ``environment_record``). Makes the run id and the run object, so that every
        later failure can be written as a failed result.
@@ -624,6 +625,21 @@ _NO_FILE_FOR_ANOTHER_BACKEND = (
 )
 
 
+# Why a launch whose request names the dataset by an address that could carry a secret leaves every file as
+# it was: not even a failed result could say so without the address.
+_NO_FILE_WITH_THE_ADDRESS = (
+    "no result file was written or deleted: every result holds the request it answers, "
+    "and the address would stand in it in clear"
+)
+# What the launcher says of such an address, by its form (sglbench_rules.py ``dataset_address_secret``).
+_ADDRESS_FORMS = {
+    rules.ADDRESS_AFTER_WHITE_SPACE: "starts with white space, behind which an address with a scheme would be "
+    "read as a path",
+    rules.ADDRESS_WITH_QUERY: "carries a query string",
+    rules.ADDRESS_WITH_USER: "carries user information before the host",
+}
+
+
 class _Refused(Exception):
     """The launch is refused before any file is written or deleted.
 
@@ -769,6 +785,21 @@ def _backend_problem(request: dict, document: dict) -> str | None:
     if request["target"]["backend"] == rules.BACKEND:
         return None
     return "; ".join(refusal["message"] for refusal in contract.request_refusals(rules.capabilities(), document))
+
+
+def _dataset_address_problem(request: dict) -> str | None:
+    """Why the address of the dataset is not taken, or None: it has a form that could carry a secret.
+
+    The rule is the one the collector holds a campaign to (sglbench_rules.py ``dataset_address_secret``), so
+    a request the collector wrote passes here. The text names the form and does not repeat the address.
+    """
+    form = rules.dataset_address_secret(request["content"]["dataset"]["uri"])
+    if form is None:
+        return None
+    return (
+        f"content.dataset.uri of the request {_ADDRESS_FORMS[form]}; put the file into the pod and give its "
+        "path, or put it into the cache folder under its own name and give the address in a form without that"
+    )
 
 
 def _request_problem(request: dict, document: dict, request_path: str, hf_home: str | None) -> str | None:
@@ -2294,6 +2325,9 @@ def main(argv: list[str] | None = None) -> int:
         problem = _backend_problem(read["request"], read["document"])
         if problem is not None:
             raise _Refused(problem, _NO_FILE_FOR_ANOTHER_BACKEND)
+        problem = _dataset_address_problem(read["request"])
+        if problem is not None:
+            raise _Refused(problem, _NO_FILE_WITH_THE_ADDRESS)
         problem = _input_problem(read["request"], request_path, hf_home)
         if problem is not None:
             raise _Refused(problem, _NO_FILE_OVER_AN_INPUT)

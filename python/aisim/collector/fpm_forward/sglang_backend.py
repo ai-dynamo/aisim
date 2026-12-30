@@ -478,8 +478,6 @@ _CONTENT_WORDS = {
     "random": selfbench_contract.CONTENT_SEEDED_TOKEN_IDS,
     "sharegpt_chain": selfbench_contract.CONTENT_DATASET_TEXT,
 }
-# A value that starts like this is read as an address with a scheme, and every other value as a path.
-_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 # The digest of a file as a request holds it (runtime/selfbench_contract.py ``_sha256``).
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 # The one name of the two that ask for unequal requests of a point which decides when both are set.
@@ -751,36 +749,31 @@ def _dataset_value(value: str | None, context: _Context) -> _Decision | None:
 
 
 def _dataset_address_entry(_name: str, _row: _Entry, value: str | None, context: _Context) -> _Decision:
-    # The address is taken as it is given, and the request of every cell holds it in clear. So an address with
-    # a scheme is refused in the two forms that carry a secret: a query string, and user information in the
-    # authority, which is the text between "://" and the next "/", "?" or "#". A value without a scheme is a
-    # path, and a "?" in it is part of a name. A value that starts with white space is refused whatever follows:
-    # an address behind it would be read as a path, and its secret would stand in the request all the same.
+    # The address is taken as it is given, and the request of every cell holds it in clear. So it is refused
+    # in the forms that could carry a secret (runtime/sglbench_rules.py ``dataset_address_secret``, which
+    # says what they are; the launcher in the pod holds its request to the same rule).
     decided = _dataset_value(value, context)
     if decided is not None:
         return decided
-    if value != value.lstrip():
+    form = sglbench_rules.dataset_address_secret(value)
+    way = "Put the file into the pod and give its path, or put it into the cache folder under its own name and "
+    if form == sglbench_rules.ADDRESS_AFTER_WHITE_SPACE:
         return _entry_refused(
             "the address of the dataset starts with white space, behind which an address with a scheme would be "
             "read as a path",
             "Give the value without the white space in front of it",
         )
-    scheme = _SCHEME.match(value)
-    if scheme is not None:
-        way = "Put the file into the pod and give its path, or put it into the cache folder under its own name and "
-        rest = value[scheme.end() :]
-        if "?" in rest:
-            return _entry_refused(
-                "the address of the dataset carries a query string, which the request of every cell would hold in "
-                "clear",
-                way + "give the address without the query string",
-            )
-        if "@" in re.split(r"[/?#]", rest, maxsplit=1)[0]:
-            return _entry_refused(
-                "the address of the dataset carries user information before the host, which the request of every "
-                "cell would hold in clear",
-                way + "give the address without the user information",
-            )
+    if form == sglbench_rules.ADDRESS_WITH_QUERY:
+        return _entry_refused(
+            "the address of the dataset carries a query string, which the request of every cell would hold in clear",
+            way + "give the address without the query string",
+        )
+    if form == sglbench_rules.ADDRESS_WITH_USER:
+        return _entry_refused(
+            "the address of the dataset carries user information before the host, which the request of every "
+            "cell would hold in clear",
+            way + "give the address without the user information",
+        )
     return _taken(value)
 
 

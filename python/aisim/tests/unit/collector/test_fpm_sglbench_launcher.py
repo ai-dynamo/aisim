@@ -3203,6 +3203,47 @@ def test_exit_code_64_and_no_file_when_the_command_line_or_the_request_cannot_be
     assert second == f"[sglbench] {note}"
 
 
+# FAKE addresses of a dataset in the forms that could carry a secret, each with what the launcher says of it.
+_NO_FILE_WITH_THE_ADDRESS = (
+    "no result file was written or deleted: every result holds the request it answers, "
+    "and the address would stand in it in clear"
+)
+SECRET_ADDRESSES = [
+    ("https://datasets.fake.invalid/FAKE.json?token=FAKE-token", "carries a query string"),
+    ("https://FAKE-user:FAKE-word@datasets.fake.invalid/FAKE.json", "carries user information before the host"),
+    (
+        " https://datasets.fake.invalid/FAKE.json?token=FAKE-token",
+        "starts with white space, behind which an address with a scheme would be read as a path",
+    ),
+]
+
+
+@pytest.mark.parametrize(("address", "form"), SECRET_ADDRESSES, ids=["query", "user", "white space"])
+def test_exit_code_64_and_no_file_for_a_dataset_address_that_could_carry_a_secret(
+    tmp_path, monkeypatch, capsys, address, form
+):
+    # No cell of the collector holds such an address: the collector refuses it when it plans the campaign. A
+    # launcher that is started by hand is held to the same rule, before a file could hold the request.
+    world = _FakeWorld()
+    _install_fakes(monkeypatch, world)
+    results = tmp_path / "results"
+    document = _request_document("prefill", str(results / "benchmark.json"))
+    _put(document, "content.dataset.uri", address)
+    request_path = _write_request(tmp_path / "FAKE-request", document)
+    before = _tree(tmp_path)
+
+    code = launcher.main(_command(request_path, _fake_sglang_argv()))
+
+    assert code == 64
+    assert world.events == ["clock"] and not results.exists()
+    assert _tree(tmp_path) == before
+    first, second = _stderr_lines(capsys)
+    assert first.startswith(f"[sglbench] FAILED: rejected: content.dataset.uri of the request {form}; ")
+    assert second == f"[sglbench] {_NO_FILE_WITH_THE_ADDRESS}"
+    # What is printed names the form and not the address.
+    assert "FAKE-token" not in first + second and "FAKE-word" not in first + second
+
+
 def test_exit_code_70_and_no_file_when_not_even_a_failed_result_can_be_built(tmp_path, monkeypatch, capsys):
     world = _FakeWorld()
     _install_fakes(monkeypatch, world)
@@ -3282,7 +3323,7 @@ def test_exit_code_64_and_nothing_deleted_when_the_dataset_file_is_a_result_file
         _put(document, "content.dataset.cache_dir", str(results))
     dataset.write_bytes(text)
     before = sorted(path.name for path in results.iterdir())
-    address = "https://example.invalid/data/benchmark_merged.json?x=1"
+    address = "https://example.invalid/data/benchmark_merged.json"
     _put(document, "content.dataset.uri", str(dataset) if said == "the dataset file" else address)
     request_path = _write_request(tmp_path / "FAKE-request", document)
 
@@ -5099,9 +5140,11 @@ def test_a_text_run_takes_a_downloaded_dataset_and_then_the_cached_file(tmp_path
     data = json.dumps(records).encode()
     cache = tmp_path / "FAKE-cache"
     fake = _FakeUrlopen(data)
+    # The address of a launch has no query string: one with it is refused before a file is written.
+    address = FAKE_DATASET_URL.split("?")[0]
     fields = {
         "content.source": "dataset_text",
-        "content.dataset.uri": FAKE_DATASET_URL,
+        "content.dataset.uri": address,
         "content.dataset.cache_dir": str(cache),
         "content.dataset.sha256": _sha256(data),
     }
@@ -5121,14 +5164,14 @@ def test_a_text_run_takes_a_downloaded_dataset_and_then_the_cached_file(tmp_path
         "sha256": _sha256(data),
         "collection_pool": "conversation_sha256_even",
         "conversations": len(_fake_kept_texts(records)),
-        "url": FAKE_DATASET_URL.split("?")[0],  # without the query string
+        "url": address,
         "downloaded": True,
         "cache_dir": str(cache),
     }
     first_file, second_file = _assert_accepted(first), _assert_accepted(second)
     assert first_file["protocol"]["content"]["dataset"] == record
     assert second_file["protocol"]["content"]["dataset"] == {**record, "downloaded": False}
-    assert fake.calls == [((FAKE_DATASET_URL,), {"timeout": 60})]
+    assert fake.calls == [((address,), {"timeout": 60})]
     assert not retired.exists() and first_file["environment"]["retired_set"] == [ENV_CACHE_DIR]
     # Both launches sent the same prompts: the content is a function of the seed and of the pool.
     assert [call.prompts for call in first.world.calls] == [call.prompts for call in second.world.calls]
