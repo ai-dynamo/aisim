@@ -36,7 +36,9 @@ What decides a run
 What ``main`` does, in this order
     1. Reads the clock. The time budget counts from here, so the engine build is inside it.
     2. Reads the command line and the request file. The reader refuses an unknown key. Refuses a request
-       that names another backend than SGLang.
+       that names another backend than SGLang, and one whose dataset address could carry a secret
+       (selfbench_driver.py ``dataset_address_problem``): every result holds its request, so no file is
+       written for it.
     3. Records the environment of the pod as it was inherited, before SGLang is imported
        (selfbench_contract.py ``environment_record``). Makes the run id and the run object, so that every
        later failure can be written as a failed result.
@@ -1379,18 +1381,38 @@ _SECRET_FIELDS = (
 )
 # What stands in the place of such a value, in the dump and in ``engine.argv`` of the result.
 _REDACTED = "<redacted>"
+# SGLang's parser takes a shortened option name (``argparse`` with its default ``allow_abbrev``), so
+# ``--api-k`` is ``--api-key``. Two options of SGLang have a whole name that begins the name of an option of
+# ``_SECRET_FIELDS`` and hold no secret themselves (srt/arg_groups/fields/serving.py ``Serving.ssl_keyfile``,
+# srt/arg_groups/fields/memory.py ``Memory.hicache_storage_backend``): these two are not shortened names.
+_WHOLE_NAMES_THAT_BEGIN_A_SECRET_ONE = ("ssl_keyfile", "hicache_storage_backend")
+
+
+def _is_a_secret_option(name: str) -> bool:
+    """Whether ``name`` is an option of ``_SECRET_FIELDS``, written whole or shortened, with ``-`` or ``_``.
+
+    A shortened name is one that begins the name of such an option. SGLang's parser takes it where no other
+    option begins the same way and refuses it otherwise; this function does not know SGLang's other options
+    and takes every such beginning as the secret option, so a value is hidden once too often and never once
+    too rarely.
+    """
+    if not name.startswith("--") or name == "--":
+        return False
+    word = name[2:].replace("-", "_")
+    if word in _WHOLE_NAMES_THAT_BEGIN_A_SECRET_ONE:
+        return False
+    return any(field.startswith(word) for field in _SECRET_FIELDS)
 
 
 def _without_secret_values(argv: Sequence[str]) -> list[str]:
     """``argv`` with the value of each option of ``_SECRET_FIELDS`` replaced by ``_REDACTED``.
 
     ``engine.argv`` of the result is copied to the collector host, as the dump of the resolved arguments is.
-    An option is known by its whole name, with dashes or with underscores (``--api-key``, ``--api_key``), and
-    its value is the text behind ``=`` or the next argument. A shortened name, which SGLang's parser also
-    takes, is not known here. The arguments of a collector cell are derived from the values of its request and
-    hold none of these options, so the host still finds the command it rendered.
+    An option is known by its name, whole or shortened as SGLang's parser takes it, with dashes or with
+    underscores (``--api-key``, ``--api_key``, ``--api-k``), and its value is the text behind ``=`` or the
+    next argument. The arguments of a collector cell are derived from the values of its request and hold
+    none of these options, so the host still finds the command it rendered.
     """
-    names = {f"--{field}" for field in _SECRET_FIELDS} | {f"--{field.replace('_', '-')}" for field in _SECRET_FIELDS}
     shown: list[str] = []
     value_follows = False
     for argument in argv:
@@ -1398,11 +1420,11 @@ def _without_secret_values(argv: Sequence[str]) -> list[str]:
         if value_follows:
             shown.append(_REDACTED)
             value_follows = False
-        elif name in names and assigned:
+        elif _is_a_secret_option(name) and assigned:
             shown.append(f"{name}={_REDACTED}")
         else:
             shown.append(argument)
-            value_follows = name in names
+            value_follows = _is_a_secret_option(name)
     return shown
 
 

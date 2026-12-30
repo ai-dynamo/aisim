@@ -17,7 +17,8 @@ Who brings what
 
 The order of one run (``selfbench_driver.main`` and ``selfbench_driver.Run.execute``)
     1.  The command line and the request file are read. A request for another backend than
-        ``adapter.name`` and an input file under the name of a result file end the launch with no file.
+        ``adapter.name``, a dataset address that could carry a secret and an input file under the name of a
+        result file end the launch with no file.
     2.  The run is made, the stop signals are taken, the result files of an earlier run are removed and the
         run line is printed, with ``adapter.run_note`` at its end.
     3.  The capability table of ``adapter.rules`` and ``adapter.request_problem`` decide whether the request

@@ -925,7 +925,8 @@ def test_an_entry_is_judged_by_the_expert_layers_that_sglang_finds_in_a_model_th
     seeded = _with_environment((word, "random"))
 
     def planned(overrides=None):
-        options = {"fpm_gpu_counts": [2], "generator_overrides": overrides}
+        # On one GPU: a cell with tensor parallelism of such a model is refused when the plan is made.
+        options = {"fpm_gpu_counts": [1], "generator_overrides": overrides}
         return _sglang_plan(tmp_path, monkeypatch, MODEL, one_expert, **options)
 
     plan = planned()
@@ -960,8 +961,6 @@ ONE_FIELD_TWICE = [
     ({"fpm_content": "dataset_text"}, "DYN_BENCH_PREFILL_CONTENT", "random", "--fpm-content", "content.source"),
     # The word that leaves the choice to the backend is a value of the request like every other.
     ({"fpm_content": "auto"}, "DYN_BENCH_PREFILL_CONTENT", "random", "--fpm-content", "content.source"),
-    ({"fpm_state": "auto"}, "DYN_BENCH_KV_WARMUP", "on", "--fpm-state", "state.decode_context"),
-    ({"fpm_state": "auto"}, "DYN_BENCH_PREFILL_REAL_SEED", "1", "--fpm-state", "state.prefill_prefix"),
 ]
 
 
@@ -969,10 +968,7 @@ ONE_FIELD_TWICE = [
 def test_an_option_and_an_entry_that_disagree_are_refused(tmp_path, monkeypatch, option, name, value, typed, field):
     plan = _plan(tmp_path, monkeypatch, **option)
     text = f"{EXTRA_ENV} sets {name}, and {typed} gives {field} of the request another value. Give the setting once."
-    forms = [_with_environment((name, value))]
-    if name not in STATE:
-        # A state switch is loaded as a literal alone.
-        forms.append(_with_references(monkeypatch, (name, value)))
+    forms = [_with_environment((name, value)), _with_references(monkeypatch, (name, value))]
 
     for cell in plan.cells:
         for overrides in forms:
@@ -1000,6 +996,27 @@ def test_an_option_and_an_entry_that_agree_give_the_field_once(tmp_path, monkeyp
         assert entries.generator_overrides["K8sConfig"]["extra_env"] == []
         assert request == _derive(plan, cell, DEPLOYMENT)[1]
         assert plan.options.selfbench_request()[field] == held
+
+
+@pytest.mark.parametrize(("name", "value"), [("DYN_BENCH_KV_WARMUP", "on"), ("DYN_BENCH_PREFILL_REAL_SEED", "1")])
+def test_an_entry_for_real_state_is_no_second_setting_beside_the_option_that_leaves_the_state_to_the_run(
+    tmp_path, monkeypatch, name, value
+):
+    plan = _plan(tmp_path, monkeypatch, fpm_state="auto")
+    # The archive of a campaign holds an entry for each switch whether or not one was written, so the inputs a
+    # repeat reads back are held like the inputs the campaign was planned with.
+    archived = config.archive_generator_overrides(DEPLOYMENT)
+    assert [item["name"] for item in archived["K8sConfig"]["extra_env"]] == list(config.FPM_KV_WARMUP_DEFAULTS)
+
+    for cell in plan.cells:
+        as_planned = _derive(plan, cell, DEPLOYMENT)[1]
+        assert as_planned["state"] == {"prefill_prefix": "auto", "decode_context": "auto"}
+        for overrides in (_with_environment((name, value)), archived):
+            entries, request = _derive(plan, cell, overrides)
+            # The entry is not taken, so it stays in the inputs, and the request keeps the word of the option.
+            assert entries.request_values == {}
+            assert entries.generator_overrides is overrides
+            assert request == as_planned
 
 
 # ---------------------------------------------------------------------------------------------------------------

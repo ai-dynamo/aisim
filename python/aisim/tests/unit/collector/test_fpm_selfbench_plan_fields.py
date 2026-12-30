@@ -687,17 +687,23 @@ def test_the_expert_layers_of_a_model_are_what_sglangs_own_rule_finds_in_its_con
     path = tmp_path / "between.json"
     path.write_text(json.dumps(BETWEEN_THE_TWO_TESTS))
     model = {"model_config_path": str(path)}
+    # On one GPU: a cell with tensor parallelism of such a model is refused when the plan is made.
+    one_gpu = ("--fpm-gpu-counts", "1")
 
-    plan = _plan(tmp_path, **model)
+    plan = _plan(tmp_path, *one_gpu, **model)
     assert not plan.capability.is_moe
-    assert {cell.parallel_strategy for cell in plan.cells} == {"single", "tp"}
+    assert {cell.parallel_strategy for cell in plan.cells} == {"single"}
     assert rules.has_expert_layers(plan.capability.model_config.payload)
 
     facts = contract.capability_facts(has_expert_layers=True)
     text = contract.capability_refusal(_sglang_table(), "content.source", "seeded_token_ids", facts)
     assert text.startswith("content.source = seeded_token_ids is not supported for a model with expert layers")
-    assert _plan_refusal(tmp_path, "--fpm-content", "seeded_token_ids", **model) == text
-    assert _plan(tmp_path, "--fpm-content", "dataset_text", **model).cells
+    assert _plan_refusal(tmp_path, *one_gpu, "--fpm-content", "seeded_token_ids", **model) == text
+    assert _plan(tmp_path, *one_gpu, "--fpm-content", "dataset_text", **model).cells
+    assert _plan_refusal(tmp_path, **model).startswith(
+        "SGLang FPM collection does not support tensor parallelism for a model that the planner takes for one "
+        "without expert layers and in which SGLang finds them"
+    )
 
 
 def test_an_sglang_plan_takes_the_default_of_its_one_engine_option_and_nothing_else(tmp_path):
