@@ -3403,6 +3403,93 @@ def test_recommendation_round_trips_sglang_decode_controls(enabled, reserve) -> 
     assert EngineReplayRunnerFactory().create(0).run(spec).metrics["completed_requests"] == 2
 
 
+@pytest.mark.parametrize("reserve", [0, 384])
+def test_mixed_mode_recommendation_applies_sglang_decode_reserve_only_to_disagg(reserve) -> None:
+    from aisim.compiler import prediction_to_replay_spec
+
+    worker = {
+        "kv_cache": {"capacity": {"type": "fixed", "blocks": 2048}},
+        "timing": {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+    }
+    config = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                **_engine(),
+                "mode": {"choices": ["aggregated", "disaggregated"]},
+                "backend": "sglang",
+                "context_length": 4096,
+                "workers": {
+                    "aggregated": worker,
+                    "prefill": worker,
+                    "decode": {**worker, "scheduler": {"reserved_decode_tokens": reserve}},
+                },
+            },
+            "traffic": {
+                "source": {"type": "synthetic"},
+                "load": {"type": "concurrency", "concurrency": 8},
+                "stop": {"requests": 100},
+            },
+            "evaluation": {"sla": {"itl_ms": 30}},
+            "optimization": {"target": "min_gpus"},
+        }
+    )
+
+    space = recommendation_to_sweeper(config).search_space
+    assert space.deployment_mode == ["agg", "disagg"]
+    assert space.decode_reserved_decode_tokens == reserve
+
+    replica = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
+    agg_sample = unroll_sample(
+        search_space=space,
+        selection={
+            "deployment_mode": "agg",
+            "backend": "sglang",
+            "agg_max_num_batched_tokens": 8192,
+            "agg_max_num_seqs": 8,
+        },
+        parallel_config=replica,
+    )
+    disagg_sample = unroll_sample(
+        search_space=space,
+        selection={
+            "deployment_mode": "disagg",
+            "backend": "sglang",
+            "prefill_max_num_batched_tokens": 8192,
+            "prefill_max_num_seqs": 8,
+            "decode_max_num_batched_tokens": 8192,
+            "decode_max_num_seqs": 8,
+        },
+        parallel_config=DisaggParallelConfig(replica, replica),
+    )
+    assert "decode_reserved_decode_tokens" not in agg_sample
+    assert disagg_sample["decode_reserved_decode_tokens"] == reserve
+
+    agg_deployment = build_backend_deployment(agg_sample, backend_version="0.5.22")
+    disagg_deployment = build_backend_deployment(disagg_sample, backend_version="0.5.22")
+    assert "num_reserved_decode_tokens" not in agg_deployment.agg_engine_args.get("sglang", {})
+    assert "num_reserved_decode_tokens" not in disagg_deployment.prefill_engine_args.get("sglang", {})
+    assert disagg_deployment.decode_engine_args["sglang"] == {"num_reserved_decode_tokens": reserve}
+
+    workload = {"isl": 16, "osl": 4, "concurrency": 1, "num_request_ratio": 2}
+    agg_spec = ReplaySpec(backend_deployment=agg_deployment, workload=workload, goal={"target": "throughput"})
+    disagg_spec = ReplaySpec(backend_deployment=disagg_deployment, workload=workload, goal={"target": "throughput"})
+
+    agg_prediction = _candidate_prediction(config, agg_sample, agg_spec, adapter_sections={})
+    assert "reserved_decode_tokens" not in agg_prediction["engine"]["workers"]["aggregated"]["scheduler"]
+    agg_restored = CorePredictionConfig.model_validate(yaml.safe_load(yaml.safe_dump(agg_prediction)))
+    assert agg_restored.engine.workers.aggregated.scheduler.reserved_decode_tokens is None
+    agg_compiled = prediction_to_replay_spec(agg_restored).backend_deployment
+    assert "num_reserved_decode_tokens" not in agg_compiled.agg_engine_args.get("sglang", {})
+
+    disagg_prediction = _candidate_prediction(config, disagg_sample, disagg_spec, adapter_sections={})
+    disagg_restored = CorePredictionConfig.model_validate(yaml.safe_load(yaml.safe_dump(disagg_prediction)))
+    assert disagg_restored.engine.workers.prefill.scheduler.reserved_decode_tokens is None
+    assert disagg_restored.engine.workers.decode.scheduler.reserved_decode_tokens == reserve
+    disagg_compiled = prediction_to_replay_spec(disagg_restored).backend_deployment
+    assert "num_reserved_decode_tokens" not in disagg_compiled.prefill_engine_args.get("sglang", {})
+    assert disagg_compiled.decode_engine_args["sglang"] == {"num_reserved_decode_tokens": reserve}
+
+
 @pytest.mark.parametrize("schema", [CorePredictionConfig, CoreRecommendationConfig])
 @pytest.mark.parametrize(
     ("backend", "role", "value", "invalid_scope"),

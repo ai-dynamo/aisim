@@ -184,6 +184,54 @@ def test_decode_engine_payload_rejects_reserve_outside_native_sglang_disagg(over
         deploy_module._engine_args_payload(sample, "decode", backend_version=BACKEND_VERSION)
 
 
+@pytest.mark.parametrize("reserve", [0, 384])
+def test_mixed_mode_sweep_lowers_decode_reserve_only_on_disagg_decode(reserve):
+    replica = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), 1)
+    space = _space(
+        backend=["sglang"],
+        deployment_mode=["agg", "disagg"],
+        decode_reserved_decode_tokens=reserve,
+    )
+    agg_sample = unroll_sample(
+        search_space=space,
+        selection=_agg_selection(
+            backend="sglang",
+            deployment_mode="agg",
+            agg_max_num_batched_tokens=8192,
+            agg_max_num_seqs=256,
+        ),
+        parallel_config=replica,
+    )
+    disagg_sample = unroll_sample(
+        search_space=space,
+        selection=_agg_selection(
+            backend="sglang",
+            deployment_mode="disagg",
+            prefill_max_num_batched_tokens=8192,
+            prefill_max_num_seqs=4,
+            decode_max_num_batched_tokens=8192,
+            decode_max_num_seqs=256,
+        ),
+        parallel_config=DisaggParallelConfig(replica, replica),
+    )
+
+    assert "decode_reserved_decode_tokens" not in agg_sample
+    assert disagg_sample["decode_reserved_decode_tokens"] == reserve
+
+    agg_deployment = build_backend_deployment(agg_sample, backend_version=BACKEND_VERSION)
+    disagg_deployment = build_backend_deployment(disagg_sample, backend_version=BACKEND_VERSION)
+
+    assert "num_reserved_decode_tokens" not in agg_deployment.agg_engine_args.get("sglang", {})
+    assert "num_reserved_decode_tokens" not in deploy_module._engine_args_payload(
+        agg_sample, "agg", backend_version=BACKEND_VERSION
+    ).get("sglang", {})
+    assert "num_reserved_decode_tokens" not in disagg_deployment.prefill_engine_args.get("sglang", {})
+    assert disagg_deployment.decode_engine_args["sglang"] == {"num_reserved_decode_tokens": reserve}
+    assert deploy_module._engine_args_payload(disagg_sample, "decode", backend_version=BACKEND_VERSION)["sglang"] == {
+        "num_reserved_decode_tokens": reserve
+    }
+
+
 @pytest.mark.parametrize(
     ("backend", "enabled", "prefix_caching", "nextn", "expected"),
     [
