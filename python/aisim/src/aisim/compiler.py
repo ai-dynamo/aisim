@@ -76,10 +76,11 @@ def prediction_to_replay_spec(
     it. Without the option, native Replay refuses such a model.
 
     ``cpu_overhead_endpoint`` (for example ``"chat"``) opts in to the measured serving-path CPU overhead of the
-    pinned ``host-cost`` dataset (:mod:`aisim_core.host_cost.replay`) for offline token replay without adapters. It
+    pinned ``host-cost`` dataset (:mod:`aisim_core.host_cost.replay`) for token replay without adapters. It
     fills ``engine.tokenization`` and ``engine.extra_cpu_overhead`` only where the config leaves them unset, and only
     for a deployment that has been measured; there is no default for any other. ``cpu_overhead_host_cpu`` is the
-    serving nodes' host CPU model (for example ``"Intel(R) Xeon(R) Platinum 8559C"``) and is required with it: a
+    serving nodes' host CPU model as ``lscpu`` reports it (for example ``"Intel(R) Xeon(R) Platinum 8559C"``, or
+    ``"Neoverse-V2"`` on Grace) and is required with it: a
     system name does not say which CPU its hosts have, and a measurement is used only on the CPU it was taken on.
     """
     if (cpu_overhead_endpoint is None) != (cpu_overhead_host_cpu is None):
@@ -93,9 +94,6 @@ def prediction_to_replay_spec(
         raise ValueError("ngram speculation requires the offline engine stack without adapters")
     if config.engine.speculation is not None and execution_mode != "offline":
         raise ValueError("speculation requires offline execution")
-    warmup_policy = config.traffic.load.agentic_warmup_policy
-    if warmup_policy != "repeated_prefixes" and execution_mode != "offline":
-        raise ValueError(f"{warmup_policy} requires offline execution")
     if has_afd(config.engine.workers) and (adapter_specs or execution_mode != "offline"):
         raise ValueError("AFD roles require the offline engine stack without adapters")
     for role in ("aggregated", "prefill", "decode"):
@@ -108,7 +106,7 @@ def prediction_to_replay_spec(
         config.engine, workload=workload, estimate_missing_state_cache=estimate_missing_state_cache
     )
     deployment = _pin_estimator_version_aliases(deployment, config.engine)
-    if cpu_overhead_endpoint is not None and execution_mode == "offline" and not adapter_specs:
+    if cpu_overhead_endpoint is not None and not adapter_specs:
         deployment = _apply_measured_cpu_overhead(
             deployment, config.engine, cpu_overhead_endpoint, cpu_overhead_host_cpu
         )
@@ -284,17 +282,6 @@ def _prediction_encoder(config: CorePredictionConfig, workload):
     if len(pools) != 1:
         raise ValueError("prediction requires exactly one feasible encoder pool")
     return next(iter(pools.values()))
-
-
-def _tokenization(engine: EnginePredictionConfig) -> dict[str, JSONValue] | None:
-    tokenization = getattr(engine, "tokenization", None)
-    if tokenization is None or (tokenization.base_ms == 0 and tokenization.per_input_token_us == 0):
-        return None
-    return {
-        "workers": tokenization.workers,
-        "base_ms": tokenization.base_ms,
-        "per_input_token_ms": tokenization.per_input_token_us / 1000.0,
-    }
 
 
 def _extra_cpu_overhead(engine: EnginePredictionConfig) -> dict[str, JSONValue] | None:
@@ -475,7 +462,7 @@ def _deployment(
         "deployment_mode": mode,
         "backend": engine.backend,
         "backend_version": engine.backend_version or "",
-        "tokenization": _tokenization(engine),
+        "tokenization": engine.tokenization.replay_payload() if engine.tokenization is not None else None,
         "extra_cpu_overhead": _extra_cpu_overhead(engine),
         "detokenization": _detokenization(engine),
     }
@@ -1244,6 +1231,8 @@ def _worker_engine_args(
         payload["async_scheduling"] = worker.scheduler.async_scheduling
     if worker.scheduler.launch is not None:
         payload["launch"] = worker.scheduler.launch.model_dump(mode="json")
+    if worker.scheduler.attention_dp_balance is not None:
+        payload["attention_dp_balance"] = worker.scheduler.attention_dp_balance.model_dump(mode="json")
     if engine.speculation is not None:
         payload["speculation"] = engine.speculation.model_dump(mode="json")
     if engine.backend_version is not None:
@@ -1503,11 +1492,18 @@ def _worker_engine_args(
     # After the host arguments, which replace the `sglang` entry.
     swa_prefix_tails = _swa_prefix_tails(engine, worker, role)
     if swa_prefix_tails is not None:
+        if cache.mamba_cache is not None:
+            raise ValueError(
+                f"workers.{role}.kv_cache.mamba_cache does not support swa_prefix_tails; "
+                "set kv_cache.swa_prefix_tails to null to disable automatic SWA tails"
+            )
         sglang = payload.setdefault("sglang", {})
         assert isinstance(sglang, dict)
         sglang["swa_prefix_tails"] = swa_prefix_tails
     if cache.hicache is not None:
         payload.setdefault("sglang", {})["hicache"] = cache.hicache.model_dump(mode="json")
+    if cache.mamba_cache is not None:
+        payload.setdefault("sglang", {})["mamba_cache"] = cache.mamba_cache.model_dump(mode="json", exclude_none=True)
     if worker.scheduler.load_balance_method != "round_robin":
         if role not in ("aggregated", "decode"):
             raise ValueError(
@@ -1521,6 +1517,21 @@ def _worker_engine_args(
     if backend == "sglang":
         if worker.scheduler.scheduler_select_time_ms:
             payload.setdefault("sglang", {})["scheduler_select_time_ms"] = worker.scheduler.scheduler_select_time_ms
+        if worker.scheduler.scheduler_recv_interval != 1:
+            payload.setdefault("sglang", {})["scheduler_recv_interval"] = worker.scheduler.scheduler_recv_interval
+        if worker.scheduler.overlap_output_release is not None:
+            payload.setdefault("sglang", {})["overlap_output_release"] = (
+                worker.scheduler.overlap_output_release.model_dump(mode="json")
+            )
+        for field in ("min_free_slots_delay", "prefill_max_requests"):
+            if (value := getattr(worker.scheduler, field)) is not None:
+                payload.setdefault("sglang", {})[field] = value
+        if worker.scheduler.prefill_delayer is not None:
+            payload.setdefault("sglang", {})["prefill_delayer"] = worker.scheduler.prefill_delayer.model_dump(
+                mode="json", exclude_none=True
+            )
+        if worker.scheduler.schedule_policy == "shortest_prefill_first":
+            payload.setdefault("sglang", {})["schedule_policy"] = "shortest_prefill_first"
         # SGLang chunks a prefill at `--chunked-prefill-size`, the public `max_batched_tokens`. Without it
         # the scheduler keeps its 8192 default, and a PD prefill or aggregate worker launched with a smaller
         # chunk is priced on passes several times larger than any it runs. Replay chunks whole pages,
@@ -1544,8 +1555,8 @@ def _worker_model_control(engine, worker, name: str, saved: dict):
     value = getattr(worker.timing, name, None)
     if value is None:
         value = getattr(engine, name)
-        if name == "enable_eplb" and name not in engine.model_fields_set and name in saved:
-            return saved[name]
+        if name in {"enable_eplb", "linear_attention_replayssm_spec"} and name not in engine.model_fields_set:
+            return saved.get(name, value)
     return saved.get(name) if value is None else value
 
 
@@ -1644,7 +1655,16 @@ def _resolve_kv_bytes_per_token(
             else {}
         ),
         **_kv_geometry_controls(engine, worker),
+        nextn=_mtp_depth(engine),
     )
+
+
+def _mtp_depth(engine: EnginePredictionConfig) -> int:
+    """MTP draft depth, from `nextn` or the equivalent `speculation: {kind: mtp}`."""
+    speculation = engine.speculation
+    if speculation is not None and getattr(speculation, "kind", None) == "mtp":
+        return speculation.num_speculative_tokens
+    return engine.nextn or 0
 
 
 def _traffic(
@@ -1682,10 +1702,14 @@ def _traffic(
                 workload["agentic_snapshot"] = load.agentic_snapshot.model_dump(mode="json")
             if load.agentic_warmup:
                 workload["agentic_warmup"] = True
+            if load.agentic_warmup_requests_per_lane is not None:
+                workload["agentic_warmup_requests_per_lane"] = load.agentic_warmup_requests_per_lane
             if load.agentic_warmup_policy != "repeated_prefixes":
                 workload["agentic_warmup_policy"] = load.agentic_warmup_policy
             if load.agentic_profile is not None:
                 workload["agentic_profile"] = load.agentic_profile.model_dump(mode="json")
+            if load.ignore_trace_delays:
+                workload["ignore_trace_delays"] = True
         if stop is not None and stop.max_virtual_time_seconds is not None:
             workload["max_sim_time_ms"] = 1_000.0 * stop.max_virtual_time_seconds
         return workload, None

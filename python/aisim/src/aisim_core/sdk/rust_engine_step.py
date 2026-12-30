@@ -230,6 +230,17 @@ class ForwardPassPerfModelConfig:
     estimator_config: dict[str, Any] = dataclass_field(default_factory=dict)
     attention_backend: str | None = None
     moe_kernel_source: str | None = dataclass_field(default=None, kw_only=True)
+    # SGLang Gated DeltaNet kernel lanes ("triton" | "flashinfer"); None keeps
+    # SGLang's default lane. Rust validates and resolves them.
+    linear_attention_prefill_backend: str | None = dataclass_field(default=None, kw_only=True)
+    linear_attention_decode_backend: str | None = dataclass_field(default=None, kw_only=True)
+    # SGLang --linear-attn-verify-backend (None follows the decode lane) and
+    # --enable-linear-replayssm-spec; Rust validates them.
+    linear_attention_verify_backend: str | None = dataclass_field(default=None, kw_only=True)
+    linear_attention_replayssm_spec: bool = dataclass_field(default=False, kw_only=True)
+    # SGLang --cuda-graph-backend-prefill ("breakable" | "full" | "disabled");
+    # None is unknown, never a default. Rust validates it.
+    cuda_graph_backend_prefill: str | None = dataclass_field(default=None, kw_only=True)
     enable_shared_layer: bool | None = None
     strict_provenance: bool = False
     moe_backend: str | None = None
@@ -270,10 +281,18 @@ class ForwardPassPerfModelConfig:
             "deployment_limits",
             "afd_routing_location",
             "afd_pool_role",
+            "linear_attention_prefill_backend",
+            "linear_attention_decode_backend",
+            "linear_attention_verify_backend",
+            "cuda_graph_backend_prefill",
             "fpm_checkpoint_source",
         ):
             if payload[name] is None:
                 payload.pop(name)
+        # The Rust field is a plain boolean: an unset (None) switch is dropped like a false one,
+        # and any other non-boolean still reaches Rust, which rejects it.
+        if payload["linear_attention_replayssm_spec"] is None or payload["linear_attention_replayssm_spec"] is False:
+            payload.pop("linear_attention_replayssm_spec")
         payload["transfer_policy"] = _resolve_forward_pass_transfer_policy(self.transfer_policy)
         if resolve_systems_paths and (
             self.estimation_mode not in {"fpm_regression", "fpm_learned"} or self.systems_paths
@@ -842,7 +861,8 @@ class RustForwardPassPerfModel:
         convenience form. Native workload inference and role-bound regression
         feature extraction use only ``scheduled_requests``; queued fields and
         ``wall_time`` are ignored for estimation. Regression models return
-        ``None`` until the selected store has a ready linear fit. A different
+        ``None`` if the selected store has no ready linear fit or the predicted
+        duration is at or below the numerical floor (1 ns). A different
         store's readiness does not supply a fallback prediction. Spline
         predictions also require an available linear prediction for the query;
         otherwise they return ``None`` even inside retained raw-feature bounds.
@@ -2079,6 +2099,11 @@ def _engine_config_json(model: Any, database: Any) -> str:
         # silently answer with the other mode's engine.
         "forward_model": getattr(model, "forward_model", "op_level"),
         "moe_kernel_source": getattr(model_config, "moe_kernel_source", None),
+        "linear_attention_prefill_backend": getattr(model_config, "linear_attention_prefill_backend", None),
+        "linear_attention_decode_backend": getattr(model_config, "linear_attention_decode_backend", None),
+        "linear_attention_verify_backend": getattr(model_config, "linear_attention_verify_backend", None),
+        "linear_attention_replayssm_spec": bool(getattr(model_config, "linear_attention_replayssm_spec", False)),
+        "cuda_graph_backend_prefill": getattr(model_config, "cuda_graph_backend_prefill", None),
         # Same identity built against different systems roots reads different
         # perf trees; the root is part of the engine identity.
         "systems_root": str(getattr(database, "systems_root", "") or ""),
@@ -2089,7 +2114,7 @@ def _engine_config_json(model: Any, database: Any) -> str:
         "transfer_policy": _transfer_policy_key(database),
         # Cache-identity widening. The dtype fields above collapse distinct
         # quant modes onto one wire string (`sq`/`int8_wo` -> "int8",
-        # `fp8_ootb` -> "fp8", four 4-bit modes -> "int4", the DSv4 MoE modes
+        # four 4-bit modes -> "int4", the DSv4 MoE modes
         # -> None), and several ModelConfig fields shape the compiled op list
         # without appearing in the identity at all. Two models differing only
         # in those would otherwise share one cached handle and silently return
@@ -2173,7 +2198,7 @@ def _transfer_policy_key(database: Any) -> list[str] | None:
 
 def _raw_quant_name(value: Any) -> str | None:
     """Un-collapsed quant identity for the handle-cache key: the Python enum
-    member name (e.g. ``sq``, ``fp8_ootb``, ``w4afp8``) rather than the lossy
+    member name (e.g. ``sq``, ``int8_wo``, ``w4afp8``) rather than the lossy
     wire ``DataType`` string."""
     if value is None:
         return None
@@ -2201,7 +2226,7 @@ def _quant_to_dtype(value: Any) -> str | None:
         name = value_name.lower()
     if name in {"bfloat16", "half", "float16"}:
         return "bfloat16" if name == "bfloat16" else "float16"
-    if name in {"fp8", "fp8_ootb"}:
+    if name == "fp8":
         return "fp8"
     if name == "fp8_static":
         return "fp8_static"

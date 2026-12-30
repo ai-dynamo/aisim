@@ -132,6 +132,11 @@ pub(crate) fn fixture_engine_config() -> EngineConfig {
         fpm_parquet_path: None,
         decoder_replay: false,
         moe_kernel_source: None,
+        linear_attention_prefill_backend: None,
+        linear_attention_decode_backend: None,
+        linear_attention_verify_backend: None,
+        linear_attention_replayssm_spec: false,
+        cuda_graph_backend_prefill: None,
         kv_block_size: None,
         parallel: ParallelMapping {
             tp_size: 8,
@@ -156,6 +161,8 @@ pub(crate) fn fixture_engine_config() -> EngineConfig {
         tolerate_dirless_version: false,
         transfer_policy: None,
         cuda_graph_batch_sizes: Vec::new(),
+        sparse_kv_offload: None,
+        spec_state_mode: None,
         extra: BTreeMap::new(),
     }
 }
@@ -1121,6 +1128,42 @@ fn fallback_regression_returns_none_until_sufficient_data() {
             .estimate_forward_pass_time_ms(&[ForwardPassMetrics::default()])
             .unwrap(),
         Some(0.0)
+    );
+}
+
+#[test]
+fn mixed_regression_recovers_coverage_after_observing_smaller_passes() {
+    let mut model =
+        regression_model(ForwardPassWorkerType::Aggregated, Default::default()).unwrap();
+    // With fixed decode work, T(P) = P - 5 ms fits the prefill-token axis
+    // exactly. Extrapolating to one prefill token would give -4 ms.
+    for p in 6..=15 {
+        model
+            .tune_with_fpms(&[vec![mixed_fpm(p, 100, f64::from(p - 5) / 1000.0)]])
+            .unwrap();
+    }
+    let small = [mixed_fpm(1, 100, 0.0)];
+    assert_eq!(
+        model.diagnostics().readiness,
+        ForwardPassPerfReadiness::Ready
+    );
+    assert_eq!(model.estimate_forward_pass_time_ms(&small).unwrap(), None);
+    assert_eq!(
+        model
+            .estimate_forward_pass_time_ms(&[ForwardPassMetrics::default()])
+            .unwrap(),
+        Some(0.0)
+    );
+    for p in 1..=5 {
+        model
+            .tune_with_fpms(&[vec![mixed_fpm(p, 100, 0.005)]])
+            .unwrap();
+    }
+    assert!(
+        model
+            .estimate_forward_pass_time_ms(&small)
+            .unwrap()
+            .is_some_and(|ms| ms > 0.0)
     );
 }
 

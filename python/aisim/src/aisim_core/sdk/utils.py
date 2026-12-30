@@ -10,6 +10,8 @@
 # Mistral3 projector topology is adapted and modified for performance modeling
 # from vLLM (Apache-2.0), copyright contributors to the vLLM project:
 # https://github.com/vllm-project/vllm/blob/ee0da84ab9e04ac7610e28580af62c365e898389/vllm/model_executor/models/mistral3.py
+# Nemotron Shortcut projector geometry is adapted from NVIDIA TensorRT-LLM:
+# https://github.com/NVIDIA/TensorRT-LLM/blob/4b604a2ad76358492413c6e04c6cb436a5d03d79/tensorrt_llm/_torch/modeling_v2/models/nemotron_shortcut/vision.py
 
 import copy
 import importlib.resources as pkg_resources
@@ -452,9 +454,12 @@ def _revision_for_resolved_source(model: str, revision: str) -> str:
     if offline_requested():
         # The commit a prefetch of this alias recorded; without one, the typed missing-data error and no request.
         return ModelFiles(model, revision).sha
+    from aisim_core.data._external_materials import show_external_materials_notice
+
     url = f"https://huggingface.co/api/models/{model}/revision/{quote(revision, safe='')}"
     try:
         request = urllib.request.Request(url, headers=_get_hf_auth_headers())
+        show_external_materials_notice()
         with urllib.request.urlopen(request, timeout=30) as response:
             metadata = json.load(response)
             commit = metadata.get("sha") if isinstance(metadata, dict) else None
@@ -1457,10 +1462,10 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
         )
 
     layers = config.get("num_hidden_layers")
-    if layers is None and architecture == "Nemotron4ForConditionalGeneration":
+    if layers is None and ARCHITECTURE_TO_MODEL_FAMILY[architecture] == "NEMOTRONSHORTCUT":
         layer_types = config.get("layer_types")
         layers = len(layer_types) if isinstance(layer_types, list) and layer_types else None
-    if layers is None:
+    elif layers is None:
         layer_blocks = config.get("layers_block_type")
         if isinstance(layer_blocks, list):
             layers = len(layer_blocks)
@@ -1506,7 +1511,75 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
 
     # Handle NemotronH-specific configuration (only fields unique to NemotronH)
     extra_params = None
-    if ARCHITECTURE_TO_MODEL_FAMILY[architecture] == "NEMOTRONH":
+    if ARCHITECTURE_TO_MODEL_FAMILY[architecture] == "NEMOTRONSHORTCUT":
+        vision = None
+        if include_vision and vision_cfg is not None:
+            if not isinstance(vision_cfg, dict) or not vision_cfg:
+                raise ValueError("Nemotron Shortcut vision_config must be a non-empty object")
+            model_type = vision_cfg.get("model_type")
+            if model_type is not None and model_type != "pixtral":
+                raise ValueError(f"Nemotron Shortcut vision_config requires pixtral encoder, got {model_type!r}")
+            merge = 2 if top_level_spatial_merge_size is None else top_level_spatial_merge_size
+            if type(merge) is not int or merge <= 0:
+                raise ValueError("Nemotron Shortcut spatial_merge_size must be a positive integer")
+            v_ints = {}
+            for field in (
+                "hidden_size",
+                "num_hidden_layers",
+                "num_attention_heads",
+                "intermediate_size",
+                "patch_size",
+                "image_size",
+            ):
+                val = vision_cfg.get(field)
+                if type(val) is not int or val <= 0:
+                    raise ValueError(f"Nemotron Shortcut vision_config.{field} must be a positive integer, got {val!r}")
+                v_ints[field] = val
+            in_channels = vision_cfg.get("num_channels", 3)
+            if type(in_channels) is not int or in_channels <= 0:
+                raise ValueError(
+                    f"Nemotron Shortcut vision_config.num_channels must be a positive integer, got {in_channels!r}"
+                )
+            vh = v_ints["hidden_size"]
+            v_heads = v_ints["num_attention_heads"]
+            if vh % v_heads != 0:
+                raise ValueError(
+                    f"Nemotron Shortcut vision_config.hidden_size ({vh}) must be divisible by "
+                    f"num_attention_heads ({v_heads})"
+                )
+            v_head_dim = vision_cfg.get("head_dim")
+            if v_head_dim is not None and (type(v_head_dim) is not int or v_head_dim != vh // v_heads):
+                raise ValueError(
+                    f"Nemotron Shortcut vision_config.head_dim must equal hidden_size // num_attention_heads "
+                    f"({vh // v_heads}), got {v_head_dim!r}"
+                )
+            vision = VisionEncoderConfig(
+                depth=v_ints["num_hidden_layers"],
+                hidden_size=vh,
+                num_heads=v_heads,
+                intermediate_size=v_ints["intermediate_size"],
+                patch_size=v_ints["patch_size"],
+                temporal_patch_size=1,
+                spatial_merge_size=merge,
+                out_hidden_size=hidden_size,
+                projector_dims=((vh * merge**2, vh), (vh, hidden_size), (hidden_size, hidden_size)),
+                image_size=v_ints["image_size"],
+                in_channels=in_channels,
+                resize_mode="pixtral",
+                encoder_type="pixtral",
+                projector_replicated=True,
+                partial_rotary_factor=1.0,
+                gated_mlp=True,
+            )
+        extra_params = common.NemotronShortcutConfig.from_text_config(
+            config,
+            require_vllm_flags=False,
+            topk=topk,
+            num_experts=num_experts,
+            moe_inter_size=moe_inter_size,
+            vision_config=vision,
+        )
+    elif ARCHITECTURE_TO_MODEL_FAMILY[architecture] == "NEMOTRONH":
         hybrid_override_pattern = _derive_nemotronh_hybrid_pattern(config)
         extra_params = common.NemotronHConfig(
             hybrid_override_pattern=hybrid_override_pattern,
@@ -1798,8 +1871,6 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
         d = extra_params.qk_nope_head_dim
     elif architecture == "DeepseekV41ForCausalLM":
         extra_params = common.DeepSeekV41Config.from_text_config(config)
-    elif architecture == "Nemotron4ForConditionalGeneration":
-        extra_params = common.NemotronShortcutConfig.from_text_config(config)
     elif architecture == "DeepseekV4ForCausalLM":
         compress_ratios = tuple(config["compress_ratios"])
         if len(compress_ratios) < layers:
@@ -2083,7 +2154,11 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
         # described separately under ``mtp.layer_types``. Trim defensively if a
         # future revision concatenates them, matching the Step3p7 branch.
         layer_types_raw = config.get("layer_types", [])
-        mtp_layers = int(config.get("mtp_num_hidden_layers", 0) or 0)
+        mtp_cfg = config.get("mtp") if isinstance(config.get("mtp"), dict) else {}
+        mtp_layers = int(config.get("mtp_num_hidden_layers") or mtp_cfg.get("num_hidden_layers") or 0)
+        mtp_layer_types = tuple(mtp_cfg.get("layer_types") or ())
+        if mtp_layer_types and set(mtp_layer_types) != {"full_attention"}:
+            raise ValueError(f"Qwen3.8-Flash-Next MTP layers must be full_attention, got {mtp_layer_types}")
         if mtp_layers and len(layer_types_raw) == layers + mtp_layers:
             layer_types_raw = layer_types_raw[:layers]
         if len(layer_types_raw) != layers:
@@ -2143,19 +2218,6 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
         if len(set(ple_layer_ids)) != len(ple_layer_ids):
             raise ValueError(f"Qwen3.8-Flash-Next ple_layer_ids must not repeat a layer; got {sorted(ple_layer_ids)}")
 
-        ple_offload = config.get("ple_offload_embedding")
-        raw_backend = config.get("ple_offload_backend")
-        if raw_backend is not None and not (isinstance(raw_backend, str) and raw_backend == "pinned"):
-            raise ValueError(f"Qwen3.8-Flash-Next ple_offload_backend only supports 'pinned'; got {raw_backend!r}")
-        if ple_offload is None:
-            ple_placement = None
-        elif type(ple_offload) is not bool:
-            raise ValueError(f"Qwen3.8-Flash-Next ple_offload_embedding must be a boolean; got {ple_offload!r}")
-        elif ple_offload:
-            ple_placement = "pinned"
-        else:
-            ple_placement = "resident"
-
         # The six PLE geometry fields have no safe zero. A missing key would emit
         # a zero-width table plus zero-width ``key_proj``/``value_proj`` GEMMs —
         # no error, no FLOPs — and silently drop 51.2e9 parameters (the n-gram
@@ -2183,6 +2245,25 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
                     f"ple_layer_ids={sorted(ple_layer_ids)} but these geometry fields are "
                     f"missing or non-positive: {non_positive}"
                 )
+
+        # PLE table placement (SGLang writes ``ple_offload_embedding`` /
+        # ``ple_offload_backend`` onto the text config,
+        # model_runner_components/load_model_utils.py). None leaves the
+        # backend's default in place; a backend alone implies offload.
+        ple_offload = config.get("ple_offload_embedding")
+        ple_backend = config.get("ple_offload_backend")
+        if ple_offload is not None and type(ple_offload) is not bool:
+            raise ValueError(f"Qwen3.8-Flash-Next ple_offload_embedding must be a boolean; got {ple_offload!r}")
+        # "file" is SGLang's file-backed table; the vLLM and TensorRT-LLM model
+        # rejects it when it validates the placement.
+        if ple_backend is not None and not (isinstance(ple_backend, str) and ple_backend in ("pinned", "file")):
+            raise ValueError(f"Qwen3.8-Flash-Next ple_offload_backend must be 'pinned' or 'file'; got {ple_backend!r}")
+        if ple_offload is False:
+            ple_placement = "resident"
+        elif ple_offload or ple_backend is not None:
+            ple_placement = ple_backend or "pinned"
+        else:
+            ple_placement = None
 
         output_gate_type = config.get("output_gate_type")
         if output_gate_type not in (None, "sigmoid"):
@@ -2216,6 +2297,8 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
             moe_inter_size=moe_inter_size,
             shared_expert_inter_size=config.get("shared_expert_intermediate_size", 0),
             mtp_num_hidden_layers=mtp_layers,
+            make_ngram_vocab_size_divisible_by=int(config.get("make_ngram_vocab_size_divisible_by", 128)),
+            ple_embedding_dtype=str(config.get("ple_embedding_dtype") or "bfloat16"),
             ple_placement=ple_placement,
             vision_config=_parse_qwen_vision_encoder_config(
                 vision_cfg,

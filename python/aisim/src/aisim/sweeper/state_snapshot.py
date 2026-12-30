@@ -29,6 +29,7 @@ from typing import Any
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY as UNKNOWN
 
 from ..config.common import ENGINE_MODEL_CONTROL_FIELDS, is_active_engine_model_control
+from ..config.engine import MtpDepthSearch
 
 _WORKER_TYPES = {"agg": "aggregated", "prefill": "prefill", "decode": "decode"}
 _PUBLIC_ROLES = {"agg": "aggregated", "prefill": "prefill", "decode": "decode"}
@@ -163,6 +164,10 @@ class SnapshotRole:
         return spell_as_saved(self.identity, request)
 
 
+# Boolean controls a saved configuration leaves out when false.
+_SAVED_FALSE_SWITCHES = frozenset({"linear_attention_replayssm_spec"})
+
+
 def spell_as_saved(saved: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
     """Spell request fields left at their defaults as the snapshot's saved configuration does.
 
@@ -189,6 +194,10 @@ def spell_as_saved(saved: dict[str, Any], request: dict[str, Any]) -> dict[str, 
         result["moe_tp_size"], result["moe_ep_size"] = saved.get("moe_tp_size"), saved.get("moe_ep_size")
     for name in ENGINE_MODEL_CONTROL_FIELDS:
         value = saved.get(name)
+        if value is None and name in _SAVED_FALSE_SWITCHES:
+            # A saved configuration omits a false switch, and the Rust identity
+            # reads it as a plain boolean, which rejects null.
+            value = False
         if not is_active_engine_model_control(name, request.get(name)) and not is_active_engine_model_control(
             name, value
         ):
@@ -716,11 +725,24 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
             value[name] = saved
 
     nextn, owner = _agreed(snapshots, lambda snapshot: snapshot.nextn)
+    if value.get("aic_nextn_choices") is not None:
+        raise ValueError(f"a nextn domain conflicts with {owner.describe()}, which was fitted at one draft depth")
     current = value.get("aic_nextn")
     if (current or 0) != nextn and current is not None:
         raise _conflict(owner, "engine.nextn", current, nextn)
-    if value.get("speculation") is not None:
-        raise ValueError(f"engine.speculation conflicts with {owner.describe()}, which records no speculation")
+    speculation = value.get("speculation")
+    if speculation is not None:
+        kind = speculation.get("kind") if isinstance(speculation, dict) else getattr(speculation, "kind", None)
+        if kind != "mtp":
+            raise ValueError(f"engine.speculation requires an MTP depth choice of [{nextn}] for {owner.describe()}")
+        depths = MtpDepthSearch.model_validate(speculation).depth.choices
+        if depths != [nextn]:
+            raise ValueError(
+                f"engine.speculation.depth.choices={depths!r} conflicts with {owner.describe()}, "
+                f"which pins draft depth {nextn}; set choices to [{nextn}]"
+            )
+        # Keep the MTP block so the candidate retains conditional acceptance and its seed.
+        return
     if nextn:
         if value.get("nextn_accepted") is None:
             raise ValueError(

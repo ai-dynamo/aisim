@@ -76,6 +76,38 @@ The following stay concrete:
 - Evaluation thresholds.
 - Optimization target, hardware selection, constraints, and optimizer controls.
 
+### Agentic lane load
+
+To search [agentic replay lanes](../replay/workloads.md#agentic-lanes), set
+`traffic.load.agentic_lanes` to `choices` or an integer range. Each candidate
+replays its own lane count. For candidates that reach replay, the ledger records
+the count in `config.agentic_lanes`. Each saved prediction YAML contains the same integer.
+
+To compare the same load per attention data-parallel rank across layouts, use
+`per_attention_rank`.
+
+```yaml
+traffic:
+  load:
+    type: trace_timestamps
+    agentic_lanes: {per_attention_rank: {choices: [4, 8, 16]}}
+```
+
+The inner value can also be a positive integer or an integer range.
+AISim multiplies that value by the number of attention data-parallel ranks
+across aggregated replicas. For disaggregated deployments, AISim uses decode
+ranks to match the convention for reporting per-rank concurrency.
+For attention/FFN disaggregation, each attention replica counts as one rank.
+
+For example, 8 lanes per rank gives 16 total lanes on 2 attention ranks and
+128 total lanes on 16 attention ranks. The candidate ledger records
+`agentic_lanes_per_rank`, `agentic_lane_ranks`, and `agentic_lanes` under
+`config` in `recommendation.json` and in `config_json` in `recommendation.csv`.
+The saved prediction YAML records both lane counts under `traffic.load`.
+`predict` uses the resolved total in `agentic_lanes` as the limit on concurrent plays.
+In a finite replay without snapshots, any lanes beyond the number of plays
+stay idle. The saved count still records the configured limit.
+
 <a id="presets-and-default-ranges"></a>
 
 ## Presets and Default Ranges
@@ -112,6 +144,12 @@ Mixed MoE tensor/expert parallelism is allowed where the backend topology rules
 permit it (TensorRT-LLM/SGLang); vLLM still rejects mixed MoE TP/EP. Admission
 checks topology and memory, not complete timing-data coverage. Candidate evaluation
 still rejects a pin if the selected estimator lacks the required timing data.
+In a mixed preset/automatic P/D search, an analytical KV estimate skips and logs
+a preset whose TP width has no backend activation-memory coefficient; a viable
+sibling preset can still be searched. Automatic allocations are sized only when
+they can pair with a KV-feasible preset within both candidate GPU bounds.
+Complete pin lists, including aggregated presets, still require every pinned
+configuration to have a supporting backend.
 
 Explicit parallelism presets are validated strictly. If a candidate exceeds
 `optimization.constraints.max_candidate_gpus`, recommendation stops before search
@@ -221,6 +259,9 @@ fails validation, as does missing transfer evidence for a P/D-only search.
 <a id="optimizer-controls"></a>
 
 ## Optimizer Controls
+
+Install `aisim[search]` for the default Bayesian optimizer. Random search
+and finite branches that fit in the first batch run with the base install.
 
 ```yaml
 optimizer:
@@ -401,6 +442,12 @@ runner. If every selected backend/topology pair is runner-incompatible, prefligh
 either or both fields. Other backends and attention DP1 candidates keep their
 defaults. A setting that no selected backend or mode consumes is rejected.
 
+## SDK: Request Tokenization
+
+| SDK field | Default | Behavior |
+|---|---|---|
+| `search_space.tokenization` | Unset (off) | Uses fixed `workers`, `base_ms`, and `per_input_token_us` for every candidate with the offline Engine runner. See [request tokenization](../replay/engine/README.md#tokenization) for units and supported deployments. |
+
 <a id="sampler-algorithm-override"></a>
 
 ## SDK: Sampler Algorithm Override
@@ -532,7 +579,7 @@ separate runs.
 ## MTP draft depth
 
 On the offline engine stack, `engine.speculation.depth.choices` searches MTP depth alongside parallelism and scheduler limits.
-Depth zero disables speculation. Each positive depth uses the first `depth` entries in the supplied conditional acceptance curve.
+Depths range from 0 to 16. Depth zero disables speculation. Each positive depth uses the first `depth` entries in the supplied conditional acceptance curve.
 For example, rates of 0.8 and 0.5 give 0.8 + 0.8 × 0.5 = 1.2 expected accepted drafts, or 2.2 emitted tokens including the bonus.
 
 ```yaml

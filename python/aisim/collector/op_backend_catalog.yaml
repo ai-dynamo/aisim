@@ -114,12 +114,10 @@ families:
   - family: glm53_attention
     op_files: [glm53_attention_module_perf]
 
-  # Whole-module tables already published under this family in the pinned dataset.
-  - family: qwen38
-    op_files: [qwen38_module_perf]
-
   - family: sparse_attention
     op_files:
+      - nvsa_context_module_perf
+      - nvsa_generation_module_perf
       - dsa_context_module_perf
       - dsa_generation_module_perf
       - dsv4_csa_context_module_perf
@@ -189,7 +187,7 @@ families:
     op_files: [computescale_perf, scale_matrix_perf]
 
   - family: linear_attention
-    op_files: [gdn_perf, mamba2_perf]
+    op_files: [gdn_perf, gdp_perf, mamba2_perf]
 
   # KDA gets its own family (not linear_attention) so its runtime can pin to
   # the sglang kimi-k3 branch image while gdn/mamba2 stay on the stock pin.
@@ -206,6 +204,11 @@ families:
 
   - family: mhc
     op_files: [mhc_module_perf]
+
+  # Qwen3.8-Flash-Next QSA attention and PLE module rows (one table keyed by
+  # component; SGLang-only producer collector/sglang/collect_qwen38_module.py).
+  - family: qwen38
+    op_files: [qwen38_module_perf]
 
   - family: comm
     op_files:

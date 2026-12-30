@@ -14,7 +14,7 @@ import pytest
 from aisim import data_cli
 from aisim.cli_args import build_parser
 from aisim.main import main
-from aisim_core.data import Identity, configuration_id
+from aisim_core.data import Identity, _external_materials, configuration_id
 from aisim_core.data.config import InitConfig, config_path, load_config, resolve_source, save_config, shipped_pin
 from aisim_core.data.ensure import DataPin, _command, pin_from_environment
 from aisim_core.data.fetch import Selection
@@ -167,7 +167,7 @@ def build_unchecked(root, category, *, catalog_hardware=None):
 @pytest.fixture
 def env(monkeypatch, tmp_path):
     cache = tmp_path / "cache"
-    for name in ("AISIM_DATASET", "AISIM_DATA_MAX_BYTES", "XDG_CACHE_HOME"):
+    for name in ("AISIM_DATASET", "AISIM_DATA_MAX_BYTES", "AISIM_DATA_OFFLINE", "XDG_CACHE_HOME"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AISIM_DATA_CACHE", str(cache))
     monkeypatch.setattr("aisim_core.data.config.PIN_FILE", tmp_path / "absent-pin.json")
@@ -441,7 +441,7 @@ def test_init_all_downloads_everything_then_saves(run):
 
 
 def test_init_download_saves_the_source_it_used(run):
-    status, _, _ = run("init", "--all")  # no flag, no saved source: the shipped default (a branch here) is downloaded
+    status, _, _ = run("init", "--all")
     assert status == 0
     # The branch resolved to a commit; the saved source names that commit, not the moving branch.
     assert load_config() == InitConfig(mode="all", repo=shipped_pin()[0], revision=SHA)
@@ -449,9 +449,13 @@ def test_init_download_saves_the_source_it_used(run):
     assert (pin.repo, pin.revision) == (shipped_pin()[0], SHA)  # the downloaded data is what predictors select
 
 
-def test_init_from_a_branch_saves_its_commit_and_fetches_offline(run, monkeypatch):
-    status, _, _ = run("init", "--all", "--revision", "main")
-    assert status == 0 and load_config().revision == SHA
+def test_init_defaults_to_main_then_reuses_the_downloaded_commit_offline(run, monkeypatch, tmp_path):
+    pin_file = tmp_path / "pin.json"
+    pin_file.write_text(json.dumps({"repo_id": "ai-dynamo/aisim-data", "revision": "c" * 40}))
+    monkeypatch.setattr("aisim_core.data.config.PIN_FILE", pin_file)
+    status, out, _ = run("init", "--all")
+    assert status == 0 and json.loads(out)["fetch"]["plan"]["requested_revision"] == "main"
+    assert load_config().revision == SHA
     run.transport.refs["main"] = "b" * 40  # the branch moves; the saved source must not follow it
     monkeypatch.setattr(data_cli, "make_transport", lambda: NoNetwork())
     status, out, _ = run("fetch", "--offline")  # no flag: the saved commit is cached and needs no lookup
@@ -715,6 +719,31 @@ def test_validate_reports_corruption_and_names(run, tmp_path):
     assert status == 1 and report["ok"] is False and {"names", "dataset"} <= checks
 
 
+@pytest.mark.parametrize("name", ["power", "power_limit"])
+def test_validate_op_power_allows_empty_columns_but_not_null_cells(run, tmp_path, name):
+    from aisim_core.data.op_schema import OP_TABLE_SCHEMA_ID
+
+    document = json.loads(run.files["data/op-latency/h200_sxm/manifest.json"])
+    manifest = tmp_path / "manifest.json"
+    path = tmp_path / "ops.parquet"
+    for values in ([], [0.0], [None]):
+        table = pa.table(
+            {"kernel_source": pa.array(["x"] * len(values), pa.string()), name: pa.array(values, pa.float64())}
+        )
+        write_parquet(table, path, OP_TABLE_SCHEMA_ID)
+        document["artifacts"] = [
+            _artifact_json("a", path.name, path.read_bytes(), rows=len(table), schema=OP_TABLE_SCHEMA_ID)
+        ]
+        manifest.write_text(json.dumps(document))
+        status, out, _ = run("data", "validate", str(manifest))
+        report = json.loads(out)
+        if values == [None]:
+            assert status == 1 and not report["ok"]
+            assert "no nulls" in report["findings"][0]["message"]
+        else:
+            assert status == 0 and report["ok"], report
+
+
 def test_validate_checks_uncataloged_manifest_when_catalog_present(run, tmp_path):
     root = tmp_path / "ds"
     _write_dataset(root, run.files)
@@ -902,7 +931,7 @@ def test_validate_usage_errors(run, tmp_path):
     assert run("data", "validate", str(tmp_path / "missing"))[0] == 2
 
 
-def test_validate_entry_check_extension_point(run, tmp_path):
+def test_validate_entry_check_extension_point(run, tmp_path, monkeypatch):
     from aisim import data_validate
 
     root = tmp_path / "ds"
@@ -913,11 +942,9 @@ def test_validate_entry_check_extension_point(run, tmp_path):
         seen.append(path)
         return [{"check": "extra", "path": path, "message": "nope"}]
 
+    monkeypatch.setitem(data_validate.ENTRY_CHECKS, "op-latency", [])
     data_validate.register_entry_check("op-latency", check)
-    try:
-        status, out, _ = run("data", "validate", str(root))
-    finally:
-        data_validate.ENTRY_CHECKS.clear()
+    status, out, _ = run("data", "validate", str(root))
     assert status == 1 and len(seen) == 2 and {f["check"] for f in json.loads(out)["findings"]} == {"extra"}
 
 
@@ -1008,6 +1035,34 @@ def test_init_all_offline_reads_the_model_cache_and_makes_no_request(run):
 def test_init_without_a_terminal_prints_warnings_on_stderr_and_one_json_object_on_stdout(run):
     status, out, err = run("init", "--all", "--revision", SHA)
     assert status == 0 and json.loads(out)["mode"] == "all" and "warning" in err and "warning" not in out
+
+
+def test_model_download_notice_precedes_requests_and_keeps_json_clean(run, monkeypatch):
+    monkeypatch.setattr(_external_materials, "_shown", False)
+    stderr = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stderr)
+    calls = []
+
+    def download(request, **kwargs):
+        assert stderr.getvalue().count(_external_materials.NOTICE) == 1
+        calls.append(request.full_url)
+        if "/revision/" in request.full_url:
+            return io.BytesIO(json.dumps({"sha": MODEL_SHA}).encode())
+        return io.BytesIO(MODEL_CONFIG if request.full_url.endswith("/config.json") else b"{}")
+
+    transport = hf_model_files.UrllibTransport(urlopen=download, headers=dict)
+    monkeypatch.setattr(hf_model_files, "make_transport", lambda: transport)
+    status, out, _ = run("data", "fetch", "--category", "model-config", "--model", ALPHA)
+    assert status == 0 and json.loads(out)["counts"] == {"fetched": 1}
+    assert len(calls) >= 2 and "/revision/" in calls[0]
+    assert stderr.getvalue().count(_external_materials.NOTICE) == 1
+
+    # Simulate a fresh process that finds the pinned configuration in the cache.
+    monkeypatch.setattr(_external_materials, "_shown", False)
+    calls.clear()
+    status, out, _ = run("data", "fetch", "--category", "model-config", "--model", ALPHA)
+    assert status == 0 and json.loads(out)["counts"] == {"cached": 1}
+    assert not calls and stderr.getvalue().count(_external_materials.NOTICE) == 1
 
 
 def test_fetch_model_config_defaults_to_the_manifest_and_fails_only_for_unreachable_models(run):

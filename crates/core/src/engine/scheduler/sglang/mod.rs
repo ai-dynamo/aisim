@@ -5,6 +5,7 @@
 //!
 //! Reference: sglang/python/sglang/srt/managers/scheduler.py
 
+mod admission;
 mod config;
 mod core;
 mod decode;
@@ -12,6 +13,7 @@ mod frontend;
 mod host_loop;
 mod policy;
 mod prefill;
+mod recv_skipper;
 mod request;
 mod vision;
 

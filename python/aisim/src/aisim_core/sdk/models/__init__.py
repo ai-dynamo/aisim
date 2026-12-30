@@ -67,6 +67,26 @@ del _SKIP
 _FORWARD_MODELS = ("op_level", "fpm")
 
 
+_LINEAR_ATTENTION_PHASES = (
+    ("linear_attention_prefill_backend", "context"),
+    ("linear_attention_decode_backend", "generation"),
+)
+
+
+def _uses_gdn_lane(spec, phase: str, lane: str) -> bool:
+    """Whether a native op spec holds a GDN op of ``phase`` on ``lane``. An MTP
+    target-verify GDN op carries the decode lane."""
+    phases = ("generation", "verify") if phase == "generation" else (phase,)
+    if isinstance(spec, dict):
+        gdn = spec.get("Gdn")
+        if isinstance(gdn, dict) and gdn.get("phase") in phases and gdn.get("linear_attention_backend") == lane:
+            return True
+        return any(_uses_gdn_lane(child, phase, lane) for child in spec.values())
+    if isinstance(spec, list):
+        return any(_uses_gdn_lane(child, phase, lane) for child in spec)
+    return False
+
+
 def _uses_moe_kernel_source(spec, source: str) -> bool:
     """Inspect native composite children as well as top-level MoE operators."""
     if isinstance(spec, dict):
@@ -220,6 +240,28 @@ def get_model(
         )
     if getattr(model_config, "fpm_fmha_quant_mode", None) is not None and forward_model != "fpm":
         raise InvalidEngineConfigurationError("fpm_fmha_quant_mode requires forward_model='fpm'")
+    # The Rust engine checks that a set verify selector's graph has a GDN
+    # generation operator.
+    for field in (
+        *(name for name, _phase in _LINEAR_ATTENTION_PHASES),
+        "linear_attention_verify_backend",
+        "linear_attention_replayssm_spec",
+    ):
+        if getattr(model_config, field, None) in (None, False):
+            continue
+        if backend_name != "sglang":
+            raise InvalidEngineConfigurationError(f"{field} requires backend=sglang")
+        if forward_model == "fpm":
+            raise InvalidEngineConfigurationError(f"{field} is not supported with forward_model='fpm'")
+    # SGLang ``--cuda-graph-backend-prefill``; the Rust engine checks that the
+    # prefill host floor prices the same value.
+    if getattr(model_config, "cuda_graph_backend_prefill", None) is not None:
+        if backend_name != "sglang":
+            raise InvalidEngineConfigurationError("cuda_graph_backend_prefill requires backend=sglang")
+        if forward_model == "fpm":
+            raise InvalidEngineConfigurationError(
+                "cuda_graph_backend_prefill is not supported with forward_model='fpm'"
+            )
 
     if database is not None:
         if database.backend != backend_name:
@@ -237,6 +279,12 @@ def get_model(
     raw_config = model_info.get("raw_config", {})
     architecture = model_info["architecture"]
     model_family = _architecture_to_model_family(architecture)
+    if (model_config.sparse_kv_offload is not None or model_config.spec_state_mode is not None) and (
+        backend_name != "trtllm" or forward_model != "op_level" or model_family != "NEMOTRONSHORTCUT"
+    ):
+        raise InvalidEngineConfigurationError(
+            "sparse_kv_offload and spec_state_mode require Nemotron Shortcut TRT-LLM op-level timing"
+        )
 
     # Preserve caller intent before checkpoint defaults fill unset modes.
     # Model-specific mixed-precision splitters use this provenance rather than
@@ -361,6 +409,18 @@ def get_model(
                 raise InvalidEngineConfigurationError(
                     f"moe_kernel_source is not supported: {phase} graph has no compatible MoE operator"
                 )
+    # An explicit linear-attention lane must reach a GDN operator of its phase:
+    # models without Gated DeltaNet (dense, Mamba2, KDA) reject it instead of
+    # silently discarding the selection.
+    for field, phase in _LINEAR_ATTENTION_PHASES:
+        lane = getattr(model_config, field, None)
+        if lane is None:
+            continue
+        phase_ops = model.context_ops if phase == "context" else model.generation_ops
+        if not any(_uses_gdn_lane(json.loads(op._spec_json()), phase, lane) for op in phase_ops):
+            raise InvalidEngineConfigurationError(
+                f"{field} is not supported: {model_family} has no Gated DeltaNet {phase} operator"
+            )
     if forward_model == "fpm":
         model = _apply_forward_model_fpm(model, backend_name)
     return model
@@ -380,6 +440,7 @@ from aisim_core.sdk.models.mistral3 import Mistral3Model
 from aisim_core.sdk.models.moe import MOEModel
 from aisim_core.sdk.models.nemotron_h import NemotronHModel
 from aisim_core.sdk.models.nemotron_nas import NemotronNas
+from aisim_core.sdk.models.nemotron_shortcut import NemotronShortcutModel
 from aisim_core.sdk.models.qwen3vl import Qwen3VLModel, Qwen3VLMoEModel
 from aisim_core.sdk.models.qwen4_exp import Qwen4ExpModel
 from aisim_core.sdk.models.qwen35 import Qwen35Model
@@ -397,6 +458,7 @@ __all__ = [
     "Mistral3Model",
     "NemotronHModel",
     "NemotronNas",
+    "NemotronShortcutModel",
     "Qwen3VLMoEModel",
     "Qwen3VLModel",
     "Qwen4ExpModel",

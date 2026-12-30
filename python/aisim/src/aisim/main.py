@@ -141,8 +141,6 @@ def _predict(args: argparse.Namespace, raw: dict[str, Any], factory) -> int:
     capture_telemetry = args.capture_telemetry or args.export_html
     if capture_telemetry and (args.stack != "engine" or args.online):
         raise ValueError("telemetry capture requires offline --stack engine")
-    if config.traffic.load.agentic_warmup_policy != "repeated_prefixes" and args.online:
-        raise ValueError(f"{config.traffic.load.agentic_warmup_policy} requires offline execution")
     if (
         config.engine.speculation is not None
         and config.engine.speculation.kind == "ngram"
@@ -348,6 +346,8 @@ def _recommend(args: argparse.Namespace, raw: dict[str, Any], factory) -> int:
             "all evaluated candidates remain in recommendation.json and recommendation.csv\n"
         )
     if not selected:
+        if args.format == "json":
+            sys.stdout.write(format_recommendation_stdout([], args.format) + "\n")
         sys.stderr.write(f"no feasible candidate found; saved full result to: {result_path}\n")
         return 3 if getattr(result.counts, "resource_limited", 0) else 1
     paths = write_recommendations(root, [config for _, _, config in selected], exclusive=True)

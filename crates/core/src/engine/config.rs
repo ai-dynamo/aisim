@@ -18,6 +18,7 @@
 // (5df63a7203cdb9328d824a27b682e77c7b9928be) and v0.33.0
 // (4ba787ec9959e566d3b587a796dff07673324da5) grouped KV rules.
 // Immutable sources and license: THIRD_PARTY_NOTICES.md.
+// Hybrid recurrent states adapt SGLang v0.5.23 (297e54fd105e974cdf401e5b4d20253a22c16f90); see THIRD_PARTY_NOTICES.md.
 
 //! Serializable engine configuration.
 
@@ -31,6 +32,7 @@ use crate::engine::common::speculative::{
 };
 use crate::engine::handoff::TransferTimingMode;
 use crate::engine::host_offload::HostPolicy;
+use crate::engine::kv_manager::trtllm_kvcm_v2::intermediate_scratch_slots;
 use crate::engine::kv_manager::{
     GroupedPrefixRules, GroupedTransferRules, SourceReleaseOrder, VllmRuleVersion,
 };
@@ -327,6 +329,11 @@ pub enum SglangSchedulePolicy {
     Fifo,
     /// Longest cached-prefix first for bounded waiting queues.
     Lpm,
+    /// Shortest uncached prefill first (SGLang `--schedule-policy shortest-prefill-first`). The
+    /// queue is sorted on each pass that may admit by uncached prefill tokens, and a continuing chunk is capped to
+    /// leave room for shorter waiting requests. Requires prefix caching; aggregated and prefill
+    /// workers only.
+    ShortestPrefillFirst,
 }
 
 /// One frontend processing stage: a request-level black box served by a pool
@@ -441,10 +448,145 @@ pub struct SglangConfig {
     pub swa_prefix_tails: Option<usize>,
     /// Measured serial batch-selection overhead for a pass with model work.
     pub scheduler_select_time_ms: f64,
+    /// SGLang `--scheduler-recv-interval` (SGLang default: 1). Above one, an
+    /// iteration reads arrivals only when the weighted count of iterations
+    /// since the last read reaches it; see
+    /// `crates/core/src/engine/scheduler/sglang/recv_skipper.rs`.
+    #[serde(
+        default = "default_scheduler_recv_interval",
+        skip_serializing_if = "is_default_scheduler_recv_interval"
+    )]
+    pub scheduler_recv_interval: usize,
+    /// When an aggregated worker's overlap loop releases each pass's outputs,
+    /// first tokens included. Unset releases them when their pass ends, as
+    /// before; see [`SglangOverlapOutputReleaseConfig`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlap_output_release: Option<SglangOverlapOutputReleaseConfig>,
+    /// SGLang `--min-free-slots-delay` (SGLang default: unset). While requests
+    /// run and no chunk is in flight, a pass admits no new request until at
+    /// least this many running-request slots are free. The scheduler caps it
+    /// at its running-request limit, and a value of 1 or less disables it, as
+    /// SGLang v0.5.23's `resolve_min_free_slots` does
+    /// (`managers/min_free_slots_delayer.py:4-38`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_free_slots_delay: Option<usize>,
+    /// SGLang `--prefill-max-requests` (SGLang default: unset, no limit): the
+    /// most requests one prefill batch holds, a continuing chunk included
+    /// (`managers/schedule_policy.py:1398-1399`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_max_requests: Option<usize>,
+    /// SGLang `--enable-prefill-delayer` with its controls; unset disables the
+    /// delayer. See [`SglangPrefillDelayerConfig`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_delayer: Option<SglangPrefillDelayerConfig>,
+}
+
+/// SGLang v0.5.23's prefill delayer (`managers/prefill_delayer.py`), enabled
+/// by `--enable-prefill-delayer`.
+///
+/// When a pass would admit a new request, the delayer may hold the whole
+/// prefill back for that pass. It holds while the running batch leaves fewer
+/// free slots than the largest of the last 16 prefill batches, or, with
+/// `queue_min_ratio`, while the waiting queue is shorter than
+/// `min(floor(running x ratio), prefill_max_requests)`. A hold lasts at most
+/// `max_delay_passes - 1` consecutive passes; the queue condition also lapses
+/// once `max_delay_ms` have passed since the hold began. The first time a
+/// condition holds it is skipped, and a pass that forms no prefill candidate
+/// ends the hold. The token-usage low watermark is not modeled (SGLang
+/// default: unset), nor are attention-DP ranks, whose holds SGLang
+/// negotiates across the group.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SglangPrefillDelayerConfig {
+    /// `--prefill-delayer-max-delay-passes` (SGLang default: 30).
+    pub max_delay_passes: usize,
+    /// `--prefill-delayer-queue-min-ratio` (SGLang default: unset, which
+    /// leaves only the slot condition).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_min_ratio: Option<f64>,
+    /// `--prefill-delayer-max-delay-ms`, the queue condition's wall-clock cap;
+    /// unset is SGLang's 5000 ms. Replay measures it in simulated time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_delay_ms: Option<f64>,
+}
+
+/// SGLang v0.5.23 default of `prefill_delayer_max_delay_passes`
+/// (`arg_groups/fields/schedule.py:235-238`).
+pub(crate) const DEFAULT_PREFILL_DELAYER_MAX_DELAY_PASSES: usize = 30;
+/// SGLang v0.5.23's fallback for an unset `prefill_delayer_max_delay_ms`
+/// (`managers/prefill_delayer.py:90-94`).
+pub(crate) const DEFAULT_PREFILL_DELAYER_MAX_DELAY_MS: f64 = 5000.0;
+
+impl Default for SglangPrefillDelayerConfig {
+    fn default() -> Self {
+        Self {
+            max_delay_passes: DEFAULT_PREFILL_DELAYER_MAX_DELAY_PASSES,
+            queue_min_ratio: None,
+            max_delay_ms: None,
+        }
+    }
+}
+
+/// Output release of SGLang's overlap scheduler loop
+/// (`event_loop_overlap`, v0.5.23 `scheduler.py:2061-2134`).
+///
+/// The loop processes every batch's result, which sends its tokens, after it
+/// has run the next batch (`scheduler.py:2109-2120`). Running a decode returns
+/// once it is launched; running a prefill returns once its forward ends. A
+/// pass's outputs therefore leave its kind's processing time after the next
+/// pass starts, after the next pass's forward ends when that pass is a
+/// prefill, or after the pass itself ends when nothing runs next. With
+/// `disable_consecutive_prefill_overlap`, a prefill followed by a prefill has
+/// its result processed before the next one runs (`scheduler.py:2096-2097`,
+/// `2136-2156`). Results leave in pass order. A request that the next pass
+/// retracts loses the outputs held for it, as `process_batch_result` skips a
+/// retracted request (`batch_result_processor.py:345`, `1023`). A rank holds them until
+/// the driver releases them through `GeneralizedMockerEngine::take_due_emissions`,
+/// as offline aggregated replay does with one attention-DP rank; other
+/// drivers must leave this unset.
+///
+/// Requires MTP (`aic_nextn`): the blocking prefill `run_batch` was measured on
+/// MTP deployments, while v0.5.23's non-speculative overlap path launches a
+/// prefill without waiting for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SglangOverlapOutputReleaseConfig {
+    /// Measured time from the moment the next batch is run (a decode's
+    /// launch, a prefill's forward end) to the release of a prefill pass's
+    /// outputs, in ms. Unset is zero.
+    pub result_processing_ms: f64,
+    /// The same for a decode pass's outputs. Unset uses
+    /// `result_processing_ms`, so every output is delayed alike.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_result_processing_ms: Option<f64>,
+    /// `SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP` (SGLang default: false).
+    pub disable_consecutive_prefill_overlap: bool,
+}
+
+impl SglangOverlapOutputReleaseConfig {
+    /// Processing time of a prefill or a decode pass's result.
+    pub(crate) fn processing_ms(&self, prefill: bool) -> f64 {
+        if prefill {
+            self.result_processing_ms
+        } else {
+            self.decode_result_processing_ms
+                .unwrap_or(self.result_processing_ms)
+        }
+    }
 }
 
 const fn default_reserved_decode_tokens() -> usize {
     512
+}
+
+/// SGLang v0.5.23 default of `scheduler_recv_interval`
+/// (`arg_groups/fields/schedule.py:204-207`).
+const fn default_scheduler_recv_interval() -> usize {
+    1
+}
+
+fn is_default_scheduler_recv_interval(value: &usize) -> bool {
+    *value == default_scheduler_recv_interval()
 }
 
 const fn default_vlm_cache_bytes() -> u64 {
@@ -468,7 +610,22 @@ impl Default for SglangConfig {
             disaggregation_decode_extra_slots: None,
             swa_prefix_tails: None,
             scheduler_select_time_ms: 0.0,
+            scheduler_recv_interval: default_scheduler_recv_interval(),
+            overlap_output_release: None,
+            min_free_slots_delay: None,
+            prefill_max_requests: None,
+            prefill_delayer: None,
         }
+    }
+}
+
+impl SglangConfig {
+    /// Whether any prefill admission control (`min_free_slots_delay`,
+    /// `prefill_max_requests`, `prefill_delayer`) is set.
+    pub(crate) fn has_admission_controls(&self) -> bool {
+        self.min_free_slots_delay.is_some()
+            || self.prefill_max_requests.is_some()
+            || self.prefill_delayer.is_some()
     }
 }
 
@@ -478,6 +635,40 @@ impl SglangConfig {
             self.scheduler_select_time_ms.is_finite() && self.scheduler_select_time_ms >= 0.0,
             "sglang.scheduler_select_time_ms must be finite and non-negative"
         );
+        ensure!(
+            self.scheduler_recv_interval > 0,
+            "sglang.scheduler_recv_interval must be positive"
+        );
+        ensure!(
+            self.overlap_output_release.is_none_or(|overlap| {
+                [overlap.processing_ms(true), overlap.processing_ms(false)]
+                    .iter()
+                    .all(|ms| ms.is_finite() && *ms >= 0.0)
+            }),
+            "sglang.overlap_output_release processing times must be finite and non-negative"
+        );
+        ensure!(
+            self.prefill_max_requests != Some(0),
+            "sglang.prefill_max_requests must be positive"
+        );
+        if let Some(delayer) = &self.prefill_delayer {
+            ensure!(
+                delayer.max_delay_passes > 0,
+                "sglang.prefill_delayer.max_delay_passes must be positive"
+            );
+            ensure!(
+                delayer
+                    .queue_min_ratio
+                    .is_none_or(|ratio| ratio.is_finite() && ratio >= 0.0),
+                "sglang.prefill_delayer.queue_min_ratio must be finite and non-negative"
+            );
+            ensure!(
+                delayer
+                    .max_delay_ms
+                    .is_none_or(|ms| ms.is_finite() && ms >= 0.0),
+                "sglang.prefill_delayer.max_delay_ms must be finite and non-negative"
+            );
+        }
         ensure!(
             self.max_prefill_tokens > 0,
             "sglang.max_prefill_tokens must be positive"
@@ -494,22 +685,51 @@ impl SglangConfig {
     }
 }
 
-/// Checkpoint geometry for SGLang's non-speculative `extra_buffer` Mamba cache.
+/// SGLang `--mamba-radix-cache-strategy` with an extra state buffer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SglangMambaStrategy {
+    /// A running request holds a working slot and two tracking slots (overlap scheduling on).
+    #[default]
+    ExtraBuffer,
+    /// A running request holds a working slot and one tracking slot, and takes a second one
+    /// at a decode checkpoint only if a slot is free.
+    ExtraBufferLazy,
+}
+
+impl SglangMambaStrategy {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// SGLang's `extra_buffer` hybrid (Mamba/GDN) prefix cache: checkpoint geometry and the state
+/// pool with its LRU.
 ///
 /// Modified simulation contract from SGLang v0.5.20, revision
 /// 94602c9c2b7cbdb8efd5c52802dac6a1c180089e, `mamba_radix_cache.py` and
-/// `schedule_batch.py`. Copyright 2023-2024 SGLang Team and contributors,
-/// Apache-2.0. See THIRD_PARTY_NOTICES.md.
-/// State-pool pressure is rejected at runtime; checkpoint eviction is not modeled.
+/// `schedule_batch.py`, and from SGLang v0.5.23, revision
+/// 297e54fd105e974cdf401e5b4d20253a22c16f90, `mem_cache/unified_cache/components/mamba.py`,
+/// `mem_cache/allocation.py` and `mem_cache/memory_pool.py`. Copyright 2023-2026 SGLang Team
+/// and contributors, Apache-2.0. See THIRD_PARTY_NOTICES.md.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SglangMambaCacheConfig {
     #[serde(default = "default_mamba_prefill_interval")]
     pub prefill_checkpoint_interval: usize,
+    /// SGLang `--mamba-track-interval`.
     #[serde(default = "default_mamba_decode_interval")]
     pub decode_checkpoint_interval: usize,
-    /// Effective native `max_mamba_cache_size`, in state slots, including live requests.
+    /// Effective `max_mamba_cache_size`, in state slots, including live requests.
     pub max_states: usize,
+    #[serde(default, skip_serializing_if = "SglangMambaStrategy::is_default")]
+    pub strategy: SglangMambaStrategy,
+    /// SGLang `--mamba-max-states-per-path`; absent keeps every state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_states_per_path: Option<usize>,
+    /// State slots of the HiCache host Mamba pool; required with `sglang.hicache`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_host_states: Option<usize>,
 }
 
 const fn default_mamba_prefill_interval() -> usize {
@@ -521,6 +741,17 @@ const fn default_mamba_decode_interval() -> usize {
 }
 
 impl SglangMambaCacheConfig {
+    /// Slots a running request holds: its working state and its tracking states
+    /// (SGLang `get_mamba_tracking_slots`). `extra_buffer` counts two tracking slots, which
+    /// assumes overlap scheduling, SGLang's default: the configuration cannot tell that a
+    /// deployment ran `--disable-overlap-schedule`, which holds one.
+    pub fn active_request_states(&self) -> usize {
+        match self.strategy {
+            SglangMambaStrategy::ExtraBuffer => 3,
+            SglangMambaStrategy::ExtraBufferLazy => 2,
+        }
+    }
+
     fn validate(&self, engine: &EngineConfig) -> Result<()> {
         ensure!(
             engine.backend == Backend::Sglang && engine.worker_type == WorkerType::Aggregated,
@@ -531,14 +762,20 @@ impl SglangMambaCacheConfig {
             "sglang.mamba_cache requires enable_prefix_caching=true"
         );
         ensure!(
-            engine.aic_nextn.is_none(),
-            "sglang.mamba_cache does not support speculative decoding"
+            engine.native_host_offload.is_none() && engine.g3_offload.is_none(),
+            "sglang.mamba_cache does not support native host or G3 offload"
         );
+        match (engine.sglang.hicache.is_some(), self.max_host_states) {
+            (true, None) => {
+                bail!("sglang.mamba_cache.max_host_states is required with sglang.hicache")
+            }
+            (true, Some(0)) => bail!("sglang.mamba_cache.max_host_states must be positive"),
+            (false, Some(_)) => bail!("sglang.mamba_cache.max_host_states requires sglang.hicache"),
+            _ => {}
+        }
         ensure!(
-            engine.sglang.hicache.is_none()
-                && engine.native_host_offload.is_none()
-                && engine.g3_offload.is_none(),
-            "sglang.mamba_cache does not support host or G3 offload"
+            self.max_states_per_path != Some(0),
+            "sglang.mamba_cache.max_states_per_path must be positive"
         );
         ensure!(
             !engine.emit_kv_events,
@@ -564,8 +801,9 @@ impl SglangMambaCacheConfig {
             "sglang.mamba_cache.decode_checkpoint_interval must be a positive multiple of prefill_checkpoint_interval"
         );
         ensure!(
-            self.max_states >= 4,
-            "sglang.mamba_cache.max_states must fit three active state slots and one cached checkpoint"
+            self.max_states > self.active_request_states(),
+            "sglang.mamba_cache.max_states must fit one request's {} state slots and one cached checkpoint",
+            self.active_request_states()
         );
         Ok(())
     }
@@ -677,12 +915,55 @@ pub enum TrtllmCapacityPolicy {
     GuaranteedNoEvict,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecStateMode {
+    #[default]
+    IntermediatePromotion,
+    StateReplay,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TrtllmHybridSnapshotConfig {
+    pub periodic_snapshot_interval: Option<usize>,
+    pub enable_branch_snapshot: bool,
+    pub force_chunk_at_snapshots: bool,
+    pub spec_state_mode: SpecStateMode,
+    // TODO(trtllm-tolist-fix): models eager >128-token counts.tolist() D2H sync in 1.4.0rc7 masked MoE;
+    // keep 0.0 (or deprecate) once TRT-LLM switches Nemotron Shortcut to fused variable-M NVFP4 MoE.
+    pub prefill_eager_sync_overhead_ms: f64,
+}
+
+impl Default for TrtllmHybridSnapshotConfig {
+    fn default() -> Self {
+        Self {
+            periodic_snapshot_interval: None,
+            enable_branch_snapshot: true,
+            force_chunk_at_snapshots: true,
+            spec_state_mode: SpecStateMode::default(),
+            prefill_eager_sync_overhead_ms: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SparseKvOffloadConfig {
+    pub host_history_blocks: usize,
+    pub arena_blocks_per_request: usize,
+}
+
 /// Serializable TensorRT-LLM scheduler controls.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TrtllmConfig {
     /// Capacity scheduler policy.
     pub capacity_scheduler_policy: TrtllmCapacityPolicy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hybrid_snapshots: Option<TrtllmHybridSnapshotConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sparse_kv_offload: Option<SparseKvOffloadConfig>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -961,6 +1242,9 @@ pub enum G2Connector {
     /// computed block stored, evicted in the CPU block pool's free-queue order.
     #[serde(rename = "simple_cpu_v0_32")]
     SimpleCpuV032,
+    /// Coupled attention and recurrent-state cache in TensorRT-LLM KVCM V2.
+    #[serde(rename = "trtllm_kvcm_v2")]
+    TrtllmKvcmV2,
 }
 
 impl G2Connector {
@@ -1019,6 +1303,10 @@ impl G2Connector {
                 preemption_waits_for_all: true,
                 admits_kv_holders_first: true,
                 polled_load_start: Some(LoadCopyStart::LaunchEnd),
+            },
+            Self::TrtllmKvcmV2 => ConnectorRules {
+                polled_load_start: None,
+                ..Self::OffloadingV032.rules()
             },
         }
     }
@@ -1239,6 +1527,27 @@ pub struct PassLaunchConfig {
     pub eager_queue_fraction: f64,
 }
 
+/// TensorRT-LLM attention-DP context-prefill balancing.
+///
+/// Modified simulation contract from NVIDIA TensorRT-LLM commit
+/// `a9aab9605ab233104355a72770a8cc13ce365280`,
+/// `tensorrt_llm/_torch/pyexecutor/py_executor.py` (`_balance_adp_requests`),
+/// Apache-2.0. See THIRD_PARTY_NOTICES.md.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttentionDpBalanceConfig {
+    /// Group passes to wait for context work on every rank before admitting it anyway.
+    #[serde(default = "default_adp_balance_timeout_iters")]
+    pub timeout_iters: usize,
+    /// Group passes to wait once every rank has context work before admitting it.
+    #[serde(default)]
+    pub batching_wait_iters: usize,
+}
+
+const fn default_adp_balance_timeout_iters() -> usize {
+    50
+}
+
 impl PassLaunchConfig {
     fn validate(&self) -> Result<()> {
         for (field, ms) in [
@@ -1270,6 +1579,8 @@ impl PassLaunchConfig {
 pub struct StateCacheConfig {
     /// Bytes occupied by one physical working state or snapshot.
     pub bytes_per_request: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_state_slots: Option<usize>,
     /// Present when the state is a sliding window (DeepSeek V4) rather than a
     /// recurrent state: vLLM can then resume at any retained aligned boundary
     /// the request passed, not only where a step ended.
@@ -1395,6 +1706,9 @@ pub struct EngineConfig {
     /// for completed loads. See [`PassLaunchConfig`] for the MTP restriction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<PassLaunchConfig>,
+    /// TensorRT-LLM attention-DP context balancing. Unset disables balancing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_dp_balance: Option<AttentionDpBalanceConfig>,
     /// Whether complete blocks remain reusable after request release.
     #[serde(default = "default_true")]
     pub enable_prefix_caching: bool,
@@ -1538,6 +1852,8 @@ struct EngineConfigWire {
     async_scheduling: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     launch: Option<PassLaunchConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attention_dp_balance: Option<AttentionDpBalanceConfig>,
     #[serde(default = "default_true")]
     enable_prefix_caching: bool,
     #[serde(default = "default_true")]
@@ -1614,10 +1930,16 @@ impl<'de> Deserialize<'de> for EngineConfig {
         D: Deserializer<'de>,
     {
         let wire = EngineConfigWire::deserialize(deserializer)?;
+        let fixed_trtllm_state_pool = wire.backend == Backend::Trtllm
+            && wire
+                .state_cache
+                .as_ref()
+                .is_some_and(|s| s.max_state_slots.is_some())
+            && wire.native_host_offload.is_none();
         if wire.state_cache.is_some()
             && (wire.num_gpu_blocks.is_none()
                 || wire.block_size.is_none()
-                || wire.kv_cache_bytes_per_token.is_none())
+                || (!fixed_trtllm_state_pool && wire.kv_cache_bytes_per_token.is_none()))
         {
             return Err(serde::de::Error::custom(
                 "state_cache requires explicit num_gpu_blocks, block_size and kv_cache_bytes_per_token",
@@ -1638,6 +1960,7 @@ impl<'de> Deserialize<'de> for EngineConfig {
             prefill_decode_interval: wire.prefill_decode_interval,
             async_scheduling: wire.async_scheduling,
             launch: wire.launch,
+            attention_dp_balance: wire.attention_dp_balance,
             enable_prefix_caching: wire.enable_prefix_caching,
             enable_chunked_prefill: wire.enable_chunked_prefill,
             speedup_ratio: wire.speedup_ratio,
@@ -1693,6 +2016,7 @@ impl Default for EngineConfig {
             prefill_decode_interval: 0,
             async_scheduling: None,
             launch: None,
+            attention_dp_balance: None,
             enable_prefix_caching: true,
             enable_chunked_prefill: true,
             speedup_ratio: 1.0,
@@ -1812,6 +2136,9 @@ impl EngineConfig {
     }
 
     pub(crate) fn validate_host_offload_speculation(&self) -> anyhow::Result<()> {
+        if self.backend == Backend::Trtllm {
+            return Ok(());
+        }
         let timing_speculative = match &self.timing_model {
             TimingModelConfig::External { config, .. } => {
                 config.get("nextn").is_some_and(|v| v.as_u64() != Some(0))
@@ -2065,9 +2392,72 @@ impl EngineConfig {
             );
         }
         if let Some(state_cache) = &self.state_cache {
+            if self.backend == Backend::Trtllm {
+                let mode = self
+                    .trtllm
+                    .hybrid_snapshots
+                    .as_ref()
+                    .map_or(SpecStateMode::IntermediatePromotion, |config| {
+                        config.spec_state_mode
+                    });
+                let scratch = intermediate_scratch_slots(mode, self.aic_nextn)
+                    .ok_or_else(|| anyhow::anyhow!("state slot capacity overflowed"))?;
+                let required = scratch
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("state slot capacity overflowed"))?;
+                ensure!(
+                    state_cache
+                        .max_state_slots
+                        .is_some_and(|capacity| capacity >= required),
+                    "trtllm state_cache.max_state_slots must fit one working state and its speculative scratch"
+                );
+                ensure!(
+                    state_cache.bytes_per_request > 0,
+                    "state_cache.bytes_per_request must be positive"
+                );
+                ensure!(
+                    state_cache.sliding_window.is_none(),
+                    "trtllm state_cache does not support sliding windows"
+                );
+                ensure!(
+                    self.worker_type == WorkerType::Aggregated || !self.enable_prefix_caching,
+                    "trtllm state_cache does not support prefix caching in disaggregated workers"
+                );
+                ensure!(
+                    self.prefix_match_unit.is_none()
+                        || self.prefix_match_unit == Some(self.block_size),
+                    "trtllm state_cache requires block-aligned prefix_match_unit"
+                );
+                ensure!(
+                    self.g3_offload.is_none(),
+                    "state_cache does not support g3_offload"
+                );
+                if let Some(host) = &self.native_host_offload {
+                    ensure!(
+                        host.connector == G2Connector::TrtllmKvcmV2
+                            && self.prefix_match_unit == Some(self.block_size),
+                        "trtllm state_cache with host offload requires trtllm_kvcm_v2 and prefix_match_unit equal to block_size"
+                    );
+                    let bytes = self.kv_cache_bytes_per_token.ok_or_else(|| {
+                        anyhow::anyhow!("native_host_offload requires kv_cache_bytes_per_token")
+                    })?;
+                    state_cache.state_blocks(self.block_size, bytes)?;
+                }
+                if let Some(depth) = state_cache.num_speculative_states {
+                    ensure!(
+                        depth > 0 && self.aic_nextn == Some(depth),
+                        "state_cache.num_speculative_states must match positive aic_nextn"
+                    );
+                }
+                return Ok(());
+            }
             ensure!(
                 self.backend == Backend::Vllm,
                 "state_cache is supported only for backend=vllm"
+            );
+            ensure!(
+                state_cache.max_state_slots.is_none(),
+                "state_cache.max_state_slots is not supported for backend=vllm"
             );
             if let Some(host) = &self.native_host_offload {
                 if state_cache.sliding_window.is_some() {
@@ -2170,6 +2560,44 @@ impl EngineConfig {
 
     /// Validate rank configuration without constructing a scheduler or timing provider.
     pub fn validate(&self) -> Result<()> {
+        if let Some(snapshots) = &self.trtllm.hybrid_snapshots {
+            ensure!(
+                self.backend == Backend::Trtllm,
+                "trtllm.hybrid_snapshots requires backend=trtllm"
+            );
+            ensure!(
+                snapshots.prefill_eager_sync_overhead_ms.is_finite()
+                    && snapshots.prefill_eager_sync_overhead_ms >= 0.0,
+                "trtllm.hybrid_snapshots.prefill_eager_sync_overhead_ms must be finite and non-negative"
+            );
+            ensure!(
+                snapshots
+                    .periodic_snapshot_interval
+                    .is_none_or(|interval| interval > 0
+                        && self.block_size > 0
+                        && interval.is_multiple_of(self.block_size)),
+                "trtllm.hybrid_snapshots.periodic_snapshot_interval must be a positive multiple of block_size"
+            );
+        }
+        if let Some(sparse) = &self.trtllm.sparse_kv_offload {
+            ensure!(
+                self.backend == Backend::Trtllm,
+                "trtllm.sparse_kv_offload requires backend=trtllm"
+            );
+            ensure!(
+                self.aic_nextn.is_none(),
+                "trtllm.sparse_kv_offload does not support aic_nextn"
+            );
+            ensure!(
+                sparse.host_history_blocks > 0,
+                "trtllm.sparse_kv_offload.host_history_blocks must be positive"
+            );
+            ensure!(
+                sparse.arena_blocks_per_request > 0
+                    && sparse.arena_blocks_per_request <= self.num_gpu_blocks,
+                "trtllm.sparse_kv_offload.arena_blocks_per_request must be positive and no greater than num_gpu_blocks"
+            );
+        }
         self.validate_state_cache()?;
         if let Some(mamba) = &self.sglang.mamba_cache {
             mamba.validate(self)?;
@@ -2184,6 +2612,28 @@ impl EngineConfig {
             );
             ensure!(self.block_size == 1, "AFD requires block_size=1");
             afd.validate()?;
+        }
+        if self.sglang.schedule_policy == SglangSchedulePolicy::ShortestPrefillFirst {
+            ensure!(
+                self.backend == Backend::Sglang
+                    && self.afd.is_none()
+                    && !matches!(
+                        &self.timing_model,
+                        TimingModelConfig::External { provider, .. }
+                            if matches!(provider.as_str(), "afd" | "aic-afd")
+                    ),
+                "sglang.schedule_policy=shortest_prefill_first requires backend=sglang without AFD"
+            );
+            // SGLang refuses the policy without a radix cache (`schedule_policy.py:333-335`), and its
+            // decode server serves the waiting queue in arrival order.
+            ensure!(
+                self.enable_prefix_caching,
+                "sglang.schedule_policy=shortest_prefill_first requires enable_prefix_caching=true"
+            );
+            ensure!(
+                self.worker_type != WorkerType::Decode,
+                "sglang.schedule_policy=shortest_prefill_first is not modeled on a decode worker"
+            );
         }
         ensure!(self.num_gpu_blocks > 0, "num_gpu_blocks must be positive");
         ensure!(self.block_size > 0, "block_size must be positive");
@@ -2226,6 +2676,24 @@ impl EngineConfig {
                 "launch is supported only on aggregated workers"
             );
         }
+        if let Some(balance) = &self.attention_dp_balance {
+            ensure!(
+                self.worker_type == WorkerType::Aggregated,
+                "attention_dp_balance is supported only on aggregated workers"
+            );
+            ensure!(
+                self.native_host_offload.is_none(),
+                "attention_dp_balance does not support native_host_offload"
+            );
+            ensure!(
+                balance.timeout_iters > 0,
+                "attention_dp_balance.timeout_iters must be positive"
+            );
+            ensure!(
+                self.backend == Backend::Trtllm,
+                "attention_dp_balance is supported only for backend=trtllm"
+            );
+        }
         ensure!(
             self.backend == Backend::Sglang || !self.sglang.host_loop,
             "sglang.host_loop is supported only for backend=sglang"
@@ -2246,6 +2714,94 @@ impl EngineConfig {
             !self.sglang.host_loop || self.worker_type != WorkerType::Decode,
             "sglang.host_loop is not modeled on a decode rank; the decode rank runs the text P/D decode loop"
         );
+        ensure!(
+            self.backend == Backend::Sglang
+                || self.sglang.scheduler_recv_interval == default_scheduler_recv_interval(),
+            "sglang.scheduler_recv_interval is supported only for backend=sglang"
+        );
+        ensure!(
+            self.worker_type != WorkerType::Decode
+                || self.sglang.scheduler_recv_interval == default_scheduler_recv_interval(),
+            "sglang.scheduler_recv_interval is not modeled on a decode rank; transferred requests are not received through the request socket"
+        );
+        ensure!(
+            self.sglang.scheduler_recv_interval == default_scheduler_recv_interval()
+                || (self.afd.is_none()
+                    && !matches!(
+                        &self.timing_model,
+                        TimingModelConfig::External { provider, .. }
+                            if matches!(provider.as_str(), "afd" | "aic-afd")
+                    )),
+            "sglang.scheduler_recv_interval is unsupported for AFD"
+        );
+        if self.sglang.has_admission_controls() {
+            ensure!(
+                self.backend == Backend::Sglang,
+                "sglang.min_free_slots_delay, sglang.prefill_max_requests and sglang.prefill_delayer are supported only for backend=sglang"
+            );
+            ensure!(
+                self.worker_type != WorkerType::Decode,
+                "sglang.min_free_slots_delay, sglang.prefill_max_requests and sglang.prefill_delayer are not modeled on a decode rank; it admits transferred requests, not prefills"
+            );
+            ensure!(
+                self.afd.is_none()
+                    && !matches!(
+                        &self.timing_model,
+                        TimingModelConfig::External { provider, .. }
+                            if matches!(provider.as_str(), "afd" | "aic-afd")
+                    ),
+                "sglang.min_free_slots_delay, sglang.prefill_max_requests and sglang.prefill_delayer are unsupported for AFD"
+            );
+            // SGLang refuses `--min-free-slots-delay` with pipeline parallelism
+            // (`validation_hook.py:165-169`), and pipeline parallelism turns
+            // off the overlap schedule the delayer asserts (`prefill_delayer.py:140-142`).
+            ensure!(
+                self.pipeline_fill_passes == 0.0
+                    || (self.sglang.min_free_slots_delay.is_none()
+                        && self.sglang.prefill_delayer.is_none()),
+                "sglang.min_free_slots_delay and sglang.prefill_delayer are not supported with pipeline parallelism"
+            );
+        }
+        if self.sglang.overlap_output_release.is_some() {
+            ensure!(
+                self.backend == Backend::Sglang,
+                "sglang.overlap_output_release is supported only for backend=sglang"
+            );
+            ensure!(
+                self.worker_type == WorkerType::Aggregated,
+                "sglang.overlap_output_release is supported only on aggregated workers"
+            );
+            // The host loop already defers each forward's outputs by one
+            // iteration, and a non-overlapped worker has no deferred results.
+            ensure!(
+                !self.sglang.host_loop && self.sglang.scheduler_select_time_ms == 0.0,
+                "sglang.overlap_output_release requires host_loop=false and scheduler_select_time_ms=0"
+            );
+            ensure!(
+                self.afd.is_none()
+                    && !matches!(
+                        &self.timing_model,
+                        TimingModelConfig::External { provider, .. }
+                            if matches!(provider.as_str(), "afd" | "aic-afd")
+                    ),
+                "sglang.overlap_output_release is unsupported for AFD"
+            );
+            // Only MTP was measured to block on prefill. Canonical schemes
+            // also lower their draft depth to aic_nextn, so check the kind.
+            let scheme = match &self.timing_model {
+                TimingModelConfig::External { provider, config }
+                    if matches!(provider.as_str(), "aic" | "ais") =>
+                {
+                    config.get("speculation").filter(|s| !s.is_null())
+                }
+                _ => None,
+            };
+            ensure!(
+                self.aic_nextn.is_some()
+                    && scheme.is_none_or(|s| s.get("kind").and_then(|v| v.as_str()) == Some("mtp")),
+                "sglang.overlap_output_release requires MTP speculative decoding (legacy aic_nextn or canonical mtp)"
+            );
+        }
         ensure!(
             self.sglang.swa_prefix_tails.is_none() || self.backend == Backend::Sglang,
             "sglang.swa_prefix_tails is supported only for backend=sglang"
@@ -2515,8 +3071,11 @@ impl EngineConfig {
         if let Some(host_offload) = &self.native_host_offload {
             host_offload.validate()?;
             ensure!(
-                self.backend == Backend::Vllm,
-                "native_host_offload is supported only for backend=vllm"
+                (self.backend == Backend::Trtllm
+                    && host_offload.connector == G2Connector::TrtllmKvcmV2)
+                    || (self.backend == Backend::Vllm
+                        && host_offload.connector != G2Connector::TrtllmKvcmV2),
+                "native_host_offload requires backend=vllm with a vLLM connector or backend=trtllm with trtllm_kvcm_v2"
             );
             // A held P/D source reaches the connector's finish hook only after
             // its transfer, while vLLM finishes it before. A sliding window
@@ -2534,7 +3093,10 @@ impl EngineConfig {
                 self.enable_prefix_caching,
                 "native_host_offload requires enable_prefix_caching=true"
             );
-            if self.aic_nextn.is_some() && self.has_recurrent_state() {
+            if self.backend != Backend::Trtllm
+                && self.aic_nextn.is_some()
+                && self.has_recurrent_state()
+            {
                 // Replay does not model the EAGLE block drop hiding the last
                 // block, and the recurrent state, that a host load restored.
                 // A sliding window resumes one block lower instead.
@@ -2542,7 +3104,7 @@ impl EngineConfig {
                     self.disable_eagle_block_drop,
                     "native_host_offload with aic_nextn and state_cache requires disable_eagle_block_drop"
                 );
-            } else if self.aic_nextn.is_some() {
+            } else if self.backend != Backend::Trtllm && self.aic_nextn.is_some() {
                 ensure!(
                     self.async_scheduling != Some(true),
                     "native_host_offload with MTP requires async_scheduling=false"
@@ -2683,7 +3245,7 @@ mod tests {
     #[test]
     fn mamba_native_config_round_trip_defaults_and_rejections() {
         let base = serde_json::json!({
-            "backend": "sglang", "block_size": 64,
+            "backend": "sglang", "block_size": 64, "kv_cache_bytes_per_token": 1,
             "sglang": {"mamba_cache": {"max_states": 994}}
         });
         let config: EngineConfig = serde_json::from_value(base.clone()).unwrap();
@@ -2702,6 +3264,46 @@ mod tests {
         let mut unknown = base.clone();
         unknown["sglang"]["mamba_cache"]["typo"] = 1.into();
         assert!(serde_json::from_value::<EngineConfig>(unknown).is_err());
+        // The defaults serialize as before: an extra-buffer pool with no path cap or host pool.
+        assert_eq!(
+            serde_json::to_value(mamba).unwrap(),
+            serde_json::json!({
+                "prefill_checkpoint_interval": 64,
+                "decode_checkpoint_interval": 256,
+                "max_states": 994
+            })
+        );
+
+        // MTP and HiCache are supported; a lazy pool needs one slot fewer per request.
+        let full = serde_json::json!({
+            "backend": "sglang", "block_size": 64, "aic_nextn": 2, "kv_cache_bytes_per_token": 1,
+            "sglang": {
+                "hicache": {"num_host_blocks": 10},
+                "mamba_cache": {
+                    "max_states": 3, "prefill_checkpoint_interval": 64,
+                    "decode_checkpoint_interval": 262144,
+                    "strategy": "extra_buffer_lazy", "max_states_per_path": 2,
+                    "max_host_states": 695
+                }
+            }
+        });
+        let lazy: EngineConfig = serde_json::from_value(full.clone()).unwrap();
+        lazy.validate().unwrap();
+        let mamba = lazy.sglang.mamba_cache.unwrap();
+        assert_eq!(mamba.strategy, SglangMambaStrategy::ExtraBufferLazy);
+        assert_eq!(mamba.active_request_states(), 2);
+        assert_eq!(
+            serde_json::to_value(&lazy).unwrap()["sglang"]["mamba_cache"],
+            full["sglang"]["mamba_cache"]
+        );
+        let mut eager = full;
+        eager["sglang"]["mamba_cache"]["strategy"] = "extra_buffer".into();
+        let error = serde_json::from_value::<EngineConfig>(eager)
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("3 state slots"), "{error}");
 
         for (path, value, expected) in [
             (
@@ -2751,11 +3353,20 @@ mod tests {
                 "enable_prefix_caching",
             ),
             ("/emit_kv_events", serde_json::json!(true), "KV events"),
-            ("/aic_nextn", serde_json::json!(2), "speculative"),
             (
                 "/sglang/hicache",
                 serde_json::json!({"num_host_blocks": 10}),
-                "offload",
+                "max_host_states is required",
+            ),
+            (
+                "/sglang/mamba_cache/max_host_states",
+                serde_json::json!(8),
+                "requires sglang.hicache",
+            ),
+            (
+                "/sglang/mamba_cache/max_states_per_path",
+                serde_json::json!(0),
+                "max_states_per_path",
             ),
         ] {
             let mut payload = serde_json::to_value(&config).unwrap();
@@ -3168,6 +3779,7 @@ mod tests {
         assert_eq!(
             StateCacheConfig {
                 bytes_per_request: usize::MAX,
+                max_state_slots: None,
                 sliding_window: None,
                 num_speculative_states: None,
                 prefill_checkpoint: false,
@@ -3183,7 +3795,7 @@ mod tests {
     fn state_cache_rejects_non_vllm_and_offload_configs() {
         for (field, value, message) in [
             ("backend", serde_json::json!("sglang"), "backend=vllm"),
-            ("backend", serde_json::json!("trtllm"), "backend=vllm"),
+            ("backend", serde_json::json!("trtllm"), "max_state_slots"),
             (
                 "native_host_offload",
                 serde_json::json!({"num_host_blocks": 8}),
@@ -3302,6 +3914,176 @@ mod tests {
         invalid = config;
         invalid.num_gpu_blocks = 2;
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn trtllm_hybrid_controls_validate() {
+        let mut config = EngineConfig::default();
+        config.trtllm.hybrid_snapshots = Some(TrtllmHybridSnapshotConfig::default());
+        assert!(config.validate().is_err());
+        config.backend = Backend::Trtllm;
+        config
+            .trtllm
+            .hybrid_snapshots
+            .as_mut()
+            .unwrap()
+            .prefill_eager_sync_overhead_ms = f64::NAN;
+        assert!(config.validate().is_err());
+        config
+            .trtllm
+            .hybrid_snapshots
+            .as_mut()
+            .unwrap()
+            .prefill_eager_sync_overhead_ms = 1.0;
+        config
+            .trtllm
+            .hybrid_snapshots
+            .as_mut()
+            .unwrap()
+            .periodic_snapshot_interval = Some(64);
+        assert!(config.validate().is_ok());
+        config
+            .trtllm
+            .hybrid_snapshots
+            .as_mut()
+            .unwrap()
+            .periodic_snapshot_interval = Some(63);
+        assert!(config.validate().is_err());
+        config
+            .trtllm
+            .hybrid_snapshots
+            .as_mut()
+            .unwrap()
+            .periodic_snapshot_interval = None;
+        config.validate().unwrap();
+        config.trtllm.sparse_kv_offload = Some(SparseKvOffloadConfig {
+            host_history_blocks: 16,
+            arena_blocks_per_request: 2,
+        });
+        assert!(config.validate().is_ok());
+        config.aic_nextn = Some(1);
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn trtllm_fixed_state_pool_and_coupled_connector_validate() {
+        let mut config = EngineConfig {
+            block_size: 4,
+            num_gpu_blocks: 8,
+            kv_cache_bytes_per_token: Some(16),
+            prefix_match_unit: Some(4),
+            state_cache: Some(StateCacheConfig {
+                bytes_per_request: 64,
+                max_state_slots: Some(3),
+                sliding_window: None,
+                num_speculative_states: None,
+                prefill_checkpoint: false,
+                junction_checkpoints: false,
+            }),
+            ..EngineConfig::for_backend(Backend::Trtllm)
+        };
+        config.trtllm.hybrid_snapshots = Some(TrtllmHybridSnapshotConfig {
+            periodic_snapshot_interval: Some(8),
+            ..Default::default()
+        });
+        config.validate().unwrap();
+        config.native_host_offload =
+            Some(NativeHostOffloadConfig::new(16).with_connector(G2Connector::TrtllmKvcmV2));
+        config.validate().unwrap();
+        let encoded = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            encoded["native_host_offload"]["connector"],
+            "trtllm_kvcm_v2"
+        );
+        serde_json::from_value::<EngineConfig>(encoded)
+            .unwrap()
+            .validate()
+            .unwrap();
+
+        let mut no_kv_bytes = config.clone();
+        no_kv_bytes.native_host_offload = None;
+        no_kv_bytes.kv_cache_bytes_per_token = None;
+        no_kv_bytes.validate().unwrap();
+        let encoded_no_kv = serde_json::to_value(&no_kv_bytes).unwrap();
+        serde_json::from_value::<EngineConfig>(encoded_no_kv)
+            .unwrap()
+            .validate()
+            .unwrap();
+
+        let mut invalid = config.clone();
+        invalid.backend = Backend::Vllm;
+        assert!(invalid.validate().is_err());
+        invalid = config.clone();
+        invalid.state_cache.as_mut().unwrap().max_state_slots = None;
+        assert!(invalid.validate().is_err());
+        invalid = config.clone();
+        invalid.native_host_offload = None;
+        invalid.worker_type = WorkerType::Prefill;
+        assert!(invalid.validate().is_err());
+        invalid.enable_prefix_caching = false;
+        invalid.validate().unwrap();
+        invalid = config.clone();
+        invalid.aic_nextn = Some(1);
+        invalid.validate().unwrap();
+        invalid.aic_nextn = Some(2);
+        assert!(invalid.validate().is_err());
+        invalid
+            .trtllm
+            .hybrid_snapshots
+            .as_mut()
+            .unwrap()
+            .spec_state_mode = SpecStateMode::StateReplay;
+        invalid.state_cache.as_mut().unwrap().max_state_slots = Some(1);
+        invalid.validate().unwrap();
+
+        let mut vllm = EngineConfig {
+            block_size: 4,
+            num_gpu_blocks: 8,
+            kv_cache_bytes_per_token: Some(16),
+            state_cache: config.state_cache,
+            ..EngineConfig::for_backend(Backend::Vllm)
+        };
+        assert!(vllm.validate().is_err());
+        vllm.state_cache = None;
+        vllm.native_host_offload =
+            Some(NativeHostOffloadConfig::new(16).with_connector(G2Connector::TrtllmKvcmV2));
+        assert!(vllm.validate().is_err());
+    }
+
+    #[test]
+    fn trtllm_sparse_offload_validates_geometry_and_ranges() {
+        let mut config = EngineConfig::for_backend(Backend::Trtllm);
+        config.num_gpu_blocks = 8;
+        let valid = SparseKvOffloadConfig {
+            host_history_blocks: 12,
+            arena_blocks_per_request: 2,
+        };
+        config.trtllm.sparse_kv_offload = Some(valid.clone());
+        config.validate().unwrap();
+        let invalid = [
+            SparseKvOffloadConfig {
+                host_history_blocks: 0,
+                ..valid.clone()
+            },
+            SparseKvOffloadConfig {
+                arena_blocks_per_request: 0,
+                ..valid.clone()
+            },
+            SparseKvOffloadConfig {
+                arena_blocks_per_request: 9,
+                ..valid.clone()
+            },
+        ];
+        for sparse in invalid {
+            config.trtllm.sparse_kv_offload = Some(sparse);
+            assert!(config.validate().is_err());
+        }
+        config.trtllm.sparse_kv_offload = Some(valid);
+        config.aic_nextn = Some(1);
+        assert!(config.validate().is_err());
+        config.aic_nextn = None;
+        config.backend = Backend::Vllm;
+        assert!(config.validate().is_err());
     }
 
     #[test]
@@ -3432,6 +4214,61 @@ mod tests {
                 ..Default::default()
             },
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn shortest_prefill_first_round_trips_and_needs_a_prefix_cached_sglang_prefill_worker() {
+        let spf = || EngineConfig {
+            backend: Backend::Sglang,
+            block_size: 4,
+            sglang: SglangConfig {
+                schedule_policy: SglangSchedulePolicy::ShortestPrefillFirst,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for worker_type in [WorkerType::Aggregated, WorkerType::Prefill] {
+            let config = EngineConfig {
+                worker_type,
+                ..spf()
+            };
+            config.validate().unwrap();
+            let value = serde_json::to_value(&config).unwrap();
+            assert_eq!(value["sglang"]["schedule_policy"], "shortest_prefill_first");
+            let decoded: EngineConfig = serde_json::from_value(value).unwrap();
+            assert_eq!(decoded, config);
+        }
+        // The default stays FIFO in the serialized form.
+        assert_eq!(
+            serde_json::to_value(EngineConfig::default()).unwrap()["sglang"]["schedule_policy"],
+            "fifo"
+        );
+
+        type Edit = fn(&mut EngineConfig);
+        let cases: [(Edit, &str); 4] = [
+            (
+                |c| c.enable_prefix_caching = false,
+                "requires enable_prefix_caching=true",
+            ),
+            (
+                |c| c.worker_type = WorkerType::Decode,
+                "not modeled on a decode worker",
+            ),
+            (|c| c.backend = Backend::Vllm, "requires backend=sglang"),
+            (
+                |c| {
+                    c.block_size = 1;
+                    c.afd = Some(std::sync::Arc::new(sample_afd_config()));
+                },
+                "requires backend=sglang without AFD",
+            ),
+        ];
+        for (mutate, message) in cases {
+            let mut config = spf();
+            mutate(&mut config);
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains(message), "{message}: {error}");
         }
     }
 
@@ -4534,6 +5371,7 @@ mod tests {
         config.native_host_offload.as_mut().unwrap().connector = G2Connector::SimpleCpuV032;
         config.state_cache = Some(StateCacheConfig {
             bytes_per_request: 1500,
+            max_state_slots: None,
             sliding_window: None,
             num_speculative_states: None,
             prefill_checkpoint: false,
@@ -4740,6 +5578,7 @@ mod tests {
                     config.kv_cache_bytes_per_token = Some(1024);
                     config.state_cache = Some(StateCacheConfig {
                         bytes_per_request: 1024,
+                        max_state_slots: None,
                         sliding_window: None,
                         num_speculative_states: None,
                         prefill_checkpoint: false,
@@ -5037,6 +5876,424 @@ mod tests {
                 ),
                 "{error}"
             );
+        }
+    }
+
+    #[test]
+    fn sglang_scheduler_recv_interval_defaults_to_one_and_validates() {
+        let legacy = serde_json::json!({"backend": "sglang", "sglang": {}});
+        let config: EngineConfig = serde_json::from_value(legacy).unwrap();
+        assert_eq!(config.sglang.scheduler_recv_interval, 1);
+        config.validate().unwrap();
+        // The default stays out of serialized configurations.
+        let encoded = serde_json::to_value(&config).unwrap();
+        assert!(encoded["sglang"].get("scheduler_recv_interval").is_none());
+
+        let mut zero = config.clone();
+        zero.sglang.scheduler_recv_interval = 0;
+        let error = zero.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("sglang.scheduler_recv_interval must be positive"),
+            "{error}"
+        );
+        let negative =
+            serde_json::json!({"backend": "sglang", "sglang": {"scheduler_recv_interval": -1}});
+        assert!(serde_json::from_value::<EngineConfig>(negative).is_err());
+
+        for host_loop in [false, true] {
+            let mut config = config.clone();
+            config.sglang.host_loop = host_loop;
+            config.sglang.scheduler_recv_interval = 10;
+            config.validate().unwrap();
+            let encoded = serde_json::to_value(&config).unwrap();
+            assert_eq!(encoded["sglang"]["scheduler_recv_interval"], 10);
+            let decoded: EngineConfig = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded.sglang.scheduler_recv_interval, 10);
+        }
+
+        for (mut unsupported, message) in [
+            (
+                EngineConfig {
+                    afd: Some(Arc::new(sample_afd_config())),
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                },
+                "sglang.scheduler_recv_interval is unsupported for AFD",
+            ),
+            (
+                EngineConfig {
+                    timing_model: TimingModelConfig::External {
+                        provider: "aic-afd".to_string(),
+                        config: serde_json::json!({}),
+                    },
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                },
+                "sglang.scheduler_recv_interval is unsupported for AFD",
+            ),
+            (
+                EngineConfig::for_backend(Backend::Vllm),
+                "sglang.scheduler_recv_interval is supported only for backend=sglang",
+            ),
+            (
+                EngineConfig::for_backend(Backend::Trtllm),
+                "sglang.scheduler_recv_interval is supported only for backend=sglang",
+            ),
+            (
+                EngineConfig {
+                    worker_type: WorkerType::Decode,
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                },
+                "sglang.scheduler_recv_interval is not modeled on a decode rank",
+            ),
+        ] {
+            unsupported.validate().unwrap();
+            unsupported.sglang.scheduler_recv_interval = 10;
+            let error = unsupported.validate().unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+        }
+        // Another external provider keeps the scheduler's receive model.
+        let mut external = EngineConfig {
+            timing_model: TimingModelConfig::External {
+                provider: "aic".to_string(),
+                config: serde_json::json!({}),
+            },
+            ..EngineConfig::for_backend(Backend::Sglang)
+        };
+        external.sglang.scheduler_recv_interval = 10;
+        external.validate().unwrap();
+    }
+
+    #[test]
+    fn sglang_admission_controls_are_opt_in_and_validate() {
+        let legacy = serde_json::json!({"backend": "sglang", "sglang": {}});
+        let config: EngineConfig = serde_json::from_value(legacy).unwrap();
+        assert_eq!(config.sglang.min_free_slots_delay, None);
+        assert_eq!(config.sglang.prefill_max_requests, None);
+        assert_eq!(config.sglang.prefill_delayer, None);
+        let encoded = serde_json::to_value(&config).unwrap();
+        for field in [
+            "min_free_slots_delay",
+            "prefill_max_requests",
+            "prefill_delayer",
+        ] {
+            assert!(encoded["sglang"].get(field).is_none(), "{field}");
+        }
+
+        // An empty delayer object takes SGLang's defaults.
+        let set = serde_json::json!({"backend": "sglang", "sglang": {
+            "min_free_slots_delay": 2,
+            "prefill_max_requests": 4,
+            "prefill_delayer": {},
+        }});
+        let set: EngineConfig = serde_json::from_value(set).unwrap();
+        set.validate().unwrap();
+        assert_eq!(set.sglang.min_free_slots_delay, Some(2));
+        assert_eq!(set.sglang.prefill_max_requests, Some(4));
+        assert_eq!(
+            set.sglang.prefill_delayer,
+            Some(SglangPrefillDelayerConfig {
+                max_delay_passes: DEFAULT_PREFILL_DELAYER_MAX_DELAY_PASSES,
+                queue_min_ratio: None,
+                max_delay_ms: None,
+            })
+        );
+        let mut recipe = set.clone();
+        recipe.sglang.prefill_delayer = Some(SglangPrefillDelayerConfig {
+            queue_min_ratio: Some(0.2),
+            max_delay_ms: Some(300.0),
+            ..SglangPrefillDelayerConfig::default()
+        });
+        let encoded = serde_json::to_value(&recipe).unwrap();
+        assert_eq!(
+            encoded["sglang"]["prefill_delayer"],
+            serde_json::json!({"max_delay_passes": 30, "queue_min_ratio": 0.2, "max_delay_ms": 300.0})
+        );
+        let decoded: EngineConfig = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.sglang, recipe.sglang);
+        let unknown = serde_json::json!({"backend": "sglang", "sglang": {
+            "prefill_delayer": {"token_usage_low_watermark": 0.5},
+        }});
+        assert!(serde_json::from_value::<EngineConfig>(unknown).is_err());
+
+        let invalid = |edit: fn(&mut SglangConfig)| {
+            let mut config = set.clone();
+            edit(&mut config.sglang);
+            config.validate().unwrap_err().to_string()
+        };
+        for (error, message) in [
+            (
+                invalid(|sglang| sglang.prefill_max_requests = Some(0)),
+                "sglang.prefill_max_requests must be positive",
+            ),
+            (
+                invalid(|sglang| {
+                    sglang.prefill_delayer.as_mut().unwrap().max_delay_passes = 0;
+                }),
+                "sglang.prefill_delayer.max_delay_passes must be positive",
+            ),
+            (
+                invalid(|sglang| {
+                    sglang.prefill_delayer.as_mut().unwrap().queue_min_ratio = Some(-0.1);
+                }),
+                "sglang.prefill_delayer.queue_min_ratio must be finite and non-negative",
+            ),
+            (
+                invalid(|sglang| {
+                    sglang.prefill_delayer.as_mut().unwrap().max_delay_ms = Some(f64::NAN);
+                }),
+                "sglang.prefill_delayer.max_delay_ms must be finite and non-negative",
+            ),
+        ] {
+            assert!(error.contains(message), "{error}");
+        }
+
+        // Each control alone is rejected where it is not modeled.
+        for controls in [
+            SglangConfig {
+                min_free_slots_delay: Some(2),
+                ..SglangConfig::default()
+            },
+            SglangConfig {
+                prefill_max_requests: Some(4),
+                ..SglangConfig::default()
+            },
+            SglangConfig {
+                prefill_delayer: Some(SglangPrefillDelayerConfig::default()),
+                ..SglangConfig::default()
+            },
+        ] {
+            let with = |mut config: EngineConfig| {
+                config.validate().unwrap();
+                config.sglang = SglangConfig {
+                    host_loop: config.sglang.host_loop,
+                    ..controls
+                };
+                config.validate().unwrap_err().to_string()
+            };
+            for (error, message) in [
+                (
+                    with(EngineConfig::for_backend(Backend::Vllm)),
+                    "supported only for backend=sglang",
+                ),
+                (
+                    with(EngineConfig::for_backend(Backend::Trtllm)),
+                    "supported only for backend=sglang",
+                ),
+                (
+                    with(EngineConfig {
+                        worker_type: WorkerType::Decode,
+                        ..EngineConfig::for_backend(Backend::Sglang)
+                    }),
+                    "not modeled on a decode rank",
+                ),
+                (
+                    with(EngineConfig {
+                        timing_model: TimingModelConfig::External {
+                            provider: "aic-afd".to_string(),
+                            config: serde_json::Value::Null,
+                        },
+                        ..EngineConfig::for_backend(Backend::Sglang)
+                    }),
+                    "are unsupported for AFD",
+                ),
+            ] {
+                assert!(error.contains(message), "{error}");
+            }
+            // A prefill rank admits prefills, as SGLang's prefill server does.
+            let prefill = EngineConfig {
+                worker_type: WorkerType::Prefill,
+                sglang: controls,
+                ..EngineConfig::for_backend(Backend::Sglang)
+            };
+            prefill.validate().unwrap();
+            // Only `prefill_max_requests` runs with pipeline parallelism.
+            let pipelined = EngineConfig {
+                pipeline_fill_passes: 1.0,
+                ..prefill
+            };
+            if controls.prefill_max_requests.is_some() {
+                pipelined.validate().unwrap();
+            } else {
+                let error = pipelined.validate().unwrap_err().to_string();
+                assert!(
+                    error.contains("are not supported with pipeline parallelism"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sglang_overlap_output_release_is_opt_in_and_validates() {
+        let legacy = serde_json::json!({"backend": "sglang", "sglang": {}});
+        let config: EngineConfig = serde_json::from_value(legacy).unwrap();
+        assert_eq!(config.sglang.overlap_output_release, None);
+        let encoded = serde_json::to_value(&config).unwrap();
+        assert!(encoded["sglang"].get("overlap_output_release").is_none());
+
+        // An empty block models SGLang's defaults: overlap on, no processing time.
+        let empty = serde_json::json!({
+            "backend": "sglang",
+            "aic_nextn": 1,
+            "sglang": {"overlap_output_release": {}},
+        });
+        let empty: EngineConfig = serde_json::from_value(empty).unwrap();
+        assert_eq!(
+            empty.sglang.overlap_output_release,
+            Some(SglangOverlapOutputReleaseConfig {
+                result_processing_ms: 0.0,
+                decode_result_processing_ms: None,
+                disable_consecutive_prefill_overlap: false,
+            })
+        );
+        empty.validate().unwrap();
+        let mut canonical = empty.clone();
+        set_canonical_mtp(&mut canonical, 2);
+        canonical.aic_nextn_accept_rates = Some("1,0.5".into());
+        canonical.validate().unwrap();
+        canonical.timing_model = TimingModelConfig::External {
+            provider: "aic".into(),
+            config: serde_json::json!({"speculation": {"kind": "eagle3", "params": {"num_speculative_tokens": 2}}}),
+        };
+        assert!(
+            canonical
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("requires MTP speculative decoding")
+        );
+        let set = serde_json::json!({"backend": "sglang", "aic_nextn": 1, "sglang": {"overlap_output_release": {
+            "result_processing_ms": 5.2,
+            "decode_result_processing_ms": 7.0,
+            "disable_consecutive_prefill_overlap": true,
+        }}});
+        let set: EngineConfig = serde_json::from_value(set).unwrap();
+        set.validate().unwrap();
+        let overlap = set.sglang.overlap_output_release.unwrap();
+        assert_eq!(
+            (overlap.processing_ms(true), overlap.processing_ms(false)),
+            (5.2, 7.0)
+        );
+        // Unset, a decode pass's result takes the prefill pass's time.
+        let mut shared = overlap;
+        shared.decode_result_processing_ms = None;
+        assert_eq!(shared.processing_ms(false), 5.2);
+        let mut encoded = set.clone();
+        encoded.sglang.overlap_output_release = Some(shared);
+        let encoded = serde_json::to_value(encoded).unwrap();
+        assert!(
+            encoded["sglang"]["overlap_output_release"]
+                .get("decode_result_processing_ms")
+                .is_none()
+        );
+        let decoded: EngineConfig =
+            serde_json::from_value(serde_json::to_value(&set).unwrap()).unwrap();
+        assert_eq!(decoded.sglang, set.sglang);
+        let unknown = serde_json::json!({"backend": "sglang", "sglang": {"overlap_output_release": {"ms": 1}}});
+        assert!(serde_json::from_value::<EngineConfig>(unknown).is_err());
+
+        for invalid in [-1.0, f64::NAN, f64::INFINITY] {
+            for (prefill_ms, decode_ms) in [(invalid, None), (1.0, Some(invalid))] {
+                let mut config = empty.clone();
+                config.sglang.overlap_output_release = Some(SglangOverlapOutputReleaseConfig {
+                    result_processing_ms: prefill_ms,
+                    decode_result_processing_ms: decode_ms,
+                    disable_consecutive_prefill_overlap: false,
+                });
+                let error = config.validate().unwrap_err().to_string();
+                assert!(
+                    error.contains("processing times must be finite and non-negative"),
+                    "{error}"
+                );
+            }
+        }
+
+        let overlap = empty.sglang.overlap_output_release;
+        let with = |mut config: EngineConfig| {
+            config.validate().unwrap();
+            config.sglang.overlap_output_release = overlap;
+            config.validate().unwrap_err().to_string()
+        };
+        for (error, message) in [
+            (
+                with(EngineConfig::for_backend(Backend::Vllm)),
+                "supported only for backend=sglang",
+            ),
+            (
+                with(EngineConfig {
+                    worker_type: WorkerType::Prefill,
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                }),
+                "supported only on aggregated workers",
+            ),
+            (
+                with(EngineConfig {
+                    worker_type: WorkerType::Decode,
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                }),
+                "supported only on aggregated workers",
+            ),
+            (
+                with(EngineConfig {
+                    sglang: SglangConfig {
+                        host_loop: true,
+                        ..SglangConfig::default()
+                    },
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                }),
+                "requires host_loop=false and scheduler_select_time_ms=0",
+            ),
+            (
+                with(EngineConfig {
+                    sglang: SglangConfig {
+                        scheduler_select_time_ms: 1.0,
+                        ..SglangConfig::default()
+                    },
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                }),
+                "requires host_loop=false and scheduler_select_time_ms=0",
+            ),
+            (
+                with(EngineConfig {
+                    timing_model: TimingModelConfig::External {
+                        provider: "aic-afd".to_string(),
+                        config: serde_json::Value::Null,
+                    },
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                }),
+                "sglang.overlap_output_release is unsupported for AFD",
+            ),
+            (
+                with(EngineConfig::for_backend(Backend::Sglang)),
+                "requires MTP speculative decoding",
+            ),
+        ] {
+            assert!(error.contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn shortest_prefill_first_checks_external_provider_without_afd_metadata() {
+        for provider in ["afd", "aic-afd", "aic"] {
+            let mut config = EngineConfig {
+                timing_model: TimingModelConfig::External {
+                    provider: provider.to_string(),
+                    config: serde_json::json!({}),
+                },
+                ..EngineConfig::for_backend(Backend::Sglang)
+            };
+            assert!(config.afd.is_none());
+            config.sglang.schedule_policy = SglangSchedulePolicy::ShortestPrefillFirst;
+            if provider == "aic" {
+                config.validate().unwrap();
+            } else {
+                let error = config.validate().unwrap_err().to_string();
+                assert!(
+                    error.contains(
+                        "sglang.schedule_policy=shortest_prefill_first requires backend=sglang without AFD"
+                    ),
+                    "{provider}: {error}"
+                );
+            }
         }
     }
 
@@ -5527,6 +6784,88 @@ mod tests {
             ..EngineConfig::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn attention_dp_balance_validates_backend_and_timeout() {
+        let mut config: EngineConfig = serde_json::from_value(serde_json::json!({
+            "backend": "trtllm",
+            "attention_dp_balance": {}
+        }))
+        .unwrap();
+        assert_eq!(
+            config.attention_dp_balance,
+            Some(AttentionDpBalanceConfig {
+                timeout_iters: 50,
+                batching_wait_iters: 0,
+            })
+        );
+        config.validate().unwrap();
+
+        config.attention_dp_balance = Some(AttentionDpBalanceConfig {
+            timeout_iters: 0,
+            batching_wait_iters: 0,
+        });
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("attention_dp_balance.timeout_iters must be positive")
+        );
+
+        let config = EngineConfig {
+            attention_dp_balance: Some(AttentionDpBalanceConfig {
+                timeout_iters: 50,
+                batching_wait_iters: 0,
+            }),
+            ..EngineConfig::default()
+        };
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("attention_dp_balance is supported only for backend=trtllm")
+        );
+
+        let config = EngineConfig {
+            backend: Backend::Trtllm,
+            attention_dp_balance: Some(AttentionDpBalanceConfig {
+                timeout_iters: 50,
+                batching_wait_iters: 0,
+            }),
+            native_host_offload: Some(
+                NativeHostOffloadConfig::new(16).with_connector(G2Connector::TrtllmKvcmV2),
+            ),
+            ..EngineConfig::default()
+        };
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("attention_dp_balance does not support native_host_offload")
+        );
+
+        for worker_type in [WorkerType::Prefill, WorkerType::Decode] {
+            let config = EngineConfig {
+                backend: Backend::Trtllm,
+                worker_type,
+                attention_dp_balance: Some(AttentionDpBalanceConfig {
+                    timeout_iters: 50,
+                    batching_wait_iters: 0,
+                }),
+                ..EngineConfig::default()
+            };
+            assert!(
+                config
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("attention_dp_balance is supported only on aggregated workers")
+            );
+        }
     }
 
     #[test]

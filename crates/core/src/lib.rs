@@ -52,7 +52,6 @@ pub(crate) fn splitmix64_at(seed: u64, entry: u64) -> u64 {
 // Preserve the former published AIC crate-root surface. Replay's conflicting
 // engine configuration remains available as `engine::EngineConfig` and under
 // the explicit `ReplayEngineConfig` alias above.
-pub use perfmodel::EngineConfig;
 pub use perfmodel::{
     AfdExecutionPlan, AfdLayerTemplate, AfdPhasePlan, AfdPipelineLayout, AfdPoolRole,
     AfdRoutingLocation,
@@ -67,9 +66,9 @@ pub use perfmodel::{
     ForwardPassRegressionWorkloadKind, ForwardPassSpeculationConfig, ForwardPassSplineDiagnostics,
     ForwardPassWorkerType, FpmRegressionConfig, KvCacheEstimate, KvCacheEstimateAdjusted,
     KvCacheEstimateError, KvCacheEstimateOptions, KvCacheEstimateRequest, KvCacheMemoryFraction,
-    LEARNED_SCHEMA_VERSION, MemoryBreakdown, ParallelMapping, QuantizationConfig,
-    QueuedRequestMetrics, RegressionFeatureWeights, SamplingConfig, ScheduledRequestMetrics,
-    SpeculativeConfig,
+    LEARNED_SCHEMA_VERSION, MemoryBreakdown, ParallelMapping, PrefillCudaGraphBackend,
+    QuantizationConfig, QueuedRequestMetrics, RegressionFeatureWeights, SamplingConfig,
+    ScheduledRequestMetrics, SpeculativeConfig,
 };
 pub use perfmodel::{
     CorrectionFactorBounds, CorrectionFeatureSpace, FpmInterpolationConfig, FpmInterpolationMethod,
@@ -80,6 +79,7 @@ pub use perfmodel::{
     SplineSearchConfig, UnrecordedFpmQuantMode,
 };
 pub use perfmodel::{DeploymentLimit, DeploymentLimits, UNKNOWN_IDENTITY, UNKNOWN_SIZE};
+pub use perfmodel::{EngineConfig, OpLevelSparseKvOffload};
 pub use perfmodel::{
     FPM_SPECULATIVE_ROUND_PREFIX, FpmExecutionBinding, FpmExecutionKind, FpmExecutionProfile,
     FpmSpeculativeMethod, FpmTimingScope,

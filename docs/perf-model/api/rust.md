@@ -88,8 +88,21 @@ preserving existing op encodings. An older v32 reader rejects an unknown tag dur
 Tag 52 stores the fitted standalone expert time in every cell. Recompile specs from
 the pre-release tag-52 preview that omitted this reference.
 
-Schema 33 appends `HostEmbedding` (tag 53) for pinned-host embedding tables while
-preserving existing v33 op encodings. A pre-tag-53 reader rejects tag 53 during decoding.
+Schema 33 appends `HostEmbedding` (tag 53) for pinned-host embedding tables, plus
+TRT-LLM Nemotron Shortcut `Gdp` (tag 54), `NvsaContext` (tag 55), and `NvsaGeneration`
+(tag 56), while preserving existing v33 op encodings. Older v33 readers reject unknown
+tail tags during decoding.
+
+Schema 34 adds `Qwen38Qsa`, `Qwen38Ple`, `Qwen38Hc`, `Qwen38PrefillHost`,
+`Qwen38MtpGraph`, `TokenSwitch` and `Qwen38MtpIteration` (tags 57–63, in order).
+`GdnOp` appends `linear_attention_backend`, `draft_tokens`,
+`linear_attention_verify_backend`, `linear_attention_replayssm_spec` and
+`linear_attention_prefill_backend`. `Qwen38PrefillHostOp` appends
+`cuda_graph_backend_prefill` and `Qwen38QsaOp` appends `draft_nextn`.
+`EngineConfig` records the SGLang prefill, decode and verify linear-attention
+backends, ReplaySSM selection and prefill CUDA graph backend as engine identity.
+These positional op changes require recompilation: the loader rejects schema 33
+binary specs. When rolling back, recompile with the matching older wheel and crate.
 
 Schema 29 adds an optional `vision` section to `EngineSpec`: the vision tower
 compiled under `ForwardPassPerfModelConfig::encoder_parallel`, priced by

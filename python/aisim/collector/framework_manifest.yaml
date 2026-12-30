@@ -46,6 +46,8 @@ frameworks:
       sparse_attention: *sglang_0523_runtime
       msa: *sglang_0523_runtime
       mhc: *sglang_0523_runtime
+      # Qwen3.8-Flash-Next (models/qwen4_exp.py) landed in v0.5.23.
+      qwen38: *sglang_0523_runtime
     # Model-scoped collector runtime pins: when the resolved run model_path
     # exactly equals one of these keys, the pin overrides BOTH the family
     # pins above and the framework default for every op in the run — the
@@ -134,6 +136,11 @@ frameworks:
       sparse_attention: *trtllm_140rc2_runtime
       msa: *trtllm_140rc2_runtime
       mhc: *trtllm_140rc2_runtime
+    models:
+      "nvidia/nemotron4-super-nvfp4-aggressive-nvsa-20261118":
+        version: "1.4.0rc7.dev202612120007"
+        images:
+          default: "nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc7.dev202612120007@sha256:f490dbcd3693e407050f15045bab1f93c558617a823396f2db0fae6882687358"
   vllm:
     source_repo: "https://github.com/vllm-project/vllm.git"
     default:

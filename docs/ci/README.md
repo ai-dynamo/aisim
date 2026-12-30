@@ -11,7 +11,7 @@ accuracy are separate outcomes.
 
 - [Release artifacts and qualification](release.md)
 - [Accuracy validation, dashboard publication, and weekly reporting](accuracy.md)
-- [AIConfigurator synchronization and source provenance](aic-sync.md)
+- [AIConfigurator import and source provenance](aic-sync.md)
 - [Development setup](../../DEVELOPMENT.md) and [review policy](../../REVIEW.md)
 
 Run the commands below from the repository root. CI entrypoints are grouped by
@@ -271,12 +271,18 @@ another workflow or grant new release permissions.
 
 ### Operation data
 
-Operation tables are not packaged; they come from the dataset revision pinned in
-`op_latency_pin.json`. Downloading that dataset (thousands of files) in every parallel
+Operation tables are not packaged. Full CI resolves `ai-dynamo/aisim-data@main` to one
+commit before cache lookup and shares that snapshot across the run.
+Downloading that dataset (thousands of files) in every parallel
 Full CI job gets the runners rate limited by Hugging Face (HTTP 429) and the jobs time out,
 so one `Op-latency data` job downloads it once, with the read token in
 `HF_READ_AISIM_INFX_CACHE` and an anonymous retry, and uploads it as the `op-latency-data`
-artifact. It runs exactly when a job that reads operation tables is selected, and those jobs
+artifact. The job keeps the archive in the Actions cache, so it downloads only when the cache
+has no archive for its key. The key includes the resolved commit and a hash of the data library
+(`python/aisim/src/aisim_core/data/`) and handoff script. A new dataset commit or a change
+to the download code triggers a fresh download. A branch restores its own
+caches and those of `main`, never another branch's, and a cache failure only costs the
+download. It runs exactly when a job that reads operation tables is selected, and those jobs
 (`rust`, `rust-feature-modes`, `public-api-rust`, `application-tests`,
 `python-compatibility`, `engine-golden-regression`, `collector-data`, `readme-commands`) wait
 for it. The [prefetch action](../../.github/actions/prefetch-op-latency-data/action.yml)

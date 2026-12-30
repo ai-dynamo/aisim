@@ -1686,21 +1686,25 @@ def test_a_link_that_cannot_be_removed_keeps_the_staging_marker_and_a_foreign_fi
     assert any("rollback could not remove" in note for note in raised.value.__notes__)
 
 
-def test_the_result_records_the_system_spec_digest(tmp_path, monkeypatch):
+def test_the_result_records_the_system_spec_digest_and_composed_revision(tmp_path, monkeypatch):
     systems = pytest.importorskip("aisim_core.data.systems")
     root = tmp_path / "roots"
     root.mkdir()
     (root / "h200_sxm.yaml").write_text("data_dir: data/h200_sxm\ngpu: {}\n")
+    (root / ".aisim-default-systems.json").write_text(json.dumps({"source": "hf", "revision": "c" * 40}))
+    estimator = Ratio()
+    estimator.diagnostics = lambda: {"provenance": {"selected_systems_root": str(root)}}
     out = score_cell(
         tmp_path,
         monkeypatch,
         "spec",
         [fpm(decode=1, decode_kv=3)],
         {"nextn": 0, "system": "h200_sxm", "systems_paths": [str(root)]},
+        estimator=estimator,
     )
-    assert json.loads(out.read_text())["inputs"]["system_spec_sha256"] == systems.spec_file_sha256(
-        root / "h200_sxm.yaml"
-    )
+    result = json.loads(out.read_text())
+    assert result["inputs"]["system_spec_sha256"] == systems.spec_file_sha256(root / "h200_sxm.yaml")
+    assert result["runtime"]["dataset_revisions"] == {"op-latency": "c" * 40}
 
 
 def test_a_time_that_overflows_to_infinity_in_milliseconds_is_an_invalid_measurement(tmp_path, monkeypatch):
@@ -2397,9 +2401,25 @@ def test_a_rollback_that_cannot_remove_a_shard_keeps_the_staging_marker(tmp_path
     assert result["phases"]["decode"]["scored"] == 1
 
 
-def test_the_profiling_markers_are_those_of_a_real_agentx_log():
-    # three unedited lines of a finished tier's benchmark.log (B300 TP1 c1, seed 7): the phase markers and stats line
-    log = Path(__file__).parent / "fixtures" / "agentx_benchmark_excerpt.log"
+def test_the_profiling_markers_are_those_of_a_real_agentx_log(tmp_path):
+    # Three unedited lines from a completed AgentX run (B300 TP1 c1, seed 7).
+    log = tmp_path / "benchmark.log"
+    log.write_text(
+        "23:09:23.031 INFO     Credit phase start: warmup (records_manager.py:1171)\n"
+        "23:09:30.579 INFO     Credit phase start: profiling (records_manager.py:1171)\n"
+        "23:29:39.001 INFO     Received CREDIT_PHASE_COMPLETE message, "
+        "Phase complete: PhaseRecordsStats(phase=CreditPhase.PROFILING, phase_index=0, profiling_index=0, "
+        "phase_name='profiling', phase_kind='profiling', start_ns=1796108970578412466, "
+        "sent_end_ns=1796110170579358639, requests_end_ns=1796110179000257934, "
+        "baseline_start_ns=1796108970578391961, baseline_end_ns=1796110179000271460, "
+        "total_expected_requests=None, expected_duration_sec=None, expected_num_sessions=None, "
+        "expected_grace_period_sec=None, final_requests_sent=None, final_requests_completed=187, "
+        "final_requests_cancelled=0, final_request_errors=0, final_sent_sessions=None, "
+        "final_completed_sessions=None, final_cancelled_sessions=None, timeout_triggered=True, "
+        "grace_period_timeout_triggered=False, was_cancelled=False, records_end_ns=None, success_records=186, "
+        "error_records=0) (records_manager.py:1216)\n",
+        encoding="utf-8",
+    )
     warm, start, end = builder.client_windows(log)
     assert start == pytest.approx(1796108970.578412466, abs=1e-6)  # the default relative tolerance is ~1800 s here
     assert end == pytest.approx(1796110179.000257934, abs=1e-6)

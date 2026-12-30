@@ -66,7 +66,8 @@ def wheel_identity(directory: Path) -> tuple[Path, str]:
     matches = wheels(directory)
     if len(matches) != 1:
         raise ValueError("expected exactly one release wheel")
-    return matches[0], hashlib.sha256(matches[0].read_bytes()).hexdigest()
+    with matches[0].open("rb") as handle:
+        return matches[0], hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def verify_installed_wheel(wheel: Path, *, distribution=None) -> None:
@@ -176,22 +177,34 @@ def package_reports(
     *,
     probe_plan: dict,
     source_project: Path,
+    report_archives: bool = False,
 ) -> None:
     required_probes = validate_required_probes(probe_plan, {**expected, "wheel_sha256": wheel_sha})
     qualifier = load_tool("qualify_fpe_support_matrix")
+    builder = load_tool("build_fpe_support_matrix")
+    web_rows = []
+
+    def summarize(rows: list[dict], metadata: dict) -> None:
+        # Qualification enforces one shard per (system, backend), so a web
+        # cell cannot span shards. Retain only the compact rows between files.
+        web_rows.extend(builder.build_web_rows(rows, metadata))
+
     report = qualifier.qualify(
         reports,
         expected_shards=shards,
         expected_sha=expected["source_sha"],
         expected_wheel_sha256=wheel_sha,
         required_probes=required_probes,
+        on_shard=summarize,
+        report_archives=report_archives,
     )
     report.update(expected)
     report["required_probes"] = required_probes
     destination.mkdir(parents=True)
     (destination / "fpe-qualification.json").write_text(json.dumps(report, indent=2) + "\n")
-    builder = ROOT / PROBES / "build_fpe_support_matrix.py"
-    subprocess.run([sys.executable, str(builder), str(reports), "--output-dir", str(destination / DATA)], check=True)
+    # Preserve the builder's global cell ordering regardless of shard filenames.
+    web_rows.sort(key=lambda r: (r["HuggingFaceID"], r["Architecture"], r["System"], r["Backend"], r["Version"]))
+    builder.write_web_matrix(web_rows, destination / DATA)
     # Keep copyable reproducers tied to the same release and tooling checkouts.
     import csv
 
@@ -228,6 +241,7 @@ def main() -> None:
     parser.add_argument("--wheel-dir", type=Path, default=ROOT / "fpe-release-wheel")
     parser.add_argument("--harness-dir", type=Path, default=ROOT / "release-probe-harness")
     parser.add_argument("--reports", type=Path, default=ROOT / "fpe-release-results")
+    parser.add_argument("--report-archives", action="store_true", help="Read unexpanded GitHub shard archives")
     parser.add_argument("--shards", type=Path, default=ROOT / "fpe-release-shards.json")
     parser.add_argument("--required-probes", type=Path, default=ROOT / "fpe-release-probes.json")
     parser.add_argument("--destination", type=Path, default=ROOT / "fpe-release-web")
@@ -263,6 +277,7 @@ def main() -> None:
             args.destination,
             probe_plan=json.loads(args.required_probes.read_text()),
             source_project=Path("release-source/python") / project_directory(args.source_root).name,
+            report_archives=args.report_archives,
         )
         return
     verify_installed_wheel(wheel)

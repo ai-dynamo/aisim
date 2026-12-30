@@ -13,9 +13,11 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+from aisim.compiler import prediction_to_replay_spec
 from aisim.config import CorePredictionConfig, CoreRecommendationConfig
 from aisim.config.common import load_config_with_text, split_config_sections
 from aisim.config.engine import (
+    AttentionDpBalanceConfig,
     EngineRecommendationConfig,
     EstimatorPolicyConfig,
     HostWorkerPredictionConfig,
@@ -346,6 +348,7 @@ _SESSIONS = {
     "stop": {"sessions": 50},
 }
 _TRACE = {"source": {"type": "trace", "paths": ["trace.jsonl"]}}
+_AGENTIC_TRACE = {"type": "trace", "paths": ["plays.jsonl"], "format": "agentic_mooncake"}
 
 
 @pytest.mark.parametrize(
@@ -378,6 +381,11 @@ _TRACE = {"source": {"type": "trace", "paths": ["trace.jsonl"]}}
         (
             {**_TRACE, "load": {"type": "trace_timestamps", "speedup": {"choices": [1.0, 2.0]}}},
             1,
+            "fixed absolute traffic load",
+        ),
+        (
+            {"source": _AGENTIC_TRACE, "load": {"type": "trace_timestamps", "agentic_lanes": {"choices": [1, 4]}}},
+            None,
             "fixed absolute traffic load",
         ),
     ],
@@ -571,6 +579,433 @@ def test_prediction_rejects_invalid_sglang_scheduler_selection_cost(value) -> No
         CorePredictionConfig.model_validate({"engine": engine})
 
 
+def _mamba_engine(**cache) -> dict:
+    engine = _engine()
+    engine["backend"] = "sglang"
+    engine["workers"]["aggregated"] = {
+        "kv_cache": {
+            "block_size": 64,
+            "capacity": {"type": "fixed", "blocks": 64},
+            "mamba_cache": {"max_states": 320},
+            **cache,
+        },
+        "timing": {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+    }
+    return engine
+
+
+def test_prediction_sglang_mamba_cache_round_trips_to_the_native_rank() -> None:
+    mamba = {
+        "max_states": 320,
+        "decode_checkpoint_interval": 262144,
+        "strategy": "extra_buffer_lazy",
+        "max_states_per_path": 2,
+        "max_host_states": 1227,
+    }
+    engine = _mamba_engine(
+        bytes_per_token=1024,
+        hicache={"num_host_blocks": 1024, "write_policy": "write_back"},
+        mamba_cache=mamba,
+    )
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    dumped = config.model_dump(mode="json")
+    assert dumped["engine"]["workers"]["aggregated"]["kv_cache"]["mamba_cache"] == {
+        "prefill_checkpoint_interval": 64,
+        **mamba,
+    }
+    assert CorePredictionConfig.model_validate(dumped) == config
+
+    args = prediction_to_replay_spec(config).backend_deployment.agg_engine_args
+    assert args["sglang"]["mamba_cache"] == {"prefill_checkpoint_interval": 64, **mamba}
+
+    # Unset options stay off the native rank, which applies SGLang's defaults.
+    plain = CorePredictionConfig.model_validate({"engine": _mamba_engine()})
+    args = prediction_to_replay_spec(plain).backend_deployment.agg_engine_args
+    assert args["sglang"]["mamba_cache"] == {
+        "max_states": 320,
+        "prefill_checkpoint_interval": 64,
+        "decode_checkpoint_interval": 256,
+        "strategy": "extra_buffer",
+    }
+    engine = _mamba_engine()
+    del engine["workers"]["aggregated"]["kv_cache"]["mamba_cache"]
+    absent = CorePredictionConfig.model_validate({"engine": engine})
+    assert "mamba_cache" not in prediction_to_replay_spec(absent).backend_deployment.agg_engine_args["sglang"]
+
+
+def test_documented_sglang_mamba_cache_example_validates_and_lowers(monkeypatch) -> None:
+    text = (Path(__file__).resolve().parents[1] / "docs/replay/engine/kv-cache.md").read_text(encoding="utf-8")
+    section = text.split("### SGLang hybrid prefix states", 1)[1]
+    example = yaml.safe_load(section.split("```yaml\n", 1)[1].split("```", 1)[0])
+    engine = {**_engine(), **example["engine"]}
+    worker = engine["workers"]["aggregated"]
+    worker["timing"] = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
+    worker["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 64}
+    prediction = CorePredictionConfig.model_validate({"engine": engine})
+    # Validate lowering without downloading the example's model metadata.
+    monkeypatch.setattr("aisim.compiler.estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 256)
+    sglang = prediction_to_replay_spec(prediction).backend_deployment.agg_engine_args["sglang"]
+    assert sglang["mamba_cache"] == {
+        "prefill_checkpoint_interval": 64,
+        "decode_checkpoint_interval": 256,
+        **example["engine"]["workers"]["aggregated"]["kv_cache"]["mamba_cache"],
+    }
+    assert sglang["hicache"]["write_policy"] == "write_back"
+
+
+@pytest.mark.parametrize(
+    "update, message",
+    [
+        ({"backend": "vllm"}, "mamba_cache requires backend=sglang"),
+        ({"prefix_caching": False}, "mamba_cache requires prefix_caching=true"),
+        ({"swa_prefix_tails": 1}, "mamba_cache does not support swa_prefix_tails"),
+        (
+            {"hicache": {"num_host_blocks": 64}, "bytes_per_token": 1024},
+            "max_host_states is required",
+        ),
+        (
+            {"mamba_cache": {"max_states": 320, "max_host_states": 64}},
+            "max_host_states is required",
+        ),
+        ({"mamba_cache": {}}, "max_states"),
+        ({"mamba_cache": {"max_states": 320, "strategy": "no_buffer"}}, "strategy"),
+        (
+            {"mamba_cache": {"max_states": 320, "max_states_per_path": 0}},
+            "max_states_per_path",
+        ),
+        ({"mamba_cache": {"max_states": 3}}, "must fit one request's 3 state slots"),
+        ({"mamba_cache": {"max_states": 2, "strategy": "extra_buffer_lazy"}}, "must fit one request's 2 state slots"),
+        (
+            {"block_size": 64, "mamba_cache": {"max_states": 320, "prefill_checkpoint_interval": 96}},
+            "prefill_checkpoint_interval must be a multiple of block_size",
+        ),
+        (
+            {"mamba_cache": {"max_states": 320, "decode_checkpoint_interval": 100}},
+            "decode_checkpoint_interval must be a multiple of prefill_checkpoint_interval",
+        ),
+    ],
+)
+def test_prediction_rejects_invalid_sglang_mamba_cache(update, message) -> None:
+    engine = _mamba_engine()
+    if "backend" in update:
+        engine["backend"] = update.pop("backend")
+    engine["workers"]["aggregated"]["kv_cache"].update(update)
+    with pytest.raises(ValidationError, match=message):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_sglang_mamba_cache_rejects_auto_swa_tails_before_replay(tmp_path) -> None:
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": ["DeepseekV4ForCausalLM"]}))
+    engine = {**_mamba_engine(), "model": str(tmp_path)}
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    with pytest.raises(ValueError, match="mamba_cache does not support swa_prefix_tails"):
+        prediction_to_replay_spec(config)
+
+    engine["workers"]["aggregated"]["kv_cache"]["swa_prefix_tails"] = None
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    args = prediction_to_replay_spec(config).backend_deployment.agg_engine_args
+    assert "mamba_cache" in args["sglang"] and "swa_prefix_tails" not in args["sglang"]
+
+
+def test_prediction_rejects_sglang_mamba_cache_on_a_disaggregated_worker() -> None:
+    engine = {**_engine(), "backend": "sglang", "mode": "disaggregated"}
+    engine["workers"] = {
+        "prefill": {"kv_cache": {"mamba_cache": {"max_states": 320}}},
+        "decode": {},
+    }
+    with pytest.raises(ValidationError, match="mamba_cache requires backend=sglang and mode=aggregated"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+@pytest.mark.parametrize("axis", ["attention_data", "prefill_context", "pipeline"])
+def test_prediction_rejects_sglang_mamba_cache_with_unsupported_parallelism(axis) -> None:
+    engine = _mamba_engine()
+    engine["workers"]["aggregated"]["parallelism"] = {axis: 2}
+    with pytest.raises(ValidationError, match=rf"mamba_cache requires .*{axis}=1"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_recommendation_rejects_sglang_mamba_cache() -> None:
+    engine = {**_engine(), "mode": "aggregated", "backend": "sglang"}
+    engine["workers"]["aggregated"]["kv_cache"] = {"mamba_cache": {"max_states": 16}}
+    with pytest.raises(ValidationError, match="mamba_cache currently supports prediction only"):
+        CoreRecommendationConfig.model_validate({"engine": engine, "optimization": {"target": "throughput"}})
+
+
+def test_prediction_sglang_scheduler_recv_interval_defaults_to_sglangs_one_and_round_trips() -> None:
+    engine = _engine()
+    engine["backend"] = "sglang"
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    assert config.engine.workers.aggregated.scheduler.scheduler_recv_interval == 1
+
+    engine["workers"]["aggregated"] = {"scheduler": {"scheduler_recv_interval": 10}}
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    assert config.engine.workers.aggregated.scheduler.scheduler_recv_interval == 10
+    dumped = config.model_dump(mode="json")
+    assert dumped["engine"]["workers"]["aggregated"]["scheduler"]["scheduler_recv_interval"] == 10
+    reloaded = CorePredictionConfig.model_validate(dumped)
+    assert reloaded.engine.workers.aggregated.scheduler.scheduler_recv_interval == 10
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, True, "10"])
+def test_prediction_rejects_invalid_sglang_scheduler_recv_interval(value) -> None:
+    engine = _engine()
+    engine["backend"] = "sglang"
+    engine["workers"]["aggregated"] = {"scheduler": {"scheduler_recv_interval": value}}
+    with pytest.raises(ValidationError, match="scheduler_recv_interval"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_prediction_accepts_sglang_scheduler_recv_interval_on_prefill_but_not_decode() -> None:
+    engine = _engine()
+    engine.update(backend="sglang", mode="disaggregated")
+    engine["workers"] = {"prefill": {"scheduler": {"scheduler_recv_interval": 10}}, "decode": {}}
+    CorePredictionConfig.model_validate({"engine": engine})
+
+    engine["workers"]["decode"] = {"scheduler": {"scheduler_recv_interval": 10}}
+    with pytest.raises(
+        ValidationError,
+        match="workers.decode.scheduler.scheduler_recv_interval is not modeled on a disaggregated decode worker",
+    ):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_prediction_sglang_overlap_output_release_is_opt_in_and_round_trips() -> None:
+    engine = _engine()
+    engine.update(backend="sglang", nextn=1, nextn_accepted=0.0)
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    assert config.engine.workers.aggregated.scheduler.overlap_output_release is None
+    assert (
+        config.model_dump(mode="json")["engine"]["workers"]["aggregated"]["scheduler"]["overlap_output_release"] is None
+    )
+
+    # An empty block models SGLang's defaults: consecutive-prefill overlap on and no processing time.
+    engine["workers"]["aggregated"] = {"scheduler": {"overlap_output_release": {}}}
+    overlap = CorePredictionConfig.model_validate({"engine": engine}).engine.workers.aggregated.scheduler
+    assert overlap.overlap_output_release.result_processing_ms == 0.0
+    assert overlap.overlap_output_release.decode_result_processing_ms is None
+    assert overlap.overlap_output_release.disable_consecutive_prefill_overlap is False
+
+    block = {
+        "result_processing_ms": 5.2,
+        "decode_result_processing_ms": 7.0,
+        "disable_consecutive_prefill_overlap": True,
+    }
+    engine["workers"]["aggregated"] = {"scheduler": {"overlap_output_release": block}}
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    dumped = config.model_dump(mode="json")
+    assert dumped["engine"]["workers"]["aggregated"]["scheduler"]["overlap_output_release"] == block
+    assert CorePredictionConfig.model_validate(dumped) == config
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"result_processing_ms": -1},
+        {"result_processing_ms": float("inf")},
+        {"result_processing_ms": "5"},
+        {"decode_result_processing_ms": -1},
+        {"disable_consecutive_prefill_overlap": 1},
+        {"ms": 5},
+    ],
+)
+def test_prediction_rejects_invalid_sglang_overlap_output_release(block) -> None:
+    engine = _engine()
+    engine.update(backend="sglang", nextn=1, nextn_accepted=0.0)
+    engine["workers"]["aggregated"] = {"scheduler": {"overlap_output_release": block}}
+    with pytest.raises(ValidationError, match="overlap_output_release"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+@pytest.mark.parametrize(
+    ("worker", "message"),
+    [
+        ({"host_loop": True}, "requires host_loop=false and scheduler_select_time_ms=0"),
+        ({"scheduler": {"scheduler_select_time_ms": 1.0}}, "requires host_loop=false and scheduler_select_time_ms=0"),
+        ({"parallelism": {"attention_data": 2}}, "requires attention_data=1"),
+        ({}, "requires MTP speculative decoding"),
+    ],
+)
+def test_prediction_rejects_sglang_overlap_output_release_outside_its_scope(worker, message) -> None:
+    engine = _engine()
+    engine.update(backend="sglang", nextn=1 if worker else 0, nextn_accepted=0.0 if worker else None)
+    worker = {**worker, "scheduler": {**worker.get("scheduler", {}), "overlap_output_release": {}}}
+    engine["workers"]["aggregated"] = worker
+    with pytest.raises(ValidationError, match=rf"workers.aggregated.scheduler.overlap_output_release {message}"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_sglang_overlap_output_release_requires_one_mtp_configuration() -> None:
+    engine = _engine()
+    engine.update(
+        backend="sglang", speculation={"kind": "ngram", "num_speculative_tokens": 1, "acceptance_rates": [0.5]}
+    )
+    engine["workers"]["aggregated"] = {
+        "scheduler": {"overlap_output_release": {}},
+        "kv_cache": {"capacity": {"type": "fixed", "blocks": 64}},
+    }
+    with pytest.raises(ValidationError, match="overlap_output_release requires MTP speculative decoding"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+    engine["speculation"] = {"kind": "mtp", "params": {"depth": 1}, "expected_accepted_tokens": 0}
+    engine.update(nextn=1, nextn_accepted=0.0)
+    with pytest.raises(ValidationError, match="speculation cannot be combined with nextn"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_prediction_rejects_sglang_overlap_output_release_on_disaggregated_workers(role) -> None:
+    engine = _engine()
+    engine.update(backend="sglang", mode="disaggregated")
+    engine["workers"] = {"prefill": {}, "decode": {}}
+    engine["workers"][role] = {"scheduler": {"overlap_output_release": {}}}
+    with pytest.raises(
+        ValidationError,
+        match=rf"workers.{role}.scheduler.overlap_output_release is supported only on aggregated workers",
+    ):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+_ADMISSION_CONTROLS = {
+    "min_free_slots_delay": 2,
+    "prefill_max_requests": 4,
+    "prefill_delayer": {"queue_min_ratio": 0.2, "max_delay_ms": 300.0},
+}
+
+
+def test_prediction_sglang_admission_controls_are_opt_in_and_round_trip() -> None:
+    engine = _engine()
+    engine["backend"] = "sglang"
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    scheduler = config.engine.workers.aggregated.scheduler
+    assert (scheduler.min_free_slots_delay, scheduler.prefill_max_requests, scheduler.prefill_delayer) == (
+        None,
+        None,
+        None,
+    )
+
+    engine["workers"]["aggregated"] = {"scheduler": dict(_ADMISSION_CONTROLS)}
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    scheduler = config.engine.workers.aggregated.scheduler
+    assert scheduler.min_free_slots_delay == 2
+    assert scheduler.prefill_max_requests == 4
+    # Unset delayer controls take SGLang's defaults.
+    assert scheduler.prefill_delayer.model_dump() == {
+        "max_delay_passes": 30,
+        "queue_min_ratio": 0.2,
+        "max_delay_ms": 300.0,
+    }
+    dumped = config.model_dump(mode="json")
+    reloaded = CorePredictionConfig.model_validate(dumped)
+    assert reloaded.engine.workers.aggregated.scheduler == scheduler
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("min_free_slots_delay", -1),
+        ("min_free_slots_delay", 1.5),
+        ("prefill_max_requests", 0),
+        ("prefill_max_requests", True),
+        ("prefill_delayer", {"max_delay_passes": 0}),
+        ("prefill_delayer", {"queue_min_ratio": -0.1}),
+        ("prefill_delayer", {"max_delay_ms": float("inf")}),
+        ("prefill_delayer", {"token_usage_low_watermark": 0.5}),
+    ],
+)
+def test_prediction_rejects_invalid_sglang_admission_controls(field, value) -> None:
+    engine = _engine()
+    engine["backend"] = "sglang"
+    engine["workers"]["aggregated"] = {"scheduler": {field: value}}
+    with pytest.raises(ValidationError, match=field):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+@pytest.mark.parametrize("field", list(_ADMISSION_CONTROLS))
+def test_prediction_accepts_sglang_admission_controls_on_prefill_but_not_decode(field) -> None:
+    engine = _engine()
+    engine.update(backend="sglang", mode="disaggregated")
+    engine["workers"] = {"prefill": {"scheduler": {field: _ADMISSION_CONTROLS[field]}}, "decode": {}}
+    CorePredictionConfig.model_validate({"engine": engine})
+
+    engine["workers"]["decode"] = {"scheduler": {field: _ADMISSION_CONTROLS[field]}}
+    with pytest.raises(
+        ValidationError, match=f"workers.decode.scheduler.{field} is not modeled on a disaggregated decode worker"
+    ):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+@pytest.mark.parametrize("field", list(_ADMISSION_CONTROLS))
+def test_prediction_rejects_sglang_admission_delays_with_pipeline_parallelism(field) -> None:
+    engine = _engine()
+    engine.update(backend="sglang", mode="disaggregated")
+    engine["workers"] = {
+        "prefill": {"parallelism": {"pipeline": 2}, "scheduler": {field: _ADMISSION_CONTROLS[field]}},
+        "decode": {},
+    }
+    if field == "prefill_max_requests":
+        CorePredictionConfig.model_validate({"engine": engine})
+        return
+    with pytest.raises(ValidationError, match=f"workers.prefill.scheduler.{field} is not supported with pipeline"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_prediction_sglang_prefill_delayer_requires_one_attention_dp_rank() -> None:
+    engine = _engine()
+    engine["backend"] = "sglang"
+    engine["workers"]["aggregated"] = {
+        "parallelism": {"tensor": 2, "attention_data": 2},
+        "scheduler": {"min_free_slots_delay": 2, "prefill_max_requests": 4},
+    }
+    CorePredictionConfig.model_validate({"engine": engine})
+    engine["workers"]["aggregated"]["scheduler"]["prefill_delayer"] = {}
+    with pytest.raises(ValidationError, match="prefill_delayer requires attention_data=1"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_prediction_sglang_schedule_policy_is_opt_in_and_round_trips() -> None:
+    engine = _engine()
+    engine["backend"] = "sglang"
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    assert config.engine.workers.aggregated.scheduler.schedule_policy is None
+
+    for policy in ("fcfs", "shortest_prefill_first"):
+        engine["workers"]["aggregated"] = {"scheduler": {"schedule_policy": policy}}
+        config = CorePredictionConfig.model_validate({"engine": engine})
+        scheduler = config.engine.workers.aggregated.scheduler
+        assert scheduler.schedule_policy == policy
+        reloaded = CorePredictionConfig.model_validate(config.model_dump(mode="json"))
+        assert reloaded.engine.workers.aggregated.scheduler == scheduler
+
+
+@pytest.mark.parametrize("value", ["lpm", "shortest-prefill-first", "random"])
+def test_prediction_rejects_unknown_sglang_schedule_policy(value) -> None:
+    engine = _engine()
+    engine["backend"] = "sglang"
+    engine["workers"]["aggregated"] = {"scheduler": {"schedule_policy": value}}
+    with pytest.raises(ValidationError, match="schedule_policy"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_prediction_sglang_shortest_prefill_first_needs_prefix_caching_and_a_prefill_role() -> None:
+    engine = _engine()
+    engine.update(backend="sglang", mode="disaggregated")
+    spf = {"schedule_policy": "shortest_prefill_first"}
+    engine["workers"] = {"prefill": {"scheduler": dict(spf)}, "decode": {}}
+    CorePredictionConfig.model_validate({"engine": engine})
+
+    engine["workers"]["decode"] = {"scheduler": dict(spf)}
+    with pytest.raises(ValidationError, match="shortest_prefill_first is not modeled on a disaggregated decode"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+    engine["workers"] = {
+        "prefill": {"scheduler": dict(spf), "kv_cache": {"prefix_caching": False}},
+        "decode": {},
+    }
+    with pytest.raises(ValidationError, match="shortest_prefill_first requires kv_cache.prefix_caching"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
 def test_prediction_rejects_serial_selection_cost_with_sglang_host_loop() -> None:
     engine = _engine()
     engine["backend"] = "sglang"
@@ -609,6 +1044,15 @@ def test_prediction_accepts_neutral_backend_scheduler_defaults(backend: str) -> 
         ("vllm", "prefill_decode_interval", 1, "sglang"),
         ("trtllm", "prefill_decode_interval", 1, "sglang"),
         ("vllm", "scheduler_select_time_ms", 1.5, "sglang"),
+        ("vllm", "scheduler_recv_interval", 10, "sglang"),
+        ("trtllm", "scheduler_recv_interval", 10, "sglang"),
+        ("vllm", "min_free_slots_delay", 2, "sglang"),
+        ("trtllm", "prefill_max_requests", 4, "sglang"),
+        ("vllm", "prefill_delayer", {}, "sglang"),
+        ("vllm", "overlap_output_release", {}, "sglang"),
+        ("trtllm", "overlap_output_release", {"result_processing_ms": 5.0}, "sglang"),
+        ("vllm", "schedule_policy", "shortest_prefill_first", "sglang"),
+        ("trtllm", "schedule_policy", "fcfs", "sglang"),
         ("sglang", "prefill_schedule_interval", 2, "vllm"),
         ("trtllm", "prefill_schedule_interval", 2, "vllm"),
         ("sglang", "async_scheduling", True, "vllm"),
@@ -700,6 +1144,59 @@ def test_trtllm_async_scheduling_compiles_to_the_shared_rank_field(value) -> Non
         assert "async_scheduling" not in payload
     else:
         assert payload["async_scheduling"] is value
+
+
+def test_attention_dp_balance_rejects_zero_timeout_and_afd_workers() -> None:
+    with pytest.raises(ValidationError, match="timeout_iters"):
+        AttentionDpBalanceConfig(timeout_iters=0)
+
+    engine = _engine()
+    engine["backend"] = "trtllm"
+    engine["workers"]["aggregated"] = {
+        "type": "afd",
+        "afd": {"n_a_nodes": 1, "n_f_nodes": 1, "tp_a": 1, "a_batch_size": 8},
+        "scheduler": {"attention_dp_balance": {}},
+    }
+    with pytest.raises(ValidationError, match="AFD uses the SGLang scheduler"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_attention_dp_balance_compiles_for_trtllm_and_rejects_other_backends() -> None:
+    from aisim.compiler import _worker_engine_args
+
+    engine = _engine()
+    engine["backend"] = "trtllm"
+    engine["workers"]["aggregated"] = {
+        "parallelism": {"attention_data": 2},
+        "scheduler": {"attention_dp_balance": {"timeout_iters": 7, "batching_wait_iters": 2}},
+    }
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    config = CorePredictionConfig.model_validate(config.model_dump(mode="json"))
+    worker = config.engine.workers.aggregated
+    payload = _worker_engine_args(config.engine, worker, "aggregated", transfer_bytes_per_token=None)
+    assert payload["attention_dp_balance"] == {"timeout_iters": 7, "batching_wait_iters": 2}
+
+    engine["workers"]["aggregated"]["scheduler"]["attention_dp_balance"] = {}
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    worker = config.engine.workers.aggregated
+    payload = _worker_engine_args(config.engine, worker, "aggregated", transfer_bytes_per_token=None)
+    assert payload["attention_dp_balance"] == {"timeout_iters": 50, "batching_wait_iters": 0}
+
+    engine["backend"] = "vllm"
+    with pytest.raises(ValidationError, match="attention_dp_balance.*backend=trtllm"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+    for role in ("prefill", "decode"):
+        engine = _engine()
+        engine["backend"] = "trtllm"
+        engine["mode"] = "disaggregated"
+        engine["workers"] = {
+            "prefill": {},
+            "decode": {},
+        }
+        engine["workers"][role]["scheduler"] = {"attention_dp_balance": {}}
+        with pytest.raises(ValidationError, match="attention_dp_balance is supported only for aggregated workers"):
+            CorePredictionConfig.model_validate({"engine": engine})
 
 
 def test_trtllm_adp_placement_is_aggregated_trtllm_only() -> None:
@@ -1540,6 +2037,70 @@ def test_strict_sla_is_public_and_lowers_to_sweeper_goal() -> None:
         CoreRecommendationConfig.model_validate({**base, "optimization": {"strict_sla": "true"}})
 
 
+def _pareto_recommendation(optimization: dict, **sections) -> CoreRecommendationConfig:
+    engine = {**_engine(), "mode": "aggregated", "context_length": 4096}
+    return CoreRecommendationConfig.model_validate({"engine": engine, "optimization": optimization, **sections})
+
+
+def test_pareto_objectives_are_public_and_lower_to_sweeper_goal() -> None:
+    from aisim.aiperf_metrics import AIPerfMetric
+    from aisim.sweeper.config import OptimizationTarget
+
+    default = recommendation_to_sweeper(_pareto_recommendation({"target": "pareto"})).goal
+    assert default.pareto_objectives is None
+    assert default.resolved_pareto_objectives == [
+        OptimizationTarget.THROUGHPUT_PER_GPU,
+        OptimizationTarget.THROUGHPUT_PER_USER,
+    ]
+
+    # Total tokens per GPU against the slow tail of token gaps, in the listed order.
+    public = _pareto_recommendation(
+        {"target": "pareto", "pareto_objectives": ["total_throughput_per_gpu", "inter_token_latency.p90"]}
+    )
+    lowered = recommendation_to_sweeper(public).goal
+    assert lowered.resolved_pareto_objectives == [
+        OptimizationTarget.TOTAL_THROUGHPUT_PER_GPU,
+        AIPerfMetric("inter_token_latency.p90"),
+    ]
+    assert [objective.maximize for objective in lowered.resolved_pareto_objectives] == [True, False]
+    assert public.optimization.model_dump(mode="json")["pareto_objectives"] == [
+        "total_throughput_per_gpu",
+        "inter_token_latency.p90",
+    ]
+
+    three = _pareto_recommendation(
+        {"target": "pareto", "pareto_objectives": ["goodput_per_gpu", "throughput_per_user", "ttft"]},
+        evaluation={"sla": {"ttft_ms": 800}},
+    )
+    assert [objective.value for objective in recommendation_to_sweeper(three).goal.resolved_pareto_objectives] == [
+        "goodput_per_gpu",
+        "throughput_per_user",
+        "ttft",
+    ]
+
+    scalar = recommendation_to_sweeper(_pareto_recommendation({"target": "total_throughput"})).goal
+    assert scalar.target is OptimizationTarget.TOTAL_THROUGHPUT
+
+
+@pytest.mark.parametrize(
+    ("optimization", "error"),
+    [
+        ({"target": "throughput", "pareto_objectives": ["throughput", "ttft"]}, "only valid when target is 'pareto'"),
+        ({"target": "pareto", "pareto_objectives": []}, "at least 2 objectives"),
+        ({"target": "pareto", "pareto_objectives": ["throughput"]}, "at least 2 objectives"),
+        ({"target": "pareto", "pareto_objectives": ["throughput", "throughput"]}, "must be distinct"),
+        ({"target": "pareto", "pareto_objectives": ["throughput", "min_gpus"]}, "Input should be"),
+        ({"target": "pareto", "pareto_objectives": ["throughput", "pareto"]}, "Input should be"),
+        ({"target": "pareto", "pareto_objectives": ["throughput", "inter_token_latency.p10"]}, "Input should be"),
+        ({"target": "pareto", "pareto_objectives": "throughput_per_gpu"}, "valid list"),
+        ({"target": "pareto", "pareto_objectives": ["goodput_per_gpu", "ttft"]}, "require an evaluation.sla bound"),
+    ],
+)
+def test_invalid_pareto_objectives_are_rejected(optimization: dict, error: str) -> None:
+    with pytest.raises(ValidationError, match=error):
+        _pareto_recommendation(optimization)
+
+
 @pytest.mark.parametrize(("field", "bound"), [("ttft_ms", 800.0), ("itl_ms", 30.0)])
 def test_prediction_accepts_independent_token_sla_bounds(field: str, bound: float) -> None:
     config = CorePredictionConfig.model_validate({"engine": _engine(), "evaluation": {"sla": {field: bound}}})
@@ -1583,6 +2144,129 @@ def test_kv_relative_load_choices_lower_as_generic_search_dimension() -> None:
     lowered = recommendation_to_sweeper(config)
     assert lowered.workload.load_search_field == "kv_load_ratio"
     assert lowered.workload.load_choices == [0.5, 1.5]
+
+
+def _lanes_recommendation(load: dict) -> dict:
+    return {
+        "traffic": {"source": _AGENTIC_TRACE, "load": {"type": "trace_timestamps", **load}},
+        "engine": {**_engine(), "mode": "aggregated", "context_length": 4096},
+        "optimization": {"target": "pareto"},
+    }
+
+
+@pytest.mark.parametrize(
+    ("lanes", "expected"),
+    [
+        ({"choices": [1, 4, 8]}, {"agentic_lanes": 1, "load_choices": [1, 4, 8], "load_range": None}),
+        (
+            {"range": {"min": 2, "max": 6, "step": 2}},
+            {"agentic_lanes": 2, "load_choices": [2, 4, 6], "load_range": None},
+        ),
+        (
+            {"range": {"min": 1, "max": 64, "scale": "log"}},
+            {"agentic_lanes": 1, "load_choices": None, "load_range": [1, 64], "load_log_scale": True},
+        ),
+    ],
+    ids=["choices", "linear-range", "log-range"],
+)
+def test_agentic_lanes_domain_lowers_as_generic_search_dimension(lanes: dict, expected: dict) -> None:
+    config = CoreRecommendationConfig.model_validate(_lanes_recommendation({"agentic_lanes": lanes}))
+
+    workload = recommendation_to_sweeper(config).workload.model_dump()
+
+    assert workload["load_search_field"] == "agentic_lanes"
+    assert workload["load_integer"] is True
+    assert {name: workload[name] for name in expected} == expected
+
+
+def test_fixed_agentic_lanes_is_not_a_search_dimension() -> None:
+    config = CoreRecommendationConfig.model_validate(_lanes_recommendation({"agentic_lanes": 4}))
+
+    workload = recommendation_to_sweeper(config).workload
+
+    assert workload.agentic_lanes == 4
+    assert workload.load_search_field is None
+    assert workload.load_choices is None
+
+
+@pytest.mark.parametrize(
+    ("load", "error"),
+    [
+        ({"agentic_lanes": {"choices": [0, 4]}}, "greater than 0"),
+        ({"agentic_lanes": {"choices": []}}, "nonempty"),
+        ({"agentic_lanes": {"range": {"min": 0, "max": 4, "step": 1}}}, "range requires min > 0"),
+        (
+            {"agentic_lanes": {"choices": [1, 4]}, "speedup": {"choices": [1.0, 2.0]}},
+            "cannot search both",
+        ),
+        (
+            {
+                "agentic_lanes": {"choices": [1, 2]},
+                "agentic_snapshot": {
+                    "seed": 42,
+                    "initial_selections": [{"source_play_id": "play", "t_star_ms": 0.0}],
+                    "corpus_cursor": 1,
+                },
+            },
+            "initial_selections requires a fixed agentic_lanes count",
+        ),
+    ],
+    ids=["zero-choice", "empty-choices", "zero-range", "two-domains", "initial-selections"],
+)
+def test_agentic_lanes_domain_rejects_unsupported_forms(load: dict, error: str) -> None:
+    with pytest.raises(ValidationError, match=error):
+        CoreRecommendationConfig.model_validate(_lanes_recommendation(load))
+
+
+def test_prediction_rejects_an_agentic_lanes_domain() -> None:
+    raw = _lanes_recommendation({"agentic_lanes": {"choices": [1, 4]}})
+    del raw["optimization"]
+
+    with pytest.raises(ValidationError, match="agentic_lanes"):
+        CorePredictionConfig.model_validate(raw)
+
+
+def test_candidate_traffic_carries_the_sampled_lane_count() -> None:
+    from aisim.config import TrafficPredictionConfig
+    from aisim.recommend import _candidate_traffic
+
+    raw = {
+        "source": _AGENTIC_TRACE,
+        "load": {"type": "trace_timestamps", "agentic_lanes": {"choices": [1, 4]}, "agentic_snapshot": {"seed": 42}},
+    }
+
+    traffic = _candidate_traffic(raw, {"agentic_lanes": 4})
+
+    assert traffic["load"] == {"type": "trace_timestamps", "agentic_lanes": 4, "agentic_snapshot": {"seed": 42}}
+    assert raw["load"]["agentic_lanes"] == {"choices": [1, 4]}
+    assert TrafficPredictionConfig.model_validate(traffic).load.agentic_lanes == 4
+    with pytest.raises(ValueError, match="did not materialize traffic.load.agentic_lanes"):
+        _candidate_traffic(raw, {})
+
+
+@pytest.mark.parametrize(
+    "lanes",
+    [
+        {"range": {"min": 4, "max": 4, "step": 1}},
+        {"range": {"min": 4, "max": 4, "scale": "log"}},
+    ],
+    ids=["linear-range", "log-range"],
+)
+def test_candidate_traffic_materializes_singleton_lane_ranges(lanes: dict) -> None:
+    from aisim.config import TrafficPredictionConfig
+    from aisim.recommend import _candidate_traffic
+
+    config = CoreRecommendationConfig.model_validate(_lanes_recommendation({"agentic_lanes": lanes}))
+    workload = recommendation_to_sweeper(config).workload
+    assert workload.agentic_lanes == 4
+    assert workload.load_search_field is None
+    raw = config.traffic.model_dump(mode="python", exclude_none=True)
+
+    traffic = _candidate_traffic(raw, {})
+
+    assert traffic["load"]["agentic_lanes"] == 4
+    assert isinstance(raw["load"]["agentic_lanes"], dict)
+    assert TrafficPredictionConfig.model_validate(traffic).load.agentic_lanes == 4
 
 
 def test_trace_block_default_and_finite_rate_contract() -> None:
@@ -2369,6 +3053,82 @@ def test_afd_prediction_rejects_scheduler_selection_cost():
         CorePredictionConfig.model_validate(raw)
 
 
+def test_afd_prediction_rejects_scheduler_recv_interval():
+    raw = {
+        "engine": {
+            **_engine(),
+            "backend": "sglang",
+            "workers": {
+                "aggregated": {
+                    "type": "afd",
+                    "afd": {"n_a_nodes": 1, "n_f_nodes": 1, "tp_a": 1, "a_batch_size": 8},
+                    "scheduler": {"scheduler_recv_interval": 1},
+                },
+            },
+        },
+    }
+    CorePredictionConfig.model_validate(raw)
+    raw["engine"]["workers"]["aggregated"]["scheduler"]["scheduler_recv_interval"] = 10
+    with pytest.raises(ValidationError, match="scheduler_recv_interval is unsupported for AFD"):
+        CorePredictionConfig.model_validate(raw)
+
+
+def test_afd_prediction_rejects_sglang_overlap_output_release():
+    raw = {
+        "engine": {
+            **_engine(),
+            "backend": "sglang",
+            "workers": {
+                "aggregated": {
+                    "type": "afd",
+                    "afd": {"n_a_nodes": 1, "n_f_nodes": 1, "tp_a": 1, "a_batch_size": 8},
+                    "scheduler": {"overlap_output_release": {}},
+                },
+            },
+        },
+    }
+    with pytest.raises(ValidationError, match="overlap_output_release is unsupported for AFD"):
+        CorePredictionConfig.model_validate(raw)
+
+
+@pytest.mark.parametrize("mamba", [False, True])
+def test_afd_prediction_rejects_sglang_mamba_cache(mamba):
+    worker = {
+        "type": "afd",
+        "afd": {"n_a_nodes": 1, "n_f_nodes": 1, "tp_a": 1, "a_batch_size": 8},
+    }
+    if mamba:
+        worker["kv_cache"] = {"mamba_cache": {"max_states": 16}}
+    raw = {"engine": {**_engine(), "backend": "sglang", "workers": {"aggregated": worker}}}
+    if mamba:
+        with pytest.raises(ValidationError, match="AFD kv_cache.mamba_cache is unsupported"):
+            CorePredictionConfig.model_validate(raw)
+    else:
+        CorePredictionConfig.model_validate(raw)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [*_ADMISSION_CONTROLS.items(), ("schedule_policy", "fcfs"), ("schedule_policy", "shortest_prefill_first")],
+)
+def test_afd_prediction_rejects_admission_controls(field, value):
+    raw = {
+        "engine": {
+            **_engine(),
+            "backend": "sglang",
+            "workers": {
+                "aggregated": {
+                    "type": "afd",
+                    "afd": {"n_a_nodes": 1, "n_f_nodes": 1, "tp_a": 1, "a_batch_size": 8},
+                    "scheduler": {field: value},
+                },
+            },
+        },
+    }
+    with pytest.raises(ValidationError, match=f"scheduler.{field} is unsupported for AFD"):
+        CorePredictionConfig.model_validate(raw)
+
+
 @pytest.mark.parametrize("knob", ["prefill_context", "decode_context"])
 def test_afd_companion_rejects_context_parallelism(knob: str) -> None:
     # The companion's ParallelShape / GPU accounting carry tp/pp/dp/moe only, so
@@ -2803,6 +3563,169 @@ def test_vllm_disaggregated_pcp_plus_dcp_prefill_pairs_with_a_dividing_decode_dc
     assert spec.parallel_config["decode_dcp"] == 8
 
 
+@pytest.mark.parametrize(
+    "domain,sampled,tp,dp,replicas,disagg,ranks,expected",
+    [
+        pytest.param({"choices": [4, 8]}, 8, 1, 1, 2, False, None, 8, id="absolute-choices"),
+        pytest.param({"range": {"min": 2, "max": 8, "step": 2}}, 6, 1, 1, 2, False, None, 6, id="absolute-range"),
+        pytest.param({"range": {"min": 2, "max": 8, "scale": "log"}}, 5.2, 1, 1, 2, False, None, 5, id="absolute-log"),
+        pytest.param(
+            {"range": {"min": 8, "max": 8, "step": 1}}, None, 1, 1, 2, False, None, 8, id="absolute-singleton"
+        ),
+        pytest.param({"per_attention_rank": {"choices": [4, 8]}}, 8, 1, 2, 1, False, 2, 16, id="dep2"),
+        pytest.param({"per_attention_rank": {"choices": [4, 8]}}, 8, 1, 16, 1, False, 16, 128, id="dep16"),
+        pytest.param(
+            {"per_attention_rank": {"range": {"min": 2, "max": 8, "step": 2}}}, 6, 4, 1, 2, False, 2, 12, id="tp4-x2"
+        ),
+        pytest.param({"per_attention_rank": {"choices": [4, 8]}}, 8, 1, 16, 1, True, 16, 128, id="3p-dep4-1d-dep16"),
+        pytest.param({"per_attention_rank": 8}, None, 1, 2, 1, False, 2, 16, id="fixed-per-rank"),
+        pytest.param(
+            {"per_attention_rank": {"range": {"min": 8, "max": 8, "step": 1}}},
+            None,
+            1,
+            2,
+            1,
+            False,
+            2,
+            16,
+            id="per-rank-singleton",
+        ),
+    ],
+)
+def test_recommend_materializes_agentic_lane_load(domain, sampled, tp, dp, replicas, disagg, ranks, expected):
+    from aisim.resources import workload_bounds
+    from aisim.sweeper.epd import replay_workload
+    from aisim.sweeper.sampler import Suggestion
+    from aisim.sweeper.search import _materialize_one, _suggestion_snapshot
+
+    roles = ("prefill", "decode") if disagg else ("aggregated",)
+    worker = {
+        "kv_cache": {"block_size": 16, "capacity": {"type": "fixed", "blocks": 2048}},
+        "timing": {"type": "polynomial"},
+    }
+    config = CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                **_engine(),
+                "backend": "vllm",
+                "backend_version": "0.19.0",
+                "context_length": 1024,
+                "mode": "disaggregated" if disagg else "aggregated",
+                "workers": dict.fromkeys(roles, worker),
+            },
+            "traffic": {
+                "source": {"type": "trace", "format": "weka", "paths": ["corpus"]},
+                "load": {"type": "trace_timestamps", "agentic_lanes": domain, "agentic_snapshot": {"seed": 42}},
+            },
+            "optimization": {"target": "throughput", "constraints": {"max_candidate_gpus": 32}},
+        }
+    )
+    smart = recommendation_to_sweeper(config)
+    assert workload_bounds(config)["agentic_lanes"] == (8 if ranks is None else 8 * 32)
+    selection = {"deployment_mode": "disagg" if disagg else "agg", "backend": "vllm"}
+    for role in ("prefill", "decode") if disagg else ("agg",):
+        selection[f"{role}_max_num_batched_tokens"] = 8192
+        selection[f"{role}_max_num_seqs"] = 256
+    if sampled is not None:
+        assert smart.workload.load_search_field == "agentic_lanes"
+        assert smart.workload.load_integer
+        selection["traffic_load"] = sampled
+    worker_parallel = ReplicaParallelConfig(ParallelShape(tp=tp, dp=dp, moe_tp=tp, moe_ep=dp), replicas=replicas)
+    parallel = worker_parallel
+    if disagg:
+        prefill = ReplicaParallelConfig(ParallelShape(tp=1, dp=4, moe_tp=1, moe_ep=4), replicas=3)
+        parallel = DisaggParallelConfig(prefill, worker_parallel)
+
+    candidate, error = _materialize_one(
+        selection,
+        parallel,
+        config=smart,
+        goal=smart.goal,
+        providers={},
+        provider_plans={},
+        runner_factory=EngineReplayRunnerFactory(),
+        prediction_config_factory=lambda sample, spec: _candidate_prediction(config, sample, spec, adapter_sections={}),
+    )
+
+    assert error is None, error
+    per_rank = expected // ranks if ranks is not None else None
+    assert candidate.sample["agentic_lanes"] == expected
+    assert candidate.sample.get("agentic_lanes_per_rank") == per_rank
+    assert candidate.sample.get("agentic_lane_ranks") == ranks
+    replay = replay_workload(candidate.replay_spec.workload)
+    assert replay.agentic_lanes == expected
+    assert replay.load_search_field is None
+    prediction_load = CorePredictionConfig.model_validate(candidate.prediction_config).traffic.load
+    assert prediction_load.agentic_lanes == expected
+    assert prediction_load.agentic_lanes_per_rank == per_rank
+    rejected = _suggestion_snapshot(Suggestion(selection, parallel, handle=None), smart)
+    assert rejected["agentic_lanes"] == expected
+    assert rejected.get("agentic_lanes_per_rank") == per_rank
+
+
+@pytest.mark.parametrize("lane_domain", [{"choices": [2, 4]}, {"per_attention_rank": {"choices": [2, 4]}}])
+@pytest.mark.parametrize(
+    "extra_load,extra_config,error",
+    [
+        ({"speedup": {"choices": [1, 2]}}, {}, "cannot search both"),
+        (
+            {
+                "agentic_snapshot": {
+                    "seed": 42,
+                    "initial_selections": [{"source_play_id": "a", "t_star_ms": 0}],
+                    "corpus_cursor": 1,
+                }
+            },
+            {},
+            "initial_selections requires a fixed agentic_lanes count",
+        ),
+        (
+            {},
+            {"optimization": {"target": "min_gpus"}, "evaluation": {"sla": {"ttft_ms": 100}}},
+            "min_gpus requires a fixed absolute traffic load",
+        ),
+    ],
+)
+def test_agentic_lane_domains_require_compatible_recommendation_load(lane_domain, extra_load, extra_config, error):
+    raw = {
+        "engine": _engine() | {"mode": "aggregated"},
+        "optimization": {},
+        "traffic": {
+            "source": {"type": "trace", "format": "weka", "paths": ["corpus"]},
+            "load": {"type": "trace_timestamps", "agentic_lanes": lane_domain} | extra_load,
+        },
+    }
+    with pytest.raises(ValidationError, match=error):
+        CoreRecommendationConfig.model_validate(raw | extra_config)
+
+
+@pytest.mark.parametrize(
+    "lanes", [{"choices": [2, 4]}, {"range": {"min": 2, "max": 4, "step": 1}}, {"per_attention_rank": 2}]
+)
+def test_prediction_rejects_agentic_lane_search(lanes):
+    traffic = {
+        "source": {"type": "trace", "format": "weka", "paths": ["corpus"]},
+        "load": {"type": "trace_timestamps", "agentic_lanes": lanes},
+    }
+    with pytest.raises(ValidationError, match="agentic_lanes"):
+        CorePredictionConfig.model_validate({"engine": _engine(), "traffic": traffic})
+
+
+@pytest.mark.parametrize(
+    "load_type,error",
+    [
+        ("trace_timestamps", "agentic_lanes_per_rank requires a resolved agentic_lanes count"),
+        ("concurrency", "does not accept.*agentic_lanes_per_rank"),
+        ("poisson", "does not accept.*agentic_lanes_per_rank"),
+    ],
+)
+def test_prediction_per_rank_lane_metadata_requires_a_resolved_trace_load(load_type, error):
+    from aisim.config.traffic import TrafficPredictionLoad
+
+    with pytest.raises(ValidationError, match=error):
+        TrafficPredictionLoad(type=load_type, agentic_lanes_per_rank=2)
+
+
 @pytest.mark.parametrize("seed", [0, 42, 2**64 - 1])
 @pytest.mark.parametrize("warmup", [False, True])
 @pytest.mark.parametrize("imported", [False, True])
@@ -3033,6 +3956,117 @@ def test_agentic_warmup_policy_compiles_for_prediction_and_recommendation(policy
     recommended = _recommendation_workload(traffic)
     assert recommended["agentic_warmup_policy"] == policy
     assert Workload.model_validate(recommended).agentic_warmup_policy == policy
+
+
+def test_agentic_warmup_count_and_ignore_trace_delays_compile_and_roundtrip() -> None:
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.config import TrafficPredictionConfig, TrafficRecommendationConfig
+    from aisim.recommend import _recommendation_workload
+    from aisim.sweeper.config import Workload
+
+    traffic = {
+        "source": {"type": "trace", "format": "weka", "paths": ["corpus"]},
+        "load": {
+            "type": "trace_timestamps",
+            "agentic_lanes": 2,
+            "agentic_snapshot": {"seed": 42},
+            "agentic_warmup": True,
+            "agentic_warmup_requests_per_lane": 3,
+            "ignore_trace_delays": True,
+        },
+    }
+    for schema in (TrafficPredictionConfig, TrafficRecommendationConfig):
+        config = schema.model_validate(traffic)
+        assert config.load.agentic_warmup_requests_per_lane == 3
+        assert config.load.ignore_trace_delays is True
+        dumped = config.model_dump(mode="json")["load"]
+        assert dumped["agentic_warmup_requests_per_lane"] == 3
+        assert dumped["ignore_trace_delays"] is True
+    prediction = CorePredictionConfig.model_validate(
+        {"engine": _engine() | {"context_length": 1024}, "traffic": traffic}
+    )
+    workload = prediction_to_replay_spec(prediction).workload
+    assert workload["agentic_warmup_requests_per_lane"] == 3
+    assert workload["ignore_trace_delays"] is True
+    recommended = Workload.model_validate(_recommendation_workload(traffic))
+    assert recommended.agentic_warmup_requests_per_lane == 3
+    assert recommended.ignore_trace_delays is True
+    assert recommended.model_dump(mode="json")["agentic_warmup_requests_per_lane"] == 3
+    assert recommended.model_dump(mode="json")["ignore_trace_delays"] is True
+
+    traffic["load"].pop("agentic_warmup_requests_per_lane")
+    traffic["load"].pop("ignore_trace_delays")
+    for schema in (TrafficPredictionConfig, TrafficRecommendationConfig):
+        dumped = schema.model_validate(traffic).model_dump(mode="json")["load"]
+        assert "agentic_warmup_requests_per_lane" not in dumped
+        assert "ignore_trace_delays" not in dumped
+    assert (
+        "agentic_warmup_requests_per_lane"
+        not in prediction_to_replay_spec(
+            CorePredictionConfig.model_validate({"engine": _engine() | {"context_length": 1024}, "traffic": traffic})
+        ).workload
+    )
+    assert (
+        "ignore_trace_delays"
+        not in prediction_to_replay_spec(
+            CorePredictionConfig.model_validate({"engine": _engine() | {"context_length": 1024}, "traffic": traffic})
+        ).workload
+    )
+
+
+def test_agentic_warmup_count_and_ignore_trace_delays_reject_invalid_combinations() -> None:
+    from aisim.config import TrafficPredictionConfig
+    from aisim.sweeper.config import Workload
+
+    def traffic(**load_overrides):
+        load = {
+            "type": "trace_timestamps",
+            "agentic_lanes": 2,
+            "agentic_snapshot": {"seed": 42},
+            "agentic_warmup": True,
+        }
+        load.update(load_overrides)
+        return {"source": {"type": "trace", "format": "weka", "paths": ["corpus"]}, "load": load}
+
+    def workload(**overrides):
+        data = {
+            "source_type": "trace",
+            "load_type": "trace_timestamps",
+            "trace_path": "corpus",
+            "trace_format": "weka",
+            "agentic_lanes": 2,
+            "ignore_trace_delays": True,
+        }
+        data.update(overrides)
+        return data
+
+    for overrides, message in [
+        (
+            {"agentic_warmup": False, "agentic_warmup_requests_per_lane": 1},
+            "agentic_warmup_requests_per_lane requires agentic_warmup",
+        ),
+        (
+            {"agentic_warmup_policy": "primers_only", "agentic_warmup_requests_per_lane": 1},
+            "agentic_warmup_requests_per_lane cannot be combined with primers_only",
+        ),
+        ({"ignore_trace_delays": True, "speedup": 1.0}, "ignore_trace_delays cannot be combined with speedup"),
+    ]:
+        with pytest.raises(ValidationError, match=message):
+            TrafficPredictionConfig.model_validate(traffic(**overrides))
+    non_agentic = traffic(ignore_trace_delays=True)
+    non_agentic["source"]["format"] = "mooncake"
+    with pytest.raises(ValidationError, match="ignore_trace_delays requires weka"):
+        TrafficPredictionConfig.model_validate(non_agentic)
+    for overrides, message in [
+        ({"arrival_speedup_ratio": 2.0}, "ignore_trace_delays cannot be combined with arrival_speedup_ratio"),
+        (
+            {"load_search_field": "arrival_speedup_ratio", "load_choices": [1.0, 2.0]},
+            "ignore_trace_delays cannot be combined with arrival_speedup_ratio",
+        ),
+        ({"replay_concurrency": 1}, "ignore_trace_delays requires weka"),
+    ]:
+        with pytest.raises(ValidationError, match=message):
+            Workload.model_validate(workload(**overrides))
 
 
 @pytest.mark.parametrize(

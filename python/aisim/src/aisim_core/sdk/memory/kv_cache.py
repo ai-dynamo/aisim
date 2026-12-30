@@ -87,11 +87,13 @@ from aisim_core.sdk.common import (
     GEMMQuantMode,
     KVCacheQuantMode,
     MoEQuantMode,
+    Qwen4ExpConfig,
     indexer_cache_entry_bytes,
     parse_support_matrix_version,
 )
-from aisim_core.sdk.config import validate_parallel_size
+from aisim_core.sdk.config import normalize_linear_attention_replayssm_spec, validate_parallel_size
 from aisim_core.sdk.config_builders import apply_nextn, build_model_config, validate_moe_controls, validate_nextn
+from aisim_core.sdk.errors import ModelBuildRefusal
 from aisim_core.sdk.fpm_model_metadata import attach_quantization_sidecar, inherit_decoder_precision
 from aisim_core.sdk.fpm_profile import FpmModelProfile, _load_fpm_timing_profile
 from aisim_core.sdk.hf_model_files import HuggingFaceDownloadError, ModelFiles
@@ -103,7 +105,7 @@ from aisim_core.sdk.memory.vllm_registry import (
     select_wrapper_architecture,
     wrapper_runtime,
 )
-from aisim_core.sdk.models import HybridMoEModel, MOEModel, get_model
+from aisim_core.sdk.models import HybridMoEModel, MOEModel, get_model, qwen4_exp_sglang
 from aisim_core.sdk.models.base import _MODEL_REGISTRY, BaseModel
 from aisim_core.sdk.models.deepseek_v32 import _dsa_full_layer_fraction
 from aisim_core.sdk.models.gemma4 import UnverifiedGemmaRuntimeError, check_gemma4_adapter_runtime
@@ -1400,6 +1402,13 @@ class KVCacheEstimator:
         comm_quant_mode: str | None = None,
         moe_backend: str | None = None,
         moe_kernel_source: str | None = None,
+        sparse_kv_offload: dict[str, float] | None = None,
+        spec_state_mode: str | None = None,
+        linear_attention_prefill_backend: str | None = None,
+        linear_attention_decode_backend: str | None = None,
+        linear_attention_verify_backend: str | None = None,
+        linear_attention_replayssm_spec: bool = False,
+        cuda_graph_backend_prefill: str | None = None,
         attention_backend: str | None = None,
         enable_eplb: bool = False,
         wideep_num_slots: int | None = None,
@@ -1463,6 +1472,11 @@ class KVCacheEstimator:
             comm_quant_mode=comm_quant_mode,
             moe_backend=moe_backend,
             moe_kernel_source=moe_kernel_source,
+            linear_attention_prefill_backend=linear_attention_prefill_backend,
+            linear_attention_decode_backend=linear_attention_decode_backend,
+            linear_attention_verify_backend=linear_attention_verify_backend,
+            linear_attention_replayssm_spec=linear_attention_replayssm_spec,
+            cuda_graph_backend_prefill=cuda_graph_backend_prefill,
             attention_backend=attention_backend,
             enable_eplb=enable_eplb,
             wideep_num_slots=wideep_num_slots,
@@ -1470,6 +1484,8 @@ class KVCacheEstimator:
             dcp_size=dcp_size,
             **encoder_layout,
         )
+        model_config.sparse_kv_offload = sparse_kv_offload
+        model_config.spec_state_mode = spec_state_mode
         # Apply nextn/MTP onto the config BEFORE get_model so the built model is
         # spec-decode aware (e.g. for any draft-module weights). This does NOT scale
         # the capacity activation by (nextn+1); that multiplier is suppressed below
@@ -1530,9 +1546,10 @@ class KVCacheEstimator:
             resident_weights = weight_memory()
             if resident_weights is not None:
                 weights_bytes = float(resident_weights)
-        if colocated_encoder:
+        if colocated_encoder and not getattr(model, "encoder_weights_resident", False):
             # The language worker loads the vision tower; its weights never enter
-            # the context-op inventory above.
+            # the context-op inventory above (unless the model's own resident
+            # inventory already holds them, as for Qwen3.8-Flash-Next).
             weights_bytes += float(sum(op.get_weights() for op in getattr(model, "encoder_ops", ())))
         activations_bytes = float(memory["activations"]) * _ONE_GIB
         runtime_overhead_bytes = float(memory["others"]) * _ONE_GIB
@@ -2900,7 +2917,7 @@ class NaiveKVCacheEstimator:
         return window, num_swa, num_global
 
     @staticmethod
-    def _recurrent_layout(types: Any) -> dict:
+    def _recurrent_layout(types: Any, *, qsa: bool = False) -> dict:
         """Geometry of a Gated-DeltaNet-style hybrid: ``linear_attention`` layers hold per-request recurrent state.
 
         ``full_attention_layer_ids`` lists the ``full_attention`` layers, the only ones that hold token-linear
@@ -2908,9 +2925,11 @@ class NaiveKVCacheEstimator:
         fixed-size ``MambaSpec`` page). A layer list that mixes in any other layer kind leaves it unset: the
         layout is not a plain full/linear split.
         """
-        if "linear_attention" not in types:
+        recurrent = "linear_attention" in types
+        if not recurrent and not qsa:
             return {}
-        layout: dict[str, Any] = {"recurrent_cache": True}
+        # QSA needs the stage-local layer IDs even on an all-attention decoder.
+        layout: dict[str, Any] = {"recurrent_cache": True} if recurrent else {}
         if set(types) <= {"full_attention", "linear_attention"}:
             layout["full_attention_layer_ids"] = tuple(i for i, kind in enumerate(types) if kind == "full_attention")
         return layout
@@ -2992,9 +3011,22 @@ class NaiveKVCacheEstimator:
                     if swa_queries:
                         swa_dim = parsed["hidden_size"] // layout_integer(swa_queries, "sliding attention query heads")
             types = getattr(extra, "layer_types", ()) or hf_config.get("layer_types") or ()
+            qsa = isinstance(extra, Qwen4ExpConfig) and backend == "sglang"
             return {
                 **({"deepseek_v4": extra} if isinstance(extra, DeepSeekV4Config) else {}),
-                **cls._recurrent_layout(types),
+                **(
+                    {
+                        "qsa_layers": types.count("full_attention"),
+                        "mtp_layers": extra.mtp_num_hidden_layers,
+                        # The indexer cache dtype the SGLang model prices.
+                        "qsa_index_key_bytes": qwen4_exp_sglang.qsa_index_key_bytes(
+                            extra, qwen4_exp_sglang.QSA_INDEXER_DTYPE
+                        ),
+                    }
+                    if qsa
+                    else {}
+                ),
+                **cls._recurrent_layout(types, qsa=qsa),
                 "layers": parsed.get("layers"),
                 "num_attention_heads": parsed.get("n"),
                 "swa_query_heads": swa_queries,
@@ -3116,6 +3148,9 @@ class NaiveKVCacheEstimator:
             if self._v4_cache_mode not in (None, KVCacheQuantMode.fp8):
                 raise ValueError("DeepSeek V4 stores fp8_ds_mla KV; use kvcache_quant_mode fp8")
             return deepseek_v4_state_cache(geom["deepseek_v4"], indexer_cache_dtype="auto")["kv_bytes_per_token"]
+        if "qsa_layers" in geom:
+            # The QSA layers on one pipeline stage; stages that hold different counts are refused.
+            return self._qsa_layer_bytes() * self._resident_full_attention_layers()
         if not layers:
             return None
         # Recurrent (linear-attention) layers keep per-request state, not token-linear K/V.
@@ -3139,6 +3174,26 @@ class NaiveKVCacheEstimator:
         if (geom.get("swa_kv_heads") or geom.get("swa_head_dim")) and geom.get("num_swa_layers") is not None:
             return sum(self._attention_group_rates())
         return self._kv_layer_bytes(geom["num_kv_heads"], geom["head_dim"]) * int(kv_layers)
+
+    def draft_kv_bytes_per_token(self) -> float:
+        """Per-token K/V of the MTP draft layers a speculative worker also keeps, beyond
+        :meth:`kv_bytes_per_token`; 0 for a model whose draft KV this estimator does not
+        model (only Qwen3.8-Flash-Next's QSA MTP layer today)."""
+        geom = self.geometry
+        if "qsa_layers" not in geom:
+            return 0.0
+        return self._qsa_layer_bytes() * geom["mtp_layers"]
+
+    def _qsa_layer_bytes(self) -> float:
+        """Per-token bytes of one Qwen3.8-Flash-Next QSA layer on SGLang: its full K/V
+        (QSATokenToKVPool on HybridLinearKVPool, mem_cache/qsa_kv_pool.py) plus its
+        replicated compressed indexer key (one per compress-ratio tokens, :60-73). HiCache
+        keeps the indexer keys in their own host pool and P/D transfer sends them with
+        each KV page (mem_cache/hybrid_pool_assembler.py:1375-1391,
+        disaggregation/utils.py:1645-1697), so both move per token. GDN and PLE state are
+        per-request pools and are not counted here."""
+        geom = self.geometry
+        return self._kv_layer_bytes(geom["num_kv_heads"], geom["head_dim"]) + geom["qsa_index_key_bytes"]
 
     def _validate_attention_tp(self) -> None:
         geom = self.geometry
@@ -3656,6 +3711,9 @@ class NaiveKVCacheEstimator:
         if self.geometry.get("recurrent_cache"):
             # The marginal K/V rate stays available; a token capacity would also need the per-request state.
             raise ValueError("capacity for recurrent layers requires runtime state reservations")
+        if "qsa_layers" in self.geometry:
+            # Even without recurrent layers, each request needs pending QSA indexer rings.
+            raise ValueError("capacity for QSA layers requires runtime state reservations")
         if "deepseek_v4" in self.geometry:
             raise ValueError("DeepSeek V4 packed cache capacity requires runtime group allocations")
 
@@ -3871,6 +3929,13 @@ def estimate_kv_cache(
     comm_quant_mode: str | None = None,
     moe_backend: str | None = None,
     moe_kernel_source: str | None = None,
+    sparse_kv_offload: dict[str, float] | None = None,
+    spec_state_mode: str | None = None,
+    linear_attention_prefill_backend: str | None = None,
+    linear_attention_decode_backend: str | None = None,
+    linear_attention_verify_backend: str | None = None,
+    linear_attention_replayssm_spec: bool = False,
+    cuda_graph_backend_prefill: str | None = None,
     attention_backend: str | None = None,
     enable_eplb: bool = False,
     wideep_num_slots: int | None = None,
@@ -3990,11 +4055,24 @@ def estimate_kv_cache(
 
     # Validate the compute-side MTP depth before any fallback path.
     validate_nextn(nextn)
+    normalize_linear_attention_replayssm_spec(linear_attention_replayssm_spec)
     if request_occupancy_tokens is not None and fpm_profile is None:
         raise ValueError("request_occupancy_tokens requires an FPM profile")
     if fpm_profile is not None:
         if moe_kernel_source is not None:
             raise ValueError("FPM profiles do not support moe_kernel_source")
+        for field, selector in (
+            ("linear_attention_prefill_backend", linear_attention_prefill_backend),
+            ("linear_attention_decode_backend", linear_attention_decode_backend),
+            ("linear_attention_verify_backend", linear_attention_verify_backend),
+            ("cuda_graph_backend_prefill", cuda_graph_backend_prefill),
+        ):
+            if selector is not None:
+                raise ValueError(f"FPM profiles do not support {field}")
+        if linear_attention_replayssm_spec:
+            raise ValueError("FPM profiles do not support linear_attention_replayssm_spec")
+        if sparse_kv_offload is not None or spec_state_mode is not None:
+            raise ValueError("FPM profiles do not support sparse_kv_offload or spec_state_mode")
         if colocated_encoder or reserved_bytes or encoder_parallel is not None:
             # The profile records the rank's memory as measured; it cannot be reshaped by
             # a reservation or an encoder layout the recording did not carry.
@@ -4161,6 +4239,13 @@ def estimate_kv_cache(
             comm_quant_mode=comm_quant_mode,
             moe_backend=moe_backend,
             moe_kernel_source=moe_kernel_source,
+            sparse_kv_offload=sparse_kv_offload,
+            spec_state_mode=spec_state_mode,
+            linear_attention_prefill_backend=linear_attention_prefill_backend,
+            linear_attention_decode_backend=linear_attention_decode_backend,
+            linear_attention_verify_backend=linear_attention_verify_backend,
+            linear_attention_replayssm_spec=linear_attention_replayssm_spec,
+            cuda_graph_backend_prefill=cuda_graph_backend_prefill,
             attention_backend=attention_backend,
             enable_eplb=enable_eplb,
             wideep_num_slots=wideep_num_slots,
@@ -4174,6 +4259,8 @@ def estimate_kv_cache(
         # A selected catalog explicitly rejected the request. Fallback cannot qualify a different root.
         raise
     except Exception as exc:  # native model build unsupported (model/backend/perf DB)
+        if sparse_kv_offload is not None or spec_state_mode is not None:
+            raise ValueError("sparse_kv_offload and spec_state_mode require native memory estimation") from exc
         if isinstance(exc, NotImplementedError) and (int(cp_size) > 1 or int(dcp_size) > 1):
             # A context-parallel capability rejection must not degrade into the
             # naive estimator, which knows neither knob and would return an
@@ -4189,12 +4276,21 @@ def estimate_kv_cache(
             or wideep_num_slots is not None
             or moe_backend not in (None, "default")
             or moe_kernel_source is not None
+            or linear_attention_prefill_backend is not None
+            or linear_attention_decode_backend is not None
+            or linear_attention_verify_backend is not None
+            or linear_attention_replayssm_spec
+            or cuda_graph_backend_prefill is not None
             or attention_backend is not None
             or colocated_encoder
             or reserved_bytes
             or encoder_parallel is not None
         ):
-            raise ValueError(
+            # Builders use plain ValueError for validation and NotImplementedError
+            # for capability refusals. Do not give unexpected faults or specialized
+            # errors (such as invalid caller controls) the skippable refusal type.
+            error_type = ModelBuildRefusal if type(exc) in (ValueError, NotImplementedError) else ValueError
+            raise error_type(
                 f"unsupported model/backend/GPU for KV-cache estimation: "
                 f"model={model_path}, backend={backend}, gpu_sku={system}: {exc}"
             ) from exc
@@ -4434,6 +4530,11 @@ def estimate_num_gpu_blocks(
     comm_quant_mode: str | None = None,
     moe_backend: str | None = None,
     moe_kernel_source: str | None = None,
+    linear_attention_prefill_backend: str | None = None,
+    linear_attention_decode_backend: str | None = None,
+    linear_attention_verify_backend: str | None = None,
+    linear_attention_replayssm_spec: bool = False,
+    cuda_graph_backend_prefill: str | None = None,
     attention_backend: str | None = None,
     enable_eplb: bool = False,
     wideep_num_slots: int | None = None,
@@ -4507,6 +4608,11 @@ def estimate_num_gpu_blocks(
         comm_quant_mode=comm_quant_mode,
         moe_backend=moe_backend,
         moe_kernel_source=moe_kernel_source,
+        linear_attention_prefill_backend=linear_attention_prefill_backend,
+        linear_attention_decode_backend=linear_attention_decode_backend,
+        linear_attention_verify_backend=linear_attention_verify_backend,
+        linear_attention_replayssm_spec=linear_attention_replayssm_spec,
+        cuda_graph_backend_prefill=cuda_graph_backend_prefill,
         attention_backend=attention_backend,
         enable_eplb=enable_eplb,
         wideep_num_slots=wideep_num_slots,

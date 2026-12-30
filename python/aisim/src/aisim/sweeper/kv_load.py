@@ -12,9 +12,18 @@ from typing import Any
 
 from .config import ENGINE_MODEL_CONTROL_FIELDS, Workload
 from .forward_pass_estimator import resolve_systems_paths
-from .kv_estimate import DEFAULT_MEMORY_FRACTION, NoGroupedKVCapacity, estimate_grouped_cache_budget, estimate_kv_tokens
+from .kv_estimate import (
+    DEFAULT_MEMORY_FRACTION,
+    NoGroupedKVCapacity,
+    QuantizedShardRejection,
+    estimate_grouped_cache_budget,
+    estimate_kv_tokens,
+)
 from .parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
 from .sample import sample_systems_paths
+
+# Boolean engine controls whose ``False`` default stays out of KV requests.
+_BOOLEAN_CONTROLS = frozenset({"enable_eplb", "linear_attention_replayssm_spec"})
 
 
 class InfeasibleKVCapacity(ValueError):
@@ -62,25 +71,30 @@ def _per_rank_capacity_tokens(
     context_length: int | None = None,
     model_controls: tuple[tuple[str, str | int | bool], ...] = (),
 ) -> int:
-    tokens = estimate_kv_tokens(
-        shape,
-        model_name=model_name,
-        hardware_sku=hardware_sku,
-        backend=backend,
-        backend_version=backend_version,
-        systems_paths=list(systems_paths),
-        max_num_tokens=max_num_tokens,
-        max_batch_size=max_batch_size,
-        memory_fraction=memory_fraction,
-        nextn=nextn,
-        **({"context_length": context_length} if context_length is not None else {}),
-        **(
-            {"fpm_profile": json.loads(fpm_profile_json), "worker_type": worker_type}
-            if fpm_profile_json is not None
-            else {}
-        ),
-        **({"model_controls": dict(model_controls)} if model_controls else {}),
-    )
+    try:
+        tokens = estimate_kv_tokens(
+            shape,
+            model_name=model_name,
+            hardware_sku=hardware_sku,
+            backend=backend,
+            backend_version=backend_version,
+            systems_paths=list(systems_paths),
+            max_num_tokens=max_num_tokens,
+            max_batch_size=max_batch_size,
+            memory_fraction=memory_fraction,
+            nextn=nextn,
+            **({"context_length": context_length} if context_length is not None else {}),
+            **(
+                {"fpm_profile": json.loads(fpm_profile_json), "worker_type": worker_type}
+                if fpm_profile_json is not None
+                else {}
+            ),
+            **({"model_controls": dict(model_controls)} if model_controls else {}),
+        )
+    except QuantizedShardRejection as exc:
+        # Enumeration must distinguish a rejected build from an estimated
+        # capacity. A selected trial still has the historical KV outcome.
+        raise InfeasibleKVCapacity(str(exc)) from exc
     if tokens is None:
         raise InfeasibleKVCapacity(
             f"no KV budget for backend={backend}, shape={shape}, "
@@ -125,7 +139,7 @@ def _role_capacity_tokens(
             name: resolved.get(name, sample.get(name))
             for name in ENGINE_MODEL_CONTROL_FIELDS
             if resolved.get(name, sample.get(name)) is not None
-            and not (name == "enable_eplb" and resolved.get(name, sample.get(name)) is False)
+            and not (name in _BOOLEAN_CONTROLS and resolved.get(name, sample.get(name)) is False)
         }
         vision = sample.get(f"{role}_vision")
         if vision is not None:
@@ -219,7 +233,7 @@ def _role_grouped_budget(
         name: resolved.get(name, sample.get(name))
         for name in ENGINE_MODEL_CONTROL_FIELDS
         if resolved.get(name, sample.get(name)) is not None
-        and not (name == "enable_eplb" and resolved.get(name, sample.get(name)) is False)
+        and not (name in _BOOLEAN_CONTROLS and resolved.get(name, sample.get(name)) is False)
     }
     try:
         budget = estimate_grouped_cache_budget(

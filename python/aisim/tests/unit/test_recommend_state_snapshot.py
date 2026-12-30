@@ -16,6 +16,7 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from aisim.compiler import prediction_to_replay_spec
@@ -26,6 +27,7 @@ from aisim.sweeper.config import SearchSpace
 from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolutionError, ForwardPassEstimatorResolver
 from aisim.sweeper.state_snapshot import SnapshotRole, _validate_fitted
 from aisim_core.data.default_systems import default_systems_path
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
 from aisim_core.sdk.perf_database import resolve_query_version
 from tests.private_configs import require_model_config
@@ -224,6 +226,10 @@ def test_a_snapshot_pins_only_its_own_role(snapshots):
         (lambda raw, w: raw["engine"].update(backend_version="0.10.0"), r"engine.backend_version='0.10.0' conflicts"),
         (lambda raw, w: raw["engine"].update(gemm_quant_mode="fp8"), r"engine.gemm_quant_mode='fp8' conflicts"),
         (lambda raw, w: raw["engine"].update(nextn=1, nextn_accepted=0.5), r"engine.nextn=1 conflicts"),
+        (
+            lambda raw, w: raw["engine"].update(nextn={"choices": [0, 1]}, nextn_accepted={1: 0.5}),
+            r"a nextn domain conflicts with .*fitted at one draft depth",
+        ),
         (lambda raw, w: raw["engine"].update(hardware="b200_sxm"), r"hardware='b200_sxm' conflicts"),
         (
             lambda raw, w: w["timing"].update(estimation_mode="fpm_interpolation"),
@@ -391,7 +397,7 @@ def test_disaggregated_presets_keep_the_saved_shape_and_sdk_modes_may_be_tuples(
     assert (sdk.agg_block_size, sdk.parallel_independent_by_mode["agg"]["tp"]) == (_BLOCK, [1])
 
 
-def _replay(prediction_config: dict):
+def _replay(prediction_config: dict | CorePredictionConfig):
     spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction_config))
     runner = EngineReplayRunnerFactory().create(0)
     try:
@@ -972,6 +978,126 @@ def test_a_vllm_planner_snapshot_fitted_with_mtp_is_recommended_and_replayed_at_
     assert _replay(prediction).metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"]
 
 
+@pytest.mark.parametrize(
+    ("depth", "mode", "tensor", "attention_dp", "weka_tokenization"),
+    [
+        (0, "aggregated", 1, 1, False),
+        (1, "aggregated", 1, 1, False),
+        (3, "aggregated", 1, 1, False),
+        (7, "aggregated", 4, 1, False),
+        (7, "aggregated", 1, 2, False),
+        (7, "disaggregated", 1, 1, False),
+        (3, "aggregated", 1, 1, True),
+        (7, "disaggregated", 1, 1, True),
+    ],
+)
+def test_fitted_depth_with_explicit_state_cache_round_trips_through_predict(
+    tmp_path, depth, mode, tensor, attention_dp, weka_tokenization
+):
+    num_gpus = tensor * attention_dp
+    model_name = "Qwen/Qwen3-30B-A3B" if num_gpus > 1 else _MODEL
+    require_model_config(model_name)
+    shape = {**_DECODE_SHAPE, "tensor": tensor, "attention_data": attention_dp}
+    if num_gpus > 1:
+        shape.update(moe_tensor=tensor, moe_expert=attention_dp)
+    raw = _planner_request(None, decode_parallelism=shape, mode=mode)
+    raw["engine"]["model"] = model_name
+    if weka_tokenization:
+        raw["engine"]["tokenization"] = {"workers": 2, "base_ms": 0.7, "per_input_token_us": 1.6}
+        trace = tmp_path / "play.json"
+        trace.write_text(
+            json.dumps(
+                {
+                    "id": "test",
+                    "models": ["model"],
+                    "block_size": _BLOCK,
+                    "hash_id_scope": "local",
+                    "requests": [
+                        {"type": "s", "t": 0, "model": "model", "in": _BLOCK, "out": 16, "hash_ids": [1]},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        raw["traffic"] = {
+            "source": {"type": "trace", "format": "weka", "paths": [str(trace)], "block_size": _BLOCK},
+            "load": {"type": "trace_timestamps", "agentic_lanes": 1},
+        }
+    raw["optimization"]["constraints"]["max_candidate_gpus"] = max(2, num_gpus)
+    rates = [0.9, 0.5, 0.7, 0.6, 0.5, 0.4, 0.3][:depth]
+    raw["engine"]["speculation"] = {"kind": "mtp", "depth": {"choices": [depth]}, "acceptance_rates": rates, "seed": 11}
+    for role, worker in raw["engine"]["workers"].items():
+        kinds = {"prefill": ("prefill",), "decode": ("decode",)}.get(role, ("prefill", "decode", "mixed"))
+        fields = {"speculation": {"kind": "mtp", "params": {"depth": depth}}} if depth else {}
+        model = _planner(
+            role,
+            kinds=kinds,
+            cross_rank=attention_dp > 1,
+            model=model_name,
+            tp=tensor,
+            attention_dp=attention_dp,
+            moe_tp_size=tensor if num_gpus > 1 else None,
+            moe_ep_size=attention_dp if num_gpus > 1 else None,
+            deployment_limits={**_LIMITS, "num_gpus": num_gpus},
+            **fields,
+        )
+        snapshot = _moved(model, tmp_path, role, include_perf_db=False)
+        worker["timing"] = {"estimator_config": {"state_snapshot": {"path": str(snapshot)}}}
+        worker["parallelism"] = deepcopy(shape)
+        worker["kv_cache"].update(
+            capacity={"type": "fixed", "blocks": _LIMITS["max_kv_tokens"] // _BLOCK},
+            bytes_per_token=1024,
+            state_cache={"bytes_per_request": 1024},
+        )
+
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    path = tmp_path / "prediction.yaml"
+    path.write_text(yaml.safe_dump(candidate.prediction_config))
+    config = CorePredictionConfig.from_yaml(path)
+    if weka_tokenization:
+        assert config.engine.tokenization.model_dump() == raw["engine"]["tokenization"]
+    if depth:
+        assert config.engine.speculation.num_speculative_tokens == depth
+        assert config.engine.speculation.acceptance_rates == rates
+        assert config.engine.speculation.seed == 11
+    else:
+        assert config.engine.speculation is None
+    for role in raw["engine"]["workers"]:
+        assert getattr(config.engine.workers, role).kv_cache.state_cache.num_speculative_states == (depth or None)
+    replay = _replay(config)
+    assert replay.metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"]
+    assert replay.metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
+
+
+@pytest.mark.parametrize(("saved_depth", "depths"), [(0, [1]), (1, [0]), (1, [3]), (1, [0, 1])])
+def test_fitted_snapshot_rejects_a_different_or_mixed_depth_domain(tmp_path, saved_depth, depths):
+    model = _planner("aggregated", nextn=saved_depth)
+    snapshot = _moved(model, tmp_path, "aggregate", include_perf_db=False)
+    raw = _planner_request(snapshot, mode="aggregated")
+    raw["engine"]["workers"]["aggregated"]["kv_cache"]["capacity"] = {
+        "type": "fixed",
+        "blocks": _LIMITS["max_kv_tokens"] // _BLOCK,
+    }
+    raw["engine"]["speculation"] = {
+        "kind": "mtp",
+        "depth": {"choices": depths},
+        "acceptance_rates": [0.5] * max(depths),
+    }
+    with pytest.raises(
+        (ValidationError, ValueError), match=rf"pins draft depth {saved_depth}; set choices to \[{saved_depth}\]"
+    ):
+        _space(raw)
+
+
+def test_fitted_mtp_snapshot_rejects_ngram_at_the_same_depth(planner_snapshots):
+    raw = _planner_request(planner_snapshots["mtp-agg"], mode="aggregated")
+    raw["engine"]["speculation"] = {"kind": "ngram", "num_speculative_tokens": 1, "acceptance_rates": [0.5]}
+    with pytest.raises((ValidationError, ValueError), match=r"requires an MTP depth choice of \[1\]"):
+        _space(raw)
+
+
 @pytest.mark.parametrize("saved", [{"nextn": 1}, {"speculation": {"kind": "mtp", "params": {"depth": 1}}}])
 def test_a_learned_snapshot_trained_on_mtp_is_recommended_and_replayed_at_its_depth(tmp_path, saved):
     require_model_config("Qwen/Qwen3-0.6B")  # a child process loads it
@@ -1070,15 +1196,15 @@ def test_regression_snapshot_restores_equivalent_mtp_depths(tmp_path, depth, sav
         model.close()
 
 
-@pytest.mark.parametrize("depth", [6, 6.0])
+@pytest.mark.parametrize("depth", [MAX_DRAFT_TOKENS + 1, float(MAX_DRAFT_TOKENS + 1)])
 def test_a_regression_fitted_with_more_mtp_drafts_than_replay_runs_restores(tmp_path, depth):
-    # Cost schemes may exceed Replay's 1-5 limit; legacy nextn may not.
+    # Cost schemes may exceed Replay's draft-depth limit; legacy nextn may not.
     model = _planner("decode", kinds=("decode",), speculation={"kind": "mtp", "params": {"depth": depth}})
     try:
         saved = model.save_state_snapshot(tmp_path / "snapshot")
         query = [_rank(0, 2, 2048)]
         expected = model.estimate_forward_pass_time_ms(query)
-        for spelling in (6, 6.0):
+        for spelling in (MAX_DRAFT_TOKENS + 1, float(MAX_DRAFT_TOKENS + 1)):
             restored = RustForwardPassPerfModel.best_available(
                 {**saved, "speculation": {"kind": "mtp", "params": {"depth": spelling}}}
             )
@@ -1087,8 +1213,8 @@ def test_a_regression_fitted_with_more_mtp_drafts_than_replay_runs_restores(tmp_
                 assert restored.estimate_forward_pass_time_ms(query) == expected
             finally:
                 restored.close()
-        with pytest.raises(ValueError, match="nextn must be in 0..=5"):
-            RustForwardPassPerfModel.best_available({**saved, "nextn": 6, "speculation": None})
+        with pytest.raises(ValueError, match=f"nextn must be in 0..={MAX_DRAFT_TOKENS}"):
+            RustForwardPassPerfModel.best_available({**saved, "nextn": MAX_DRAFT_TOKENS + 1, "speculation": None})
     finally:
         model.close()
 
@@ -1210,6 +1336,25 @@ def test_exported_fitted_predictions_leave_unknown_facts_to_the_snapshot(planner
     assert spec.backend_deployment.backend_version == known != "unknown"
     assert spec.backend_deployment.performance_model_metadata["prefill"]["config"]["backend_version"] == "unknown"
     assert _replay(aliased).metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
+
+
+def test_a_switch_the_saved_configuration_omits_restores_as_false_not_null():
+    """A saved configuration leaves a false ReplaySSM switch out, and the Rust
+    identity reads the switch as a plain boolean: restoring it spells False,
+    and the wire form drops an unset switch instead of sending null."""
+    from aisim.sweeper.state_snapshot import spell_as_saved
+
+    spelled = spell_as_saved({"backend": "vllm"}, {"linear_attention_replayssm_spec": None})
+    assert spelled["linear_attention_replayssm_spec"] is False
+    assert spelled["linear_attention_verify_backend"] is None
+    config = ForwardPassPerfModelConfig(
+        model="Qwen/Qwen3-0.6B",
+        system="h200_sxm",
+        backend="vllm",
+        worker_type="aggregated",
+        linear_attention_replayssm_spec=None,
+    )
+    assert "linear_attention_replayssm_spec" not in config.to_dict(resolve_systems_paths=False)
 
 
 def test_recommended_fitted_candidate_with_unknown_kv_dtype_generates_deployment(tmp_path):
