@@ -4548,14 +4548,19 @@ def test_the_value_of_a_secret_option_is_not_written_into_the_arguments_of_the_r
     ]
     for path in (launch.rank_path, launch.merged_path):
         assert "FAKE-secret" not in path.read_text(encoding="utf-8")
-    # Every option whose value the dump hides is hidden here, under both spellings of its name.
+    # Every option whose value the dump hides is hidden here, under both spellings of its name, whole and
+    # shortened by its last letter: SGLang's parser takes a shortened name.
     for field in launcher._SECRET_FIELDS:
-        for name in (f"--{field}", f"--{field.replace('_', '-')}"):
+        words = (field, field.replace("_", "-"), field[:-1], field[:-1].replace("_", "-"))
+        for name in (f"--{word}" for word in words):
             assert launcher._without_secret_values([name, "FAKE", f"{name}=FAKE"]) == [
                 name,
                 "<redacted>",
                 f"{name}=<redacted>",
             ]
+    # An option whose whole name begins a secret one keeps its value, and so does what is no option.
+    kept = ["--ssl-keyfile", "/certs/key.pem", "--hicache_storage_backend=file", "--port", "30000", "--", "api"]
+    assert launcher._without_secret_values(kept) == kept
 
 
 # Where SGLang defines the fields the dump hides, typed here on their own as ``(module, name, kind)``, the form
