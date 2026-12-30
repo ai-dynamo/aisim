@@ -745,6 +745,27 @@ def test_schema_eight_rejects_tgp_settings_under_an_ordinary_policy(cap_aware_pu
         validate_formal_database_commit(parquet, metadata, plan)
 
 
+@pytest.mark.parametrize("column", ["enforced_tgp_cap_mw", "nominal_tier_bps"])
+@pytest.mark.parametrize("arrow_type", [pa.int64(), pa.null(), pa.date32()], ids=str)
+def test_cap_aware_rejects_non_int32_columns_without_changing_the_pair(cap_aware_publication, column, arrow_type):
+    plan, baseline, floor, options = cap_aware_publication
+    parquet, metadata, _ = write_formal_database(plan, [baseline], **options)
+    table = pq.read_table(parquet)
+    values = pa.nulls(len(table), type=arrow_type)
+    pq.write_table(table.set_column(table.schema.get_field_index(column), column, values), parquet)
+    sidecar = json.loads(metadata.read_text())
+    sidecar["parquet_sha256"] = hashlib.sha256(parquet.read_bytes()).hexdigest()
+    metadata.write_text(json.dumps(sidecar))
+    before = _sealed(metadata, parquet)
+
+    message = f"{column} must be a nullable Parquet INT32"
+    with pytest.raises(ValueError, match=message):
+        validate_formal_database_commit(parquet, metadata, plan)
+    with pytest.raises(ValueError, match=message):
+        write_formal_database(plan, [floor], **options)
+    assert _sealed(metadata, parquet) == before
+
+
 def test_cap_aware_collector_pair_preserves_baseline_in_rust(cap_aware_publication, monkeypatch):
     from aisim_core.sdk.engine import EngineHandle
     from aisim_core.sdk.operations.fpm_forward import _CELL_MATCH_COLUMNS, _norm_identity

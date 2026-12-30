@@ -705,9 +705,9 @@ The enforced cap extends the physical row key. Each capped observation must
 share an execution identity and workload coordinate with a baseline row.
 When a pair records DCP, every row must record a positive DCP size that
 divides its TP size. Pairs may also omit the DCP column entirely. When DCP
-is recorded, reuse and legacy explicit checkpoints require every requested
-workload point to sit in at least one DCP group. Lookup selects one DCP
-identity, so points from different groups are not pooled.
+is recorded, reuse and legacy explicit checkpoints require a single DCP group
+to contain every requested workload point. Lookup selects one DCP identity,
+so separate groups cannot cover the request together.
 Only baselines populate the ordinary workload indexes. Capped observations
 are indexed by workload and enforced setting. Cached prefill and decode rows
 require real KV provenance.
