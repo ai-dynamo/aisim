@@ -29,7 +29,10 @@ does. A key below a row of kind NATIVE or FIELD whose pattern ends in ``.*`` is 
 by a check of ``_CHECKS``, a key below the one such row of kind GAP is lost with its record, and a key below
 a row of kind AS has the rows of the pattern that the row names; the patterns of those rows are pinned in a
 test. ``NO_PLACE`` lists states of a source file that the result has no place for, each with the refusal it
-meets; the list is not complete. A decode record that says its time is the median of one pass is not built. A
+meets; the list is not complete. The producer's two words for dataset text, ``sharegpt`` and
+``sharegpt_chain``, are one content source here, so the echo and the result of a file do not say which
+construction of the prompts the run used (``DATASET_WORDS_WITH_ONE_SOURCE``). A decode record that says its
+time is the median of one pass is not built. A
 request field with a default that no file states, three of the option keys among them, is what the caller
 binds, and nothing holds it against the file. A failed file without an ``engine`` block gives a result
 without one, and the keys whose place is inside that block (the ranks, the limits, everything under
@@ -191,6 +194,16 @@ OPTIONS_TABLE = {
 }
 # The producer's word for the content of its prompts, and the content source of the request.
 CONTENT_WORDS = {"random": "seeded_token_ids", "sharegpt": "dataset_text", "sharegpt_chain": "dataset_text"}
+# A gap of the map. The two dataset words name two constructions of the prompts: for ``sharegpt`` the producer
+# takes a window from a flat pool of the tokens of the dataset, and for ``sharegpt_chain`` it builds a chain of
+# conversations (the producer source that the header of this file cites, instrumented_scheduler.py). Both are
+# ``dataset_text`` in a request, and neither a field of a request nor a key of ``engine.options.vllm`` holds
+# the word. A request made from a file or from a cell therefore does not say which of the two a run sent,
+# and with one dataset and one seed the two can send different prompts, which the times of a model with
+# expert layers depend on. A vLLM adapter needs a place for the word, such as a key of
+# ``engine.options.vllm`` that is carried and held on conversion as ``content_pool_tag`` is, before a request
+# says enough to repeat such a run. One test of this file pins the gap.
+DATASET_WORDS_WITH_ONE_SOURCE = ("sharegpt", "sharegpt_chain")
 
 # ---------------------------------------------------------------------------------------------------------------
 # Word tables of the result side
@@ -3430,6 +3443,26 @@ def test_a_key_that_states_a_request_field_reaches_the_echo(name: str, edit: Any
     assert _field(contract.read_request(document), field) == value
     with pytest.raises(ValueError, match=rf"^bound: names \['{re.escape(field)}'\]"):
         request_from_result(source, bound_for(source, {field: value}))
+
+
+def test_the_two_dataset_words_give_one_request_and_one_result() -> None:
+    # The gap that ``DATASET_WORDS_WITH_ONE_SOURCE`` names: a file that says ``sharegpt`` and one that says
+    # ``sharegpt_chain`` differ in that word alone, and nothing of it is left in the echo or in the result.
+    # An adapter that gives the word a place changes this test.
+    assert {CONTENT_WORDS[word] for word in DATASET_WORDS_WITH_ONE_SOURCE} == {"dataset_text"}
+    made = []
+    for word in DATASET_WORDS_WITH_ONE_SOURCE:
+
+        def edit(payload: dict[str, Any], word: str = word) -> None:
+            payload["measurement_protocol"].update(synthetic_content=word)
+
+        source, more = _edited("prefill, evidence", edit)
+        assert source["measurement_protocol"]["synthetic_content"] == word
+        document = request_from_result(source, bound_for(source, more))
+        made.append((document, convert_result(source, document)))
+    (first_request, first_result), (second_request, second_result) = made
+    assert first_request == second_request and first_request["content"]["source"] == "dataset_text"
+    assert first_result == second_result
 
 
 def test_the_cp_of_the_layout_and_of_the_echo_is_the_decode_context_size() -> None:

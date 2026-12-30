@@ -37,6 +37,9 @@ environment form of a boolean flag on and off are taken to be those of ``DYN_FPM
 A word outside ``PREFIX_SWITCH_WORDS``, ``STATE_SWITCH_WORDS``, ``GC_WORDS`` or ``CONTENT_WORDS`` is refused
 here, while the producer takes every word: another word is off for ``DYN_BENCH_PREFILL_REAL_SEED`` and
 ``DYN_FPM_GC_POLICY``, on for ``DYN_BENCH_KV_WARMUP`` and ``random`` for ``DYN_BENCH_PREFILL_CONTENT``. The
+two dataset words of ``DYN_BENCH_PREFILL_CONTENT``, ``sharegpt`` and ``sharegpt_chain``, give one
+``content.source``, and no field of the request keeps the word: the request of a cell does not say which
+construction of the prompts the cell asks for (``DATASET_WORDS_WITH_ONE_SOURCE`` in the test of the result). The
 producer refuses a granularity name beside a cap that was given, and beside a cap that is not the default. A
 cell gives a cap by its flag or by its variable only, so the cells show the first of the two and none can
 show the second. The refusal here goes by the names that the cell holds: where the pod computes the value of
@@ -95,7 +98,14 @@ import pytest
 import yaml
 from collector.fpm_forward.runtime import selfbench_contract as contract
 
-from .test_fpm_selfbench_vllm_result import CLOCK_WORDS, CONTENT_WORDS, OPTION_KEYS, OPTIONS_TABLE, PHASE_WORDS
+from .test_fpm_selfbench_vllm_result import (
+    CLOCK_WORDS,
+    CONTENT_WORDS,
+    DATASET_WORDS_WITH_ONE_SOURCE,
+    OPTION_KEYS,
+    OPTIONS_TABLE,
+    PHASE_WORDS,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -1696,6 +1706,16 @@ def test_a_built_cell_for_each_flag_the_stored_cells_lack(case: dict[str, Any]) 
     assert contract.request_refusals(OPTIONS_TABLE, contract.read_request(document)) == []
     for word in case["nowhere"]:
         assert word not in json.dumps(document)
+
+
+def test_the_two_dataset_words_of_a_cell_give_one_request() -> None:
+    # The gap that ``DATASET_WORDS_WITH_ONE_SOURCE`` names, on the side of the cell: the two cells differ in
+    # the word alone, and their requests in nothing. An adapter that gives the word a place changes this test.
+    made = [
+        request_from_cell(read_cell(built_cell(exports=(f"DYN_BENCH_PREFILL_CONTENT={word}",))), _BOUND)[0]
+        for word in DATASET_WORDS_WITH_ONE_SOURCE
+    ]
+    assert made[0] == made[1] and made[0]["content"]["source"] == "dataset_text"
 
 
 def test_every_row_is_used_by_a_stored_or_a_built_cell() -> None:
