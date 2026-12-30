@@ -462,7 +462,9 @@ that an SGLang cell has no translation for, a model that names one of five
 architectures of DeepSeek V4 and MiniMax-M3
 ([MoE cells](#moe-cells)), a model that the planner takes
 for one with expert layers and in whose configuration SGLang's rule finds
-none, a KV-cache dtype that SGLang
+none, a cell with tensor parallelism of a model that the planner takes for
+one without expert layers and in whose configuration SGLang's rule finds
+them (its one-GPU cell is planned), a KV-cache dtype that SGLang
 does not take (`--fpm-kv-cache-dtypes int8`), and, for an MoE model, every
 cell other than the one-GPU cell, the pure TP cells, the TEP cells and the
 DEP cells ([MoE cells](#moe-cells)).
@@ -725,7 +727,7 @@ SGLang cell:
 |---|---|
 | `DYN_BENCH_PREFILL_CONTENT` | `random` and `sharegpt_chain` go into `content.source`, as `seeded_token_ids` and `dataset_text`. An empty value has no effect. Any other value refuses the plan, and so does `random` for a model with expert layers ([MoE cells](#moe-cells)). |
 | `DYN_BENCH_CONTENT_SEED` | The value goes into `content.seed`. An empty value, or one with a character below U+0020 such as a tab or a line break, refuses the plan. |
-| `DYN_BENCH_PREFILL_REAL_SEED`, `DYN_BENCH_KV_WARMUP` | `on`, `1` and `true`, in upper or lower case, go into the request as `real`: `DYN_BENCH_PREFILL_REAL_SEED` into `state.prefill_prefix`, `DYN_BENCH_KV_WARMUP` into `state.decode_context`. `off`, `0` and `false` refuse the plan, because the launcher stages real cached state only; any other value, an empty one included, is refused for every backend. |
+| `DYN_BENCH_PREFILL_REAL_SEED`, `DYN_BENCH_KV_WARMUP` | `on`, `1` and `true`, in upper or lower case, go into the request as `real`: `DYN_BENCH_PREFILL_REAL_SEED` into `state.prefill_prefix`, `DYN_BENCH_KV_WARMUP` into `state.decode_context`. Beside `--fpm-state auto` such an entry is not taken and the request keeps `auto`: the option leaves the state to the run, and the archive of a campaign holds an entry for each switch whether or not one was written. `off`, `0` and `false` refuse the plan, because the launcher stages real cached state only; any other value, an empty one included, is refused for every backend. |
 | `DYN_BENCH_KV_WARMUP_DATASET`, `DYN_BENCH_KV_WARMUP_SHA256`, `DYN_BENCH_KV_WARMUP_CACHE_DIR` | In a cell that sends dataset text the values go into `content.dataset.uri`, `.sha256` and `.cache_dir`; [MoE cells](#moe-cells) has the values that refuse the plan. In a cell that sends seeded token ids, and with an empty value, the entry has no effect. |
 | `DYN_PREFIX_MAX_BATCH_SIZE_SAMPLES` | In a formal prefill cell without a points file the value goes into `workload.points.caps.prefill_batch_size_samples` ([Prefill batch sizes](#prefill-batch-sizes)). In every other cell the entry has no effect. |
 | `DYN_DECODE_MAX_KV_READ_TOKEN_SAMPLES`, `DYN_DECODE_MAX_BATCH_SIZE_SAMPLES` | In a formal decode cell without a points file the values go into `workload.points.caps.decode_context_token_samples` and `workload.points.caps.decode_batch_size_samples`. In every other cell the entry has no effect. |
@@ -750,6 +752,8 @@ plan of the prefill phase alone. An option and an entry that give
 one field of the request different values refuse the plan as well
 (`K8sConfig.extra_env sets DYN_BENCH_CONTENT_SEED, and --fpm-content-seed
 gives content.seed of the request another value. Give the setting once.`).
+An entry that switches real cached state on beside `--fpm-state auto` is
+no such pair (the table above).
 A refusal names the place of the entry, its name, the reason and the way
 on: `K8sConfig.extra_env sets DYN_BENCH_POOL_TAG: it is not supported.
 Remove it.`
@@ -1524,7 +1528,7 @@ counts as unset, and the hash of a local path is compared too.
 
 | Entry | Meaning | When unset |
 |---|---|---|
-| `DYN_BENCH_KV_WARMUP_DATASET` | A URL (`http://` or `https://`), which is fetched whole, or the path of a file in the pod. A value that begins with another scheme is read as a path. A value with a scheme that carries a query string, or user information before the host, refuses the plan: the request of every cell would hold it in clear. A value that starts with white space refuses the plan as well, whatever follows it. | The file `ShareGPT_V3_unfiltered_cleaned_split.json` of the Hugging Face dataset `anon8231489123/ShareGPT_Vicuna_unfiltered`, the default of Dynamo's vLLM self-benchmark. |
+| `DYN_BENCH_KV_WARMUP_DATASET` | A URL (`http://` or `https://`), which is fetched whole, or the path of a file in the pod. A value that begins with another scheme is read as a path. A value with a scheme that carries a query string, or user information before the host, refuses the plan: the request of every cell would hold it in clear. A value that starts with white space refuses the plan as well, whatever follows it. The launcher in the pod holds the request it reads to the same rule and writes no file for such an address. | The file `ShareGPT_V3_unfiltered_cleaned_split.json` of the Hugging Face dataset `anon8231489123/ShareGPT_Vicuna_unfiltered`, the default of Dynamo's vLLM self-benchmark. |
 | `DYN_BENCH_KV_WARMUP_CACHE_DIR` | The folder where a URL's file is looked for under its own name, and where it is downloaded when it is not there. | `fpm_datasets` beside the folder `HF_HOME` names, when the launcher can make and write it; else a fresh private folder `fpm_datasets.<random>` under the folder `TMPDIR` names, or under `/tmp`. `/tmp/fpm_datasets` when `HF_HOME` is unset too. |
 | `DYN_BENCH_KV_WARMUP_SHA256` | The SHA-256 the file must have, whether it was downloaded, found in the cache folder or given as a path, as 64 hexadecimal digits in lower case. A value of another form refuses the plan. | The pinned hash of the default file when the dataset is the default URL. For any other dataset nothing is compared. |
 
@@ -2484,7 +2488,9 @@ The archive holds an entry for `DYN_BENCH_KV_WARMUP` and for
 `DYN_BENCH_PREFILL_REAL_SEED` whether or not one was written, so a launch
 from the archive asks for real cached state by its word where the campaign
 left the state to the run. The comparison leaves the word of the request
-out and reads what each run resolved.
+out and reads what each run resolved. A campaign planned with
+`--fpm-state auto` is repeated with `auto`: the entries of the archive are
+no second setting beside that option.
 
 A smoke campaign is no source of a comparison. Its cells ran under the
 limits of a smoke, which no launch of a repeat runs under, so the command

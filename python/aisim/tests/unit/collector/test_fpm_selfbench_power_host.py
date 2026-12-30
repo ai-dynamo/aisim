@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 import pytest
-from collector.fpm_forward import database, runner, selfbench_host
+from collector.fpm_forward import database, repeatability, runner, selfbench_host
 from collector.fpm_forward.planner import build_collection_plan
 from collector.fpm_forward.runtime import selfbench_contract as contract
 from collector.fpm_forward.runtime import sglbench_artifact as artifact
@@ -44,6 +44,7 @@ from .test_fpm_selfbench_validation import (
     _hermetic_plans,  # noqa: F401  (a fixture of every test here)
     _no_retired_name_in_the_environment,  # noqa: F401  (a fixture of every test here)
     _refused,
+    _refused_plainly,
     _request,
     _validate,
     _with_the_plan_hash_of_the_fixture,
@@ -330,6 +331,39 @@ def test_a_cell_of_a_plan_without_power_is_a_collection_without_power(tmp_path, 
     assert str(published.value) == (
         f"{cell.cell_id}: backend 'sglang' publishes the points of a collection without power under "
         f"{POWER_POLICY!r}, which is the policy of rows with power"
+    )
+
+
+def test_the_repeat_command_holds_a_cell_to_the_power_of_its_plan_as_the_publication_does(tmp_path):
+    def validated(of_plan, cell, root):
+        return repeatability._validated_collection(of_plan, cell, root / "raw", FAKE_ATTEMPT_ID)
+
+    def other(plan):
+        """``plan`` with the other answer on power."""
+        options = dataclasses.replace(plan.options, measure_power=not plan.options.measure_power)
+        return dataclasses.replace(plan, options=options)
+
+    # A cell with a power window: a cell of the plan that measures power, and of no plan that measures none.
+    plan = _with_the_plan_hash_of_the_fixture(_power_plan(tmp_path))
+    cell = _cell(plan, "prefill")
+    powered = tmp_path / "powered"
+    _collect_with_power(powered, plan, cell)
+    assert validated(plan, cell, powered).powered is True
+    assert _refused_plainly(lambda: validated(other(plan), cell, powered)) == (
+        f"{cell.cell_id} wrote power-window artifacts under a plan without measure_power"
+    )
+    # A cell without one, the other way round.
+    folder = tmp_path / "bare-plan"
+    folder.mkdir()
+    plan = _with_the_plan_hash_of_the_fixture(
+        build_collection_plan(**_plan_inputs(folder, options=_options(fpm_max_gpus=1)))
+    )
+    cell = _cell(plan, "prefill")
+    bare = tmp_path / "bare"
+    pod = _collect(bare, plan, cell)
+    assert validated(plan, cell, bare).powered is False
+    assert _refused(lambda: validated(other(plan), cell, bare)) == (
+        refusal("evidence", cell_id=cell.cell_id, folder=pod, error=refusal("no_power_window"))
     )
 
 

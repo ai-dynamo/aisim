@@ -1351,12 +1351,25 @@ def test_model_with_expert_layers_for_sglang_alone_is_planned_and_its_request_sa
         "text_config": _DENSE_DECODER,
     }
 
-    plan = _sglang_plan(tmp_path, monkeypatch, MODEL, nested, fpm_gpu_counts=[2])
+    plan = _sglang_plan(tmp_path, monkeypatch, MODEL, nested, fpm_gpu_counts=[1])
 
     assert not plan.capability.is_moe
-    assert {cell.parallel_strategy for cell in plan.cells} == {"tp"}
-    # The request holds SGLang's own answer, and its cells are tensor-parallel cells.
+    assert {cell.parallel_strategy for cell in plan.cells} == {"single"}
+    # The request holds SGLang's own answer, and its cells are the one-GPU cells of a dense model.
     document = _request(plan, _cell(plan, "decode"))
     assert document["target"]["model"]["has_expert_layers"] is True
-    assert document["target"]["layout"] == _sizes(tp=2)
-    assert _launch(document).engine_argv == tuple(ENGINE.split())
+    assert document["target"]["layout"] == _sizes(tp=1)
+    assert _launch(document).engine_argv == tuple(ENGINE.replace("--tp-size 2", "--tp-size 1").split())
+
+    # With tensor parallelism the pod would lay the cell out as one of a model with expert layers, which is
+    # not the layout the planner gives it, and would refuse it. The plan is refused instead.
+    with pytest.raises(ValueError) as refused:
+        _sglang_plan(tmp_path, monkeypatch, MODEL, nested, fpm_gpu_counts=[1, 2])
+
+    assert str(refused.value).startswith(
+        "SGLang FPM collection does not support tensor parallelism for a model that the planner takes for one "
+        "without expert layers and in which SGLang finds them: the planner gives the cell the layout of a dense "
+        "model (moe_tp 1), and SGLang runs it with a slice of every expert on every rank (moe_tp 2), so the pod "
+        "would refuse the cell for its layout; SGLang's rule finds a value for "
+    )
+    assert "'tp': 2" in str(refused.value).partition("got topology ")[2]

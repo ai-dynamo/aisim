@@ -457,8 +457,6 @@ _CONTENT_WORDS = {
     "random": selfbench_contract.CONTENT_SEEDED_TOKEN_IDS,
     "sharegpt_chain": selfbench_contract.CONTENT_DATASET_TEXT,
 }
-# A value that starts like this is read as an address with a scheme, and every other value as a path.
-_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 # The digest of a file as a request holds it (runtime/selfbench_contract.py ``_sha256``).
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 # The one name of the two that ask for unequal requests of a point which decides when both are set.
@@ -730,36 +728,31 @@ def _dataset_value(value: str | None, context: _Context) -> _Decision | None:
 
 
 def _dataset_address_entry(_name: str, _row: _Entry, value: str | None, context: _Context) -> _Decision:
-    # The address is taken as it is given, and the request of every cell holds it in clear. So an address with
-    # a scheme is refused in the two forms that carry a secret: a query string, and user information in the
-    # authority, which is the text between "://" and the next "/", "?" or "#". A value without a scheme is a
-    # path, and a "?" in it is part of a name. A value that starts with white space is refused whatever follows:
-    # an address behind it would be read as a path, and its secret would stand in the request all the same.
+    # The address is taken as it is given, and the request of every cell holds it in clear. So it is refused
+    # in the forms that could carry a secret (runtime/sglbench_rules.py ``dataset_address_secret``, which
+    # says what they are; the launcher in the pod holds its request to the same rule).
     decided = _dataset_value(value, context)
     if decided is not None:
         return decided
-    if value != value.lstrip():
+    form = sglbench_rules.dataset_address_secret(value)
+    way = "Put the file into the pod and give its path, or put it into the cache folder under its own name and "
+    if form == sglbench_rules.ADDRESS_AFTER_WHITE_SPACE:
         return _entry_refused(
             "the address of the dataset starts with white space, behind which an address with a scheme would be "
             "read as a path",
             "Give the value without the white space in front of it",
         )
-    scheme = _SCHEME.match(value)
-    if scheme is not None:
-        way = "Put the file into the pod and give its path, or put it into the cache folder under its own name and "
-        rest = value[scheme.end() :]
-        if "?" in rest:
-            return _entry_refused(
-                "the address of the dataset carries a query string, which the request of every cell would hold in "
-                "clear",
-                way + "give the address without the query string",
-            )
-        if "@" in re.split(r"[/?#]", rest, maxsplit=1)[0]:
-            return _entry_refused(
-                "the address of the dataset carries user information before the host, which the request of every "
-                "cell would hold in clear",
-                way + "give the address without the user information",
-            )
+    if form == sglbench_rules.ADDRESS_WITH_QUERY:
+        return _entry_refused(
+            "the address of the dataset carries a query string, which the request of every cell would hold in clear",
+            way + "give the address without the query string",
+        )
+    if form == sglbench_rules.ADDRESS_WITH_USER:
+        return _entry_refused(
+            "the address of the dataset carries user information before the host, which the request of every "
+            "cell would hold in clear",
+            way + "give the address without the user information",
+        )
     return _taken(value)
 
 
@@ -943,7 +936,11 @@ def _read_entries(entries: Sequence[OperatorEntry], kind: _Kind, option_values: 
     4. Every entry of ``K8sConfig.extra_env`` is decided by the rule of its row: its value is taken for the
        request field of the row, it has no effect, it is refused, or it is left undecided because the rule
        needs a value that the entry does not hold.
-    5. A taken value and an option of the plan that set one request field must be equal.
+    5. A taken value and an option of the plan that set one request field must be equal. An entry that switches
+       real state on is not taken beside ``--fpm-state auto``: the option leaves the state to the run, the entry
+       asks for the state this run stages, and the request keeps the word of the option. The archive of a
+       campaign holds such an entry for each switch whether or not one was written (config.py
+       ``with_kv_warmup_defaults``), so a launch from the archive could not hold it against the option.
     6. The three dataset names give the one field ``content.dataset``.
 
     No sentence of ``problems`` holds the value of an entry.
@@ -1008,6 +1005,8 @@ def _read_entries(entries: Sequence[OperatorEntry], kind: _Kind, option_values: 
     for entry, row in of_extra_env:
         decision = row.rule(entry.name, row, entry.value, context)
         if decision.outcome == _TAKEN:
+            if row.rule is _state_entry and option_values.get(row.field) == selfbench_contract.AUTO:
+                continue
             taken[row.field] = (entry, decision.value)
         elif decision.outcome == _IGNORED_OUTCOME:
             ignored.append(entry)
@@ -1367,10 +1366,15 @@ class SglangBackend:
         # would be planned with the layouts of expert layers and published as such a model, while the pod
         # runs it as a dense one: the layout is held as that of a tensor-parallel cell
         # (``sglbench_rules.layout_check``), and the prompts are those of a dense model, seeded token ids
-        # unless the request names dataset text. Such a plan is refused here, behind the refusals above. The
-        # other direction is not refused: a model the planner plans as a dense one can have expert layers by
-        # SGLang's rule, its cells are tensor-parallel cells, and the row on seeded token ids refuses that
-        # word for it below as in the pod.
+        # unless the request names dataset text. Such a plan is refused here, behind the refusals above.
+        #
+        # In the other direction a model the planner plans as a dense one can have expert layers by SGLang's
+        # rule. Its one-GPU cell is planned, and the row on seeded token ids refuses that word for it below
+        # as in the pod. A cell with tensor parallelism is refused: the planner gives it the layout of a dense
+        # model (moe_tp 1), the request names expert layers, and the pod lays a cell out as the kind of model
+        # its request names (``sglbench_rules.neutral_layout``), which for these sizes is a slice of every
+        # expert on every rank (moe_tp equal to tp). The launcher would refuse such a cell for its layout
+        # after the pod was started (sglbench_launcher.py ``_check_layout``).
         has_expert_layers = sglbench_rules.has_expert_layers(capability.model_config.payload)
         if capability.is_moe and not has_expert_layers:
             raise ValueError(
@@ -1379,6 +1383,18 @@ class SglangBackend:
                 "configuration it resolved, or the DSA operators among the selected ones, and SGLang's rule finds a "
                 f"value for none of {', '.join(sglbench_rules.EXPERT_KEYS)} in the configuration of the model"
             )
+        if has_expert_layers and not capability.is_moe:
+            for topology in topologies:
+                if topology.tp > 1:
+                    found = sglbench_rules.expert_layer_keys(capability.model_config.payload)
+                    raise ValueError(
+                        "SGLang FPM collection does not support tensor parallelism for a model that the planner "
+                        "takes for one without expert layers and in which SGLang finds them: the planner gives "
+                        "the cell the layout of a dense model (moe_tp 1), and SGLang runs it with a slice of every "
+                        f"expert on every rank (moe_tp {topology.tp}), so the pod would refuse the cell for its "
+                        f"layout; SGLang's rule finds a value for {', '.join(found)} in the configuration of the "
+                        f"model; got topology {topology.to_dict()}"
+                    )
         # What the options ask of the request itself (config.py, ``SELFBENCH_PLAN_FIELDS``): the time budget, the
         # engine options, the content of the prompts and how cached state comes to exist. The pod runs the
         # request of a cell through the table with the facts of that cell

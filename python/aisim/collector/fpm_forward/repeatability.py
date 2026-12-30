@@ -281,8 +281,13 @@ def _validated_collection(plan: FPMCollectionPlan, cell, raw_root: Path, attempt
     """The validated collection of a collected cell of ``plan``.
 
     The result files of a backend of the self-benchmark registry are held to the backend of the plan, to
-    what the plan says of expert layers and to the source of its points. The rank artifacts of any other
-    plan are those of vLLM, which are held to none of the three.
+    what the plan says of expert layers, to the source of its points and to whether it measures power. The
+    rank artifacts of any other plan are those of vLLM, which are held to none of the four.
+
+    Power is held in both directions, as the publication holds it (database.py ``aggregate_cell``): the
+    evidence check of the backend refuses a cell without a power window under a plan that measures power,
+    and a collection that carries power under a plan that measures none is refused here. A repeat compares
+    latency only, and its source and its launches are still cells of the plan.
     """
     from .selfbench_registry import selfbench_backend
 
@@ -292,8 +297,9 @@ def _validated_collection(plan: FPMCollectionPlan, cell, raw_root: Path, attempt
             "expected_backend": plan.backend,
             "expected_moe": plan_is_moe(plan),
             "expected_points": plan_points_source(plan),
+            "expected_power": bool(getattr(plan.options, "measure_power", False)),
         }
-    return validate_native_collection(
+    collection = validate_native_collection(
         cell,
         raw_root,
         expected_plan_sha256=plan.sha256,
@@ -301,6 +307,9 @@ def _validated_collection(plan: FPMCollectionPlan, cell, raw_root: Path, attempt
         deployment=plan.deployment_profile(cell),
         **held,
     )
+    if held and collection.powered and not held["expected_power"]:
+        raise ValueError(f"{cell.cell_id} wrote power-window artifacts under a plan without measure_power")
+    return collection
 
 
 def _smoke_campaign(root: Path, checkpoint: dict[str, Any]) -> bool:

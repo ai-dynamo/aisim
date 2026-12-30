@@ -63,6 +63,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import math
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -1554,6 +1555,47 @@ def step_estimate(phase: str, samples: Any) -> dict[str, Any]:
         "sample_indices": numbers["kept_indices"],
         "spread": contract.estimate_spread(kept, value),
     }
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The address of the dataset
+# ---------------------------------------------------------------------------------------------------------------
+
+
+# The three forms in which ``content.dataset.uri`` could carry a secret (``dataset_address_secret``).
+ADDRESS_AFTER_WHITE_SPACE = "white_space"
+ADDRESS_WITH_QUERY = "query"
+ADDRESS_WITH_USER = "user"
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def dataset_address_secret(value: str | None) -> str | None:
+    """The form in which the address of a dataset could carry a secret, or None: one of the three words above.
+
+    The request of a cell holds the address in clear, and every result holds the request it answers. So an
+    address with a scheme is not taken in the two forms that carry a secret: a query string, and user
+    information in the authority, which is the text between "://" and the next "/", "?" or "#". With both,
+    the query string is named. A value without a scheme is a path, and a "?" in it is part of a name. A
+    value that starts with white space is not taken whatever follows: an address behind it would be read as
+    a path, and its secret would stand in the request all the same.
+
+    The collector holds a given address to this when it plans a campaign (sglang_backend.py
+    ``_dataset_address_entry``) and the launcher when it has read its request (sglbench_launcher.py
+    ``_dataset_address_problem``), so a launcher that is started by hand takes no other address than a cell.
+    """
+    if value is None:
+        return None
+    if value != value.lstrip():
+        return ADDRESS_AFTER_WHITE_SPACE
+    scheme = _SCHEME.match(value)
+    if scheme is None:
+        return None
+    rest = value[scheme.end() :]
+    if "?" in rest:
+        return ADDRESS_WITH_QUERY
+    if "@" in re.split(r"[/?#]", rest, maxsplit=1)[0]:
+        return ADDRESS_WITH_USER
+    return None
 
 
 # ---------------------------------------------------------------------------------------------------------------
