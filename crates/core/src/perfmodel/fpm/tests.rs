@@ -262,14 +262,15 @@ fn direct_coverage_records_real_resolutions_and_mixed_baselines() {
     let mixed = ForwardPassMetrics {
         scheduled_requests: ScheduledRequestMetrics {
             num_prefill_requests: 1,
-            sum_prefill_tokens: 100,
+            sum_prefill_tokens: 88,
             num_decode_requests: 12,
             sum_decode_kv_tokens: 96,
             ..Default::default()
         },
         ..Default::default()
     };
-    // Same graph bracket rows 9/16 give decode=16, floor=12. Prefill=10.
+    // Same graph bracket rows 9/16 give decode=16, floor=12. Prefill=10 at
+    // the pass's 88 + 12 = 100 tokens.
     assert_eq!(
         model.estimate_forward_pass_time_ms(&[mixed]).unwrap(),
         Some(14.0)
@@ -294,7 +295,7 @@ fn direct_coverage_keeps_partial_failures_and_excludes_fake_rows() {
     let mixed = ForwardPassMetrics {
         scheduled_requests: ScheduledRequestMetrics {
             num_prefill_requests: 1,
-            sum_prefill_tokens: 100,
+            sum_prefill_tokens: 92,
             num_decode_requests: 8,
             sum_decode_kv_tokens: 256,
             ..Default::default()
