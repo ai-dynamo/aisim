@@ -554,6 +554,13 @@ impl ReplayEngineConfig {
                             .to_string(),
                     ));
                 }
+                // Attention-DP ranks would release held outputs on one
+                // group-wide overlap decision, which is not modeled.
+                if self.rank.sglang.overlap_output_release.is_some() && self.dp_size != 1 {
+                    return Err(ReplayError::InvalidSpec(
+                        "sglang.overlap_output_release requires dp_size=1".to_string(),
+                    ));
+                }
             }
             ReplayTopology::Disaggregated { .. } => {
                 let [prefill_role, decode_role] =
@@ -2109,6 +2116,49 @@ mod kvcr_tests {
             "{:?}",
             plain.err()
         );
+    }
+
+    #[test]
+    fn sglang_prefill_admission_checks_pipeline_stages_from_timing() {
+        use serde_json::json;
+
+        let timing = EngineConfig::default().built_in_timing_model().unwrap();
+        let replay = |pp: u32, controls: Value| {
+            // Replay derives pipeline_fill_passes from pp after initial rank validation.
+            let spec = serde_json::from_value(json!({
+                "topology": {"kind": "disaggregated",
+                    "prefill": {"initial_workers": 1}, "decode": {"initial_workers": 1}},
+                "engine": {
+                    "prefill": {"rank": {"backend": "sglang", "sglang": controls,
+                        "timing_model": {"type": "external", "provider": "aic", "config": {"pp": pp}}}},
+                    "decode": {"rank": {"backend": "sglang"}}
+                },
+                "requests": [{"id": "one", "arrival_time_ms": 0.0, "input_tokens": 4, "output_tokens": 2}]
+            }))
+            .unwrap();
+            run_engine_replay_with_timing(spec, timing.clone())
+        };
+        for controls in [
+            json!({"min_free_slots_delay": 2}),
+            json!({"prefill_delayer": {}}),
+        ] {
+            let error = replay(2, controls.clone()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("are not supported with pipeline parallelism"),
+                "{controls}: {error}"
+            );
+            assert_eq!(
+                replay(1, controls)
+                    .unwrap()
+                    .request_counts
+                    .completed_requests,
+                1
+            );
+        }
+        let capped = replay(2, json!({"prefill_max_requests": 4})).unwrap();
+        assert_eq!(capped.request_counts.completed_requests, 1);
     }
 
     #[test]

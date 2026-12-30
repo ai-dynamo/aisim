@@ -40,14 +40,14 @@ fn assert_decode(config: Value, expected_depth: u32) {
 #[test]
 fn autoregressive_and_legacy_depth_reach_actual_decode() {
     assert_decode(config(Value::Null, 0), 0);
-    for depth in [1, 5] {
+    for depth in [1, 5, 16] {
         assert_decode(config(Value::Null, depth), depth);
     }
 }
 
 #[test]
 fn ngram_depth_reaches_actual_decode() {
-    for depth in [1, 5] {
+    for depth in [1, 5, 16] {
         assert_decode(
             config(
                 json!({"kind": "ngram", "params": {"num_speculative_tokens": depth}}),
@@ -97,8 +97,8 @@ fn invalid_ngram_depth_is_rejected() {
 
 #[test]
 fn ngram_depth_outside_core_range_fails_model_construction() {
-    // Dynamo's parser takes any u32 depth. The core then rejects depths outside 1..=5.
-    for depth in [0, 6] {
+    // Dynamo's parser takes any u32 depth. The core then rejects depths outside 1..=16.
+    for depth in [0, 17] {
         let error = build_model(&config(
             json!({"kind": "ngram", "params": {"num_speculative_tokens": depth}}),
             0,
@@ -108,7 +108,7 @@ fn ngram_depth_outside_core_range_fails_model_construction() {
         .to_string();
         assert!(error.contains("AIS model construction failed"), "{error}");
         assert!(
-            error.contains("ngram num_speculative_tokens must be an integer in 1..=5"),
+            error.contains("ngram num_speculative_tokens must be an integer in 1..=16"),
             "{error}"
         );
     }

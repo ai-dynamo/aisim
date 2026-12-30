@@ -14,9 +14,8 @@ use std::collections::VecDeque;
 
 use super::super::estimator::{SplineFitConfig, SplineSearchConfig};
 use super::{
-    BucketedSamples, ForwardPassPerfOptions, ForwardPassSplineDiagnostics, LinearFit,
-    MIN_POSITIVE_PREDICTION_MS, RecursiveFit, RegressionObservation, SampleInsertion, StoreStats,
-    valid_features,
+    BucketedSamples, ForwardPassPerfOptions, ForwardPassSplineDiagnostics, LinearFit, RecursiveFit,
+    RegressionObservation, SampleInsertion, StoreStats, serving_prediction_ms, valid_features,
 };
 
 mod fit;
@@ -150,13 +149,13 @@ impl BucketedSpline {
         }
         // Spline refines the shared linear arm's predictions without widening
         // coverage when that arm is unready or cannot answer this query.
-        let linear_prediction = self.linear_fit.as_ref()?.predict(raw_x)?;
+        let linear_prediction = serving_prediction_ms(self.linear_fit.as_ref()?.predict(raw_x)?)?;
         if self.inside(raw_x) && self.spline_fit.as_ref().is_some_and(Model::is_ready) {
             if let Some(value) = self.raw_spline_prediction(raw_x) {
-                return Some(value.max(MIN_POSITIVE_PREDICTION_MS));
+                return serving_prediction_ms(value);
             }
         }
-        Some(linear_prediction.max(MIN_POSITIVE_PREDICTION_MS))
+        Some(linear_prediction)
     }
 
     fn search_due(&self) -> bool {

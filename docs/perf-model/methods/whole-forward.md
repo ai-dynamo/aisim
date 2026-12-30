@@ -252,7 +252,7 @@ checkpoint, so an `mtp` deployment records the profile `model` and
 enforce this, but selectors compare these fields exactly. A table recorded with
 other draft values fails with `No FPM cell matches`.
 
-The initial identity contract permits vLLM pure TP with DP1/PP1/CP1 and 1–5
+The initial identity contract permits vLLM pure TP with DP1/PP1/CP1 and 1–16
 draft tokens. Acceptance length belongs to replay progress, not this timing
 selector. Omitting `execution_profile` preserves existing AR profile JSON and
 cell keys. Consumption requires explicit `estimation_mode: fpm_interpolation`,
@@ -747,6 +747,12 @@ does not, is described in [modeled power](../power.md#whole-forward-fpm-power).
   it as NaN rather than inventing a zero-watt measurement.
 - Units are ms, W and W-ms. Power is never derived from latency, TDP or power
   limits.
+- For `aic_fpm_forward_perf/v8`, the Python data library and `aisim data validate`
+  currently accept only `vllm` with `dynamo_native_single_sample_power_window_v1`.
+  The native reader also supports the TRT-LLM observer pair above. The CLI checks
+  the sidecar backend and policy, each row's policy and execution identity, and
+  the `power_w` column type and values. The Python schema snapshots are
+  `aic_fpm_forward_perf.v8.json` and `aic_fpm_forward_perf.metadata.v8.json`.
 
 Schema 6 and 7 pairs load as before, do not read `power_w`, and their latency
 is unchanged. A loader that predates schema 8 rejects a schema-8 pair instead

@@ -243,13 +243,13 @@ def _route_lane_density_through_the_stub(monkeypatch):
     monkeypatch.setattr(_etv, "fetch_attention_lane_density", _fetch)
 
 
-def test_engine_spec_schema_version_includes_kda_recurrent_dtype_and_the_msa_architecture():
+def test_engine_spec_schema_version_includes_kda_dtype_msa_architecture_and_qwen38():
     """KDA recurrent dtype extends the positional op payload (schema 32);
     schema 33 adds the MSA module's per-checkpoint architecture between
-    ``scale_factor`` and ``num_heads``."""
+    ``scale_factor`` and ``num_heads``; the Qwen3.8 SGLang ops follow (34)."""
     from aisim_core.sdk import engine
 
-    assert engine.ENGINE_SPEC_SCHEMA_VERSION == 33
+    assert engine.ENGINE_SPEC_SCHEMA_VERSION == 34
 
 
 def test_lanes_outside_the_known_vocabulary_stay_reachable():
