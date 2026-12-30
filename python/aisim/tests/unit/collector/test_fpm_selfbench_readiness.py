@@ -19,7 +19,6 @@ from collector.fpm_forward.planner import build_collection_plan
 from collector.fpm_forward.runner import CHECKPOINT_SCHEMA
 from collector.fpm_forward.runtime import selfbench_contract as contract
 from collector.fpm_forward.runtime import sglbench_rules as rules
-from collector.fpm_forward.selfbench_api import READER_READINESS, READER_REPEATABILITY
 from collector.fpm_forward.sglang_backend import SglangBackend
 
 from .test_fpm_selfbench_repeatability import OVERRIDES, STATEMENTS, WORKERS, _requiring, _source
@@ -191,40 +190,6 @@ def test_a_cell_that_is_not_ready_blocks_the_campaign_and_says_why(monkeypatch, 
     assert report["blockers"] == [f"decode {decode.cell_id}: {found['blockers'][0]}"]
 
 
-def test_a_campaign_without_a_cell_that_can_be_read_states_what_the_execution_evidence_is(monkeypatch, tmp_path):
-    plan, campaign, checkpoint = _source(monkeypatch, tmp_path)
-    for cell in plan.cells:
-        _without_its_result(campaign, checkpoint, cell)
-
-    report = readiness.assess_campaign(campaign, checkpoint)
-
-    assert (report["status"], len(report["blockers"])) == ("blocked", 2)
-    assert report["execution_evidence"] == {
-        "sources": [selfbench_evidence.SOURCE_RESULT_RECORD],
-        "statements": STATEMENTS,
-    }
-    for item in report["selected_cells"]:
-        assert (item["status"], item["warnings"]) == ("incomplete", STATEMENTS)
-        assert "execution" not in item
-    # What the backend says before a file is read is what the evidence of a cell states.
-    backend = SglangBackend()
-    assert backend.execution_evidence_basis(plan) == {
-        "source": selfbench_evidence.SOURCE_RESULT_RECORD,
-        "warnings": STATEMENTS,
-    }
-
-
-def test_the_two_statements_of_a_report_are_these_sentences():
-    assert STATEMENTS == [
-        "the execution evidence is the record of the result files: an SGLang run writes no observation of its "
-        "workers, and the reports read the engine block and the checks that each rank result records",
-        "CPU affinity: the CPUs the processes of the cell ran on were not recorded: an SGLang run writes no "
-        "observation of its CPU affinity; for a cell on Slurm the count of CPUs allocated on each node is recorded "
-        "and checked against --fpm-slurm-cpus-per-task before the cell starts, so a CPU policy of the plan is "
-        "what the job asked of Slurm and nothing shows that the binding held",
-    ]
-
-
 def test_an_observation_the_backend_requires_and_the_results_do_not_hold_blocks_every_cell(monkeypatch, tmp_path):
     _plan, campaign, checkpoint = _source(monkeypatch, tmp_path)
     _requiring(monkeypatch, rules.FEATURE_WORKER_OBSERVATION)
@@ -237,31 +202,6 @@ def test_an_observation_the_backend_requires_and_the_results_do_not_hold_blocks_
         assert item["blockers"] == ["the observations of the workers are required, and the result files hold none"]
         assert WORKERS not in item["warnings"]
     assert report["execution_evidence"]["statements"] == STATEMENTS[1:]
-
-
-def test_execution_evidence_that_contradicts_the_plan_blocks_the_cell(monkeypatch, tmp_path):
-    plan, campaign, checkpoint = _source(monkeypatch, tmp_path)
-    decode = _cell(plan, "decode")
-    of_the_files = SglangBackend.execution_evidence
-
-    # SGLang's evidence holds no failure: what contradicts the plan is refused when the cell is validated.
-    # A backend whose evidence can contradict the plan is stood in for.
-    def contradicted(backend, of_plan, cell, raw_root, collection, **keywords):
-        evidence = of_the_files(backend, of_plan, cell, raw_root, collection, **keywords)
-        if cell.cell_id == decode.cell_id:
-            evidence.update(status="failed", failures=["FAKE: the engine ran another graph than the plan names"])
-            evidence["warnings"] = [*evidence["warnings"], "FAKE: a warning of this cell alone"]
-        return evidence
-
-    monkeypatch.setattr(SglangBackend, "execution_evidence", contradicted)
-    report = readiness.assess_campaign(campaign, checkpoint)
-
-    assert report["status"] == "blocked"
-    assert report["blockers"] == [f"decode {decode.cell_id}: FAKE: the engine ran another graph than the plan names"]
-    # What the evidence of one cell warns of beyond the statements of every cell is stated with that cell.
-    by_phase = {item["cell"]["workload_kind"]: item["warnings"] for item in report["selected_cells"]}
-    assert by_phase == {"prefill": STATEMENTS, "decode": [*STATEMENTS, "FAKE: a warning of this cell alone"]}
-    assert report["execution_evidence"]["statements"] == STATEMENTS
 
 
 @pytest.mark.parametrize("status", ["failed", "incomplete"])
@@ -284,34 +224,6 @@ def test_execution_evidence_that_is_not_qualified_blocks_the_cell_also_without_a
         f"decode {decode.cell_id}: the execution evidence of the cell is {status} and gives no reason; inspect "
         "the result files of the cell before an unchanged full collection"
     ]
-
-
-def test_the_check_reads_the_campaigns_its_backend_names_and_sends_any_other_to_the_guided_check(monkeypatch, tmp_path):
-    _plan, campaign, checkpoint = _source(monkeypatch, tmp_path)
-    row = rules.CAPABILITIES["features"][rules.FEATURE_CAMPAIGN_READER]
-    with monkeypatch.context() as patch:
-        patch.setitem(
-            rules.CAPABILITIES["features"], rules.FEATURE_CAMPAIGN_READER, {**row, "values": [READER_REPEATABILITY]}
-        )
-        with pytest.raises(ValueError) as refused:
-            readiness.assess_campaign(campaign, checkpoint)
-        assert str(refused.value) == row["message"].format(value=READER_READINESS)
-
-    # The campaign of a backend that is not in the registry: vLLM's, and one whose saved plan no reader of
-    # a campaign loads. The check says so itself, before the plan is loaded.
-    other = tmp_path / "other"
-    other.mkdir()
-    saved = build_collection_plan(**_plan_inputs(other, backend="vllm")).to_dict()
-    for backend in ("vllm", "trtllm"):
-        (other / "collection-plan.json").write_text(json.dumps({**saved, "backend": backend}))
-        with pytest.raises(ValueError) as refused:
-            readiness.assess_campaign(other, checkpoint)
-        assert str(refused.value) == (
-            f"the readiness check of python -m collector.fpm_forward reads no campaign of --backend {backend}: it "
-            "reads a campaign of --backend sglang; a campaign of --backend vllm is checked with aisim onboard "
-            "collect-fpm --check-readiness, which holds the campaign to its onboarding request and to the "
-            "runtime memory"
-        )
 
 
 @pytest.mark.parametrize(

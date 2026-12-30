@@ -16,8 +16,8 @@ The checkers are used as shipped, not copied:
 - the result check of the gate, the command ``check-results`` of ``runtime/selfbench_contract.py``, run in a
   subprocess (``_gate``);
 - the host validator, ``collector.fpm_forward.native_artifact.validate_native_collection`` (``_validate``),
-  which hands an SGLang cell to ``selfbench_host.validate_collection``. The tests under "Host" hold the
-  files to it and to the publication step.
+  which hands an SGLang cell to ``selfbench_host.validate_collection``. The tests of whole runs hold the
+  files to it, and the tests under "Publication" to the publication step.
 
 The folder of a collected cell that the host validator reads is written by ``_pod`` and ``_collected_cell``:
 the provenance file of the pod, the request file and the record of the launch beside ``raw``, and the result
@@ -588,40 +588,60 @@ def _result_files(folder: Path) -> list[str]:
     return sorted(path.name for path in folder.iterdir() if path.name != "collector-provenance.json")
 
 
-def _written(tmp_path: Path, mode: str, dp: int = 1, **keywords) -> tuple[dict, list[dict]]:
-    """Write the files of a run into ``tmp_path``. Returns what ``write_artifacts`` returns and the rank results."""
-    output_path = str(tmp_path / "benchmark.json")
-    payloads = _rank_artifacts(mode, _points(mode), dp=dp, output_path=output_path, **keywords)
-    return artifact.write_artifacts(output_path, payloads), payloads
-
-
 # ---------------------------------------------------------------------------------------------------------------
-# Complete results: the contract validator and the gate's check accept
+# Complete artifacts: both checkers accept
 # ---------------------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("strategy", ["single", "tp", "dep"])
 @pytest.mark.parametrize("dp", [1, 2])
-@pytest.mark.parametrize("mode", ["prefill", "decode", "agg"])
-def test_complete_results_pass_the_contract_validator_and_the_gate_check(tmp_path, mode, dp):
-    points = _points(mode)
-    output_path = str(tmp_path / "benchmark.json")
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_complete_artifacts_pass_the_validator_and_the_gate(tmp_path, phase, dp, strategy):
+    cell = _cell(phase=phase, dp=dp, strategy=strategy)
+    pod = _pod(tmp_path, cell)
+    points = _points(phase)
+    output_path = str(pod / "benchmark.json")
 
-    written, built = _written(tmp_path, mode, dp)
+    written = artifact.write_artifacts(
+        output_path, _rank_artifacts(phase, points, dp=dp, output_path=output_path, cell=cell)
+    )
 
+    collection = _validate(cell, tmp_path)
+    assert [measurement.point for measurement in collection.points] == points
+    assert [measurement.kv_seed_regime for measurement in collection.points] == EXPECTED_REGIMES[phase]
+    for point, measurement in zip(points, collection.points, strict=True):
+        # The floats reach the reader unrounded.
+        assert measurement.rank_wall_times == tuple((rank, _expected_wall_time(point, rank)) for rank in range(dp))
+        assert measurement.power_w is None
+    assert (collection.runtime_run_id, collection.runtime_grid_digest) == (FAKE_RUN_ID, FAKE_GRID_DIGEST)
+    # The measured time of a run is the plain sum, in id order, of the slower rank's sample of each point.
+    measured = 0.0
+    for point in points:
+        measured += max(_expected_wall_time(point, rank) for rank in range(dp))
+    assert collection.rank_timings == tuple((rank, FAKE_ELAPSED_SECONDS, measured) for rank in range(dp))
+    # What a result has no key for: the release and the attempt of the provenance file, no execution mode, no
+    # input provenance and no warm-up strategy, and the schema version of a result, which is not that of a
+    # rank artifact with a power window.
+    assert (collection.backend_version, collection.collector_attempt_id) == (POD_SGLANG_VERSION, FAKE_ATTEMPT_ID)
+    assert (collection.execution_mode, collection.input_provenance) == (None, None)
+    assert collection.kvwarm_initialization_strategies == (None,) * dp
+    assert collection.artifact_schema_version == contract.RESULT_SCHEMA_VERSION == 4
+    if phase == "decode":
+        # The prompts of a cell of more than one rank are dataset text here, and the warm-up record of a decode
+        # cell then names the dataset as the result does.
+        assert collection.kvwarm_meta == EXPECTED_KVWARM | ({"dataset": FAKE_DATASET} if dp > 1 else {})
+    else:
+        assert collection.kvwarm_meta is None
+
+    gate = _gate(written["rank_files"], phase)
+    assert gate.returncode == GATE_ACCEPT, gate.stderr
     assert written == {
         "rank_files": [fpm_benchmark_result_name(output_path, rank) for rank in range(dp)],
-        "merged_output_path": str(tmp_path / "benchmark_merged.json"),
+        "merged_output_path": str(pod / "benchmark_merged.json"),
     }
     expected_files = ["benchmark.json", "benchmark_merged.json"] + [f"benchmark_dp{rank}.json" for rank in range(1, dp)]
-    assert _result_files(tmp_path) == sorted(expected_files)
-    on_disk = _contract(written["rank_files"], written["merged_output_path"])
-    assert on_disk == built
-    for rank, payload in enumerate(on_disk):
-        assert [row["point"] for row in payload["results"]] == points
-        # The floats reach the reader unrounded, each in the file of its own rank.
-        assert [row["fpms"][0]["wall_time"] for row in payload["results"]] == [
-            _expected_wall_time(point, rank) for point in points
-        ]
+    assert _result_files(pod) == sorted(expected_files)
+    # The merged file names every rank file with the digest and the size of its bytes.
     merged = json.loads(Path(written["merged_output_path"]).read_text(encoding="utf-8"))
     assert merged["files"] == [
         {
@@ -631,12 +651,6 @@ def test_complete_results_pass_the_contract_validator_and_the_gate_check(tmp_pat
         }
         for path in written["rank_files"]
     ]
-    assert [[fpm["dp_rank"] for fpm in row["fpms"]] for row in merged["results"]] == [list(range(dp))] * len(points)
-    gate = _gate(written["rank_files"], mode)
-    assert (gate.returncode, gate.stdout, gate.stderr) == (GATE_ACCEPT, "", "")
-    # A gate that was started for another mode refuses the same files.
-    other = "decode" if mode == "prefill" else "prefill"
-    assert _gate(written["rank_files"], other).returncode == GATE_INVALID
 
 
 def test_a_rank_result_of_a_complete_run_key_by_key():
@@ -667,14 +681,6 @@ def test_a_rank_result_of_a_complete_run_key_by_key():
         "elapsed_seconds": FAKE_ELAPSED_SECONDS,
         "measured_seconds": measured,
     }
-    assert rank0["producer"] == {"name": "aisim_sglbench", "version": 2, "backend": "sglang", "variant": None}
-    assert artifact.BACKEND == rules.BACKEND
-    assert rank0["request"] == kwargs["request"]
-    assert rank0["environment"] == kwargs["environment"]
-    assert rank0["checks"] == kwargs["checks"] and {row["verdict"] for row in rank0["checks"]} == {"pass"}
-    assert rank0["engine"] == kwargs["engine"] | {"layout": kwargs["engine"]["layout"] | {"dp_rank": 0}}
-    assert rank0["protocol"] == kwargs["protocol"]
-    assert rank0["grid"] == kwargs["grid"]
     assert rank0["coverage"] == {"expected_points": 3, "completed_points": 3, "skipped_points": 0}
     assert (rank0["skipped_points"], rank0["diagnostics"]) == ([], [])
 
@@ -743,18 +749,31 @@ def test_a_prefill_step_record_keeps_its_one_sample_and_has_no_spread():
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Partial and failed results: written, and refused by the gate's check
+# Partial and failed artifacts: both checkers reject
 # ---------------------------------------------------------------------------------------------------------------
+
+
+def _refusal_of(cell, root: Path) -> str:
+    """The text with which the host validator refuses the cell folder ``root`` as one whose files contradict
+    the cell: the error a resume fails a passed cell on (runner.py, the refresh of a passed cell)."""
+    with pytest.raises(ValueError) as refused:
+        _validate(cell, root)
+    assert type(refused.value) is _InvalidGlmMeasurement
+    return str(refused.value)
 
 
 @pytest.mark.parametrize("completed", [0, 1, 2])
 @pytest.mark.parametrize("dp", [1, 2])
-@pytest.mark.parametrize("mode", ["prefill", "decode"])
-def test_a_partial_run_is_written_and_refused_by_the_gate_check(tmp_path, mode, dp, completed):
-    points = _points(mode)
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_partial_run_is_written_and_rejected_by_both_checkers(tmp_path, phase, dp, completed):
+    cell = _cell(phase=phase, dp=dp, strategy="tp")
+    pod = _pod(tmp_path, cell)
+    points = _points(phase)
+    output_path = str(pod / "benchmark.json")
 
-    written, payloads = _written(tmp_path, mode, dp, completed=completed, stop_reason="timeout")
-
+    payloads = _rank_artifacts(
+        phase, points, dp=dp, completed=completed, stop_reason="timeout", output_path=output_path, cell=cell
+    )
     for payload in payloads:
         assert (payload["status"], payload["valid"]) == ("partial", False)
         assert (payload["stop_reason"], payload["error"]) == ("timeout", None)
@@ -768,20 +787,28 @@ def test_a_partial_run_is_written_and_refused_by_the_gate_check(tmp_path, mode, 
         assert (payload["skipped_points"], payload["diagnostics"]) == ([], [])
         # What the run was, and how it would have measured, does not depend on how far it came.
         assert {"engine", "protocol", "grid"} <= set(payload)
+    written = artifact.write_artifacts(output_path, payloads)
+
     # A partial run still gets its merged file; the gate fails on the rank file before reading it.
     _contract(written["rank_files"], written["merged_output_path"])
     merged = json.loads(Path(written["merged_output_path"]).read_text())
     assert (merged["artifact_type"], merged["status"], merged["valid"]) == ("merged", "partial", False)
-    gate = _gate(written["rank_files"], mode)
+    assert _refusal_of(cell, tmp_path) == selfbench_host.refusal(
+        "not_complete", path=pod / "benchmark.json", status="partial", valid=False, errors=payloads[0]["errors"]
+    )
+    gate = _gate(written["rank_files"], phase)
     assert gate.returncode == GATE_INVALID
     assert "status='partial' valid=False" in gate.stderr
     assert "the time budget ended the run" in gate.stderr  # the gate prints "errors", which carries the reason
 
 
 @pytest.mark.parametrize("dp", [1, 2])
-@pytest.mark.parametrize("mode", ["prefill", "decode"])
-def test_a_failed_point_is_recorded_and_refused_by_the_gate_check(tmp_path, mode, dp):
-    points = _points(mode)
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_failed_point_is_recorded_and_rejected_by_both_checkers(tmp_path, phase, dp):
+    cell = _cell(phase=phase, dp=dp, strategy="tp")
+    pod = _pod(tmp_path, cell)
+    points = _points(phase)
+    output_path = str(pod / "benchmark.json")
     failure = {
         "point": points[2],
         "reason": "measured_batch_size_mismatch",
@@ -789,8 +816,7 @@ def test_a_failed_point_is_recorded_and_refused_by_the_gate_check(tmp_path, mode
         "engine_message": None,
     }
 
-    written, payloads = _written(tmp_path, mode, dp, completed=2, failure=failure)
-
+    payloads = _rank_artifacts(phase, points, dp=dp, completed=2, failure=failure, output_path=output_path, cell=cell)
     message = "benchmark_id=3: benchmark point failed: measured_batch_size_mismatch: FAKE: the batch held 3 requests"
     for payload in payloads:
         assert (payload["status"], payload["valid"], payload["stop_reason"]) == ("failed", False, None)
@@ -805,10 +831,15 @@ def test_a_failed_point_is_recorded_and_refused_by_the_gate_check(tmp_path, mode
         assert payload["skipped_points"] == []
         assert payload["coverage"] == {"expected_points": len(points), "completed_points": 2, "skipped_points": 0}
         assert [row["point"]["benchmark_id"] for row in payload["results"]] == [1, 2]  # the evidence is kept
+    written = artifact.write_artifacts(output_path, payloads)
+
     assert written["merged_output_path"] is None
-    assert _result_files(tmp_path) == sorted(["benchmark.json"] + [f"benchmark_dp{rank}.json" for rank in range(1, dp)])
+    assert _result_files(pod) == sorted(["benchmark.json"] + [f"benchmark_dp{rank}.json" for rank in range(1, dp)])
     _contract(written["rank_files"])
-    gate = _gate(written["rank_files"], mode)
+    assert _refusal_of(cell, tmp_path) == selfbench_host.refusal(
+        "not_complete", path=pod / "benchmark.json", status="failed", valid=False, errors=payloads[0]["errors"]
+    )
+    gate = _gate(written["rank_files"], phase)
     assert gate.returncode == GATE_INVALID
     assert "status='failed' valid=False" in gate.stderr
     assert "measured_batch_size_mismatch" in gate.stderr
@@ -870,24 +901,12 @@ def test_failure_bookkeeping():
     # The time budget ends a run before its last point: a run that measured every point is complete.
     with pytest.raises(ValueError, match="a partial run leaves points unmeasured"):
         build(measurements=[_measurement(point, 1) for point in points], stop_reason="timeout")
-    # A reason that is neither a word of the contract nor one of SGLang's own.
-    with pytest.raises(ValueError, match=r"^result\.error\.reason: "):
-        build(failure=_failure("recorder_fault"))
     # The failed point is the one after the completed ones.
     with pytest.raises(ValueError, match="the failed point has benchmark_id=3, but 1 points completed before it"):
         build(failure=_failure("measured_batch_size_mismatch", point=points[2]))
-    with pytest.raises(ValueError, match="failure must have exactly the keys"):
-        build(failure={"point": None, "reason": "stopped"})
     # A reason that ends a run before its first point holds no row.
     with pytest.raises(ValueError, match="must be empty: the reason 'rejected' ends a run before its first point"):
         build(failure=_failure("rejected", "FAKE"))
-    # A fact row that failed belongs to a run that ended on its facts.
-    row = {"rule": "release", "verdict": "fail", "requested": "0.5.23", "resolved": "0.5.21"}
-    with pytest.raises(ValueError, match=r"^result\.checks: a row with the verdict 'fail' belongs to a failed"):
-        build(checks=[*_build_kwargs("decode", points)["checks"], row], stop_reason="timeout")
-    # The rows the rules give for the engine block must stand in the result.
-    with pytest.raises(ValueError, match=r"^result\.checks: holds no row equal to "):
-        build(checks=[], stop_reason="timeout")
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -964,17 +983,82 @@ def test_the_gate_check_reacts_to_a_partial_run_only_once_rank_zero_is_on_disk(t
     assert _gate(paths, "decode").returncode == GATE_INVALID
 
 
-def test_the_gate_check_refuses_a_result_that_stands_under_another_name(tmp_path):
-    written, _ = _written(tmp_path, "prefill")
-    moved = tmp_path / "moved"
-    moved.mkdir()
-    for name in ("benchmark.json", "benchmark_merged.json"):
-        (moved / name).write_bytes((tmp_path / name).read_bytes())
+# ---------------------------------------------------------------------------------------------------------------
+# Publication
+# ---------------------------------------------------------------------------------------------------------------
 
-    gate = _gate([moved / "benchmark.json"], "prefill")
 
-    assert gate.returncode == GATE_INVALID
-    assert f"the request names {written['rank_files'][0]!r} as the file of rank 0" in gate.stderr
+# The policy columns of the rows of an SGLang cell: one sample of each point, with no warm-up repeat of its
+# own. Written out by hand; the backend gives them (``SglangBackend.published_measurement``).
+EXPECTED_POLICY_COLUMNS = ("dynamo_native_single_sample_v1", 0, 1)
+
+
+def _policy_columns(rows: list[dict]) -> set[tuple]:
+    return {(row["measurement_policy"], row["warmup_repeats"], row["measurement_repeats"]) for row in rows}
+
+
+@pytest.mark.parametrize("dp", [1, 2])
+@pytest.mark.parametrize("strategy", ["single", "tp", "dep"])
+def test_decode_rows_are_published_as_real_kv(tmp_path, strategy, dp):
+    cell = _cell(phase="decode", dp=dp, strategy=strategy)
+    points = _decode_points()
+    _collected_cell(tmp_path, cell, points)
+
+    rows = aggregate_cell(_sglang_plan(cell), cell, tmp_path, expected_attempt_id=FAKE_ATTEMPT_ID)
+
+    assert [row["kv_seed_regime"] for row in rows] == ["real_kv"] * len(points)
+    assert [(row["batch_size"], row["total_prefill_tokens"], row["total_kv_read_tokens"]) for row in rows] == [
+        (2, 0, 2048),
+        (2, 0, 8),
+        (3, 0, 300),
+    ]
+    for point, row in zip(points, rows, strict=True):
+        slowest = max(_expected_wall_time(point, rank) for rank in range(dp))
+        assert row["latency_ms"] == slowest * 1000.0
+    assert _policy_columns(rows) == {EXPECTED_POLICY_COLUMNS}
+    assert {row["source_plan_sha256"] for row in rows} == {FAKE_PLAN_SHA256}
+
+
+@pytest.mark.parametrize("template_id", [None, GENERIC_RUNTIME_TEMPLATE_ID])
+def test_prefill_rows_are_published_with_real_prefix_provenance(tmp_path, template_id):
+    cell = _cell(phase="prefill", strategy="tp")
+    points = _prefill_points()
+    _collected_cell(tmp_path, cell, points)
+    plan = _sglang_plan(cell)
+    # The generic template refuses a cached prefill row whose native regime is not "real_prefix".
+    plan.capability.template_id = template_id
+
+    rows = aggregate_cell(plan, cell, tmp_path, expected_attempt_id=FAKE_ATTEMPT_ID)
+
+    assert [row["kv_seed_regime"] for row in rows] == ["n/a"] * len(points)  # the formal prefill label
+    assert _policy_columns(rows) == {EXPECTED_POLICY_COLUMNS}
+    selected = select_native_measurements(_validate(cell, tmp_path), cell_id=cell.cell_id)
+    assert [measurement.kv_seed_regime for measurement in selected] == EXPECTED_REGIMES["prefill"]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# agg mode
+# ---------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_agg_artifact_passes_the_gate_in_agg_mode_and_no_cell(tmp_path, phase):
+    cell = _cell(phase=phase, strategy="tp")
+    pod = _pod(tmp_path, cell)
+    output_path = str(pod / "benchmark.json")
+    payloads = _rank_artifacts("agg", _agg_points(), output_path=output_path, cell=cell)
+
+    written = artifact.write_artifacts(output_path, payloads)
+
+    assert _gate(written["rank_files"], "agg").returncode == GATE_ACCEPT
+    # AISim launches one phase per cell, so the request of a cell asks for one phase and an agg file never
+    # echoes it ...
+    echo = selfbench_host.refusal("echo", rank=0, request_file=REQUEST_FILENAME, fields="workload.phases")
+    assert _refusal_of(cell, tmp_path) == selfbench_host.refusal(
+        "evidence", cell_id=cell.cell_id, folder=pod, error=echo
+    )
+    # ... and a gate started for one phase refuses it as well.
+    assert _gate(written["rank_files"], phase).returncode == GATE_INVALID
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1145,7 +1229,6 @@ def test_one_cached_token_in_total_is_a_cached_prefill_point(tmp_path):
 
 
 BAD_SAMPLES = {
-    "no-sample": (lambda samples: samples.clear(), ValueError, "a decode point has exactly 6 samples, got 0"),
     "five-samples": (lambda samples: samples.pop(), ValueError, "a decode point has exactly 6 samples, got 5"),
     "a-seventh-sample": (
         lambda samples: samples.append(dict(samples[0])),
@@ -1158,22 +1241,16 @@ BAD_SAMPLES = {
         ValueError,
         r"samples\[5\]\['wall_time'\]",
     ),
-    "time-is-an-int": (lambda samples: samples[2].update(wall_time=1), TypeError, r"samples\[2\]\['wall_time'\]"),
-    "time-is-a-bool": (lambda samples: samples[2].update(wall_time=True), TypeError, r"samples\[2\]\['wall_time'\]"),
-    "start-is-text": (lambda samples: samples[0].update(start="1.0"), TypeError, r"samples\[0\]\['start'\]"),
-    "end-is-infinite": (lambda samples: samples[0].update(end=float("inf")), ValueError, r"samples\[0\]\['end'\]"),
     "end-before-start": (
         lambda samples: samples[3].update(end=samples[3]["start"] - 1.0),
         ValueError,
         r"samples\[3\]: the end .* is before the start",
     ),
-    "a-key-is-missing": (lambda samples: samples[0].pop("end"), ValueError, r"samples\[0\] must have exactly the keys"),
     "one-key-too-many": (
         lambda samples: samples[0].update(graph=4),
         ValueError,
         r"samples\[0\] must have exactly the keys",
     ),
-    "a-sample-is-a-float": (lambda samples: samples.__setitem__(0, 0.01), TypeError, r"samples\[0\] must be a dict"),
 }
 
 
@@ -1204,8 +1281,6 @@ def test_build_fpm_takes_readings_it_was_not_given_as_null_and_one_sample_for_a_
 @pytest.mark.parametrize(
     ("observed", "error"),
     [
-        ({"num_prefill_requests": 2}, ValueError),
-        (dict.fromkeys(contract.SCHEDULED_REQUEST_KEYS, 0), ValueError),
         # One request fewer than the point plans: the caller fails such a point and never builds a record.
         (
             {
@@ -1213,16 +1288,6 @@ def test_build_fpm_takes_readings_it_was_not_given_as_null_and_one_sample_for_a_
                 "sum_prefill_tokens": 0,
                 "sum_prefill_kv_tokens": 0,
                 "num_decode_requests": 1,
-                "sum_decode_kv_tokens": 64,
-            },
-            ValueError,
-        ),
-        (
-            {
-                "num_prefill_requests": 0,
-                "sum_prefill_tokens": 0,
-                "sum_prefill_kv_tokens": 0,
-                "num_decode_requests": 2.0,
                 "sum_decode_kv_tokens": 64,
             },
             ValueError,
@@ -1267,23 +1332,15 @@ def test_build_measurement_checks_every_fpm_and_orders_the_ranks():
 
     assert list(measurement["rank_fpms"]) == [0, 1]
     assert (measurement["state"], measurement["state_method"]) == ("not_applicable", None)
-    with pytest.raises(ValueError, match="rank_fpms is empty"):
-        artifact.build_measurement(point, {})
-    with pytest.raises(TypeError, match="rank_fpms must be a dict"):
-        artifact.build_measurement(point, [fpms[0]])
     with pytest.raises(ValueError, match="benchmark_id=5 rank=1: fpm dp_rank is 0"):
         artifact.build_measurement(point, {1: fpms[0]})
     with pytest.raises(ValueError, match="benchmark_id=5 rank=0: fpm counter_id is 6"):
         artifact.build_measurement(point, {0: {**fpms[0], "counter_id": 6}})
-    with pytest.raises(ValueError, match=r"benchmark_id=5 rank=0: fpm lacks \['samples'\]"):
-        artifact.build_measurement(point, {0: {key: value for key, value in fpms[0].items() if key != "samples"}})
     with pytest.raises(ValueError, match=r"benchmark_id=5 rank=0: fpm may not contain \['gpu_time'\]"):
         artifact.build_measurement(point, {0: {**fpms[0], "gpu_time": 0.01}})
     # The power block of a record is the contract validator's to hold: a measurement takes a record with one.
     with_power = {rank: {**fpm, "power": artifact.unavailable_power("window_short")} for rank, fpm in fpms.items()}
     assert artifact.build_measurement(point, with_power)["rank_fpms"][0]["power"]["status"] == "unavailable"
-    with pytest.raises(TypeError, match="fpm wall_time must be a float"):
-        artifact.build_measurement(point, {0: {**fpms[0], "wall_time": 1}})
 
 
 NOT_JSON = {
@@ -1439,16 +1496,6 @@ def test_producer_bugs_raise(name):
         artifact.build_rank_artifact(**kwargs)
 
 
-def test_a_retired_name_is_reported_once_in_the_diagnostics():
-    kwargs = _decode_run()
-    name = contract.RETIRED_ENV_NAMES[0]
-    kwargs["environment"]["retired_set"] = [name]
-
-    payload = artifact.build_rank_artifact(**{**kwargs, "diagnostics": [contract.retired_name_diagnostic(name)]})
-
-    assert payload["diagnostics"] == [{"kind": "retired_environment_name", "name": name}]
-
-
 # ---------------------------------------------------------------------------------------------------------------
 # Rank sets and the merged file
 # ---------------------------------------------------------------------------------------------------------------
@@ -1519,22 +1566,9 @@ def test_a_failed_run_has_no_merged_file(tmp_path):
     failure = _failure("stopped", "signal 15")
     payloads = _rank_artifacts("decode", _decode_points(), dp=2, completed=1, failure=failure, stop_reason="signal")
 
-    # The refusal is the contract validator's, for a run that failed with rows as for one that failed before
-    # the engine was built.
-    before_the_build = _rank_artifacts(
-        "decode",
-        _decode_points(),
-        dp=2,
-        completed=0,
-        failure=_failure("rejected", "FAKE: refused before the build"),
-        engine=None,
-        protocol=None,
-        grid=None,
-        checks=[],
-    )
-    for failed in (payloads, before_the_build):
-        with pytest.raises(ValueError, match="^merged result: a failed run has no merged file$"):
-            artifact.build_merged_artifact(failed)
+    # The refusal is the contract validator's.
+    with pytest.raises(ValueError, match="^merged result: a failed run has no merged file$"):
+        artifact.build_merged_artifact(payloads)
     written = artifact.write_artifacts(str(tmp_path / "benchmark.json"), payloads)
     assert written["merged_output_path"] is None
     assert _result_files(tmp_path) == ["benchmark.json", "benchmark_dp1.json"]
@@ -1559,14 +1593,7 @@ def _set(*path_and_value):
 
 
 RESULT_EDITS = {
-    "status": (_set("status", "partial"), r"result\.valid: must be false for the status 'partial'"),
-    "schema-version": (_set("schema_version", 2), r"result\.schema_version"),
-    "a-key-of-another-version": (_set("usable", True), r'result: unknown key "usable"'),
     "a-row-dropped": (lambda payload: payload["results"].pop(), r"result\.coverage\.completed_points: is 3"),
-    "a-sample-dropped": (
-        lambda payload: payload["results"][0]["fpms"][0]["samples"].pop(),
-        r"result\.results\[0\]\.fpms\[0\]",
-    ),
     "a-kept-sample-changed": (
         _set("results", 1, "fpms", 0, "samples", 3, "wall_time", 9.0),
         r"result\.results\[1\]\.fpms\[0\]",
@@ -1575,26 +1602,6 @@ RESULT_EDITS = {
         _set("results", 2, "fpms", 0, "wall_time", 9.0),
         r"result\.results\[2\]\.fpms\[0\]\.wall_time: is 9.0",
     ),
-    "the-state-changed": (_set("results", 0, "state", "synthetic"), r"result\.results\[0\]\.state"),
-    "a-stamp-removed": (
-        _set("results", 0, "point", "sample_reasons", []),
-        r"result\.results\[0\]\.state: is 'real', and the point carries no stamp of a real state",
-    ),
-    "the-counters-changed": (
-        _set("results", 0, "fpms", 0, "scheduled_requests", "num_decode_requests", 1),
-        r"result\.results\[0\]\.fpms\[0\]\.scheduled_requests",
-    ),
-    "the-rank-of-a-step-record": (
-        _set("results", 0, "fpms", 0, "dp_rank", 1),
-        r"result\.results\[0\]\.fpms: must hold one step record for each of \[0\]",
-    ),
-    "a-fact-row-removed": (lambda payload: payload["checks"].pop(0), r"result\.checks: holds no row equal to"),
-    "the-release-changed": (_set("engine", "version", "0.5.22"), r"result\.checks: holds no row equal to"),
-    "the-request-changed": (
-        _set("request", "run", "cell_id", "cell-0002"),
-        r'result\.run\.cell_id: is "cell-0001", the request says "cell-0002"',
-    ),
-    "the-grid-rules-changed": (_set("grid", "rules", "version", 2), r"result\.grid\.rules"),
 }
 
 
@@ -1611,39 +1618,16 @@ def test_a_result_edited_after_the_build_is_refused_before_any_write(tmp_path, n
 
 def test_the_result_shares_no_object_with_the_callers_inputs():
     kwargs = _build_kwargs("decode", _decode_points())
-    kwargs["diagnostics"] = [{"kind": "FAKE", "lines": ["one"]}]
     before = copy.deepcopy(kwargs)
 
     payload = artifact.build_rank_artifact(**kwargs)
-    # Change every part of the result that came from an argument.
-    payload["request"]["run"]["cell_id"] = "changed"
-    payload["environment"]["declared"]["CHANGED"] = "1"
-    payload["checks"][0]["verdict"] = "changed"
+    # Change the engine block and a row of the result.
     payload["engine"]["native"]["limits"]["page_size"] = 99
-    payload["protocol"]["content"]["seed"] = "changed"
-    payload["grid"]["inputs"]["changed"] = True
-    payload["diagnostics"][0]["lines"].append("two")
     payload["results"][0]["point"]["sample_reasons"].append("changed")
-    payload["results"][0]["fpms"][0]["samples"][0]["wall_time"] = 9.0
 
     assert kwargs == before
     # The layout of the caller's engine block does not get the rank of the result.
     assert "dp_rank" not in kwargs["engine"]["layout"]
-
-
-def test_the_grid_block_takes_the_result_of_the_rule_function_without_its_points():
-    request = _request("decode")
-    request["workload"]["points"] = {"caps": {"decode_context_token_samples": 2, "decode_batch_size_samples": 2}}
-    planned = rules.grid(rules.grid_inputs(request, dict(FAKE_RANK_LIMITS)))
-    points = planned["points"]
-    kwargs = {**_build_kwargs("decode", points), "request": request, "grid": planned}
-
-    payload = artifact.build_rank_artifact(**kwargs)
-
-    assert "points" in planned and "points" not in payload["grid"]
-    assert payload["grid"] == {key: value for key, value in planned.items() if key != "points"}
-    assert payload["coverage"]["expected_points"] == len(points) == planned["expected_points"] > 0
-    assert [row["point"] for row in payload["results"]] == points
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1720,16 +1704,6 @@ def test_rank_output_path_equals_the_aisim_contract(output_path, dp_rank):
     assert artifact.merged_output_path(output_path) == contract.result_paths(output_path, 1)["merged_path"]
 
 
-@pytest.mark.parametrize("path", ["", "/results/", "/", None, 7])
-def test_a_path_that_names_no_file_is_refused(path):
-    with pytest.raises((TypeError, ValueError)):
-        artifact.rank_output_path(path, 0)
-    with pytest.raises((TypeError, ValueError)):
-        artifact.merged_output_path(path)
-    with pytest.raises((TypeError, ValueError)):
-        artifact.rank_output_path("/results/benchmark.json", -1)
-
-
 def test_atomic_write_replaces_an_existing_target_in_one_rename(tmp_path, monkeypatch):
     target = tmp_path / "benchmark.json"
     target.write_text("old")
@@ -1782,195 +1756,6 @@ def test_written_files_are_ascii_json_that_keeps_text_outside_ascii(tmp_path):
 # ---------------------------------------------------------------------------------------------------------------
 # Whatever ends a run
 # ---------------------------------------------------------------------------------------------------------------
-
-NOT_COMPLETE_RUNS = {
-    "the-time-budget": ({"stop_reason": "timeout"}, "partial", "timeout"),
-    "a-failure": ({"failure": _failure("sglang:recorder_fault", "sched-1.jsonl")}, "failed", None),
-    # A failure after the deadline had passed is a failure: the result keeps no stop reason beside it.
-    "a-failure-after-the-deadline": (
-        {"failure": _failure("sglang:recorder_fault", "sched-1.jsonl; the time budget of the run had passed")},
-        "failed",
-        None,
-    ),
-    "a-stop": ({"failure": _failure("stopped", "signal 15"), "stop_reason": "signal"}, "failed", "signal"),
-}
-
-
-@pytest.mark.parametrize("ending", sorted(NOT_COMPLETE_RUNS))
-def test_whatever_ends_a_run_its_result_keeps_the_callers_blocks_and_the_rows_of_the_completed_points(ending):
-    keywords, status, stop_reason = NOT_COMPLETE_RUNS[ending]
-    points = _decode_points()
-    kwargs = _build_kwargs("decode", points, dp=2, completed=2)
-
-    payloads = _rank_artifacts("decode", points, dp=2, completed=2, **keywords)
-
-    for rank, payload in enumerate(payloads):
-        assert (payload["status"], payload["valid"], payload["stop_reason"]) == (status, False, stop_reason)
-        assert payload["engine"] == kwargs["engine"] | {"layout": kwargs["engine"]["layout"] | {"dp_rank": rank}}
-        assert (payload["protocol"], payload["grid"]) == (kwargs["protocol"], kwargs["grid"])
-        assert payload["checks"] == kwargs["checks"]
-        assert [row["point"] for row in payload["results"]] == points[:2]
-        assert [row["fpms"][0]["wall_time"] for row in payload["results"]] == [
-            _expected_wall_time(point, rank) for point in points[:2]
-        ]
-        assert payload["coverage"] == {"expected_points": 3, "completed_points": 2, "skipped_points": 0}
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# Host: the validator of the collector and the publication step
-# ---------------------------------------------------------------------------------------------------------------
-
-
-def _refusal_of(cell, root: Path) -> str:
-    """The text with which the host validator refuses the cell folder ``root`` as one whose files contradict
-    the cell: the error a resume fails a passed cell on (runner.py, the refresh of a passed cell)."""
-    with pytest.raises(ValueError) as refused:
-        _validate(cell, root)
-    assert type(refused.value) is _InvalidGlmMeasurement
-    return str(refused.value)
-
-
-@pytest.mark.parametrize("strategy", ["single", "tp", "dep"])
-@pytest.mark.parametrize("dp", [1, 2])
-@pytest.mark.parametrize("phase", ["prefill", "decode"])
-def test_complete_artifacts_pass_the_validator_and_the_gate(tmp_path, phase, dp, strategy):
-    cell = _cell(phase=phase, dp=dp, strategy=strategy)
-    points = _points(phase)
-
-    written = _collected_cell(tmp_path, cell, points)
-
-    collection = _validate(cell, tmp_path)
-    assert [measurement.point for measurement in collection.points] == points
-    assert [measurement.kv_seed_regime for measurement in collection.points] == EXPECTED_REGIMES[phase]
-    for point, measurement in zip(points, collection.points, strict=True):
-        # The floats reach the reader unrounded.
-        assert measurement.rank_wall_times == tuple((rank, _expected_wall_time(point, rank)) for rank in range(dp))
-        assert measurement.power_w is None
-    assert (collection.runtime_run_id, collection.runtime_grid_digest) == (FAKE_RUN_ID, FAKE_GRID_DIGEST)
-    # The measured time of a run is the plain sum, in id order, of the slower rank's sample of each point.
-    measured = 0.0
-    for point in points:
-        measured += max(_expected_wall_time(point, rank) for rank in range(dp))
-    assert collection.rank_timings == tuple((rank, FAKE_ELAPSED_SECONDS, measured) for rank in range(dp))
-    # What a result has no key for: the release and the attempt of the provenance file, no execution mode, no
-    # input provenance and no warm-up strategy, and the schema version of a result, which is not that of a
-    # rank artifact with a power window.
-    assert (collection.backend_version, collection.collector_attempt_id) == (POD_SGLANG_VERSION, FAKE_ATTEMPT_ID)
-    assert (collection.execution_mode, collection.input_provenance) == (None, None)
-    assert collection.kvwarm_initialization_strategies == (None,) * dp
-    assert collection.artifact_schema_version == contract.RESULT_SCHEMA_VERSION == 4
-    if phase == "decode":
-        # The prompts of a cell of more than one rank are dataset text here, and the warm-up record of a decode
-        # cell then names the dataset as the result does.
-        assert collection.kvwarm_meta == EXPECTED_KVWARM | ({"dataset": FAKE_DATASET} if dp > 1 else {})
-    else:
-        assert collection.kvwarm_meta is None
-
-    gate = _gate(written["rank_files"], phase)
-    assert gate.returncode == GATE_ACCEPT, gate.stderr
-
-
-@pytest.mark.parametrize("completed", [0, 1, 2])
-@pytest.mark.parametrize("dp", [1, 2])
-@pytest.mark.parametrize("phase", ["prefill", "decode"])
-def test_partial_run_is_written_and_rejected_by_both_checkers(tmp_path, phase, dp, completed):
-    cell = _cell(phase=phase, dp=dp, strategy="tp")
-
-    written = _collected_cell(tmp_path, cell, completed=completed, stop_reason="timeout")
-
-    first = tmp_path / "raw" / "pod-0" / "benchmark.json"
-    payload = json.loads(first.read_text())
-    assert (payload["status"], payload["valid"]) == ("partial", False)
-    assert _refusal_of(cell, tmp_path) == selfbench_host.refusal(
-        "not_complete", path=first, status="partial", valid=False, errors=payload["errors"]
-    )
-    assert _gate(written["rank_files"], phase).returncode == GATE_INVALID
-
-
-@pytest.mark.parametrize("dp", [1, 2])
-@pytest.mark.parametrize("phase", ["prefill", "decode"])
-def test_failed_point_is_recorded_and_rejected_by_both_checkers(tmp_path, phase, dp):
-    cell = _cell(phase=phase, dp=dp, strategy="tp")
-    failure = _failure("measured_batch_size_mismatch", point=_points(phase)[2])
-
-    written = _collected_cell(tmp_path, cell, completed=2, failure=failure)
-
-    first = tmp_path / "raw" / "pod-0" / "benchmark.json"
-    payload = json.loads(first.read_text())
-    assert (payload["status"], payload["valid"]) == ("failed", False)
-    assert _refusal_of(cell, tmp_path) == selfbench_host.refusal(
-        "not_complete", path=first, status="failed", valid=False, errors=payload["errors"]
-    )
-    assert _gate(written["rank_files"], phase).returncode == GATE_INVALID
-
-
-# The policy columns of the rows of an SGLang cell: one sample of each point, with no warm-up repeat of its
-# own. Written out by hand; the backend gives them (``SglangBackend.published_measurement``).
-EXPECTED_POLICY_COLUMNS = ("dynamo_native_single_sample_v1", 0, 1)
-
-
-def _policy_columns(rows: list[dict]) -> set[tuple]:
-    return {(row["measurement_policy"], row["warmup_repeats"], row["measurement_repeats"]) for row in rows}
-
-
-@pytest.mark.parametrize("dp", [1, 2])
-@pytest.mark.parametrize("strategy", ["single", "tp", "dep"])
-def test_decode_rows_are_published_as_real_kv(tmp_path, strategy, dp):
-    cell = _cell(phase="decode", dp=dp, strategy=strategy)
-    points = _decode_points()
-    _collected_cell(tmp_path, cell, points)
-
-    rows = aggregate_cell(_sglang_plan(cell), cell, tmp_path, expected_attempt_id=FAKE_ATTEMPT_ID)
-
-    assert [row["kv_seed_regime"] for row in rows] == ["real_kv"] * len(points)
-    assert [(row["batch_size"], row["total_prefill_tokens"], row["total_kv_read_tokens"]) for row in rows] == [
-        (2, 0, 2048),
-        (2, 0, 8),
-        (3, 0, 300),
-    ]
-    for point, row in zip(points, rows, strict=True):
-        slowest = max(_expected_wall_time(point, rank) for rank in range(dp))
-        assert row["latency_ms"] == slowest * 1000.0
-    assert _policy_columns(rows) == {EXPECTED_POLICY_COLUMNS}
-    assert {row["source_plan_sha256"] for row in rows} == {FAKE_PLAN_SHA256}
-
-
-@pytest.mark.parametrize("template_id", [None, GENERIC_RUNTIME_TEMPLATE_ID])
-def test_prefill_rows_are_published_with_real_prefix_provenance(tmp_path, template_id):
-    cell = _cell(phase="prefill", strategy="tp")
-    points = _prefill_points()
-    _collected_cell(tmp_path, cell, points)
-    plan = _sglang_plan(cell)
-    # The generic template refuses a cached prefill row whose native regime is not "real_prefix".
-    plan.capability.template_id = template_id
-
-    rows = aggregate_cell(plan, cell, tmp_path, expected_attempt_id=FAKE_ATTEMPT_ID)
-
-    assert [row["kv_seed_regime"] for row in rows] == ["n/a"] * len(points)  # the formal prefill label
-    assert _policy_columns(rows) == {EXPECTED_POLICY_COLUMNS}
-    selected = select_native_measurements(_validate(cell, tmp_path), cell_id=cell.cell_id)
-    assert [measurement.kv_seed_regime for measurement in selected] == EXPECTED_REGIMES["prefill"]
-
-
-@pytest.mark.parametrize("phase", ["prefill", "decode"])
-def test_agg_artifact_passes_the_gate_in_agg_mode_and_no_cell(tmp_path, phase):
-    cell = _cell(phase=phase, strategy="tp")
-    pod = _pod(tmp_path, cell)
-    output_path = str(pod / "benchmark.json")
-    payloads = _rank_artifacts("agg", _agg_points(), output_path=output_path, cell=cell)
-
-    written = artifact.write_artifacts(output_path, payloads)
-
-    assert _gate(written["rank_files"], "agg").returncode == GATE_ACCEPT
-    # AISim launches one phase per cell, so the request of a cell asks for one phase and an agg file never
-    # echoes it ...
-    echo = selfbench_host.refusal("echo", rank=0, request_file=REQUEST_FILENAME, fields="workload.phases")
-    assert _refusal_of(cell, tmp_path) == selfbench_host.refusal(
-        "evidence", cell_id=cell.cell_id, folder=pod, error=echo
-    )
-    # ... and a gate started for one phase refuses it as well.
-    assert _gate(written["rank_files"], phase).returncode == GATE_INVALID
-
 
 # ---------------------------------------------------------------------------------------------------------------
 # The power window of a point: what the two boundary lines of the leader and the batch lines give

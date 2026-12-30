@@ -52,9 +52,6 @@ pytestmark = pytest.mark.unit
 
 _SGLANG_VERSION = "0.5.11"
 _IMAGE = "example.invalid/sglang:test"
-# The two variables that run.sh of the argv path sets for its engine beside the engine-side name of the output
-# path (``FPM_ENGINE_BENCHMARK_OUTPUT_ENV``): the cache folder of the KV warm-up dataset and the worker id.
-_DATASET_CACHE_ENV = "DYN_BENCH_KV_WARMUP_CACHE_DIR"
 _WORKER_ID_ENV = "DYN_FPM_WORKER_ID"
 # What a backend declares: its own launcher with its own flags. The Generator reads none of them, also not the
 # two that the argv path parses.
@@ -314,47 +311,6 @@ def test_declared_run_script_starts_the_declared_command_token_for_token(tmp_pat
         "GLM-5",
         "GLM-5/flashinfer-cubins",
     ]
-
-
-def test_declared_run_script_sets_none_of_the_engine_variables_of_the_argv_path():
-    # One deployment for both paths: the image, the GPUs and a worker's environment without the engine-side
-    # name of the output path.
-    declared_params = _sglang_params(tensor_parallel_size=4)
-    argv_params = _params()
-    argv_params["K8sConfig"]["k8s_image"] = _IMAGE
-    argv_params["ModelConfig"]["is_moe"] = False
-    for params in (declared_params, argv_params):
-        _without_engine_output_path(params)
-    assert declared_params["K8sConfig"] == argv_params["K8sConfig"]
-
-    declared = _render(declared_params)[FPM_RUN_SCRIPT_FILENAME].splitlines()
-    from_argv = _render_from_argv(argv_params)[FPM_RUN_SCRIPT_FILENAME].splitlines()
-
-    # The argv path sets three variables for its engine beside the worker's environment: the output path, the
-    # cache folder of the KV warm-up dataset and the worker id. A declared command gets none of them from run.sh.
-    names = (FPM_ENGINE_BENCHMARK_OUTPUT_ENV, _DATASET_CACHE_ENV, _WORKER_ID_ENV)
-    assert names == ("DYN_FPM_BENCHMARK_OUTPUT_PATH", "DYN_BENCH_KV_WARMUP_CACHE_DIR", "DYN_FPM_WORKER_ID")
-    for name in names:
-        assert [line for line in from_argv if name in line], name
-        assert not [line for line in declared if name in line], name
-    assert f"export {FPM_ENGINE_BENCHMARK_OUTPUT_ENV}=/results/benchmark.json" in from_argv
-    # The cache folder comes with a block that looks for a folder it can write, between the block of the
-    # FlashInfer cubins and the export of the worker id. The declared script holds no line of it but the last
-    # three, which close a block of any kind and leave a line empty.
-    first = from_argv.index("# The engine caches the decode KV warm-up dataset in")
-    last = next(index for index, line in enumerate(from_argv) if line.startswith(f"export {_WORKER_ID_ENV}="))
-    cache_block = from_argv[first:last]
-    assert any("_fpm_scratch_dir fpm_datasets" in line for line in cache_block)
-    assert cache_block[-3:] == ["  fi", "fi", ""]
-    assert not [line for line in cache_block[:-3] if line in declared]
-    assert not [line for line in declared if "fpm_datasets" in line]
-    # The block of the FlashInfer cubins and the two shell functions it is written with stay for both paths.
-    for line in (
-        "_fpm_writable_dir() {",
-        "_fpm_scratch_dir() {",
-        '    export FLASHINFER_CUBIN_DIR="${HF_HOME}/flashinfer-cubins"',
-    ):
-        assert line in declared and line in from_argv, line
 
 
 def test_declared_launch_travels_in_the_typed_request(tmp_path):

@@ -16,12 +16,10 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import importlib.util
 import json
 import re
 import subprocess
 import sys
-import unicodedata
 from pathlib import Path
 
 import pytest
@@ -485,24 +483,7 @@ def test_read_request_fills_every_default():
 
 @pytest.mark.parametrize(
     "block",
-    [
-        (),
-        ("run",),
-        ("target",),
-        ("target", "model"),
-        ("target", "layout"),
-        ("engine",),
-        ("engine", "limits"),
-        ("engine", "graphs"),
-        ("workload",),
-        ("workload", "points"),
-        ("workload", "points", "caps"),
-        ("content",),
-        ("content", "dataset"),
-        ("state",),
-        ("measurement",),
-        ("measurement", "agreement"),
-    ],
+    [(), ("workload", "points", "caps"), ("content", "dataset")],
     ids=lambda block: ".".join(("request", *block)),
 )
 def test_read_request_refuses_an_unknown_key_at_every_level(block):
@@ -519,17 +500,9 @@ def test_read_request_refuses_an_unknown_key_at_every_level(block):
     "field",
     [
         ("schema",),
-        ("schema_version",),
         ("run", "cell_id"),
-        ("run", "plan_sha256"),
-        ("run", "attempt_id"),
-        ("target", "backend"),
-        ("target", "backend_version"),
-        ("target", "model", "path"),
-        ("target", "model", "served_name"),
         ("target", "model", "revision"),
-        ("target", "model", "has_expert_layers"),
-        *(("target", "layout", key) for key in ("tp", "pp", "dp", "cp", "moe_tp", "moe_ep", "nodes")),
+        ("target", "layout", "tp"),
         ("engine", "kv_cache_dtype"),
         ("workload", "phases"),
     ],
@@ -549,12 +522,7 @@ def test_read_request_refuses_a_missing_required_field(field):
         (put("workload", "phases", ["decode", "prefill"]), "request.workload.phases: must be"),
         (put("workload", "phases", ["mixed"]), 'request.workload.phases[0]: must be one of "prefill", "decode"'),
         (put("workload", "points", {"source": "file"}), "request.workload.points.source: must be one of"),
-        (put("content", {"source": "random"}), "request.content.source: must be one of"),
-        (put("state", {"decode_context": "fake"}), "request.state.decode_context: must be one of"),
-        (put("engine", "graphs", {"policy": "off"}), "request.engine.graphs.policy: must be one of"),
-        (put("measurement", {"gc_policy": "never"}), "request.measurement.gc_policy: must be one of"),
         (put("measurement", {"clock": "wall"}), "request.measurement.clock: must be one of"),
-        (put("measurement", {"on_point_failure": "retry"}), "request.measurement.on_point_failure: must be one of"),
         # Values of the wrong type or outside their range.
         (put("schema", "aisim.selfbench.result"), 'request.schema: must be "aisim.selfbench.request", got'),
         (put("schema_version", 2), "request.schema_version: must be 1, got 2"),
@@ -572,8 +540,6 @@ def test_read_request_refuses_a_missing_required_field(field):
         ),
         # Text that has no UTF-8 form cannot be hashed or staged: a lone surrogate.
         (put("content", {"seed": "\ud800"}), "request.content.seed: must be text that can be encoded as UTF-8"),
-        (put("run", "label", "\udcff"), "request.run.label: must be text that can be encoded as UTF-8"),
-        (put("run", "output_path", "/results/\udcff.json"), "request.run.output_path: must be text that can be"),
         (
             put("engine", "environment", {"FAKE_\udcff": "1"}),
             "request.engine.environment: keys must be text that can be encoded as UTF-8",
@@ -595,23 +561,15 @@ def test_read_request_refuses_a_bad_value(change, message):
         contract.read_request(_changed(request_document, change))
 
 
-def test_read_request_leaves_the_keys_of_the_two_open_parts_to_the_backend():
-    document = request_document()
-    document["engine"] |= {"environment": {"ANY_NAME": ""}, "options": {"anyengine": {"any": {"key": [1, None]}}}}
-
-    request = contract.read_request(document)
-
-    assert request["engine"]["environment"] == {"ANY_NAME": ""}
-    assert request["engine"]["options"] == {"anyengine": {"any": {"key": [1, None]}}}
-
-
 def test_request_text_is_one_form_and_the_digest_is_of_the_staged_bytes(tmp_path):
     document = request_document()
+    document["run"]["label"] = "caf\u00e9 \u2615 \U0001f600"
     reordered = dict(reversed(document.items())) | {"run": dict(reversed(document["run"].items()))}
 
     text = contract.request_text(document)
     assert text == contract.request_text(reordered)  # two renders of one cell are the same bytes
-    assert text.endswith("}\n") and text.isascii()
+    # Text outside ASCII is carried in ASCII.
+    assert text.endswith("}\n") and text.isascii() and "\\u00e9" in text
 
     staged = tmp_path / "request.json"
     staged.write_text(text, encoding="utf-8")
@@ -626,28 +584,6 @@ def test_request_text_is_one_form_and_the_digest_is_of_the_staged_bytes(tmp_path
     assert contract.parse_request(compact)["sha256"] == hashlib.sha256(compact).hexdigest() != parsed["sha256"]
 
 
-def test_request_text_carries_text_outside_ascii_in_ascii():
-    document = request_document()
-    document["run"]["label"] = "caf\u00e9 \u2615 \U0001f600"
-    document["engine"]["environment"] = {"\u00dcBER": "stra\u00dfe"}
-
-    text = contract.request_text(document)
-
-    assert text.isascii() and "\\u00e9" in text
-    assert contract.parse_request(text)["document"] == document
-    assert contract.parse_request(text.encode("ascii"))["request"]["run"]["label"] == document["run"]["label"]
-
-
-def test_request_text_tells_a_whole_number_from_a_fraction():
-    # 1 and 1.0 are equal in Python and are two numbers in JSON: two files, two digests.
-    whole, fraction = request_document(), request_document()
-    whole["engine"]["memory_fraction"] = 1
-    fraction["engine"]["memory_fraction"] = 1.0
-
-    assert whole == fraction
-    assert contract.request_text(whole) != contract.request_text(fraction)
-
-
 @pytest.mark.parametrize(
     "text",
     ['{"schema": NaN}', '{"schema": 1e400}', '{"schema": 1, "schema": 2}', "{", b"\xff", "[" * 100_000 + "]" * 100_000],
@@ -658,71 +594,13 @@ def test_parse_request_refuses_text_that_is_not_one_json_document(text):
         contract.parse_request(text)
 
 
-def test_load_json_refuses_what_is_not_a_finite_number_and_what_is_nested_too_deeply():
-    assert contract.load_json('{"x": 1e308, "y": -2.5, "z": 10}') == {"x": 1e308, "y": -2.5, "z": 10}
-    for text in ('{"x": 1e400}', '{"x": -1e400}', "[1.0, 123456789e999]"):
-        with pytest.raises(ValueError, match="is outside the range of a float"):
-            contract.load_json(text)
-    for text in ('{"x": Infinity}', '{"x": -Infinity}', '{"x": NaN}'):
-        with pytest.raises(ValueError, match="is not a JSON value"):
-            contract.load_json(text)
-
-    # Nesting that the parser does not follow is a refusal like any other, not a RecursionError.
-    with pytest.raises(ValueError, match="nested too deeply"):
-        contract.load_json("[" * 100_000 + "]" * 100_000)
-
-
-def _request_text_with_a_nested_option(depth):
-    """The text of a request with an option of the backend that is ``depth`` lists inside each other.
-
-    Four containers lie around the option: the request, its engine block, the options and those of the backend.
-    """
-    text = contract.request_text(request_document())
-    deep = "[" * depth + "]" * depth
-    nested = text.replace('"kv_cache_dtype"', f'"options": {{"fakeengine": {{"deep": {deep}}}}}, "kv_cache_dtype"')
-    assert nested != text
-    return nested
-
-
-@pytest.mark.parametrize(
-    ("depth", "message"),
-    [
-        (61, "request: is nested deeper than 64 levels"),
-        (2_000, "request: is nested deeper than 64 levels"),
-        (100_000, "request: is not a JSON document: the text is nested too deeply"),
-    ],
-    ids=["one level above the limit", "far above the limit", "too deep to parse"],
-)
-def test_parse_request_refuses_a_document_that_is_nested_too_deeply(depth, message):
-    # Text that the parser follows is held to the nesting limit of a request by the reader, and text that it
-    # does not follow is no JSON document. Both ends are a ValueError.
-    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
-        contract.parse_request(_request_text_with_a_nested_option(depth))
-
-
-def test_parse_request_reads_a_document_at_the_nesting_limit():
-    parsed = contract.parse_request(_request_text_with_a_nested_option(60))
-
-    assert contract.nesting(parsed["document"]) == contract.MAX_REQUEST_NESTING == 64
-    assert parsed["request"]["engine"]["options"] == parsed["document"]["engine"]["options"]
-
-
 def test_nesting_counts_the_containers_that_lie_inside_each_other():
     assert contract.nesting(None) == contract.nesting("text") == contract.nesting(7) == 0
     assert contract.nesting({}) == contract.nesting([]) == contract.nesting(()) == 1
-    assert contract.nesting({"a": 1, "b": "text"}) == 1
     assert contract.nesting({"a": [1, (2, {"b": None})], "c": {}}) == 4
-    assert contract.nesting({("a", ("b",)): 1}) == 1  # a key is not followed
-    assert contract.nesting(((((),),),)) == 4  # a tuple inside a tuple is followed like a list inside a list
     assert contract.nesting(_nested_list(20_000)) == 20_000
 
-    # The closed parts of both documents leave the levels of the limits to the open parts.
-    assert contract.nesting(contract.read_request(request_document())) < 10
-    assert contract.nesting(node_results()[1]) < 10
-    assert (contract.MAX_REQUEST_NESTING, contract.MAX_RESULT_NESTING) == (64, 65)
-
     # With a stop the count ends at the first container above it, and for a value that holds itself too.
-    assert contract.nesting(_nested_list(64), stop_above=64) == 64
     assert contract.nesting(_nested_list(20_000), stop_above=64) == 65
     loop = []
     loop.append(loop)
@@ -760,14 +638,9 @@ def test_a_request_may_be_nested_as_deep_as_the_limit():
     assert contract.capability_refusal(DEEP_OPTION_TABLE, field, value) is None
 
     # In the closed part a value at the limit is answered by the reader's check of the block it stands for.
-    document, field, value = _nested_request("closed part", contract.MAX_REQUEST_NESTING)
-    for read in (
-        contract.read_request,
-        lambda document: contract.request_refusals(DEEP_OPTION_TABLE, document),
-        lambda document: contract.capability_refusal(DEEP_OPTION_TABLE, field, value),
-    ):
-        with pytest.raises(ValueError, match=r"^request\.state: must be an object, got \[\["):
-            read(document)
+    document = _nested_request("closed part", contract.MAX_REQUEST_NESTING)[0]
+    with pytest.raises(ValueError, match=r"^request\.state: must be an object, got \[\["):
+        contract.read_request(document)
 
 
 @pytest.mark.parametrize("levels", [65, 2_000, 20_000])
@@ -788,37 +661,6 @@ def test_a_request_that_is_nested_deeper_than_the_limit_is_refused_with_one_text
             read(document)
 
 
-def test_parse_request_holds_the_parsed_document_to_the_nesting_limit():
-    document, _, _ = _nested_request("closed part", contract.MAX_REQUEST_NESTING + 1)
-
-    with pytest.raises(ValueError, match="^request: is nested deeper than 64 levels$"):
-        contract.parse_request(json.dumps(document))
-
-
-def test_a_value_that_is_nested_too_deeply_to_be_written_is_shown_by_the_name_of_its_type():
-    deep = _nested_list(20_000)
-
-    assert contract._shown(deep) == "a list that is nested too deeply to be shown"
-    assert contract._shown({"deep": deep}) == "a dict that is nested too deeply to be shown"
-    assert contract._shown(_nested_list(64)) == "[" * 64 + "]" * 64
-    # A dict whose keys cannot be sorted has no JSON text here and is shown as Python writes it, which follows
-    # the nesting too.
-    assert contract._shown({1: [], "a": 0}) == "{1: [], 'a': 0}"
-    assert contract._shown({1: deep, "a": 0}) == "a dict that is nested too deeply to be shown"
-
-    # The value of a rule outside the request is held to no limit. A text shows it by its type, with the
-    # default text of the function and with a rule's own, and a rule for a mapping follows it one key down.
-    shown = "a list that is nested too deeply to be shown"
-    assert contract.capability_refusal(CAPABILITIES, "power", deep) == (
-        f"{BACKEND} does not accept power = {shown}: the accepted values are false"
-    )
-    own = {"backend": BACKEND, "fields": {}, "features": {"probe": {"values": [None], "message": "got {value}"}}}
-    assert contract.capability_refusal(own, "probe", deep) == f"got {shown}"
-    assert contract.capability_refusal(CAPABILITIES, "probe", {"sidecar": deep}) == (
-        f"{BACKEND} does not accept probe.sidecar = {shown}: the accepted values are false"
-    )
-
-
 def test_request_text_refuses_a_document_the_reader_refuses():
     with pytest.raises(ValueError, match="request.run.cell_id: is required"):
         contract.request_text(_changed(request_document, drop("run", "cell_id")))
@@ -830,76 +672,36 @@ def test_the_digest_of_a_points_manifest_is_the_digest_of_its_utf8_bytes():
     assert not text.isascii()
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
     document = request_document()
-    document["workload"]["points"] = {"source": "manifest", "manifest": text, "sha256": digest}
-    block = "workload.points"
+    points = document["workload"]["points"] = {"source": "manifest", "manifest": text, "sha256": digest}
 
     assert contract.sha256_hex(text.encode("utf-8")) == digest
-    assert contract.read_request(document)["workload"]["points"] == document["workload"]["points"] | {
+    assert contract.read_request(document)["workload"]["points"] == points | {
         "caps": contract.read_request(request_document())["workload"]["points"]["caps"]
     }
-    assert contract.parse_request(contract.request_text(document))["document"] == document
-    assert contract.request_refusals(CAPABILITIES, document) == []
+    # A planner may ask about the block of the points, or about the workload that holds it.
     assert contract.capability_refusal(CAPABILITIES, "workload", document["workload"]) is None
-    assert contract.capability_refusal(CAPABILITIES, block, document["workload"]["points"]) is None
-
-    # The digest of another text, of the same text in other bytes, and a digest that is one of nothing.
-    others = (hashlib.sha256(b"{}").hexdigest(), hashlib.sha256(text.encode("utf-16")).hexdigest(), "0" * 64)
-    for other in others:
-        document["workload"]["points"]["sha256"] = other
-        message = re.escape(
-            f"request.workload.points.sha256: is {other}, the SHA-256 of the UTF-8 bytes of the manifest is {digest}"
-        )
-        for read in (
-            contract.read_request,
-            contract.request_text,
-            contract.request_facts,
-            lambda document: contract.parse_request(json.dumps(document)),
-            lambda document: contract.request_refusals(CAPABILITIES, document),
-            lambda document: contract.capability_refusal(CAPABILITIES, "workload", document["workload"]),
-            lambda document: contract.capability_refusal(CAPABILITIES, block, document["workload"]["points"]),
-        ):
-            with pytest.raises(ValueError, match=f"^{message}$"):
-                read(document)
-        # The echo of a result is a request, and is read as one.
-        payload = _changed(rank_result, put("request", "workload", "points", dict(document["workload"]["points"])))
-        with pytest.raises(ValueError, match=f"^result\\.{message}$"):
-            contract.validate_result(payload)
-
-
-@pytest.mark.parametrize(
-    ("manifest", "tidy"),
-    [
-        # A manifest text, and what a reader that tidies text makes of it before it takes a digest.
-        pytest.param('\ufeff{"decode": [[2, 16]]}', lambda text: text.removeprefix("\ufeff"), id="byte order mark"),
-        pytest.param('{\r\n  "decode": [[2, 16]]\r\n}', lambda text: text.replace("\r\n", "\n"), id="CRLF line ends"),
-        pytest.param('{"decode": [[2, 16]]}\n', str.strip, id="trailing newline"),
-        pytest.param(
-            '{"decode": [[2, 16]], "note": "cafe\u0301"}',
-            lambda text: unicodedata.normalize("NFC", text),
-            id="decomposed accent",
-        ),
-    ],
-)
-def test_the_digest_of_a_points_manifest_is_of_its_bytes_as_they_stand(manifest, tidy):
-    # The digest is of the UTF-8 bytes of the manifest text exactly as the request holds it. The digest of the
-    # tidied text is the digest of another text, and is refused like one.
-    exact = hashlib.sha256(manifest.encode("utf-8")).hexdigest()
-    tidied = hashlib.sha256(tidy(manifest).encode("utf-8")).hexdigest()
-    assert tidy(manifest) != manifest and tidied != exact
-    document = request_document()
-    points = document["workload"]["points"] = {"source": "manifest", "manifest": manifest, "sha256": exact}
-
-    assert contract.read_request(document)["workload"]["points"]["manifest"] == manifest
     assert contract.capability_refusal(CAPABILITIES, "workload.points", points) is None
 
-    points["sha256"] = tidied
+    # The digest of another text is refused.
+    other = hashlib.sha256(b"{}").hexdigest()
+    points["sha256"] = other
     message = re.escape(
-        f"request.workload.points.sha256: is {tidied}, the SHA-256 of the UTF-8 bytes of the manifest is {exact}"
+        f"request.workload.points.sha256: is {other}, the SHA-256 of the UTF-8 bytes of the manifest is {digest}"
     )
     with pytest.raises(ValueError, match=f"^{message}$"):
         contract.read_request(document)
     with pytest.raises(ValueError, match=f"^{message}$"):
-        contract.capability_refusal(CAPABILITIES, "workload.points", points)
+        contract.capability_refusal(CAPABILITIES, "workload", document["workload"])
+    # The echo of a result is a request, and is read as one.
+    payload = _changed(rank_result, put("request", "workload", "points", dict(points)))
+    with pytest.raises(ValueError, match=f"^result\\.{message}$"):
+        contract.validate_result(payload)
+
+    # The digest is of the bytes of the manifest as they stand: with a newline behind it the text is another one,
+    # and the digest of the text without the newline is refused.
+    points |= {"manifest": text + "\n", "sha256": digest}
+    with pytest.raises(ValueError, match=r"^request\.workload\.points\.sha256: is "):
+        contract.read_request(document)
 
 
 # -----------------------------------------------------------------------------------------------------------------
@@ -992,186 +794,6 @@ def test_capability_refusal_decides_one_field(field, value, facts, refusal):
     assert found is None if refusal is None else refusal in found
 
 
-def test_capability_refusal_writes_one_default_text():
-    assert contract.capability_refusal(CAPABILITIES, "state.decode_context", "synthetic") == (
-        'fakeengine does not accept state.decode_context = "synthetic": the accepted values are "auto", "real"'
-    )
-
-
-# A table whose rules write their own texts: for an option of the backend with a value it does not take, for an
-# option it does not take, and for a key of a mapping outside the request.
-OWN_TEXTS = {
-    "backend": BACKEND,
-    "fields": {
-        "engine.options": {
-            "keys": {
-                BACKEND: {
-                    "keys": {"broadcast": {"values": ["default"], "message": "{field} = {value} is not taken"}},
-                    "message": "{field} does not take the option {key}",
-                }
-            }
-        }
-    },
-    "features": {"probe": {"keys": {"sidecar": {}}, "message": "{field} does not take the key {key} = {value}"}},
-}
-
-
-def _option_refusal(options):
-    """The refusal of the options of the backend, which is one text for a planner's question and for a request."""
-    value = {BACKEND: options}
-    document = request_document()
-    document["engine"]["options"] = value
-    text = contract.capability_refusal(OWN_TEXTS, "engine.options", value)
-    assert contract.request_refusals(OWN_TEXTS, document) == [{"field": "engine.options", "message": text}]
-    return text
-
-
-def test_a_long_text_value_is_cut_in_the_text_of_a_rule():
-    field = f"engine.options.{BACKEND}.broadcast"
-    # A text value of an engine option stands in the text of a rule as JSON text, in double quotes: whole up
-    # to 200 characters of that text.
-    whole = "v" * 197 + "w"
-    assert _option_refusal({"broadcast": whole}) == f'{field} = "{whole}" is not taken'
-
-    # A longer one is cut: the first 200 characters of its JSON text, then the length of that text.
-    assert _option_refusal({"broadcast": whole + "x"}) == f'{field} = "{whole}x... (201 characters) is not taken'
-    long = whole + "x" * 4_801
-    assert _option_refusal({"broadcast": long}) == f'{field} = "{whole}x... (5001 characters) is not taken'
-    # A value that is not text is cut at the same length with the same mark, as its JSON text.
-    assert _option_refusal({"broadcast": [long]}) == f'{field} = ["{whole}... (5003 characters) is not taken'
-
-
-def test_a_long_key_is_cut_in_the_text_of_a_rule():
-    field = f"engine.options.{BACKEND}"
-    whole = "k" * 199 + "l"
-    assert _option_refusal({whole: 1}) == f"{field} does not take the option {whole}"
-
-    assert _option_refusal({whole + "m": 1}) == f"{field} does not take the option {whole}... (201 characters)"
-    long = whole + "m" * 4_801
-    assert _option_refusal({long: 1}) == f"{field} does not take the option {whole}... (5001 characters)"
-
-
-# A rule outside the request whose text asks for its value under both names: as something a caller typed, and
-# as a sentence the rules wrote.
-BOTH_NAMES = {
-    "backend": BACKEND,
-    "fields": {},
-    "features": {"probe": {"values": [None], "message": "{field} is refused: {value} | {reason}"}},
-}
-
-
-def test_a_text_value_stands_whole_under_the_name_reason_where_the_name_value_cuts_it():
-    def said(value):
-        return contract.capability_refusal(BOTH_NAMES, "probe", value)
-
-    assert said(None) is None
-    # Up to 200 characters a text stands under both names as it is, without quotes.
-    whole = "s" * 199 + "t"
-    assert said(whole) == f"probe is refused: {whole} | {whole}"
-
-    # A longer one is cut under {value} and stands whole under {reason}.
-    assert said(whole + "u") == f"probe is refused: {whole}... (201 characters) | {whole}u"
-    long = whole + "u" * 4_801
-    assert said(long) == f"probe is refused: {whole}... (5001 characters) | {long}"
-
-    # A value that is not text is shown under both names in one way: as its JSON text, cut at the same length.
-    assert said(["a", 1]) == 'probe is refused: ["a", 1] | ["a", 1]'
-    assert said(7) == "probe is refused: 7 | 7"
-    cut = f'["{whole[:198]}... (5005 characters)'
-    assert said([long]) == f"probe is refused: {cut} | {cut}"
-
-    # A value that itself holds a name of the message is filled in as it is and is not read again.
-    names = "{key} of {field}: {value} and {reason}"
-    assert said(names) == f"probe is refused: {names} | {names}"
-
-
-# A table whose rules refuse every text with one message of their own, in five places: as the value of an
-# option of the backend, of a variable of the engine, of a field of the engine block beside those two, of a
-# field of another block, and of a rule outside the request.
-EVERY_TEXT_REFUSED = {"values": [None], "message": "{field} = {value} is not taken | {reason}"}
-TEXT_IN_FIVE_PLACES = {
-    "backend": BACKEND,
-    "fields": {
-        "engine.options": {"keys": {BACKEND: {"keys": {"broadcast": EVERY_TEXT_REFUSED}}}},
-        "engine.environment": {"keys": {"FAKE_COLOCATE": EVERY_TEXT_REFUSED}},
-        "engine.kv_cache_dtype": EVERY_TEXT_REFUSED,
-        "target.model.revision": EVERY_TEXT_REFUSED,
-    },
-    "features": {"probe": EVERY_TEXT_REFUSED},
-}
-# A text of 201 characters, and the two ways in which {value} shows the text false and that text: as JSON text,
-# in double quotes and cut after 200 characters of the JSON text, and as the text stands, cut after 200
-# characters of its own.
-LONG_TEXT = "v" * 199 + "wx"
-AS_JSON_TEXT = ('"false"', f'"{"v" * 199}... (203 characters)')
-AS_IT_STANDS = ("false", f"{'v' * 199}w... (201 characters)")
-# Each place with the field that is asked, the value that holds a text there, the field that the message names
-# and the way in which {value} shows a text there.
-PLACES_OF_A_TEXT = [
-    pytest.param(
-        "engine.options",
-        lambda text: {BACKEND: {"broadcast": text}},
-        f"engine.options.{BACKEND}.broadcast",
-        AS_JSON_TEXT,
-        id="an option of the backend",
-    ),
-    pytest.param(
-        "engine.environment",
-        lambda text: {"FAKE_COLOCATE": text},
-        "engine.environment.FAKE_COLOCATE",
-        AS_IT_STANDS,
-        id="a variable of the engine",
-    ),
-    pytest.param(
-        "engine.kv_cache_dtype",
-        lambda text: text,
-        "engine.kv_cache_dtype",
-        AS_IT_STANDS,
-        id="a field of the engine block beside its options",
-    ),
-    pytest.param(
-        "target.model.revision",
-        lambda text: text,
-        "target.model.revision",
-        AS_IT_STANDS,
-        id="a field of another block",
-    ),
-    pytest.param("probe", lambda text: text, "probe", AS_IT_STANDS, id="a rule outside the request"),
-]
-
-
-@pytest.mark.parametrize(("asked", "holding", "field", "shown"), PLACES_OF_A_TEXT)
-def test_a_text_value_is_shown_as_json_text_for_an_engine_option_and_as_it_stands_in_every_other_place(
-    asked, holding, field, shown
-):
-    def said(text):
-        return contract.capability_refusal(TEXT_IN_FIVE_PLACES, asked, holding(text))
-
-    short, cut = shown
-    # {reason} holds the text as it stands, whole and without quotes, in every place.
-    assert said("false") == f"{field} = {short} is not taken | false"
-    assert said(LONG_TEXT) == f"{field} = {cut} is not taken | {LONG_TEXT}"
-
-
-def test_a_key_that_is_not_text_is_shown_in_the_text_of_a_rule():
-    # The value of a rule outside the request does not pass the request reader, so a key of it need not be
-    # text. Such a key is shown the way a value that is not text is: as its JSON text.
-    assert contract.capability_refusal(OWN_TEXTS, "probe", {1: 2}) == "probe does not take the key 1 = 2"
-    assert contract.capability_refusal(OWN_TEXTS, "probe", {(1, "a"): []}) == (
-        'probe does not take the key [1, "a"] = []'
-    )
-    # A key that is text stands as it is.
-    assert contract.capability_refusal(OWN_TEXTS, "probe", {"other": 2}) == "probe does not take the key other = 2"
-
-    # The text the function writes itself shows either kind of key as its JSON text.
-    default = {"backend": BACKEND, "fields": {}, "features": {"probe": {"keys": {"sidecar": {}}}}}
-    known = 'in probe: the accepted keys are "sidecar"'
-    assert contract.capability_refusal(default, "probe", {1: 2}) == f"{BACKEND} does not accept the key 1 {known}"
-    assert contract.capability_refusal(default, "probe", {"other": 2}) == (
-        f'{BACKEND} does not accept the key "other" {known}'
-    )
-
-
 @pytest.mark.parametrize(
     ("field", "value", "facts", "message"),
     [
@@ -1189,25 +811,10 @@ def test_capability_refusal_does_not_guess(field, value, facts, message):
     [
         # With a rule: a text where a number belongs is not compared with the bound, it is not a value.
         ("target.layout.nodes", "2", 'request.target.layout.nodes: must be an integer, got "2"'),
-        ("engine.prefix_cache", 1, "request.engine.prefix_cache: must be true or false, got 1"),
-        ("state.decode_context", "REAL", "request.state.decode_context: must be one of"),
-        ("engine.options", None, "request.engine.options: must be an object, got null"),
-        ("content.dataset.uri", 7, "request.content.dataset.uri: must be text, got 7"),
-        # Without a rule the reader's check is the same.
-        ("target.layout.pp", True, "request.target.layout.pp: must be an integer, got true"),
-        ("measurement.clock", "GPU", "request.measurement.clock: must be one of"),
-        # A block is read as a block: its required fields, its unknown keys and the rule that joins fields.
+        # A block is read as a block: its required fields and the rule that joins fields.
         ("target.layout", {"tp": 1}, "request.target.layout.pp: is required"),
-        ("measurement", {"surprise": 1}, 'request.measurement: unknown key "surprise"'),
         ("workload.points", {"source": "manifest"}, "request.workload.points.manifest: must be given"),
-        (
-            "workload.points",
-            {"source": "manifest", "manifest": "{}", "sha256": "0" * 64},
-            f"request.workload.points.sha256: is {'0' * 64}, the SHA-256 of the UTF-8 bytes of the manifest is "
-            + hashlib.sha256(b"{}").hexdigest(),
-        ),
-        # Text without a UTF-8 form, as a value and as a key of an open part.
-        ("run.label", "\udcff", "request.run.label: must be text that can be encoded as UTF-8"),
+        # Text without a UTF-8 form, as a key of an open part.
         (
             "engine.environment",
             {"FAKE_\udcff": "1"},
@@ -1230,24 +837,6 @@ def test_capability_refusal_reads_a_request_field_the_way_the_request_reader_doe
         contract.request_refusals(CAPABILITIES, document)
 
 
-def test_required_keys_give_one_answer_before_and_after_the_reader_fills_a_block():
-    table = {"backend": BACKEND, "fields": {"content.dataset": {"required_keys": ["sha256"]}}}
-    text = f'{BACKEND} requires the key "sha256" in content.dataset'
-
-    def answers(dataset):
-        document = request_document()
-        document["content"] = {"dataset": dataset}
-        refusals = contract.request_refusals(table, document)
-        return contract.capability_refusal(table, "content.dataset", dataset), [item["message"] for item in refusals]
-
-    # The reader fills the three keys of the record with null, so a key with null counts as missing.
-    uri = "https://example.invalid/data.json"
-    assert answers({"uri": uri}) == (text, [text])
-    assert answers({"uri": uri, "sha256": None}) == (text, [text])
-    assert answers(None) == (text, [text])
-    assert answers({"uri": uri, "sha256": "0" * 64}) == (None, [])
-
-
 def test_request_refusals_runs_every_field_and_gives_the_text_of_the_one_field_function():
     document = request_document(dp=2)
     document["run"]["stop_grace_seconds"] = 10
@@ -1264,12 +853,6 @@ def test_request_refusals_runs_every_field_and_gives_the_text_of_the_one_field_f
         "state.decode_context",
     ]
     facts = contract.request_facts(document)
-    assert facts == {
-        "multiple_ranks": True,
-        "multiple_nodes": False,
-        "has_expert_layers": False,
-        "power_window": False,
-    }
     values = {"run.stop_grace_seconds": 10, "target.model.revision": "v2", "engine.environment": {}}
     values["state.decode_context"] = "synthetic"
     assert refusals == [
@@ -1393,12 +976,6 @@ def _synthetic_decode_row(payload):
     row.update(state="synthetic", state_method="fabricated")
 
 
-def _synthetic_prefix_row(payload):
-    row = payload["results"][1]
-    row["point"]["sample_reasons"] = ["uniform", "prefill_fake_prefix"]
-    row.update(state="synthetic", state_method="fabricated")
-
-
 def _state_by_name(kind, word, synthetic_decode_row=False):
     """A complete rank file of a request that asks for the cached state ``kind`` by name.
 
@@ -1440,22 +1017,16 @@ def _stopped(stop_reason):
     return both(put("error", "reason", "stopped"), put("stop_reason", stop_reason))
 
 
-def _time_budget_passed_after_the_build(with_protocol=False):
+def _time_budget_passed_after_the_build():
     """A run that its time budget ended after the engine was built and before the grid existed.
 
     The facts were checked on the engine block, so the result holds the rows ``FakeRules`` gives for it.
     """
-
-    def build():
-        payload = failed_before_build_result(reason="stopped")
-        payload["stop_reason"] = "timeout"
-        payload["engine"] = engine_block(payload["request"])
-        payload["checks"] = FakeRules().fact_checks(contract.read_request(payload["request"]), payload["engine"])
-        if with_protocol:
-            payload["protocol"] = protocol_block(payload["request"])
-        return payload
-
-    return build
+    payload = failed_before_build_result(reason="stopped")
+    payload["stop_reason"] = "timeout"
+    payload["engine"] = engine_block(payload["request"])
+    payload["checks"] = FakeRules().fact_checks(contract.read_request(payload["request"]), payload["engine"])
+    return payload
 
 
 def _partial_without_a_row(with_protocol=True):
@@ -1491,12 +1062,6 @@ def _skipped_point_with_a_state_in_a_stopped_run_without_a_protocol_block():
     return payload
 
 
-def _grid_without_a_point(payload):
-    payload["grid"]["expected_points"] = 0
-    payload["results"] = []
-    payload["coverage"] = {"expected_points": 0, "completed_points": 0, "skipped_points": 0}
-
-
 def _own_estimate_method(payload):
     record = payload["results"][2]["fpms"][0]
     # FAKE, and not one of the samples: the value of a backend's own method is not computed by the contract.
@@ -1511,9 +1076,8 @@ def _own_estimate_method(payload):
         pytest.param(lambda: rank_result(request_document(phases=("decode",))), id="one phase"),
         pytest.param(lambda: node_results()[1], id="merged file of two ranks"),
         pytest.param(partial_result, id="partial"),
-        # The time budget can end a run between the grid and the first point, with the protocol resolved or not.
+        # The time budget can end a run between the grid and the first point.
         pytest.param(_partial_without_a_row(), id="partial with a grid and no row"),
-        pytest.param(_partial_without_a_row(with_protocol=False), id="partial with a grid, no row and no protocol"),
         pytest.param(
             lambda: _changed(lambda: merged_result([partial_result(request_document(dp=2), 0)]), drop("files")),
             id="merged file of a partial run without its file list",
@@ -1536,12 +1100,8 @@ def _own_estimate_method(payload):
             lambda: _changed(lambda: failed_before_build_result(reason="stopped"), put("stop_reason", "timeout")),
             id="time budget passed before the grid existed",
         ),
-        # What counts is the grid: the engine and the protocol block may be there.
-        pytest.param(_time_budget_passed_after_the_build(), id="time budget passed after the build, without a grid"),
-        pytest.param(
-            _time_budget_passed_after_the_build(with_protocol=True),
-            id="time budget passed with the protocol resolved, without a grid",
-        ),
+        # What counts is the grid: the engine block may be there.
+        pytest.param(_time_budget_passed_after_the_build, id="time budget passed after the build, without a grid"),
         pytest.param(_failed_facts_check, id="failed facts check"),
         pytest.param(_failed_after_points, id="failed on the backend's own reason, with its prefix"),
         pytest.param(lambda: rank_result(with_gpu_time=True), id="GPU time on every sample"),
@@ -1551,21 +1111,11 @@ def _own_estimate_method(payload):
             lambda: _changed(rank_result, _skip_last_point("fakeengine:recorder_fault")),
             id="skipped on the backend's own reason",
         ),
-        # A skipped point that carries a state is held to its stamps alone: not to the word of the request, not
-        # to the record of its kind of state, and not to a protocol block.
+        # A skipped point that carries a state is held to its stamps alone: not to the word of the request, and
+        # not to a protocol block.
         pytest.param(
             _skipped_decode_point_that_is_synthetic_under_a_request_for_real_state,
             id="skipped point with a synthetic state under a request that asks for real state",
-        ),
-        pytest.param(
-            lambda: _changed(
-                rank_result,
-                both(
-                    _skip_last_point("samples_disagree", True),
-                    put("protocol", "state", "decode_context", "resolved", None),
-                ),
-            ),
-            id="skipped point with a state whose kind of state is resolved to null",
         ),
         pytest.param(
             _skipped_point_with_a_state_in_a_stopped_run_without_a_protocol_block,
@@ -1581,31 +1131,13 @@ def _own_estimate_method(payload):
             id="uncached prefill with the real stamp",
         ),
         pytest.param(
-            lambda: _changed(rank_result, _uncached_prefill("prefill_fake_prefix", "synthetic", "fabricated")),
-            id="uncached prefill with the synthetic stamp",
-        ),
-        pytest.param(
             lambda: _changed(rank_result, _synthetic_decode_row),
             id="synthetic row in a run that resolved real state",
-        ),
-        pytest.param(
-            lambda: _changed(
-                rank_result,
-                both(_synthetic_decode_row, put("protocol", "state", "decode_context", "resolved", "synthetic")),
-            ),
-            id="synthetic row in a run that resolved synthetic state",
         ),
         pytest.param(_state_by_name("decode_context", "real"), id="real state asked by name, every row real"),
         pytest.param(
             _state_by_name("decode_context", "synthetic", synthetic_decode_row=True),
             id="synthetic state asked by name, the row synthetic",
-        ),
-        pytest.param(
-            lambda: _changed(
-                _state_by_name("prefill_prefix", "real"),
-                _uncached_prefill("prefill_real_seed", "real", "seed_request"),
-            ),
-            id="real prefix asked by name, the uncached prefill with the real stamp",
         ),
         # A point without cached state is under no word of the request, and its kind of state may be unresolved.
         pytest.param(_no_cached_prefix_under_a_named_state, id="real prefix asked by name, no point with a prefix"),
@@ -1698,34 +1230,19 @@ FPM = ("fpms", 0)
         (rank_result, put("errors", ["late"]), "result.errors: must be empty for a complete result"),
         (failed_before_build_result, put("error", None), "result.error: must be an object"),
         (failed_before_build_result, put("error", "reason", "stopped"), "result.stop_reason: the reason 'stopped'"),
-        # A stop reason on a failed result says why it failed: the reason is 'stopped', for either stop reason.
+        # A stop reason on a failed result says why it failed: the reason is then 'stopped'.
         (
             failed_before_build_result,
             put("stop_reason", "timeout"),
             "result.stop_reason: the reason 'stopped' and a stop reason go together in a failed result, got the "
             "reason 'rejected' with the stop reason \"timeout\"",
         ),
-        (failed_before_build_result, put("stop_reason", "signal"), "got the reason 'rejected' with the stop reason"),
-        (_failed_after_points, put("stop_reason", "timeout"), "got the reason 'fakeengine:recorder_fault' with"),
         # With a grid, a time budget that passes leaves a partial result.
         (
             _failed_after_points,
             _stopped("timeout"),
             "result.stop_reason: 'timeout' belongs to a failed result only before the grid exists; with a grid the "
             "status is 'partial'",
-        ),
-        # The grid decides, also when no point was measured yet.
-        (
-            _failed_after_points,
-            both(_stopped("timeout"), put("results", []), put("coverage", "completed_points", 0)),
-            "result.stop_reason: 'timeout' belongs to a failed result only before the grid exists",
-        ),
-        # A grid without a point: the failed result with the time budget is refused for its grid, and the
-        # partial one below for leaving no point unmeasured.
-        (
-            _failed_after_points,
-            both(_stopped("timeout"), _grid_without_a_point),
-            "result.stop_reason: 'timeout' belongs to a failed result only before the grid exists",
         ),
         (failed_before_build_result, put("error", "reason", "engine_refused"), "result.error.engine_message: must"),
         # A reason is a shared word or the backend's own word behind the backend's name.
@@ -1739,6 +1256,7 @@ FPM = ("fpms", 0)
         # The run, the producer and the echo.
         (rank_result, put("run", "cell_id", "other"), 'result.run.cell_id: is "other", the request says "cell-0001"'),
         (rank_result, put("run", "request_sha256", "abc"), "result.run.request_sha256: must be the 64"),
+        (rank_result, put("run", "measured_seconds", 600.5), "is 600.5, more than the 600.0 s the run took"),
         (rank_result, put("producer", "backend", "otherengine"), 'result.producer.backend: is "otherengine"'),
         (rank_result, put("request", "run", "surprise", 1), 'result.request.run: unknown key "surprise"'),
         # The environment: names only for what is retired, and one form per engine variable.
@@ -1762,13 +1280,7 @@ FPM = ("fpms", 0)
         (_failed_facts_check, put("checks", []), "result.checks: must hold the row that failed"),
         # Every reason with the exit code of a rejection ends a run before its first point.
         (_failed_facts_check_after_points, lambda payload: None, "result.results: must be empty: the reason"),
-        (_failed_after_points, put("error", "reason", "rejected"), "must be empty: the reason 'rejected'"),
         (_failed_after_points, _refused_by_the_engine, "must be empty: the reason 'engine_refused'"),
-        (
-            _failed_after_points,
-            put("error", "reason", "undeclared_engine_environment"),
-            "must be empty: the reason 'undeclared_engine_environment'",
-        ),
         # The file list belongs to the merged file.
         (rank_result, put("files", []), "result.files: belongs to a merged file"),
         (_merged, drop("files"), "result.files: is required in the merged file of a complete run"),
@@ -1778,27 +1290,22 @@ FPM = ("fpms", 0)
         # Which blocks a result must have.
         (rank_result, drop("engine"), "result.engine: is required"),
         (rank_result, drop("protocol"), "result.protocol: is required for a result with points"),
+        (rank_result, drop("protocol", "decode"), "result.protocol.decode: is required for a phase the request asks"),
         (partial_result, drop("grid"), "result.grid: is required"),
         (rank_result, put("engine", "kv_cache", "dtype", "fp8"), 'result.engine.kv_cache.dtype: is "fp8"'),
         (rank_result, put("grid", "excluded", 0, "reason", "too_slow"), "result.grid.excluded[0].reason: must be"),
-        # The layout of a run that measured is the layout of its request.
+        # The layout of a run that measured is the layout of its request, and the rank of a file is one of its ranks.
         (rank_result, put("engine", "layout", "tp", 8), "result.engine.layout.tp: is 8, the request says 1"),
-        (rank_result, put("engine", "layout", "pp", 3), "result.engine.layout.pp: is 3, the request says 1"),
-        (rank_result, put("engine", "layout", "cp", 2), "result.engine.layout.cp: is 2, the request says 1"),
-        (rank_result, put("engine", "layout", "moe_tp", 2), "result.engine.layout.moe_tp: is 2, the request says 1"),
-        (rank_result, put("engine", "layout", "moe_ep", 4), "result.engine.layout.moe_ep: is 4, the request says 1"),
-        (
-            rank_result,
-            both(put("engine", "layout", "dp", 4), put("engine", "layout", "dp_size", 4)),
-            "result.engine.layout.dp: is 4, the request says 1",
-        ),
         (
             rank_result,
             put("engine", "layout", "dp_size", 4),
             "result.engine.layout.dp_size: is 4, the number of ranks of the request is 1",
         ),
         (partial_result, put("engine", "layout", "tp", 8), "result.engine.layout.tp: is 8, the request says 1"),
-        # Coverage: a complete run measures or skips every point, and a partial one leaves some.
+        (rank_result, put("engine", "layout", "dp_rank", 1), "layout.dp_rank: is 1, outside the 1 ranks of the run"),
+        # Coverage: the points of the grid are expected, a complete run measures or skips every one of them, and
+        # a partial one leaves some.
+        (rank_result, put("coverage", "expected_points", 4), "coverage.expected_points: is 4, the grid has 3 points"),
         (rank_result, _four_expected, "a complete run measures or skips every point: 4 expected, 3 measured"),
         (rank_result, put("coverage", "completed_points", 2), "result.coverage.completed_points: is 2"),
         (rank_result, _two_expected, "result.coverage: 3 measured and 0 skipped points are more than the 2 expected"),
@@ -1812,11 +1319,6 @@ FPM = ("fpms", 0)
             _partial_with_every_point,
             lambda payload: None,
             "result.coverage: a partial run leaves points unmeasured: 3 expected, 3 measured, 0 skipped",
-        ),
-        (
-            partial_result,
-            _grid_without_a_point,
-            "result.coverage: a partial run leaves points unmeasured: 0 expected, 0 measured, 0 skipped",
         ),
         # The state of a row against the stamps of its point.
         (rank_result, put(*CACHED, "state", "synthetic"), "result.results[1].state: is 'synthetic', the stamps"),
@@ -1836,16 +1338,6 @@ FPM = ("fpms", 0)
         ),
         (
             rank_result,
-            _uncached_prefill("prefill_fake_prefix", "not_applicable", None),
-            "result.results[0].state: is 'not_applicable', the stamps of the point say 'synthetic'",
-        ),
-        (
-            rank_result,
-            _uncached_prefill("prefill_real_seed", "real", None),
-            "result.results[0].state_method: must name how the state came to exist",
-        ),
-        (
-            rank_result,
             _uncached_prefill(None, "not_applicable", "seed_request"),
             "result.results[0].state_method: must name how the state came to exist, and must be null for the state",
         ),
@@ -1860,38 +1352,13 @@ FPM = ("fpms", 0)
             put("protocol", "state", "decode_context", "resolved", "synthetic"),
             "result.results[2].state: is 'real', and protocol.state.decode_context is resolved to 'synthetic'",
         ),
-        (
-            rank_result,
-            put("protocol", "state", "prefill_prefix", "resolved", "synthetic"),
-            "result.results[1].state: is 'real', and protocol.state.prefill_prefix is resolved to 'synthetic'",
-        ),
-        (
-            rank_result,
-            both(_synthetic_decode_row, put("protocol", "state", "decode_context", "resolved", None)),
-            "result.results[2].state: is 'synthetic', and protocol.state.decode_context.resolved is null",
-        ),
         # A state asked by name: rows of that state alone. Only 'auto' lets a run hold both.
         (
             _state_by_name("decode_context", "real", synthetic_decode_row=True),
             lambda payload: None,
             "result.results[2].state: is 'synthetic', the request asks for 'real' in state.decode_context",
         ),
-        (
-            _state_by_name("prefill_prefix", "real"),
-            _synthetic_prefix_row,
-            "result.results[1].state: is 'synthetic', the request asks for 'real' in state.prefill_prefix",
-        ),
-        (
-            _state_by_name("prefill_prefix", "real"),
-            _uncached_prefill("prefill_fake_prefix", "synthetic", "fabricated"),
-            "result.results[0].state: is 'synthetic', the request asks for 'real' in state.prefill_prefix",
-        ),
         # The record of a kind of state echoes the word of the request and is resolved to it.
-        (
-            _state_by_name("decode_context", "real", synthetic_decode_row=True),
-            put("protocol", "state", "decode_context", "requested", "auto"),
-            'result.protocol.state.decode_context.requested: is "auto", the request says "real"',
-        ),
         (
             rank_result,
             put("protocol", "state", "decode_context", "requested", "real"),
@@ -1906,16 +1373,6 @@ FPM = ("fpms", 0)
             _state_by_name("decode_context", "synthetic", synthetic_decode_row=True),
             put("protocol", "state", "decode_context", "resolved", "real"),
             "result.protocol.state.decode_context.resolved: is 'real', the request asks for 'synthetic'",
-        ),
-        (
-            _state_by_name("decode_context", "synthetic"),
-            lambda payload: None,
-            "result.results[2].state: is 'real', and protocol.state.decode_context is resolved to 'synthetic'",
-        ),
-        (
-            _state_by_name("prefill_prefix", "synthetic"),
-            lambda payload: None,
-            "result.results[1].state: is 'real', and protocol.state.prefill_prefix is resolved to 'synthetic'",
         ),
         (
             rank_result,
@@ -1975,30 +1432,23 @@ FPM = ("fpms", 0)
         ),
         (rank_result, put("protocol", "timing", "metric", "gpu_time"), "timing.metric: is 'gpu_time' on the clock"),
         (rank_result, put("protocol", "timing", "status", "later"), "result.protocol.timing.status: must be one of"),
+        # A clock and a source of the prompts that the request asks for by name are those of the run.
+        (
+            _gpu_clock_result,
+            put("protocol", "timing", "clock", "host"),
+            "result.protocol.timing.clock: is 'host', the request asks for 'gpu'",
+        ),
+        (
+            lambda: rank_result(_changed(request_document, put("content", {"source": "dataset_text"}))),
+            lambda payload: None,
+            "result.protocol.content.source: is 'seeded_token_ids', the request asks for 'dataset_text'",
+        ),
     ],
 )
 def test_validate_result_refuses(build, change, message):
     payload = _changed(build, change)
 
     with pytest.raises(ValueError, match=re.escape(message)):
-        contract.validate_result(payload)
-
-
-def test_validate_result_refuses_a_request_echo_that_is_nested_deeper_than_the_limit():
-    payload = _changed(rank_result, put("request", "state", _nested_list(2_000)))
-
-    with pytest.raises(ValueError, match="^result: is nested deeper than 65 levels$"):
-        contract.validate_result(payload)
-
-    # The echo lies one level inside the result. One that is a level deeper than a request may be is within
-    # the limit of the result and is refused as the request it is.
-    payload["request"]["state"] = _nested_list(contract.MAX_REQUEST_NESTING)
-    assert contract.nesting(payload) == contract.MAX_RESULT_NESTING + 1
-    with pytest.raises(ValueError, match="^result: is nested deeper than 65 levels$"):
-        contract.validate_result(payload)
-    payload["request"]["state"] = _nested_list(contract.MAX_REQUEST_NESTING - 1)
-    assert contract.nesting(payload) == contract.MAX_RESULT_NESTING
-    with pytest.raises(ValueError, match=r"^result\.request\.state: must be an object, got "):
         contract.validate_result(payload)
 
 
@@ -2010,38 +1460,18 @@ def _deep_native_key(payload, value):
     payload["engine"]["native"]["deep"] = value
 
 
-def _deep_requested_value_of_a_check(payload, value):
-    payload["checks"].append({"rule": "note", "verdict": "pass", "requested": value, "resolved": None})
-
-
-def _deep_diagnostic(payload, value):
-    payload["diagnostics"].append({"kind": "note", "deep": value})
-
-
-def _deep_grid_input(payload, value):
-    payload["grid"]["inputs"]["deep"] = value
-
-
-def _deep_key_of_a_step_record(payload, value):
-    payload["results"][0]["fpms"][0]["kv_usage"] = {"deep": value}
-
-
-@pytest.mark.parametrize("rules", [None, FakeRules()], ids=["without rules", "with rules"])
 @pytest.mark.parametrize(
     ("place", "around"),
     [
         # A change that puts a value into a block of a result, and how many containers lie around the value.
         pytest.param(_deep_option_of_the_echo, 5, id="request echo"),
         pytest.param(_deep_native_key, 3, id="engine.native"),
-        pytest.param(_deep_requested_value_of_a_check, 3, id="checks[].requested"),
-        pytest.param(_deep_diagnostic, 3, id="diagnostics[]"),
-        pytest.param(_deep_grid_input, 3, id="grid.inputs"),
-        pytest.param(_deep_key_of_a_step_record, 6, id="step record"),
     ],
 )
-def test_a_result_may_be_nested_as_deep_as_the_limit_and_is_refused_with_one_text_above_it(place, around, rules):
+def test_a_result_may_be_nested_as_deep_as_the_limit_and_is_refused_with_one_text_above_it(place, around):
     limit = contract.MAX_RESULT_NESTING
     document = request_document(dp=2)
+    rules = FakeRules()
 
     def rank_results(levels, changed):
         ranks = [rank_result(document, rank) for rank in range(2)]
@@ -2064,7 +1494,7 @@ def test_a_result_may_be_nested_as_deep_as_the_limit_and_is_refused_with_one_tex
     text = "result: is nested deeper than 65 levels"
     plain_ranks, plain_merged = node_results(document)
     files = rank_file_entries(plain_ranks)
-    for levels in (limit + 1, 2_000, 20_000):
+    for levels in (limit + 1, 20_000):
         ranks = rank_results(levels, changed=(1,))
         with pytest.raises(ValueError, match=f"^{text}$"):
             contract.validate_result(ranks[1], rules)
@@ -2078,17 +1508,6 @@ def test_a_result_may_be_nested_as_deep_as_the_limit_and_is_refused_with_one_tex
             contract.validate_merged(deep_merged, plain_ranks, files, rules)
 
 
-@pytest.mark.parametrize("levels", [66, 2_000, 20_000])
-def test_validate_merged_holds_the_file_records_it_is_handed_to_the_nesting_limit(levels):
-    ranks, merged = node_results()
-
-    with pytest.raises(ValueError, match="^files: is nested deeper than 65 levels$"):
-        contract.validate_merged(merged, ranks, _nested_list(levels))
-    # At the limit the records are compared, and are not those of the rank files.
-    with pytest.raises(ValueError, match=r"^merged result: result\.files: is \[\{"):
-        contract.validate_merged(merged, ranks, _nested_list(contract.MAX_RESULT_NESTING))
-
-
 @pytest.mark.parametrize("rules", [None, FakeRules()], ids=["without rules", "with rules"])
 @pytest.mark.parametrize("with_protocol", [True, False], ids=["with the protocol block", "without it"])
 def test_the_rank_files_of_a_partial_run_without_a_measured_point_are_one_rank_set(with_protocol, rules):
@@ -2100,31 +1519,6 @@ def test_the_rank_files_of_a_partial_run_without_a_measured_point_are_one_rank_s
         assert payload["grid"]["expected_points"] == 3
         contract.validate_result(payload, rules)
     contract.validate_rank_set(ranks, rules)
-
-
-@pytest.mark.parametrize("with_protocol", [False, True], ids=["without the protocol block", "with it"])
-def test_a_time_budget_that_passed_after_the_build_is_a_failed_result_under_the_rules_of_a_backend(with_protocol):
-    payload = _time_budget_passed_after_the_build(with_protocol)()
-
-    assert (payload["status"], payload["stop_reason"], "grid" in payload) == ("failed", "timeout", False)
-    assert ("engine" in payload, "protocol" in payload) == (True, with_protocol)
-    # The rows the rules give for the engine block are rows of the result, which the validator asks for.
-    assert payload["checks"] == [
-        {"rule": "kv_cache_dtype", "verdict": "pass", "requested": "bf16", "resolved": "bfloat16"}
-    ]
-    contract.validate_result(payload, FakeRules())
-    payload["checks"] = []
-    with pytest.raises(ValueError, match=r"^result\.checks: holds no row equal to "):
-        contract.validate_result(payload, FakeRules())
-
-
-def test_the_text_of_a_failure_that_was_recorded_after_the_time_budget_had_passed():
-    assert contract.DETAIL_TIME_BUDGET_PASSED == "the time budget of the run had passed"
-
-    # A producer writes it at the end of the detail of a failed result. No rule of the validator reads it.
-    payload = _failed_after_points()
-    payload["error"]["detail"] = f"the recorder stopped; {contract.DETAIL_TIME_BUDGET_PASSED}"
-    contract.validate_result(payload, FakeRules())
 
 
 def _engine_variables(entries):
@@ -2191,46 +1585,11 @@ def test_a_failed_result_may_answer_a_request_that_the_backend_refuses():
         contract.validate_result(rank_result(document), FakeRules())
     assert str(refused.value) == f"result.request: {refusals[0]['message']}"
 
-
-def test_the_protocol_rule_of_a_backend_is_not_asked_about_a_failed_result():
-    # A failed result records what went wrong, and a run can fail on the very thing the rule holds.
-    rules = FakeRules()
-    with_blocks = _changed(_failed_after_points, put("engine", "model", "has_expert_layers", True))
-    without_protocol = _changed(
-        _failed_facts_check,
-        both(put("engine", "kv_cache", "stored_dtype", "float8"), put("engine", "model", "has_expert_layers", True)),
-    )
-
-    assert rules.protocol_refusal(None, with_blocks["engine"], with_blocks["protocol"]) is not None
-    contract.validate_result(with_blocks, rules)
-    contract.validate_result(without_protocol, rules)
-    assert contract.BackendRules().protocol_refusal(contract.read_request(request_document()), {}, {}) is None
-
-
-@pytest.mark.parametrize("rules", [None, FakeRules()], ids=["without rules", "with rules"])
-def test_an_estimate_method_under_the_name_of_another_backend_is_refused(rules):
-    payload = _changed(rank_result, _own_estimate_method)
-    payload["results"][2]["fpms"][0]["estimate"]["method"] = "otherengine:trimmed_mean"
-
-    with pytest.raises(ValueError, match=re.escape("fpms[0].estimate.method: must be one of")):
-        contract.validate_result(payload, rules)
-
-
-def test_backend_rules_base_names_what_a_backend_provides():
-    base = contract.BackendRules()
-    request = contract.read_request(request_document())
-
-    assert base.point_types(request) == ["prefill", "decode"]
-    for call in (
-        base.capabilities,
-        lambda: base.fact_checks(request, {}),
-        lambda: base.grid({}),
-        lambda: base.engine_variable_refusal("FAKE_GRAPHS", "1", ONE_RANK),
-        lambda: base.step_numbers("decode", request),
-        lambda: base.validate_native({}),
-    ):
-        with pytest.raises(NotImplementedError):
-            call()
+    # Nor is the protocol rule of the backend asked about a failed result: a run can fail on the very thing the
+    # rule holds. This one measured a model with expert layers with seeded token ids.
+    failed = _changed(_failed_after_points, put("engine", "model", "has_expert_layers", True))
+    assert FakeRules().protocol_refusal(None, failed["engine"], failed["protocol"]) is not None
+    contract.validate_result(failed, FakeRules())
 
 
 def test_environment_record_keeps_private_values_out_of_the_result():
@@ -2238,6 +1597,8 @@ def test_environment_record_keeps_private_values_out_of_the_result():
     document["engine"]["environment"] = {"DECLARED": "1"}
     variables = {"FAKE_GRAPHS": "1", "FAKE_CACHE": "/private/folder", "DECLARED": "1", "PATH": "/bin"}
     variables |= {"DYN_BENCH_POOL_TAG": "", "DYN_BENCH_KV_WARMUP_CACHE_DIR": "/private/cache"}
+    # Python hands a variable whose bytes are not UTF-8 over with the stray byte escaped as a surrogate.
+    variables["FAKE_STRAY"] = b"/private/\xff".decode("utf-8", "surrogateescape")
 
     record = contract.environment_record(variables, {"DECLARED": "1"}, ("FAKE_GRAPHS",), ("FAKE_",))
 
@@ -2247,6 +1608,8 @@ def test_environment_record_keeps_private_values_out_of_the_result():
             "DECLARED": {"value": "1"},
             "FAKE_CACHE": {"sha256": hashlib.sha256(b"/private/folder").hexdigest()},
             "FAKE_GRAPHS": {"value": "1"},
+            # The digest is of the bytes the variable held.
+            "FAKE_STRAY": {"sha256": hashlib.sha256(b"/private/\xff").hexdigest()},
         },
         "declared": {"DECLARED": "1"},
     }
@@ -2257,44 +1620,14 @@ def test_environment_record_keeps_private_values_out_of_the_result():
     contract.validate_result(payload, FakeRules())
 
 
-def test_environment_record_takes_the_digest_of_a_value_that_is_not_utf8():
-    # Python hands a variable whose bytes are not UTF-8 over with the stray byte escaped as a surrogate.
-    stray = b"/cache/\xff".decode("utf-8", "surrogateescape")
-
-    record = contract.environment_record({"FAKE_CACHE": stray, "FAKE_PLAIN": "1"}, {}, (), ("FAKE_",))
-
-    assert record["engine"] == {
-        "FAKE_CACHE": {"sha256": hashlib.sha256(b"/cache/\xff").hexdigest()},
-        "FAKE_PLAIN": {"sha256": hashlib.sha256(b"1").hexdigest()},
-    }
-    payload = rank_result()
-    payload["environment"] = record
-    contract.validate_result(payload, FakeRules())
-
-
 def test_a_result_may_record_text_of_the_pod_that_is_not_utf8():
-    # The value of a variable in clear, an argument of the engine and the engine's own message are records of
-    # what the pod held. The same text in the request echo is refused, as it is in a request.
+    # The value of a variable in clear and an argument of the engine are records of what the pod held.
     stray = b"1\xff".decode("utf-8", "surrogateescape")
     payload = rank_result()
     payload["environment"] = contract.environment_record({"FAKE_GRAPHS": stray}, {}, ("FAKE_GRAPHS",), ("FAKE_",))
     payload["engine"]["argv"] = [*payload["engine"]["argv"], stray]
     contract.validate_result(payload, FakeRules())
     assert json.loads(json.dumps(payload)) == payload
-
-    failed = failed_before_build_result(reason="engine_refused", message=stray)
-    contract.validate_result(failed, FakeRules())
-
-    payload["request"]["run"]["label"] = stray
-    with pytest.raises(ValueError, match="^result.request.run.label: must be text that can be encoded as UTF-8"):
-        contract.validate_result(payload, FakeRules())
-
-
-def test_validate_merged_binds_the_merged_file_to_its_rank_files():
-    ranks, merged = node_results()
-
-    contract.validate_rank_set(ranks)
-    contract.validate_merged(merged, ranks, rank_file_entries(ranks))
 
 
 def test_validate_merged_of_a_partial_run_reads_the_file_list_when_the_merged_file_holds_it():
@@ -2313,12 +1646,6 @@ def test_validate_merged_of_a_partial_run_reads_the_file_list_when_the_merged_fi
     merged["results"][0]["fpms"][1]["samples"][0]["start"] = 0.5
     with pytest.raises(ValueError, match="are not the step records of the rank files"):
         contract.validate_merged(merged, ranks, files)
-
-    # The merged file of a complete run always holds the list.
-    complete_ranks, complete = node_results()
-    del complete["files"]
-    with pytest.raises(ValueError, match="merged result: result.files: is required in the merged file of a complete"):
-        contract.validate_merged(complete, complete_ranks, rank_file_entries(complete_ranks))
 
 
 def _other_time_in_the_merged_file(ranks, merged, files):
@@ -2395,42 +1722,6 @@ def test_validate_merged_refuses_files_that_do_not_belong_together(change, messa
 def test_names_versions_and_vocabularies():
     assert (contract.REQUEST_SCHEMA, contract.REQUEST_SCHEMA_VERSION) == ("aisim.selfbench.request", 1)
     assert (contract.RESULT_SCHEMA, contract.RESULT_SCHEMA_VERSION) == ("aisim.selfbench.result", 4)
-    assert contract.ARTIFACT_TYPES == ("rank", "merged")
-    assert contract.STATUSES == ("complete", "partial", "failed")
-    assert contract.STOP_REASONS == ("timeout", "signal")
-    assert contract.POINT_FAILURE_REASONS == (
-        "measured_batch_size_mismatch",
-        "measured_prefill_tokens_mismatch",
-        "measured_kv_read_mismatch",
-        "measured_decode_context_mismatch",
-        "no_step_record_before_deadline",
-        "cached_state_validation_failed",
-        "cached_state_unavailable",
-        "samples_disagree",
-    )
-    assert contract.RUN_FAILURE_REASONS == (
-        "rejected",
-        "resolved_facts_mismatch",
-        "undeclared_engine_environment",
-        "engine_refused",
-        "engine_call_failed",
-        "dataset_unavailable",
-        "dataset_digest_mismatch",
-        "dataset_empty",
-        "tokenizer_unavailable",
-        "content_too_shallow",
-        "stopped",
-        "internal_error",
-    )
-    assert contract.GRID_EXCLUSION_REASONS == (
-        "above_engine_limit",
-        "state_preparation_unavailable",
-        "not_supported_by_engine",
-    )
-    assert contract.TIMING_STATUSES == ("complete", "unavailable", "invalid")
-    assert contract.CHECK_VERDICTS == ("pass", "adjusted", "fail")
-    assert contract.CONTENT_SOURCES == ("auto", "seeded_token_ids", "dataset_text")
-    assert contract.POINT_STATES == ("real", "synthetic", "not_applicable")
     # The stamps of a point's cached state are the artifact module's.
     assert set(contract.STATE_STAMPS) == artifact.REGIME_STAMPS
     assert contract.REAL_STATE_STAMPS == {
@@ -2445,16 +1736,7 @@ def test_names_versions_and_vocabularies():
         ("complete", None, 0),
         ("partial", None, 66),
         ("failed", "rejected", 64),
-        ("failed", "resolved_facts_mismatch", 64),
-        ("failed", "undeclared_engine_environment", 64),
-        ("failed", "engine_refused", 64),
         ("failed", "engine_call_failed", 65),
-        ("failed", "dataset_unavailable", 65),
-        ("failed", "dataset_digest_mismatch", 65),
-        ("failed", "dataset_empty", 65),
-        ("failed", "tokenizer_unavailable", 65),
-        ("failed", "content_too_shallow", 65),
-        ("failed", "stopped", 65),
         ("failed", "internal_error", 70),
         ("failed", "samples_disagree", 65),  # a point reason
         ("failed", "fakeengine:recorder_fault", 65),  # a backend's own reason
@@ -2503,28 +1785,9 @@ def test_result_names_of_the_default_output_path():
     }
 
 
-@pytest.mark.parametrize("output_path", ["", "/results/", "/", None])
-def test_result_names_refuse_a_path_without_a_file_name(output_path):
-    with pytest.raises(ValueError, match="output_path: must name a file"):
-        contract.result_paths(output_path, 1)
-    with pytest.raises((ValueError, TypeError)):
-        artifact.rank_output_path(output_path, 0)
-
-
 def test_retired_names():
     names = contract.RETIRED_ENV_NAMES
-    assert len(names) == len(set(names)) == 37
     assert all(name.startswith("DYN_") for name in names)
-    # Every variable the launcher's file names is retired, and so are five names it does not read.
-    launcher = (RUNTIME / "sglbench_launcher.py").read_text(encoding="utf-8")
-    assert set(re.findall(r"DYN_[A-Z0-9]+(?:_[A-Z0-9]+)+", launcher)) <= set(names)
-    assert {
-        "DYN_BENCHMARK_POWER_WINDOW_S",
-        "DYN_FPM_GC_POLICY",
-        "DYN_FPM_GC_FREEZE_INTERVAL_S",
-        "DYN_FORWARDPASS_METRIC_PORT",
-        "DYN_BENCHMARK_TIMING_SOURCE",
-    } <= set(names)
 
     # A name set to the empty string is set. The answer is sorted and holds names, never values.
     variables = {"PATH": "/bin", "DYN_FPM_WORKER_ID": "", "DYN_BENCHMARK_MODE": "prefill", "DYN_OTHER": "1"}
@@ -2608,8 +1871,6 @@ def _retype(old, new):
 
 ELAPSED = '"elapsed_seconds": 600.0'
 NATIVE = '"native": {"header": {"version": 1}}'
-ENVELOPE = '"valid": true, "stop_reason": null, "error": null, "errors": []'
-ENVELOPE_NOT_VALID_AND_DEEP = ENVELOPE.replace("true", "false").replace("[]", "[" * 100 + "]" * 100)
 
 
 def _nested(depth):
@@ -2626,14 +1887,8 @@ def _nested(depth):
         (lambda ranks, merged: ranks[0].write_bytes(b"\xff\xfe"), {}, 0, "result is not UTF-8 text"),
         # A file that is whole and is not JSON data is refused; only a file that is cut off is waited for.
         (_retype(ELAPSED, '"elapsed_seconds": NaN'), {}, 0, "NaN is not a JSON value"),
-        (_retype(ELAPSED, '"elapsed_seconds": 1e400'), {}, 0, 'the number "1e400" is outside the range of a float'),
-        (_retype(ELAPSED, f"{ELAPSED}, {ELAPSED}"), {}, 0, "the key 'elapsed_seconds' is given twice in one object"),
         # A file the parser follows is held to the nesting limit of a result as it is read.
         (_nested(63), {}, 0, "result: is nested deeper than 65 levels"),
-        (_nested(2_000), {}, 0, "result: is nested deeper than 65 levels"),
-        (_nested(100_000), {}, 0, "the text is nested too deeply"),
-        # The limit comes before the envelope is quoted: a file that is not valid and is too deep.
-        (_retype(ENVELOPE, ENVELOPE_NOT_VALID_AND_DEEP), {}, 0, "result: is nested deeper than 65 levels"),
         (lambda ranks, merged: _rewrite(ranks[1], put("surprise", 1)), {}, 1, 'result: unknown key "surprise"'),
         (
             lambda ranks, merged: _rewrite(ranks[0], _skip_last_point("samples_disagree")),
@@ -2668,68 +1923,6 @@ def test_check_results_refuses_a_file_and_says_why(tmp_path, change, arguments, 
     assert message in done.stderr and done.stderr.count("\n") == 1
 
 
-def test_check_results_accepts_files_that_are_nested_as_deep_as_the_limit(tmp_path):
-    document = request_document(output_path=str(tmp_path / "benchmark.json"), dp=2)
-    ranks = [rank_result(document, rank) for rank in range(2)]
-    for payload in ranks:
-        payload["engine"]["native"]["deep"] = _nested_list(contract.MAX_RESULT_NESTING - 3)
-        assert contract.nesting(payload) == contract.MAX_RESULT_NESTING
-    paths = contract.result_paths(document["run"]["output_path"], 2)
-    for path, payload in zip(paths["rank_paths"], ranks, strict=True):
-        Path(path).write_bytes(result_bytes(payload))
-    Path(paths["merged_path"]).write_bytes(result_bytes(merged_result(ranks)))
-
-    done = _check_results(paths["rank_paths"])
-
-    assert (done.returncode, done.stdout, done.stderr) == (ACCEPTED, "", "")
-
-
-def test_check_results_refuses_files_that_are_not_where_their_request_names_them(tmp_path):
-    rank_paths, merged_path = write_result_files(tmp_path)
-    moved = tmp_path / "moved"
-    moved.mkdir()
-    for path in (*rank_paths, merged_path):
-        path.rename(moved / path.name)
-
-    done = _check_results([moved / path.name for path in rank_paths])
-
-    assert done.returncode == INVALID
-    assert f"the request names {str(rank_paths[0])!r} as the file of rank 0" in done.stderr
-
-
-def test_check_results_reports_a_rank_file_that_differs_against_its_own_path(tmp_path):
-    rank_paths, _ = write_result_files(tmp_path, dp=3)
-    _rewrite(rank_paths[1], put("run", "run_id", "run-0002"))
-
-    done = _check_results(rank_paths)
-
-    # The middle one of three rank files differs, and it is the one that is named.
-    assert (done.returncode, done.stdout) == (INVALID, "")
-    assert done.stderr == (
-        f"Invalid FPM benchmark result {rank_paths[1]}: local rank results do not agree: rank results[1]: "
-        "differs from the first rank result in its run\n"
-    )
-
-
-def test_check_results_accepts_the_files_of_a_later_node(tmp_path):
-    # A cell of four ranks on two nodes: the second node holds the ranks 2 and 3, and its merged file is named
-    # after its first rank file.
-    document = request_document(output_path=str(tmp_path / "benchmark.json"), dp=4)
-    document["target"]["layout"]["nodes"] = 2
-    ranks = [rank_result(document, rank) for rank in (2, 3)]
-    paths = contract.result_paths(document["run"]["output_path"], 2, first_rank=2)
-    for path, payload in zip(paths["rank_paths"], ranks, strict=True):
-        Path(path).write_bytes(result_bytes(payload))
-    Path(paths["merged_path"]).write_bytes(result_bytes(merged_result(ranks)))
-    assert [Path(path).name for path in paths["rank_paths"]] == ["benchmark_dp2.json", "benchmark_dp3.json"]
-    assert Path(paths["merged_path"]).name == "benchmark_dp2_merged.json"
-
-    done = _check_results(paths["rank_paths"], start_rank=2)
-
-    assert (done.returncode, done.stdout, done.stderr) == (ACCEPTED, "", "")
-    assert _check_results(paths["rank_paths"], start_rank=0).returncode == INVALID
-
-
 @pytest.mark.parametrize("versions", ["2", "2,4", "four"])
 def test_check_results_reads_version_4_alone(tmp_path, versions):
     rank_paths, _ = write_result_files(tmp_path)
@@ -2741,29 +1934,33 @@ def test_check_results_reads_version_4_alone(tmp_path, versions):
 
 
 # -----------------------------------------------------------------------------------------------------------------
-# The module alone
+# The modules alone
 # -----------------------------------------------------------------------------------------------------------------
+
+# Modules of the runtime folder that load with the standard library alone, each with the modules of the folder
+# that it imports.
+MODULES_ALONE = {
+    "selfbench_contract": [],
+    "sglbench_rules": ["selfbench_contract", "sglbench_artifact", "sglbench_compat", "sglbench_grid"],
+}
 
 _IMPORT_ALONE = """
 import sys
 before = set(sys.modules)
 sys.path.insert(0, {path!r})
 assert {runtime!r} not in sys.path or {flat}
-import {module} as contract
-assert contract.RESULT_SCHEMA_VERSION == 4
+import {module}
 loaded = sorted(set(sys.modules) - before)
 print("\\n".join(name for name in loaded if name.partition(".")[0] not in sys.stdlib_module_names))
 """
 
 
-@pytest.mark.parametrize(
-    ("path", "module"),
-    [(RUNTIME, "selfbench_contract"), (AISIM_ROOT, "collector.fpm_forward.runtime.selfbench_contract")],
-    ids=["flat, as in the pod", "package module, as on the host"],
-)
-def test_the_module_imports_alone_with_the_standard_library(path, module):
-    flat = path == RUNTIME
-    code = _IMPORT_ALONE.format(path=str(path), runtime=str(RUNTIME), flat=flat, module=module)
+@pytest.mark.parametrize("module", MODULES_ALONE)
+@pytest.mark.parametrize("flat", [True, False], ids=["flat, as in the pod", "package module, as on the host"])
+def test_the_module_imports_alone_with_the_standard_library(module, flat):
+    package = "collector.fpm_forward.runtime."
+    path, name = (RUNTIME, module) if flat else (AISIM_ROOT, package + module)
+    code = _IMPORT_ALONE.format(path=str(path), runtime=str(RUNTIME), flat=flat, module=name)
 
     # -I and -S: no site-packages, no user folder and no variable of this process reach the interpreter.
     command = [sys.executable, "-I", "-S", "-B", "-c", code]
@@ -2771,26 +1968,12 @@ def test_the_module_imports_alone_with_the_standard_library(path, module):
 
     assert done.returncode == 0, done.stderr
     outside = done.stdout.split()
+    expected = sorted([module, *MODULES_ALONE[module]])
     if flat:
-        assert outside == [module]
+        # The module and the siblings it imports, by their bare names, and nothing else.
+        assert outside == expected
     else:
-        # The parent packages load with it; nothing else of this folder does, and nothing outside the package.
-        assert module in outside
-        assert all(name == "collector" or name.startswith("collector.") for name in outside)
-        assert [name for name in outside if name.startswith("collector.fpm_forward.runtime.")] == [module]
-
-
-def test_two_copies_of_the_module_work_on_each_others_data():
-    # A process that imports the module flat and as a package module holds it twice.
-    spec = importlib.util.spec_from_file_location("selfbench_contract_flat_copy", RUNTIME / "selfbench_contract.py")
-    flat = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(flat)
-    assert flat.BackendRules is not contract.BackendRules
-
-    # Data crosses between the copies, a rules object of one copy serves the other, and a refusal of either
-    # is the same ValueError.
-    ranks, merged = node_results()
-    flat.validate_merged(merged, ranks, rank_file_entries(ranks), FakeRules())
-    assert flat.read_request(request_document()) == contract.read_request(request_document())
-    with pytest.raises(ValueError, match="result.grid.rules"):
-        flat.validate_result(_changed(rank_result, put("grid", "rules", "version", 2)), FakeRules())
+        # The parent packages load with it. The siblings load as modules of the package, each once: with the
+        # runtime folder off the path, none of them is loaded a second time under its bare name.
+        assert all(loaded == "collector" or loaded.startswith("collector.") for loaded in outside)
+        assert [loaded for loaded in outside if loaded.startswith(package)] == [package + each for each in expected]

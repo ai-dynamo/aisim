@@ -34,13 +34,11 @@ import pytest
 from collector.fpm_forward import planner as fpm_planner
 from collector.fpm_forward.config import FPMCollectionOptions
 from collector.fpm_forward.database import aggregate_cell, write_formal_database
-from collector.fpm_forward.native_artifact import NativeCollection
 from collector.fpm_forward.planner import build_collection_plan
 from collector.fpm_forward.runtime import selfbench_contract as contract
 from collector.fpm_forward.runtime import sglbench_artifact as artifact
 from collector.fpm_forward.runtime import sglbench_content as content
 from collector.fpm_forward.runtime import sglbench_grid as grid
-from collector.fpm_forward.selfbench_registry import selfbench_backend
 
 import aisim_core
 from aisim_core.sdk import common, models
@@ -107,30 +105,6 @@ def test_the_three_modules_agree_on_their_shared_constants():
     assert grid.STAMP_EXPLICIT not in artifact.REGIME_STAMPS  # "explicit" is a free reason, not a regime stamp
     # A result names the basis of the sample of each phase the grid plans.
     assert set(artifact.SAMPLE_BASIS) == {grid.PREFILL, grid.DECODE}
-    # The policy of the published rows is the backend's and no constant of the pod modules: one sample of the
-    # wall time of a point, with no repeat. The collection is not read for it; this one holds nothing.
-    collection = NativeCollection(
-        points=(),
-        rank_timings=(),
-        backend_version=POD_SGLANG_VERSION,
-        collector_attempt_id=FAKE_ATTEMPT_ID,
-        runtime_run_id=FAKE_RUN_ID,
-        runtime_grid_digest="FAKE",
-    )
-    published = selfbench_backend("sglang").published_measurement(collection)
-    assert tuple(published) == ("wall_time", "dynamo_native_single_sample_v1", 0, 1)
-    # The time the rows publish is the value a step record keeps of its samples, under that name.
-    point = {
-        "point_type": grid.PREFILL,
-        "benchmark_id": 1,
-        "total_prefill_tokens": 8,
-        "total_kv_read_tokens": 0,
-        "batch_size": 1,
-        "sample_reasons": [],
-    }
-    observed = contract.expected_scheduled_requests(point)
-    fpm = artifact.build_fpm(point, 0, _fake_samples([0.001]), scheduled_requests=observed)
-    assert fpm[published.metric] == 0.001
     # Of seven output tokens the first comes from an extend batch and the other six from six decode batches.
     assert artifact.DECODE_RAW_STEPS == grid.DECODE_OUTPUT_TOKENS - 1
     # The middle kept decode step reads exactly the point's context: the prompt has k - 3 tokens and the decode

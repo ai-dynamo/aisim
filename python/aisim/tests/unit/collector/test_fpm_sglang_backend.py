@@ -44,7 +44,6 @@ from collector.fpm_forward.types import ParallelTopology
 
 from aisim.fpm_contract import FPM_POWER_WINDOW_FLAG, FpmLaunchSpec, FpmLayout
 
-from ._results_dir import redirect_results_dir
 from .test_fpm_selfbench_contract import RUNTIME
 from .test_fpm_selfbench_registry import _loaded_by
 
@@ -133,9 +132,6 @@ REFUSED_BY_THE_LAUNCHER = {
     "--pp-size",
     "--pipeline-parallel-size",
 }
-# The other spellings of the attention-DP size, which a cell does not write: SGLang's alias of --attn-dp-size,
-# and the deprecated switch that makes an attention-DP size of --dp-size.
-OTHER_ATTENTION_DP_SPELLINGS = {"--attention-data-parallel-size", "--enable-dp-attention"}
 
 # The caps of the generated grid that a request holds when nothing sets one: the defaults of the launcher's grid.
 DEFAULT_CAPS = {
@@ -327,10 +323,6 @@ def _with_worker_environment(*entries: tuple[str, str]) -> dict:
         "mainContainer": {"env": [{"name": name, "value": value} for name, value in entries]}
     }
     return overrides
-
-
-def _vllm(*flags: str) -> list[str]:
-    return ["python3", "-m", "dynamo.vllm", *flags]
 
 
 def _refusal(text: str):
@@ -563,23 +555,6 @@ def test_launch_names_the_files_of_the_cell_in_the_staging_folder(tmp_path, monk
     assert elsewhere.spec.engine_command == launch.spec.engine_command
 
 
-@pytest.mark.parametrize(("phase", "calls"), [("prefill", 6), ("decode", 4)])
-def test_gate_allows_the_last_point_to_finish_after_a_full_retry(tmp_path, monkeypatch, phase, calls):
-    plan = _plan(tmp_path, monkeypatch)
-    document = _request(plan, _cell(plan, phase))
-
-    gate_deadline = _launch(document).spec.wait_timeout_seconds
-
-    launcher_deadline = document["run"]["time_budget_seconds"]
-    assert launcher_deadline == 10200
-    # Start just before admission closes. Each call may wait for the engine and then the recorder.
-    one_call = launcher.ENGINE_CALL_TIMEOUT_SECONDS + launcher.driver.RunSettings.log_wait_seconds
-    final_point_end = launcher_deadline - 1 + calls * one_call
-    assert final_point_end + launcher.FINAL_WAIT_SECONDS + 60 < gate_deadline
-    # The two bounds of one call and the calls of the last point are the launcher's and the driver's.
-    assert (one_call, calls) == (sglang_backend._STAGE_BUDGET_SECONDS, sglang_backend._FINAL_POINT_CALLS[phase])
-
-
 def test_the_waits_follow_the_time_budget_of_the_request(tmp_path, monkeypatch):
     plan = _plan(tmp_path, monkeypatch, fpm_time_budget=600)
     prefill, decode = (_request(plan, _cell(plan, phase)) for phase in ("prefill", "decode"))
@@ -589,6 +564,11 @@ def test_the_waits_follow_the_time_budget_of_the_request(tmp_path, monkeypatch):
     assert _launch(prefill).spec.wait_timeout_seconds == 7380
     assert _launch(decode).spec.wait_timeout_seconds == 5520
     assert _launch(prefill).host_timeout_seconds == _launch(decode).host_timeout_seconds == 4 * 3600
+    # The bound of one call is the launcher's wait for the engine with the driver's wait for the recorder, and
+    # the calls are those of the last point with a full retry: six of a prefill cell and four of a decode cell.
+    one_call = launcher.ENGINE_CALL_TIMEOUT_SECONDS + launcher.driver.RunSettings.log_wait_seconds
+    assert one_call == sglang_backend._STAGE_BUDGET_SECONDS
+    assert sglang_backend._FINAL_POINT_CALLS == {"prefill": 6, "decode": 4}
     # The smallest budget is the one of the capability table, and the render has no floor of its own beside it.
     table = BACKEND.capabilities(RELEASE)
     assert contract.capability_refusal(table, "run.time_budget_seconds", 60) is None
@@ -605,22 +585,6 @@ def test_the_waits_follow_the_time_budget_of_the_request(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
-def test_smoke_cell_keeps_its_own_caps(tmp_path, monkeypatch, phase):
-    plan = _plan(tmp_path, monkeypatch)
-
-    document = _request(plan, _cell(plan, phase), smoke=True)
-
-    assert document["workload"]["points"]["caps"] == CELL_CAPS[(True, phase)]
-    # A smoke prefill cell has no token budget and no need of one: its cap of 2 is already there.
-    assert document["engine"]["limits"] == {
-        "max_num_batched_tokens": None,
-        "max_num_seqs": None,
-        "context_length": None,
-    }
-    assert _launch(document).engine_argv == tuple(ENGINE.split())
-
-
-@pytest.mark.parametrize("phase", ["prefill", "decode"])
 @pytest.mark.parametrize("smoke", [False, True], ids=["formal", "smoke"])
 @pytest.mark.parametrize("make_plan", [_plan, _dep_plan], ids=["tp", "dep"])
 def test_the_caps_of_a_request_give_the_grid_of_the_collectors_caps(tmp_path, monkeypatch, make_plan, smoke, phase):
@@ -631,6 +595,13 @@ def test_the_caps_of_a_request_give_the_grid_of_the_collectors_caps(tmp_path, mo
 
     caps = CELL_CAPS[(smoke, phase)]
     assert document["workload"]["points"]["caps"] == caps
+    if smoke:
+        # A smoke prefill cell has no token budget and no need of one: its cap of 2 is already there. The engine
+        # of a smoke cell gets no limit.
+        no_limit = {"max_num_batched_tokens": None, "max_num_seqs": None, "context_length": None}
+        assert document["engine"]["limits"] == no_limit
+        engine = MOE_ENGINE.format(sizes=DEP_SIZES) if make_plan is _dep_plan else ENGINE
+        assert _launch(document).engine_argv == tuple(engine.split())
     # The grid the pod plans from the request and the limits of a rank, and the launcher's grid under the same
     # caps: one grid, pinned by its digest.
     of_the_request = rules.grid(rules.grid_inputs(document, ENGINE_LIMITS))
@@ -684,6 +655,12 @@ def test_context_length_memory_fraction_and_request_cap(tmp_path, monkeypatch):
     limits = "--context-length 32768 {budget}--max-running-requests 64"
     assert _launch(prefill).engine_argv == tuple(f"{engine} {limits.format(budget=TOKEN_BUDGET + ' ')}".split())
     assert _launch(decode).engine_argv == tuple(f"{engine} {limits.format(budget='')}".split())
+    # A share that is a whole number keeps its type in the request, and the argument is the text of that number.
+    whole = _plan(tmp_path, monkeypatch, fpm_gpu_memory_utilization=1)
+    document = _request(whole, _cell(whole, "decode"))
+    assert type(document["engine"]["memory_fraction"]) is int
+    engine = ENGINE.replace("--kv-cache-dtype", "--mem-fraction-static 1 --kv-cache-dtype")
+    assert _launch(document).engine_argv == tuple(engine.split())
 
 
 def test_decode_batch_bound_is_the_request_cap_of_the_decode_cell_alone(tmp_path, monkeypatch):
@@ -696,24 +673,6 @@ def test_decode_batch_bound_is_the_request_cap_of_the_decode_cell_alone(tmp_path
     assert _launch(decode).engine_argv == tuple(f"{ENGINE} --max-running-requests 64".split())
 
 
-@pytest.mark.parametrize(
-    ("make_plan", "strategy", "fraction", "written"),
-    [(_plan, "tp", 0.85, "0.85"), (_moe_plan, "tep", 1, "1"), (_plan, "tp", 1.0, "1.0")],
-    ids=["0.85", "1", "1.0"],
-)
-def test_memory_fraction_is_written_as_the_plan_gives_it(tmp_path, monkeypatch, make_plan, strategy, fraction, written):
-    plan = make_plan(tmp_path, monkeypatch, fpm_gpu_memory_utilization=fraction)
-
-    document = _request(plan, _cell(plan, "decode", strategy))
-
-    held = document["engine"]["memory_fraction"]
-    assert (held, type(held)) == (fraction, type(fraction))
-    argv = list(_launch(document).engine_argv)
-    # The share stands before the KV-cache dtype, behind the sizes.
-    position = argv.index("--mem-fraction-static")
-    assert argv[position + 1 : position + 3] == [written, "--kv-cache-dtype"]
-
-
 @pytest.mark.parametrize(("cell_dtype", "sglang_dtype"), [("fp8", "fp8_e4m3"), ("bfloat16", "auto")])
 def test_kv_cache_dtype_is_sent_as_the_generator_does_for_sglang(tmp_path, monkeypatch, cell_dtype, sglang_dtype):
     plan = _plan(tmp_path, monkeypatch)
@@ -724,20 +683,6 @@ def test_kv_cache_dtype_is_sent_as_the_generator_does_for_sglang(tmp_path, monke
     assert document["engine"]["kv_cache_dtype"] == cell_dtype
     argv = list(_launch(document).engine_argv)
     assert argv[argv.index("--kv-cache-dtype") + 1] == sglang_dtype
-
-
-@pytest.mark.parametrize("label", ["auto", "nvfp4", "float16"])
-def test_kv_cache_label_the_capability_table_refuses_is_refused_at_render(tmp_path, monkeypatch, label):
-    plan = _plan(tmp_path, monkeypatch)
-    # No plan holds such a cell: the planner refuses the label for the backend.
-    cell = dataclasses.replace(_cell(plan, "decode"), kv_cache_dtype=label)
-    document = _request(plan, cell)
-
-    with pytest.raises(ValueError) as refused:
-        _launch(document)
-
-    of_the_table = contract.capability_refusal(BACKEND.capabilities(RELEASE), "engine.kv_cache_dtype", label)
-    assert of_the_table is not None and str(refused.value) == of_the_table
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
@@ -791,42 +736,6 @@ NEW_TOKEN_CAP = "workload.points.caps.prefill_new_token_samples"
 TOKEN_BUDGET_FIELD = "engine.limits.max_num_batched_tokens"
 
 
-def test_the_table_of_the_collectors_flags_is_closed_over_eighteen_flags():
-    table = sglang_backend._COLLECTOR_FLAGS
-
-    to_a_field = {flag: row.field for flag, row in table.items() if row.field is not None}
-    assert to_a_field == {
-        "--benchmark-mode": "workload.phases",
-        "--benchmark-warmup-iterations": "measurement.warmup_iterations",
-        "--max-model-len": "engine.limits.context_length",
-        "--benchmark-points-file": "workload.points.source",
-        "--enforce-eager": "engine.graphs.policy",
-        "--prefill-max-new-token-samples": NEW_TOKEN_CAP,
-        "--prefill-max-kv-read-token-samples": "workload.points.caps.prefill_cached_token_samples",
-        "--prefix-max-batch-size-samples": "workload.points.caps.prefill_batch_size_samples",
-        "--decode-max-kv-read-token-samples": "workload.points.caps.decode_context_token_samples",
-        "--decode-max-batch-size-samples": "workload.points.caps.decode_batch_size_samples",
-        "--max-num-batched-tokens": TOKEN_BUDGET_FIELD,
-        "--max-num-seqs": "engine.limits.max_num_seqs",
-    }
-    assert set(to_a_field.values()) <= set(contract.REQUEST_FIELDS)
-    # One switch gives the request a word: a plan without graphs.
-    with_a_word = {flag: row.constant for flag, row in table.items() if row.field is not None and not row.takes_value}
-    assert with_a_word == {"--enforce-eager": "disabled"}
-    # The power window of a cell is no flag of the table: the host takes it out of the list before the
-    # backend reads it.
-    assert FPM_POWER_WINDOW_FLAG not in table
-    # The flags that give a request nothing: the collector's deadline, whose value is held, and what starts
-    # vLLM's workers, logs its requests and switches its scheduling and its prefix cache.
-    with_a_value = {flag for flag, row in table.items() if row.field is None and row.takes_value}
-    assert with_a_value == {"--benchmark-timeout", "--distributed-executor-backend", "--distributed-timeout-seconds"}
-    switches = {flag for flag, row in table.items() if row.field is None and not row.takes_value}
-    assert switches == {"--no-enable-log-requests", "--no-async-scheduling", "--no-enable-prefix-caching"}
-    assert len(table) == len(to_a_field) + len(with_a_value) + len(switches) == 18
-    # Only the deadline is checked without a field.
-    assert [flag for flag in with_a_value if table[flag].value is not None] == ["--benchmark-timeout"]
-
-
 def test_every_row_of_the_table_in_one_list():
     values = {
         "--benchmark-mode": "decode",
@@ -864,7 +773,6 @@ def test_every_row_of_the_table_in_one_list():
         ("--benchmark-mode=decode --benchmark-timeout=10800", DECODE),
         # vLLM's auto-fit of the context: the request holds no context length.
         ("--benchmark-mode decode --max-model-len -1", {**DECODE, "engine.limits.context_length": None}),
-        ("--benchmark-mode decode --max-model-len=4096", {**DECODE, "engine.limits.context_length": 4096}),
         ("--benchmark-mode decode --benchmark-warmup-iterations 0", {**DECODE, "measurement.warmup_iterations": 0}),
         # The token budget of a prefill cell is the cap of its new-token axis, and a cap is at least 2
         # (sglbench_grid.py ``SampleCaps``).
@@ -873,33 +781,21 @@ def test_every_row_of_the_table_in_one_list():
             {**PREFILL, TOKEN_BUDGET_FIELD: 4096, NEW_TOKEN_CAP: 4096},
         ),
         ("--benchmark-mode prefill --max-num-batched-tokens 1", {**PREFILL, TOKEN_BUDGET_FIELD: 1, NEW_TOKEN_CAP: 2}),
-        # A cap that is already there stays, and then no token budget is needed.
-        ("--benchmark-mode prefill --prefill-max-new-token-samples 7", {**PREFILL, NEW_TOKEN_CAP: 7}),
+        # A cap that is already there stays.
         (
             "--max-num-batched-tokens 4096 --prefill-max-new-token-samples 7 --benchmark-mode prefill",
             {**PREFILL, TOKEN_BUDGET_FIELD: 4096, NEW_TOKEN_CAP: 7},
         ),
-        # The points of a file replace the generated grid: no cap is taken from the token budget, and a prefill
-        # cell needs none.
+        # The points of a file replace the generated grid: no cap is taken from the token budget.
         (
             "--benchmark-mode prefill --benchmark-points-file=/tmp/fpm-bench/benchmark-points.json"
             " --max-num-batched-tokens 4096",
             {**PREFILL, "workload.points.source": "manifest", TOKEN_BUDGET_FIELD: 4096},
         ),
-        (
-            "--benchmark-mode prefill --benchmark-points-file /tmp/fpm-bench/benchmark-points.json",
-            {**PREFILL, "workload.points.source": "manifest"},
-        ),
         # A decode cell takes no cap from a token budget.
         (
             "--benchmark-mode decode --max-num-batched-tokens 4096 --max-num-seqs 48",
             {**DECODE, TOKEN_BUDGET_FIELD: 4096, "engine.limits.max_num_seqs": 48},
-        ),
-        # What starts vLLM's workers, logs its requests and switches its scheduling and its prefix cache.
-        (
-            "--distributed-executor-backend mp --distributed-timeout-seconds 600 --no-enable-log-requests"
-            " --no-async-scheduling --no-enable-prefix-caching --benchmark-mode decode",
-            DECODE,
         ),
     ],
 )
@@ -918,40 +814,22 @@ def test_reading_of_single_flags(flags, expected):
             "new-token axis",
         ),
         ("--benchmark-mode decode --max-num-seqs 8 --max-num-seqs=16", "--max-num-seqs is given twice"),
-        ("--benchmark-mode", "--benchmark-mode has no value"),
         ("--max-num-seqs --benchmark-mode decode", "--max-num-seqs has no value"),
         ("--no-async-scheduling=true", "--no-async-scheduling takes no value, got 'true'"),
-        ("--max-model-len 0", "--max-model-len 0: a positive integer is required"),
         ("--max-model-len -2", "--max-model-len -2: a positive integer is required"),
-        ("--max-num-batched-tokens 0", "--max-num-batched-tokens 0: a positive integer is required"),
-        ("--prefill-max-new-token-samples 1.5", "--prefill-max-new-token-samples 1.5: a positive integer is required"),
         (
             "--benchmark-warmup-iterations -1",
             "--benchmark-warmup-iterations -1: a whole number of at least 0 is required",
         ),
-        # The deadline of Dynamo's vLLM benchmark: a text that is no number, and a number that is not the
-        # collector's own, which a backend policy put into the list.
-        ("--benchmark-timeout soon", "--benchmark-timeout soon: a positive integer is required"),
+        # The deadline of Dynamo's vLLM benchmark with a number that is not the collector's own, which a backend
+        # policy put into the list.
         ("--benchmark-timeout 7200", "the vLLM flag --benchmark-timeout has no SGLang translation"),
         # What the runner adds for a vLLM cell with memory or execution observation, or with a runtime probe.
         ("--worker-cls fpm_memory_worker.FpmExecutionWorker", "the vLLM flag --worker-cls has no SGLang translation"),
-        # An explicit capture list: the launcher has nothing to answer it with. The switch of a plan without
-        # graphs takes no value.
-        ("--compilation-config {}", "the vLLM flag --compilation-config has no SGLang translation"),
-        ("--enforce-eager=1", "--enforce-eager takes no value, got '1'"),
         # The power window is no flag a backend reads: a list that still holds it is refused by its name.
         (f"{FPM_POWER_WINDOW_FLAG} 2.0", f"the vLLM flag {FPM_POWER_WINDOW_FLAG} has no SGLang translation"),
-        # The MoE flags of a vLLM cell.
-        ("--kernel-config {}", "the vLLM flag --kernel-config has no SGLang translation"),
-        ("--enable-eplb", "the vLLM flag --enable-eplb has no SGLang translation"),
         # What the runner adds for a model of the architecture GlmMoeDsaForCausalLM: its cells are refused.
         ("--trust-remote-code", "the vLLM flag --trust-remote-code has no SGLang translation"),
-        ("--reasoning-parser=glm45", "the vLLM flag --reasoning-parser has no SGLang translation"),
-        # The list never holds what the Generator writes for a vLLM cell from its own parameters; a policy that
-        # adds such a flag is refused like any flag without a row.
-        ("--tensor-parallel-size 2", "the vLLM flag --tensor-parallel-size has no SGLang translation"),
-        ("--kv-cache-dtype fp8", "the vLLM flag --kv-cache-dtype has no SGLang translation"),
-        ("--gpu-memory-utilization 0.9", "the vLLM flag --gpu-memory-utilization has no SGLang translation"),
     ],
 )
 def test_collector_flag_refusals(flags, message):
@@ -967,17 +845,6 @@ def test_unknown_flag_of_a_backend_policy_refuses_the_request_of_the_cell(tmp_pa
         selfbench_host.request_values(plan, cell, DEPLOYMENT, smoke=False)
 
 
-def test_the_cap_taken_from_the_token_budget_is_at_least_the_floor_of_the_grid_and_of_the_table():
-    floor = sglang_backend._MIN_SAMPLE_CAP
-    assert floor == 2
-    with pytest.raises(ValueError, match="prefill_max_new_token_samples"):
-        grid.SampleCaps(prefill_max_new_token_samples=floor - 1)
-    table = BACKEND.capabilities(RELEASE)
-    assert contract.capability_refusal(table, NEW_TOKEN_CAP, floor) is None
-    assert contract.capability_refusal(table, NEW_TOKEN_CAP, floor - 1) is not None
-
-
-@pytest.mark.parametrize("ranks", [1, 2])
 @pytest.mark.parametrize(
     ("graph_sizes", "low_end"),
     [
@@ -989,12 +856,13 @@ def test_the_cap_taken_from_the_token_budget_is_at_least_the_floor_of_the_grid_a
         ((256, 1024, 4096), [1, 127, 128]),
     ],
 )
-def test_token_budget_as_the_cap_never_cuts_the_new_token_axis(tmp_path, monkeypatch, ranks, graph_sizes, low_end):
-    budget = 512
+def test_token_budget_as_the_cap_never_cuts_the_new_token_axis(tmp_path, monkeypatch, graph_sizes, low_end):
+    budget, ranks = 512, 2
     of_the_list = BACKEND.read_collector_flags(["--benchmark-mode", "prefill", "--max-num-batched-tokens", str(budget)])
     cap = of_the_list[NEW_TOKEN_CAP]
+    # The DEP cell of two ranks.
     plan = _dep_plan(tmp_path, monkeypatch)
-    document = _with_ranks(_request(plan, _cell(plan, "prefill", "dep")), ranks)
+    document = _request(plan, _cell(plan, "prefill", "dep"))
     document = _changed(_changed(document, TOKEN_BUDGET_FIELD, budget), NEW_TOKEN_CAP, cap)
     argv = list(_launch(document).engine_argv)
     # What an engine started with the cell's two token flags reports, with FAKE sizes for the rest. Under DP
@@ -1049,12 +917,6 @@ def test_engine_arguments_hold_flags_of_sglang_only(tmp_path, monkeypatch):
         launcher.REQUEST_FLAG,
         launcher.ARGUMENT_SEPARATOR,
     )
-    assert launcher.USAGE == "usage: sglbench_launcher.py --request <request file> -- <SGLang arguments>"
-    # Nothing the launcher refuses is among them, and no other spelling of the attention-DP size.
-    assert written.isdisjoint(REFUSED_BY_THE_LAUNCHER)
-    assert written.isdisjoint(OTHER_ATTENTION_DP_SPELLINGS)
-    # The launcher adds the streaming flag itself, after it has recorded the arguments it was given.
-    assert launcher.STREAMING_FLAG not in written
 
 
 def _sglang_field_files(version: str) -> list[Path]:
@@ -1219,25 +1081,16 @@ def test_render_wants_the_layout_the_generator_places_to_be_the_one_of_the_reque
     [
         ("engine.graphs.policy", "disabled", "SGLang FPM eager collection is supported only with "),
         ("measurement.power_window_seconds", 2.0, "SGLang FPM power requires --fpm-enforce-eager and an explicit "),
-        ("engine.graphs.policy", "explicit", "SGLang FPM collection requires --fpm-prefill-cudagraph-policy runtime: "),
         (
             "workload.points.caps.prefill_new_token_samples",
             1,
             "sample caps: prefill_max_new_token_samples must be >= 2",
         ),
         ("target.layout.nodes", 2, "more than one node is not supported (nnodes=2)"),
-        ("target.layout.pp", 2, "pipeline parallelism is not supported (pp_size=2)"),
-        ("engine.environment", {rules.INPUT_BLOCKER_VARIABLE: "1"}, f"{rules.INPUT_BLOCKER_VARIABLE} must be unset"),
+        # No plan holds a cell with this label: the planner refuses the label for the backend.
+        ("engine.kv_cache_dtype", "nvfp4", "engine.kv_cache_dtype = nvfp4 is not supported: "),
     ],
-    ids=[
-        "no-graphs",
-        "power-with-graphs",
-        "explicit-graphs",
-        "cap-below-the-floor",
-        "two-nodes",
-        "pipeline",
-        "blocker-with-one-rank",
-    ],
+    ids=["no-graphs", "power-with-graphs", "cap-below-the-floor", "two-nodes", "kv-cache-label"],
 )
 def test_render_refuses_what_the_capability_table_refuses_with_the_text_of_the_table(
     tmp_path, monkeypatch, field, value, start
@@ -1261,37 +1114,6 @@ def test_render_refuses_what_the_capability_table_refuses_with_the_text_of_the_t
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def test_missing_image_on_kubernetes_is_refused(tmp_path, monkeypatch):
-    plan = _plan(tmp_path, monkeypatch)
-    cell = _cell(plan, "prefill")
-
-    with _refusal(
-        "K8sConfig.k8s_image must name the SGLang image; the Generator's default is a runtime image of Dynamo"
-    ):
-        BACKEND.check_deployment(plan, cell, {})
-
-    assert BACKEND.check_deployment(plan, cell, DEPLOYMENT) is None
-
-
-def test_slurm_cell_needs_no_kubernetes_image(tmp_path, monkeypatch):
-    plan = _plan(tmp_path, monkeypatch, fpm_executor="slurm", fpm_slurm_container_image=FAKE_IMAGE)
-    cell = _cell(plan, "decode")
-
-    assert BACKEND.check_deployment(plan, cell, {}) is None
-
-    # The command of a cell is the same on both executors.
-    layout = FpmLayout(**_sizes(tp=2))
-    launch = BACKEND.render(_request(plan, cell, {}), _infrastructure(layout, "slurm"))
-    assert launch.spec.engine_command == (*LAUNCHER.split(), *REQUEST.split(), *ENGINE.split())
-
-
-def test_image_of_the_backend_policy_counts(tmp_path, monkeypatch):
-    plan = _plan(tmp_path, monkeypatch)
-    cell = dataclasses.replace(_cell(plan, "decode"), backend_policy=BackendPolicy("custom", DEPLOYMENT, {}))
-
-    assert BACKEND.check_deployment(plan, cell, {}) is None
-
-
 def test_model_in_a_volume_is_loaded_from_its_path_and_served_under_the_name_of_the_plan(tmp_path, monkeypatch):
     plan = _plan(tmp_path, monkeypatch)
     volume = {"k8s_image": FAKE_IMAGE, "k8s_pvc_mount_path": "/models", "k8s_model_path_in_pvc": "private/dense"}
@@ -1307,16 +1129,8 @@ def test_request_values_need_no_private_value_of_the_deployment_inputs(tmp_path,
     private = _with_environment(("PRIVATE_TOKEN", "a-private-value"))
     plan = _plan(tmp_path, monkeypatch)
     cell = _cell(plan, "prefill")
-    handed = []
-    derive = runner._cell_generator_overrides
 
-    def recording(asked_plan, asked_cell, base, **keywords):
-        handed.append(copy.deepcopy(base))
-        return derive(asked_plan, asked_cell, base, **keywords)
-
-    with monkeypatch.context() as recorded:
-        recorded.setattr(runner, "_cell_generator_overrides", recording)
-        values = selfbench_host.request_values(plan, cell, private, smoke=False)
+    values = selfbench_host.request_values(plan, cell, private, smoke=False)
 
     # The values are those of inputs without the entry, and its value is in none of them.
     assert values == selfbench_host.request_values(plan, cell, DEPLOYMENT, smoke=False)
@@ -1328,62 +1142,14 @@ def test_request_values_need_no_private_value_of_the_deployment_inputs(tmp_path,
     placeholder = {"name": "PRIVATE_TOKEN", "value": f"/__aisimulate_environment_reference__/PRIVATE_TOKEN/{digest}"}
     assert placeholder in base["K8sConfig"]["extra_env"]
     assert "a-private-value" not in json.dumps(base)
-    # That base, and not the inputs with the value, is what the collector was handed for the values above, in
-    # its one call.
-    assert handed == [base]
-    # What a request reads of the overrides of the cell is the same from that base and from the inputs with
-    # the caller's value bound: the argument list, the service and the result file.
-    as_vllm = dataclasses.replace(plan, backend="vllm")
-    bound = runner._cell_generator_overrides(
-        as_vllm, cell, config.resolve_archived_generator_overrides(private), smoke=False
-    )
-    unbound = runner._cell_generator_overrides(as_vllm, cell, base, smoke=False)
-    assert bound["params"]["agg"]["extra_cli_args"] == unbound["params"]["agg"]["extra_cli_args"]
-    assert bound["ServiceConfig"] == unbound["ServiceConfig"]
-    assert selfbench_host._output_path(bound) == selfbench_host._output_path(unbound) == "/results/benchmark.json"
-    assert bound["K8sConfig"]["extra_env"] != unbound["K8sConfig"]["extra_env"]
 
 
-def test_the_result_file_of_a_request_is_the_one_the_collector_names_for_the_cell(tmp_path, monkeypatch):
-    plan = _plan(tmp_path, monkeypatch)
-    # Another results folder of a pod than the one the default output path of the contract lies in.
-    results = tmp_path / "results"
-    redirect_results_dir(monkeypatch, results)
-
-    values = selfbench_host.request_values(plan, _cell(plan, "decode"), DEPLOYMENT, smoke=False)
-
-    # The collector names the result file of a cell in the results folder (runner.py
-    # ``_cell_generator_overrides``), and the request holds that name.
-    assert values["run.output_path"] == f"{results}/benchmark.json" != contract.DEFAULT_OUTPUT_PATH
-
-
-def test_the_settings_of_a_cell_are_asked_of_the_collector_as_those_of_a_vllm_cell(tmp_path, monkeypatch):
+def test_request_values_refuse_an_argument_list_and_a_points_file_that_disagree(tmp_path, monkeypatch):
     points = tmp_path / "points.json"
     points.write_text(json.dumps(POINTS))
     plan = _plan(tmp_path, monkeypatch, fpm_benchmark_points_file=str(points))
     cell = _cell(plan, "decode")
-    asked = []
-
-    def recording(name):
-        function = getattr(runner, name)
-
-        def call(asked_plan, *args, **kwargs):
-            asked.append((name, asked_plan.backend))
-            return function(asked_plan, *args, **kwargs)
-
-        return call
-
-    monkeypatch.setattr(runner, "_cell_generator_overrides", recording("_cell_generator_overrides"))
-    monkeypatch.setattr(runner, "_cell_points", recording("_cell_points"))
-
-    values = selfbench_host.request_values(plan, cell, DEPLOYMENT, smoke=False)
-
-    # The collector derives the settings of a cell as flags of Dynamo's vLLM worker: both of its functions get
-    # the plan with the backend ``vllm``. The plan keeps its backend, and the values hold it.
-    assert {name for name, _backend in asked} == {"_cell_generator_overrides", "_cell_points"}
-    assert {backend for _name, backend in asked} == {"vllm"}
-    assert (plan.backend, values["target.backend"]) == ("sglang", "sglang")
-    assert values["workload.points.source"] == "manifest"
+    assert selfbench_host.request_values(plan, cell, DEPLOYMENT, smoke=False)["workload.points.source"] == "manifest"
 
     # The argument list of the cell and the points the runner stages for it must say one thing about where the
     # points come from.

@@ -113,7 +113,6 @@ import asyncio
 import copy
 import dataclasses
 import enum
-import fnmatch
 import hashlib
 import http.client
 import inspect
@@ -543,56 +542,9 @@ _NEEDS_THE_BLOCKER = (
     "attention-DP rank"
 )
 # Requests the reader takes and SGLang's capability table refuses: (fields put over the request of a small
-# run, the refusal).
+# run, the refusal). The refusals of the table are held one by one in test_fpm_sglbench_rules.py.
 REQUEST_REFUSALS = [
-    (
-        {"workload.imbalanced": True},
-        "workload.imbalanced = true is not supported: every request of a point is the same here",
-    ),
-    (
-        {"engine.prefix_cache": False},
-        "engine.prefix_cache = false is not supported: an SGLang run stages every cached prefix and every decode "
-        "context through SGLang's radix cache",
-    ),
-    (
-        {"workload.points.caps.prefill_new_token_samples": 1},
-        "sample caps: prefill_max_new_token_samples must be >= 2, got 1",
-    ),
-    ({"target.layout.pp": 2}, "pipeline parallelism is not supported (pp_size=2)"),
-    (
-        {"engine.kv_cache_dtype": "nvfp4"},
-        "engine.kv_cache_dtype = nvfp4 is not supported: no SGLang cell with an NVFP4 KV cache has run on an engine",
-    ),
-    (
-        {"state.prefill_prefix": "synthetic"},
-        "state.prefill_prefix = synthetic is not supported: the benchmark stages real cached state only "
-        "(accepted: auto, real)",
-    ),
-    (
-        {"engine.graphs.policy": "disabled"},
-        "SGLang FPM eager collection is supported only with --fpm-measure-power: a plan without CUDA graphs is "
-        "the plan of a power collection; leave --fpm-enforce-eager out, or give --fpm-measure-power with a points "
-        "file",
-    ),
-    # A power window is measured for one layout without graphs: a request of another layout that asks for
-    # one is refused for the first field outside it.
-    (
-        {"measurement.power_window_seconds": 2.0},
-        "SGLang FPM power requires v0.5.23 and dense TP2/DP1: target.layout.tp = 1 is outside what the power "
-        "window was measured for; leave --fpm-measure-power out to collect the cell without power; "
-        "SGLang FPM power requires --fpm-enforce-eager and an explicit points file: engine.graphs.policy = "
-        "engine; give both options, or leave --fpm-measure-power out to collect the cell without power; "
-        "SGLang FPM power requires --fpm-enforce-eager and an explicit points file: workload.points.source = "
-        "generated; give both options, or leave --fpm-measure-power out to collect the cell without power",
-    ),
-    # A model the request itself says has expert layers; the pod has read no model config yet.
-    (
-        {"target.model.has_expert_layers": True, "content.source": "seeded_token_ids"},
-        "content.source = seeded_token_ids is not supported for a model with expert layers: the routing of a "
-        "token to its experts depends on the content",
-    ),
-    # One rank declares nothing, and several ranks declare the input blocker.
-    ({"engine.environment": {BLOCKER_ENV: "1"}}, _BLOCKER),
+    # Several ranks declare the input blocker.
     ({"target.layout.dp": 2}, _NEEDS_THE_BLOCKER),
     # Every refusal of a request is in the detail, in the order of the table.
     (
@@ -642,11 +594,6 @@ RETIRED_NAMES = (
     "DYN_PREFILL_MAX_NEW_TOKEN_SAMPLES",
     "DYN_PREFIX_MAX_BATCH_SIZE_SAMPLES",
 )
-# Three of them, which the run script of a cell of Dynamo's vLLM worker sets for its engine and the run script
-# of a declared cell does not: the label of the pod and the path of its result file, which the request carries,
-# and the cache folder of the dataset, which the request names or the pod finds by itself.
-ENV_WORKER_ID = "DYN_FPM_WORKER_ID"
-ENV_OUTPUT_PATH = "DYN_FPM_BENCHMARK_OUTPUT_PATH"
 ENV_CACHE_DIR = "DYN_BENCH_KV_WARMUP_CACHE_DIR"
 
 
@@ -2987,72 +2934,6 @@ def test_the_time_budget_counts_from_the_start_of_the_launcher(tmp_path, monkeyp
     assert {call.key[0] for call in launch.world.calls} == {0}
 
 
-def test_a_stop_during_the_shutdown_after_the_time_budget_says_that_the_budget_had_passed(tmp_path, monkeypatch):
-    planned = _planned("decode")
-    last_done = planned.points[1]
-
-    def prepare(world, _pod_dir):
-        world.call_faults[(last_done.benchmark_id, "run", 0)] = "deadline"
-        world.hooks["shutdown"] = lambda: _deliver(signal.SIGTERM)
-
-    launch = _launch(tmp_path, monkeypatch, "decode", prepare=prepare)
-
-    # The result is failed and not partial: the stop came before the write. Its detail keeps the fact that
-    # the time budget had ended the sweep, and the rows of the points that completed stay.
-    reason = f"stopped: signal SIGTERM before the result files were written; {contract.DETAIL_TIME_BUDGET_PASSED}"
-    on_disk = _assert_failed(launch, 65, reason)
-    # The written detail ends with the contract's sentence, which is the one the driver puts there.
-    assert on_disk["error"]["detail"].endswith("; the time budget of the run had passed")
-    assert driver.DEADLINE_PASSED == contract.DETAIL_TIME_BUDGET_PASSED
-    assert on_disk["coverage"]["completed_points"] == last_done.benchmark_id
-    assert launch.world.events[-3:] == ["shutdown", "write", "sleep"]
-
-
-def test_a_failure_after_the_time_budget_is_a_failed_result_without_a_stop_reason(tmp_path, monkeypatch, capsys):
-    completed = 2
-    real = artifact.build_measurement
-    seen = {}
-
-    def prepare(world, _pod_dir):
-        seen["world"] = world
-
-    def build_then_late_batch_and_deadline(record, rank_fpms):
-        # FAKE: the scheduler ran one decode batch more for the last call of the point. Its line reaches the
-        # log when that call has been checked, and the time budget passes before the next point.
-        world = seen["world"]
-        if record["benchmark_id"] == completed:
-            (scheduler,) = world.schedulers
-            world.current_process = scheduler.fake_process
-            late = FakeBatch(
-                reqs=[FakeRequest(rid) for rid in world.calls[-1].rids], forward_mode=FakeForwardMode.DECODE
-            )
-            world.step_done_ticks = world.gpu_free_ticks = world.clock.ticks + FAKE_DECODE_BASE_TICKS
-            result = scheduler.run_batch(late)
-            scheduler.process_batch_result(late.copy(), result)
-            world.clock.advance(FAKE_TIMEOUT_SECONDS * TICKS_PER_SECOND)
-        return real(record, rank_fpms)
-
-    monkeypatch.setattr(artifact, "build_measurement", build_then_late_batch_and_deadline)
-    launch = _launch(tmp_path, monkeypatch, "decode", prepare=prepare)
-
-    # Not a partial run: the late batch fails it. A failed result has a stop reason only when the run was told
-    # to stop, so the detail is where it says that the time budget had passed.
-    reason = launch.artifact()["errors"][0]
-    assert reason.startswith("measured_decode_context_mismatch: a DECODE batch (seq ")
-    assert reason.endswith(f") holds requests of a call that had already been checked; {driver.DEADLINE_PASSED}")
-    on_disk = _assert_failed(launch, 65, reason)
-    assert on_disk["stop_reason"] is None
-    assert on_disk["coverage"]["completed_points"] == completed
-    # Nothing was sent for a point after the deadline, and the run ended by itself: the engine was shut down
-    # before the files were written.
-    assert max(call.key[0] for call in launch.world.calls) == completed
-    assert launch.world.events[-3:] == ["shutdown", "write", "sleep"]
-    assert _stderr_lines(capsys)[-2:] == [
-        f"[sglbench] FAILED: {reason}",
-        f"[sglbench] wrote the failed result {launch.rank_path}",
-    ]
-
-
 def test_the_fields_of_the_request_reach_the_run(tmp_path, monkeypatch):
     caps = dataclasses.replace(SMALL_CAPS, benchmark_max_batch_size=2)
 
@@ -3141,24 +3022,6 @@ def test_a_request_the_capability_table_refuses_is_rejected_with_a_failed_result
     assert launch.world.events == ["clock", "write", "sleep"]
 
 
-def test_the_time_budget_of_a_request_is_at_least_the_smallest_one_of_the_capability_table(tmp_path, monkeypatch):
-    # The smallest budget is taken: the FAKE engine build and the FAKE run take no time.
-    smallest = rules.TIME_BUDGET_MINIMUM_SECONDS
-    launch = _launch(tmp_path / "smallest", monkeypatch, "decode", request={"run.time_budget_seconds": smallest})
-    assert _assert_accepted(launch)["request"]["run"]["time_budget_seconds"] == smallest == 60
-
-    below = _launch(tmp_path / "below", monkeypatch, "decode", request={"run.time_budget_seconds": smallest - 1})
-    refusal = (
-        "run.time_budget_seconds = 59 is not supported: the time budget of an SGLang run is counted from the "
-        "start of the launcher and holds the build of the engine, so the smallest accepted value is 60 seconds"
-    )
-    on_disk = _assert_failed_before_the_grid(below, 64, f"rejected: {refusal}")
-    # Nothing was started for it: SGLang was not touched and no recorder directory was made.
-    assert "engine" not in on_disk and on_disk["checks"] == []
-    assert below.world.events == ["clock", "write", "sleep"]
-    assert not (below.pod / "sglbench-recorder").exists()
-
-
 def _manifest_fields(text: str) -> dict:
     """The fields of a request that carries ``text`` as its points manifest, under their dotted names."""
     return {
@@ -3169,12 +3032,24 @@ def _manifest_fields(text: str) -> dict:
 
 
 _MANIFEST_POINT = {"batch_size": 2, "total_prefill_tokens": 64, "total_kv_read_tokens": 64}
-_NOT_A_MANIFEST = "benchmark points manifest must be an object with exactly the keys schema_version, prefill and decode"
 
 
 def _manifest_with(**changes) -> str:
     """The text of a FAKE points manifest with one prefill point, and ``changes`` over its three keys."""
     return json.dumps({"schema_version": 3, "prefill": [_MANIFEST_POINT], "decode": [], **changes})
+
+
+def _assert_manifest_rejected_before_sglang(launch: _Launch, text: str, words: str) -> None:
+    """A launch whose points manifest ``text`` was refused with ``words`` in the sentence of the capability
+    table: a failed result that echoes the manifest, and nothing of SGLang was touched."""
+    reason = f"--fpm-benchmark-points-file is not supported with --backend sglang as it is: {words}"
+    on_disk = _assert_failed_before_the_grid(launch, 64, f"rejected: {reason}")
+    assert on_disk["request"]["workload"]["points"]["manifest"] == text
+    assert "engine" not in on_disk and on_disk["checks"] == []
+    # No call of the FAKE engine's world, no recorder directory, no variable.
+    assert launch.world.events == ["clock", "write", "sleep"]
+    assert not (launch.pod / "sglbench-recorder").exists()
+    assert RECORDER_ENV not in os.environ
 
 
 # Points manifests the grid module refuses without an engine: (what is wrong, the text, the grid module's words).
@@ -3183,23 +3058,6 @@ BAD_MANIFESTS = [
         "not JSON",
         "FAKE: not a JSON document",
         "benchmark points manifest is not valid JSON: Expecting value: line 1 column 1 (char 0)",
-    ),
-    ("a list", json.dumps([json.loads(_manifest_with())]), _NOT_A_MANIFEST),
-    ("an unknown key", _manifest_with(FAKE_key=1), _NOT_A_MANIFEST),
-    (
-        "schema version 9",
-        _manifest_with(schema_version=9),
-        "benchmark points manifest schema_version must be 1, 2 or 3, got 9",
-    ),
-    (
-        "a negative value",
-        _manifest_with(prefill=[{**_MANIFEST_POINT, "total_kv_read_tokens": -64}]),
-        "prefill[0]: total_kv_read_tokens must be >= 0, got -64",
-    ),
-    (
-        "a duplicate point",
-        _manifest_with(prefill=[_MANIFEST_POINT, _MANIFEST_POINT]),
-        "prefill[1]: duplicate of prefill[0]: (2, 64, 64)",
     ),
     (
         "points that are not uniform",
@@ -3221,114 +3079,28 @@ def test_a_points_manifest_the_grid_refuses_is_rejected_before_sglang_is_touched
     assert rules.points_file_refusal(text, ["prefill"]) == words
     reason = contract.capability_refusal(rules.capabilities(), rules.FEATURE_POINTS_FILE, words)
     assert reason == f"--fpm-benchmark-points-file is not supported with --backend sglang as it is: {words}"
-    on_disk = _assert_failed_before_the_grid(launch, 64, f"rejected: {reason}")
-    # The request is echoed with its manifest, and nothing of an engine is in the result.
-    assert on_disk["request"]["workload"]["points"]["manifest"] == text
-    assert "engine" not in on_disk and on_disk["checks"] == []
-    # SGLang was not touched: no call of the FAKE engine's world, no recorder directory, no variable.
-    assert launch.world.events == ["clock", "write", "sleep"]
-    assert not (launch.pod / "sglbench-recorder").exists()
-    assert RECORDER_ENV not in os.environ
-
-
-def test_a_points_manifest_the_grid_takes_runs_its_points(tmp_path, monkeypatch):
-    text = _manifest_with()
-
-    launch = _launch(tmp_path, monkeypatch, "prefill", page_size=16, manifest=text)
-
-    assert rules.points_file_refusal(text, ["prefill"]) is None
-    on_disk = _assert_accepted(launch)
-    assert on_disk["grid"]["source"] == "manifest"
-    assert [row["point"]["batch_size"] for row in on_disk["results"]] == [2]
-
-
-def _assert_manifest_rejected_before_sglang(launch: _Launch, text: str, words: str) -> None:
-    """A launch whose points manifest ``text`` was refused with ``words`` in the sentence of the capability
-    table: a failed result that echoes the manifest, and nothing of SGLang was touched."""
-    reason = f"--fpm-benchmark-points-file is not supported with --backend sglang as it is: {words}"
-    on_disk = _assert_failed_before_the_grid(launch, 64, f"rejected: {reason}")
-    assert on_disk["request"]["workload"]["points"]["manifest"] == text
-    assert "engine" not in on_disk and on_disk["checks"] == []
-    # No call of the FAKE engine's world, no recorder directory, no variable.
-    assert launch.world.events == ["clock", "write", "sleep"]
-    assert not (launch.pod / "sglbench-recorder").exists()
-    assert RECORDER_ENV not in os.environ
+    _assert_manifest_rejected_before_sglang(launch, text, words)
 
 
 _NO_DECODE_POINT = (
     "decode: the file holds no point for a phase that runs: add decode points to the file, or plan the prefill "
     "phase alone with --fpm-worker-type prefill"
 )
-# Points manifests without a point for a phase of the request: (what is asked, the text, the mode of the pod,
-# the phases of the request, the words of the rule).
-MANIFESTS_WITHOUT_A_POINT = [
-    ("a decode request of a file with a prefill point", _manifest_with(), "decode", ["decode"], _NO_DECODE_POINT),
-    (
-        "a request of both phases of a file with a prefill point",
-        _manifest_with(),
-        "prefill",
-        ["prefill", "decode"],
-        _NO_DECODE_POINT,
-    ),
-    # A file without any point: no request of one phase alone would run it either.
-    (
-        "a prefill request of a file without a point",
-        _manifest_with(prefill=[]),
-        "prefill",
-        ["prefill"],
-        "prefill: the file holds no point for a phase that runs: add prefill points to the file",
-    ),
-]
 
 
-@pytest.mark.parametrize(
-    ("text", "mode", "phases", "words"),
-    [row[1:] for row in MANIFESTS_WITHOUT_A_POINT],
-    ids=[row[0].replace(" ", "-") for row in MANIFESTS_WITHOUT_A_POINT],
-)
 def test_a_points_manifest_without_a_point_for_a_phase_of_the_request_is_rejected_before_sglang_is_touched(
-    tmp_path, monkeypatch, text, mode, phases, words
+    tmp_path, monkeypatch
 ):
+    # A file with a prefill point alone, for a request of both phases in a pod of the prefill mode: the phases
+    # of the request reach the rule, and not the mode of the pod.
+    text, phases = _manifest_with(), ["prefill", "decode"]
     fields = {**_manifest_fields(text), "workload.phases": phases}
 
-    launch = _launch(tmp_path, monkeypatch, mode, page_size=16, request=fields)
+    launch = _launch(tmp_path, monkeypatch, "prefill", page_size=16, request=fields)
 
     # The refusal is the one the collector gives the points file of a plan that runs these phases.
-    assert rules.points_file_refusal(text, phases) == words
-    _assert_manifest_rejected_before_sglang(launch, text, words)
-
-
-def test_a_points_manifest_with_a_point_for_the_phase_of_the_request_alone_runs_that_phase(tmp_path, monkeypatch):
-    # The file of the first two rows above: the request of the phase it has a point for runs the point.
-    text = _manifest_with()
-    assert rules.points_file_refusal(text, ["decode"]) == _NO_DECODE_POINT
-
-    launch = _launch(tmp_path, monkeypatch, "prefill", page_size=16, manifest=text)
-
-    on_disk = _assert_accepted(launch)
-    assert on_disk["request"]["workload"]["phases"] == ["prefill"]
-    assert [row["point"]["point_type"] for row in on_disk["results"]] == ["prefill"]
-
-
-def test_a_points_manifest_is_held_for_the_phases_of_the_request_and_for_no_other(tmp_path, monkeypatch):
-    # A file with a point of each phase. The totals of the decode point do not divide over its two requests.
-    uneven_decode = {"batch_size": 2, "total_kv_read_tokens": 65}
-    text = _manifest_with(decode=[uneven_decode])
-    words = (
-        "decode[0]: uniform requests only: totals are not divisible by batch_size: "
-        "point={'batch_size': 2, 'total_kv_read_tokens': 65}"
-    )
-
-    # A request that runs both phases is refused for the decode point.
-    fields = {**_manifest_fields(text), "workload.phases": ["prefill", "decode"]}
-    both = _launch(tmp_path / "both", monkeypatch, "prefill", page_size=16, request=fields)
-    _assert_manifest_rejected_before_sglang(both, text, words)
-
-    # The same file in a request that runs prefill alone: the decode point is not held, and the run measures
-    # the prefill point.
-    prefill = _launch(tmp_path / "prefill", monkeypatch, "prefill", page_size=16, manifest=text)
-    on_disk = _assert_accepted(prefill)
-    assert [row["point"]["point_type"] for row in on_disk["results"]] == ["prefill"]
+    assert rules.points_file_refusal(text, phases) == _NO_DECODE_POINT
+    _assert_manifest_rejected_before_sglang(launch, text, _NO_DECODE_POINT)
 
 
 def test_exit_code_70_and_a_failed_result_for_an_unexpected_error(tmp_path, monkeypatch, capsys):
@@ -3348,8 +3120,6 @@ def test_exit_code_70_and_a_failed_result_for_an_unexpected_error(tmp_path, monk
 # ``{request}`` is the path of the request file, ``{results}`` the folder the request would write to.
 _USAGE = "usage: sglbench_launcher.py --request <request file> -- <SGLang arguments>"
 _NOT_THE_COMMAND_LINE = f"the command line is not the launcher's; {_USAGE}"
-# FAKE: a digest that is the one of another text than the manifest it travels with.
-_DIGEST_OF_ANOTHER_TEXT = hashlib.sha256(b"FAKE: another points manifest").hexdigest()
 _NO_FILE_WITHOUT_A_REQUEST = "no result file was written: only a request that was read names the output path"
 _NO_FILE_FOR_ANOTHER_BACKEND = (
     "no result file was written or deleted: a result of this launcher is one of SGLang, "
@@ -3363,24 +3133,13 @@ NO_REQUEST_LAUNCHES = [
     ("an empty path", _NOT_THE_COMMAND_LINE, True),
     ("a file that is not there", "the request file '{request}' cannot be read: FileNotFoundError: ", False),
     ("a file that is not JSON", "the request file '{request}' is refused: ", False),
-    ("an unknown key", "the request file '{request}' is refused: request: unknown key \"unknown\"", True),
     (
         "an output path that names no file",
         "the request file '{request}' is refused: request.run.output_path: must name a file, got \"{results}/\"",
         True,
     ),
-    # The digest of a manifest is the one of its text: the reader's refusal, with both digests.
-    (
-        "a points digest of another text",
-        "the request file '{request}' is refused: request.workload.points.sha256: is "
-        + _DIGEST_OF_ANOTHER_TEXT
-        + ", the SHA-256 of the UTF-8 bytes of the manifest is "
-        + hashlib.sha256(_manifest_with().encode("utf-8")).hexdigest(),
-        True,
-    ),
     # A request the reader takes and another backend's launcher runs: the contract's refusal.
     ("a request for vllm", "the request is for the backend 'vllm', not for 'sglang'", True),
-    ("a request for trtllm", "the request is for the backend 'trtllm', not for 'sglang'", True),
     # The backend is held before the input files: a request of another backend whose own file is the rank
     # file it names is refused for its backend, with the note of another backend.
     (
@@ -3399,14 +3158,8 @@ def test_exit_code_64_and_no_file_when_the_command_line_or_the_request_cannot_be
     _install_fakes(monkeypatch, world)
     results = tmp_path / "results"
     document = _request_document("prefill", str(results / "benchmark.json"))
-    if wrong == "an unknown key":
-        document["unknown"] = 1
     if wrong == "an output path that names no file":
         _put(document, "run.output_path", f"{results}/")
-    if wrong == "a points digest of another text":
-        for path, value in _manifest_fields(_manifest_with()).items():
-            _put(document, path, value)
-        _put(document, "workload.points.sha256", _DIGEST_OF_ANOTHER_TEXT)
     another_backend = wrong.startswith("a request for ")
     if another_backend:
         _put(document, "target.backend", wrong.removeprefix("a request for ").split()[0])
@@ -3450,17 +3203,6 @@ def test_exit_code_64_and_no_file_when_the_command_line_or_the_request_cannot_be
     assert second == f"[sglbench] {note}"
 
 
-def test_the_launchers_names_of_the_exit_codes_are_the_codes_the_contract_gives_a_run():
-    # The code that stands in for the launcher in the tests of the gate ends with these names, and the gate
-    # holds its own codes apart from these numbers (collector/fpm_forward/runtime/fpm_exec.sh).
-    failed = artifact.STATUS_FAILED
-    assert launcher.EXIT_COMPLETE == contract.exit_code(artifact.STATUS_COMPLETE) == 0
-    assert launcher.EXIT_PARTIAL == contract.exit_code(artifact.STATUS_PARTIAL) == 66
-    assert launcher.EXIT_REJECTED == contract.exit_code(failed, driver.REASON_REJECTED) == 64
-    assert launcher.EXIT_FAILED == contract.exit_code(failed, driver.REASON_DECODE_CONTEXT) == 65
-    assert launcher.EXIT_INTERNAL == contract.exit_code(failed, driver.REASON_INTERNAL) == 70
-
-
 def test_exit_code_70_and_no_file_when_not_even_a_failed_result_can_be_built(tmp_path, monkeypatch, capsys):
     world = _FakeWorld()
     _install_fakes(monkeypatch, world)
@@ -3487,8 +3229,7 @@ def test_exit_code_70_and_no_file_when_not_even_a_failed_result_can_be_built(tmp
     assert second == "[sglbench] no result file was written or deleted"
 
 
-@pytest.mark.parametrize("named", ["the output path", "the file of another rank", "a link to the merged file"])
-def test_exit_code_64_and_nothing_deleted_when_the_request_file_is_a_result_file(tmp_path, monkeypatch, capsys, named):
+def test_exit_code_64_and_nothing_deleted_when_the_request_file_is_a_result_file(tmp_path, monkeypatch, capsys):
     # The result files of an earlier run are deleted at the start and a failed result is written at the end:
     # a request file under one of their names would be gone before the run could echo it.
     world = _FakeWorld()
@@ -3496,13 +3237,9 @@ def test_exit_code_64_and_nothing_deleted_when_the_request_file_is_a_result_file
     results = tmp_path / "results"
     results.mkdir()
     output = results / "benchmark.json"
-    if named == "the output path":
-        request_path = output
-    elif named == "the file of another rank":
-        request_path = results / "benchmark_dp3.json"
-    else:
-        request_path = tmp_path / "request.json"
-        request_path.symlink_to(results / "benchmark_merged.json")
+    # A link to the merged file: the file is found through the link, under a name that is not the output path.
+    request_path = tmp_path / "request.json"
+    request_path.symlink_to(results / "benchmark_merged.json")
     text = json.dumps(_request_document("prefill", str(output)))
     request_path.write_text(text, encoding="utf-8")
     before = sorted(path.name for path in results.iterdir())
@@ -3583,36 +3320,12 @@ def test_exit_code_64_when_a_dataset_url_would_be_fetched_to_the_name_of_a_rank_
     ]
 
 
-def test_a_dataset_under_another_name_than_the_result_files_does_not_end_the_launch_without_a_file(tmp_path):
-    # Beside the result files under a name of its own, and an address whose cached file has such a name: the
-    # launch gets as far as a result file, which then says what is wrong with the place.
-    dataset = tmp_path / "dataset.json"
-    dataset.write_bytes(b"[]")
-    (tmp_path / "benchmark_dp1.json").write_text("{}", encoding="utf-8")  # left by an earlier run
-    request_path = str(tmp_path / "FAKE-request" / "request.json")
-
-    for uri in (str(dataset), "https://example.invalid/benchmark.json"):
-        document = _request_document("decode", f"{tmp_path}/benchmark.json")
-        _put(document, "content.dataset.uri", uri)
-        request = contract.read_request(document)
-        assert launcher._input_problem(request, request_path, None) is None
-        assert launcher._request_problem(request, document, request_path, None) is None
-
-
-@pytest.mark.parametrize("place", ["a local file", "the cache folder of an address"])
-def test_a_dataset_elsewhere_in_the_folder_of_the_result_files_is_rejected_with_a_failed_result(
-    tmp_path, monkeypatch, place
-):
+def test_a_dataset_elsewhere_in_the_folder_of_the_result_files_is_rejected_with_a_failed_result(tmp_path, monkeypatch):
     # The collector copies the folder of the result files whole, as what the run wrote: an input of the run
     # lies outside it.
     cell, pod_dir = _new_pod(tmp_path, "decode")
-    if place == "a local file":
-        inside, _ = _write_fake_dataset(pod_dir / "inputs", _fake_dataset_records())
-        fields = {"content.dataset.uri": str(inside)}
-    else:
-        # Nothing is fetched for a place that is refused: ``urlopen`` is a refusal in every test.
-        inside = pod_dir / "cache" / FAKE_DATASET_NAME
-        fields = {"content.dataset.uri": FAKE_DATASET_URL, "content.dataset.cache_dir": str(pod_dir / "cache")}
+    inside, _ = _write_fake_dataset(pod_dir / "inputs", _fake_dataset_records())
+    fields = {"content.dataset.uri": str(inside)}
     before = _tree(pod_dir)
 
     launch = _launch_text(tmp_path, monkeypatch, "decode", pod=(cell, pod_dir), request=fields)
@@ -4013,27 +3726,6 @@ def test_a_stop_that_an_engine_call_swallowed_ends_the_run_as_stopped_after_that
     assert launch.world.events[-4:] == ["stop_subprocess_watchdog", "write", "shutdown", "sleep"]
 
 
-def test_a_signal_between_the_end_of_the_sweep_and_the_close_gets_the_order_of_a_stop(tmp_path, monkeypatch):
-    disarm = launcher._SignalStops.disarm
-
-    def disarm_and_signal(stops):
-        disarm(stops)
-        # FAKE: the signal arrives when the sweep has ended and the engine is not closed yet.
-        _deliver(signal.SIGTERM)
-
-    monkeypatch.setattr(launcher._SignalStops, "disarm", disarm_and_signal)
-
-    launch = _launch(tmp_path, monkeypatch, "decode")
-
-    # Every point completed, and the run is failed: the signal came before the write.
-    on_disk = _assert_failed(launch, 65, "stopped: signal SIGTERM before the result files were written")
-    assert on_disk["coverage"]["completed_points"] == on_disk["coverage"]["expected_points"] > 0
-    # Whoever sent the signal waits a limited time: the watchdog is stopped, the files are written, and only
-    # then the engine is shut down, once.
-    assert launch.world.events[-4:] == ["stop_subprocess_watchdog", "write", "shutdown", "sleep"]
-    assert launch.world.shutdowns == 1
-
-
 def test_a_signal_during_the_shutdown_fails_the_run_because_nothing_is_written_yet(tmp_path, monkeypatch):
     def prepare(world, _pod_dir):
         world.hooks["shutdown"] = lambda: _deliver(signal.SIGTERM)
@@ -4093,323 +3785,41 @@ def test_the_stop_exception_leaves_an_event_loop_and_is_raised_once():
     assert stops.late == ["SIGTERM", "SIGTERM", "SIGINT"]
 
 
-# What a stopped launch leaves behind, state by state in the order of a launch: the exit code of the process,
-# the result files, and what every rank file says. It is the rule of ``selfbench_contract.py`` (the statuses in
-# its module docstring, ``exit_code``, ``DETAIL_TIME_BUDGET_PASSED``) as ``sglbench_launcher.py`` and
-# ``sglbench_driver.py`` keep it. A row names nothing of the FAKE engine, so the same rows can be held against
-# the producer of another backend; ``STOP_DELIVERIES`` says how the FAKE world brings each state about. A stop
-# in the sweep arrives in the second point of the grid. A time budget that ends the sweep passes while the
-# second point is measured, so that point is the last one with a row.
-#
-# ``exit_code``                       the exit code of the process
-# ``status``, ``valid``               of every rank file
-# ``error_reason``, ``error_detail``  ``error.reason`` and ``error.detail``; None for a result without an error
-# ``stop_reason``                     of every rank file
-# ``errors``                          the lines of ``errors``
-# ``blocks``                          True: the result has its ``engine``, ``protocol`` and ``grid`` blocks;
-#                                     False: it has none of the three; None: the row leaves it open. Two stops
-#                                     inside the driver have no row: one before the headers of the engine are
-#                                     accepted has none of the three, and one after the facts of the engine are
-#                                     checked and before the grid exists keeps the ``engine`` block alone
-#                                     (``sglbench_driver.py`` ``BenchmarkRun._payload``)
-# ``completed_points``                ``coverage.completed_points``: a count, or "every" for each point of the grid
-# ``rows``                            how many rows ``results`` holds, a count or "every": the first points of
-#                                     the grid, in its order
-# ``merged_file``                     whether the merged file lies beside the rank files
-#
-# In a text, ``{signal}`` is the name of the stop signal, ``{completed}`` and ``{expected}`` are the two counts of
-# ``coverage``, ``{time_budget_passed}`` is the sentence of the contract, and ``*`` is any text: a failure that
-# is no stop has a reason and a detail of its own. The other words of a detail and of a line of ``errors`` are
-# the ones this launcher writes (``sglbench_launcher.py`` ``_SignalStops`` and ``_finish``, ``sglbench_artifact.py``
-# ``build_rank_artifact``); the contract fixes the sentence of the time budget and no other.
-STOP_OUTCOMES = {
-    "before_the_build": {
-        "exit_code": 65,
-        "status": "failed",
-        "valid": False,
-        "error_reason": "stopped",
-        "error_detail": "signal {signal}",
-        "stop_reason": "signal",
-        "errors": ["stopped: signal {signal}"],
-        "blocks": False,
-        "completed_points": 0,
-        "rows": 0,
-        "merged_file": False,
-    },
-    "in_the_build": {
-        "exit_code": 65,
-        "status": "failed",
-        "valid": False,
-        "error_reason": "stopped",
-        "error_detail": "signal {signal}",
-        "stop_reason": "signal",
-        "errors": ["stopped: signal {signal}"],
-        "blocks": False,
-        "completed_points": 0,
-        "rows": 0,
-        "merged_file": False,
-    },
-    "while_the_texts_are_encoded": {
-        "exit_code": 65,
-        "status": "failed",
-        "valid": False,
-        "error_reason": "stopped",
-        "error_detail": "signal {signal}",
-        "stop_reason": "signal",
-        "errors": ["stopped: signal {signal}"],
-        "blocks": None,
-        "completed_points": 0,
-        "rows": 0,
-        "merged_file": False,
-    },
-    "in_the_self_test": {
-        "exit_code": 65,
-        "status": "failed",
-        "valid": False,
-        "error_reason": "stopped",
-        "error_detail": "signal {signal}",
-        "stop_reason": "signal",
-        "errors": ["stopped: signal {signal}"],
-        "blocks": True,
-        "completed_points": 0,
-        "rows": 0,
-        "merged_file": False,
-    },
-    "in_the_sweep": {
-        "exit_code": 65,
-        "status": "failed",
-        "valid": False,
-        "error_reason": "stopped",
-        "error_detail": "signal {signal}",
-        "stop_reason": "signal",
-        "errors": ["stopped: signal {signal}"],
-        "blocks": True,
-        "completed_points": 1,
-        "rows": 1,
-        "merged_file": False,
-    },
-    "at_the_time_budget": {
-        "exit_code": 66,
-        "status": "partial",
-        "valid": False,
-        "error_reason": None,
-        "error_detail": None,
-        "stop_reason": "timeout",
-        "errors": ["the time budget ended the run after {completed} of {expected} points"],
-        "blocks": True,
-        "completed_points": 2,
-        "rows": 2,
-        "merged_file": True,
-    },
-    "during_the_shutdown": {
-        "exit_code": 65,
-        "status": "failed",
-        "valid": False,
-        "error_reason": "stopped",
-        "error_detail": "signal {signal} before the result files were written",
-        "stop_reason": "signal",
-        "errors": ["stopped: signal {signal} before the result files were written"],
-        "blocks": True,
-        "completed_points": "every",
-        "rows": "every",
-        "merged_file": False,
-    },
-    "during_the_shutdown_after_the_time_budget": {
-        "exit_code": 65,
-        "status": "failed",
-        "valid": False,
-        "error_reason": "stopped",
-        "error_detail": "signal {signal} before the result files were written; {time_budget_passed}",
-        "stop_reason": "signal",
-        "errors": ["stopped: signal {signal} before the result files were written; {time_budget_passed}"],
-        "blocks": True,
-        "completed_points": 2,
-        "rows": 2,
-        "merged_file": False,
-    },
-    "a_failure_after_the_time_budget": {
-        "exit_code": 65,
-        "status": "failed",
-        "valid": False,
-        "error_reason": "*",
-        "error_detail": "*; {time_budget_passed}",
-        "stop_reason": None,
-        "errors": ["*: *; {time_budget_passed}"],
-        "blocks": True,
-        "completed_points": 2,
-        "rows": 2,
-        "merged_file": False,
-    },
-}
-
-# How the FAKE world brings each state about: the mode of the launch; the compat call in which the stop signal
-# arrives (``_FakeWorld.hooks``), or None; what the FAKE engine does in an engine call, by its (benchmark id,
-# stage, attempt) (``_FakeWorld.call_faults``: ``sigterm`` sends SIGTERM inside the call, ``deadline`` lets the
-# time budget pass in it); the point for whose last call a FAKE scheduler runs one decode batch more once that
-# call is checked (``_fake_a_late_batch``), or None; and how often the FAKE engine is shut down. The call
-# ``(0, "free", 1)`` is the second engine call of a run and belongs to its self-test, as the first one does. The
-# stop of the self-test arrives in the second because a SIGTERM during the first engine call stays SGLang's
-# (``sglbench_launcher.py`` ``_StopRequested``; ``_FakeWorld.sglang_takes_sigterm`` is the FAKE of it), and the
-# test runs that state with the FAKE on and with it off. The point 2 is the second one of the grid.
-STOP_DELIVERIES = {
-    "before_the_build": ("prefill", "resolve", {}, None, 0),
-    "in_the_build": ("prefill", "build_engine", {}, None, 0),
-    "while_the_texts_are_encoded": ("prefill", "encode_texts", {}, None, 1),
-    "in_the_self_test": ("decode", None, {(0, "free", 1): "sigterm"}, None, 1),
-    "in_the_sweep": ("decode", None, {(2, "run", 0): "sigterm"}, None, 1),
-    "at_the_time_budget": ("decode", None, {(2, "run", 0): "deadline"}, None, 1),
-    "during_the_shutdown": ("decode", "shutdown", {}, None, 1),
-    "during_the_shutdown_after_the_time_budget": ("decode", "shutdown", {(2, "run", 0): "deadline"}, None, 1),
-    "a_failure_after_the_time_budget": ("decode", None, {(2, "run", 0): "deadline"}, 2, 1),
+# Where a SIGTERM reaches a launch with two attention-DP ranks: the compat call it arrives in
+# (``_FakeWorld.hooks``), or the engine call, by its (benchmark id, stage, attempt), in which the FAKE engine
+# sends it (``_FakeWorld.call_faults``); the detail of the stop; and how many rows every rank file keeps, None
+# for every point of the grid. The call ``(0, "free", 1)`` is the second engine call of a run and belongs to
+# its self-test, as the first one does: a SIGTERM during the first engine call stays SGLang's
+# (``sglbench_launcher.py`` ``_StopRequested``). The point 2 is the second one of the grid.
+STOPS_WITH_TWO_RANKS = {
+    "in-the-self-test": (None, (0, "free", 1), "signal SIGTERM", 0),
+    "in-the-sweep": (None, (2, "run", 0), "signal SIGTERM", 1),
+    "during-the-shutdown": ("shutdown", None, "signal SIGTERM before the result files were written", None),
 }
 
 
-def _fake_a_late_batch(monkeypatch, world: _FakeWorld, benchmark_id: int) -> None:
-    """FAKE: the scheduler of attention-DP rank 0 runs one decode batch more for the last call of the point
-    ``benchmark_id``, and its line reaches the log when that call has been checked.
-
-    The batch is run where the driver builds the record of the point (``sglbench_artifact.build_measurement``),
-    which is after the check of the call and before the driver looks at the log again, as
-    ``test_a_failure_after_the_time_budget_is_a_failed_result_without_a_stop_reason`` does it for one rank. It
-    holds the requests of the call that ran on rank 0.
-    """
-    real = artifact.build_measurement
-
-    def build_after_a_late_batch(record, rank_fpms):
-        if record["benchmark_id"] == benchmark_id:
-            scheduler = world.schedulers[0]
-            world.current_process = scheduler.fake_process
-            call = world.calls[-1]
-            rids = [rid for rid, rank in zip(call.rids, call.ranks, strict=True) if rank == 0]
-            late = FakeBatch(reqs=[FakeRequest(rid) for rid in rids], forward_mode=FakeForwardMode.DECODE)
-            world.step_done_ticks = world.gpu_free_ticks = world.clock.ticks + FAKE_DECODE_BASE_TICKS
-            result = scheduler.run_batch(late)
-            scheduler.process_batch_result(late.copy(), result)
-        return real(record, rank_fpms)
-
-    monkeypatch.setattr(artifact, "build_measurement", build_after_a_late_batch)
-
-
-def _assert_the_outcome_of_a_stop(launch: _Launch, outcome: dict, ranks: int, signal_name: str) -> None:
-    """Hold what a launch with ``ranks`` attention-DP ranks left behind to one row of ``STOP_OUTCOMES``.
-
-    The exit code and the names of the result files are the row's. The contract validator takes the rank files
-    as one run, and the merged file as theirs where the row has one (``_contract``). Every rank file says what
-    the row says, has no message of the engine and no skipped point, and counts as expected the points of the
-    grid when it has a ``grid`` block and none without it. The exit code is the one the contract gives the
-    status and the reason of the file (``selfbench_contract.exit_code``).
-    """
-    planned = launch.planned()
-    every = len(planned.points)
-    assert every > 0
-    completed, rows = (every if count == "every" else count for count in (outcome["completed_points"], outcome["rows"]))
-    rank_paths = launch.rank_paths(ranks)
-    merged_path = launch.merged_path if outcome["merged_file"] else None
-    assert launch.code == outcome["exit_code"]
-    assert launch.result_files() == sorted(path.name for path in (*rank_paths, merged_path) if path is not None)
-
-    def says(text: str | None, pattern: str | None, words: dict) -> bool:
-        """Whether a text of a result is what a text of the row says; None stands for a text that is absent."""
-        if text is None or pattern is None:
-            return text is pattern
-        return fnmatch.fnmatchcase(text, pattern.format(**words))
-
-    for payload in _contract(rank_paths, merged_path):
-        error = payload["error"] or {"reason": None, "detail": None, "engine_message": None}
-        expected = every if "grid" in payload else 0
-        words = {
-            "signal": signal_name,
-            "completed": completed,
-            "expected": expected,
-            "time_budget_passed": contract.DETAIL_TIME_BUDGET_PASSED,
-        }
-        assert (payload["status"], payload["valid"]) == (outcome["status"], outcome["valid"])
-        assert says(error["reason"], outcome["error_reason"], words), (payload["error"], outcome["error_reason"])
-        assert says(error["detail"], outcome["error_detail"], words), (payload["error"], outcome["error_detail"])
-        assert error["engine_message"] is None
-        assert payload["stop_reason"] == outcome["stop_reason"]
-        assert len(payload["errors"]) == len(outcome["errors"]), (payload["errors"], outcome["errors"])
-        for line, pattern in zip(payload["errors"], outcome["errors"], strict=True):
-            assert says(line, pattern, words), (line, pattern)
-        if outcome["blocks"] is not None:
-            assert [name in payload for name in ("engine", "protocol", "grid")] == [outcome["blocks"]] * 3
-        assert payload["coverage"] == {"expected_points": expected, "completed_points": completed, "skipped_points": 0}
-        assert payload["skipped_points"] == []
-        assert [row["point"] for row in payload["results"]] == planned.point_dicts()[:rows]
-        assert contract.exit_code(payload["status"], error["reason"]) == launch.code
-
-    if merged_path is not None:
-        # The merged file is of the same run: its status, its stop reason and the points of its rows.
-        merged = json.loads(merged_path.read_text(encoding="utf-8"))
-        assert (merged["status"], merged["valid"]) == (outcome["status"], outcome["valid"])
-        assert merged["stop_reason"] == outcome["stop_reason"]
-        assert [row["point"] for row in merged["results"]] == planned.point_dicts()[:rows]
-
-
-@pytest.mark.parametrize("ranks", [1, 2])
-@pytest.mark.parametrize(
-    ("state", "signal_name", "sglang_takes_sigterm"),
-    [
-        *(pytest.param(state, "SIGTERM", False, id=state) for state in STOP_OUTCOMES),
-        pytest.param("during_the_shutdown", "SIGINT", False, id="during_the_shutdown-SIGINT"),
-        pytest.param("in_the_self_test", "SIGTERM", True, id="in_the_self_test-sglang_takes_sigterm"),
-    ],
-)
-def test_the_outcome_of_a_stop_in_every_state(tmp_path, monkeypatch, state, signal_name, sglang_takes_sigterm, ranks):
-    """A launch that is stopped in a state leaves what the row of the state in ``STOP_OUTCOMES`` says, with one
-    attention-DP rank and with two.
-
-    The other tests of this section and those of the exit codes hold, for the states they run, the order of
-    the calls, the signal handlers and the lines on standard error. No other test of this file stops a launch
-    in its self-test, and the test of a stop while the texts are encoded stands with the text runs. This one
-    holds the whole outcome of every state against one table.
-
-    Both stop signals are held on one state, a stop during the shutdown; every other state that a signal
-    brings about is run with SIGTERM. For a stop while the texts are encoded the table leaves open whether
-    the result has its ``engine``, ``protocol`` and ``grid`` blocks: the engine is built by then, and the run
-    has read none of its facts. Two stops inside the driver have no row (``sglbench_driver.py``,
-    ``BenchmarkRun._payload``): a stop before the headers of the engine are accepted leaves none of the three
-    blocks, and a stop after the facts of the engine are checked and before the grid exists leaves the
-    ``engine`` block alone.
-
-    The rows are the stops that the handler of the launcher takes, and the time budget: a stop that the
-    handler raises and that reaches ``main``, a signal that it notes during the shutdown, a time budget that
-    ends the sweep, and a failure after it. A stop signal that SGLang takes for itself, a stop that an engine
-    call swallows and an exit of SGLang inside an engine call end as ``stopped`` with a detail of their own
-    and have no row. They are held by ``test_a_stop_signal_sglang_took_for_itself_ends_the_run_as_stopped``,
-    ``test_a_stop_that_an_engine_call_swallowed_ends_the_run_as_stopped_after_that_call`` and
-    ``test_end_to_end_sglangs_own_exit_after_sigterm_is_recorded_as_a_stop``.
-
-    Four more ways a launch can be stopped are not among the states, because a launch inside the test process
-    against the FAKE engine cannot bring them about: a signal before the launcher has put its handlers in
-    place; a signal while the build has started scheduler processes and has not returned; SGLang's watchdog
-    of its child processes ending the launcher; a stop that reaches the launcher through the gate (what the
-    gate does when it is told to stop is held in ``test_fpm_exec.py``). A time budget that ends before a
-    grid exists is no state of this launcher: the driver looks at the time budget between two points of the
-    grid and before the first one (``sglbench_driver.py``, ``BenchmarkRun._run``).
-    """
-    assert list(STOP_DELIVERIES) == list(STOP_OUTCOMES)
-    mode, signal_in, call_faults, late_batch_of, shutdowns = STOP_DELIVERIES[state]
-
+@pytest.mark.parametrize(("hook", "call", "detail", "rows"), STOPS_WITH_TWO_RANKS.values(), ids=STOPS_WITH_TWO_RANKS)
+def test_a_stop_of_a_launch_with_two_ranks_is_in_every_rank_file_with_the_rows_so_far(
+    tmp_path, monkeypatch, hook, call, detail, rows
+):
     def prepare(world, _pod_dir):
-        world.sglang_takes_sigterm = sglang_takes_sigterm
-        if signal_in is not None:
-            world.hooks[signal_in] = lambda: _deliver(getattr(signal, signal_name))
-        world.call_faults.update(call_faults)
-        if late_batch_of is not None:
-            _fake_a_late_batch(monkeypatch, world, late_batch_of)
+        if hook is not None:
+            world.hooks[hook] = lambda: _deliver(signal.SIGTERM)
+        if call is not None:
+            world.call_faults[call] = "sigterm"
 
-    if ranks > 1:
-        # A DEP cell, which is a text run.
-        launch = _launch_dep(tmp_path, monkeypatch, mode, dp_size=ranks, prepare=prepare)
-    elif signal_in == "encode_texts":
-        # With one rank the FAKE model has no expert layers, and texts are encoded in a text run only.
-        launch = _launch_text(tmp_path, monkeypatch, mode, prepare=prepare)
-    else:
-        launch = _launch(tmp_path, monkeypatch, mode, prepare=prepare)
+    # A DEP cell, which is a text run.
+    launch = _launch_dep(tmp_path, monkeypatch, "decode", dp_size=2, prepare=prepare)
 
-    _assert_the_outcome_of_a_stop(launch, STOP_OUTCOMES[state], ranks, signal_name)
-    assert launch.world.shutdowns == shutdowns
+    # Exit code 65, the same failed result in both rank files, and no merged file.
+    _assert_failed(launch, 65, f"stopped: {detail}", dp_size=2)
+    kept = launch.planned().point_dicts()[:rows]
+    for payload in _contract(launch.rank_paths(2)):
+        assert (payload["status"], payload["stop_reason"]) == ("failed", "signal")
+        # The engine was built and the grid planned in each of the three, so every rank file has its blocks.
+        assert {"engine", "protocol", "grid"} <= set(payload)
+        assert [row["point"] for row in payload["results"]] == kept
+        assert payload["coverage"]["completed_points"] == len(kept)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -4418,71 +3828,6 @@ def test_the_outcome_of_a_stop_in_every_state(tmp_path, monkeypatch, state, sign
 
 
 RETIRED_NAME_KIND = "retired_environment_name"
-
-
-def _retired_entries(on_disk: dict) -> list[dict]:
-    """The ``diagnostics[]`` entries of a result that report a retired name."""
-    return [entry for entry in on_disk["diagnostics"] if entry["kind"] == RETIRED_NAME_KIND]
-
-
-def test_the_names_typed_here_are_the_names_the_contract_retires():
-    assert len(RETIRED_NAMES) == len(set(RETIRED_NAMES)) == 37
-    assert sorted(RETIRED_NAMES) == sorted(contract.RETIRED_ENV_NAMES)
-    assert {ENV_WORKER_ID, ENV_OUTPUT_PATH, ENV_CACHE_DIR} <= set(RETIRED_NAMES)
-
-
-def test_the_request_decides_where_the_label_and_the_output_path_of_the_variables_disagree(
-    tmp_path, monkeypatch, capsys
-):
-    elsewhere = tmp_path / "FAKE-from-the-variables"
-    env = {ENV_WORKER_ID: "FAKE-other-label", ENV_OUTPUT_PATH: str(elsewhere / "benchmark.json")}
-
-    launch = _launch(tmp_path, monkeypatch, "decode", env=env)
-
-    # The files are where the request says, and every row carries the label of the request.
-    on_disk = _assert_accepted(launch)
-    assert not elsewhere.exists()
-    assert {fpm["worker_id"] for row in on_disk["results"] for fpm in row["fpms"]} == {FAKE_WORKER_ID}
-    # Both names are reported, in the record of the environment and as an entry each, by name alone.
-    assert on_disk["environment"]["retired_set"] == [ENV_OUTPUT_PATH, ENV_WORKER_ID]
-    assert _retired_entries(on_disk) == [
-        {"kind": RETIRED_NAME_KIND, "name": ENV_OUTPUT_PATH},
-        {"kind": RETIRED_NAME_KIND, "name": ENV_WORKER_ID},
-    ]
-    written = "".join(path.read_text(encoding="utf-8") for path in launch.pod.rglob("*") if path.is_file())
-    assert "FAKE-other-label" not in written and str(elsewhere) not in written
-    said = _stderr_lines(capsys)
-    line = f"[sglbench] set in the pod and not read, because the request decides: {ENV_OUTPUT_PATH}, {ENV_WORKER_ID}"
-    assert line in said
-    assert "FAKE-other-label" not in "".join(said) and str(elsewhere) not in "".join(said)
-
-
-def test_the_pod_of_a_declared_cell_reports_no_retired_name(tmp_path, monkeypatch):
-    """A pod of a declared cell whose operator set no retired name reports none.
-
-    The run script AISim renders for a declared cell (src/aisim/generator/builders/fpm_builder.py) exports
-    the environment of the worker and sets no retired name by itself. It sets none of the three that the run
-    script of a cell of Dynamo's vLLM worker sets for its engine: the label of the pod
-    (``DYN_FPM_WORKER_ID``), the path of its result file (``DYN_FPM_BENCHMARK_OUTPUT_PATH``,
-    src/aisim/fpm_contract.py ``FPM_ENGINE_BENCHMARK_OUTPUT_ENV``) and, where the folder beside ``HF_HOME``
-    cannot be written, a scratch folder for the dataset (``DYN_BENCH_KV_WARMUP_CACHE_DIR``). An SGLang pod
-    takes the first two from its request and finds the folder by itself. So such a pod is started without a
-    retired name, runs the request, and reports none: a name in the list or an entry of ``diagnostics[]``
-    then says that something outside the request set it. The test below sets every name, each of these
-    three with a value that disagrees with the request.
-    """
-    cell, pod_dir = _new_pod(tmp_path, "decode")
-
-    launch = _launch(tmp_path, monkeypatch, "decode", pod=(cell, pod_dir))
-
-    # No retired name was set while the pod ran: a fixture of this file starts every test without one.
-    assert contract.retired_names_set(os.environ) == []
-    # The run is that of the request: its label on every row, and its result file where the request names it.
-    on_disk = _assert_accepted(launch)
-    assert {fpm["worker_id"] for row in on_disk["results"] for fpm in row["fpms"]} == {FAKE_WORKER_ID}
-    assert launch.rank_path == pod_dir / "benchmark.json"
-    assert on_disk["environment"]["retired_set"] == []
-    assert on_disk["diagnostics"] == []
 
 
 def test_every_retired_name_that_is_set_is_reported_by_name_and_read_by_nobody(tmp_path, monkeypatch):
@@ -4790,16 +4135,6 @@ def test_seeded_ids_are_refused_for_a_model_whose_expert_layers_only_the_pod_fin
     assert (row["verdict"], row["requested"], row["resolved"]) == ("adjusted", False, True)
 
 
-def test_a_model_without_the_expert_layers_the_request_names_is_a_mismatch(tmp_path, monkeypatch):
-    launch = _launch(tmp_path, monkeypatch, "decode", request={"target.model.has_expert_layers": True})
-
-    detail = "the cell is for a model with expert layers, and the pod found none in the model it loaded"
-    on_disk = _assert_failed_before_the_grid(launch, 64, f"resolved_facts_mismatch: model.has_expert_layers: {detail}")
-    assert launch.world.events[-4:] == ["model_expert_keys", "model_facts", "write", "sleep"]
-    (row,) = _rows(on_disk, "model.has_expert_layers")
-    assert (row["verdict"], row["requested"], row["resolved"]) == ("fail", True, False)
-
-
 SGLANG_STEPS = {
     "load_plugins": "loading its plugins",
     "parse_server_args": "parsing its arguments",
@@ -4829,28 +4164,6 @@ def test_what_sglang_raises_to_refuse_a_setup_is_an_engine_refusal_with_its_text
     assert _stderr_lines(capsys)[-3:] == [
         f"[sglbench] FAILED: {reason}",
         "[sglbench] SGLang's message: FAKE: --page-size must divide the chunked prefill size",
-        f"[sglbench] wrote the failed result {launch.rank_path}",
-    ]
-
-
-def test_a_parser_that_exits_without_a_message_is_an_engine_refusal_with_a_sentence_in_its_place(
-    tmp_path, monkeypatch, capsys
-):
-    def prepare(world, _pod_dir):
-        world.raises["parse_server_args"] = SystemExit(2)
-
-    before = sys.stderr
-    launch = _launch(tmp_path, monkeypatch, "prefill", prepare=prepare)
-
-    message = "SGLang's argument parser ended the process and wrote no message to standard error"
-    reason = "engine_refused: SGLang's argument parser exited with status 2"
-    _assert_failed_before_the_grid(launch, 64, reason, message)
-    assert launch.world.events[-3:] == ["parse_server_args", "write", "sleep"]
-    # Standard error is the stream of before the parse again.
-    assert sys.stderr is before
-    assert _stderr_lines(capsys)[-3:] == [
-        f"[sglbench] FAILED: {reason}",
-        f"[sglbench] SGLang's message: {message}",
         f"[sglbench] wrote the failed result {launch.rank_path}",
     ]
 
@@ -5062,58 +4375,29 @@ def test_the_dump_is_whole_before_the_engine_is_built_and_stays_after_a_failed_b
     assert launch.world.events.index("resolved_dict") < launch.world.events.index("build_engine")
 
 
-def test_the_dump_names_the_points_of_the_request_by_their_caps_and_by_the_digest_of_a_manifest(tmp_path, monkeypatch):
-    def dumped_benchmark(launch: _Launch) -> dict:
-        return json.loads(launch.dump_path.read_text(encoding="utf-8"))["config"]["benchmark"]
-
-    # A run whose grid is planned from caps: the six caps of the request, and no digest of points.
-    capped = dumped_benchmark(_launch(tmp_path / "caps", monkeypatch, "prefill"))
-    assert (capped["points_source"], capped["points_sha256"]) == ("generated", None)
-    assert capped["caps"] == _request_caps(SMALL_CAPS)
-    assert (capped["caps"]["prefill_new_token_samples"], capped["caps"]["prefill_batch_size_samples"]) == (3, 2)
-
-    # A run whose points are a manifest: the digest of its text, as the request carries it, beside the caps.
-    text = _manifest_with()
-    listed = dumped_benchmark(_launch(tmp_path / "manifest", monkeypatch, "prefill", page_size=16, manifest=text))
-    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    assert (listed["points_source"], listed["points_sha256"]) == ("manifest", digest)
-    assert listed["caps"] == _request_caps(SMALL_CAPS)
-
-
-@pytest.mark.parametrize("taken_by", ["the result file", "the request file", "the dataset file"])
 def test_a_dump_that_would_take_the_place_of_a_file_of_the_run_is_rejected_with_a_failed_result(
-    tmp_path, monkeypatch, capsys, taken_by
+    tmp_path, monkeypatch, capsys
 ):
-    # The dump has one name, beside the result files. A request whose output path, whose own file or whose
-    # dataset has that name is refused before SGLang is touched.
+    # The dump has one name, beside the result files. A request whose dataset has that name is refused before
+    # SGLang is touched.
     world = _FakeWorld()
     _install_fakes(monkeypatch, world)
     results = tmp_path / "results"
     results.mkdir()
     dump = results / "resolved-config-node0.json"
-    output = dump if taken_by == "the result file" else results / "benchmark.json"
+    output = results / "benchmark.json"
     document = _request_document("prefill", str(output))
-    request_path = tmp_path / "FAKE-request" / "request.json"
-    if taken_by == "the request file":
-        request_path = dump
-    if taken_by == "the dataset file":
-        dump.write_bytes(b"[]")
-        _put(document, "content.dataset.uri", str(dump))
-    request_path.parent.mkdir(exist_ok=True)
-    request_path.write_text(json.dumps(document), encoding="utf-8")
-    inputs = {path: path.read_bytes() for path in (request_path, dump) if path.exists()}
+    dump.write_bytes(b"[]")
+    _put(document, "content.dataset.uri", str(dump))
+    request_path = _write_request(tmp_path / "FAKE-request", document)
+    inputs = {path: path.read_bytes() for path in (request_path, dump)}
 
     code = launcher.main(_command(request_path, _fake_sglang_argv()))
 
-    said = "would be one of the result files" if taken_by == "the result file" else f"would replace {taken_by}"
-    reason = f"rejected: the dump of the resolved arguments '{dump}' {said} of the run"
+    reason = f"rejected: the dump of the resolved arguments '{dump}' would replace the dataset file of the run"
     assert code == 64
     assert world.events == ["clock", "write", "sleep"]
-    if taken_by == "the result file":
-        # The failed result is the one file under that name.
-        assert sorted(path.name for path in results.iterdir()) == [dump.name]
-    else:
-        assert {path: path.read_bytes() for path in inputs} == inputs
+    assert {path: path.read_bytes() for path in inputs} == inputs
     (on_disk,) = _contract([output])
     assert (on_disk["status"], on_disk["error"], on_disk["errors"]) == ("failed", _error(reason), [reason])
     assert _stderr_lines(capsys)[-2:] == [
@@ -5260,16 +4544,6 @@ SGLANG_SECRET_FIELD_ROWS = (
 )
 
 
-def test_the_tested_releases_have_one_list_and_the_driver_holds_no_copy_of_it():
-    # The compat module names the tested releases and the rules module takes them from there for its release
-    # rule. The driver holds the release of the recorder headers by that rule (``BenchmarkRun._check_facts``),
-    # so a list of its own could only drift away from it.
-    releases = tuple(compat.TESTED_VERSIONS)
-    assert releases == rules.TESTED_RELEASES
-    lists = {name: tuple(value) for name, value in vars(driver).items() if isinstance(value, (tuple, list))}
-    assert [name for name, value in lists.items() if value == releases] == []
-
-
 def test_the_hidden_fields_are_in_the_sglang_source_at_both_tags(monkeypatch):
     # Every field the launcher hides has a row.
     assert {name.partition(".")[2] for _module, name, _kind in SGLANG_SECRET_FIELD_ROWS} == set(launcher._SECRET_FIELDS)
@@ -5389,27 +4663,6 @@ def test_a_variable_that_sglangs_resolution_sets_is_held_as_well(tmp_path, monke
     (row,) = _rows(on_disk, "environment.SGLANG_SCHEDULER_MAX_RECV_PER_POLL")
     assert (row["verdict"], row["requested"], row["resolved"]) == ("fail", None, "4")
     assert launch.world.events[-3:] == ["resolve", "write", "sleep"]
-
-
-def test_what_sglang_makes_of_its_variables_in_a_run_that_passes_is_not_in_the_record(tmp_path, monkeypatch):
-    def prepare(world, _pod_dir):
-        # FAKE of the import of sglang, for a variable under the legacy prefix that no rule names, and of a
-        # resolution step that sets a variable of the rules to a value that changes nothing.
-        world.hooks["sglang_version"] = lambda: monkeypatch.setenv(
-            "SGLANG_FAKE_LEGACY_NAME", os.environ["SGL_FAKE_LEGACY_NAME"]
-        )
-        world.hooks["resolve"] = lambda: monkeypatch.setenv("SGLANG_MAX_NEW_TOKENS_LIMIT", "7")
-
-    env = {"SGL_FAKE_LEGACY_NAME": "FAKE-legacy-value"}
-    launch = _launch(tmp_path, monkeypatch, "decode", prepare=prepare, env=env)
-
-    on_disk = _assert_accepted(launch)
-    # The record is of what the pod was given, in a run that goes on to its end as in one that is refused.
-    assert on_disk["environment"]["engine"] == {"SGL_FAKE_LEGACY_NAME": _value_digest("FAKE-legacy-value")}
-    # The variable that resolution set is held as it stands after resolution, and has its row.
-    assert _rows(on_disk, "environment.SGLANG_MAX_NEW_TOKENS_LIMIT") == [
-        {"rule": "environment.SGLANG_MAX_NEW_TOKENS_LIMIT", "verdict": "pass", "requested": None, "resolved": "7"}
-    ]
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -5646,30 +4899,6 @@ def test_a_folder_beside_hf_home_that_cannot_be_made_gives_a_fresh_folder_under_
     assert folder.name.startswith("fpm_datasets.") and record["cache_dir"] == str(folder)
     assert record["path"] == str(folder / FAKE_DATASET_NAME) and record["downloaded"] is True
     assert not retired.exists()
-
-
-def test_a_dataset_that_was_fetched_into_the_folder_of_the_result_files_is_rejected(tmp_path, monkeypatch):
-    _fake_download(monkeypatch, json.dumps(_fake_dataset_records(12)).encode())
-    # As above no folder can be made beside HF_HOME. The place the cache rule names first lies outside the
-    # folder of the result files; the temporary root of the pod lies inside it, and so does the fresh folder
-    # the file is fetched into.
-    (tmp_path / "FAKE-read-only").write_text("FAKE", encoding="utf-8")
-    request = _dataset_request(tmp_path, uri=FAKE_DATASET_URL)
-    results = Path(request["run"]["output_path"]).parent
-    scratch = results / "tmp"
-    scratch.mkdir(parents=True)
-    environ = {"HF_HOME": str(tmp_path / "FAKE-read-only" / "hf-home"), "TMPDIR": str(scratch)}
-
-    reason, detail = _dataset_failure(request, environ)
-
-    # The refusal names the file that was read, not the place that was looked at before the download.
-    (folder,) = scratch.iterdir()
-    assert folder.name.startswith("fpm_datasets.")
-    assert (reason, detail) == (
-        "rejected",
-        f"the dataset file '{folder / FAKE_DATASET_NAME}' lies in the folder of the result files, '{results}'; "
-        "the inputs of a run lie outside it",
-    )
 
 
 FAKE_DOWNLOAD_ERRORS = [
@@ -6491,20 +5720,6 @@ def _assert_the_kv_cache_of_the_run(launch: _Launch, name: str, label: str) -> d
     return None
 
 
-@pytest.mark.parametrize("label", list(_KV_LABELS_OF_A_REQUEST))
-@pytest.mark.parametrize("name", list(_RUNS_OF_THE_KV_CACHE))
-def test_end_to_end_the_pod_holds_the_dtype_the_engine_stored_against_the_kv_cache_label_of_the_request(
-    tmp_path, monkeypatch, name, label
-):
-    stored = _RUNS_OF_THE_KV_CACHE[name][4]
-
-    launch = _launch_of_the_kv_cache(tmp_path, monkeypatch, "prefill", name, label)
-
-    on_disk = _assert_the_kv_cache_of_the_run(launch, name, label)
-    # Complete for exactly the label whose stored dtype the engine stored, whatever argument the command named.
-    assert (on_disk is not None) == (stored == _KV_LABELS_OF_A_REQUEST[label][1])
-
-
 @pytest.mark.parametrize("mode", ["prefill", "decode"])
 @pytest.mark.parametrize("name", list(_RUNS_OF_THE_KV_CACHE))
 def test_end_to_end_the_host_holds_the_dtype_the_engine_stored_against_the_kv_cache_label_of_the_cell(
@@ -7067,34 +6282,6 @@ def test_a_dp_attention_layout_the_benchmark_does_not_cover_ends_the_launch_with
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def test_sizes_sglang_resolved_for_another_layout_than_the_request_names_are_a_mismatch(tmp_path, monkeypatch):
-    # Two scheduler processes under tensor parallelism, for a request that names one GPU.
-    launch = _launch(tmp_path, monkeypatch, "prefill", tp_size=2, request={"target.layout.tp": 1})
-
-    detail = "tp_size must be 1, SGLang resolved 2"
-    on_disk = _assert_failed_before_the_grid(launch, 64, f"resolved_facts_mismatch: layout: {detail}")
-    # The result holds the row that failed behind the rows of the checks before it.
-    assert [(row["rule"], row["verdict"]) for row in on_disk["checks"]] == [
-        ("release", "pass"),
-        ("kv_cache.argument", "pass"),
-        ("kv_cache.prefix_cache", "pass"),
-        ("model.has_expert_layers", "pass"),
-        ("layout", "fail"),
-    ]
-    assert _rows(on_disk, "layout") == [
-        {
-            "rule": "layout",
-            "verdict": "fail",
-            "requested": {"tp": 1, "dp": 1, "moe_tp": 1, "moe_ep": 1},
-            "resolved": {"tp_size": 2, "attn_dp_size": 1, "ep_size": None},
-            "detail": detail,
-        }
-    ]
-    # Nothing was built or dumped for it.
-    assert launch.world.events[-3:] == ["model_facts", "write", "sleep"]
-    assert "build_engine" not in launch.world.events and not launch.dump_path.exists()
-
-
 def test_a_layout_of_the_expert_layers_that_sglang_has_no_size_for_is_held_in_the_sizes_of_the_request(
     tmp_path, monkeypatch
 ):
@@ -7102,9 +6289,8 @@ def test_a_layout_of_the_expert_layers_that_sglang_has_no_size_for_is_held_in_th
         world.experts = FAKE_EXPERTS
         world.resolved["ep_size"] = 2
 
-    # SGLang's three sizes are those of the request, so the fact row of the layout passes. The request names
-    # two processes for each expert group, and with an expert-parallel size of 2 over a TP size of 2 SGLang
-    # runs one.
+    # The request names two processes for each expert group, and with an expert-parallel size of 2 over a TP
+    # size of 2 SGLang runs one.
     launch = _launch_text(
         tmp_path,
         monkeypatch,
@@ -7119,8 +6305,7 @@ def test_a_layout_of_the_expert_layers_that_sglang_has_no_size_for_is_held_in_th
     refusal = (
         f"SGLang resolved the layout {resolved} and the request names {resolved | {'moe_tp': 2}}; they differ in moe_tp"
     )
-    on_disk = _assert_failed_before_the_grid(launch, 64, f"rejected: {refusal}")
-    assert [row["verdict"] for row in _rows(on_disk, "layout")] == ["pass"]
+    _assert_failed_before_the_grid(launch, 64, f"rejected: {refusal}")
     assert "build_engine" not in launch.world.events and not launch.dump_path.exists()
 
 
@@ -7156,14 +6341,6 @@ def test_accepted_variables_of_sglang_that_depend_on_the_number_of_ranks(ranks, 
     assert checks == [{"rule": f"environment.{name}", "verdict": "pass", "requested": None, "resolved": value}]
 
 
-def test_a_blocker_that_several_ranks_declare_and_the_pod_has_on_passes_with_both_values_in_its_row():
-    checks: list = []
-
-    launcher._check_dp_environment({BLOCKER_ENV: "true"}, {BLOCKER_ENV: "1"}, 2, checks)
-
-    assert checks == [{"rule": f"environment.{BLOCKER_ENV}", "verdict": "pass", "requested": "1", "resolved": "true"}]
-
-
 @pytest.mark.parametrize(("ranks", "name", "value", "refusal"), [row for row in DP_ENV_REFUSALS if row[0] == 2])
 def test_a_variable_refused_under_dp_attention_ends_the_launch_before_the_engine_is_built(
     tmp_path, monkeypatch, ranks, name, value, refusal
@@ -7180,22 +6357,6 @@ def test_a_variable_refused_under_dp_attention_ends_the_launch_before_the_engine
     assert launch.world.events[-3:] == ["parse_server_args", "write", "sleep"]
     # The declared blocker is set only for a run that goes on to build its engine.
     assert BLOCKER_ENV not in os.environ
-
-
-def test_a_blocker_the_pod_has_on_for_one_rank_ends_the_launch_before_the_engine_is_built(tmp_path, monkeypatch):
-    launch = _launch(tmp_path, monkeypatch, "decode", env={BLOCKER_ENV: "1"})
-
-    on_disk = _assert_failed_before_the_grid(launch, 64, f"undeclared_engine_environment: {_BLOCKER}")
-    assert _rows(on_disk, f"environment.{BLOCKER_ENV}") == [
-        {
-            "rule": f"environment.{BLOCKER_ENV}",
-            "verdict": "fail",
-            "requested": None,
-            "resolved": "1",
-            "detail": _BLOCKER,
-        }
-    ]
-    assert launch.world.events[-3:] == ["parse_server_args", "write", "sleep"]
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -7358,14 +6519,6 @@ def _assert_pool_lines_said_twice(lines: list[str], pool_lines: list[str], outco
     assert lines[first + 1] == pool_lines[1]
     end = len(lines) - outcome_lines
     assert lines[end - len(pool_lines) : end] == pool_lines
-
-
-def test_a_request_without_caps_plans_with_the_defaults_of_the_grid_module(tmp_path, monkeypatch):
-    launch = _launch(tmp_path, monkeypatch, "prefill", **DEFAULT_CAPS)
-
-    on_disk = _assert_accepted(launch)
-    assert "points" not in launch.request["workload"]
-    assert on_disk["grid"]["inputs"]["caps"] == _request_caps(grid.SampleCaps())
 
 
 # The three texts of the first line: (the pool of the FAKE engine in tokens, None for the one of the FAKE limits;

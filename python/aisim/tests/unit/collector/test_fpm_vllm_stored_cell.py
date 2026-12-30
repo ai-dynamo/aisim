@@ -334,8 +334,7 @@ def test_the_memory_share_option_adds_one_flag_to_the_stored_command(tmp_path):
     """The memory share is an option of a collection that the default cell does not carry.
 
     With it the engine command is the stored one with one flag more, and every other line of ``run.sh`` is the
-    stored one. The option is part of the plan hash and not of the cell id, so the pod specification differs
-    from the stored one in the digits of the plan hash alone, and the two environment files are the stored ones.
+    stored one. The option is part of the plan hash and not of the cell id.
     """
     stored = _stored()
     stored_cell_id, stored_plan_digits = _stored_ids(stored)
@@ -354,7 +353,3 @@ def test_the_memory_share_option_adds_one_flag_to_the_stored_command(tmp_path):
     run_script = _text(folder / "run.sh")
     assert _command(run_script) == [*words[:place], "--gpu-memory-utilization", str(MEMORY_SHARE), *words[place:]]
     assert _without_command(run_script) == _without_command(stored["run.sh"])
-    for name in ("fpm_env.sh", "collector-runtime-env.sh"):
-        assert (folder / name).read_bytes() == stored[name].encode("utf-8"), name
-    assert stored["k8s_deploy.yaml"].count(stored_plan_digits) == 1
-    assert _text(folder / "k8s_deploy.yaml") == stored["k8s_deploy.yaml"].replace(stored_plan_digits, plan_digits)

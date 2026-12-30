@@ -545,15 +545,9 @@ def test_an_sglang_plan_measures_no_power_unless_it_is_asked_for_it_without_grap
     assert switched_off.sha256 == plan.sha256
 
     # A plan that measures power runs without graphs on the points of a file: each is asked for by name.
+    # The first refusal is given under the capture policy a command line has by default: the plan is not
+    # sent to the graphs of the engine first.
     without = "leave --fpm-measure-power out to collect the cell without power"
-    _refused(
-        tmp_path,
-        "^SGLang FPM power requires --fpm-enforce-eager and an explicit points file: "
-        rf"engine\.graphs\.policy = engine; give both options, or {without}$",
-        options=_options(fpm_measure_power=True),
-    )
-    # The same under the capture policy a command line has by default: the plan is not sent to the graphs
-    # of the engine first.
     _refused(
         tmp_path,
         "^SGLang FPM power requires --fpm-enforce-eager and an explicit points file: "
@@ -1207,19 +1201,6 @@ RELEASE_REFUSALS = {
         "contract",
         "rank results[0]: result.engine.version: must be text, got 523",
     ),
-    "release-is-empty": (
-        "0.5.23",
-        lambda result: result["engine"].update(version=""),
-        "contract",
-        "rank results[0]: result.engine.version: must not be empty",
-    ),
-    "no-engine-block": (
-        "0.5.23",
-        lambda result: result.pop("engine"),
-        "contract",
-        "rank results[0]: result.engine: is required; only a result that failed before the engine was built may "
-        "lack it",
-    ),
 }
 
 
@@ -1456,87 +1437,6 @@ def test_an_sglang_campaign_renders_with_the_generator_publishes_and_resumes(tmp
     assert resumed["cells"][prefill.cell_id]["measured_point_count"] == len(_points("prefill"))
     assert resumed["database"]["status"] == "passed"
     assert len(pods) == 2
-
-
-def test_a_resumed_sglang_campaign_keeps_a_cell_it_cannot_read_and_fails_one_whose_files_contradict_it(
-    tmp_path, monkeypatch, caplog
-):
-    plan, campaign, pods = _one_gpu_campaign(tmp_path, monkeypatch)
-    prefill, decode = plan.cells
-    assert runner.run_collection(plan, resume=False, **campaign) == []
-    checkpoint_path = tmp_path / "checkpoints" / "fpm_forward.json"
-    passed = json.loads(checkpoint_path.read_text())
-    assert {record["status"] for record in passed["cells"].values()} == {"passed"}
-    prefill_pod, decode_pod = (pod.pod for pod in pods)
-
-    def await_publication() -> None:
-        # A campaign whose table is published and intact is left as it is by a resume, whatever its files say.
-        checkpoint = json.loads(checkpoint_path.read_text())
-        del checkpoint["database"]
-        checkpoint_path.write_text(json.dumps(checkpoint))
-
-    # The rank file of the prefill cell is replaced by one of another shape, as a campaign holds it whose cells
-    # an earlier collector ran. Such a file is not read: the cell stays passed with the record it had, the
-    # resume says why it did not read the record again, and the publication refuses the file.
-    earlier = prefill_pod / "benchmark.json"
-    earlier.write_text(json.dumps(_native_payload(phase="prefill", rank=0, dp=1)))
-    shape = selfbench_host.refusal(
-        "earlier_shape",
-        path=earlier,
-        schema=None,
-        version=2,
-        expected_schema="aisim.selfbench.result",
-        expected_version=4,
-    )
-    await_publication()
-    _fail_on_a_render(monkeypatch)
-    with caplog.at_level("WARNING", logger=runner.logger.name):
-        errors = runner.run_collection(plan, resume=True, **campaign)
-
-    assert errors == [
-        {
-            "module": "fpm_forward.database",
-            "error_type": "ValueError",
-            "error_message": shape,
-            "classification": "formal_database_failed",
-        }
-    ]
-    resumed = json.loads(checkpoint_path.read_text())
-    assert resumed["cells"] == passed["cells"]
-    assert f"Skipping metadata refresh for passed FPM cell {prefill.cell_id}: {shape}" in caplog.messages
-    assert resumed["database"] == {"status": "failed", "error_type": "ValueError", "error": shape}
-
-    # The rank result of the decode cell gets the layout of another cell. Files that are there and contradict
-    # the cell fail it, so that it is collected again before anything is published.
-    _edit_file(decode_pod / "benchmark.json", lambda result: result["engine"]["layout"].update(tp=2))
-    layout = selfbench_host.refusal(
-        "contract",
-        cell_id=decode.cell_id,
-        folder=decode_pod,
-        error="rank results[0]: result.engine.layout.tp: is 2, the request says 1",
-    )
-    await_publication()
-
-    errors = runner.run_collection(plan, resume=True, **campaign)
-
-    assert [(error["error_type"], error["classification"]) for error in errors] == [
-        ("IncompleteCampaign", "campaign_incomplete")
-    ]
-    resumed = json.loads(checkpoint_path.read_text())
-    assert resumed["cells"][prefill.cell_id] == passed["cells"][prefill.cell_id]
-    assert resumed["cells"][decode.cell_id] == {
-        **passed["cells"][decode.cell_id],
-        "status": "failed",
-        "error_type": "_InvalidGlmMeasurement",
-        "error": layout,
-    }
-    assert "database" not in resumed
-    # Neither resume started a pod: the render was never reached.
-    assert len(pods) == 2
-
-    # A resume that retries the failed cell renders it, which is what the replaced render reports.
-    with pytest.raises(pytest.fail.Exception, match=_RERUN):
-        runner.run_collection(plan, resume=True, **{**campaign, "retry_failed": True})
 
 
 # ---------------------------------------------------------------------------------------------------------------

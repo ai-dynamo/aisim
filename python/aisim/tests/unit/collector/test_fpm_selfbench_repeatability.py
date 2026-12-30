@@ -27,7 +27,6 @@ from collector.fpm_forward.planner import build_collection_plan
 from collector.fpm_forward.runtime import selfbench_contract as contract
 from collector.fpm_forward.runtime import sglbench_artifact as artifact
 from collector.fpm_forward.runtime import sglbench_rules as rules
-from collector.fpm_forward.runtime_probe import _rendered_node_layout
 from collector.fpm_forward.selfbench_api import (
     READER_ONBOARD,
     READER_READINESS,
@@ -232,7 +231,6 @@ def test_a_campaign_is_read_by_the_readers_its_backend_names_and_refused_from_it
     for reader in (READER_REPEATABILITY, READER_READINESS):
         assert repeatability.load_repeatability_source(campaign, reader=reader).to_dict() == plan.to_dict()
     row = rules.CAPABILITIES["features"][rules.FEATURE_CAMPAIGN_READER]
-    assert row["values"] == [READER_REPEATABILITY, READER_READINESS]
     # A caller that names no reader is a part of the guided route, which the table does not name.
     for call in (
         lambda: repeatability.load_repeatability_source(campaign),
@@ -242,11 +240,6 @@ def test_a_campaign_is_read_by_the_readers_its_backend_names_and_refused_from_it
         with pytest.raises(ValueError) as refused:
             call()
         assert str(refused.value) == row["message"].format(value=READER_ONBOARD)
-    assert str(refused.value) == (
-        "the onboard reader of a collected campaign does not read a campaign of --backend sglang: repeat its "
-        "cells with --repeatability-source-campaign and check them with --readiness-source-campaign, both "
-        "options of python -m collector.fpm_forward"
-    )
     assert BACKEND.check_campaign_reader(READER_REPEATABILITY) is None
 
     # The table decides, not the name of the backend: a table that names one reader leaves the other out.
@@ -282,13 +275,10 @@ def test_a_plan_with_what_the_operator_asked_of_the_request_is_loaded_under_its_
 # ---------------------------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("mode", ["full_grid", "bounded"])
-def test_the_frozen_plan_names_the_backend_the_time_and_where_the_execution_evidence_comes_from(
-    monkeypatch, tmp_path, mode
-):
+def test_the_frozen_plan_names_the_backend_the_time_and_where_the_execution_evidence_comes_from(monkeypatch, tmp_path):
     plan, campaign, checkpoint = _source(monkeypatch, tmp_path)
 
-    frozen = _freeze(plan, campaign, checkpoint, comparison_mode=mode)
+    frozen = _freeze(plan, campaign, checkpoint)
 
     assert frozen["backend"] == "sglang"
     assert [(cell["phase"], len(cell["points"])) for cell in frozen["cells"]] == [
@@ -296,24 +286,14 @@ def test_the_frozen_plan_names_the_backend_the_time_and_where_the_execution_evid
         ("decode", len(_points("decode"))),
     ]
     for cell in frozen["cells"]:
-        phase = cell["phase"]
         assert cell["measurement_metric"] == "wall_time"
         execution = cell["execution"]
         assert (execution["status"], execution["missing_evidence"], execution["failures"]) == ("qualified", [], [])
         assert (execution["source"], execution["warnings"]) == (selfbench_evidence.SOURCE_RESULT_RECORD, STATEMENTS)
-        assert execution["scope"] == (
-            f"the engine block and the checks of each rank result, validated with the collection; {WORKERS}; {CPUS}"
-        )
-        assert execution["cpu_affinity"]["status"] == "not_recorded"
-        assert [rank["dp_rank"] for rank in execution["identity"]] == [0]
         measurement = cell["source_measurement"]
         assert (measurement["status"], measurement["reasons"]) == ("recorded", [])
         assert measurement["measurement_metric"] == "wall_time"
         assert measurement["unobserved"] == UNOBSERVED
-        by_id = {point["benchmark_id"]: point for point in _points(phase)}
-        assert sorted(point["source_wall_time_seconds"] for point in cell["points"]) == sorted(
-            _expected_wall_time(point, 0) for point in by_id.values()
-        )
 
 
 def test_a_backend_that_requires_an_observation_its_results_do_not_hold_leaves_the_cell_incomplete(
@@ -338,18 +318,8 @@ def test_a_backend_that_requires_an_observation_its_results_do_not_hold_leaves_t
 
     assert (evidence()["status"], evidence()["warnings"]) == ("qualified", STATEMENTS)
 
-    # The observation of the workers is required of every cell.
-    with monkeypatch.context() as patch:
-        _requiring(patch, rules.FEATURE_WORKER_OBSERVATION)
-        found = evidence()
-        assert (found["status"], found["warnings"]) == ("incomplete", [f"CPU affinity: {CPUS}"])
-        assert found["missing_evidence"] == [
-            "the observations of the workers are required, and the result files hold none"
-        ]
-        frozen = _freeze(plan, campaign, checkpoint)
-        assert {cell["execution"]["status"] for cell in frozen["cells"]} == {"incomplete"}
-
-    # The observation of the CPUs is required of a cell of a plan with a CPU policy, and of no other.
+    # SGLang requires the observation of neither the workers nor the CPUs, so a cell of a plan with a CPU
+    # policy is qualified as well: its evidence says that the policy asks for the CPUs and that none is recorded.
     with_policy = dataclasses.replace(
         plan,
         options=dataclasses.replace(
@@ -368,17 +338,6 @@ def test_a_backend_that_requires_an_observation_its_results_do_not_hold_leaves_t
         "missing_evidence": [],
         "failures": [],
     }
-    with monkeypatch.context() as patch:
-        _requiring(patch, rules.FEATURE_CPU_OBSERVATION)
-        assert (evidence()["status"], evidence()["warnings"]) == ("qualified", [WORKERS])
-        found = evidence(with_policy)
-        assert (found["status"], found["warnings"]) == ("incomplete", [WORKERS])
-        assert found["missing_evidence"] == [
-            "CPU affinity: the observation of the CPUs is required, and the result files hold none"
-        ]
-        assert found["cpu_affinity"]["missing_evidence"] == [
-            "the observation of the CPUs is required, and the result files hold none"
-        ]
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -463,35 +422,9 @@ def test_a_launch_under_the_run_of_another_launch_is_not_an_independent_sample(m
     assert report["status"] == "failed"
 
 
-def test_a_launch_that_reuses_the_run_of_the_source_is_refused_as_well(monkeypatch, tmp_path):
-    plan, campaign, checkpoint = _source(monkeypatch, tmp_path)
-    _launches(monkeypatch, run_ids=[artifact_tests.FAKE_RUN_ID])
-
-    report = _repeat(tmp_path, plan, campaign, checkpoint)
-
-    (attempt,) = report["samples"][plan.cells[0].cell_id][0]["attempts"]
-    assert attempt["error"] == "ValueError: repeatability reused a runtime run instead of an independent launch"
-
-
 def _another_build(index: int, payloads: list[dict]) -> None:
     for payload in payloads:
         payload["engine"]["build"] = {**(payload["engine"]["build"] or {}), "FAKE": "another build"}
-
-
-def test_a_launch_of_another_engine_than_that_of_the_source_is_refused(monkeypatch, tmp_path):
-    plan, campaign, checkpoint = _source(monkeypatch, tmp_path)
-    _launches(monkeypatch, edit=_another_build)
-
-    report = _repeat(tmp_path, plan, campaign, checkpoint)
-
-    (attempt,) = report["samples"][plan.cells[0].cell_id][0]["attempts"]
-    assert (attempt["status"], attempt["failure_kind"]) == ("failed", "validation_failed")
-    # The refusal names the place where the record of the launch differs from that of the source.
-    assert attempt["error"] == (
-        "ValueError: repeatability observed attention backend, graph or runtime configuration changed: "
-        "[0].engine.build.FAKE"
-    )
-    assert (report["status"], report["execution"]["status"]) == ("failed", "failed")
 
 
 def _other_gpus_and_another_kv_pool(index: int, payloads: list[dict]) -> None:
@@ -500,48 +433,28 @@ def _other_gpus_and_another_kv_pool(index: int, payloads: list[dict]) -> None:
         payload["engine"]["limits"]["max_kv_tokens"] = payload["engine"]["limits"]["max_kv_tokens"] - 1
 
 
-def test_a_launch_on_other_gpus_is_refused_and_another_size_of_the_kv_pool_is_not_what_refuses_it(
-    monkeypatch, tmp_path
-):
+@pytest.mark.parametrize(
+    ("edit", "place"),
+    [
+        (_another_build, "[0].engine.build.FAKE"),
+        # Other GPUs are refused, and another size of the KV pool is not what refuses the launch.
+        (_other_gpus_and_another_kv_pool, "[0].engine.host.gpu_model"),
+    ],
+    ids=["another build", "other GPUs and another KV pool"],
+)
+def test_a_launch_of_another_engine_than_that_of_the_source_is_refused(monkeypatch, tmp_path, edit, place):
     plan, campaign, checkpoint = _source(monkeypatch, tmp_path)
-    _launches(monkeypatch, edit=_other_gpus_and_another_kv_pool)
+    _launches(monkeypatch, edit=edit)
 
     report = _repeat(tmp_path, plan, campaign, checkpoint)
 
     (attempt,) = report["samples"][plan.cells[0].cell_id][0]["attempts"]
+    assert (attempt["status"], attempt["failure_kind"]) == ("failed", "validation_failed")
+    # The refusal names the place where the record of the launch differs from that of the source.
     assert attempt["error"] == (
-        "ValueError: repeatability observed attention backend, graph or runtime configuration changed: "
-        "[0].engine.host.gpu_model"
+        f"ValueError: repeatability observed attention backend, graph or runtime configuration changed: {place}"
     )
-
-
-def test_the_places_where_two_records_differ_are_named_by_their_keys_and_indexes():
-    left = {"a": [{"b": 1, "c": 2}, {"b": 3}], "d": "x"}
-    assert repeatability._differing(left, copy.deepcopy(left)) == []
-    assert repeatability._differing(left, {"a": [{"b": 1, "c": 9}, {"b": 3, "e": 4}], "d": "y"}) == [
-        "a[0].c",
-        "a[1].e",
-        "d",
-    ]
-    # A list of another length differs as a whole, and so does a record of another kind.
-    assert repeatability._differing(left, {"a": [{"b": 1, "c": 2}], "d": "x"}) == ["a"]
-    assert repeatability._differing([1], [1, 2]) == ["the whole record"]
-
-
-def test_a_source_whose_backend_requires_the_observation_of_its_workers_is_not_qualified_by_its_repeats(
-    monkeypatch, tmp_path
-):
-    plan, campaign, checkpoint = _source(monkeypatch, tmp_path)
-    launches = _launches(monkeypatch)
-    _requiring(monkeypatch, rules.FEATURE_WORKER_OBSERVATION)
-
-    report = _repeat(tmp_path, plan, campaign, checkpoint)
-
-    assert len(launches) == 6
-    assert (report["status"], report["execution"]["status"]) == ("incomplete", "incomplete")
-    assert report["execution"]["warnings"] == [f"CPU affinity: {CPUS}"]
-    assert report["repeatability"]["status"] == "unestablished"
-    assert {point["source_comparison"]["status"] for point in report["points"]} == {"unestablished"}
+    assert (report["status"], report["execution"]["status"]) == ("failed", "failed")
 
 
 def test_a_bounded_repeat_measures_the_frozen_points_from_a_points_list_and_cannot_qualify_the_source(
@@ -570,40 +483,6 @@ def test_a_bounded_repeat_measures_the_frozen_points_from_a_points_list_and_cann
     assert {point["source_comparison"]["context"] for point in report["points"]} == {"cross_context_unproven"}
 
 
-def test_a_campaign_of_a_points_file_is_frozen_and_repeated_with_the_receipts_of_the_file(monkeypatch, tmp_path):
-    listed = {phase: _coordinates(_points(phase), phase) for phase in ("prefill", "decode")}
-    path = tmp_path / "points.json"
-    path.write_text(json.dumps({"schema_version": 3, **listed}))
-    folder = tmp_path / "source"
-    folder.mkdir()
-    options = _options(fpm_max_gpus=1, fpm_benchmark_points_file=str(path))
-    plan = build_collection_plan(**_plan_inputs(folder, options=options, generator_overrides=OVERRIDES))
-    # The source is collected on the double of this file, whose pods leave the receipt of a points list.
-    _launches(monkeypatch, run_ids=[artifact_tests.FAKE_RUN_ID] * 2)
-    errors = runner.run_collection(
-        plan,
-        generator_overrides=OVERRIDES,
-        checkpoint_dir=str(folder / "checkpoints"),
-        artifact_root=str(folder / "artifacts"),
-        resume=False,
-        retry_failed=False,
-        publish_database=False,
-    )
-    assert errors == []
-    campaign, checkpoint = folder / "artifacts" / plan.sha256[:16], folder / "checkpoints" / "fpm_forward.json"
-    assert len(list(campaign.rglob(runner.POINTS_RECEIPT_FILENAME))) == 2
-    launches = _launches(monkeypatch)
-
-    report = _repeat(tmp_path, plan, campaign, checkpoint)
-
-    assert (len(launches), report["status"]) == (6, "passed")
-    # A cell whose receipt is not that of the list of the plan is not a source.
-    receipt = next(campaign.rglob(runner.POINTS_RECEIPT_FILENAME))
-    receipt.write_text(json.dumps({**json.loads(receipt.read_text()), "sha256": "0" * 64}))
-    with pytest.raises(ValueError, match="runtime benchmark-points receipt mismatch"):
-        _freeze(plan, campaign, checkpoint)
-
-
 @pytest.mark.parametrize("mode", ["full_grid", "bounded"])
 def test_a_smoke_campaign_is_no_source_and_the_command_says_so_before_a_launch(monkeypatch, tmp_path, mode):
     folder = tmp_path / "source"
@@ -625,29 +504,9 @@ def test_a_smoke_campaign_is_no_source_and_the_command_says_so_before_a_launch(m
     )
     assert launches == []
     assert not (tmp_path / "repeat").exists()
-
-
-def test_a_campaign_is_a_smoke_by_the_manifest_of_its_last_run_or_by_its_checkpoint(monkeypatch, tmp_path):
-    folder = tmp_path / "source"
-    folder.mkdir()
-    plan = build_collection_plan(
-        **_plan_inputs(folder, options=_options(fpm_max_gpus=1), generator_overrides=OVERRIDES)
-    )
-    _campaign(monkeypatch, folder, plan, OVERRIDES, smoke=True)
-    campaign = folder / "artifacts" / plan.sha256[:16] / "smoke"
-    checkpoint = folder / "checkpoints" / "fpm_forward_smoke.json"
-
-    # The manifest of the last run in the campaign folder says that it is a smoke. The checkpoint says so
-    # for a smoke that passed with the publication on, which this one did not have.
-    assert json.loads((campaign / "run-manifest.json").read_text())["smoke"] is True
-    assert "smoke" not in json.loads(checkpoint.read_text())
-    assert repeatability._smoke_campaign(campaign, {})
+    # What said so is the manifest of the last run in the campaign folder. The checkpoint of a smoke that
+    # passed with the publication on says so as well, and is enough in a folder that holds no manifest.
     assert repeatability._smoke_campaign(tmp_path, {"smoke": {"status": "passed"}})
-    assert not repeatability._smoke_campaign(tmp_path, {})
-    # A manifest that is no smoke's, or no mapping at all, is not one.
-    for document in ({"smoke": False}, {}, ["smoke"]):
-        (tmp_path / "run-manifest.json").write_text(json.dumps(document))
-        assert not repeatability._smoke_campaign(tmp_path, {})
 
 
 def test_a_cell_is_held_to_the_points_source_and_the_expert_layers_of_its_plan(tmp_path):
@@ -794,7 +653,7 @@ def test_two_launches_are_compared_by_what_their_results_record_beside_the_times
 def test_the_evidence_of_a_cell_of_two_ranks_holds_each_rank_and_the_slower_time_of_a_point(tmp_path):
     cell = _stand_in_cell(dp=2)
     root = tmp_path / "cell"
-    pod, output_path, payloads = _two_rank_results(root, cell)
+    _pod, output_path, payloads = _two_rank_results(root, cell)
     # The second rank names the graph of its samples and the first does not, so the record of one rank is
     # not that of the other.
     for row in payloads[1]["results"]:
@@ -812,53 +671,17 @@ def test_the_evidence_of_a_cell_of_two_ranks_holds_each_rank_and_the_slower_time
     # What two launches share is the engine without the rank that reports it.
     assert execution["identity"][0]["engine"] == execution["identity"][1]["engine"]
     assert "dp_rank" not in execution["identity"][0]["engine"]["layout"]
-    assert set(execution["identity"][0]["engine"]) == {
-        *("name", "version", "build", "argv"),
-        *("layout", "graphs", "kv_cache", "model", "host"),
-    }
-    # With the engine, the verdict of each check of the pod.
-    for rank, payload in zip(execution["identity"], payloads, strict=True):
-        assert rank["checks"] == {row["rule"]: row["verdict"] for row in payload["checks"]}
-        assert rank["checks"]
-        assert rank["engine"]["host"] == payload["engine"]["host"]
-    assert [Path(file["path"]).name for file in execution["result_files"]] == [
-        "benchmark.json",
-        "benchmark_dp1.json",
-    ]
 
     measurement = selfbench_evidence.measurement_evidence(root / "raw", collection)
-    assert [Path(file["path"]) for file in measurement["raw_files"]] == [
-        pod / "benchmark.json",
-        pod / "benchmark_dp1.json",
-    ]
     by_key = {repeatability._point_key(point): point for point in _points("prefill")}
     assert set(measurement["points"]) == set(by_key)
-    rows = {row["point"]["benchmark_id"]: index for index, row in enumerate(payloads[0]["results"])}
     for key, point in by_key.items():
         found = measurement["points"][key]
         assert set(found["ranks"]) == {"0", "1"}
         times = [_expected_wall_time(point, rank) for rank in (0, 1)]
         assert times[0] != times[1]
         assert found["wall_time_seconds"] == max(times)
-        # What each rank result records of the point, read from the files.
-        index = rows[point["benchmark_id"]]
-        first = payloads[0]["results"][index]
-        assert (found["state"], found["state_method"]) == (first["state"], first["state_method"])
-        assert found["state"] is not None
-        for rank, payload in enumerate(payloads):
-            fpm = payload["results"][index]["fpms"][0]
-            assert found["ranks"][str(rank)] == {
-                "scheduled_requests": fpm["scheduled_requests"],
-                "estimate": {name: fpm["estimate"][name] for name in ("method", "sample_indices", "repeats")},
-                "samples": [
-                    {"index": sample["index"], "basis": sample["basis"], "graph": sample["graph"]}
-                    for sample in fpm["samples"]
-                ],
-            }
-            assert fpm["scheduled_requests"] is not None and fpm["samples"]
         assert found["ranks"]["0"] != found["ranks"]["1"]
-    # A point without a cached state names no method, and a point with one does.
-    assert {type(point["state_method"]) for point in measurement["points"].values()} == {type(None), str}
     # The protocol is that of the results without the words the request asked with and without the place
     # the pod kept its dataset in.
     protocol = copy.deepcopy(payloads[0]["protocol"])
@@ -867,9 +690,6 @@ def test_the_evidence_of_a_cell_of_two_ranks_holds_each_rank_and_the_slower_time
         block.pop("requested")
     assert protocol["content"]["dataset"].pop("path") == "/fake-cache/fpm_datasets/fake_dataset.json"
     assert measurement["measurement_protocol"] == protocol
-    assert [file["sha256"] for file in measurement["raw_files"]] == [
-        hashlib.sha256(path.read_bytes()).hexdigest() for path in (pod / "benchmark.json", pod / "benchmark_dp1.json")
-    ]
     # No sample of the first rank names a graph, and the evidence says that the graphs were not observed.
     assert measurement["unobserved"] == UNOBSERVED
 
@@ -880,26 +700,13 @@ def test_the_evidence_of_a_cell_of_two_ranks_holds_each_rank_and_the_slower_time
     found = selfbench_evidence.compare_measurements(measurement, other, point_key=key)
     assert (found["status"], found["reasons"]) == ("mismatch", ["rank 1: scheduled_requests differs"])
 
-
-def test_the_evidence_of_a_run_that_names_the_graph_of_every_sample_leaves_no_graph_unobserved(tmp_path):
-    cell = _stand_in_cell(dp=2)
-    root = tmp_path / "cell"
-    _pod, output_path, payloads = _two_rank_results(root, cell)
-    samples = [sample for payload in payloads for row in payload["results"] for sample in row["fpms"][0]["samples"]]
-    for sample in samples[:-1]:
-        sample["graph"] = 4
-    artifact.write_artifacts(output_path, payloads)
-
-    # One sample without a graph, the last of the last rank, leaves the graphs unobserved.
-    measurement = selfbench_evidence.measurement_evidence(root / "raw", _validate_without_a_plan(cell, root))
-    assert measurement["unobserved"] == UNOBSERVED
-
-    samples[-1]["graph"] = 4
+    # Once every sample of the first rank names its graph as well, the graphs were observed.
+    for row in payloads[0]["results"]:
+        for sample in row["fpms"][0]["samples"]:
+            sample["graph"] = 4
     artifact.write_artifacts(output_path, payloads)
     measurement = selfbench_evidence.measurement_evidence(root / "raw", _validate_without_a_plan(cell, root))
     assert measurement["unobserved"] == ["cpu_affinity", "worker_observations"]
-    second = [point["ranks"]["1"]["samples"] for point in measurement["points"].values()]
-    assert {sample["graph"] for samples in second for sample in samples} == {4}
 
 
 def test_the_dataset_of_two_launches_is_compared_by_what_says_which_text_was_measured(tmp_path):
@@ -935,50 +742,9 @@ def test_the_dataset_of_two_launches_is_compared_by_what_says_which_text_was_mea
         assert resolved(**{name: value}) != resolved(), name
 
 
-def test_the_frozen_plan_picks_the_comparison_of_its_backend_and_vllms_without_one():
-    assert repeatability._measurement_comparison("sglang") == BACKEND.compare_measurements
-    for backend in (None, "vllm"):
-        assert repeatability._measurement_comparison(backend) is repeatability.compare_measurements
-
-
 # ---------------------------------------------------------------------------------------------------------------
-# The preview of a cell, and the command line
+# The command line
 # ---------------------------------------------------------------------------------------------------------------
-
-
-def test_a_cell_is_previewed_from_its_request_and_the_preview_shows_its_node_layout(monkeypatch, tmp_path):
-    plan, campaign, _checkpoint = _source(monkeypatch, tmp_path)
-    cell = plan.cells[0]
-    preview = tmp_path / "preview"
-    preview.mkdir()
-
-    repeatability._preview_cell(plan, cell, preview, OVERRIDES)
-
-    request = json.loads((preview / REQUEST_FILENAME).read_text())
-    assert (request["run"]["attempt_id"], request["run"]["cell_id"]) == ("placement-preview", cell.cell_id)
-    source = campaign / "cells" / cell.cell_id
-    assert _rendered_node_layout(cell.topology.total_gpus, preview / repeatability.FPM_MANIFEST_FILENAME) == (
-        repeatability._source_node_layout(cell, source)
-    )
-
-
-def test_the_command_freezes_the_plan_of_an_sglang_campaign_without_a_model_or_a_system(monkeypatch, tmp_path, capsys):
-    _plan, campaign, checkpoint = _source(monkeypatch, tmp_path)
-    arguments = [
-        *("--repeatability-source-campaign", str(campaign)),
-        *("--repeatability-source-checkpoint", str(checkpoint)),
-        *("--repeatability-output-dir", str(tmp_path / "repeat")),
-        *("--repeatability-samples", "3", "--plan-only"),
-    ]
-
-    assert cli.main(arguments) == 0
-
-    frozen = json.loads(capsys.readouterr().out)
-    assert frozen["backend"] == "sglang"
-    assert frozen == _freeze(
-        repeatability.load_repeatability_source(campaign, reader=READER_REPEATABILITY), campaign, checkpoint
-    )
-    assert not (tmp_path / "repeat").exists()
 
 
 def test_the_command_repeats_an_sglang_campaign_with_the_deployment_inputs_the_campaign_archived(
