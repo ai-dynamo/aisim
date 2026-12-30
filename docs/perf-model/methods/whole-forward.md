@@ -776,11 +776,13 @@ only.
 
 ### From rows to operation energy
 
-The SOL and direct methods blend each row's power with the same weights as its
-latency, using the anchors selected by that method: exact hits, curve
-interpolation, SOL transfer, decode brackets and the decode pass baseline. The FPM operation then returns
-`energy_wms = power_w * latency_ms` for the query. A prefill clamp scales
-latency and energy and leaves power unchanged.
+The SOL and direct methods use the anchors selected by that method: exact
+hits, curve interpolation, SOL transfer, decode brackets and the decode pass
+baseline. The SOL method blends each row's power with the same weights as its
+latency, then returns `energy_wms = power_w * latency_ms` for the query. The
+direct method blends energy instead: each contributing endpoint adds
+`weight * latency_ms * power_w`, and `energy_wms` is the sum. A prefill clamp
+scales latency and energy and leaves power unchanged.
 
 A query that touches a row without power, whether as an exact hit, an
 interpolation neighbour, a bracket side or a boundary-hold anchor, returns
