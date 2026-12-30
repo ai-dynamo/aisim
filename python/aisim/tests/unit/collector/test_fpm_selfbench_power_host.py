@@ -264,6 +264,9 @@ def test_a_cell_of_one_rank_on_two_gpus_carries_the_power_of_each_point_or_none(
 UNUSABLE_STEP_TIMES = {
     "no list": 0.05,
     "one time too few": [0.05] * 49,
+    # The contract does not hold the form of the list, so this check meets fifty entries of which one is no number.
+    "a text among the times": [0.05] * 49 + ["0.05"],
+    "null among the times": [0.05] * 49 + [None],
 }
 
 
