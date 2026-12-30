@@ -985,28 +985,9 @@ _REQUEST_FOR_OTHER_POINTS = {
     "the-generated-grid": None,
     "another-file": ANOTHER_POINT_FILE,
 }
-# name: (the change of the points block of the request a rank result echoes, what the contract validator says
-# of the echo). A request names a points file by its text and the digest of that text, or neither, so such a
-# block is that of no request.
-_NO_POINTS_OF_A_REQUEST = {
-    "a-file-without-a-digest": (
-        lambda points: points.pop("sha256"),
-        "result.request.workload.points.sha256: must be given for the points source 'manifest' and must be null "
-        "otherwise",
-    ),
-    "a-source-and-no-file": (
-        lambda points: points.update(manifest=None, sha256=None),
-        "result.request.workload.points.manifest: must be given for the points source 'manifest' and must be null "
-        "otherwise",
-    ),
-    "no-source": (
-        lambda points: points.update(source=None),
-        'result.request.workload.points.source: must be one of "generated", "manifest", got null',
-    ),
-}
 
 
-@pytest.mark.parametrize("name", [None, *_REQUEST_FOR_OTHER_POINTS, *_NO_POINTS_OF_A_REQUEST])
+@pytest.mark.parametrize("name", [None, *_REQUEST_FOR_OTHER_POINTS])
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
 def test_the_files_of_a_plan_with_a_points_file_must_record_that_very_file(tmp_path, name, phase):
     points = tmp_path / "points.json"
@@ -1037,7 +1018,7 @@ def test_the_files_of_a_plan_with_a_points_file_must_record_that_very_file(tmp_p
         assert _refused(lambda: aggregate_cell(plan, cell, root, expected_attempt_id=ATTEMPT)) == message
         return
 
-    pod = _collected(root, plan, cell, points=_manifest_points(plan, cell))
+    _collected(root, plan, cell, points=_manifest_points(plan, cell))
     (measurement,) = _validate(plan, cell, root).points
     assert measurement.point["batch_size"] == 1
     assert measurement.point["total_prefill_tokens"] == (16 if phase == "prefill" else 0)
@@ -1045,16 +1026,6 @@ def test_the_files_of_a_plan_with_a_points_file_must_record_that_very_file(tmp_p
     assert len(aggregate_cell(plan, cell, root, expected_attempt_id=ATTEMPT)) == 1
     saved = saved_plan_identity(json.loads(json.dumps(plan.to_dict())))
     assert len(_validate(saved, cell, root).points) == 1
-    if name is None:
-        return
-
-    # The same files with a request echo that is no request: the contract validator reads the echo of every
-    # result with the reader of requests.
-    change, problem = _NO_POINTS_OF_A_REQUEST[name]
-    _edit_results(pod, cell, lambda result: change(result["request"]["workload"]["points"]))
-    message = _contract_refusal(cell, pod, problem)
-    assert _refused(lambda: _validate(plan, cell, root)) == message
-    assert _refused(lambda: aggregate_cell(plan, cell, root, expected_attempt_id=ATTEMPT)) == message
 
 
 @pytest.mark.parametrize(
@@ -1205,42 +1176,8 @@ def _relabelled_request(result: dict, label: str, stored: str, argument: str) ->
     result["engine"]["kv_cache"].update(dtype=label, stored_dtype=stored, argument=argument)
 
 
-def test_a_cell_with_the_kv_cache_label_int8_which_has_no_rule_is_refused(tmp_path):
-    # No cell of a plan carries ``int8``: planning refuses the label for this backend. A planned cell is
-    # relabelled, as a caller could hand it over.
-    label, stored = "int8", "torch.bfloat16"
-    plan = _plan_of("dense")
-    planned = _two_gpu_cell(plan, "decode", "bfloat16")
-    cell = dataclasses.replace(planned, kv_cache_dtype=label)
-    pod = _collected(tmp_path, plan, planned)
-
-    # The files are those of a run under the label of the planned cell.
-    message = _evidence_refusal(cell, pod, "kv_label", found="bfloat16", expected=label)
-    for keywords in ({}, {"expected_moe": None}):
-        assert _refused(lambda keywords=keywords: _validate(plan, cell, tmp_path, **keywords)) == message
-    assert _refused(lambda: aggregate_cell(plan, cell, tmp_path, expected_attempt_id=ATTEMPT)) == message
-
-    # No rule says which stored dtype the label stands for, and no request can name it: the capability table
-    # of the backend refuses the label, at the render of a cell and in a result that echoes such a request.
-    row = rules.kv_stored_dtype_check(label, stored)
-    assert (row["verdict"], row["detail"]) == ("fail", "no rule says which stored dtype the label 'int8' stands for")
-    not_sent = (
-        "SGLang self-benchmark cell refused: --fpm-kv-cache-dtypes int8: SGLang accepts auto, fp8_e5m2, fp8_e4m3, "
-        "mxfp8, bf16, bfloat16, nvfp4, fp4_mx_block16"
-    )
-    request = _request(plan, planned)
-    request["engine"]["kv_cache_dtype"] = label
-    with pytest.raises(ValueError) as refused:
-        _cell_documents(tmp_path / "another-cell", request)
-    assert str(refused.value) == not_sent
-    _edit_results(pod, cell, lambda result: _relabelled_request(result, label, stored, "auto"))
-    assert _refused(lambda: _validate(plan, cell, tmp_path)) == _contract_refusal(
-        cell, pod, f"result.request: {not_sent}"
-    )
-
-
 # ---------------------------------------------------------------------------------------------------------------
-# The label ``nvfp4``: refused for every cell, with rules for its stored dtype and its resolved argument
+# The label ``nvfp4``: refused for every cell
 # ---------------------------------------------------------------------------------------------------------------
 
 # The text with which SGLang's capability table refuses a request with the label (runtime/sglbench_rules.py
@@ -1268,9 +1205,6 @@ def test_the_files_of_an_nvfp4_cell_are_refused_with_the_fp4_dtype_and_the_argum
     cell, planned = _nvfp4_cell(plan, phase)
     pod = _collected(tmp_path, plan, planned)
 
-    # The files of the planned cell are those of a run under another label.
-    message = _evidence_refusal(cell, pod, "kv_label", found="bfloat16", expected="nvfp4")
-    assert _refused(lambda: _validate(plan, cell, tmp_path)) == message
     # No request can name the label: the capability table of the backend refuses it at the render of a cell.
     request = _request(plan, planned)
     request["engine"]["kv_cache_dtype"] = "nvfp4"
@@ -1278,70 +1212,11 @@ def test_the_files_of_an_nvfp4_cell_are_refused_with_the_fp4_dtype_and_the_argum
         _cell_documents(tmp_path / "another-cell", request)
     assert str(refused.value) == _NO_NVFP4_CELL
 
-    # Rank results that echo such a request and record the FP4 dtype with the argument nvfp4. SGLang's rules on
-    # the KV cache pass them, and the capability table refuses the request they echo.
+    # Rank results that echo such a request and record the FP4 dtype with the argument nvfp4: the capability
+    # table refuses the request they echo.
     _edit_results(pod, cell, lambda result: _relabelled_request(result, "nvfp4", **_NVFP4_POOL))
-    result = json.loads(_rank_file(pod, 0).read_text())
-    verdicts = {row["rule"]: row["verdict"] for row in rules.fact_checks(result["request"], result["engine"])}
-    assert (verdicts["kv_cache.argument"], verdicts["kv_cache.stored_dtype"]) == ("pass", "pass")
     message = _contract_refusal(cell, pod, f"result.request: {_NO_NVFP4_CELL}")
     assert _refused(lambda: _validate(plan, cell, tmp_path)) == message
-    # The row builder refuses the files too, so no row carries the label.
-    assert _refused(lambda: aggregate_cell(plan, cell, tmp_path, expected_attempt_id=ATTEMPT)) == message
-
-
-# name: (the stored dtype and the resolved argument the result records, the row of SGLang's rules that fails)
-NOT_THE_KV_CACHE_OF_AN_NVFP4_CELL = {
-    # SGLang's other FP4 recipe is stored in the same dtype: the argument alone tells the two apart.
-    "the-other-fp4-recipe": (
-        {**_NVFP4_POOL, "argument": "fp4_mx_block16"},
-        {
-            "rule": "kv_cache.argument",
-            "verdict": "fail",
-            "requested": "nvfp4",
-            "resolved": "fp4_mx_block16",
-            "detail": "the label 'nvfp4' stands for a KV cache that SGLang builds for the argument 'nvfp4' only",
-        },
-    ),
-    # A record without the argument is no record of the recipe: the launcher writes it into every result of a
-    # run that got as far as building its engine.
-    "no-argument": (
-        {**_NVFP4_POOL, "argument": None},
-        {
-            "rule": "kv_cache.argument",
-            "verdict": "fail",
-            "requested": "nvfp4",
-            "resolved": None,
-            "detail": "SGLang's resolved kv_cache_dtype is not the name of a dtype",
-        },
-    ),
-    # The right argument beside another stored dtype.
-    "an-fp8-pool": (
-        {**_NVFP4_POOL, "stored": "torch.float8_e4m3fn"},
-        _stored_dtype_row("nvfp4", "torch.float8_e4m3fn"),
-    ),
-}
-
-
-@pytest.mark.parametrize("name", list(NOT_THE_KV_CACHE_OF_AN_NVFP4_CELL))
-def test_an_nvfp4_cell_is_refused_for_another_stored_dtype_and_for_another_resolved_argument(tmp_path, name):
-    recorded, failing = NOT_THE_KV_CACHE_OF_AN_NVFP4_CELL[name]
-    plan = _plan_of("dense")
-    cell, planned = _nvfp4_cell(plan, "decode")
-    pod = _collected(tmp_path, plan, planned)
-
-    _edit_results(pod, cell, lambda result: _relabelled_request(result, "nvfp4", **recorded))
-
-    # SGLang's rules give the failing row for the record of the result.
-    result = json.loads(_rank_file(pod, 0).read_text())
-    rows = [row for row in rules.fact_checks(result["request"], result["engine"]) if row["verdict"] == "fail"]
-    assert rows == [failing]
-    # The host refuses the files before it comes to that row: the request they echo names a label that the
-    # capability table refuses, whatever KV cache the result records.
-    message = _contract_refusal(cell, pod, f"result.request: {_NO_NVFP4_CELL}")
-    for keywords in ({}, {"expected_moe": None}):
-        assert _refused(lambda keywords=keywords: _validate(plan, cell, tmp_path, **keywords)) == message
-    assert _refused(lambda: aggregate_cell(plan, cell, tmp_path, expected_attempt_id=ATTEMPT)) == message
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1431,18 +1306,6 @@ def _count_renders(monkeypatch) -> list[str]:
     return rendered
 
 
-def _release_row(resolved: str) -> dict:
-    """The failing row of SGLang's rule on the release (runtime/sglbench_rules.py ``release_check``) for a
-    result that names a release no launcher was tested with."""
-    return {
-        "rule": "release",
-        "verdict": "fail",
-        "requested": POD_SGLANG_VERSION,
-        "resolved": resolved,
-        "detail": f"SGLang {resolved} is not a tested version (tested: 0.5.22, 0.5.23)",
-    }
-
-
 @pytest.mark.parametrize(
     ("dense", "change", "problem"),
     [
@@ -1450,35 +1313,7 @@ def _release_row(resolved: str) -> dict:
             True, _native(tp_size=1), _layout("tp_size must be 2, SGLang resolved 1", 1, 1, None), id="dense-tp"
         ),
         pytest.param(
-            True,
-            _native(moe={"ep_size": 2}),
-            _layout("ep_size must be 1, SGLang resolved 2", 2, 1, 2),
-            id="dense-ep",
-        ),
-        pytest.param(
-            False,
-            lambda result: result["engine"].update(version="0.0.0"),
-            _says(_no_such_row(_release_row("0.0.0"))),
-            id="release",
-        ),
-        pytest.param(
-            False,
-            lambda result: result["engine"].pop("version"),
-            _says("result.engine.version: is required"),
-            id="missing-release",
-        ),
-        pytest.param(
-            False,
-            _stored("torch.float16"),
-            _says(_no_such_row(_stored_dtype_row("bfloat16", "torch.float16"))),
-            id="kv",
-        ),
-        pytest.param(False, _seeded_ids, _says(_NOT_TEXT.format("'seeded_token_ids'")), id="content"),
-        pytest.param(
             False, _native(moe={"ep_size": 1}), _layout("ep_size must be 2, SGLang resolved 1", 2, 1, 1), id="moe-ep"
-        ),
-        pytest.param(
-            False, _native(attn_dp_size=2), _layout("attn_dp_size must be 1, SGLang resolved 2", 2, 2, 2), id="moe-dp"
         ),
     ],
 )

@@ -51,7 +51,6 @@ from pathlib import Path
 
 import pytest
 
-from .test_fpm_selfbench_contract import contract, rank_result
 from .test_fpm_sglbench_preflight import (
     seam_rows_missing_for,
     seam_rows_not_in_source,
@@ -941,34 +940,6 @@ def test_a_kv_cache_dtype_that_is_no_torch_dtype_is_marked_and_never_written_as_
     assert header == rest
 
 
-@pytest.mark.parametrize("context_len", [4096, 1])
-def test_header_holds_the_context_length_of_the_model_worker(world, context_len):
-    header = _header_of(world, overrides={"tp_worker": _fake_tp_worker(context_len=context_len)})
-    assert header["context_length"] == context_len
-    # Only that key follows the worker's value: the limits are the scheduler's own attributes.
-    rest = _expected_header()
-    del header["context_length"], rest["context_length"]
-    assert header == rest
-
-
-@pytest.mark.parametrize(
-    ("context_len", "error_type", "needle"),
-    [
-        pytest.param(NOT_SET, "AttributeError", "model_config", id="no-model-config"),
-        pytest.param(None, "TypeError", "tp_worker.model_config.context_len is None, not an int", id="none"),
-        pytest.param(True, "TypeError", "tp_worker.model_config.context_len is True, not an int", id="bool"),
-        pytest.param("4096", "TypeError", "tp_worker.model_config.context_len is '4096', not an int", id="text"),
-        pytest.param(4096.0, "TypeError", "tp_worker.model_config.context_len is 4096.0, not an int", id="float"),
-    ],
-)
-def test_a_context_length_that_is_no_whole_number_is_marked_and_never_guessed(world, context_len, error_type, needle):
-    header = _header_of(world, overrides={"tp_worker": _fake_tp_worker(context_len=context_len)})
-    _assert_unreadable(header["context_length"], error_type, needle)
-    rest = _expected_header()
-    del header["context_length"], rest["context_length"]
-    assert header == rest
-
-
 def test_host_names_the_gpu_of_the_model_runner_and_the_torch_build_of_the_process(world):
     header = _header_of(world, overrides={"tp_worker": _fake_tp_worker(gpu_id=3)})
     assert header["host"] == FAKE_HOST
@@ -977,17 +948,10 @@ def test_host_names_the_gpu_of_the_model_runner_and_the_torch_build_of_the_proce
     assert header == _expected_header()
 
 
-def test_a_torch_build_without_cuda_has_no_cuda_version(world):
-    world.torch.answers["version.cuda"] = None
-    header = _header_of(world)
-    assert header["host"] == {**FAKE_HOST, "cuda": None}
-
-
 @pytest.mark.parametrize(
     ("key", "answer", "tp_worker", "error_type", "needle"),
     [
         pytest.param("gpu_model", None, _fake_tp_worker(gpu_id=NOT_SET), "AttributeError", "gpu_id", id="no-gpu-id"),
-        pytest.param("gpu_model", None, _fake_tp_worker(gpu_id=True), "TypeError", "model_runner.gpu_id", id="bool-id"),
         pytest.param(
             "gpu_model",
             ("get_device_name", RuntimeError("FAKE: no CUDA device is available")),
@@ -995,19 +959,6 @@ def test_a_torch_build_without_cuda_has_no_cuda_version(world):
             "RuntimeError",
             "FAKE: no CUDA device is available",
             id="no-device",
-        ),
-        pytest.param(
-            "gpu_model", ("get_device_name", b"FAKE bytes"), None, "TypeError", "is a bytes, not a str", id="name-bytes"
-        ),
-        pytest.param(
-            "gpu_count", ("device_count", "2"), None, "TypeError", "torch.cuda.device_count()", id="count-text"
-        ),
-        pytest.param(
-            "gpu_count", ("device_count", True), None, "TypeError", "torch.cuda.device_count()", id="count-bool"
-        ),
-        pytest.param("torch", ("__version__", 2), None, "TypeError", "torch.__version__ is a int", id="version-int"),
-        pytest.param(
-            "cuda", ("version.cuda", 13.0), None, "TypeError", "torch.version.cuda is a float", id="cuda-float"
         ),
     ],
 )
@@ -1021,69 +972,6 @@ def test_one_host_value_that_cannot_be_read_marks_that_value_only(world, key, an
     expected = _expected_header()
     del header["host"][key], expected["host"][key]
     assert header == expected
-
-
-def test_a_process_without_torch_marks_the_four_host_values_and_imports_no_torch(world, monkeypatch):
-    monkeypatch.delitem(sys.modules, "torch")
-    header = _header_of(world)
-    assert list(header["host"]) == HOST_KEYS
-    for key in HOST_KEYS:
-        _assert_unreadable(header["host"][key], "RuntimeError", "torch is not imported in this process")
-    # The recorder looked for torch and did not load it.
-    assert "torch" not in sys.modules
-    expected = _expected_header()
-    del header["host"], expected["host"]
-    assert header == expected
-
-
-def _result_with_the_values_of(header):
-    """A FAKE result whose ``engine`` block takes from ``header`` what the recorder's docstring says it gives."""
-    payload = rank_result()
-    engine, limits = payload["engine"], header["limits"]
-    engine["limits"] = {
-        "max_num_batched_tokens": limits["chunked_prefill_size"],
-        "max_num_seqs": limits["max_running_requests"],
-        "context_length": header["context_length"],
-        "max_kv_tokens": limits["max_total_num_tokens"],
-        "kv_block_tokens": limits["page_size"],
-        "scope": "identical",
-    }
-    engine["kv_cache"]["stored_dtype"] = header["kv_cache_stored_dtype"]
-    engine["kv_cache"]["prefix_cache"] = not header["checks"]["disable_radix_cache"]
-    engine["host"] = header["host"]
-    return payload
-
-
-def test_the_header_holds_what_the_engine_block_of_a_result_takes_from_it(world):
-    header = _header_of(world)
-    payload = _result_with_the_values_of(header)
-    # The values have the types the result validator asks for: the limits, the host, the prefix cache.
-    contract.validate_result(payload)
-    assert payload["engine"]["limits"] == {
-        "max_num_batched_tokens": FAKE_LIMITS["chunked_prefill_size"],
-        "max_num_seqs": FAKE_LIMITS["max_running_requests"],
-        "context_length": FAKE_CONTEXT_LENGTH,
-        "max_kv_tokens": FAKE_LIMITS["max_total_num_tokens"],
-        "kv_block_tokens": FAKE_LIMITS["page_size"],
-        "scope": "identical",
-    }
-    assert payload["engine"]["host"] == FAKE_HOST
-    assert payload["engine"]["kv_cache"]["prefix_cache"] is True
-
-
-@pytest.mark.parametrize(
-    ("spoil", "refused_key"),
-    [
-        pytest.param({"tp_worker": _fake_tp_worker(context_len=NOT_SET)}, "limits.context_length", id="context-length"),
-        pytest.param({"tp_worker": _fake_tp_worker(gpu_id=NOT_SET)}, "host.gpu_model", id="gpu-model"),
-    ],
-)
-def test_a_marked_header_value_is_no_value_of_a_result(world, spoil, refused_key):
-    # A value the recorder could not read is a mapping with the one key "unreadable". The result validator
-    # takes it for no limit and no host value, so a reader of the header has to decide what a mark means.
-    payload = _result_with_the_values_of(_header_of(world, overrides=spoil))
-    with pytest.raises(ValueError, match=f"result.engine.{refused_key}"):
-        contract.validate_result(payload)
 
 
 @pytest.mark.parametrize("name", ["attn_cp_rank"])

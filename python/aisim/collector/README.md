@@ -766,8 +766,11 @@ On Slurm a cell inherits the environment of the collector, and an SGLang
 cell reads none of the 37 names. With `--fpm-executor slurm` the plan is
 therefore refused when it is made if that environment holds one of 23 of
 them, also with an empty value: on a formal run, with `--smoke`, with
-`--resume` and with `--plan-only`, and before a folder is written. The
-refusal names the variable and not its value. It reads `the environment of
+`--resume` and with `--plan-only`, and before a folder is written. A
+repeatability run with the Slurm executor is refused the same way before it
+writes anything: it loads the plan of its source and makes none, so it
+holds the names by itself. The refusal names the variable and not its
+value. It reads `the environment of
 the collector sets <NAME>: a cell on Slurm inherits it, and an SGLang cell
 reads no such variable. Unset it before the collector is started;` and ends
 in one of six ways:
@@ -1521,7 +1524,7 @@ counts as unset, and the hash of a local path is compared too.
 
 | Entry | Meaning | When unset |
 |---|---|---|
-| `DYN_BENCH_KV_WARMUP_DATASET` | A URL (`http://` or `https://`), which is fetched whole, or the path of a file in the pod. A value that begins with another scheme is read as a path. A value with a scheme that carries a query string, or user information before the host, refuses the plan: the request of every cell would hold it in clear. | The file `ShareGPT_V3_unfiltered_cleaned_split.json` of the Hugging Face dataset `anon8231489123/ShareGPT_Vicuna_unfiltered`, the default of Dynamo's vLLM self-benchmark. |
+| `DYN_BENCH_KV_WARMUP_DATASET` | A URL (`http://` or `https://`), which is fetched whole, or the path of a file in the pod. A value that begins with another scheme is read as a path. A value with a scheme that carries a query string, or user information before the host, refuses the plan: the request of every cell would hold it in clear. A value that starts with white space refuses the plan as well, whatever follows it. | The file `ShareGPT_V3_unfiltered_cleaned_split.json` of the Hugging Face dataset `anon8231489123/ShareGPT_Vicuna_unfiltered`, the default of Dynamo's vLLM self-benchmark. |
 | `DYN_BENCH_KV_WARMUP_CACHE_DIR` | The folder where a URL's file is looked for under its own name, and where it is downloaded when it is not there. | `fpm_datasets` beside the folder `HF_HOME` names, when the launcher can make and write it; else a fresh private folder `fpm_datasets.<random>` under the folder `TMPDIR` names, or under `/tmp`. `/tmp/fpm_datasets` when `HF_HOME` is unset too. |
 | `DYN_BENCH_KV_WARMUP_SHA256` | The SHA-256 the file must have, whether it was downloaded, found in the cache folder or given as a path, as 64 hexadecimal digits in lower case. A value of another form refuses the plan. | The pinned hash of the default file when the dataset is the default URL. For any other dataset nothing is compared. |
 

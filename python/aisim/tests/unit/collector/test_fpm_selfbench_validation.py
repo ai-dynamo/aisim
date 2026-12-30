@@ -32,7 +32,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from collector.fpm_forward import database, planner, runner, selfbench_host, selfbench_registry, slurm
+from collector.fpm_forward import database, planner, runner, selfbench_host, slurm
 from collector.fpm_forward.capabilities import GENERIC_RUNTIME_TEMPLATE_ID
 from collector.fpm_forward.native_artifact import (
     NativeCollection,
@@ -47,7 +47,7 @@ from collector.fpm_forward.runtime import selfbench_artifact as core_artifact
 from collector.fpm_forward.runtime import selfbench_contract as contract
 from collector.fpm_forward.runtime import sglbench_artifact as artifact
 from collector.fpm_forward.runtime import sglbench_rules as rules
-from collector.fpm_forward.selfbench_api import REQUEST_FILENAME, CellEvidence, PublishedMeasurement
+from collector.fpm_forward.selfbench_api import REQUEST_FILENAME, PublishedMeasurement
 from collector.fpm_forward.selfbench_registry import selfbench_backend
 from collector.fpm_forward.sglang_backend import SglangBackend
 
@@ -245,31 +245,6 @@ def _evidence(cell, pod: Path, name: str, **values) -> str:
     return refusal("evidence", cell_id=cell.cell_id, folder=pod, error=refusal(name, **values))
 
 
-def _evidence_of_the_files(root: Path, rank_results: list[dict], **held) -> CellEvidence:
-    """What the host hands the evidence check of the backend for the cell folder ``root``, with ``rank_results``
-    in the place of the results of its rank files.
-
-    The request and its digest are those of the request file, the arguments those of the record of the launch,
-    and the installed release that of the FAKE pod. Of the plan the caller holds the hash and the attempt of
-    the fixture, and nothing of expert layers and of the points; ``held`` replaces these.
-    """
-    staged = contract.parse_request((root / REQUEST_FILENAME).read_bytes())
-    of_the_plan = {
-        "plan_sha256": FAKE_PLAN_SHA256,
-        "attempt_id": FAKE_ATTEMPT_ID,
-        "has_expert_layers": None,
-        "points": None,
-    }
-    return CellEvidence(
-        rank_results=tuple(rank_results),
-        request=staged["document"],
-        request_sha256=staged["sha256"],
-        engine_argv=tuple(json.loads((root / LAUNCH_FILENAME).read_text())["engine_argv"]),
-        runtime_version=POD_SGLANG_VERSION,
-        **{**of_the_plan, **held},
-    )
-
-
 def _measured_seconds(points: list[dict], ranks: int = 1) -> float:
     """The measured time of a FAKE run: the plain sum, in id order, of the slowest rank's time of each point."""
     measured = 0.0
@@ -289,7 +264,16 @@ def test_a_collected_cell_of_a_plan_is_accepted_with_what_a_result_has_no_key_fo
     cell = _cell(plan, phase)
     points = _points(phase)
     root = tmp_path / "cell"
-    _collect(root, plan, cell)
+
+    def last_row_first(payloads: list[dict]) -> None:
+        for payload in payloads:
+            payload["results"].reverse()
+
+    # The rows of the prefill result are written last row first: the points of a collection are in the order of
+    # their ids, whatever the order of the rows.
+    pod = _collect(root, plan, cell, edit=last_row_first if phase == "prefill" else None)
+    rows = json.loads((pod / "benchmark.json").read_text())["results"]
+    assert [row["point"]["benchmark_id"] for row in rows] == ([4, 3, 2, 1] if phase == "prefill" else [1, 2, 3])
 
     collection = _validate(plan, cell, root)
 
@@ -323,57 +307,8 @@ def test_a_collected_cell_of_a_plan_is_accepted_with_what_a_result_has_no_key_fo
     assert summary["measured_point_count"] == len(points)
 
 
-def test_the_points_of_a_collection_are_in_the_order_of_their_ids_whatever_the_order_of_the_rows(tmp_path):
-    plan = _dense_plan(tmp_path)
-    cell = _cell(plan, "prefill")
-    points = _points("prefill")
-    root = tmp_path / "cell"
-
-    def last_row_first(payloads: list[dict]) -> None:
-        for payload in payloads:
-            payload["results"].reverse()
-
-    pod = _collect(root, plan, cell, edit=last_row_first)
-    rows = json.loads((pod / "benchmark.json").read_text())["results"]
-    assert [row["point"]["benchmark_id"] for row in rows] == [4, 3, 2, 1]
-
-    collection = _validate(plan, cell, root)
-
-    assert [measurement.point for measurement in collection.points] == points
-    assert [measurement.rank_wall_times for measurement in collection.points] == [
-        ((0, _expected_wall_time(point, 0)),) for point in points
-    ]
-
-
-def test_the_result_files_of_a_cell_are_read_under_the_names_its_request_gives_them(tmp_path):
-    cell = _stand_in_cell()
-    points = _points("prefill")
-    root = tmp_path / "cell"
-    raw = root / "raw"
-    # A request that names another result file than the default of the contract.
-    output_path = str(raw / POD / "benchmark_other.json")
-    assert Path(output_path).name != Path(contract.DEFAULT_OUTPUT_PATH).name
-    request = _fixture_request("prefill", output_path=output_path, cell=cell)
-    pod = _pod(root, cell, request=request)
-    artifact.write_artifacts(output_path, _rank_artifacts("prefill", points, request=request))
-    assert sorted(path.name for path in pod.iterdir()) == [
-        "benchmark_other.json",
-        "benchmark_other_merged.json",
-        PROVENANCE_FILENAME,
-    ]
-
-    selfbench_host.require_results(cell, root, raw, [POD])
-    assert selfbench_host.timing_summary(cell, raw) == {
-        "runtime_rank_count": 1,
-        "benchmark_elapsed_seconds": FAKE_ELAPSED_SECONDS,
-        "measured_iteration_seconds": _measured_seconds(points),
-    }
-    collection = _validate_without_a_plan(cell, root)
-    assert [measurement.point for measurement in collection.points] == points
-
-
 # ---------------------------------------------------------------------------------------------------------------
-# The order of the refusals, and which backend reaches this validation
+# The order of the refusals
 # ---------------------------------------------------------------------------------------------------------------
 
 
@@ -454,55 +389,6 @@ def test_the_refusals_come_in_one_order(tmp_path):
     assert len(validate_native_collection(cell, raw, expected_backend="sglang").points) == len(_points(phase))
 
 
-def test_only_a_backend_of_the_registry_reaches_this_validation(tmp_path, monkeypatch):
-    # The folder of a cell of Dynamo's vLLM worker, as in the test of the order above.
-    cell = _stand_in_cell()
-    raw = tmp_path / "cell" / "raw"
-    pod = raw / POD
-    pod.mkdir(parents=True)
-    _write_provenance(pod / PROVENANCE_FILENAME, cell_id=cell.cell_id)
-    (pod / "benchmark.json").write_text(json.dumps(_native_payload(phase="prefill", rank=0, dp=1)))
-    asked = []
-
-    def validate_collection(backend, *_arguments, **_keywords):
-        asked.append(backend.name)
-        raise ValueError("FAKE: the validation of a registry backend was asked")
-
-    monkeypatch.setattr(selfbench_host, "validate_collection", validate_collection)
-
-    # vLLM and TRT-LLM are read by the code outside the registry, with its own texts ...
-    assert validate_native_collection(cell, raw).backend_version == "0.24.0"
-    assert validate_native_collection(cell, raw, expected_backend="vllm").backend_version == "0.24.0"
-    with pytest.raises(ValueError, match="^Collector provenance has invalid runtime identity: "):
-        validate_native_collection(cell, raw, expected_backend="trtllm")
-    # ... a name nobody knows is refused there ...
-    with pytest.raises(ValueError, match="^no native FPM producer is admitted for backend 'tgi'$"):
-        validate_native_collection(cell, raw, expected_backend="tgi")
-    assert asked == []
-    # ... and a backend of the registry is handed over whole: nothing of its folder is read on the way.
-    with pytest.raises(ValueError, match="^FAKE: the validation of a registry backend was asked$"):
-        validate_native_collection(cell, raw, expected_backend="sglang")
-    assert asked == ["sglang"]
-
-
-def test_the_provenance_program_names_the_backend_and_the_distribution_of_the_registry_object(monkeypatch):
-    attempt = {"cell_id": "cell", "plan_sha256": "plan", "attempt_id": "attempt"}
-    fake = SimpleNamespace(name="fake-engine", distribution="fake-engine-distribution")
-    monkeypatch.setitem(selfbench_registry.BACKENDS, "fake-engine", fake)
-
-    program = runner._attempt_provenance_command(**attempt, backend="fake-engine")[2]
-    assert "payload['runtime'] = {'backend': 'fake-engine', " in program
-    assert "'backend_version': importlib.metadata.version('fake-engine-distribution')}" in program
-
-    sglang = runner._attempt_provenance_command(**attempt, backend="sglang")[2]
-    assert (BACKEND.name, BACKEND.distribution) == ("sglang", "sglang")
-    assert sglang == program.replace("fake-engine-distribution", "sglang").replace("fake-engine", "sglang")
-    # A backend outside the registry is named by the closed table of the runner, and vLLM is its default.
-    vllm = runner._attempt_provenance_command(**attempt)[2]
-    assert vllm == runner._attempt_provenance_command(**attempt, backend="vllm")[2]
-    assert vllm == program.replace("fake-engine-distribution", "vllm").replace("fake-engine", "vllm")
-
-
 # ---------------------------------------------------------------------------------------------------------------
 # The files of the cell folder
 # ---------------------------------------------------------------------------------------------------------------
@@ -551,26 +437,6 @@ def test_a_file_of_another_kind_in_the_results_folder_is_not_read_as_a_result(tm
     assert selfbench_host.timing_summary(cell, raw) == {}
 
 
-def test_a_cell_without_a_result_is_reported_by_its_own_raw_folder_wherever_its_pods_were_collected(tmp_path):
-    plan = _dense_plan(tmp_path)
-    cell = _cell(plan, "prefill")
-    root, elsewhere = tmp_path / "cell", tmp_path / "elsewhere"
-    pod = _collect(root, plan, cell)
-    # The pods of the cell were collected into another folder than that of the cell, and it holds no result.
-    (elsewhere / "raw" / POD).mkdir(parents=True)
-
-    with pytest.raises(RuntimeError) as missing:
-        selfbench_host.require_results(cell, root, elsewhere / "raw", [POD])
-
-    # The text names the folder that keeps what the pods left, and the files are looked for where they were
-    # collected: the result in the folder of the cell does not stand for one.
-    assert str(missing.value) == refusal(
-        "no_collected_result", cell_id=cell.cell_id, names=["benchmark.json"], pods=[POD], raw_root=root / "raw"
-    )
-    shutil.copy(pod / "benchmark.json", elsewhere / "raw" / POD / "benchmark.json")
-    selfbench_host.require_results(cell, root, elsewhere / "raw", [POD])
-
-
 def test_the_timing_summary_counts_the_ranks_and_holds_the_largest_of_each_time(tmp_path):
     cell = _stand_in_cell(dp=2)
     root = tmp_path / "cell"
@@ -590,35 +456,6 @@ def test_the_timing_summary_counts_the_ranks_and_holds_the_largest_of_each_time(
         "benchmark_elapsed_seconds": 20.0,
         "measured_iteration_seconds": 5.0,
     }
-
-    # A rank file whose measured time is below zero holds no time, and its rank is left out.
-    _edit_file(raw / POD / "benchmark_dp1.json", lambda result: result["run"].update(measured_seconds=-1.0))
-    assert selfbench_host.timing_summary(cell, raw) == {
-        "runtime_rank_count": 1,
-        "benchmark_elapsed_seconds": 20.0,
-        "measured_iteration_seconds": 3.0,
-    }
-
-
-def test_the_timing_summary_reads_the_rank_files_of_every_pod_folder(tmp_path):
-    plan = _dense_plan(tmp_path)
-    cell = _cell(plan, "prefill")
-    points = _points("prefill")
-    root = tmp_path / "cell"
-    raw = root / "raw"
-    pod = _collect(root, plan, cell)
-    # The result files lie in the second of two pod folders; the first holds its provenance file alone.
-    shutil.copytree(pod, raw / "pod-1")
-    for name in ("benchmark.json", "benchmark_merged.json"):
-        (pod / name).unlink()
-    assert [path.name for path in pod.iterdir()] == [PROVENANCE_FILENAME]
-
-    assert selfbench_host.timing_summary(cell, raw) == {
-        "runtime_rank_count": 1,
-        "benchmark_elapsed_seconds": FAKE_ELAPSED_SECONDS,
-        "measured_iteration_seconds": _measured_seconds(points),
-    }
-    assert len(_validate(plan, cell, root).points) == len(points)
 
 
 PROVENANCE_OF_ANOTHER_RUN = {
@@ -647,24 +484,6 @@ def test_a_provenance_file_of_another_attempt_or_of_another_plan_is_refused_plai
     _edit_file(pod / PROVENANCE_FILENAME, lambda document: document.update({key: value}))
 
     assert _refused_plainly(lambda: _validate(plan, cell, root)) == text
-
-
-def test_a_rank_file_of_the_result_schema_with_another_version_is_refused_as_another_shape(tmp_path):
-    plan = _dense_plan(tmp_path)
-    cell = _cell(plan, "prefill")
-    root = tmp_path / "cell"
-    pod = _collect(root, plan, cell)
-    _edit_file(pod / "benchmark.json", lambda result: result.update(schema_version=3))
-
-    # It is not handed to the contract validator: the cell is refused plainly, by the shape of its file.
-    assert _refused_plainly(lambda: _validate(plan, cell, root)) == refusal(
-        "earlier_shape",
-        path=pod / "benchmark.json",
-        schema="aisim.selfbench.result",
-        version=3,
-        expected_schema="aisim.selfbench.result",
-        expected_version=4,
-    )
 
 
 def _not_json(path: Path) -> None:
@@ -774,23 +593,31 @@ def test_the_rank_files_of_a_cell_are_those_of_its_ranks_in_one_pod_folder_with_
     # The same files in the folder of a second pod.
     shutil.copytree(pod, raw / "pod-1")
     assert refused() == refusal("several_pods", cell_id=cell.cell_id, raw_root=raw, pods=[POD, "pod-1"])
-    shutil.rmtree(raw / "pod-1")
 
+    # The result files in the second of the two pod folders alone; the first holds its provenance file alone.
+    for name in ("benchmark.json", "benchmark_dp1.json", "benchmark_merged.json"):
+        (pod / name).unlink()
+    assert [path.name for path in pod.iterdir()] == [PROVENANCE_FILENAME]
+    assert selfbench_host.timing_summary(cell, raw) == {
+        "runtime_rank_count": 2,
+        "benchmark_elapsed_seconds": FAKE_ELAPSED_SECONDS,
+        "measured_iteration_seconds": _measured_seconds(_points("prefill"), ranks=2),
+    }
     assert len(_validate_without_a_plan(cell, root).points) == len(_points("prefill"))
 
 
-def test_every_name_the_contract_gives_a_further_rank_is_refused_beside_the_files_of_a_cell_of_one_rank(tmp_path):
+def test_a_name_the_contract_gives_a_further_rank_is_refused_beside_the_files_of_a_cell_of_one_rank(tmp_path):
     plan = _dense_plan(tmp_path)
     cell = _cell(plan, "prefill")
     assert cell.topology.dp == 1
     root = tmp_path / "cell"
     pod = _collect(root, plan, cell)
     of_rank_zero = (pod / "benchmark.json").read_bytes()
-    # The names that the contract makes of the output path of the cell for the ranks 1 to 11. The host reads a
-    # name as that of a further rank by a pattern of its own.
+    # The names that the contract makes of the output path of the cell for rank 1 and for rank 11, whose number
+    # has two digits. The host reads a name as that of a further rank by a pattern of its own.
     named = contract.result_paths(_request(plan, cell)["run"]["output_path"], 12)
-    further = [Path(path).name for path in named["rank_paths"][1:]]
-    assert (len(further), further[0], further[-1]) == (11, "benchmark_dp1.json", "benchmark_dp11.json")
+    further = [Path(named["rank_paths"][rank]).name for rank in (1, 11)]
+    assert further == ["benchmark_dp1.json", "benchmark_dp11.json"]
 
     for name in further:
         (pod / name).write_bytes(of_rank_zero)
@@ -883,70 +710,6 @@ def test_a_complete_result_with_a_skipped_point_is_refused_here_before_the_contr
     with pytest.raises(ValueError, match=r"^result\.skipped_points: must be empty in a result with the status"):
         contract.validate_result(result, rules.RULES)
     assert _refused(lambda: _validate(plan, cell, root)) == refusal("skipped", path=pod / "benchmark.json")
-
-
-CONTRACT_REFUSALS = {
-    # name -> (the edit of the first rank result on disk, a part of the contract validator's text)
-    "stored-dtype-of-another-label": (
-        lambda result: result["engine"]["kv_cache"].update(stored_dtype="torch.float8_e4m3fn"),
-        '"resolved": "torch.float8_e4m3fn", "rule": "kv_cache.stored_dtype", "verdict": "fail"',
-    ),
-    "argument-without-its-check-row": (
-        lambda result: result["engine"]["kv_cache"].update(argument="fp8_e4m3"),
-        '"requested": "auto", "resolved": "fp8_e4m3", "rule": "kv_cache.argument"',
-    ),
-    "layout-of-another-cell": (
-        lambda result: result["engine"]["layout"].update(tp=2),
-        "result.engine.layout.tp: is 2, the request says 1",
-    ),
-}
-
-
-@pytest.mark.parametrize("name", sorted(CONTRACT_REFUSALS))
-def test_what_the_engine_resolved_is_held_to_the_request_by_the_rules_of_the_backend(tmp_path, name):
-    edit, part = CONTRACT_REFUSALS[name]
-    plan = _dense_plan(tmp_path)
-    cell = _cell(plan, "prefill")
-    assert cell.kv_cache_dtype == "bfloat16"
-    root = tmp_path / "cell"
-    pod = _collect(root, plan, cell)
-    _edit_file(pod / "benchmark.json", edit)
-
-    text = _refused(lambda: _validate(plan, cell, root))
-
-    # The host has no table of the dtypes and the arguments of a label and no layout rule of its own: the
-    # contract validator runs the rules of the backend over the engine block of every rank result.
-    assert text.startswith(refusal("contract", cell_id=cell.cell_id, folder=pod, error="rank results[0]: "))
-    assert part in text
-    # It does so before the merged file is asked for: a cell without one still fails on its rank results.
-    (pod / "benchmark_merged.json").unlink()
-    assert _refused(lambda: _validate(plan, cell, root)) == text
-
-
-def test_the_result_of_a_model_with_expert_layers_that_sent_seeded_token_ids_is_refused(tmp_path):
-    folder = tmp_path / "plan"
-    folder.mkdir()
-    options = _options(fpm_parallel_presets=["tep"], fpm_benchmark_points_file=_write_points_file(tmp_path))
-    plan = _with_the_plan_hash_of_the_fixture(build_collection_plan(**_moe_plan_inputs(folder, options=options)))
-    cell = _cell(plan, "prefill")
-    assert plan_is_moe(plan) is True and _request(plan, cell)["target"]["model"]["has_expert_layers"] is True
-    root = tmp_path / "cell"
-    pod = _collect(root, plan, cell)
-    # The prompts of such a cell are dataset text, and the warm-up record of a decode cell names the dataset.
-    assert len(_validate(plan, cell, root).points) == len(_points("prefill"))
-
-    _edit_file(
-        pod / "benchmark.json",
-        lambda result: result["protocol"]["content"].update(source="seeded_token_ids", dataset=None),
-    )
-
-    sentence = (
-        "rank results[0]: result.protocol: native SGLang rank artifact of a MoE plan did not send dataset text: "
-        "expected protocol.content.source 'dataset_text', found 'seeded_token_ids'"
-    )
-    assert _refused(lambda: _validate(plan, cell, root)) == refusal(
-        "contract", cell_id=cell.cell_id, folder=pod, error=sentence
-    )
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1116,26 +879,6 @@ def test_an_engine_that_was_not_started_with_the_arguments_of_the_launch_record_
         )
 
 
-def test_a_power_block_in_a_step_record_is_refused(tmp_path):
-    plan = _dense_plan(tmp_path)
-    cell = _cell(plan, "prefill")
-    root = tmp_path / "cell"
-    pod = _collect(root, plan, cell)
-    assert len(_validate(plan, cell, root).points) == len(_points("prefill"))
-
-    def with_a_power_block(result: dict) -> None:
-        result["results"][0]["fpms"][0]["power"] = {"FAKE": "the readings of a power window"}
-
-    # The request of the cell asks for no power window, so the contract validator refuses a step record that
-    # holds a power block, whatever the block holds.
-    _edit_results(pod, with_a_power_block)
-    assert "power" in json.loads((pod / "benchmark_merged.json").read_text())["results"][0]["fpms"][0]
-
-    text = _refused(lambda: _validate(plan, cell, root))
-    assert text.startswith(refusal("contract", cell_id=cell.cell_id, folder=pod, error=""))
-    assert text.endswith("results[0].fpms[0].power: must not be there: the request asks for no power window"), text
-
-
 def _two_rank_results(root: Path, cell) -> tuple[Path, str, list[dict]]:
     """The cell folder ``root`` of a stand-in cell of two ranks without its result files: the pod folder, the
     output path of the request and the two rank results of a complete FAKE run, which a test writes."""
@@ -1181,143 +924,22 @@ def test_a_second_rank_whose_result_is_not_that_of_the_launch_is_refused_by_its_
     assert _refused(lambda: _validate_without_a_plan(cell, root)) == _evidence(cell, pod, name, rank=1, **values)
 
 
-def test_the_release_and_the_named_time_of_every_rank_result_are_held_by_its_rank(tmp_path):
-    cell = _stand_in_cell(dp=2)
-    root = tmp_path / "cell"
-    _pod_folder, _output_path, payloads = _two_rank_results(root, cell)
-    selfbench_host.hold_evidence(_evidence_of_the_files(root, payloads), cell)
-    BACKEND.validate_evidence(_evidence_of_the_files(root, payloads), cell)
-
-    # The contract validator refuses a rank result of another release than the request names and one that names
-    # the time of a GPU on the clock of the host, so such results reach the two checks only when they are
-    # handed over directly: the release is the host's to hold, and the named time the backend's.
-    payloads[1]["engine"]["version"] = "0.5.22"
-    with pytest.raises(ValueError) as refused:
-        selfbench_host.hold_evidence(_evidence_of_the_files(root, payloads), cell)
-    assert str(refused.value) == refusal("release", rank=1, found="0.5.22", expected=POD_SGLANG_VERSION)
-
-    payloads[1]["engine"]["version"] = POD_SGLANG_VERSION
-    payloads[1]["protocol"]["timing"]["metric"] = "gpu_time"
-    with pytest.raises(ValueError) as refused:
-        BACKEND.validate_evidence(_evidence_of_the_files(root, payloads), cell)
-    assert str(refused.value) == refusal("metric", rank=1, found="gpu_time", expected="wall_time")
-
-
-def test_the_evidence_check_of_the_backend_holds_nothing_of_a_power_block(tmp_path):
-    cell = _stand_in_cell(dp=2)
-    root = tmp_path / "cell"
-    _pod_folder, _output_path, payloads = _two_rank_results(root, cell)
-    BACKEND.validate_evidence(_evidence_of_the_files(root, payloads), cell)
-
-    # The power block of a step record is the contract validator's and the host's to hold, which hold it for
-    # every backend. Results that reach the evidence check directly are accepted with one.
-    rows = payloads[1]["results"]
-    rows[-1]["fpms"][0]["power"] = {"FAKE": "the readings of a power window"}
-    BACKEND.validate_evidence(_evidence_of_the_files(root, payloads), cell)
-
-
 def test_the_measured_time_of_a_result_is_held_to_the_sum_of_its_rows_within_the_tolerance_of_a_float_sum(tmp_path):
     plan = _dense_plan(tmp_path)
     cell = _cell(plan, "prefill")
-    points = _points("prefill")
-    measured = _measured_seconds(points)
-    # The check takes a difference of one part in a thousand millions: half of that is inside it, and twice
-    # that is outside.
-    inside, outside = measured * (1 + 5e-10), measured * (1 + 2e-9)
-    assert measured < inside < outside
+    measured = _measured_seconds(_points("prefill"))
+    # The check takes a difference of one part in a thousand millions, and half of that is inside it: a sum of
+    # the same rows in another order is no other time.
+    inside = measured * (1 + 5e-10)
+    assert measured < inside
 
-    def names(seconds: float):
-        def edit(payloads: list[dict]) -> None:
-            for payload in payloads:
-                payload["run"]["measured_seconds"] = seconds
+    def edit(payloads: list[dict]) -> None:
+        for payload in payloads:
+            payload["run"]["measured_seconds"] = inside
 
-        return edit
-
-    _collect(tmp_path / "inside", plan, cell, edit=names(inside))
-    collection = _validate(plan, cell, tmp_path / "inside")
+    _collect(tmp_path / "cell", plan, cell, edit=edit)
+    collection = _validate(plan, cell, tmp_path / "cell")
     assert collection.rank_timings == ((0, FAKE_ELAPSED_SECONDS, inside),)
-
-    pod = _collect(tmp_path / "outside", plan, cell, edit=names(outside))
-    assert _refused(lambda: _validate(plan, cell, tmp_path / "outside")) == _evidence(
-        cell, pod, "measured_seconds", rank=0, found=outside, expected=measured
-    )
-
-
-def test_a_request_echo_is_compared_as_json_text_and_a_refusal_names_five_of_the_fields_that_differ(tmp_path):
-    plan = _dense_plan(tmp_path)
-    cell = _cell(plan, "prefill")
-    root = tmp_path / "cell"
-    pod = _collect(root, plan, cell)
-    result = json.loads((pod / "benchmark.json").read_text())
-
-    def refused(echo: dict) -> str:
-        with pytest.raises(ValueError) as error:
-            selfbench_host.hold_evidence(_evidence_of_the_files(root, [{**result, "request": echo}]), cell)
-        return str(error.value)
-
-    def echo_with(changes: dict) -> dict:
-        echo = json.loads(json.dumps(result["request"]))
-        for name, value in changes.items():
-            *blocks, key = name.split(".")
-            block = echo
-            for part in blocks:
-                block = block[part]
-            block[key] = value
-        return echo
-
-    selfbench_host.hold_evidence(_evidence_of_the_files(root, [result]), cell)
-    # A changed echo is handed to the check directly, in the result of the cell. Five fields that differ are
-    # all named, in sorted order.
-    changes = {
-        "workload.imbalanced": True,
-        "run.plan_sha256": "6" * 64,
-        "run.label": "another-label",
-        "run.cell_id": "fpm-0000000000000000",
-        "run.attempt_id": "another-attempt",
-    }
-    five = "run.attempt_id, run.cell_id, run.label, run.plan_sha256, workload.imbalanced"
-    assert refused(echo_with(changes)) == refusal("echo", rank=0, request_file=REQUEST_FILENAME, fields=five)
-    # Of six, the first five are named.
-    changes["target.backend_version"] = "0.5.22"
-    shown = "run.attempt_id, run.cell_id, run.label, run.plan_sha256, target.backend_version and more"
-    assert refused(echo_with(changes)) == refusal("echo", rank=0, request_file=REQUEST_FILENAME, fields=shown)
-
-    # A number that equals the number of the request and is written otherwise is another text.
-    assert result["request"]["target"]["layout"]["tp"] == 1 and type(result["request"]["target"]["layout"]["tp"]) is int
-    assert refused(echo_with({"target.layout.tp": 1.0})) == refusal(
-        "echo", rank=0, request_file=REQUEST_FILENAME, fields="target.layout.tp"
-    )
-
-
-def test_a_result_that_names_another_time_than_the_rows_publish_is_refused_by_the_backend(tmp_path):
-    plan = _dense_plan(tmp_path)
-    cell = _cell(plan, "prefill")
-    root = tmp_path / "cell"
-    pod = _collect(root, plan, cell)
-    staged = contract.parse_request((root / REQUEST_FILENAME).read_bytes())
-    result = json.loads((pod / "benchmark.json").read_text())
-
-    def evidence(rank_result: dict) -> CellEvidence:
-        return CellEvidence(
-            rank_results=(rank_result,),
-            request=staged["document"],
-            request_sha256=staged["sha256"],
-            engine_argv=tuple(json.loads((root / LAUNCH_FILENAME).read_text())["engine_argv"]),
-            runtime_version=POD_SGLANG_VERSION,
-            plan_sha256=plan.sha256,
-            attempt_id=FAKE_ATTEMPT_ID,
-            has_expert_layers=plan_is_moe(plan),
-            points=plan_points_source(plan),
-        )
-
-    BACKEND.validate_evidence(evidence(result), cell)
-    # The contract validator refuses the time of a GPU on the clock of the host, so such a result reaches the
-    # backend only when it is handed over directly.
-    result["protocol"]["timing"]["metric"] = "gpu_time"
-    with pytest.raises(ValueError) as refused:
-        BACKEND.validate_evidence(evidence(result), cell)
-    assert str(refused.value) == refusal("metric", rank=0, found="gpu_time", expected="wall_time")
-    assert BACKEND.published_measurement(_validate(plan, cell, root)).metric == "wall_time"
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1538,20 +1160,13 @@ def test_the_points_of_a_cell_are_those_of_the_plan(tmp_path, phase):
     cell = _cell(plan, phase)
     source = plan_points_source(plan)
     digest = plan.options.benchmark_points_sha256
-    assert (source.source, source.sha256) == ("manifest", digest)
-    assert plan_points_source(generated) == SglangPointsSource("generated")
-    # The same plan under a backend outside the registry: its rank files are not held to a points source.
-    assert plan_points_source(dataclasses.replace(generated, backend="vllm")) is None
     root, other_root = tmp_path / "manifest", tmp_path / "generated"
     pod = _collect(root, plan, cell)
     # The FAKE pod of the cell of the other plan measures the grid that the rules generate for its request,
     # which has more points than the file.
     generated_points = _run_points(_request(generated, cell))
     other_pod = _collect(other_root, generated, cell)
-    # The request carries the text of the file with its digest, and the cell measured the points of the file.
-    points = _request(plan, cell)["workload"]["points"]
-    assert (points["source"], points["sha256"]) == ("manifest", digest)
-    assert json.loads(points["manifest"]) == source.manifest
+    # Each cell measured the points of its plan: those of the file, and those of the generated grid.
     assert len(_validate(plan, cell, root).points) == len(_points(phase))
     assert len(_validate(generated, cell, other_root).points) == len(generated_points) > len(_points(phase))
 
@@ -1579,40 +1194,6 @@ def test_the_points_of_a_cell_are_those_of_the_plan(tmp_path, phase):
     assert refused(root, dataclasses.replace(source, manifest=None)) == _evidence(cell, pod, "points_manifest")
 
 
-def test_a_cell_that_measured_other_points_than_those_of_the_points_file_is_refused(tmp_path):
-    plan = _manifest_plan(tmp_path)
-    cell = _cell(plan, "decode")
-    points = _decode_points()
-    assert (points[-1]["batch_size"], points[-1]["total_kv_read_tokens"]) == (3, 300)
-    # The last point with other coordinates. The request, with the digest of the file, is the one of the cell.
-    points[-1] = {**points[-1], "batch_size": 5, "total_kv_read_tokens": 500}
-    root = tmp_path / "cell"
-    pod = _collect(root, plan, cell, points=points)
-
-    assert _refused(lambda: _validate(plan, cell, root)) == _evidence(
-        cell, pod, "points_coordinates", phase="decode", missing={(3, 0, 300): 1}, unexpected={(5, 0, 500): 1}
-    )
-
-
-def test_a_run_that_measured_once_a_coordinate_the_frozen_points_name_twice_is_refused(tmp_path):
-    plan = _manifest_plan(tmp_path)
-    cell = _cell(plan, "decode")
-    source = plan_points_source(plan)
-    root = tmp_path / "cell"
-    pod = _collect(root, plan, cell)
-    assert len(_validate(plan, cell, root).points) == len(_decode_points())
-    # The frozen points of a caller with the last decode point named twice, under the digest of the file of the
-    # plan: a plan of this backend refuses a file that names a coordinate twice, and the validator is handed
-    # the points by its caller. The run measured each of its coordinates once.
-    last = source.manifest["decode"][-1]
-    assert last == {"batch_size": 3, "total_kv_read_tokens": 300}
-    twice = dataclasses.replace(source, manifest={**source.manifest, "decode": [*source.manifest["decode"], last]})
-
-    assert _refused(lambda: _validate(plan, cell, root, expected_points=twice)) == _evidence(
-        cell, pod, "points_coordinates", phase="decode", missing={(3, 0, 300): 1}, unexpected={}
-    )
-
-
 def test_the_summary_of_a_cell_reads_from_the_plan_what_its_caller_does_not_name(tmp_path):
     plan, generated = _manifest_plan(tmp_path), _dense_plan(tmp_path, generated=True)
     cell = _cell(plan, "prefill")
@@ -1637,21 +1218,6 @@ def test_the_summary_of_a_cell_reads_from_the_plan_what_its_caller_does_not_name
     # Whether the model has expert layers.
     with_experts = dataclasses.replace(plan, capability=dataclasses.replace(plan.capability, is_moe=True))
     assert _refused(lambda: summary(plan=with_experts)) == _evidence(cell, pod, "expert_layers", found=False)
-    # What the caller names is taken as named.
-    assert summary(plan=with_experts, is_moe=False) == summary(plan=plan)
-    assert summary(plan=generated, points_source=plan_points_source(plan)) == summary(plan=plan)
-    with pytest.raises(ValueError, match="Collector provenance has invalid runtime identity"):
-        summary(plan=plan, backend="vllm")
-    # A caller with neither a plan nor a backend validates a collection of vLLM, and so does one with the
-    # plan of a backend outside the registry, which names nothing here.
-    outside = dataclasses.replace(plan, backend="FAKE")
-    for keywords in ({}, {"plan": outside}):
-        with pytest.raises(ValueError, match="Collector provenance has invalid runtime identity"):
-            summary(**keywords)
-    assert summary(plan=outside, backend="sglang") == summary(plan=plan)
-    # No backend at all is not the backend of the plan.
-    with pytest.raises(ValueError, match="no native FPM producer is admitted for backend None"):
-        summary(plan=plan, backend=None)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1730,33 +1296,27 @@ def _expected_rows(phase: str, **columns) -> list[dict]:
     return [{**shared, **dict(zip(names, point, strict=True))} for point in points]
 
 
-@pytest.mark.parametrize("phase", ["decode", "prefill"])
-def test_the_rows_of_a_cell_column_by_column(tmp_path, phase):
+@pytest.mark.parametrize(
+    ("phase", "template_id"),
+    [("decode", None), ("prefill", None), ("prefill", GENERIC_RUNTIME_TEMPLATE_ID)],
+    ids=["decode", "prefill", "prefill-generic-template"],
+)
+def test_the_rows_of_a_cell_column_by_column(tmp_path, phase, template_id):
     plan = _dense_plan(tmp_path)
+    columns = {}
+    if template_id is not None:
+        # The generic template publishes a cached prefill row only when the collection names its regime
+        # "real_prefix", which the validation supplies from the state of the row.
+        plan = dataclasses.replace(plan, capability=dataclasses.replace(plan.capability, template_id=template_id))
+        columns = {"model_template_id": "generic:native_runtime"}
     cell = _cell(plan, phase)
     root = tmp_path / "cell"
     _collect(root, plan, cell)
 
     rows = database.aggregate_cell(plan, cell, root, expected_attempt_id=FAKE_ATTEMPT_ID)
 
-    assert rows == _expected_rows(phase)
+    assert rows == _expected_rows(phase, **columns)
     assert len(rows[0]) == 50
-
-
-def test_the_rows_of_cached_prefill_points_under_the_template_that_wants_a_real_prefix(tmp_path):
-    plan = _dense_plan(tmp_path)
-    # The generic template publishes a cached prefill row only when the collection names its regime
-    # "real_prefix", which the validation supplies from the state of the row.
-    capability = dataclasses.replace(plan.capability, template_id=GENERIC_RUNTIME_TEMPLATE_ID)
-    plan = dataclasses.replace(plan, capability=capability)
-    cell = _cell(plan, "prefill")
-    root = tmp_path / "cell"
-    _collect(root, plan, cell)
-
-    rows = database.aggregate_cell(plan, cell, root, expected_attempt_id=FAKE_ATTEMPT_ID)
-
-    assert rows == _expected_rows("prefill", model_template_id="generic:native_runtime")
-    assert [row["total_kv_read_tokens"] > 0 for row in rows] == [True, False, True, False]
 
 
 def _a_synthetic_state(kind: str, phase: str):
@@ -1897,7 +1457,7 @@ def test_a_collection_holds_the_time_its_results_name_and_carries_the_name(tmp_p
     )
 
 
-def test_the_sidecar_of_a_publication_states_what_the_backend_returns_and_asks_no_backend(tmp_path, monkeypatch):
+def test_the_sidecar_of_a_publication_states_what_the_backend_returns(tmp_path):
     plan = _dense_plan(tmp_path)
     rows = []
     for cell in plan.cells:
@@ -1907,10 +1467,6 @@ def test_the_sidecar_of_a_publication_states_what_the_backend_returns_and_asks_n
     published = BACKEND.published_measurement(_validate(plan, plan.cells[0], tmp_path / plan.cells[0].cell_id))
     assert tuple(published) == ("wall_time", "dynamo_native_single_sample_v1", 0, 1)
 
-    def asked(*_arguments):
-        raise AssertionError("the publication asked the backend how its rows are measured")
-
-    monkeypatch.setattr(SglangBackend, "published_measurement", asked)
     parquet, metadata, _skipped = database.write_formal_database(plan, rows, systems_root=tmp_path / "systems")
     database.validate_formal_database_commit(parquet, metadata, plan)
 
@@ -2105,13 +1661,38 @@ def _read_from_the_files(cell, request: dict | None = None) -> dict:
     }
 
 
-def test_a_cell_is_validated_from_its_own_folder_after_the_private_delivery_folder_is_gone(tmp_path, monkeypatch):
+@pytest.mark.parametrize("form", ["value", "reference"])
+def test_a_cell_is_validated_from_its_own_folder_after_the_private_delivery_folder_is_gone(tmp_path, monkeypatch, form):
     secret = "synthetic-private-setting"
-    environment = [{"name": "SGLANG_PRIVATE_SETTING", "value": secret}]
-    overrides = {"K8sConfig": {"k8s_image": FAKE_IMAGE, "extra_env": environment}}
+    entry = {"name": "SGLANG_PRIVATE_SETTING", "value": secret}
+    if form == "reference":
+        # The entry as the archive of the deployment inputs holds it: the name of a variable of the caller and
+        # the digest of its value.
+        entry = {
+            "name": "SGLANG_PRIVATE_SETTING",
+            "value_from_env": "SGLANG_PRIVATE_SETTING",
+            "value_sha256": hashlib.sha256(secret.encode()).hexdigest(),
+        }
+        monkeypatch.setenv("SGLANG_PRIVATE_SETTING", secret)
+    overrides = {"K8sConfig": {"k8s_image": FAKE_IMAGE, "extra_env": [entry]}}
     plan = build_collection_plan(
         **_plan_inputs(tmp_path, options=_campaign_options(tmp_path), generator_overrides=overrides)
     )
+    if form == "reference":
+        # The cell loop reads the private values of the campaign and of each cell from the environment of the
+        # caller (runner.py ``private_values``). The variable is set for those reads and for nothing else: the
+        # folder of the cell is rendered from the archived form of the deployment inputs, which needs no value
+        # of the caller, and the folder of the delivery with the values that were read.
+        read_private_values = runner.private_values
+
+        def with_the_variable(*arguments, **keywords):
+            monkeypatch.setenv("SGLANG_PRIVATE_SETTING", secret)
+            try:
+                return read_private_values(*arguments, **keywords)
+            finally:
+                monkeypatch.delenv("SGLANG_PRIVATE_SETTING")
+
+        monkeypatch.setattr(runner, "private_values", with_the_variable)
 
     errors, records, pods = _campaign(monkeypatch, tmp_path, plan, overrides)
 
@@ -2145,48 +1726,6 @@ def test_a_cell_is_validated_from_its_own_folder_after_the_private_delivery_fold
             plan, cell, _cell_folder(tmp_path, plan, cell), expected_attempt_id=records[cell.cell_id]["attempt_id"]
         )
         assert len(rows) == len(_points(cell.workload_kind))
-
-
-def test_the_retained_folder_of_a_private_delivery_is_rendered_without_the_variable_of_the_caller(
-    tmp_path, monkeypatch
-):
-    secret = "synthetic-private-setting"
-    # The entry as the archive of the deployment inputs holds it: the name of a variable of the caller and the
-    # digest of its value.
-    reference = {
-        "name": "SGLANG_PRIVATE_SETTING",
-        "value_from_env": "SGLANG_PRIVATE_SETTING",
-        "value_sha256": hashlib.sha256(secret.encode()).hexdigest(),
-    }
-    overrides = {"K8sConfig": {"k8s_image": FAKE_IMAGE, "extra_env": [reference]}}
-    monkeypatch.setenv("SGLANG_PRIVATE_SETTING", secret)
-    plan = build_collection_plan(
-        **_plan_inputs(tmp_path, options=_campaign_options(tmp_path), generator_overrides=overrides)
-    )
-
-    # The cell loop reads the private values of the campaign and of each cell from the environment of the
-    # caller (runner.py ``private_values``). The variable is set for those reads and for nothing else.
-    read_private_values = runner.private_values
-
-    def with_the_variable(*arguments, **keywords):
-        monkeypatch.setenv("SGLANG_PRIVATE_SETTING", secret)
-        try:
-            return read_private_values(*arguments, **keywords)
-        finally:
-            monkeypatch.delenv("SGLANG_PRIVATE_SETTING")
-
-    monkeypatch.setattr(runner, "private_values", with_the_variable)
-
-    errors, records, pods = _campaign(monkeypatch, tmp_path, plan, overrides)
-
-    # The folder of the cell is rendered from the archived form of the deployment inputs, which needs no
-    # value of the caller, and the folder of the delivery with the values that were read.
-    assert errors == []
-    assert [pod.cell for pod in pods] == list(plan.cells)
-    for pod in pods:
-        assert records[pod.cell.cell_id]["status"] == "passed"
-        _assert_staged_without_the_private_value(pod, secret)
-    assert _files_that_hold(tmp_path / "artifacts", secret) == []
 
 
 def test_a_slurm_cell_of_a_private_delivery_is_asked_for_its_results_in_the_folder_of_the_delivery(

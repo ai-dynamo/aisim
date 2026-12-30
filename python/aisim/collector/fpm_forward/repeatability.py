@@ -1558,6 +1558,37 @@ def _validate_saved_samples(source, frozen, report, root, *, reclaim=False):
                 seen_runs.add(evidence["runtime_run_id"])
 
 
+def _hold_operator_entries(plan: FPMCollectionPlan, generator_overrides: dict[str, Any]) -> None:
+    """Hold the variables an operator sets under the names that a request replaces, as the making of a plan does.
+
+    A repeat runs the cells of a saved plan, so ``planner.build_collection_plan`` does not run and neither does
+    its check (selfbench_host.py ``check_plan_entries``). The deployment inputs are those of the source, whose
+    hash the caller has held, but the environment of this process is not: a cell on Slurm inherits it, so a
+    retired name in it is held here before anything of the repeat is written. A plan outside the registry has
+    no such check. The lines that name the variables without an effect go to stderr, as those of a plan do.
+
+    Raises ``ValueError`` with the refusal of the backend.
+    """
+    from .selfbench_registry import selfbench_backend
+
+    selfbench = selfbench_backend(plan.backend)
+    if selfbench is None:
+        return
+    import sys
+
+    from . import selfbench_host
+
+    for line in selfbench_host.check_plan_entries(
+        selfbench,
+        options=plan.options,
+        capability=plan.capability,
+        generator_overrides=generator_overrides,
+        environ=os.environ,
+        smoke=False,
+    ):
+        print(line, file=sys.stderr)
+
+
 def run_repeatability(
     source_plan: FPMCollectionPlan,
     *,
@@ -1584,6 +1615,7 @@ def run_repeatability(
         raise ValueError("repeatability retry_failed requires resume")
     if source_plan.generator_config_sha256 not in _deployment_hashes(generator_overrides):
         raise ValueError("repeatability deployment inputs differ from the original launch")
+    _hold_operator_entries(source_plan, generator_overrides)
     root = Path(output_dir).expanduser().resolve()
     previous = json.loads((root / PLAN_FILENAME).read_text()) if resume and (root / PLAN_FILENAME).exists() else None
     if observation_evidence_version is None:

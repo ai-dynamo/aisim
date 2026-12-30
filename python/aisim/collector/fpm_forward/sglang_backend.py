@@ -733,10 +733,17 @@ def _dataset_address_entry(_name: str, _row: _Entry, value: str | None, context:
     # The address is taken as it is given, and the request of every cell holds it in clear. So an address with
     # a scheme is refused in the two forms that carry a secret: a query string, and user information in the
     # authority, which is the text between "://" and the next "/", "?" or "#". A value without a scheme is a
-    # path, and a "?" in it is part of a name.
+    # path, and a "?" in it is part of a name. A value that starts with white space is refused whatever follows:
+    # an address behind it would be read as a path, and its secret would stand in the request all the same.
     decided = _dataset_value(value, context)
     if decided is not None:
         return decided
+    if value != value.lstrip():
+        return _entry_refused(
+            "the address of the dataset starts with white space, behind which an address with a scheme would be "
+            "read as a path",
+            "Give the value without the white space in front of it",
+        )
     scheme = _SCHEME.match(value)
     if scheme is not None:
         way = "Put the file into the pod and give its path, or put it into the cache folder under its own name and "

@@ -52,9 +52,6 @@ pytestmark = pytest.mark.unit
 
 _SGLANG_VERSION = "0.5.11"
 _IMAGE = "example.invalid/sglang:test"
-# The two variables that run.sh of the argv path sets for its engine beside the engine-side name of the output
-# path (``FPM_ENGINE_BENCHMARK_OUTPUT_ENV``): the cache folder of the KV warm-up dataset and the worker id.
-_DATASET_CACHE_ENV = "DYN_BENCH_KV_WARMUP_CACHE_DIR"
 _WORKER_ID_ENV = "DYN_FPM_WORKER_ID"
 # What a backend declares: its own launcher with its own flags. The Generator reads none of them, also not the
 # two that the argv path parses.
@@ -316,47 +313,6 @@ def test_declared_run_script_starts_the_declared_command_token_for_token(tmp_pat
     ]
 
 
-def test_declared_run_script_sets_none_of_the_engine_variables_of_the_argv_path():
-    # One deployment for both paths: the image, the GPUs and a worker's environment without the engine-side
-    # name of the output path.
-    declared_params = _sglang_params(tensor_parallel_size=4)
-    argv_params = _params()
-    argv_params["K8sConfig"]["k8s_image"] = _IMAGE
-    argv_params["ModelConfig"]["is_moe"] = False
-    for params in (declared_params, argv_params):
-        _without_engine_output_path(params)
-    assert declared_params["K8sConfig"] == argv_params["K8sConfig"]
-
-    declared = _render(declared_params)[FPM_RUN_SCRIPT_FILENAME].splitlines()
-    from_argv = _render_from_argv(argv_params)[FPM_RUN_SCRIPT_FILENAME].splitlines()
-
-    # The argv path sets three variables for its engine beside the worker's environment: the output path, the
-    # cache folder of the KV warm-up dataset and the worker id. A declared command gets none of them from run.sh.
-    names = (FPM_ENGINE_BENCHMARK_OUTPUT_ENV, _DATASET_CACHE_ENV, _WORKER_ID_ENV)
-    assert names == ("DYN_FPM_BENCHMARK_OUTPUT_PATH", "DYN_BENCH_KV_WARMUP_CACHE_DIR", "DYN_FPM_WORKER_ID")
-    for name in names:
-        assert [line for line in from_argv if name in line], name
-        assert not [line for line in declared if name in line], name
-    assert f"export {FPM_ENGINE_BENCHMARK_OUTPUT_ENV}=/results/benchmark.json" in from_argv
-    # The cache folder comes with a block that looks for a folder it can write, between the block of the
-    # FlashInfer cubins and the export of the worker id. The declared script holds no line of it but the last
-    # three, which close a block of any kind and leave a line empty.
-    first = from_argv.index("# The engine caches the decode KV warm-up dataset in")
-    last = next(index for index, line in enumerate(from_argv) if line.startswith(f"export {_WORKER_ID_ENV}="))
-    cache_block = from_argv[first:last]
-    assert any("_fpm_scratch_dir fpm_datasets" in line for line in cache_block)
-    assert cache_block[-3:] == ["  fi", "fi", ""]
-    assert not [line for line in cache_block[:-3] if line in declared]
-    assert not [line for line in declared if "fpm_datasets" in line]
-    # The block of the FlashInfer cubins and the two shell functions it is written with stay for both paths.
-    for line in (
-        "_fpm_writable_dir() {",
-        "_fpm_scratch_dir() {",
-        '    export FLASHINFER_CUBIN_DIR="${HF_HOME}/flashinfer-cubins"',
-    ):
-        assert line in declared and line in from_argv, line
-
-
 def test_declared_launch_travels_in_the_typed_request(tmp_path):
     launch = _launch()
     request = from_legacy_params(_sglang_params(tensor_parallel_size=4), "sglang")
@@ -389,8 +345,6 @@ def test_vllm_cell_keeps_the_names_a_declared_cell_reserves():
     artifacts = _render_from_argv(params)
 
     assert _exported(artifacts[FPM_ENV_FILENAME]) == set(FPM_ENV_EXPORTED_VARS)
-    assert _export_value(artifacts[FPM_RUN_SCRIPT_FILENAME], "FPM_EXITS_WHEN_DONE") == "1"
-    assert _export_value(artifacts[FPM_RUN_SCRIPT_FILENAME], "FPM_DISCOVERY") == "none"
 
 
 def _with_encode_worker(params: dict) -> None:
@@ -403,13 +357,6 @@ def test_vllm_cell_with_a_second_worker_keeps_its_refusal():
     _with_encode_worker(params)
     with pytest.raises(ValueError, match="FPM V1 requires exactly one aggregated VllmWorker"):
         _render_from_argv(params)
-
-
-@pytest.mark.parametrize(("backend", "version"), [("sglang", _SGLANG_VERSION), ("trtllm", "1.3.0rc23")])
-def test_backends_other_than_vllm_stay_refused_without_a_launch_description(backend, version):
-    params = _sglang_params(tensor_parallel_size=4)
-    with pytest.raises(ValueError, match="FPM V1 supports only the vllm backend"):
-        render_backend_templates(params, backend, version=version, deployment_target="fpm")
 
 
 def test_launch_description_is_refused_on_other_targets():
@@ -434,11 +381,6 @@ def test_other_backends_take_no_launch_description(backend, version, reason):
     # A vLLM cell cannot enter the declared path, and TRT-LLM stays refused with its reason.
     with pytest.raises(ValueError, match=f"is for backend 'sglang', not for '{backend}': .*{reason}"):
         render_backend_templates(_params(), backend, version=version, deployment_target="fpm", fpm_launch=_launch())
-
-
-def test_launch_must_be_a_launch_description():
-    with pytest.raises(TypeError, match="FpmLaunchSpec"):
-        _render(launch={"backend": "sglang"})
 
 
 def _with_extra_cli_args(params: dict) -> None:

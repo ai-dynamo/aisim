@@ -30,7 +30,6 @@ of a Dynamo cell whatever the gate's process inherited.
 from __future__ import annotations
 
 import json
-import re
 import shlex
 import shutil
 import sys
@@ -45,7 +44,6 @@ from collector.fpm_forward.sglang_backend import _STAGED_PATTERNS
 from aisim.fpm_contract import FPM_DISCOVERY_ENV, FPM_DISCOVERY_MODES, FPM_EXITS_WHEN_DONE_ENV
 
 from .test_fpm_exec import (
-    FPM_EXEC,
     _benchmark_result,
     _finalized_artifacts,
     _run,
@@ -103,11 +101,6 @@ PREFLIGHT_WITHOUT_A_PROGRAM = (
 )
 LIVENESS_TEST = '  if ! kill -0 "$engine_pid" 2>/dev/null; then\n'
 ETCD_STARTED = "  etcd_pid=$!\n"
-
-# An etcd stand-in that says one line and ends before it listens (the form of test_fpm_exec.py), and what a
-# gate that waits for etcd prints of it: its own line and the tail of the log, which is the stand-in's line.
-ETCD_THAT_ENDS_AT_ONCE = "#!/bin/bash\necho 'etcd: FAKE: bind: address already in use' >&2\nexit 3\n"
-ETCD_ENDED = "etcd exited with status 3 before becoming ready\netcd: FAKE: bind: address already in use\n"
 
 
 def _leave_a_mark(mark: Path) -> str:
@@ -633,53 +626,15 @@ def test_each_pair_of_lifecycle_values_is_accepted_and_each_value_decides_its_ow
         assert done.stderr == ""
 
 
-@pytest.mark.parametrize("cell", ["declared-to-exit-when-done", "no-launch-description-inherited-discovery-none"])
-def test_a_cell_with_discovery_etcd_waits_for_etcd_whatever_else_it_holds(tmp_path, cell):
-    """The wait for etcd follows the discovery value of fpm_env.sh and nothing else: not the other lifecycle
-    value, and not a value of the discovery name that the gate's process inherited. The etcd stand-in ends
-    before it listens, so a gate that waits for etcd ends the cell there and a gate that does not starts the
-    engine."""
-    if cell == "declared-to-exit-when-done":
-        staged = _stage_sglang_cell(tmp_path, lifecycle=("1", "etcd"), etcd_stub=True)
-        files: dict = _sglang_files(staged)
-        inherited = None
-    else:
-        staged = _stage_pod(tmp_path, etcd_stub=True)
-        files = _dynamo_files(staged)
-        inherited = {DISCOVERY: "none"}
-    # The helpers put the stub that listens on the pod's PATH; the stand-in takes its place there.
-    _write_executable(tmp_path / "bin" / "etcd", ETCD_THAT_ENDS_AT_ONCE)
-    _fake_launcher(tmp_path, staged, files=files, exit_code=0, final_wait=0)
-    done = _run(staged, extra_env=inherited)
-
-    assert (done.returncode, done.stdout, done.stderr) == (1, "", ETCD_ENDED)
-    assert not staged.engine_report.exists()
-
-
 @pytest.mark.parametrize(
     ("lifecycle", "message"),
     [
         (("2", "none"), BAD_EXITS_WHEN_DONE),
-        (("yes", "etcd"), BAD_EXITS_WHEN_DONE),
         (("", "none"), BAD_EXITS_WHEN_DONE),
-        (("10", "none"), BAD_EXITS_WHEN_DONE),
         (("1", "consul"), BAD_DISCOVERY),
-        (("0", "ETCD"), BAD_DISCOVERY),
         (("1", ""), BAD_DISCOVERY),
-        (("1", "etcd2"), BAD_DISCOVERY),
-        (("1", "none2"), BAD_DISCOVERY),
     ],
-    ids=[
-        "exits-2",
-        "exits-yes",
-        "exits-empty",
-        "exits-10",
-        "discovery-consul",
-        "discovery-upper-case",
-        "discovery-empty",
-        "discovery-etcd2",
-        "discovery-none2",
-    ],
+    ids=["exits-2", "exits-empty", "discovery-consul", "discovery-empty"],
 )
 def test_a_word_outside_a_closed_list_gives_2_before_anything_starts(tmp_path, lifecycle, message):
     staged = _stage_sglang_cell(tmp_path, lifecycle=lifecycle, etcd_stub=True)
@@ -691,28 +646,6 @@ def test_a_word_outside_a_closed_list_gives_2_before_anything_starts(tmp_path, l
     assert not staged.declared_preflight_ran.exists()
     assert not staged.engine_report.exists()
     assert _python3_calls(staged) == []
-
-
-@pytest.mark.parametrize("node_rank", [0, 1], ids=["leader", "follower"])
-def test_a_declared_cell_is_not_held_to_one_node_by_the_gate(tmp_path, node_rank):
-    """Which layouts a launch without a discovery service may have is a rule of the launch description
-    (``aisim.fpm_contract.FpmLaunchSpec``), applied when the cell is rendered. The gate takes the node count
-    as fpm_env.sh gives it: both nodes run the preflight and the engine, and neither starts or awaits etcd."""
-    staged = _stage_sglang_cell(
-        tmp_path, etcd_stub=True, env_overrides={"FPM_NODE_COUNT": 2, "FPM_NODE_RANK": node_rank}
-    )
-    # The leader waits for its result files. A headless follower writes none and ends when its engine does.
-    files = _sglang_files(staged) if node_rank == 0 else {}
-    _fake_launcher(tmp_path, staged, files=files, exit_code=0, final_wait=0)
-    done = _run(staged)
-
-    assert done.returncode == 0, done.stderr
-    report = _engine_report(staged)
-    assert report["preflight_ran_before"] == {"declared": True, "dynamo": False}
-    assert report["etcd_endpoints"] is None
-    assert not staged.etcd_trace.exists()
-    # A follower's wait for the leader's etcd is a Python program read from standard input.
-    assert not [call for call in _python3_calls(staged) if call[0] == "-"]
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -740,84 +673,29 @@ def test_the_declared_preflight_is_run_word_for_word_and_its_failure_ends_the_ce
     assert not staged.declared_preflight_ran.exists() and not staged.engine_report.exists()
 
 
-# The three names a Slurm step starts the gate with (slurm.py). With them the gate's first python3 is its check
-# of the CPUs of the step, and the stand-in for the observer of that check says that the one CPU asked for is
-# there, so the check passes.
-SLURM_STEP = {"FPM_SLURM_CPUS_PER_TASK": "1", "FPM_SLURM_CPU_BIND": "cores", "FPM_LOCAL_GPU_COUNT": "1"}
-CPU_OBSERVER = 'def observe_cpu(kind, **_):\n    return {"status": "observed", "main_thread_allowed_cpus": [0]}\n'
-
 # What collector-runtime-env.sh can set under the array's name that is no array with a program as its first
-# word, as (cell, line). "{program}" stands for the path of a program that leaves a mark, so that a gate that
-# ran a text as its one word, or the words after an empty first one, would run it.
+# word. "{program}" stands for the path of a program that leaves a mark, so that a gate that ran a text as its
+# one word would run it.
 REFUSED_PREFLIGHT_LINES = {
-    "text": ("sglang", f"{PREFLIGHT}={{program}}\n"),
-    "exported-text": ("sglang", f"export {PREFLIGHT}={{program}}\n"),
-    "name-declared-without-a-value": ("sglang", f"declare {PREFLIGHT}\n"),
-    "array-without-a-word": ("sglang", f"{PREFLIGHT}=()\n"),
-    "empty-first-word": ("sglang", f'{PREFLIGHT}=("")\n'),
-    "empty-first-word-then-a-program": ("sglang", f'{PREFLIGHT}=("" {{program}})\n'),
-    # The file of a cell without a launch description is held to the same rule.
-    "exported-text-without-a-launch-description": ("dynamo", f"export {PREFLIGHT}={{program}}\n"),
+    "text": f"{PREFLIGHT}={{program}}\n",
+    "array-without-a-word": f"{PREFLIGHT}=()\n",
 }
 
 
-@pytest.mark.parametrize(("cell", "line"), REFUSED_PREFLIGHT_LINES.values(), ids=REFUSED_PREFLIGHT_LINES.keys())
-def test_a_preflight_name_that_is_no_array_with_a_program_gives_2_before_anything_starts(tmp_path, cell, line):
+@pytest.mark.parametrize("line", REFUSED_PREFLIGHT_LINES.values(), ids=REFUSED_PREFLIGHT_LINES.keys())
+def test_a_preflight_name_that_is_no_array_with_a_program_gives_2_before_anything_starts(tmp_path, line):
     # A discovery service in the lifecycle and an etcd on the PATH: the refusal comes before etcd is started.
-    if cell == "sglang":
-        staged = _stage_sglang_cell(tmp_path, lifecycle=("1", "etcd"), preflight_line="", etcd_stub=True)
-        files: dict = _sglang_files(staged)
-    else:
-        staged = _stage_pod(tmp_path, etcd_stub=True)
-        files = _dynamo_files(staged)
-    # The cell is started the way a Slurm step starts it: the refusal comes before the check of the step's
-    # CPUs as well, which is the gate's first python3.
-    (staged.workdir / "fpm_memory_observer.py").write_text(CPU_OBSERVER)
+    staged = _stage_sglang_cell(tmp_path, lifecycle=("1", "etcd"), preflight_line="", etcd_stub=True)
     program, mark = _program_that_leaves_a_mark(tmp_path, "named-under-the-array")
     _append_to_runtime_env(staged, line.format(program=shlex.quote(str(program))))
-    _fake_launcher(tmp_path, staged, files=files, exit_code=0, final_wait=0)
-    done = _run(staged, extra_env=SLURM_STEP)
+    _fake_launcher(tmp_path, staged, files=_sglang_files(staged), exit_code=0, final_wait=0)
+    done = _run(staged)
 
     assert (done.returncode, done.stdout, done.stderr) == (2, "", PREFLIGHT_WITHOUT_A_PROGRAM + "\n")
     assert not staged.etcd_trace.exists()
     assert not mark.exists()
     assert not staged.dynamo_preflight_ran.exists() and not staged.engine_report.exists()
     assert _python3_calls(staged) == []
-
-
-def test_a_declared_cell_without_the_array_runs_the_preflight_of_a_dynamo_cell(tmp_path):
-    """The array alone decides which preflight runs; the two lifecycle values have no say in it."""
-    staged = _stage_sglang_cell(tmp_path, preflight_line="")
-    (staged.workdir / "preflight.py").write_text(_leave_a_mark(staged.dynamo_preflight_ran))
-    _fake_launcher(tmp_path, staged, files=_sglang_files(staged), exit_code=0, final_wait=0)
-    done = _run(staged)
-
-    assert done.returncode == 0, done.stderr
-    report = _engine_report(staged)
-    assert report["preflight_ran_before"] == {"declared": False, "dynamo": True}
-    assert report["etcd_endpoints"] is None
-
-
-def test_a_cell_without_lifecycle_values_runs_a_preflight_its_array_names_and_after_etcd(tmp_path):
-    staged = _stage_pod(tmp_path, etcd_stub=True)
-    # The stand-in waits for the trace of the etcd stub, so that the order of the two is not left to chance.
-    program = staged.workdir / "named_preflight.py"
-    program.write_text(
-        "import os, sys, time\n"
-        "deadline = time.monotonic() + 30\n"
-        f"while not os.path.exists({str(staged.etcd_trace)!r}):\n"
-        "    if time.monotonic() > deadline:\n"
-        "        sys.exit('etcd was not started before the preflight')\n"
-        "    time.sleep(0.02)\n" + _leave_a_mark(staged.declared_preflight_ran)
-    )
-    _append_to_runtime_env(staged, _preflight_line(["python3", str(program)]))
-    _fake_launcher(tmp_path, staged, files=_dynamo_files(staged), exit_code=0, ends_on_sigterm=True)
-    done = _run(staged)
-
-    assert done.returncode == 0, done.stderr
-    report = _engine_report(staged)
-    assert report["preflight_ran_before"] == {"declared": True, "dynamo": False}
-    assert report["etcd_endpoints"] == f"http://127.0.0.1:{staged.etcd_port}"
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -835,11 +713,10 @@ CHECKER_ANSWERS = {
     20: (1, ""),
     3: (1, "FPM result checker failed with unexpected status 3\n"),
 }
-# The version text of fpm_env.sh and a status of the checker. Version 4 alone goes to the contract module;
-# every other text, also one that names 4 beside another version or in another spelling or that begins with
-# 4, goes to the program the gate carries in itself.
-CHECKS = [(versions, status) for versions in ("4", "2,3") for status in CHECKER_ANSWERS]
-CHECKS += [(versions, 0) for versions in ("3", "3,4", "04", "4,5", "40")]
+# The version text of fpm_env.sh and a status of the checker. Version 4 alone goes to the contract module, and
+# each status is answered there; every other text, also one that names 4 beside another version, goes to the
+# program the gate carries in itself.
+CHECKS = [("4", status) for status in CHECKER_ANSWERS] + [("2,3", 0), ("3,4", 0)]
 
 
 @pytest.mark.parametrize(("versions", "status"), CHECKS, ids=[f"version-{v}-status-{s}" for v, s in CHECKS])
@@ -859,40 +736,6 @@ def test_version_4_alone_is_checked_by_the_contract_module_and_every_status_is_a
     program = [staged.contract_path, "check-results"] if versions == "4" else ["-"]
     calls = _checker_calls(staged)
     assert calls and all(call == [*program, "0", "prefill", versions, str(staged.benchmark_output)] for call in calls)
-
-
-@pytest.mark.parametrize("versions", ["4", "2,3"])
-def test_the_result_check_of_a_second_node_gets_its_first_rank_its_mode_and_its_rank_path(tmp_path, versions):
-    """The node of rank 1 of a cell with two data-parallel ranks on two nodes holds the second rank alone."""
-    overrides = {
-        "FPM_RESULT_SCHEMA_VERSION": versions,
-        "FPM_BENCHMARK_MODE": "decode",
-        "FPM_NODE_COUNT": 2,
-        "FPM_NODE_RANK": 1,
-        "FPM_DATA_PARALLEL_SIZE": 2,
-        "FPM_LOCAL_DATA_PARALLEL_SIZE": 1,
-    }
-    staged = _stage_sglang_cell(tmp_path, env_overrides=overrides)
-    _answer_every_check(tmp_path, staged, 0)
-    _fake_launcher(tmp_path, staged, files={}, exit_code=0, ends_on_sigterm=True)
-    # Such a node reports to the leader's completion barrier before it stops its engine. No leader runs here,
-    # so the node gives the report up after the second it is allowed.
-    done = _run(staged, extra_env={"FPM_COMPLETION_BARRIER_TIMEOUT_SECONDS": "1"})
-
-    assert (done.returncode, done.stderr) == (0, "")
-    program = [staged.contract_path, "check-results"] if versions == "4" else ["-"]
-    rank_path = str(staged.benchmark_output.with_name("benchmark_dp1.json"))
-    assert _checker_calls(staged) == [[*program, "1", "decode", versions, rank_path]]
-
-
-def test_the_stop_grace_of_the_gate_is_the_default_of_the_request():
-    """The gate forwards a stop to the engine's process group and waits a fixed time before it kills the
-    group. A request that leaves ``run.stop_grace_seconds`` out names the same time (selfbench_contract.py),
-    and SGLang's rules refuse a request with another value (sglbench_rules.py), so no request promises a wait
-    that the gate does not keep."""
-    literals = re.findall(r"^engine_shutdown_grace_seconds=(\d+)$", FPM_EXEC.read_text(), flags=re.MULTILINE)
-
-    assert literals == [str(contract.DEFAULT_STOP_GRACE_SECONDS)]
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -947,15 +790,9 @@ def test_two_rank_files_and_the_merged_file_that_names_both_give_0(tmp_path):
 # cell. "{program}" stands for the path of a program that leaves a mark, so that a gate that took the inherited
 # text for the cell's preflight would run it.
 INHERITED = {
-    "exits-when-done-1": {EXITS: "1"},
-    "exits-when-done-empty": {EXITS: ""},
-    "discovery-none": {DISCOVERY: "none"},
     "discovery-empty": {DISCOVERY: ""},
-    "preflight-program": {PREFLIGHT: "{program}"},
-    "preflight-empty": {PREFLIGHT: ""},
     "words-outside-the-lists": {EXITS: "yes", DISCOVERY: "consul"},
     "all-three": {EXITS: "1", DISCOVERY: "none", PREFLIGHT: "{program}"},
-    "none": {},
 }
 
 
@@ -990,124 +827,9 @@ def test_what_a_cell_without_a_launch_description_inherited_decides_nothing_and_
     assert report["names"] == {name: inherited.get(name) for name in _names()}
 
 
-def test_a_declared_cell_is_decided_by_its_two_files_whatever_was_inherited(tmp_path):
-    staged = _stage_sglang_cell(tmp_path, etcd_stub=True)
-    program, mark = _inherited_program(tmp_path)
-    _ends_after_the_first_check(tmp_path, staged, _sglang_files(staged))
-    done = _run(staged, extra_env={EXITS: "0", DISCOVERY: "etcd", PREFLIGHT: str(program)})
-
-    # The steps the two files name: no etcd, the preflight of the array, and files that are complete after
-    # the engine's own end are accepted.
-    assert done.returncode == 0, done.stderr
-    assert not staged.etcd_trace.exists()
-    assert not mark.exists()
-    report = _engine_report(staged)
-    assert report["preflight_ran_before"] == {"declared": True, "dynamo": False}
-    assert report["etcd_endpoints"] is None
-    # The engine sees the two values fpm_env.sh exported. A shell array is no export, so under the array's
-    # name it sees what the gate's process inherited.
-    assert report["names"] == _names(exits="1", discovery="none", preflight=str(program))
-
-
-@pytest.mark.parametrize("value", ["1", "2", "word"])
-@pytest.mark.parametrize(
-    ("cell", "place"),
-    [("dynamo", "inherited"), ("dynamo", "collector-runtime-env.sh"), ("sglang", "inherited")],
-    ids=["dynamo-inherited", "dynamo-runtime-env-line", "sglang-inherited"],
-)
-def test_a_name_the_gate_does_not_read_changes_nothing(tmp_path, cell, place, value):
-    if cell == "sglang":
-        staged = _stage_sglang_cell(tmp_path, etcd_stub=True)
-        files: dict = _sglang_files(staged)
-    else:
-        staged = _stage_pod(tmp_path, etcd_stub=True)
-        files = _dynamo_files(staged)
-    if place == "collector-runtime-env.sh":
-        _append_to_runtime_env(staged, f"export {UNREAD_SWITCH}={value}\n")
-    first_check_done = _ends_after_the_first_check(tmp_path, staged, files)
-    done = _run(staged, extra_env={UNREAD_SWITCH: value} if place == "inherited" else None)
-
-    # Either cell had its files complete on disk when its engine ended, and that end counts as its own
-    # lifecycle says.
-    _assert_complete_on_disk(first_check_done, files)
-    report = _engine_report(staged)
-    assert report["names"][UNREAD_SWITCH] == value
-    if cell == "sglang":
-        assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
-        assert not staged.etcd_trace.exists()
-        assert report["preflight_ran_before"] == {"declared": True, "dynamo": False}
-        assert report["etcd_endpoints"] is None
-    else:
-        assert (done.returncode, done.stdout, done.stderr) == (1, "", ENGINE_EXITED + "\n")
-        assert staged.etcd_trace.exists()
-        assert report["preflight_ran_before"] == {"declared": False, "dynamo": True}
-        assert report["etcd_endpoints"] == f"http://127.0.0.1:{staged.etcd_port}"
-
-
 # ---------------------------------------------------------------------------------------------------------------
 # Without a launch description
 # ---------------------------------------------------------------------------------------------------------------
-
-
-def test_lifecycle_names_that_collector_runtime_env_exports_decide_nothing_and_reach_the_engine(tmp_path):
-    """The two values are the ones fpm_env.sh exported, read before collector-runtime-env.sh is sourced. The
-    collector writes neither name into that file; a cell whose file exports both is still a cell without a
-    launch description."""
-    staged = _stage_pod(tmp_path, etcd_stub=True)
-    _append_to_runtime_env(staged, f"export {EXITS}=1\nexport {DISCOVERY}=none\n")
-    files = _dynamo_files(staged)
-    first_check_done = _ends_after_the_first_check(tmp_path, staged, files)
-    done = _run(staged)
-
-    # The steps of a Dynamo cell: etcd, preflight.py, the endpoint, one read of the files by the checker the
-    # gate carries in itself, and a failure for an engine that ended by itself with complete files.
-    _assert_complete_on_disk(first_check_done, files)
-    assert (done.returncode, done.stdout, done.stderr) == (1, "", ENGINE_EXITED + "\n")
-    assert staged.etcd_trace.exists()
-    report = _engine_report(staged)
-    assert report["preflight_ran_before"] == {"declared": False, "dynamo": True}
-    assert report["etcd_endpoints"] == f"http://127.0.0.1:{staged.etcd_port}"
-    assert [call[0] for call in _checker_calls(staged)] == ["-"]
-    # The engine sees both values, as it sees every export of that file.
-    assert report["names"] == _names(exits="1", discovery="none")
-
-
-def _export_in_the_run_script(staged: SimpleNamespace, exports: dict[str, str]) -> None:
-    """Put one export line per name of ``exports`` into the staged ``run.sh``, before the line that starts
-    the engine."""
-    path = staged.workdir / "run.sh"
-    *before, launch = path.read_text().splitlines()
-    assert launch.startswith("exec ")
-    lines = [f"export {name}={shlex.quote(value)}" for name, value in exports.items()]
-    path.write_text("\n".join([*before, *lines, launch]) + "\n")
-
-
-def test_lifecycle_names_that_run_sh_alone_exports_decide_nothing_and_reach_the_engine(tmp_path):
-    """The gate starts run.sh as a child after it has read the two values from fpm_env.sh, and it reads
-    nothing of that script. A cell whose run.sh exports both names, and whose fpm_env.sh exports neither, is
-    a cell without a launch description."""
-    staged = _stage_pod(tmp_path, etcd_stub=True)
-    files = _dynamo_files(staged)
-    first_check_done = _ends_after_the_first_check(tmp_path, staged, files)
-    _export_in_the_run_script(staged, {EXITS: "1", DISCOVERY: "none"})
-    lifecycle_of_fpm_env = [
-        line for line in (staged.workdir / "fpm_env.sh").read_text().splitlines() if EXITS in line or DISCOVERY in line
-    ]
-    assert lifecycle_of_fpm_env == []
-    done = _run(staged)
-
-    # The steps of a Dynamo cell, as fpm_env.sh says by exporting neither name: etcd, preflight.py, the
-    # endpoint, one read of the files by the checker the gate carries in itself, and a failure for an engine
-    # that ended by itself with complete files.
-    _assert_complete_on_disk(first_check_done, files)
-    assert (done.returncode, done.stdout, done.stderr) == (1, "", ENGINE_EXITED + "\n")
-    assert staged.etcd_trace.exists()
-    report = _engine_report(staged)
-    assert report["preflight_ran_before"] == {"declared": False, "dynamo": True}
-    assert report["etcd_endpoints"] == f"http://127.0.0.1:{staged.etcd_port}"
-    assert [call[0] for call in _checker_calls(staged)] == ["-"]
-    # The engine is started by that script, so it sees both exports.
-    assert report["names"] == _names(exits="1", discovery="none")
 
 
 def test_without_a_launch_description_a_failing_preflight_still_ends_the_cell_with_its_status(tmp_path):

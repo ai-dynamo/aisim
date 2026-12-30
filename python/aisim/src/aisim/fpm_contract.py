@@ -487,7 +487,7 @@ class FpmLaunchSpec:
             # run.sh keeps the command on one line, and its readers split the
             # script with str.splitlines(), which also breaks at a carriage
             # return and at the other line boundaries of that method.
-            if not isinstance(token, str) or "\0" in token or (token and token.splitlines() != [token]):
+            if type(token) is not str or "\0" in token or (token and token.splitlines() != [token]):
                 raise ValueError(f"launch engine_command tokens must be strings without line breaks: {token!r}")
         if not command[0]:
             raise ValueError("launch engine_command must start with the program to run")

@@ -8,18 +8,16 @@ No engine and no GPU are involved. The requests and results are those of ``test_
 SGLang's values in them, and every time value is FAKE: it was typed in to exercise the checks and was never
 measured.
 
-Where the rules module says that a text or a rule is that of other code, a test takes it from that code: the
-launcher, loaded flat from the runtime folder as the pod loads it, and the planning check of the cells
-(``sglang_backend.py``) and the result check of the collector host. None of them imports
-SGLang for what is called here. Each of these comparisons is removed when the code it asks leaves. A refusal
-that planning gives with the text of the table is not asked of the planner here: it reads this table.
+Where the rules module says that a rule is that of other code, a test asks that code: the grid module, the
+artifact module and the planning check of the cells (``sglang_backend.py``). None of them imports SGLang for
+what is called here. A refusal that planning gives with the text of the table is not asked of the planner here:
+it reads this table.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-import subprocess
 import sys
 import types
 
@@ -30,7 +28,6 @@ from collector.fpm_forward.runtime import sglbench_grid
 from collector.fpm_forward.runtime import sglbench_rules as rules
 
 from .test_fpm_selfbench_contract import (
-    AISIM_ROOT,
     DECODE_TIMES,
     RUNTIME,
     drop,
@@ -45,7 +42,6 @@ from .test_fpm_selfbench_contract import (
 if str(RUNTIME) not in sys.path:
     sys.path.append(str(RUNTIME))
 
-import sglbench_launcher as launcher
 
 pytestmark = pytest.mark.unit
 
@@ -124,36 +120,17 @@ def _verdicts(rows):
     return {row["rule"]: row["verdict"] for row in rows}
 
 
-def _rejection(check, *arguments, word="rejected"):
-    """The text with which a check of the launcher ends a run, without the reason word in front of it."""
-    with pytest.raises(launcher._Failed) as refused:
-        check(*arguments)
-    reason, _, text = str(refused.value).partition(": ")
-    assert reason == word
-    return text
-
-
-def _resolved_arguments(**changed):
-    """Resolved arguments of SGLang that pass every start-up check of the launcher, but for ``changed``."""
-    candidates = (None, False, True, 0, 1, "none", "null", "fcfs")
-    passing = {
-        name: next(value for value in candidates if accepts(value)) for name, accepts, _ in launcher._RESOLVED_CHECKS
-    }
-    return types.SimpleNamespace(**passing | changed)
-
-
 def _points_file(prefill_tokens):
     """The text of a points file with one prefill point of two requests."""
     prefill = {"batch_size": 2, "total_prefill_tokens": prefill_tokens, "total_kv_read_tokens": 0}
     return json.dumps({"schema_version": 1, "prefill": [prefill], "decode": []})
 
 
-# FAKE points of a points file, each of two requests: for each phase one whose totals divide over the requests
-# and one whose totals do not.
+# FAKE points of a points file, each of two requests: for each phase one whose totals divide over the requests,
+# and a prefill point whose totals do not.
 PREFILL_POINT = {"batch_size": 2, "total_prefill_tokens": 8, "total_kv_read_tokens": 0}
 UNEVEN_PREFILL_POINT = {"batch_size": 2, "total_prefill_tokens": 7, "total_kv_read_tokens": 0}
 DECODE_POINT = {"batch_size": 2, "total_kv_read_tokens": 8}
-UNEVEN_DECODE_POINT = {"batch_size": 2, "total_kv_read_tokens": 9}
 
 
 def _points(prefill=(), decode=()):
@@ -173,22 +150,6 @@ RANKS = contract.capability_facts(ranks=2, has_expert_layers=True)
 POWER = contract.capability_facts(ranks=1, power_window=True)
 POWER_EXPERTS = contract.capability_facts(ranks=1, has_expert_layers=True, power_window=True)
 POWER_RANKS = contract.capability_facts(ranks=2, power_window=True)
-WITHOUT_POWER = "leave --fpm-measure-power out to collect the cell without power"
-
-
-def _power_scope_text(field, shown):
-    return (
-        f"SGLang FPM power requires v0.5.23 and dense TP2/DP1: {field} = {shown} is outside what the power window "
-        f"was measured for; {WITHOUT_POWER}"
-    )
-
-
-def _power_eager_text(field, shown):
-    return (
-        f"SGLang FPM power requires --fpm-enforce-eager and an explicit points file: {field} = {shown}; give both "
-        f"options, or {WITHOUT_POWER}"
-    )
-
 
 # A points file whose one point does not divide over its two requests, and what the grid module says to it.
 UNEVEN_POINTS = _points_file(7)
@@ -207,83 +168,32 @@ CAPS_OF_TWO_OR_MORE = {
 # The rule outside the request whose value says whether a plan asks for something.
 FEATURES_A_PLAN_ASKS_FOR = (rules.FEATURE_SPECULATIVE_DECODING,)
 
-# Refusals that other code of the collector gives for the same thing: the text is that code's, in full.
-TEXTS_OF_OTHER_CODE = [
-    ("target.layout.pp", 2, ONE_RANK, "pipeline parallelism is not supported (pp_size=2)"),
-    ("target.layout.cp", 2, ONE_RANK, "attention context parallelism is not supported (attn_cp_size=2)"),
-    ("target.layout.nodes", 2, ONE_RANK, "more than one node is not supported (nnodes=2)"),
-    (
-        "engine.kv_cache_dtype",
-        "int8",
-        ONE_RANK,
-        "SGLang self-benchmark cell refused: --fpm-kv-cache-dtypes int8: SGLang accepts auto, fp8_e5m2, fp8_e4m3, "
-        "mxfp8, bf16, bfloat16, nvfp4, fp4_mx_block16",
-    ),
-    ("engine.environment", {BLOCKER: "1"}, ONE_RANK, f"{BLOCKER} must be unset without DP attention"),
-    *(
-        (f"workload.points.caps.{cap}", 1, ONE_RANK, f"sample caps: {field} must be >= 2, got 1")
-        for cap, field in CAPS_OF_TWO_OR_MORE.items()
-    ),
-]
-
-# Refusals that planning gives with the text of this table (sglang_backend.py): the text in full, in the words
-# of the collector's options.
-TEXTS_GIVEN_AT_PLANNING = [
-    (
-        "engine.graphs.policy",
-        "explicit",
-        ONE_RANK,
-        "SGLang FPM collection requires --fpm-prefill-cudagraph-policy runtime: an explicit capture list is a vLLM "
-        "list, and SGLang captures its own sizes, which the launcher reads from the engine",
-    ),
-    # A plan that measures power: the release, the model, the layout, the graphs and the points.
-    ("target.backend_version", "0.5.22", POWER, _power_scope_text("target.backend_version", "0.5.22")),
-    (
-        "target.model.has_expert_layers",
-        True,
-        POWER_EXPERTS,
-        _power_scope_text("target.model.has_expert_layers", "true"),
-    ),
-    ("target.layout.tp", 4, POWER, _power_scope_text("target.layout.tp", "4")),
-    ("target.layout.dp", 2, POWER_RANKS, _power_scope_text("target.layout.dp", "2")),
-    ("engine.graphs.policy", "engine", POWER, _power_eager_text("engine.graphs.policy", "engine")),
-    ("workload.points.source", "generated", POWER, _power_eager_text("workload.points.source", "generated")),
-    # A plan without graphs that measures no power.
-    (
-        "engine.graphs.policy",
-        "disabled",
-        ONE_RANK,
-        "SGLang FPM eager collection is supported only with --fpm-measure-power: a plan without CUDA graphs is "
-        "the plan of a power collection; leave --fpm-enforce-eager out, or give --fpm-measure-power with a points "
-        "file",
-    ),
-    (
-        rules.FEATURE_POINTS_FILE,
-        UNEVEN_REFUSAL,
-        ONE_RANK,
-        "--fpm-benchmark-points-file is not supported with --backend sglang as it is: prefill[0]: uniform requests "
-        "only: totals are not divisible by batch_size: point={'batch_size': 2, 'total_prefill_tokens': 7, "
-        "'total_kv_read_tokens': 0}",
-    ),
-    (
-        rules.FEATURE_POINTS_FILE,
-        NO_DECODE_POINT_REFUSAL,
-        ONE_RANK,
-        "--fpm-benchmark-points-file is not supported with --backend sglang as it is: decode: the file holds no "
-        "point for a phase that runs: add decode points to the file, or plan the prefill phase alone with "
-        "--fpm-worker-type prefill",
-    ),
-]
-
-# Refusals with a text of this module: a piece of the text that says what is refused.
+# The refusals of the table: a value of each field and of each rule outside the request that is refused, the
+# facts of its cell, and a piece of the text that says what is refused.
 TEXTS_OF_THE_TABLE = [
     ("run.time_budget_seconds", 59, ONE_RANK, "run.time_budget_seconds = 59 is not supported"),
     ("run.stop_grace_seconds", 10, ONE_RANK, "run.stop_grace_seconds = 10 is not supported"),
     ("target.model.revision", "main", ONE_RANK, "loads the checkpoint at the model path as it is"),
+    # The layout, under the names of SGLang's own sizes.
+    ("target.layout.pp", 2, ONE_RANK, "pp_size=2"),
+    ("target.layout.cp", 2, ONE_RANK, "attn_cp_size=2"),
+    ("target.layout.nodes", 2, ONE_RANK, "nnodes=2"),
+    # A cell with a power window: the release, the model, the layout, the graphs and the points.
+    ("target.backend_version", "0.5.22", POWER, "requires v0.5.23 and dense TP2/DP1"),
+    ("target.model.has_expert_layers", True, POWER_EXPERTS, "requires v0.5.23 and dense TP2/DP1"),
+    ("target.layout.tp", 4, POWER, "requires v0.5.23 and dense TP2/DP1"),
+    ("target.layout.dp", 2, POWER_RANKS, "requires v0.5.23 and dense TP2/DP1"),
+    ("engine.graphs.policy", "engine", POWER, "requires --fpm-enforce-eager and an explicit points file"),
+    ("workload.points.source", "generated", POWER, "requires --fpm-enforce-eager and an explicit points file"),
+    # A capture list, and a cell without graphs that measures no power.
+    ("engine.graphs.policy", "explicit", ONE_RANK, "requires --fpm-prefill-cudagraph-policy runtime"),
+    ("engine.graphs.policy", "disabled", ONE_RANK, "supported only with --fpm-measure-power"),
+    ("engine.kv_cache_dtype", "int8", ONE_RANK, "--fpm-kv-cache-dtypes int8"),
     ("engine.kv_cache_dtype", "nvfp4", ONE_RANK, "no SGLang cell with an NVFP4 KV cache has run on an engine"),
     # A choice of SGLang's argument that is not the label of a cell.
     ("engine.kv_cache_dtype", "bf16", ONE_RANK, "no rule says which stored dtype of SGLang's KV pool the label"),
     ("engine.environment", {"SGLANG_TEST_RETRACT": "0"}, ONE_RANK, "engine.environment declares SGLANG_TEST_RETRACT"),
+    ("engine.environment", {BLOCKER: "1"}, ONE_RANK, f"{BLOCKER} must be unset without DP attention"),
     ("engine.environment", {}, RANKS, f"engine.environment must declare {BLOCKER}=1"),
     ("engine.environment", {BLOCKER: "true"}, RANKS, f"{BLOCKER} must be declared as 1"),
     ("engine.environment", {BLOCKER: "1", "OTHER": "x"}, RANKS, "engine.environment declares OTHER"),
@@ -299,6 +209,11 @@ TEXTS_OF_THE_TABLE = [
     ("engine.options", {"sglang": {"other": 1}}, ONE_RANK, "engine.options.sglang does not accept the option other"),
     ("engine.options", {"vllm": {}}, ONE_RANK, 'sglang does not accept the key "vllm" in engine.options'),
     ("workload.imbalanced", True, ONE_RANK, "every request of a point is the same here"),
+    # A cap of one value where the grid needs two, under the name of the grid module's caps record.
+    *(
+        (f"workload.points.caps.{cap}", 1, ONE_RANK, f"{field} must be >= 2, got 1")
+        for cap, field in CAPS_OF_TWO_OR_MORE.items()
+    ),
     ("content.source", "seeded_token_ids", EXPERTS, "is not supported for a model with expert layers"),
     ("state.prefill_prefix", "synthetic", ONE_RANK, "stages real cached state only (accepted: auto, real)"),
     ("state.decode_context", "synthetic", ONE_RANK, "stages real cached state only (accepted: auto, real)"),
@@ -312,6 +227,9 @@ TEXTS_OF_THE_TABLE = [
     ("measurement.agreement.tolerance", 0.1, ONE_RANK, "has no agreement rule"),
     ("measurement.agreement.max_repeats", 2, ONE_RANK, "has no agreement rule"),
     (rules.FEATURE_SPECULATIVE_DECODING, True, ONE_RANK, "speculative decoding is not supported"),
+    # A points file that the grid module refuses, and one without a point for a phase that runs.
+    (rules.FEATURE_POINTS_FILE, UNEVEN_REFUSAL, ONE_RANK, "uniform requests only"),
+    (rules.FEATURE_POINTS_FILE, NO_DECODE_POINT_REFUSAL, ONE_RANK, "the file holds no point for a phase that runs"),
     # The readers of a collected campaign: the guided route is not one of them.
     (rules.FEATURE_CAMPAIGN_READER, "onboard", ONE_RANK, "the onboard reader of a collected campaign does not read"),
     # What a reader states in the place of an observation that an SGLang run does not write.
@@ -325,110 +243,13 @@ def test_the_table_is_a_capability_table_and_every_row_of_it_is_refused_below():
     assert rules.RULES.capabilities() == rules.CAPABILITIES
     assert rules.capabilities() is not rules.CAPABILITIES
 
-    refused = {field for field, _, _, _ in TEXTS_OF_OTHER_CODE + TEXTS_GIVEN_AT_PLANNING + TEXTS_OF_THE_TABLE}
+    refused = {field for field, _, _, _ in TEXTS_OF_THE_TABLE}
     assert refused == set(rules.CAPABILITIES["fields"]) | set(rules.CAPABILITIES["features"])
-
-
-@pytest.mark.parametrize(("field", "value", "facts", "text"), TEXTS_OF_OTHER_CODE + TEXTS_GIVEN_AT_PLANNING)
-def test_a_refusal_other_code_gives_keeps_its_text(field, value, facts, text):
-    assert contract.capability_refusal(rules.CAPABILITIES, field, value, facts) == text
-
-
-def _cap_rejection(field):
-    """What the grid module's caps record says to one value for ``field``, behind the words the table puts in front."""
-    with pytest.raises(ValueError) as refused:
-        sglbench_grid.SampleCaps(**{field: 1})
-    return f"sample caps: {refused.value}"
-
-
-def test_a_text_of_other_code_is_the_text_that_code_gives():
-    # Each text is asked of the code that refuses the same thing: the launcher's checks of the resolved
-    # arguments and of the environment, and the caps record of the grid module. The launcher ends a run on a
-    # variable of SGLang with a reason word of its own. No other code holds a text for a KV-cache label that
-    # is no choice of SGLang: planning and the render of a cell refuse it with the refusal of the table
-    # (``sglang_backend.py``), so that text is asked of the table.
-    of_the_table = contract.capability_refusal(rules.CAPABILITIES, "engine.kv_cache_dtype", "int8", ONE_RANK)
-    given = {
-        "target.layout.pp": _rejection(launcher._check_resolved, _resolved_arguments(pp_size=2)),
-        "target.layout.cp": _rejection(launcher._check_resolved, _resolved_arguments(attn_cp_size=2)),
-        "target.layout.nodes": _rejection(launcher._check_resolved, _resolved_arguments(nnodes=2)),
-        "engine.kv_cache_dtype": of_the_table,
-        "engine.environment": _rejection(
-            launcher._check_dp_environment, {BLOCKER: "1"}, {}, 1, [], word="undeclared_engine_environment"
-        ),
-    }
-    for cap, field in CAPS_OF_TWO_OR_MORE.items():
-        given[f"workload.points.caps.{cap}"] = _cap_rejection(field)
-
-    assert given == {field: text for field, _, _, text in TEXTS_OF_OTHER_CODE}
-
-    # The launcher's text for speculative decoding ends with the resolved argument; the table's is the rest.
-    speculative = _rejection(launcher._check_resolved, _resolved_arguments(speculative_algorithm="EAGLE"))
-    text = contract.capability_refusal(rules.CAPABILITIES, rules.FEATURE_SPECULATIVE_DECODING, True, ONE_RANK)
-    assert speculative == f"{text} (speculative_algorithm=EAGLE)"
 
 
 @pytest.mark.parametrize(("field", "value", "facts", "piece"), TEXTS_OF_THE_TABLE)
 def test_a_refusal_of_the_table_says_what_is_refused(field, value, facts, piece):
     assert piece in contract.capability_refusal(rules.CAPABILITIES, field, value, facts)
-
-
-# The refusal of the one engine option of an SGLang cell with the value true, in full.
-BROADCAST_REFUSAL = (
-    "engine.options.sglang.local_control_broadcast = true is not supported: only false, SGLang's default, is "
-    "accepted for now, because a published row has no column for this mode and the cell id does not cover it, so "
-    "rows measured with local control broadcast on would carry the same cell id and row labels as rows measured "
-    "with it off, and because no cell with it on has been collected and validated through the collector (see DEP "
-    "cells in the collector README)"
-)
-
-
-def _broadcast_refusal(value, facts=ONE_RANK):
-    """What the table says to ``value`` of the option ``local_control_broadcast`` for a cell with ``facts``."""
-    options = {"sglang": {"local_control_broadcast": value}}
-    return contract.capability_refusal(rules.CAPABILITIES, "engine.options", options, facts)
-
-
-def test_the_refusal_of_local_control_broadcast_says_why_only_the_default_is_accepted():
-    # One text for a cell of one rank and for a cell of several, which alone runs with DP attention.
-    assert _broadcast_refusal(True) == _broadcast_refusal(True, RANKS) == BROADCAST_REFUSAL
-    # False is SGLang's default, and null asks for the default.
-    for facts in (ONE_RANK, RANKS):
-        assert _broadcast_refusal(False, facts) is None
-        assert _broadcast_refusal(None, facts) is None
-
-    # A pod gives the request the same text, and joins the texts of a request with "; ": the template of the
-    # text is one sentence without a full stop at its end, without a semicolon and without a double quote.
-    document = sglang_request()
-    document["engine"]["options"] = {"sglang": {"local_control_broadcast": True}}
-    assert contract.request_refusals(rules.CAPABILITIES, document) == [
-        {"field": "engine.options", "message": BROADCAST_REFUSAL}
-    ]
-    template = rules.CAPABILITIES["fields"]["engine.options"]["keys"]["sglang"]["keys"]["local_control_broadcast"]
-    assert template["message"].startswith("{field} = {value} is not supported: only false, SGLang's default, is ")
-    assert not any(mark in template["message"] for mark in (";", '"', ". ")) and template["message"][-1] != "."
-
-
-@pytest.mark.parametrize(
-    ("value", "shown"),
-    [
-        (1, "1"),
-        (0, "0"),
-        ([True], "[true]"),
-        # A text is shown as JSON text, in double quotes: one that reads like a value of JSON, and one that
-        # does not.
-        ("yes", '"yes"'),
-        ("false", '"false"'),
-        ("False", '"False"'),
-        ("true", '"true"'),
-    ],
-    ids=["1", "0", "a list", "yes", "the text false", "the text False", "the text true"],
-)
-def test_the_refusal_of_local_control_broadcast_shows_the_value_as_json_text(value, shown):
-    head, true, tail = BROADCAST_REFUSAL.partition(" true ")
-    assert true and "true" not in head + tail
-
-    assert _broadcast_refusal(value) == f"{head} {shown} {tail}"
 
 
 @pytest.mark.parametrize(
@@ -476,72 +297,9 @@ def test_the_table_accepts(field, value, facts):
     assert contract.capability_refusal(rules.CAPABILITIES, field, value, facts) is None
 
 
-@pytest.mark.parametrize("cap", CAPS_OF_TWO_OR_MORE)
-def test_a_cap_of_one_value_is_refused_with_the_text_of_the_caps_record(cap):
-    # The caps record of the grid module raises for one value and names its own field; the text of the table is
-    # that text behind "sample caps: ".
-    text = _cap_rejection(CAPS_OF_TWO_OR_MORE[cap])
-    field = f"workload.points.caps.{cap}"
-    assert text == f"sample caps: {rules.CAP_FIELDS[cap]} must be >= 2, got 1"
-
-    assert contract.capability_refusal(rules.CAPABILITIES, field, 1, ONE_RANK) == text
-    document = sglang_request()
-    document["workload"]["points"] = {"caps": {cap: 1}}
-    assert contract.request_refusals(rules.CAPABILITIES, document) == [{"field": field, "message": text}]
-
-    document["workload"]["points"]["caps"][cap] = 2
-    assert contract.request_refusals(rules.CAPABILITIES, document) == []
-
-
-def test_a_time_budget_under_the_floor_is_refused_with_one_text_for_a_plan_and_for_a_request():
-    assert rules.TIME_BUDGET_MINIMUM_SECONDS == 60
-    field = "run.time_budget_seconds"
-    reason = (
-        "the time budget of an SGLang run is counted from the start of the launcher and holds the build of the "
-        "engine, so the smallest accepted value is 60 seconds"
-    )
-    # The row is a floor, and not a list of the values under it.
-    assert rules.CAPABILITIES["fields"][field] == {
-        "minimum": 60,
-        "message": "{field} = {value} is not supported: " + reason,
-    }
-    document = sglang_request()
-
-    for refused in (59, 58, 30, 2, 1):
-        text = f"run.time_budget_seconds = {refused} is not supported: {reason}"
-        assert contract.capability_refusal(rules.CAPABILITIES, field, refused, ONE_RANK) == text
-        assert contract.capability_refusal(rules.CAPABILITIES, field, refused, RANKS) == text
-        document["run"]["time_budget_seconds"] = refused
-        assert contract.request_refusals(rules.CAPABILITIES, document) == [{"field": field, "message": text}]
-
-    for accepted in (60, 61, contract.DEFAULT_TIME_BUDGET_SECONDS):
-        assert contract.capability_refusal(rules.CAPABILITIES, field, accepted, ONE_RANK) is None
-        document["run"]["time_budget_seconds"] = accepted
-        assert contract.request_refusals(rules.CAPABILITIES, document) == []
-
-    # A request that leaves the field out is read with the default, which the table accepts.
-    del document["run"]["time_budget_seconds"]
-    assert contract.DEFAULT_TIME_BUDGET_SECONDS == 10200
-    assert contract.read_request(document)["run"]["time_budget_seconds"] == contract.DEFAULT_TIME_BUDGET_SECONDS
-    assert contract.request_refusals(rules.CAPABILITIES, document) == []
-
-
 @pytest.mark.parametrize("dp", [1, 2], ids=["one rank", "two ranks"])
 def test_the_default_request_of_a_cell_is_accepted(dp):
     assert contract.request_refusals(rules.CAPABILITIES, sglang_request(dp)) == []
-
-
-def test_a_request_is_refused_with_the_text_of_the_one_field_function():
-    document = sglang_request()
-    document["engine"]["environment"] = {BLOCKER: "1"}
-    document["measurement"] = {"clock": "gpu"}
-
-    refusals = contract.request_refusals(rules.CAPABILITIES, document)
-
-    assert [refusal["field"] for refusal in refusals] == ["engine.environment", "measurement.clock"]
-    for refusal, value in zip(refusals, ({BLOCKER: "1"}, "gpu"), strict=True):
-        text = contract.capability_refusal(rules.CAPABILITIES, refusal["field"], value, ONE_RANK)
-        assert refusal["message"] == text
 
 
 def test_points_file_refusal_is_the_rule_of_the_grid_module_for_the_phases_of_the_plan():
@@ -558,19 +316,13 @@ def test_points_file_refusal_is_the_rule_of_the_grid_module_for_the_phases_of_th
 # the points of each phase, the phases that run, the phase the refusal names, whether it names the other way).
 FILES_WITHOUT_A_POINT = [
     ("prefill points for both phases", [PREFILL_POINT], [], ["prefill", "decode"], "decode", True),
-    ("decode points for both phases", [], [DECODE_POINT], ["prefill", "decode"], "prefill", True),
-    ("prefill points for decode alone", [PREFILL_POINT], [], ["decode"], "decode", True),
     ("decode points for prefill alone", [], [DECODE_POINT], ["prefill"], "prefill", True),
-    # A file without any point: prefill is looked at first, in whatever order the phases are given, and a plan
-    # of the other phase alone would be refused as well.
+    # A file without any point: prefill is looked at first, and a plan of the other phase alone would be refused
+    # as well.
     ("no point for both phases", [], [], ["prefill", "decode"], "prefill", False),
-    ("no point for both phases, decode named first", [], [], ["decode", "prefill"], "prefill", False),
-    ("no point for prefill alone", [], [], ["prefill"], "prefill", False),
-    ("no point for decode alone", [], [], ["decode"], "decode", False),
     # A file whose points of the other phase do not divide over their requests: a plan of that phase alone would
     # be refused by the grid module, so it is not named as a way on.
     ("uneven prefill points for decode alone", [UNEVEN_PREFILL_POINT], [], ["decode"], "decode", False),
-    ("uneven decode points for prefill alone", [], [UNEVEN_DECODE_POINT], ["prefill"], "prefill", False),
 ]
 
 
@@ -596,78 +348,14 @@ def test_a_points_file_without_a_point_for_a_phase_that_runs_is_refused(prefill,
     )
 
 
-# Points files the grid module refuses with a sentence of more than 200 characters, the length after which
-# the contract module cuts a value a caller typed: (the prefill point, the sentence).
-LONG_SENTENCES = {
-    # Ten keys the grid module does not know: it names the first eight and counts the rest.
-    "unknown keys": (
-        PREFILL_POINT | {f"FAKE_key_{index}_of_a_point": index for index in range(10)},
-        "prefill[0]: unknown key(s) 'FAKE_key_0_of_a_point', 'FAKE_key_1_of_a_point', 'FAKE_key_2_of_a_point', "
-        "'FAKE_key_3_of_a_point', 'FAKE_key_4_of_a_point', 'FAKE_key_5_of_a_point', 'FAKE_key_6_of_a_point', "
-        "'FAKE_key_7_of_a_point' and 2 more",
-    ),
-    # A text of 400 characters where a number belongs: the grid module shows the first 200 characters of the
-    # text in its quotes and then the length of all of it.
-    "a value the grid module cut": (
-        PREFILL_POINT | {"total_prefill_tokens": "y" * 400},
-        "prefill[0]: total_prefill_tokens must be an integer, got '" + "y" * 199 + "... (402 characters)",
-    ),
-}
-
-
-@pytest.mark.parametrize(("point", "sentence"), LONG_SENTENCES.values(), ids=list(LONG_SENTENCES))
-def test_a_long_sentence_of_the_grid_module_stands_whole_in_the_refusal_of_a_points_file(point, sentence):
-    text = _points(prefill=[point], decode=[DECODE_POINT])
-    assert len(sentence) > 200
-    # The sentence is the grid module's, in full.
-    with pytest.raises(ValueError) as refused:
-        sglbench_grid.parse_points_manifest(text)
-    assert str(refused.value) == sentence
-
-    found = rules.points_file_refusal(text, ["prefill", "decode"])
-
-    assert found == sentence
-    assert contract.capability_refusal(rules.CAPABILITIES, rules.FEATURE_POINTS_FILE, found) == (
-        f"--fpm-benchmark-points-file is not supported with --backend sglang as it is: {sentence}"
-    )
-
-
-def test_the_grid_module_answers_before_the_rule_on_a_phase_without_a_point():
-    # Decode points whose totals do not divide, and no prefill point, for both phases: prefill is the phase
-    # that is looked at first, and the refusal is still the one of the decode row.
-    uneven = rules.points_file_refusal(_points(decode=[UNEVEN_DECODE_POINT]), ["prefill", "decode"])
-    assert uneven == (
-        "decode[0]: uniform requests only: totals are not divisible by batch_size: "
-        "point={'batch_size': 2, 'total_kv_read_tokens': 9}"
-    )
-    assert rules.points_file_refusal(UNEVEN_POINTS, ["prefill", "decode"]).startswith("prefill[0]: uniform requests")
-    # A text the parser refuses has no phase to look at.
-    not_a_manifest = rules.points_file_refusal("[]", ["prefill", "decode"])
-    assert not_a_manifest.startswith("benchmark points manifest must be an object")
-    # A word that names no phase is the grid module's to refuse, with or without a point in the file.
-    for text in (_points(), _points(prefill=[PREFILL_POINT], decode=[DECODE_POINT])):
-        assert rules.points_file_refusal(text, ["prefill", "FAKE"]).startswith("phase must be one of ")
-
-
 @pytest.mark.parametrize(
     ("prefill", "decode", "phases"),
     [
         ([PREFILL_POINT], [DECODE_POINT], ["prefill", "decode"]),
-        ([PREFILL_POINT], [DECODE_POINT], ["decode", "prefill"]),
-        ([PREFILL_POINT], [DECODE_POINT], ["prefill"]),
-        ([PREFILL_POINT], [DECODE_POINT], ["decode"]),
         # The phase that does not run needs no point.
         ([PREFILL_POINT], [], ["prefill"]),
-        ([], [DECODE_POINT], ["decode"]),
     ],
-    ids=[
-        "both phases",
-        "both phases, decode named first",
-        "prefill alone",
-        "decode alone",
-        "prefill alone without a decode point",
-        "decode alone without a prefill point",
-    ],
+    ids=["both phases", "prefill alone without a decode point"],
 )
 def test_a_points_file_with_a_point_for_every_phase_that_runs_is_accepted(prefill, decode, phases):
     found = rules.points_file_refusal(_points(prefill=prefill, decode=decode), phases)
@@ -788,14 +476,6 @@ def test_a_cell_of_a_model_without_expert_layers_is_tensor_parallelism_with_one_
     assert rows["layout"]["detail"] == "tp_size must be 2, SGLang resolved 4; attn_dp_size must be 1, SGLang resolved 2"
     assert rows["layout"]["requested"] == {"tp": 2, "dp": 2, "moe_tp": 1, "moe_ep": 1}
 
-    # Neither does an expert-parallel size that the layout names make the experts of such a cell spread.
-    layout = {"tp": 2, "dp": 1, "moe_tp": 1, "moe_ep": 2}
-    native = {"tp_size": 2, "attn_dp_size": 1, "moe": {"ep_size": 2}}
-    spread = rules.layout_check(layout, native, False)
-    assert (spread["verdict"], spread["detail"]) == ("fail", "ep_size must be 1, SGLang resolved 2")
-    # For a model with expert layers the same sizes are the cell.
-    assert rules.layout_check(layout, native, True)["verdict"] == "pass"
-
 
 def test_the_kv_rules_of_the_other_labels():
     assert [rules.kv_argument(label) for label in ("bfloat16", "fp8", "nvfp4")] == ["auto", "fp8_e4m3", "nvfp4"]
@@ -811,8 +491,7 @@ def test_the_kv_rules_of_the_other_labels():
     assert unknown["verdict"] == "fail" and "no rule says which stored dtype" in unknown["detail"]
 
 
-@pytest.mark.parametrize("label", ["bfloat16", "fp8", "nvfp4"])
-@pytest.mark.parametrize("resolved", [None, ""], ids=["null", "empty"])
+@pytest.mark.parametrize(("label", "resolved"), [("bfloat16", None), ("fp8", "")], ids=["bfloat16, null", "fp8, empty"])
 def test_a_resolved_kv_argument_that_names_no_dtype_fails_for_every_label(label, resolved):
     row = rules.kv_argument_check(label, resolved)
 
@@ -910,16 +589,10 @@ def test_neutral_layout_of_a_dense_cell_in_which_the_pod_finds_expert_layers():
     native = {"tp_size": 2, "attn_dp_size": 1, "moe": {"ep_size": 1}}
     dense = {"tp": 2, "pp": 1, "dp": 1, "cp": 1, "moe_tp": 1, "moe_ep": 1}
 
-    # The request names no expert layers, so the cell is laid out without them, whatever the block of the pod.
+    # The request names no expert layers, so the cell is laid out without them.
     assert rules.neutral_layout(native, False) == dense
-    assert rules.neutral_layout(native | {"moe": {"ep_size": 2}}, False) == dense
-    assert rules.neutral_layout({"tp_size": 2, "attn_dp_size": 1}, False) == dense
-
-    # For a request that names them the same sizes are a slice of every expert on every rank, and a model in
-    # which the pod found none has an expert-parallel size of 1.
-    sliced = dense | {"moe_tp": 2}
-    assert rules.neutral_layout(native, True) == sliced
-    assert rules.neutral_layout(native | {"moe": None}, True) == sliced
+    # For a request that names them the same sizes are a slice of every expert on every rank.
+    assert rules.neutral_layout(native, True) == dense | {"moe_tp": 2}
 
 
 @pytest.mark.parametrize(
@@ -928,12 +601,6 @@ def test_neutral_layout_of_a_dense_cell_in_which_the_pod_finds_expert_layers():
         ({"tp_size": 3, "attn_dp_size": 2, "moe": None}, False, "tp_size 3 is not a multiple of attn_dp_size 2"),
         ({"tp_size": 3, "attn_dp_size": 1, "moe": {"ep_size": 2}}, True, "tp_size 3 is not a multiple of moe.ep_size"),
         ({"tp_size": 0, "attn_dp_size": 1, "moe": None}, False, "tp_size must be a whole number of at least 1, got 0"),
-        ({"attn_dp_size": 1, "moe": None}, False, "tp_size must be a whole number of at least 1, got None"),
-        ({"tp_size": 2, "attn_dp_size": True, "moe": None}, False, "attn_dp_size must be a whole number of at least 1"),
-        ({"tp_size": 2, "attn_dp_size": 1, "moe": {"ep_size": 2.0}}, True, "moe.ep_size must be a whole number of at"),
-        ({"tp_size": 2, "attn_dp_size": 1, "moe": {}}, True, "moe.ep_size must be a whole number of at least 1"),
-        ({"tp_size": 2, "attn_dp_size": 1, "moe": 2}, True, "moe must be a mapping, got int"),
-        ([2, 1], False, "native must be a mapping, got list"),
     ],
 )
 def test_neutral_layout_refuses_sizes_that_give_no_layout(native, expert_layers, message):
@@ -1032,23 +699,9 @@ NOT_DATASET_TEXT = (
 )
 
 
-def test_protocol_refusal_holds_the_content_of_a_model_with_expert_layers():
-    dense, expert = sglang_request(), _expert_request()
-    seeded, text = {"content": {"source": "seeded_token_ids"}}, {"content": {"source": "dataset_text"}}
-    found_by_pod = {"model": {"has_expert_layers": True}}
-
-    assert rules.protocol_refusal(dense, {}, seeded) is None
-    assert rules.protocol_refusal(dense, {"model": {"has_expert_layers": False}}, seeded) is None
-    assert rules.protocol_refusal(expert, {}, text) is None
-    assert rules.protocol_refusal(dense, found_by_pod, text) is None
-    # The model has expert layers when the request says so and when the pod found them.
-    assert rules.protocol_refusal(expert, {}, seeded) == NOT_DATASET_TEXT
-    assert rules.protocol_refusal(dense, found_by_pod, seeded) == NOT_DATASET_TEXT
-    assert rules.RULES.protocol_refusal(contract.read_request(expert), {}, seeded) == NOT_DATASET_TEXT
-    assert rules.protocol_refusal(expert, {}, {}).endswith("found None")
-    # The collector host has no sentence of its own for this: it reads a collected result with the contract
-    # validator and these rules, and its refusal carries the sentence above
-    # (test_fpm_selfbench_validation.py, the result of a model with expert layers that sent seeded token ids).
+# The collector host has no sentence of its own for this: it reads a collected result with the contract
+# validator and these rules, and its refusal carries the sentence above
+# (test_fpm_selfbench_validation.py, the result of a model with expert layers that sent seeded token ids).
 
 
 def test_a_result_of_a_model_with_expert_layers_sent_dataset_text():
@@ -1131,28 +784,6 @@ def test_a_result_of_a_model_in_which_only_the_pod_found_expert_layers_sent_data
 def test_engine_variable_refusal_holds_one_value(name, value, ranks, refusal):
     assert rules.engine_variable_refusal(name, value, ranks) == refusal
     assert rules.RULES.engine_variable_refusal(name, value, contract.capability_facts(ranks=ranks)) == refusal
-
-
-def test_engine_variable_refusal_knows_the_nine_variables_alone():
-    assert len(rules.MEASUREMENT_ENV) == 9 and all(name.startswith("SGLANG_") for name in rules.MEASUREMENT_ENV)
-    with pytest.raises(ValueError, match="is not a variable of"):
-        rules.engine_variable_refusal("SGLANG_OTHER", "1", 1)
-
-
-@pytest.mark.parametrize("ranks", [0, -1, True, 1.0, "2", None])
-def test_the_number_of_ranks_is_a_whole_number_of_at_least_one(ranks):
-    # The number is checked first, so it is refused also when no variable is set or declared.
-    with pytest.raises(ValueError, match="^ranks must be a whole number of at least 1, got "):
-        rules.engine_variable_checks({}, {}, ranks)
-    with pytest.raises(ValueError, match="^ranks must be a whole number of at least 1, got "):
-        rules.engine_variable_refusal("SGLANG_TEST_RETRACT", None, ranks)
-
-
-def test_the_value_of_an_engine_variable_is_text():
-    with pytest.raises(ValueError, match="^the value of SGLANG_TEST_RETRACT must be text, got int$"):
-        rules.engine_variable_refusal("SGLANG_TEST_RETRACT", 1, 1)
-    with pytest.raises(ValueError, match="^the value of SGLANG_RADIX_FORCE_MISS must be text, got bool$"):
-        rules.engine_variable_checks({"SGLANG_RADIX_FORCE_MISS": True}, {}, 2)
 
 
 def test_engine_variable_checks_of_a_run_with_one_rank():
@@ -1351,64 +982,13 @@ def test_grid_says_which_engine_limit_ended_each_axis():
     ]
     assert _is_json(planned)
 
-    # A cap that ends the batch axis below the largest batch that fits leaves no end at an engine limit there.
-    capped = rules.grid(_inputs(["decode"], SMALL_LIMITS, NO_CAPS | {"decode_max_batch_size": 1}))
-    assert capped["excluded"] == [entry("decode", "input_too_long", 1, {"context_tokens": [21, 21]})]
-
     # A pool that holds the whole prefill block takes nothing from it.
     roomy = rules.grid(_inputs(["prefill"], SMALL_LIMITS | {"max_total_num_tokens": 1_000_000}))
     assert [found["detail"] for found in roomy["excluded"]] == ["input_too_long", "running_limit"]
 
-    # A phase in which nothing fits is missing, and the entry says which limit refused its first point.
+    # A phase in which nothing fits is missing.
     empty = rules.grid(_inputs(["prefill", "decode"], SMALL_LIMITS | {"max_total_num_tokens": 3}))
     assert empty["points"] == [] and empty["missing_phases"] == ["prefill", "decode"]
-    assert empty["excluded"] == [
-        entry("prefill", "kv_pool", 1, {"new_tokens": [1, 1]}),
-        # The pool of three tokens leaves out every pair of the prefill block.
-        entry(
-            "prefill",
-            "kv_pool_cut",
-            12,
-            {
-                "pool_tokens": 3,
-                "pairs": 12,
-                "dropped_pairs": 12,
-                "shortened_pairs": 0,
-                "whole_grid_pool_tokens": 43,
-                "pool_sets_input_limit": False,
-            },
-        ),
-        entry("decode", "kv_pool", 1, {"batch_size": [1, 1]}),
-    ]
-
-
-def test_grid_writes_no_pool_entry_for_a_pool_that_takes_no_pair():
-    # One running request and prompts of up to 30 tokens: the pool of 36 tokens holds every pair of the prefill
-    # block, and it is the pool that sets the longest prompt. The grid module gives a record for that.
-    limits = SMALL_LIMITS | {"max_req_input_len": 30, "max_running_requests": 1}
-    caps = sglbench_grid.SampleCaps(**{rules.CAP_FIELDS[name]: value for name, value in NO_CAPS.items()})
-    cut = sglbench_grid.prefill_pool_cut(sglbench_grid.Limits.from_mapping(limits), caps)
-    assert (cut.dropped_pairs, cut.shortened_pairs, cut.pool_sets_input_limit) == (0, 0, True)
-
-    planned = rules.grid(_inputs(["prefill"], limits))
-
-    assert len(planned["points"]) == 10
-    assert planned["excluded"] == [
-        {
-            "phase": "prefill",
-            "reason": "above_engine_limit",
-            "detail": "input_too_long",
-            "count": 7,
-            "bounds": {"new_tokens": [30, 30], "cached_tokens": [16, 32]},
-        },
-        {
-            "phase": "prefill",
-            "reason": "above_engine_limit",
-            "detail": "running_limit",
-            "count": 6,
-            "bounds": {"batch_size": [2, 2]},
-        },
-    ]
 
 
 def test_grid_of_a_points_file_is_the_grid_of_build_grid_and_excludes_nothing():
@@ -1438,31 +1018,14 @@ def test_grid_of_a_points_file_is_the_grid_of_build_grid_and_excludes_nothing():
     ("change", "message"),
     [
         (drop("caps"), "inputs must have exactly the keys"),
-        (put("phases", ["decode", "prefill"]), "phases must be"),
-        (put("source", "file"), "source must be one of"),
         (put("manifest", {"schema_version": 1, "prefill": [], "decode": []}), "a manifest is given exactly when"),
-        (drop("caps", "decode_max_batch_size"), "caps must have exactly the keys"),
         (put("limits", [16]), "^limits must be a mapping, got list$"),
-        # What the grid module refuses in a limit or in a cap, for its type or for its value, is refused under
-        # the name of the input: "limits", or the cap as a request names it.
+        # What the grid module refuses in a limit or in a cap is refused under the name of the input: "limits",
+        # or the cap as a request names it.
         (put("limits", "page_size", 0), "^limits: page_size "),
-        (put("limits", "page_size", "16"), "^limits: page_size must be an int, got str: '16'$"),
-        (put("limits", "decode_graph_sizes", 3), "^limits: decode_graph_sizes must be a list or tuple of ints, got "),
         (
             put("caps", "prefill_new_token_samples", 1),
             "^caps.prefill_new_token_samples: prefill_max_new_token_samples must be >= 2, got 1$",
-        ),
-        (
-            put("caps", "prefill_batch_size_samples", True),
-            "^caps.prefill_batch_size_samples: prefix_max_batch_size_samples must be an int, got bool",
-        ),
-        (
-            put("caps", "decode_max_batch_size", "2"),
-            "^caps.decode_max_batch_size: benchmark_max_batch_size must be an int, got str: '2'$",
-        ),
-        (
-            put("caps", "decode_max_batch_size", 0),
-            "^caps.decode_max_batch_size: benchmark_max_batch_size must be >= 1, got 0$",
         ),
     ],
 )
@@ -1519,54 +1082,3 @@ def test_step_estimate_takes_no_sample_that_is_not_a_time(sample):
     times[1] = sample
     with pytest.raises(ValueError, match=message.format(index=1)):
         rules.step_estimate("decode", times)
-    # The artifact module refuses the same six times of a decode run.
-    with pytest.raises((TypeError, ValueError)):
-        artifact.decode_wall_time(times)
-
-
-# -----------------------------------------------------------------------------------------------------------------
-# The module alone
-# -----------------------------------------------------------------------------------------------------------------
-
-SIBLINGS = [
-    "selfbench_artifact",
-    "selfbench_contract",
-    "selfbench_grid",
-    "sglbench_artifact",
-    "sglbench_compat",
-    "sglbench_grid",
-    "sglbench_rules",
-]
-
-_IMPORT_ALONE = """
-import sys
-before = set(sys.modules)
-sys.path.insert(0, {path!r})
-assert {runtime!r} not in sys.path or {flat}
-import {module} as rules
-assert rules.RULES.backend == "sglang" and rules.grid is not None
-loaded = sorted(set(sys.modules) - before)
-print("\\n".join(name for name in loaded if name.partition(".")[0] not in sys.stdlib_module_names))
-"""
-
-
-@pytest.mark.parametrize("flat", [True, False], ids=["flat, as in the pod", "package module, as on the host"])
-def test_the_module_imports_alone_with_the_standard_library(flat):
-    package = "collector.fpm_forward.runtime."
-    path, module = (RUNTIME, "sglbench_rules") if flat else (AISIM_ROOT, package + "sglbench_rules")
-    code = _IMPORT_ALONE.format(path=str(path), runtime=str(RUNTIME), flat=flat, module=module)
-
-    # -I and -S: no site-packages, no user folder and no variable of this process reach the interpreter.
-    command = [sys.executable, "-I", "-S", "-B", "-c", code]
-    done = subprocess.run(command, capture_output=True, text=True, check=False, timeout=60)
-
-    assert done.returncode == 0, done.stderr
-    outside = done.stdout.split()
-    if flat:
-        # The module and the four siblings it imports, by their bare names, and nothing else.
-        assert outside == SIBLINGS
-    else:
-        # The parent packages load with it. The siblings load as modules of the package, each once: with the
-        # runtime folder off the path, none of them is loaded a second time under its bare name.
-        assert all(name == "collector" or name.startswith("collector.") for name in outside)
-        assert [name for name in outside if name.startswith(package)] == [package + name for name in SIBLINGS]

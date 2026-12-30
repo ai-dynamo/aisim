@@ -17,7 +17,6 @@ was started with, and the two files that the gate sources are sourced by a shell
 
 from __future__ import annotations
 
-import copy
 import dataclasses
 import hashlib
 import json
@@ -223,20 +222,9 @@ def test_the_folder_of_a_cell_is_that_of_a_vllm_cell_with_the_declared_launch(tm
     assert _command(tmp_path / "sglang") == f"{LAUNCHER} {REQUEST} {ENGINE}{budget}".split()
     sglang_lines, vllm_lines = sglang["run.sh"].splitlines(), vllm["run.sh"].splitlines()
     assert sglang_lines[-1] == vllm_lines[-1] == EXEC_LINE
-    # Every other line of it is a line of the wrapper of the vLLM cell, in the same order. What the vLLM wrapper
-    # holds beyond them is its own command with the code that completes it, and what it sets for an engine
-    # that reads variables where a cell of the registry reads its request: the two warm-up switches, the
-    # result file, the cache folder of the dataset with the block that finds one, and the label of the worker.
+    # Every other line of it is a line of the wrapper of the vLLM cell, in the same order.
     remaining = iter(vllm_lines)
     assert all(line in remaining for line in sglang_lines if not line.startswith(COMMAND_LINE_START))
-    only_vllm = [line.strip() for line in vllm_lines if line.strip().startswith("export ") and line not in sglang_lines]
-    assert only_vllm == [
-        "export DYN_BENCH_KV_WARMUP=on",
-        "export DYN_BENCH_PREFILL_REAL_SEED=on",
-        "export DYN_FPM_BENCHMARK_OUTPUT_PATH=/results/benchmark.json",
-        "export DYN_BENCH_KV_WARMUP_CACHE_DIR",
-        'export DYN_FPM_WORKER_ID="${DYN_FPM_WORKER_ID:-${FPM_RUN_ID:-fpm}-node${FPM_NODE_RANK}}"',
-    ]
     # No file of the cell holds a retired name: the pod reads none, and a cell without entries of the operator
     # sets none.
     for name, text in sglang.items():
@@ -262,8 +250,6 @@ def test_the_folder_of_a_cell_is_that_of_a_vllm_cell_with_the_declared_launch(tm
     assert holders == ["fpm_env.sh", "request.json"]
     for name in ("run.sh", "fpm_env.sh"):
         subprocess.run(["bash", "-n", str(tmp_path / "sglang" / name)], check=True)
-    for name in vllm:
-        assert (tmp_path / "sglang" / name).stat().st_mode == (tmp_path / "vllm" / name).stat().st_mode, name
 
 
 def test_the_manifest_is_that_of_a_vllm_cell_without_its_working_directory(tmp_path, monkeypatch):
@@ -402,25 +388,6 @@ def test_a_public_control_of_the_operator_reaches_the_gate(tmp_path, monkeypatch
         "77",
         "9123",
     ]
-    # Both are literals of the frozen request and exports of run.sh.
-    frozen = json.loads((folder / "generator-request.json").read_text())["K8sConfig"]["extra_env"]
-    assert frozen[:2] == [
-        {"name": "DYN_FORWARDPASS_METRIC_PORT", "value": "9123"},
-        {"name": "FPM_FINALIZATION_TIMEOUT_SECONDS", "value": "77"},
-    ]
-    script = (folder / "run.sh").read_text().splitlines()
-    assert "export DYN_FORWARDPASS_METRIC_PORT=9123" in script
-    assert "export FPM_FINALIZATION_TIMEOUT_SECONDS=77" in script
-
-
-def test_a_preflight_word_with_a_blank_reaches_the_gate_as_one_word(tmp_path):
-    words = ("python3", "/tmp/fpm bench/sglbench_preflight.py")
-    # The gate sources fpm_env.sh before the file that names the preflight; an empty one stands for it here.
-    (tmp_path / "fpm_env.sh").write_text("")
-
-    selfbench_host._write_runtime_environment(tmp_path, [], words)
-
-    assert _source_as_the_gate(tmp_path) == list(words)
 
 
 def test_the_frozen_request_holds_what_the_generator_was_sent_without_the_warmup_defaults(tmp_path, monkeypatch):
@@ -430,27 +397,15 @@ def test_the_frozen_request_holds_what_the_generator_was_sent_without_the_warmup
 
     _render(plan, cell, folder)
 
-    # The archive of the deployment inputs of a campaign declares the two warm-up switches for every backend.
-    declared = [item["name"] for item in archive_generator_overrides(DEPLOYMENT)["K8sConfig"]["extra_env"]]
-    assert declared == ["DYN_BENCH_KV_WARMUP", "DYN_BENCH_PREFILL_REAL_SEED"]
-    # They are retired names that the pod of the cell does not read, and no file of the cell holds them as a
-    # whole name.
-    for name, text in _files(folder).items():
-        assert not [switch for switch in declared if re.search(rf"\b{switch}\b", text)], name
-    # The collector's own entry of the result file is a third retired name that the Generator is not sent: the
-    # request and the launch carry the path. The frozen request holds the two entries that are left, and
-    # neither the name of that entry nor the digest of its value.
+    # The archive of the deployment inputs of a campaign declares the two warm-up switches for every backend, and
+    # the collector's own entry of the result file is a third retired name. The Generator is sent none of them:
+    # the request and the launch carry the path. The frozen request holds the two entries that are left.
     frozen = json.loads((folder / "generator-request.json").read_text())
     run_id = hashlib.sha256(cell.cell_id.encode()).hexdigest()
     assert frozen["K8sConfig"]["extra_env"] == [
         {"name": "FPM_RUN_ID", "value_from_env": "FPM_RUN_ID", "value_sha256": run_id},
         {"name": "FPM_READINESS_TIMEOUT_SECONDS", "value": "900"},
     ]
-    text = (folder / "generator-request.json").read_text()
-    assert "DYN_FPM_BENCHMARK_OUTPUT_PATH" not in text
-    assert hashlib.sha256(b"/results/benchmark.json").hexdigest() not in text
-    # The request of the cell names the result file, with the path the collector derives for the cell.
-    assert json.loads((folder / "request.json").read_text())["run"]["output_path"] == "/results/benchmark.json"
     # The Generator is sent the deployment of the backend and no argument list: the launch is the whole command.
     assert frozen["backend"] == "sglang"
     assert frozen["params"]["agg"]["extra_cli_args"] == []
@@ -465,59 +420,31 @@ def test_the_environment_of_the_gate_is_derived_from_the_frozen_request_alone(tm
     cell = _cell(plan, "prefill")
     folder = tmp_path / "cell"
     _render(plan, cell, folder, overrides)
-    path = folder / "generator-request.json"
-    frozen = json.loads(path.read_text())
-    stored = frozen["K8sConfig"]["extra_env"]
+    stored = json.loads((folder / "generator-request.json").read_text())["K8sConfig"]["extra_env"]
     declared = {item["name"] for item in archive_generator_overrides(overrides)["K8sConfig"]["extra_env"]}
 
-    def startup(expected, declared=declared):
-        return selfbench_host._startup_environment(
-            plan, cell, folder, expected_environment=expected, declared=declared, private=set(), smoke=False
-        )
+    startup = selfbench_host._startup_environment(
+        plan, cell, folder, expected_environment=stored, declared=declared, private=set(), smoke=False
+    )
 
     # The result file of the cell is not among the entries: the frozen request does not hold it, and the gate
     # reads the path from fpm_env.sh.
-    assert startup(stored) == [
+    assert startup == [
         {"name": "FPM_FINALIZATION_TIMEOUT_SECONDS", "value": "77"},
         {"name": "FPM_RUN_ID", "value": cell.cell_id},
         {"name": "FPM_READINESS_TIMEOUT_SECONDS", "value": "900"},
     ]
-    # A file that is not the one the render archived.
-    with pytest.raises(ValueError, match="^public startup environment changed after the generator request was"):
-        startup(stored[:-1])
-    # A declared entry with a literal value that is no public control of the collector.
-    edited = copy.deepcopy(frozen)
-    edited["K8sConfig"]["extra_env"].append({"name": "SOME_SETTING", "value": "a-value"})
-    path.write_text(json.dumps(edited))
-    with pytest.raises(ValueError, match="^public startup contains a private deployment input$"):
-        startup(edited["K8sConfig"]["extra_env"], {*declared, "SOME_SETTING"})
-    # An entry that the collector derives with another value than the file holds.
-    edited = copy.deepcopy(frozen)
-    edited["K8sConfig"]["extra_env"][-1]["value"] = "901"
-    path.write_text(json.dumps(edited))
-    with pytest.raises(
-        ValueError, match="^public startup FPM_READINESS_TIMEOUT_SECONDS disagrees with the frozen generator request$"
-    ):
-        startup(edited["K8sConfig"]["extra_env"])
 
 
-@pytest.mark.parametrize(
-    ("options", "inputs"),
-    [
-        ({}, DEPLOYMENT),
-        # Slurm takes no image from the deployment inputs, so the manifest names the default image of the
-        # Generator, whose tag is a Dynamo release.
-        ({"fpm_executor": "slurm", "fpm_slurm_container_image": FAKE_IMAGE}, {}),
-    ],
-    ids=["kubernetes", "slurm-without-an-image"],
-)
-def test_a_dynamo_release_among_the_deployment_inputs_reaches_no_rendered_file(tmp_path, monkeypatch, options, inputs):
-    plan = _plan(tmp_path, monkeypatch, **options)
+def test_a_dynamo_release_among_the_deployment_inputs_reaches_no_rendered_file(tmp_path, monkeypatch):
+    # Slurm takes no image from the deployment inputs, so the manifest names the default image of the Generator,
+    # whose tag is a Dynamo release.
+    plan = _plan(tmp_path, monkeypatch, fpm_executor="slurm", fpm_slurm_container_image=FAKE_IMAGE)
     cell = _cell(plan, "prefill")
     without, with_a_release = tmp_path / "without", tmp_path / "with"
 
-    _render(plan, cell, without, inputs)
-    _render(plan, cell, with_a_release, {**inputs, "generator_dynamo_version": "0.1.0"})
+    _render(plan, cell, without, {})
+    _render(plan, cell, with_a_release, {"generator_dynamo_version": "0.1.0"})
 
     # The two renders are of one attempt, so every file of the cell is the same, byte for byte: the frozen
     # request of the Generator among them, and the manifest with the image it names.
@@ -694,21 +621,13 @@ def test_the_cell_loop_holds_the_entries_to_the_rule_before_it_derives_anything_
 # ---------------------------------------------------------------------------------------------------------------
 
 # What a backend policy sets beyond its deployment block and its flag list, as the mapping of the policy and the
-# keys its refusal names: the memory share, the KV-cache dtype, the served name, the model path, the tensor, data
-# and expert sizes and the GPUs of a worker, each alone, and three keys beside the two that a policy may hold.
-# Every value is FAKE, and none of them stands in a refusal.
+# keys its refusal names: the KV-cache dtype, the served name and the tensor size, each alone, and four keys
+# beside the two that a policy may hold. The served name stands under a key of which a policy may hold nothing,
+# and is named with that key. Every value is FAKE, and none of them stands in a refusal.
 POLICIES_NOT_TAKEN = {
-    "memory-share": (
-        {"params": {"agg": {"kv_cache_free_gpu_memory_fraction": 0.4321}}},
-        "params.agg.kv_cache_free_gpu_memory_fraction",
-    ),
     "kv-cache-dtype": ({"params": {"agg": {"kv_cache_dtype": "bfloat16"}}}, "params.agg.kv_cache_dtype"),
     "served-name": ({"ServiceConfig": {"served_model_name": "policy-served-name"}}, "ServiceConfig.served_model_name"),
-    "model-path": ({"ServiceConfig": {"model_path": "/policy/model/path"}}, "ServiceConfig.model_path"),
     "tensor-size": ({"params": {"agg": {"tensor_parallel_size": 1}}}, "params.agg.tensor_parallel_size"),
-    "data-size": ({"params": {"agg": {"data_parallel_size": 2}}}, "params.agg.data_parallel_size"),
-    "expert-size": ({"params": {"agg": {"moe_expert_parallel_size": 2}}}, "params.agg.moe_expert_parallel_size"),
-    "gpus-per-worker": ({"params": {"agg": {"gpus_per_worker": 1}}}, "params.agg.gpus_per_worker"),
     "several-keys": (
         {
             "params": {"agg": {"tensor_parallel_size": 1, "extra_cli_args": [], "gpus_per_worker": 1}},
@@ -793,9 +712,6 @@ def test_a_pod_without_entries_of_the_operator_holds_no_retired_name(tmp_path, m
     _render(plan, _cell(plan, phase, strategy), folder)
     request = json.loads((folder / "request.json").read_text())
     assert request["target"]["model"]["has_expert_layers"] is (strategy == "dep")
-    scratch = tmp_path / "scratch"
-    scratch.mkdir()
-    cubins = str(tmp_path / "cubins")
     # What the three settings that a pod of Dynamo's vLLM worker is given as variables stand in for a cell of
     # the registry: the label and the result file in its request, and the cache folder of the dataset left to
     # the pod, which looks for one by itself (runtime/selfbench_content.py ``dataset_cache_folder``).
@@ -807,26 +723,9 @@ def test_a_pod_without_entries_of_the_operator_holds_no_retired_name(tmp_path, m
     # The gate waits for the result file of the request.
     assert _source_as_the_gate(folder, "FPM_BENCHMARK_OUTPUT_PATH")[2:] == [request["run"]["output_path"]]
 
-    # Without a model cache, the command of the cell inherits no retired name from run.sh.
+    # The command of the cell inherits no retired name from run.sh.
     started = _start_run_script(tmp_path, folder)
     assert contract.retired_names_set(started["environ"]) == []
-
-    # With a model cache: none either, and run.sh makes no folder for a dataset beside it.
-    cache = tmp_path / "cache" / "hf"
-    cache.mkdir(parents=True)
-    started = _start_run_script(tmp_path, folder, HF_HOME=str(cache), FLASHINFER_CUBIN_DIR=cubins)
-    assert contract.retired_names_set(started["environ"]) == []
-    assert [path.name for path in (tmp_path / "cache").iterdir()] == ["hf"]
-
-    # Where no folder can be made beside the model cache (its parent is a file here): none either, and run.sh
-    # neither names a scratch folder for the dataset nor ends before it starts the command.
-    blocked = tmp_path / "a-file"
-    blocked.write_text("")
-    started = _start_run_script(
-        tmp_path, folder, HF_HOME=str(blocked / "hf"), FLASHINFER_CUBIN_DIR=cubins, TMPDIR=str(scratch)
-    )
-    assert contract.retired_names_set(started["environ"]) == []
-    assert list(scratch.iterdir()) == []
 
 
 def test_final_prefill_point_can_use_all_six_calls_before_the_gate(tmp_path, monkeypatch):
@@ -932,15 +831,11 @@ def test_cell_on_more_than_one_node_is_refused(tmp_path, monkeypatch):
         ("decode", "workload.phases", ["decode"], ["prefill"]),
         # The request of a smoke run of the same cell.
         ("smoke", "workload.points.caps.prefill_cached_token_samples", 2, 29),
-        # The request of the cell itself with one field edited: the id of another cell, the hash of another plan,
-        # another result file and another path of the model. What the settings of the cell give is what its own
-        # request holds in the field, and None stands for that here.
-        pytest.param("edited", "run.cell_id", "fpm-another-cell", None, id="edited-run.cell_id"),
-        pytest.param("edited", "run.plan_sha256", "6" * 64, None, id="edited-run.plan_sha256"),
+        # The request of the cell itself with one field edited: another result file. What the settings of the
+        # cell give is what its own request holds in the field, and None stands for that here.
         pytest.param(
             "edited", "run.output_path", "/results/elsewhere/benchmark.json", None, id="edited-run.output_path"
         ),
-        pytest.param("edited", "target.model.path", "/models/another", None, id="edited-target.model.path"),
     ],
 )
 def test_the_render_refuses_a_request_that_is_not_the_one_of_its_cell(

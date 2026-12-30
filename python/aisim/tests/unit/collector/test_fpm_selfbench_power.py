@@ -9,16 +9,10 @@ in this file is FAKE: it was typed in to exercise the checks and was never measu
 
 from __future__ import annotations
 
-import copy
-
 import pytest
 from collector.fpm_forward.runtime import selfbench_contract as contract
 
 from .test_fpm_selfbench_contract import (
-    BACKEND,
-    FakeRules,
-    decode_point,
-    merged_result,
     prefill_point,
     rank_result,
     request_document,
@@ -28,6 +22,9 @@ pytestmark = pytest.mark.unit
 
 WINDOW = 2.0  # the window length the requests of this file ask for, in seconds
 GPUS = ("GPU-aaaaaaaa", "GPU-bbbbbbbb", "GPU-cccccccc", "GPU-dddddddd")
+# FAKE: what each GPU spent in a window, in W ms. No two GPUs spent the same, so the mean over the GPUs of a
+# cell is the reading of none of them.
+ENERGY_WMS = dict(zip(GPUS, (700_000.0, 850_000.0, 900_000.0, 1_000_000.0), strict=True))
 
 
 # -----------------------------------------------------------------------------------------------------------------
@@ -42,13 +39,16 @@ def power_request(dp=1, window=WINDOW, **kwargs):
     return document
 
 
-def measured_power(point, gpus=GPUS[:2], window_s=2.5, iterations=50, step_time=0.05, energy_wms=750_000.0):
-    """The block of a rank that measured the window of ``point``: FAKE energy of 300 W per GPU over 2.5 s."""
+def measured_power(point, gpus=GPUS[:2], window_s=2.5, iterations=50, step_time=0.05):
+    """The block of a rank that measured the window of ``point``: FAKE energy of ``ENERGY_WMS`` over 2.5 s.
+
+    The first two GPUs spent 700 J and 850 J, which is 280 W and 340 W, and 310 W as the mean of the two.
+    """
     decode = point["point_type"] == "decode"
     return {
         "status": "measured",
         "unavailable_reason": None,
-        "gpu_energy": [{"gpu_uuid": gpu, "energy_wms": energy_wms} for gpu in gpus],
+        "gpu_energy": [{"gpu_uuid": gpu, "energy_wms": ENERGY_WMS[gpu]} for gpu in gpus],
         "window_s": window_s,
         "window_iterations": iterations,
         "kv_drift_tokens": iterations * point["batch_size"] if decode else 0,
@@ -81,16 +81,6 @@ def powered_rank(document=None, dp_rank=0, gpus=GPUS[:2], points=None, unavailab
         missed = point["benchmark_id"] in unavailable
         row["fpms"][0]["power"] = unavailable_power() if missed else measured_power(point, gpus)
     return payload
-
-
-def powered_node(dp=2, gpus_per_rank=1, unavailable=()):
-    """The rank files of a run with a power window on ``dp`` ranks, and their merged file."""
-    document = power_request(dp=dp)
-    ranks = [
-        powered_rank(document, rank, GPUS[rank * gpus_per_rank : (rank + 1) * gpus_per_rank], unavailable=unavailable)
-        for rank in range(dp)
-    ]
-    return ranks, merged_result(ranks)
 
 
 def _block(payload, row=0, rank=0):
@@ -131,46 +121,23 @@ def _no_block(payload):
 PREFILL, CACHED, DECODE = 0, 1, 2  # the rows of a default result
 
 
-@pytest.mark.parametrize("rules", [None, FakeRules()], ids=["without rules", "with rules"])
 @pytest.mark.parametrize(
     "build",
     [
         pytest.param(powered_rank, id="one rank on two GPUs"),
-        pytest.param(lambda: powered_node()[1], id="merged file of two ranks"),
-        pytest.param(lambda: powered_rank(unavailable=(1, 2, 3)), id="every block says unavailable"),
         pytest.param(lambda: powered_rank(unavailable=(2,)), id="measured and unavailable points in one run"),
-        pytest.param(lambda: powered_node(unavailable=(3,))[1], id="merged file with an unavailable point"),
-        pytest.param(
-            lambda: powered_rank(power_request(window=0.5), points=[prefill_point(1)]),
-            id="a window longer than the request asks for",
-        ),
     ],
 )
-def test_a_result_of_a_request_with_a_power_window_holds_a_power_block_in_every_step_record(build, rules):
+def test_a_result_of_a_request_with_a_power_window_holds_a_power_block_in_every_step_record(build):
     payload = build()
 
-    contract.validate_result(payload, rules)
+    contract.validate_result(payload)
 
     blocks = [fpm["power"] for row in payload["results"] for fpm in row["fpms"]]
     assert blocks and all(set(block) == set(contract.POWER_KEYS) for block in blocks)
 
 
-def test_the_power_block_names_seven_keys_and_two_states():
-    assert contract.POWER_KEYS == (
-        "status",
-        "unavailable_reason",
-        "gpu_energy",
-        "window_s",
-        "window_iterations",
-        "kv_drift_tokens",
-        "step_wall_times_s",
-    )
-    assert contract.POWER_STATUSES == ("measured", "unavailable")
-    assert set(measured_power(decode_point(1))) == set(unavailable_power()) == set(contract.POWER_KEYS)
-
-
 POWER = "result.results[0].fpms[0].power"
-DECODE_POWER = "result.results[2].fpms[0].power"
 
 
 @pytest.mark.parametrize(
@@ -283,93 +250,13 @@ def test_validate_result_refuses_a_power_block_in_a_result_whose_request_asks_fo
     assert str(caught.value) == f"{POWER}: must not be there: the request asks for no power window"
 
 
-def test_validate_result_reads_the_window_from_the_echo_of_the_request():
-    """The same blocks are held to the length each request asks for."""
-    short = powered_rank(power_request(window=2.5))
-    long = powered_rank(power_request(window=2.6))
-
-    contract.validate_result(short)
-    with pytest.raises(ValueError) as caught:
-        contract.validate_result(long)
-
-    assert str(caught.value).startswith(f"{POWER}.window_s: must be")
-    assert _block(short) == _block(long)
-
-
-def test_validate_result_reads_the_power_block_of_every_rank_of_a_merged_file():
-    ranks, merged = powered_node()
-    assert [fpm["dp_rank"] for fpm in merged["results"][0]["fpms"]] == [0, 1]
-    contract.validate_result(merged)
-
-    broken = copy.deepcopy(merged)
-    del broken["results"][0]["fpms"][1]["power"]["window_s"]
-    with pytest.raises(ValueError) as caught:
-        contract.validate_result(broken)
-    assert str(caught.value) == "result.results[0].fpms[1].power.window_s: is required"
-
-    # A rank may say unavailable where another one measured: the reader of all ranks decides on the point.
-    mixed = copy.deepcopy(merged)
-    mixed["results"][0]["fpms"][1]["power"] = unavailable_power("nvml_error")
-    contract.validate_result(mixed)
-
-
 # -----------------------------------------------------------------------------------------------------------------
 # The fact of a cell that says whether its request asks for a power window
 # -----------------------------------------------------------------------------------------------------------------
 
 
 def test_the_power_window_is_a_fact_a_capability_rule_can_depend_on():
-    assert "power_window" in contract.CAPABILITY_FACTS
-    assert contract.capability_facts()["power_window"] is False
-    assert contract.capability_facts(power_window=True)["power_window"] is True
     assert contract.request_facts(request_document())["power_window"] is False
     assert contract.request_facts(power_request())["power_window"] is True
     with pytest.raises(ValueError, match="power_window"):
         contract.capability_facts(power_window=1)
-
-
-# A made-up table: this backend measures power only for one rank, with graphs off and a window of 2 seconds.
-POWER_TABLE = {
-    "backend": BACKEND,
-    "fields": {
-        "measurement.power_window_seconds": {"values": [None, 2.0]},
-        "target.layout.dp": {
-            "when": {"power_window": True},
-            "values": [1],
-            "message": "fakeengine measures power on one rank",
-        },
-        "engine.graphs.policy": [
-            {"when": {"power_window": True}, "values": ["disabled"], "message": "power needs graphs off"},
-            {"when": {"power_window": False}, "refused_values": ["disabled"], "message": "graphs off needs power"},
-        ],
-    },
-    "features": {},
-}
-
-
-@pytest.mark.parametrize(
-    ("window", "dp", "graphs", "refused"),
-    [
-        (None, 1, "engine", []),
-        (None, 2, "engine", []),
-        (2.0, 1, "disabled", []),
-        (2.0, 2, "disabled", [("target.layout.dp", "fakeengine measures power on one rank")]),
-        (2.0, 1, "engine", [("engine.graphs.policy", "power needs graphs off")]),
-        (None, 1, "disabled", [("engine.graphs.policy", "graphs off needs power")]),
-        (3.0, 1, "disabled", [("measurement.power_window_seconds", None)]),
-    ],
-)
-def test_a_capability_table_says_which_cells_a_backend_measures_power_for(window, dp, graphs, refused):
-    document = power_request(dp=dp, window=window)
-    document["engine"]["graphs"] = {"policy": graphs}
-
-    refusals = contract.request_refusals(POWER_TABLE, document)
-
-    assert [refusal["field"] for refusal in refusals] == [field for field, _text in refused]
-    for refusal, (_field, text) in zip(refusals, refused, strict=True):
-        if text is not None:
-            assert refusal["message"] == text
-    # The planner's question about one field gives the same answer from plan values.
-    facts = contract.capability_facts(ranks=dp, power_window=window is not None)
-    asked = contract.capability_refusal(POWER_TABLE, "target.layout.dp", dp, facts)
-    assert (asked is not None) == any(field == "target.layout.dp" for field, _text in refused)

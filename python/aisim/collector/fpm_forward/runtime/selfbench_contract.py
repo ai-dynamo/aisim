@@ -2011,7 +2011,8 @@ def _check_grid(grid: Any, request: dict[str, Any], rules: Any) -> dict[str, Any
     if rules is not None and not _same(rule_set, {"name": rules.name, "version": rules.version}):
         _fail(
             f"{path}.rules",
-            f"is {_shown(rule_set)}, the rules of the backend are {rules.name!r} version {rules.version!r}",
+            f"is {_shown(rule_set)}, the rules of the backend are {rules.name!r} version {rules.version!r}; a "
+            "result of another rule set is not read, so collect the cell again",
         )
     _json(_mapping(block["inputs"], f"{path}.inputs"), f"{path}.inputs")
     _int(block["expected_points"], f"{path}.expected_points", minimum=0)
