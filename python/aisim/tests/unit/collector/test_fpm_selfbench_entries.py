@@ -925,7 +925,8 @@ def test_an_entry_is_judged_by_the_expert_layers_that_sglang_finds_in_a_model_th
     seeded = _with_environment((word, "random"))
 
     def planned(overrides=None):
-        options = {"fpm_gpu_counts": [2], "generator_overrides": overrides}
+        # On one GPU: a cell with tensor parallelism of such a model is refused when the plan is made.
+        options = {"fpm_gpu_counts": [1], "generator_overrides": overrides}
         return _sglang_plan(tmp_path, monkeypatch, MODEL, one_expert, **options)
 
     plan = planned()
