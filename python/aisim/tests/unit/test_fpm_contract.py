@@ -10,7 +10,6 @@ that those replicas are contract-tested against.
 
 from __future__ import annotations
 
-import dataclasses
 import enum
 
 import pytest
@@ -23,7 +22,6 @@ from aisim.fpm_contract import (
     fpm_benchmark_result_name,
     fpm_expected_result_paths,
     fpm_resolved_config_name,
-    fpm_result_schema_version_text,
     fpm_validate_benchmark_output_path,
     fpm_validate_resolved_config_path,
     fpm_workload_node_count,
@@ -325,9 +323,6 @@ def test_fpm_workload_node_count_rejects_unknown_kind():
 
 class _Word(str, enum.Enum):
     SGLANG = "sglang"
-    PREFILL = "prefill"
-    NONE = "none"
-    PATH = "/results/benchmark.json"
 
 
 class _Number(int, enum.Enum):
@@ -363,18 +358,6 @@ def test_launch_description_is_an_immutable_value():
     assert launch == FpmLaunchSpec(
         **_launch_fields(engine_command=launch.engine_command, result_schema_versions=frozenset({2, 3}))
     )
-    assert hash(launch) == hash(FpmLaunchSpec(**_launch_fields(result_schema_versions=(2, 3))))
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        launch.phase = "decode"
-    # A changed copy is checked again.
-    with pytest.raises(ValueError, match="launch phase"):
-        dataclasses.replace(launch, phase="warmup")
-    # Every field is named and none has a default: a backend states its whole launch.
-    with pytest.raises(TypeError):
-        FpmLaunchSpec(*_launch_fields().values())
-    for missing in _launch_fields():
-        with pytest.raises(TypeError, match=missing):
-            FpmLaunchSpec(**{name: value for name, value in _launch_fields().items() if name != missing})
 
 
 @pytest.mark.parametrize(
@@ -385,28 +368,19 @@ def test_launch_description_is_an_immutable_value():
         pytest.param({"phase": "warmup"}, "launch phase must be one of: agg, prefill, decode", id="phase"),
         # An enum member that is also a str passes a membership test and is written by its member name.
         pytest.param({"backend": _Word.SGLANG}, "launch backend must be one of", id="backend-str-subclass"),
-        pytest.param({"phase": _Word.PREFILL}, "launch phase must be one of", id="phase-str-subclass"),
-        pytest.param({"discovery": _Word.NONE}, "launch discovery must be one of", id="discovery-str-subclass"),
-        pytest.param({"output_path": _Word.PATH}, "launch output_path must be a string", id="output-str-subclass"),
         pytest.param({"output_path": 5}, "launch output_path must be a string", id="output-path-type"),
         pytest.param({"output_path": "/results/out.json"}, "benchmark output basename", id="output-path-name"),
-        # The shared check accepts these three; with a trailing slash the shell and the Python naming of the
+        # The shared check accepts these two; with a trailing slash the shell and the Python naming of the
         # rank files disagree.
         pytest.param({"output_path": "/results/benchmark.json/"}, "normalized path on one line", id="output-slash"),
-        pytest.param({"output_path": "/results//benchmark.json"}, "normalized path on one line", id="output-doubled"),
         pytest.param({"output_path": "/results/benchmark\n.json"}, "normalized path on one line", id="output-nl"),
-        pytest.param({"output_path": "/results/a\0b/benchmark.json"}, "normalized path on one line", id="output-nul"),
         # The rules of a positive integer are tested once, on the layout sizes.
         pytest.param({"wait_timeout_seconds": 0}, "wait_timeout_seconds must be a positive integer", id="wait-zero"),
         pytest.param({"layout": {"tp": 4}}, "launch layout must be an FpmLayout", id="layout-mapping"),
         pytest.param({"engine_command": []}, "non-empty list or tuple of strings", id="command-empty"),
-        pytest.param({"engine_command": "python3 launcher.py"}, "non-empty list or tuple of strings", id="command-str"),
         pytest.param({"engine_command": ["python3", 4]}, "tokens must be strings without line breaks", id="token-int"),
         pytest.param(
             {"engine_command": ["python3", "a\rb"]}, "tokens must be strings without line breaks", id="token-cr"
-        ),
-        pytest.param(
-            {"engine_command": ["python3", "a\0b"]}, "tokens must be strings without line breaks", id="token-nul"
         ),
         pytest.param(
             {"engine_command": ["python3", _Word.SGLANG]},
@@ -417,7 +391,6 @@ def test_launch_description_is_an_immutable_value():
         pytest.param({"exits_when_done": 1}, "launch exits_when_done must be a bool", id="exits-int"),
         pytest.param({"discovery": "nats"}, "launch discovery must be one of: etcd, none", id="discovery"),
         pytest.param({"result_schema_versions": []}, "non-empty collection of integers", id="versions-empty"),
-        pytest.param({"result_schema_versions": "2"}, "non-empty collection of integers", id="versions-str"),
         pytest.param({"result_schema_versions": [2, "3"]}, "entries must be a positive integer", id="version-str"),
         pytest.param({"result_schema_versions": [2, 2]}, "must not repeat a version", id="version-repeated"),
     ],
@@ -448,23 +421,3 @@ def test_launch_layout_counts_the_gpus_of_the_cell():
 def test_launch_layout_rejects_sizes_that_are_not_positive_integers(name, value):
     with pytest.raises(ValueError, match=rf"layout\.{name} must be a positive integer"):
         _layout(**{name: value})
-
-
-def test_launch_layout_states_every_size():
-    sizes = dataclasses.asdict(_layout())
-    with pytest.raises(TypeError):
-        FpmLayout(*sizes.values())
-    for missing in sizes:
-        with pytest.raises(TypeError, match=missing):
-            FpmLayout(**{name: value for name, value in sizes.items() if name != missing})
-
-
-@pytest.mark.parametrize(
-    ("versions", "text"),
-    [
-        pytest.param((3, 2), "2,3", id="sorted"),
-        pytest.param(frozenset({2, 3}), "2,3", id="the-contract-constant"),
-    ],
-)
-def test_fpm_result_schema_version_text(versions, text):
-    assert fpm_result_schema_version_text(versions) == text

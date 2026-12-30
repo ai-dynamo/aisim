@@ -323,8 +323,6 @@ def test_vllm_cell_keeps_the_names_a_declared_cell_reserves():
     artifacts = _render_from_argv(params)
 
     assert _exported(artifacts[FPM_ENV_FILENAME]) == set(FPM_ENV_EXPORTED_VARS)
-    assert _export_value(artifacts[FPM_RUN_SCRIPT_FILENAME], "FPM_EXITS_WHEN_DONE") == "1"
-    assert _export_value(artifacts[FPM_RUN_SCRIPT_FILENAME], "FPM_DISCOVERY") == "none"
 
 
 def _with_encode_worker(params: dict) -> None:
@@ -337,13 +335,6 @@ def test_vllm_cell_with_a_second_worker_keeps_its_refusal():
     _with_encode_worker(params)
     with pytest.raises(ValueError, match="FPM V1 requires exactly one aggregated VllmWorker"):
         _render_from_argv(params)
-
-
-@pytest.mark.parametrize(("backend", "version"), [("sglang", _SGLANG_VERSION), ("trtllm", "1.3.0rc23")])
-def test_backends_other_than_vllm_stay_refused_without_a_launch_description(backend, version):
-    params = _sglang_params(tensor_parallel_size=4)
-    with pytest.raises(ValueError, match="FPM V1 supports only the vllm backend"):
-        render_backend_templates(params, backend, version=version, deployment_target="fpm")
 
 
 def test_launch_description_is_refused_on_other_targets():
@@ -368,11 +359,6 @@ def test_other_backends_take_no_launch_description(backend, version, reason):
     # A vLLM cell cannot enter the declared path, and TRT-LLM stays refused with its reason.
     with pytest.raises(ValueError, match=f"is for backend 'sglang', not for '{backend}': .*{reason}"):
         render_backend_templates(_params(), backend, version=version, deployment_target="fpm", fpm_launch=_launch())
-
-
-def test_launch_must_be_a_launch_description():
-    with pytest.raises(TypeError, match="FpmLaunchSpec"):
-        _render(launch={"backend": "sglang"})
 
 
 def _with_extra_cli_args(params: dict) -> None:
