@@ -25,7 +25,8 @@ fn group(kind: Kind) -> Vec<ForwardPassMetrics> {
         Kind::ContainsLocallyMixed => [
             ScheduledRequestMetrics {
                 num_prefill_requests: 1,
-                sum_prefill_tokens: 100,
+                // With 12 decode tokens, the pass computes 100.
+                sum_prefill_tokens: 88,
                 ..decode.clone()
             },
             ScheduledRequestMetrics {
@@ -447,7 +448,7 @@ fn mixed_calibration_is_class_local_causal_and_relative_to_raw_prior() {
     let cross_feature = mixed.owned_feature(&cross).unwrap().unwrap();
     let local_feature = mixed.owned_feature(&local).unwrap().unwrap();
     // Literal direct measurements: cross=max(prefill10,decode16), local=
-    // max(prefill10+decode16-baseline12,other_rank_decode8).
+    // max(prefill10 at 88+12 tokens+decode16-baseline12,other_rank_decode8).
     assert_eq!(
         mixed
             .predict(&cross, &cross_feature, false)

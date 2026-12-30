@@ -2368,8 +2368,9 @@ impl ForwardPassPerfModel {
 
     /// Uncorrected latency that `batch_size` decode requests add to a forward
     /// pass that also computes prefill, at exact past-KV totals. A mixed pass
-    /// costs [`Self::predict_prefill_latency_total`] plus this term, which is
-    /// the whole-model FPM one-pass composition. `None` when the selected
+    /// costs [`Self::predict_prefill_latency_total`] at its prefill tokens plus
+    /// one token per decode request, plus this term, which is the whole-model
+    /// FPM one-pass composition. `None` when the selected
     /// estimator has no such composition.
     pub(crate) fn predict_mixed_decode_latency_total(
         &self,

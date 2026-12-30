@@ -484,9 +484,15 @@ Ordinary replay uses this returned model for FPM timing and emits
 pass with one `estimate_forward_pass_time_ms()` query over every attention-DP
 rank (see [engine replay timing](../configuration.md#engine-replay-timing)).
 A vLLM or TensorRT-LLM rank that computes prefill alongside decode steps runs
-as one forward: the prefill at the rank's exact totals plus only the latency
-the decode requests add, `max(0, decode - decode_pass_baseline)` at their
-totals. A tuned model applies the online correction of that mixed iteration,
+as one forward: a prefill lookup at every token the pass computes, plus
+`max(0, decode - decode_pass_baseline)` at the decode totals. With `P` new
+prefill tokens and `B` decode requests, the prefill lookup uses `P + B` tokens
+and the rank's own prefill request and KV totals. The pass baseline is a decode
+pass of the same `B` requests at their smallest measured KV, so the difference
+keeps only their added KV cost; the `B` in the prefill lookup carries their
+token cost. The static mixed step uses the same composition. The prefill table
+must therefore cover `P + B`, and a prefill curve without points near a CUDA
+graph boundary interpolates across it. A tuned model applies the online correction of that mixed iteration,
 so the pass costs what `estimate_forward_pass_time_ms()` returns for it.
 Measured SD-round profiles define no such decode share: their mixed rank costs
 the prefill plus a full decode round as one forward. Without online corrections
@@ -753,7 +759,8 @@ energy 0. Its latency is unchanged. Energy 0 is the missing-data sentinel, so
 the query counts as uncovered and coverage drops by exactly its latency.
 Queries whose rows all carry power stay covered.
 
-In a non-speculative mixed step, the prefill contributes its own energy.
+In a non-speculative mixed step, the prefill lookup at `P + B` tokens
+contributes its own energy.
 Effective decode energy is `max(0, E_target - E_floor)` only when the marginal
 latency is positive and both target and KV-floor baseline queries have power;
 otherwise it is zero. Coverage is tracked per component, so powered prefill
