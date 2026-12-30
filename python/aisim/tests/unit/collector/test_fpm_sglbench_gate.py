@@ -96,6 +96,7 @@ TIMED_OUT_FINALIZING = (
 )
 BAD_EXITS_WHEN_DONE = f"{EXITS} in fpm_env.sh must be 0 or 1"
 BAD_DISCOVERY = f"{DISCOVERY} in fpm_env.sh must be {' or '.join(FPM_DISCOVERY_MODES)}"
+MIXED_VERSIONS = "FPM_RESULT_SCHEMA_VERSION in fpm_env.sh must name result version 4 alone or not at all"
 PREFLIGHT_WITHOUT_A_PROGRAM = (
     f"{PREFLIGHT} in collector-runtime-env.sh must be an array with the preflight program as its first word"
 )
@@ -714,9 +715,8 @@ CHECKER_ANSWERS = {
     3: (1, "FPM result checker failed with unexpected status 3\n"),
 }
 # The version text of fpm_env.sh and a status of the checker. Version 4 alone goes to the contract module, and
-# each status is answered there; every other text, also one that names 4 beside another version, goes to the
-# program the gate carries in itself.
-CHECKS = [("4", status) for status in CHECKER_ANSWERS] + [("2,3", 0), ("3,4", 0)]
+# each status is answered there; a text without 4 goes to the program the gate carries in itself.
+CHECKS = [("4", status) for status in CHECKER_ANSWERS] + [("2,3", 0)]
 
 
 @pytest.mark.parametrize(("versions", "status"), CHECKS, ids=[f"version-{v}-status-{s}" for v, s in CHECKS])
@@ -736,6 +736,21 @@ def test_version_4_alone_is_checked_by_the_contract_module_and_every_status_is_a
     program = [staged.contract_path, "check-results"] if versions == "4" else ["-"]
     calls = _checker_calls(staged)
     assert calls and all(call == [*program, "0", "prefill", versions, str(staged.benchmark_output)] for call in calls)
+
+
+@pytest.mark.parametrize("versions", ["3,4", "4,5", "2,3,4"])
+def test_a_version_list_that_names_4_beside_another_version_gives_2_before_anything_starts(tmp_path, versions):
+    # The program the gate carries cannot read a version 4 file: with "3,4" it refused complete version 4 files
+    # at the end of the run for having no ``config.mode``. No checker is stubbed here, and the files are real.
+    staged = _stage_sglang_cell(tmp_path, env_overrides={"FPM_RESULT_SCHEMA_VERSION": versions}, etcd_stub=True)
+    _fake_launcher(tmp_path, staged, files=_sglang_files(staged), exit_code=0, final_wait=0)
+    done = _run(staged)
+
+    assert (done.returncode, done.stdout, done.stderr) == (2, "", MIXED_VERSIONS + "\n")
+    assert not staged.etcd_trace.exists()
+    assert not staged.declared_preflight_ran.exists()
+    assert not staged.engine_report.exists()
+    assert _python3_calls(staged) == []
 
 
 # ---------------------------------------------------------------------------------------------------------------

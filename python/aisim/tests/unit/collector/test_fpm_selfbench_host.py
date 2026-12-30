@@ -821,6 +821,31 @@ def test_cell_on_more_than_one_node_is_refused(tmp_path, monkeypatch):
     assert list((tmp_path / "cell").iterdir()) == []
 
 
+@pytest.mark.parametrize("versions", [(3, 4), (3,)], ids=["beside-another", "another-alone"])
+def test_a_launch_that_does_not_declare_the_result_version_of_the_contract_alone_is_refused(
+    tmp_path, monkeypatch, versions
+):
+    plan = _plan(tmp_path, monkeypatch)
+    cell = _cell(plan, "prefill")
+    render = type(BACKEND).render
+
+    def with_other_versions(self, request, infrastructure):
+        launch = render(self, request, infrastructure)
+        return launch._replace(spec=dataclasses.replace(launch.spec, result_schema_versions=versions))
+
+    monkeypatch.setattr(type(BACKEND), "render", with_other_versions)
+
+    # The gate reads version 4 files with the contract module for a cell that declares version 4 alone.
+    text = (
+        f"cell {cell.cell_id}: the launch of the backend sglang declares the result versions "
+        f"{', '.join(map(str, versions))}; a backend of the registry declares version 4 alone"
+    )
+    with pytest.raises(ValueError, match=f"^{re.escape(text)}$"):
+        _render(plan, cell, tmp_path / "cell")
+
+    assert list((tmp_path / "cell").iterdir()) == []
+
+
 @pytest.mark.parametrize(
     ("of_the_request", "field", "held", "given"),
     [

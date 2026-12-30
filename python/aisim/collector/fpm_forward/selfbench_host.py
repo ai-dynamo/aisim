@@ -903,8 +903,9 @@ def render_cell(
     _hold_request_to_cell(backend, plan, cell, request, overrides, arguments)
     # Three entries are the collector's own here, and the Generator is sent none of them. The two warm-up
     # defaults: an on word of the operator under either name is taken into the request and out of the
-    # deployment inputs, and every other word is refused (``operator_entries``), so the two names here are
-    # the collector's own. The result file of the cell: the request and the launch carry its path, which
+    # deployment inputs, or left in them where the backend does not take it, and every other word is refused
+    # (``operator_entries``), so the two names here are the collector's own.
+    # The result file of the cell: the request and the launch carry its path, which
     # ``_hold_request_to_cell`` has read from the entry above, and ``operator_entries`` refuses an entry of
     # the operator under its name before the settings of the cell are derived. The mark of a plan that
     # measures power is the collector's own as well, which refuses an entry under its name: the render of the
@@ -947,6 +948,17 @@ def render_cell(
             staging_dir=runner.REMOTE_WORKDIR, layout=layout, executor=executor, power_required=power_required
         ),
     )
+    # A backend of the registry writes results of the contract, and the gate reads them with the contract
+    # module for a cell that declares the result version of the contract alone (runtime/fpm_exec.sh
+    # ``check_result_files``). Beside another version the files would go to the gate's own program, which
+    # cannot read them, so such a launch is refused before a file of the cell is written.
+    declared = tuple(launch.spec.result_schema_versions)
+    if declared != (selfbench_contract.RESULT_SCHEMA_VERSION,):
+        raise ValueError(
+            f"cell {cell.cell_id}: the launch of the backend {backend.name} declares the result versions "
+            f"{', '.join(str(version) for version in declared)}; a backend of the registry declares version "
+            f"{selfbench_contract.RESULT_SCHEMA_VERSION} alone"
+        )
 
     # The Generator places the cell as the deployment of the backend that hosts it, with the engine limits
     # left to the image, and writes the command of the launch into ``run.sh`` token for token. A layout on

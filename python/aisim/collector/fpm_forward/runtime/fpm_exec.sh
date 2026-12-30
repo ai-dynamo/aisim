@@ -172,6 +172,18 @@ case "${gate_discovery}" in
     exit 2
     ;;
 esac
+# The result check (check_result_files) reads version 4 with the contract
+# module and every other version with the program this script carries, and
+# it chooses by the text of FPM_RESULT_SCHEMA_VERSION. A list that names 4
+# beside another version would hand version 4 files to the program that
+# cannot read them, at the end of the run. Such a cell is refused here.
+case ",${FPM_RESULT_SCHEMA_VERSION}," in
+  ,4,) ;;
+  *,4,*)
+    echo "FPM_RESULT_SCHEMA_VERSION in fpm_env.sh must name result version 4 alone or not at all" >&2
+    exit 2
+    ;;
+esac
 
 if [[ -f "${workdir}/fpm_memory_worker.py" ]]; then
   # The wrappers are staged alongside this script and delegate all execution
