@@ -1424,6 +1424,34 @@ def test_v8_library_rejects_a_broken_power_table(v8_entry, change, code, text):
     assert any(f.code == code and text in f.message for f in findings), findings
 
 
+def test_v8_library_rejects_the_native_only_settled_tgp_policy(v8_entry, capsys):
+    from aisim.main import main
+
+    policy = "dynamo_native_settled_tgp_window_v1"
+
+    def settled(table):
+        table = _with_column(table, "measurement_policy", [policy] * len(table))
+        for name in ("enforced_tgp_cap_mw", "nominal_tier_bps"):
+            table = table.append_column(name, pa.nulls(len(table), type=pa.int32()))
+        return table
+
+    _rewrite_v8_table(v8_entry, settled)
+    path = v8_entry / ENTRY / "fpm/fpm_forward_perf.metadata.json"
+    sidecar = json.loads(path.read_text())
+    sidecar.update(
+        measurement_policy=policy,
+        tgp_limits={"default_mw": 700_000, "min_mw": 350_000, "max_mw": 700_000, "increment_mw": 1_000},
+    )
+    path.write_text(json.dumps(sidecar))
+    _refresh_prediction_manifest(v8_entry)
+
+    with pytest.raises(FpmContractError, match="measurement_policy"):
+        read_library_metadata(path)
+    assert main(["data", "validate", str(v8_entry / MANIFEST)]) == 1
+    findings = json.loads(capsys.readouterr().out)["findings"]
+    assert any("measurement_policy" in finding["message"] for finding in findings), findings
+
+
 @pytest.mark.parametrize("missing", ["model_config_sha256", "execution_profile", "engram_residency", "input_modality"])
 def test_v7_library_requires_recorded_execution_columns(root, profile, missing):
     from aisim_core.data.redaction import check_publishable

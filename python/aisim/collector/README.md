@@ -315,6 +315,13 @@ attempt is idempotent. If a cell already exists under a different attempt or
 runtime identity, first publisher wins: that entire cell is skipped while
 non-overlapping cells in the same publication still land.
 
+The library writer accepts vLLM settled-TGP measurements from a dedicated
+campaign and writes the `dynamo_native_settled_tgp_window_v1` policy with
+`tgp_limits` in the sidecar. The campaign producer is tracked in
+[AISIM-2656](https://linear.app/nvidia/issue/AISIM-2656).
+The `--fpm-measure-power` path publishes the standard power-window policy.
+See the [cap-aware schema-8 contract](../../../docs/perf-model/methods/whole-forward.md#cap-aware-vllm-profiles).
+
 The default publication gate requires every frozen cell to pass.
 `--fpm-publish-partial` explicitly publishes passed cells, records the exact
 `missing_cells` in the checkpoint, and still returns a nonzero incomplete-run

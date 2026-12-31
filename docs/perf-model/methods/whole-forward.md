@@ -644,14 +644,14 @@ does not, is described in [modeled power](../power.md#whole-forward-fpm-power).
 ### Table contract
 
 - The sidecar declares `schema_version: 8` and the power-window policy of its
-  `backend`; no other sidecar field is added. Each backend has exactly one
-  schema-8 policy:
+  `backend`. The supported policies are listed by backend.
 
   | `backend` | `measurement_policy` |
   |---|---|
   | `vllm` | `dynamo_native_single_sample_power_window_v1` |
   | `sglang` | `sglbench_single_sample_power_window_v1` |
   | `trtllm` | `trtllm_observer_single_sample_power_window_v1` |
+  | `vllm` | `dynamo_native_settled_tgp_window_v1` |
 
   A schema-8 pair with any other backend, or with another backend's policy,
   is rejected. Every other policy stays at schema 6 or 7 and is latency-only.
@@ -684,11 +684,52 @@ rows into an existing schema-6 or 7 pair, or latency-only rows into a schema-8
 pair, before writing anything; publish to a clean destination or collect every
 cell with the same `--fpm-measure-power` setting.
 
-The accuracy dataset gate selects the expected schema-8 policy from the
+For ordinary power-window pairs, the accuracy dataset gate selects the expected schema-8 policy from the
 configuration's backend, then validates the sidecar policy, the selector and
 row bindings, the DOUBLE column and the power values before it admits a pair. Its Gym worker adapter still
 rejects schema 7 and 8 execution identities as unsupported, so passing artifact
 validation does not establish predictor support or measured serving accuracy.
+
+#### Cap-aware vLLM profiles
+
+vLLM profiles with the `dynamo_native_settled_tgp_window_v1` policy provide
+default-TGP energy from the baseline rows when measured draw is available.
+The usual [Replay power coverage gate](../power.md#supported-paths) applies.
+Only the native reader loads these pairs; the Python data library and
+`aisim data validate` reject the policy.
+Synthetic contract tests verify baseline latency and power readback. Replay
+lookup at a requested cap and its qualification are tracked in
+[AISIM-2657](https://linear.app/nvidia/issue/AISIM-2657).
+The Gym accuracy dataset gate rejects the settled-TGP policy.
+
+The settled-window policy is the discriminator for cap-aware pairs. Readers
+that lack this policy reject the pair. The sidecar also requires
+`tgp_limits` as one JSON object, with positive integer `default_mw`,
+`min_mw`, `max_mw`, and `increment_mw` fields. These describe the verified
+common GPU power settings in milliwatts. The default must be within the
+bounds and on the setting grid starting at the minimum.
+
+| Parquet column | Type | Meaning |
+| --- | --- | --- |
+| `enforced_tgp_cap_mw` | Nullable INT32 | Verified setting in mW per GPU. Null identifies the baseline run at default TGP. A measured cap can equal default TGP and remains a separate row. |
+| `nominal_tier_bps` | Nullable INT32 | Target fraction of baseline draw in basis points, from 1 through 10,000. Leave null for baseline and explicit watt targets. |
+| `power_w` | Nullable DOUBLE | Observed mean draw in W per GPU, including valid measurements above default TGP. |
+
+The enforced cap extends the physical row key. Each capped observation must
+share an execution identity and workload coordinate with a baseline row.
+When a pair records DCP, every row must record a positive DCP size that
+divides its TP size. Pairs may also omit the DCP column entirely. When DCP
+is recorded, reuse and legacy explicit checkpoints require a single DCP group
+to contain every requested workload point. Lookup selects one DCP identity,
+so separate groups cannot cover the request together.
+Only baselines populate the ordinary workload indexes. Capped observations
+are indexed by workload and enforced setting. Cached prefill and decode rows
+require real KV provenance.
+
+Apply and verify the setting on each GPU before active warmup. Collect the
+median iteration latency and average draw over the same settled window. For
+decode, discard the warmup requests and use a fresh scored request set seeded
+to the target KV.
 
 ### Measurement method
 

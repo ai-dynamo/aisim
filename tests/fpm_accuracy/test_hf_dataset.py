@@ -1634,6 +1634,28 @@ def test_schema_eight_rejects_missing_or_wrong_sidecar_policy(tmp_path, policy):
         dataset.measurement_case(CONFIGURATION_PATH)
 
 
+def test_schema_eight_settled_tgp_requires_replay_qualification(tmp_path):
+    _build_dataset(tmp_path, protocol_id="forward-pass-record-v1", files=[], fpm_schema_version=8)
+    path = tmp_path / CONFIGURATION_PATH / "fpm/fpm.parquet"
+    table = pq.read_table(path)
+    policy = "dynamo_native_settled_tgp_window_v1"
+    table = table.set_column(
+        table.schema.get_field_index("measurement_policy"), "measurement_policy", pa.array([policy], pa.string())
+    )
+    table = table.append_column("enforced_tgp_cap_mw", pa.nulls(table.num_rows, type=pa.int32()))
+    table = table.append_column("nominal_tier_bps", pa.nulls(table.num_rows, type=pa.int32()))
+    metadata_path = path.with_suffix(".metadata.json")
+    metadata = json.loads(metadata_path.read_text())
+    metadata.update(
+        measurement_policy=policy,
+        tgp_limits={"default_mw": 700_000, "min_mw": 200_000, "max_mw": 700_000, "increment_mw": 1000},
+    )
+    _write_json(metadata_path, metadata)
+    dataset = _rewrite_fpm_pair(tmp_path, table)
+    with pytest.raises(DataError, match="requires cap-aware Replay qualification"):
+        dataset.measurement_case(CONFIGURATION_PATH)
+
+
 @pytest.mark.parametrize("backend", ["missing", None, "sglang"])
 def test_schema_eight_requires_vllm_sidecar_backend(tmp_path, backend):
     dataset = _build_dataset(tmp_path, protocol_id="forward-pass-record-v1", files=[], fpm_schema_version=8)
